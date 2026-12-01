@@ -47,7 +47,9 @@ struct WidenGraphTaps {
     const exec::DraftGraphInput* input;
     float* output;
     unsigned width;
+    unsigned* failure;
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        if (i == 0U && input->clear_failure) *failure = 0U;
         const auto row = i / width;
         output[i] = row < input->tap_rows
             ? row_ops::decode_bf16(input->taps[std::size_t{input->tap_begin} * width + i]) : 0.0F;

@@ -135,7 +135,7 @@ public:
     }
 
     [[nodiscard]] exec::DraftGraphInput stage_resident_context(
-        const exec::ResidentDraftVerifyInput& input, unsigned, const TokenSampler* sampler) {
+        const exec::ResidentDraftVerifyInput& input, unsigned, const TokenSampler* sampler, bool /*graph_io*/) {
         if (input.frontier == 0U || input.tap_frontier != projected_tap_frontier() ||
             input.lease.generation != target_.slot0_sequence() || input.lease.slot != 0U)
             throw std::invalid_argument("invalid resident DSpark context binding");

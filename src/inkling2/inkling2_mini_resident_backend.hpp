@@ -806,6 +806,7 @@ public:
         exec::StepBlock* resident_block = nullptr;
         const ResidentWindowSubmit* resident_submit = nullptr;
         const std::function<void()>* resident_finish = nullptr;
+        bool resident_checkpoint = false;
     };
     void set_window_program(const WindowProgram* program) noexcept {
         window_program_ = program;
@@ -813,6 +814,9 @@ public:
     }
     [[nodiscard]] exec::StepBlock* window_block() {
         return window_program_ && window_program_->resident_block ? window_program_->resident_block : window_graphs_.block();
+    }
+    [[nodiscard]] bool captures_window_checkpoint() const noexcept {
+        return window_program_ && window_program_->resident_checkpoint;
     }
     [[nodiscard]] bool window_capturing() const noexcept { return window_lanes_ != nullptr; }
     [[nodiscard]] bool window_replayed() const noexcept { return window_replayed_; }

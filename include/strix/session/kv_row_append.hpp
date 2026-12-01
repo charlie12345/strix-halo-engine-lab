@@ -707,8 +707,16 @@ public:
 
         const auto histories = history_checkpoint.first(history_.size());
         const auto backups = make_kv_backups(chunk, kv_checkpoint);
+        // A tape covers only a staged append whose KV writes cannot evict
+        // committed rows. In this case the history checkpoint has fixed addresses.
+        const bool tape = stage && chunk.rows <= tape_rows_ && backups.front().saved.empty() &&
+                          !spans_overlap(tape_, histories) && !spans_overlap(tape_, kv_checkpoint);
+        const auto checkpoint_history = [&] { backend.copy(std::span<const float>(history_), histories); };
+        bool graph_checkpoint = false;
+        if constexpr (requires { backend.captures_window_checkpoint(); })
+            graph_checkpoint = tape && backend.captures_window_checkpoint();
         try {
-            backend.copy(std::span<const float>(history_), histories);
+            if (!graph_checkpoint) checkpoint_history();
             for (const auto& backup : backups) {
                 if (backup.saved.empty()) break;
                 backend.copy(std::span<const std::uint16_t>(backup.target), backup.saved);
@@ -719,20 +727,22 @@ public:
             drain_or_poison(finish);
             throw;
         }
-        // A staged chunk records its convolution inputs when a tape covers it, no ring row needed saving and the
-        // tape is disjoint from both checkpoint workspaces (recording would otherwise overwrite the base the
-        // partial commit rebuilds from); any other staged chunk keeps the replay.
-        const bool tape = stage && chunk.rows <= tape_rows_ && backups.front().saved.empty() &&
-                          !spans_overlap(tape_, histories) && !spans_overlap(tape_, kv_checkpoint);
         try {
             taping_ = tape ? chunk.rows : 0U;
-            // Window replay starts after the checkpoints. The binding receives the tape mode so its program
-            // writes exactly the state required by this append and the subsequent commit or rollback.
             bool graphed = false;
             if constexpr (requires { backend.try_window_graph(chunk, work, tape); }) {
-                if (stage) graphed = backend.try_window_graph(chunk, work, tape);
+                if (graph_checkpoint) {
+                    auto checkpointed_work = [&] {
+                        checkpoint_history();
+                        work();
+                    };
+                    graphed = backend.try_window_graph(chunk, checkpointed_work, tape);
+                } else if (stage) {
+                    graphed = backend.try_window_graph(chunk, work, tape);
+                }
             }
             if (!graphed) {
+                if (graph_checkpoint) checkpoint_history();
                 if constexpr (requires { backend.submit_eager_step(chunk, work); }) {
                     if (stage || !backend.submit_eager_step(chunk, work)) work();
                 } else {
@@ -742,7 +752,15 @@ public:
             taping_ = 0U;
         } catch (...) {
             taping_ = 0U;
-            if (abandon_capture()) {
+            const bool abandoned = abandon_capture();
+            if (graph_checkpoint) {
+                // The checkpoint may have been part of an uncertain submission.
+                // Its bytes cannot be used to restore this session.
+                poison();
+                drain_or_poison(finish);
+                throw;
+            }
+            if (abandoned) {
                 // Neither the checkpoints nor the mutations were submitted.
                 drain_or_poison(finish);
                 throw;

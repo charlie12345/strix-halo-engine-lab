@@ -43,6 +43,7 @@ struct DraftGraphInput {
     unsigned tap_rows;
     std::uint32_t frontier;
     std::uint32_t anchor;
+    bool clear_failure = false;
 };
 
 static_assert(std::is_trivially_copyable_v<DraftGraphInput>);

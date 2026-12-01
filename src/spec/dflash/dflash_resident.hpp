@@ -636,8 +636,8 @@ public:
     [[nodiscard]] unsigned resident_block() const noexcept { return c_.block; }
     [[nodiscard]] unsigned resident_context_window() const noexcept { return c_.window; }
     [[nodiscard]] exec::DraftGraphInput stage_resident_context(
-        const exec::ResidentDraftVerifyInput& input, unsigned count, const TokenSampler*) {
-        if (supports_captured_context()) return stage_captured_context(input, count);
+        const exec::ResidentDraftVerifyInput& input, unsigned count, const TokenSampler*, bool graph_io = false) {
+        if (supports_captured_context()) return stage_captured_context(input, count, graph_io);
         // Width-specific weight images keep the eager projection shape.
         prepare_resident_context(input, count);
         return {nullptr, input.frontier, 0U, input.frontier, input.anchor};
@@ -654,10 +654,10 @@ public:
     // Owners of a joint draft/verify graph stage this metadata alongside
     // the validated request. Advance the draft frontier only on submission.
     [[nodiscard]] exec::DraftGraphInput stage_captured_context(const exec::ResidentDraftVerifyInput& input,
-                                                              unsigned count) {
+                                                              unsigned count, bool graph_io = false) {
         validate_resident_context(input, count);
         if (!supports_captured_context()) throw std::invalid_argument("resident DFlash context capture is unbound");
-        return stage_context(input.frontier, input.anchor);
+        return stage_context(input.frontier, input.anchor, graph_io);
     }
 
     void publish_captured_context(const exec::DraftGraphInput& input) {
@@ -1164,21 +1164,25 @@ private:
             count, K, picks_.data() + first, confidence_.data() + first}, stream_, "DFlash selector path");
     }
 
-    [[nodiscard]] exec::DraftGraphInput stage_context(unsigned anchor, unsigned token) {
+    [[nodiscard]] exec::DraftGraphInput stage_context(unsigned anchor, unsigned token, bool graph_io = false) {
         const auto taps = validated_taps(anchor);
         const auto append = context_append(anchor);
         const auto first = exec::draft_eager_context_end(append.begin, append.end, context_chunk(), c_.block);
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;
 #endif
-        device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+        // A cold refresh writes the same status, so clear before that
+        // refresh. On a warm pass, the tap-widen node can clear it.
+        const bool clear_in_graph = graph_io && first == append.begin;
+        if (!clear_in_graph) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
         refresh(taps, {append.begin, first});
-        return {taps.data(), first, anchor - first, anchor, token};
+        return {taps.data(), first, anchor - first, anchor, token, clear_in_graph};
     }
 
     void project_captured_context(const exec::DraftGraphInput* input) {
         device_ops::transform(std::size_t{c_.block} * c_.tap_width(),
-            device_ops::WidenGraphTaps{input, wide_.data(), c_.tap_width()}, stream_, "widen captured DFlash taps");
+            device_ops::WidenGraphTaps{input, wide_.data(), c_.tap_width(), failure_.data()},
+            stream_, "widen captured DFlash taps");
         project_context_chunk(0U, c_.block, input);
     }
 

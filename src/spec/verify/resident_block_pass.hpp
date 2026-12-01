@@ -60,6 +60,15 @@ struct Pinned {
     T* data;
 };
 
+// Only the CUDA binding opts in to captured host transfers.
+[[nodiscard]] inline bool graph_io_requested() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    return envcfg::flag("STRIX_RESIDENT_PASS_GRAPH_IO", false, EnvFlagMatch::exact);
+#endif
+}
+
 class CompletionEvent {
 public:
     CompletionEvent() {
@@ -154,12 +163,14 @@ public:
     ResidentBlockPass(device::native::Stream stream, unsigned vocabulary, std::size_t stride, unsigned width,
                       bool sampled, bool graph)
         : stream_(stream), stride_(stride), vocabulary_(vocabulary), graph_enabled_(graph),
+          graph_io_(graph && resident_block_detail::graph_io_requested()),
           scores_(stride * width), greedy_(sampled ? nullptr : std::make_unique<core::ResidentGreedy>(width, vocabulary)),
           sampler_(sampled ? std::make_unique<Sampler>(vocabulary, width) : nullptr),
           sampled_batch_(sampled ? 1U : 0U),
           choice_ids_(sampled ? std::size_t{width - 1U} * resident_draft_max_support : 0U),
           choice_probabilities_(choice_ids_.span().size()) {}
 
+    [[nodiscard]] bool captures_io() const noexcept { return graph_io_; }
     [[nodiscard]] exec::StepBlock* target_step() const { return &metadata_.data()->step; }
     [[nodiscard]] std::span<float> logits() const { return scores_.span(); }
 
@@ -208,6 +219,7 @@ public:
                 device::native::check(core::pointwise::elements(history_stride_ * host_history_.size(),
                     resident_block_detail::RebuildHistory{history_->data(), output_.data(), history_stride_, width},
                     stream_), "rebuild resident verify history");
+            if (graph_io_) copy_reply();
         };
         auto& slot = graphs_[width - 1U];
         if (graph_enabled_) {
@@ -222,7 +234,9 @@ public:
                 slot.mode = mode;
                 slot.argmax = argmax;
             }
-            if (slot.graph.try_launch_bound(stream_, width, input, [&] { work(slot.graph.capture_descriptor()); }))
+            const auto upload = graph_io_ ? device::native::StepDescriptorUpload::captured
+                                          : device::native::StepDescriptorUpload::ahead;
+            if (slot.graph.try_launch_bound(stream_, width, input, [&] { work(slot.graph.capture_descriptor()); }, upload))
                 return;
         }
         *eager_staging_.data = input;
@@ -230,18 +244,26 @@ public:
                              device::native::host_to_device, stream_);
         work(eager_input_.data());
         ++eager_passes_;
+        eager_rows_ += width;
     }
 
     void enqueue_reply() {
-        device::native::copy(reply_.data, output_.data(), sizeof(Output), device::native::device_to_host, stream_);
+        if (!graph_io_) copy_reply();
     }
     void wait() { completion_.wait(stream_); }
     [[nodiscard]] const Output& reply() const { return *reply_.data; }
     [[nodiscard]] std::uint64_t eager_passes() const { return eager_passes_; }
-    [[nodiscard]] std::uint64_t graph_launches() const {
-        std::uint64_t launches = 0U;
-        for (const auto& slot : graphs_) launches += slot.graph.submissions().launches;
-        return launches;
+    [[nodiscard]] std::uint64_t eager_rows() const { return eager_rows_; }
+    [[nodiscard]] std::uint64_t graph_launches() const { return graph_submissions().launches; }
+    [[nodiscard]] exec::StepGraphSubmissions graph_submissions() const {
+        exec::StepGraphSubmissions total{};
+        for (const auto& slot : graphs_) {
+            const auto& work = slot.graph.submissions();
+            total.launches += work.launches;
+            total.rows += work.rows;
+            total.nodes += work.nodes;
+        }
+        return total;
     }
     [[nodiscard]] unsigned graph_captures() const {
         unsigned captures = 0U;
@@ -250,6 +272,10 @@ public:
     }
 
 private:
+    void copy_reply() {
+        device::native::copy(reply_.data, output_.data(), sizeof(Output), device::native::device_to_host, stream_);
+    }
+
     void enqueue_greedy(unsigned width) {
         const auto rows = scores_.span().first(std::size_t{width - 1U} * stride_ + vocabulary_);
 #if defined(__HIPCC__)
@@ -280,6 +306,7 @@ private:
     std::size_t stride_;
     unsigned vocabulary_;
     bool graph_enabled_;
+    bool graph_io_;
     device::native::Buffer<float> scores_;
     std::unique_ptr<core::ResidentGreedy> greedy_;
     std::unique_ptr<Sampler> sampler_;
@@ -300,6 +327,7 @@ private:
     std::size_t history_stride_ = 0U;
     std::array<GraphSlot, exec::kResidentDraftVerifyRows> graphs_{};
     std::uint64_t eager_passes_ = 0U;
+    std::uint64_t eager_rows_ = 0U;
 };
 
 // A slot owner binds the target's state and one drafter. Geometry and
@@ -315,7 +343,8 @@ public:
         const auto width = std::bit_floor(std::min(capacity, room));
         if (stops.size() > exec::kStepMaxStops || first >= context || block > context - first ||
             !target.admits_resident_draft_width(first, width)) return {};
-        auto& pass = passes_[sampler != nullptr ? 1U : 0U];
+        const auto mode = sampler ? 1U : 0U;
+        auto& pass = passes_[mode];
         if (!pass)
             pass.emplace(target.resident_draft_stream(), target.scored_vocab(), Target::kLogitPitch, capacity,
                          sampler != nullptr, exec::resident_draft_graph_requested());
@@ -330,7 +359,7 @@ public:
         std::ranges::copy(stops, input.stops.ids);
         session::ResidentVerifyTransaction transaction(input);
         try {
-            const auto taps = draft.stage_resident_context(input, width - 1U, sampler);
+            const auto taps = draft.stage_resident_context(input, width - 1U, sampler, pass->captures_io());
             const auto submit = [&](const auto& forward) {
                 pass->submit({input, taps}, width, block, &draft, target.resident_draft_identity(), sampler,
                     target.resident_verify_flags(),
@@ -345,6 +374,10 @@ public:
             const auto& committed = transaction.commit(reply.keep, reply.stop,
                 [&](unsigned keep) { target.publish_resident_draft(keep); });
             if (sampler) count_decisions(*sampler, committed);
+            auto& counters = committed_[mode];
+            counters.proposed += committed.proposed;
+            counters.accepted += committed.accepted;
+            counters.emitted += committed.keep;
             return committed;
         } catch (...) {
             target.retire_resident_draft();
@@ -357,6 +390,19 @@ public:
         std::fprintf(stderr, "strix-resident-draft/v1 source=%s captures=%u graph_launches=%llu eager_passes=%llu\n",
             source, last_pass_->graph_captures(), static_cast<unsigned long long>(last_pass_->graph_launches()),
             static_cast<unsigned long long>(last_pass_->eager_passes()));
+        for (unsigned mode = 0U; mode < passes_.size(); ++mode) {
+            if (!passes_[mode]) continue;
+            const auto& pass = *passes_[mode];
+            const auto graph = pass.graph_submissions();
+            const auto& counters = committed_[mode];
+            std::fprintf(stderr, "strix-resident-pass-stats/v1 source=%s captures=%u graph_launches=%llu eager_passes=%llu "
+                "mode=%s graph_io=%d graph_nodes=%llu graph_rows=%llu eager_rows=%llu "
+                "proposed=%llu accepted=%llu emitted=%llu\n",
+                source, pass.graph_captures(), static_cast<unsigned long long>(graph.launches),
+                static_cast<unsigned long long>(pass.eager_passes()), mode == 0U ? "greedy" : "sampled", pass.captures_io(),
+                static_cast<unsigned long long>(graph.nodes), static_cast<unsigned long long>(graph.rows),
+                static_cast<unsigned long long>(pass.eager_rows()), counters.proposed, counters.accepted, counters.emitted);
+        }
     }
 
 private:
@@ -371,7 +417,11 @@ private:
         }
     }
 
+    struct Counters {
+        unsigned long long proposed{}, accepted{}, emitted{};
+    };
     std::array<std::optional<ResidentBlockPass>, 2> passes_;
+    std::array<Counters, 2> committed_{};
     const ResidentBlockPass* last_pass_ = nullptr;
     std::uint64_t pass_id_ = 0U;
 };

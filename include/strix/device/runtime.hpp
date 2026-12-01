@@ -162,6 +162,8 @@ inline Status instantiate_step_graph(STRIX_DEVICE_RT(GraphExec_t)* executable, S
 #endif
 }
 
+enum class StepDescriptorUpload { ahead, captured };
+
 template <class Descriptor = session::StepDescriptor>
 class BasicStepGraph {
 public:
@@ -198,6 +200,7 @@ public:
     template <class Work>
     bool try_launch(Stream stream, bool enabled, unsigned rows, bool decode, bool stable_layout,
                     Descriptor input, Work&& work) {
+        bind_upload(StepDescriptorUpload::ahead);
         const auto action = policy_.select(enabled, rows, decode, stable_layout);
         if (action == session::StepReplayAction::eager) {
             invalidate();
@@ -208,8 +211,12 @@ public:
 
     // This owner binds a distinct physical shape to each instance. The same
     // staging and fallback contract applies to descriptors beyond one row.
+    // The serial owner must wait for completion before it updates pinned staging
+    // or the destination of a captured host reply.
     template <class Work>
-    bool try_launch_bound(Stream stream, unsigned rows, Descriptor input, Work&& work) {
+    bool try_launch_bound(Stream stream, unsigned rows, Descriptor input, Work&& work,
+                          StepDescriptorUpload upload = StepDescriptorUpload::ahead) {
+        bind_upload(upload);
         const auto action = policy_.select_bound(rows);
         if (action == session::StepReplayAction::eager) return false;
         if (action == session::StepReplayAction::capture) discard_exec();
@@ -249,13 +256,20 @@ public:
 #endif
 
 private:
+    void bind_upload(StepDescriptorUpload upload) noexcept {
+        if (upload_ == upload) return;
+        invalidate();
+        upload_ = upload;
+    }
+
     template <class Work>
     bool submit(Stream stream, unsigned rows, Descriptor input, session::StepReplayAction action, Work& work) {
         return exec::submit_graph(action == session::StepReplayAction::capture,
             [&] { return try_capture(stream, rows, work); }, [&] {
                 *staging_ = input;
-                return STRIX_DEVICE_RT(MemcpyAsync)(device_, staging_, sizeof(input), host_to_device, stream) ==
-                       STRIX_DEVICE_RT(Success);
+                return upload_ == StepDescriptorUpload::captured ||
+                       STRIX_DEVICE_RT(MemcpyAsync)(device_, staging_, sizeof(input), host_to_device, stream) ==
+                           STRIX_DEVICE_RT(Success);
             }, [&] {
                 check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "launch step graph");
                 submissions_.submitted(nodes_, rows);
@@ -293,7 +307,12 @@ private:
     template <class Work>
     bool try_capture(Stream stream, unsigned rows, Work& work) {
         if (!allocate_descriptor()) return false;
-        const auto graph = record_step_graph(stream, capturing_, work);
+        const auto capture = [&] {
+            if (upload_ == StepDescriptorUpload::captured)
+                copy(device_, staging_, sizeof(*device_), host_to_device, stream);
+            work();
+        };
+        const auto graph = record_step_graph(stream, capturing_, capture);
         if (!graph) return false;
         std::size_t count{};
         const bool instantiated = inspect_raw_step_graph(graph, count) && instantiate(graph, rows);
@@ -316,6 +335,7 @@ private:
     }
 
     session::StepReplayPolicy policy_;
+    StepDescriptorUpload upload_ = StepDescriptorUpload::ahead;
     Descriptor* device_{};
     Descriptor* staging_{};
     STRIX_DEVICE_RT(GraphExec_t) exec_{};

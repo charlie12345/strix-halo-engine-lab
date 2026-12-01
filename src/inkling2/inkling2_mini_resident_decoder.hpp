@@ -1396,6 +1396,7 @@ public:
         program->resident_block = pass.target_step();
         program->resident_submit = &enqueue;
         program->resident_finish = &wait;
+        program->resident_checkpoint = pass.captures_io();
         backend_.set_window_program(&*program);
         struct ClearWindow {
             MiniResidentBackend& backend;

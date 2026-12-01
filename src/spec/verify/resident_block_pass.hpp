@@ -4,6 +4,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/resident_runtime.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
@@ -163,8 +164,8 @@ public:
 
     ResidentBlockPass(device::native::Stream stream, unsigned vocabulary, std::size_t stride, unsigned width,
                       bool sampled, bool graph)
-        : stream_(stream), stride_(stride), vocabulary_(vocabulary), graph_enabled_(graph),
-          graph_io_(graph && resident_block_detail::graph_io_requested()),
+        : stream_(stream), stride_(stride), vocabulary_(vocabulary), graph_enabled_(graph && serve::forward_graphs_enabled()),
+          graph_io_(graph_enabled_ && resident_block_detail::graph_io_requested()),
           scores_(stride * width), greedy_(sampled ? nullptr : std::make_unique<core::ResidentGreedy>(width, vocabulary)),
           sampler_(sampled ? std::make_unique<Sampler>(vocabulary, width) : nullptr),
           sampled_batch_(sampled ? 1U : 0U),
@@ -222,23 +223,12 @@ public:
                     stream_), "rebuild resident verify history");
             if (graph_io_) copy_reply();
         };
-        auto& slot = graphs_[width - 1U];
         if (graph_enabled_) {
-            const auto policy = sampler ? sampler->policy() : TokenSamplingPolicy{};
-            const auto mode = sampler ? sampler->options().acceptance : SampledAcceptance::coupled;
-            const auto argmax = sampler ? sampler->options().argmax_draft_below : 0.0F;
-            if (slot.drafter != drafter || slot.binding != binding || !same_token_transform(slot.policy, policy) || slot.mode != mode || slot.argmax != argmax) {
-                slot.graph.reset();
-                slot.drafter = drafter;
-                slot.binding = binding;
-                slot.policy = policy;
-                slot.mode = mode;
-                slot.argmax = argmax;
-            }
-            const auto upload = graph_io_ ? device::native::StepDescriptorUpload::captured
-                                          : device::native::StepDescriptorUpload::ahead;
-            if (slot.graph.try_launch_bound(stream_, width, input, [&] { work(slot.graph.capture_descriptor()); }, upload))
-                return;
+            const GraphBinding key{drafter, binding, width, draft_block, flags.data(), flags.size(),
+                sampler ? sampler->policy() : TokenSamplingPolicy{},
+                sampler ? sampler->options().acceptance : SampledAcceptance::coupled,
+                sampler ? sampler->options().argmax_draft_below : 0.0F};
+            if (graphs_.try_launch(stream_, key, input, width, work)) return;
         }
         *eager_staging_.data = input;
         device::native::copy(eager_input_.data(), eager_staging_.data, sizeof(input),
@@ -256,21 +246,8 @@ public:
     [[nodiscard]] std::uint64_t eager_passes() const { return eager_passes_; }
     [[nodiscard]] std::uint64_t eager_rows() const { return eager_rows_; }
     [[nodiscard]] std::uint64_t graph_launches() const { return graph_submissions().launches; }
-    [[nodiscard]] exec::StepGraphSubmissions graph_submissions() const {
-        exec::StepGraphSubmissions total{};
-        for (const auto& slot : graphs_) {
-            const auto& work = slot.graph.submissions();
-            total.launches += work.launches;
-            total.rows += work.rows;
-            total.nodes += work.nodes;
-        }
-        return total;
-    }
-    [[nodiscard]] unsigned graph_captures() const {
-        unsigned captures = 0U;
-        for (const auto& slot : graphs_) captures += slot.graph.instantiations();
-        return captures;
-    }
+    [[nodiscard]] const exec::StepGraphSubmissions& graph_submissions() const { return graphs_.submissions(); }
+    [[nodiscard]] unsigned graph_captures() const { return graphs_.instantiations(); }
 
 private:
     void copy_reply() {
@@ -294,13 +271,23 @@ private:
 #endif
     }
 
-    struct GraphSlot {
-        device::native::BasicStepGraph<Input> graph;
-        const void* drafter = nullptr;
-        std::uint64_t binding = 0U;
-        TokenSamplingPolicy policy{};
-        SampledAcceptance mode = SampledAcceptance::coupled;
-        float argmax = 0.0F;
+    struct GraphBinding {
+        const void* drafter;
+        std::uint64_t binding;
+        unsigned width;
+        unsigned draft_block;
+        const unsigned* flags;
+        std::size_t flag_count;
+        TokenSamplingPolicy policy;
+        SampledAcceptance mode;
+        float argmax;
+
+        bool operator==(const GraphBinding& other) const {
+            return drafter == other.drafter && binding == other.binding &&
+                width == other.width && draft_block == other.draft_block &&
+                flags == other.flags && flag_count == other.flag_count &&
+                same_token_transform(policy, other.policy) && mode == other.mode && argmax == other.argmax;
+        }
     };
 
     device::native::Stream stream_;
@@ -326,7 +313,7 @@ private:
     std::unique_ptr<device::native::Buffer<HistoryStream>> history_;
     std::vector<HistoryStream> host_history_;
     std::size_t history_stride_ = 0U;
-    std::array<GraphSlot, exec::kResidentDraftVerifyRows> graphs_{};
+    serve::DescriptorForwardGraphs<Input, GraphBinding, exec::kResidentDraftVerifyRows> graphs_;
     std::uint64_t eager_passes_ = 0U;
     std::uint64_t eager_rows_ = 0U;
 };

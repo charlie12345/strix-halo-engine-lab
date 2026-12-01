@@ -6,12 +6,13 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
-#include "strix/exec/descriptor.hpp"
+#include "strix/exec/step_lanes.hpp"
 #endif
 
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 namespace strix::core {
 
@@ -49,18 +50,21 @@ static __global__ void bf16_embedding_device_rows_kernel(const std::uint16_t* ta
     for (unsigned c = 0; c < Streams; ++c) out[(static_cast<std::size_t>(r) * Streams + c) * Width + d] = value;
 }
 
-template <unsigned Width>
-static __global__ void bf16_embedding_step_kernel(const std::uint16_t* table, const exec::StepBlock* input, float* out) {
+template <unsigned Width, class Input>
+static __global__ void bf16_embedding_step_kernel(const std::uint16_t* table, const Input* input, float* out) {
     const unsigned row = blockIdx.y, column = blockIdx.x * 256U + threadIdx.x;
     if (column >= Width) return;
-    const auto token = input->row[row].token;  // host-admitted, including the valid token of any padded row
+    const auto token = [&] {
+        if constexpr (std::is_same_v<Input, exec::StepBlock>) return input->row[row].token;
+        else return input[row].token;
+    }();
     out[std::size_t{row} * Width + column] = numeric::bf16_bits::bf16_to_float(table[std::size_t{token} * Width + column]);
 }
 
-template <unsigned Width>
-hipError_t enqueue_hip_bf16_embedding_step(const std::uint16_t* table, const exec::StepBlock* input,
+template <unsigned Width, class Input>
+hipError_t enqueue_hip_bf16_embedding_step(const std::uint16_t* table, const Input* input,
                                           float* output, unsigned rows, hipStream_t stream) {
-    bf16_embedding_step_kernel<Width><<<dim3((Width + 255U) / 256U, rows), dim3(256U), 0, stream>>>(table, input, output);
+    bf16_embedding_step_kernel<Width, Input><<<dim3((Width + 255U) / 256U, rows), dim3(256U), 0, stream>>>(table, input, output);
     return hipGetLastError();
 }
 #endif

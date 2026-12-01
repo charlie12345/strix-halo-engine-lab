@@ -50,7 +50,7 @@ struct StreamGraphPrograms {
 };
 
 // One serial owner per program family and stream. A runtime records work with capture(),
-// instantiates and inspects the candidate, uploads into stable storage, then launches it.
+// instantiates and inspects the candidate, publishes new input, then launches it.
 // The serial owner retires staging reads before submitting again. Only a pre-launch decline
 // may fall back to eager work; an uncertain submission is never retried here.
 template <class Binding = IndirectGraphBinding, class ReplayPolicy = WidthReplayPolicy>
@@ -155,7 +155,7 @@ private:
             policy_.captured(key);
             return true;
         }, [&] {
-            runtime.upload(stream, block);
+            runtime.publish(stream, block);
             return true;
         }, [&] { runtime.launch(stream, at); }, [&] {
             runtime.discard(at);

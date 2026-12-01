@@ -317,6 +317,27 @@ void window_step() {
     CHECK(throws([&] { (void)ex::make_cohort_window_step(windows, ids, 8U, 4U, 64U); }));
 }
 
+void wide_mixed_graph_rows() {
+    const std::array windows{ex::CohortWindow{5U, 101U, 257U, true}, ex::CohortWindow{1U, 20U, 7U, false}};
+    constexpr unsigned active_rows = 264U;
+    std::array<std::uint32_t, active_rows> tokens{};
+    for (unsigned row = 0U; row < tokens.size(); ++row) tokens[row] = row + 11U;
+    std::array<ex::CohortTableRow, ex::kCohortTableMaxRows> rows{};
+    const auto submission = ex::fill_cohort_window_table(rows, windows, tokens, 6U, 512U);
+    CHECK(submission.header.width == 512U && submission.header.active_rows == active_rows && submission.header.windows == 2U);
+    CHECK(rows[256].position == 357U && rows[256].slot == 5U && rows[256].window_row == 256U);
+    CHECK(rows[257].window == 1U && rows[257].window_row == 0U);
+    CHECK(rows[263].token == tokens[263] && rows[263].position == 26U && rows[263].slot == 1U);
+    const auto view = ex::cohort_table_lane_view(rows.data(), nullptr, 6U, submission.header.width);
+    CHECK(st::lane_window_rows(view, 0U) == 257U && st::lane_window_rows(view, 257U) == 7U);
+    CHECK((rows[256].flags & ex::step_tape) != 0U && (rows[257].flags & ex::step_tape) == 0U);
+    for (unsigned row = active_rows; row < rows.size(); ++row)
+        CHECK(rows[row].flags == 0U && !st::lane_writes(view, row));
+    const auto before = rows;
+    CHECK(throws([&] { (void)ex::fill_cohort_window_table(rows, windows, tokens, 6U, 128U); }));
+    CHECK(std::memcmp(before.data(), rows.data(), sizeof(rows)) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -327,6 +348,7 @@ int main() {
     wide_table();
     wide_decode_table();
     window_step();
+    wide_mixed_graph_rows();
     if (failures != 0) {
         std::fprintf(stderr, "step-lanes-tests: %d failure(s)\n", failures);
         return 1;

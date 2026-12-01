@@ -202,6 +202,9 @@ public:
           explicit_packed_cohort_(explicit_packed_cohort),
           calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only),
           greedy_(std::max(decode_rows_, mixed_verify_rows_), kOutputVocabulary) {
+        const bool cohort_graphs = step_graphs || (MiniResidentBackend::kBackendHip && decode_rows_ > 1U);
+        backend_.set_cohort_step_graphs(serve::forward_graphs_enabled() && replayable_kv() && cold_layers == 0U &&
+                                        cohort_graphs);
         if (tensor_formats.attention()) backend_.bind_tensor_weights(*tensor_weights_);
 #if defined(__HIPCC__)
         // EXACT screened greedy head (core/hip_screened_head.hpp) over the BF16 head: same token and status as the
@@ -233,26 +236,28 @@ public:
     }
 
     ~MiniResidentDecoder() {
-#if defined(__HIPCC__)
         if (envcfg::flag("STRIX_DECODE_GRAPH_STATS", false)) {
             const auto report = [](const char* route, const auto& graph) {
                 const auto& work = graph.submissions();
-                std::fprintf(stderr, "strix-decode-graph/v1 model=inkling2-mini route=%s enabled=%d "
+                std::fprintf(stderr, "strix-decode-graph/v1 model=inkling2-mini route=%s enabled=1 "
                              "captures=%u host_graph_launches=%llu graph_nodes=%llu graph_rows=%llu "
                              "host_graph_launches_per_graph_row=%.6f\n",
-                             route, 1, graph.instantiations(), static_cast<unsigned long long>(work.launches),
+                             route, graph.instantiations(), static_cast<unsigned long long>(work.launches),
                              static_cast<unsigned long long>(work.nodes), static_cast<unsigned long long>(work.rows),
                              work.rows ? static_cast<double>(work.launches) / static_cast<double>(work.rows) : 0.0);
             };
             if (backend_.step_graphs()) {
                 report("plain", backend_.step_graph());
                 report("verify", backend_.window_graphs());
+            }
+            if (backend_.cohort_step_graphs() && cohort_policy_.enabled) {
                 report("cohort", backend_.cohort_graphs());
-            } else {
+                if (const auto* programs = backend_.wide_cohort_programs()) report("cohort-wide", *programs);
+                if (const auto* programs = backend_.mixed_programs()) report("mixed", *programs);
+            } else if (!backend_.step_graphs()) {
                 std::fprintf(stderr, "strix-decode-graph/v1 model=inkling2-mini enabled=0\n");
             }
         }
-#endif
         backend_.abandon_capture();
         backend_.invalidate_width_graphs();
         // The run's witness of the lever's screened route (0: no greedy pick ran screened).
@@ -1264,7 +1269,7 @@ public:
                 for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
             }, [&](auto& work) {
 #if defined(__HIPCC__)
-                submit_hip_cohort(slots, ids, groups_, kind, rows, work);
+                submit_hip_cohort(slots, ids, groups_, kind, rows, rows, [&](unsigned) { work(); });
 #else
                 work();
 #endif
@@ -1330,6 +1335,7 @@ public:
                                                  backend_.lowbit_applies(MiniAppendKind::decode, rows), rows, lanes,
                                                  screen_ ? screen_->max_lanes() : 0U);
             MiniResidentForward forward(backend_, workspace());
+            auto physical_rows = rows;
             const auto pass = [&] {
                 forward.append_batch(groups, rows,
                                      embeddings, hidden, [&] {
@@ -1346,12 +1352,25 @@ public:
                 }, [&] {
                     for (unsigned row = 0; row < rows; ++row) (void)checked_token(greedy_, row);
                 }, [&](auto& work) {
-                    submit_hip_cohort(slots.subspan(first, rows), pass_ids, groups, kind, lanes, work);
+                    const auto capacity = backend_.packed_decode() ? std::min(decode_rows_, kCohortPassRows) : rows;
+                    physical_rows = submit_hip_cohort(slots.subspan(first, rows), pass_ids, groups, kind, lanes,
+                                                      capacity, [&](unsigned width) {
+                        if (width == rows) {
+                            work();
+                            return;
+                        }
+                        padded_groups_.assign(groups.begin(), groups.end());
+                        padded_groups_.resize(width, groups.front());
+                        const auto elements = std::size_t{width} * kHiddenWidth;
+                        const auto padded_embeddings = embeddings_.span().first(elements);
+                        forward.run_batch(padded_groups_, width, padded_embeddings, hidden_.span().first(elements),
+                            [&] { embed(pass_ids, padded_embeddings, width, kind, lanes); });
+                    });
                 });
             };
             pass();
-            decode_slot_work_.physical_rows += rows;
-            decode_slot_work_.max_pass_rows = std::max(decode_slot_work_.max_pass_rows, rows);
+            decode_slot_work_.physical_rows += physical_rows;
+            decode_slot_work_.max_pass_rows = std::max(decode_slot_work_.max_pass_rows, physical_rows);
             ++decode_slot_work_.passes;
             for (unsigned row = 0; row < rows; ++row) picks[row] = greedy_.token(row);
         }, [&] {
@@ -1818,42 +1837,72 @@ private:
                                                        slot_capacity_, width);
         return {view,
                 {reinterpret_cast<std::uintptr_t>(key_lane_base(planes)), reinterpret_cast<std::uintptr_t>(planes.values.data()),
-                 reinterpret_cast<std::uintptr_t>(owner.history().data())}};
+                 reinterpret_cast<std::uintptr_t>(owner.history().data())}, {}, table};
     }
 
 #if defined(__HIPCC__)
     template <class Work>
-    void submit_hip_cohort(std::span<const unsigned> slots, std::span<const unsigned> ids,
-                           std::span<const MiniResidentAppendGroup> groups, MiniAppendKind kind, unsigned cohort_width,
-                           Work& work) {
+    unsigned submit_hip_cohort(std::span<const unsigned> slots, std::span<const unsigned> ids,
+                               std::span<const MiniResidentAppendGroup> groups, MiniAppendKind kind,
+                               unsigned cohort_width, unsigned capacity, Work&& work) {
         const auto rows = static_cast<unsigned>(slots.size());
-        if (!mini_served_pass_lanes(hip_eager_lanes_, rows, backend_.admits_eager_lanes())) {
-            work();
+        const bool stable = hip_eager_lanes_ && rows > 1U && backend_.admits_eager_lanes();
+        if (!stable) {
+            work(rows);
             ++decode_slot_work_.eager;
-            return;
+            return rows;
         }
+
         cohort_lanes_.clear();
         for (unsigned row = 0; row < rows; ++row)
             cohort_lanes_.push_back({slots[row], groups[row].state->committed(), ids[row]});
-        const auto block = exec::make_cohort_step(cohort_lanes_, rows, static_cast<std::uint32_t>(slots_.size()),
-                                                  cohort_context_);
-        const auto make_lanes = [&] { return cohort_lanes(slots.front(), rows); };
-        backend_.prepare_route(rows, kind, cohort_width);
-        // A pass's physical width and the enclosing cohort width both enter route selection.
-        // The head and its output offsets are bound after this graph.
-        const exec::CohortProgramKey key{.width = rows, .step = exec::CohortStepClass::decode,
-            .layout = cohort_width, .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
-        const auto captures = backend_.cohort_graphs().instantiations();
-        if (!backend_.try_cohort_graph(hip_cohort_graphs_, block, make_lanes, work, key)) {
-            backend_.run_eager_lanes(block, make_lanes(), work);
+        const auto slot_count = static_cast<std::uint32_t>(slots_.size());
+        auto width = cohort_policy_.decode_width(rows, capacity);
+        if (kind == MiniAppendKind::verify && width > kMaxVerifyRows) width = rows;
+        bool ran = false;
+        if (width != 0U && backend_.cohort_step_graphs()) {
+            backend_.prepare_route(width, kind, cohort_width);
+            const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
+                .layout = static_cast<std::uint64_t>(kind), .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
+            const auto launch = [&](auto& graphs, const auto& input) {
+                const auto before = graphs.instantiations();
+                const auto program = [&] { work(width); };
+                const auto bind = [&] {
+                    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input)>, exec::CohortTableSubmission>)
+                        return cohort_lanes(slots.front(), width, graphs.block());
+                    else
+                        return cohort_lanes(slots.front(), width);
+                };
+                ran = backend_.try_bound_cohort_graph(graphs, true, input, bind, program, key);
+                if (ran) {
+                    if (graphs.instantiations() != before) ++decode_slot_work_.captures;
+                    else ++decode_slot_work_.replays;
+                }
+            };
+            if (width > exec::kStepMaxRows) {
+                cohort_table_.resize(width);
+                const auto input = exec::fill_cohort_decode_table(cohort_table_, cohort_lanes_, slot_count,
+                                                                 cohort_context_);
+                auto& graphs = backend_.wide_cohort_graphs(decode_rows_);
+                launch(graphs, input);
+            } else {
+                const auto input = exec::make_cohort_step(cohort_lanes_, width, slot_count, cohort_context_);
+                launch(backend_.decode_cohort_graphs(), input);
+            }
+        }
+        if (!ran) {
+            const auto eager = [&] { work(rows); };
+            if (rows <= exec::kStepMaxRows) {
+                const auto input = exec::make_cohort_step(cohort_lanes_, rows, slot_count, cohort_context_);
+                backend_.run_eager_lanes(input, cohort_lanes(slots.front(), rows), eager);
+            } else {
+                eager();
+            }
             ++decode_slot_work_.eager;
-        } else if (backend_.cohort_graphs().instantiations() != captures) {
-            ++decode_slot_work_.captures;
-        } else {
-            ++decode_slot_work_.replays;
         }
         if ((served_cli_route_ || explicit_packed_cohort_) && served_lane_passes_++ == 0U)
             std::cerr << "Inkling HIP served cohort lanes rows=" << rows << '\n';
+        return ran ? width : rows;
     }
 #endif
 
@@ -2144,7 +2193,10 @@ private:
         const auto* step = backend_.capture_descriptor();
         backend_.start_chunk(rows, kind, decode_cohort_width);
 #if defined(__HIPCC__)
-        if (backend_.window_capturing() || backend_.cohort_graphs().capturing()) {
+        if (const auto* row_table = backend_.captured_cohort_table()) {
+            backend_.check(core::enqueue_hip_bf16_embedding_step<kHiddenWidth>(table.data(), row_table, output.data(),
+                                                                              rows, stream_.get()));
+        } else if (backend_.window_capturing() || backend_.cohort_capturing()) {
             auto* block = backend_.window_capturing() ? backend_.window_block() : backend_.cohort_block();
             backend_.check(core::enqueue_hip_bf16_embedding_step<kHiddenWidth>(table.data(), block, output.data(),
                                                                               rows, stream_.get()));
@@ -3107,22 +3159,12 @@ private:
             weights_.compact_head_bound() && backend_.lowbit_chunk());
 #endif
         MiniResidentForward forward(backend_, workspace());
-#if !defined(__HIPCC__)
-        // Mixed program (mixed_kernel): the pass replays the captured cohort program of its row width with the lanes'
-        // windows in the step block (exec::make_cohort_window_step): the lane kernels attend and convolve each window
-        // causally (state::lane_continues_window) and a staged window records its convolution tape on the device, so a
-        // partial commit stays copies. Declined (or off): the eager packed forward below.
-        const auto width = mixed_program_width(lanes, rows);
-        if (width != 0U) backend_.prepare_route(width, kind_of_rows(width));
-        bool graphed = false, captured = false;
-#else
-        constexpr unsigned width = 0U;
-        constexpr bool graphed = false;
-#endif
+        const auto width = mixed_program_width(lanes, rows, kind);
+        auto* graphs = width == 0U ? nullptr : &backend_.mixed_graphs(mixed_verify_rows_);
+        const auto captures_before = graphs ? graphs->instantiations() : 0U;
+        bool graphed = false;
         MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
-#if !defined(__HIPCC__)
-            if (width != 0U) std::tie(graphed, captured) = mixed_program(lanes, width, forward);
-#endif
+            if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs);
             if (!graphed) {
                 forward.run_batch(groups_, rows, embeddings, hidden, [&] {
                     embed(pass_ids_, embeddings, rows, kind, rows);
@@ -3176,101 +3218,77 @@ private:
         ++mixed_slot_work_.passes;
         if (!graphed) ++mixed_slot_work_.eager;
         ++mixed_passes_;
-#if !defined(__HIPCC__)
-        if (graphed)
-            mixed_slot_work_.h2d_bytes += width > exec::kStepMaxRows
-                ? std::size_t{width} * sizeof(exec::CohortTableRow) : sizeof(exec::StepBlock);
+        if (graphed) mixed_slot_work_.h2d_bytes += std::size_t{width} * sizeof(exec::CohortTableRow);
         mixed_slot_work_.d2h_bytes += std::size_t{rows} * sizeof(std::uint32_t);
-        if (captured) ++mixed_slot_work_.captures;
+        if (graphs && graphs->instantiations() != captures_before) ++mixed_slot_work_.captures;
         else if (graphed) ++mixed_slot_work_.replays;
         if (graphed && mixed_graphed_++ == 0U)
-            std::fprintf(stderr, "Inkling CUDA mixed program width=%u rows=%u lanes=%zu\n", width, rows, lanes.size());
-#endif
+            std::fprintf(stderr, "Inkling %s mixed program width=%u rows=%u lanes=%zu\n",
+                         MiniResidentBackend::kBackendHip ? "HIP" : "CUDA", width, rows, lanes.size());
     }
+
+    [[nodiscard]] std::uint32_t mixed_program_width(std::span<const ::strix::session::SlotRows> lanes, unsigned rows,
+                                                    [[maybe_unused]] MiniAppendKind kind) const {
+        if (!mixed_graphs_enabled_ || !backend_.cohort_step_graphs() ||
+            lanes.size() < 2U || slot_directory_.span().empty() || eager_kv()) return 0U;
+        const auto width = cohort_policy_.decode_width(rows, mixed_verify_rows_);
 #if !defined(__HIPCC__)
-    static MiniAppendKind kind_of_rows(unsigned count) {
-        return count <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
+        if (width > kMaxVerifyRows && kind == MiniAppendKind::verify) return rows;
+#endif
+        return width;
     }
-    // STRIX_INKLING_MIXED_PROGRAM=1 (opt-in, default off): the mixed pass replays one cohort program per width; off, it
-    // keeps the eager packed forward (byte-identical to the incumbent pass).
-    static bool mixed_program_enabled() {
-        static const bool on = serve::mixed_program_enabled();
-        return on;
-    }
-    // The program width of a mixed pass, 0 = eager: two or more lanes (one lane is the window program's), the rows of a
-    // step block, programs on and the slot directory published.
-    [[nodiscard]] std::uint32_t mixed_program_width(std::span<const ::strix::session::SlotRows> lanes, unsigned rows) const {
-        if (!mixed_program_enabled() || !cohort_policy_.enabled || lanes.size() < 2U ||
-            slot_directory_.span().empty())
-            return 0U;
-        if (mixed_verify_rows_ > exec::kStepMaxRows)
-            return cohort_policy_.decode_width(rows, mixed_verify_rows_);
-        return cohort_policy_.width(rows, decode_rows_);
-    }
-    // Replays (or captures) the mixed program of `width` over groups_ (the staged lanes); false = not replayed, run eager.
+
     template <class Forward>
-    std::pair<bool, bool> mixed_program(std::span<const ::strix::session::SlotRows> lanes, std::uint32_t width,
-                                       Forward& forward) {
+    bool mixed_program(std::span<const ::strix::session::SlotRows> lanes, std::uint32_t width, MiniAppendKind kind,
+                       Forward& forward, exec::CohortTableGraphs& graphs) {
         mixed_windows_.clear();
         std::size_t taped = lanes.size();
-        bool refresh_directory = false;
+        bool republish = false;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             const auto& state = *groups_[i].state;
-            // The directory must name the tape this lane records into (tapes are rebound when slots are added).
-            const auto* tape = state.convolution_tape_data();
+            const bool tape = state.taping_rows() != 0U;
             const auto& entry = slot_directory_host_.at(std::size_t{kMiniLaneTape} * slot_capacity_ + lanes[i].slot);
-            const bool records = state.taping_rows() != 0U;
-            if (records) {
-                refresh_directory |= !tape || entry.base != reinterpret_cast<std::uint64_t>(tape);
-                taped = std::min(taped, i);
-            }
-            mixed_windows_.push_back({lanes[i].slot, state.committed(), lanes[i].rows, records});
+            if (tape && entry.base != reinterpret_cast<std::uintptr_t>(state.convolution_tape_data())) republish = true;
+            mixed_windows_.push_back({lanes[i].slot, state.committed(), lanes[i].rows, tape});
+            if (tape) taped = std::min(taped, i);
         }
-        if (refresh_directory) publish_slot_directory();
+        if (republish) publish_slot_directory();
+        cohort_table_.resize(width);
+        const auto table = exec::fill_cohort_window_table(cohort_table_, mixed_windows_, pass_ids_,
+            static_cast<std::uint32_t>(slots_.size()), cohort_context_);
         const auto program_rows = std::size_t{width} * kHiddenWidth;
+        backend_.prepare_route(width, kind);
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
-            .epilogue = exec::CohortEpilogue::scores, .layout = static_cast<std::uint64_t>(taped < lanes.size()),
+            .epilogue = exec::CohortEpilogue::scores,
+            .layout = static_cast<std::uint64_t>(kind) * 2U + unsigned{taped < lanes.size()},
             .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
-        const auto launch = [&](auto& graphs, const auto& input, const exec::StepBlock* step,
-                                const exec::CohortTableRow* table) {
-            const auto program = [&] {
-                padded_groups_.assign(groups_.begin(), groups_.end());
-                for (auto rows = static_cast<std::uint32_t>(pass_ids_.size()); rows < width; ++rows)
-                    padded_groups_.push_back({groups_.front().state, {groups_.front().chunk.first_position, 1U}});
-                forward.run_batch(padded_groups_, width, embeddings_.span().first(program_rows),
-                                  hidden_.span().first(program_rows), [&] {
-                    embed_lanes(embeddings_.span().first(program_rows), width, kind_of_rows(width), step, table);
-                });
-            };
-            const auto captures = graphs.instantiations();
-            const bool had_failed = graphs.policy().failed(width);
-            const bool ran = backend_.try_bound_cohort_graph(graphs, true, input, [&] {
-                auto lanes_view = cohort_lanes(lanes.front().slot, width, table, step);
-                if (taped < lanes.size()) {
-                    lanes_view.tape_group = taped;
-                    lanes_view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
-                }
-                return lanes_view;
-            }, program, key);
-            const bool declined = !ran && !had_failed && graphs.policy().failed(width);
-            if (declined)
-                std::fprintf(stderr, "Inkling CUDA mixed program width=%u capture=failed fallback=eager\n", width);
-            return std::pair{ran, declined || captures != graphs.instantiations()};
+        const auto program = [&] {
+            padded_groups_.assign(groups_.begin(), groups_.end());
+            for (auto rows = static_cast<std::uint32_t>(pass_ids_.size()); rows < width; ++rows)
+                padded_groups_.push_back({groups_.front().state, {groups_.front().chunk.first_position, 1U}});
+            auto embeddings = embeddings_.span().first(program_rows);
+            forward.run_batch(padded_groups_, width, embeddings, hidden_.span().first(program_rows), [&] {
+#if defined(__HIPCC__)
+                embed(pass_ids_, embeddings, width, kind);
+#else
+                embed_lanes(embeddings, width, kind, nullptr, graphs.block());
+#endif
+            });
         };
-        const auto slots = static_cast<std::uint32_t>(slots_.size());
-        if (width > exec::kStepMaxRows) {
-            cohort_table_.resize(width);
-            const auto table = exec::fill_cohort_window_table(cohort_table_, mixed_windows_, pass_ids_, slots,
-                                                              cohort_context_);
-            auto& graphs = backend_.wide_mixed_graphs(mixed_verify_rows_);
-            return launch(graphs, table, nullptr, graphs.block());
-        }
-        const auto block = exec::make_cohort_window_step(mixed_windows_, pass_ids_, width, slots, cohort_context_);
-        auto& graphs = backend_.mixed_graphs();
-        return launch(graphs, block, graphs.block(), nullptr);
+        const auto bind = [&] {
+            auto view = cohort_lanes(lanes.front().slot, width, graphs.block());
+            if (taped < lanes.size()) {
+                view.tape_group = taped;
+                view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
+            }
+            return view;
+        };
+        return backend_.try_bound_cohort_graph(graphs, true, table, bind, program, key);
     }
+
     std::vector<exec::CohortWindow> mixed_windows_;
     std::uint64_t mixed_graphed_ = 0;
+#if !defined(__HIPCC__)
     // STRIX_INKLING_MIXED_SCREENED_HEAD=0: the mixed pass keeps one full head per row (A/B switch).
     static bool mixed_screened_head_enabled() {
         static const bool on = envcfg::flag("STRIX_INKLING_MIXED_SCREENED_HEAD", true);
@@ -3314,7 +3332,6 @@ private:
     // Cohort lane mode (EXACT: each lane keeps its one-row step bits), on by default for the served passes and the
     // incumbent cohort body; STRIX_INKLING_HIP_LANES=0 keeps one launch per lane for those stages.
     const bool hip_eager_lanes_{strix::envcfg::flag("STRIX_INKLING_HIP_LANES", true)};
-    const bool hip_cohort_graphs_{strix::envcfg::flag("STRIX_COHORT_GRAPHS", true)};
     mini_gpu::Buffer<state::SlotEntry> slot_directory_{(hip_eager_lanes_ || backend_.step_graphs() || resident_draft_window_) ?
         std::size_t{kMiniLaneStates} * slot_capacity_ : 0U};
 #else
@@ -3322,14 +3339,15 @@ private:
 #endif
     std::vector<exec::CohortLane> cohort_lanes_;
     serve::CohortVerifyWork decode_slot_work_{};
+    exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs(backend_.packed_decode())};
+    const bool mixed_graphs_enabled_{serve::mixed_forward_graphs_enabled(backend_.packed_decode())};
+    std::vector<exec::CohortTableRow> cohort_table_;
+    std::vector<MiniResidentAppendGroup> padded_groups_;
 #if !defined(__HIPCC__)
     mini_gpu::Buffer<float> split_scores_{slot_capacity_ > decode_rows_ ? std::size_t{slot_capacity_} * kLogitPitch : 0U};
     unsigned split_score_rows_ = 0U;
-    exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs()};
     mini_gpu::Buffer<std::uint32_t> lane_ids_{std::max({exec::kStepMaxRows, decode_rows_, mixed_verify_rows_})};
-    std::vector<exec::CohortTableRow> cohort_table_;
     mini_gpu::Buffer<std::uint32_t> lane_anchor_{1U};
-    std::vector<MiniResidentAppendGroup> padded_groups_;
     std::bitset<exec::kCohortTableMaxRows> reported_cohort_replays_;
     std::bitset<exec::kCohortTableMaxRows> reported_padded_cohort_replays_;
     std::uint64_t full_cohort_replays_ = 0;

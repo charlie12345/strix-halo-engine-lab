@@ -4,12 +4,13 @@
 // EXACT schedule change: a program replays the eager lane stages with the same bits per lane, so it is on by
 // default wherever an engine binds it; the switches only choose the schedule.
 //   STRIX_COHORT_GRAPHS=0            every multi-request step runs eagerly (the incumbent launch sequence)
-//   STRIX_COHORT_WIDTHS=exact        one program per request count (default; no padded rows)
+//   STRIX_COHORT_WIDTHS=exact        one program per request count
 //   STRIX_COHORT_WIDTHS=classes      padded width classes, up to 512 for table-backed decode
 //   STRIX_COHORT_GRAPH_OUTPUT=1      capture the output of unpadded programs where the binding supports it
 
 #include "strix/env_flags.hpp"
 #include "strix/exec/step_lanes.hpp"
+#include "strix/serve/forward_graphs.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -41,13 +42,12 @@ struct CohortProgramPolicy {
     bool capture_output = false;
 
     [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
-        return enabled ? cohort_program_width(lanes, capacity, widths) : 0U;
+        return enabled ? serve::forward_graph_width(lanes, std::min(capacity, kStepMaxRows),
+                                                    widths == CohortWidths::classes) : 0U;
     }
 
     [[nodiscard]] std::uint32_t decode_width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
-        if (!enabled) return 0U;
-        if (lanes <= kStepMaxRows || capacity <= kStepMaxRows) return width(lanes, capacity);
-        return cohort_table_width(lanes, capacity, widths);
+        return enabled ? serve::forward_graph_width(lanes, capacity, widths == CohortWidths::classes) : 0U;
     }
 };
 
@@ -56,12 +56,13 @@ struct CohortProgramPolicy {
 }
 
 // Read once by the owner at construction (server-level setting; a change needs a restart).
-[[nodiscard]] inline CohortProgramPolicy resolve_cohort_programs() {
+[[nodiscard]] inline CohortProgramPolicy resolve_cohort_programs(bool padding_admitted = false) {
     CohortProgramPolicy policy;
-    policy.enabled = envcfg::flag("STRIX_COHORT_GRAPHS", true);
-    policy.widths = envcfg::choice("STRIX_COHORT_WIDTHS", {"exact", "classes"}, 0) == 1 ? CohortWidths::classes
-                                                                                       : CohortWidths::exact;
+    policy.enabled = serve::forward_graphs_enabled() && envcfg::flag("STRIX_COHORT_GRAPHS", true);
     policy.capture_output = envcfg::flag("STRIX_COHORT_GRAPH_OUTPUT", false);
+    const int default_widths = padding_admitted && !policy.capture_output ? 1 : 0;
+    policy.widths = envcfg::choice("STRIX_COHORT_WIDTHS", {"exact", "classes"}, default_widths) == 1
+        ? CohortWidths::classes : CohortWidths::exact;
     return policy;
 }
 

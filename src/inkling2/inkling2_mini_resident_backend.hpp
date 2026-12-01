@@ -66,6 +66,7 @@ struct MiniCohortLanes {
     // A taped group supplies the visit offset, which is the same in every slot.
     std::uintptr_t tape_base = 0U;
     std::size_t tape_group = 0U;
+    const exec::CohortTableRow* table = nullptr;
 
     // The tape plane of one stream of a visit: from the first group whose tape is bound; none when no group tapes.
     template <class Groups>
@@ -268,7 +269,7 @@ public:
 
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
-          lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs), cold_load_(std::move(cold_load)),
+          lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs && serve::forward_graphs_enabled()), cold_load_(std::move(cold_load)),
           tiles_(moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
@@ -670,21 +671,15 @@ public:
         graph_.reset();
         cohort_graphs_.reset();
         window_graphs_.reset();
-#if !defined(__HIPCC__)
-        mixed_graphs_.reset();
         if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
-        if (wide_mixed_graphs_) wide_mixed_graphs_->reset();
-#endif
+        if (mixed_graphs_) mixed_graphs_->reset();
     }
 
     void invalidate_width_graphs() noexcept {
         cohort_graphs_.invalidate();
         window_graphs_.invalidate();
-#if !defined(__HIPCC__)
-        mixed_graphs_.invalidate();
         if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
-        if (wide_mixed_graphs_) wide_mixed_graphs_->invalidate();
-#endif
+        if (mixed_graphs_) mixed_graphs_->invalidate();
     }
 
     void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); }
@@ -692,7 +687,16 @@ public:
     [[nodiscard]] bool step_replayed() const noexcept { return step_replayed_; }
 
     [[nodiscard]] exec::StepBlock* cohort_block() { return cohort_graphs_.block(); }
+    void set_cohort_step_graphs(bool enabled) noexcept { cohort_step_graphs_ = enabled; }
+    [[nodiscard]] bool cohort_step_graphs() const noexcept { return cohort_step_graphs_; }
     [[nodiscard]] bool cohort_lanes_active() const noexcept { return cohort_lanes_.has_value(); }
+    [[nodiscard]] bool cohort_capturing() const noexcept {
+        return cohort_graphs_.capturing() || (wide_cohort_graphs_ && wide_cohort_graphs_->capturing()) ||
+               (mixed_graphs_ && mixed_graphs_->capturing());
+    }
+    [[nodiscard]] const exec::CohortTableRow* captured_cohort_table() const noexcept {
+        return cohort_lanes_ ? cohort_lanes_->table : nullptr;
+    }
 
 #if defined(__HIPCC__)
     [[nodiscard]] bool admits_eager_lanes() const { return host_taps_off(); }
@@ -723,7 +727,7 @@ public:
     template <class Graphs, class Submission, class MakeLanes, class Work>
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
                                 Work& work, const exec::CohortProgramKey& key) {
-        return graphs.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
+        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, host_taps_off(), block,
             [&] {
                 struct Leave {
                     std::optional<MiniCohortLanes>& active;
@@ -735,13 +739,6 @@ public:
             }, key);
     }
 
-    template <class MakeLanes, class Work>
-    bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
-                          const exec::CohortProgramKey& key) {
-        return try_bound_cohort_graph(cohort_graphs_, enabled, block, make_lanes, work, key);
-    }
-
-#if !defined(__HIPCC__)
     [[nodiscard]] auto& decode_cohort_graphs() noexcept { return cohort_graphs_; }
 
     [[nodiscard]] auto& wide_cohort_graphs(unsigned capacity) {
@@ -749,16 +746,14 @@ public:
         return *wide_cohort_graphs_;
     }
 
-    // Mixed cohort programs (several rows of one slot: the staged windows of a mixed verify step, exec::
-    // make_cohort_window_step): one captured graph per program width over their own device step block, so the decode
-    // cohort programs of the same width stay installed. Lane mode as above; the lane kernels read the windows from
-    // the block (state::lane_continues_window) and the staged windows' tapes through the slot directory.
-    [[nodiscard]] auto& mixed_graphs() noexcept { return mixed_graphs_; }
-    [[nodiscard]] auto& wide_mixed_graphs(unsigned capacity) {
-        if (!wide_mixed_graphs_) wide_mixed_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
-        return *wide_mixed_graphs_;
+    [[nodiscard]] const auto* wide_cohort_programs() const noexcept { return wide_cohort_graphs_.get(); }
+    [[nodiscard]] const auto* mixed_programs() const noexcept { return mixed_graphs_.get(); }
+
+    [[nodiscard]] auto& mixed_graphs(unsigned capacity) {
+        if (!mixed_graphs_) mixed_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+        return *mixed_graphs_;
     }
-#endif
+
     [[nodiscard]] const session::StepDescriptor* capture_descriptor() const noexcept {
         return graph_.capture_descriptor();
     }
@@ -1313,7 +1308,7 @@ private:
         };
         namespace dense = attn_core::dense;
         const auto& front_kv = visits.front().state.kv;
-        const bool cohort_capture = cohort_graphs_.capturing();
+        const bool cohort_capture = cohort_capturing();
         const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
         const auto* indirect = window_lanes_ ? window_lanes_ :
             (cohort_lanes_ && (cohort_capture || paged_bf16) ? &*cohort_lanes_ : nullptr);
@@ -2433,10 +2428,9 @@ private:
     exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
 #else
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
-    std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
-    exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
-    std::unique_ptr<exec::CohortTableGraphs> wide_mixed_graphs_;
 #endif
+    std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
+    std::unique_ptr<exec::CohortTableGraphs> mixed_graphs_;
     std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
     serve::ResidentPagedAttention paged_attention_;
     unsigned paged_attention_group_{};
@@ -2492,6 +2486,7 @@ private:
     std::optional<MiniIntegerBindings> integer_;
     MiniAppendKind integer_kind_ = MiniAppendKind::prefill;
     bool step_graphs_;
+    bool cohort_step_graphs_ = false;
     std::function<void(unsigned)> cold_load_;
     unsigned route_flag_rows_ = 1U;
     static void validate_finish(std::span<const unsigned> flags, unsigned fp8_failure) {

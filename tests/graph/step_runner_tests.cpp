@@ -83,7 +83,7 @@ struct Runtime {
         return true;
     }
     void discard(unsigned at) noexcept { tapes[at] = nullptr; }
-    void upload(int, const ex::StepBlock& block) {
+    void publish(int, const ex::StepBlock& block) {
         ++uploads;
         device = block;
     }
@@ -200,6 +200,49 @@ void replay_stream_programs() {
     check(invalid_table, "table accepted a physical width the descriptor cannot hold");
 }
 
+void replay_wide_table() {
+    struct TableRuntime {
+        std::array<ex::CohortTableRow, ex::kCohortTableMaxRows> input{};
+        unsigned records = 0U, launches = 0U, written = 0U;
+        std::uint32_t last_position = 0U;
+        bool capture(int, unsigned, void (*&work)()) {
+            ++records;
+            work();
+            return true;
+        }
+        void publish(int, const ex::CohortTableSubmission& table) {
+            std::ranges::copy(table.rows, input.begin());
+        }
+        void discard(unsigned) noexcept {}
+        void launch(int, unsigned at) {
+            ++launches;
+            written = 0U;
+            const auto view = ex::cohort_table_lane_view(input.data(), nullptr, 3U, at + 1U);
+            for (unsigned row = 0U; row <= at; ++row) {
+                if (!strix::state::lane_writes(view, row)) continue;
+                ++written;
+                last_position = strix::state::lane_position(view, row);
+            }
+        }
+    };
+    using Policy = ex::BasicWidthReplayPolicy<ex::kCohortTableMaxRows>;
+    ex::StepGraphRunner<ex::CohortProgramKey, Policy> runner;
+    TableRuntime runtime;
+    auto record = static_cast<void (*)()>([] {});
+    const ex::CohortProgramKey key{.width = 512U, .step = ex::CohortStepClass::mixed};
+    std::array<ex::CohortTableRow, ex::kCohortTableMaxRows> host{};
+    const std::array<std::uint32_t, 320U> tokens{};
+    const std::array first{ex::CohortWindow{0U, 17U, 300U, true}};
+    auto table = ex::fill_cohort_window_table(host, first, std::span(tokens).first(300U), 3U, 1024U);
+    check(runner.run_table(runtime, 0, true, true, table, key, record), "wide table failed to capture");
+    check(runtime.written == 300U && runtime.last_position == 316U, "first wide table published incorrectly");
+    const std::array next{ex::CohortWindow{2U, 101U, 280U, false}, ex::CohortWindow{1U, 701U, 40U, true}};
+    table = ex::fill_cohort_window_table(host, next, tokens, 3U, 1024U);
+    check(runner.run_table(runtime, 0, true, true, table, key, record), "wide table failed to replay");
+    check(runtime.records == 1U && runtime.launches == 2U && runtime.written == 320U &&
+          runtime.last_position == 740U, "metadata change recaptured or wrote padding");
+}
+
 void keyed_widths() {
     using Kind = ex::WidthGraphKind;
     struct Key {
@@ -290,6 +333,7 @@ int main() try {
     count_submissions();
     replay_windows();
     replay_stream_programs();
+    replay_wide_table();
     keyed_widths();
     dry_arguments();
     return 0;

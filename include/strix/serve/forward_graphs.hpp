@@ -1,0 +1,258 @@
+#pragma once
+
+#include "strix/env_flags.hpp"
+#include "strix/exec/step_lanes.hpp"
+
+#include <cstdint>
+
+namespace strix::serve {
+
+// A binding with batch-dependent arithmetic can use exact physical widths.
+[[nodiscard]] constexpr std::uint32_t forward_graph_width(std::uint32_t rows, std::uint32_t capacity,
+                                                          bool pad) noexcept {
+    return exec::cohort_table_width(rows, capacity, pad ? exec::CohortWidths::classes : exec::CohortWidths::exact);
+}
+
+[[nodiscard]] inline bool forward_graphs_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_FORWARD_GRAPHS", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+[[nodiscard]] inline bool mixed_forward_graphs_enabled(bool enabled_by_default) {
+    return envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
+}
+
+}  // namespace strix::serve
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+
+#include "strix/device/runtime.hpp"
+#include "strix/exec/width_graph_lru.hpp"
+
+#include <cstddef>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <type_traits>
+
+#if defined(__HIPCC__)
+#define STRIX_FORWARD_GRAPH_RT(name) hip##name
+#else
+#define STRIX_FORWARD_GRAPH_RT(name) cuda##name
+#endif
+
+namespace strix::serve {
+
+class ForwardGraph {
+public:
+    using Stream = device::native::Stream;
+
+    ForwardGraph() = default;
+    ForwardGraph(const ForwardGraph&) = delete;
+    ForwardGraph& operator=(const ForwardGraph&) = delete;
+    ~ForwardGraph() { reset(); }
+
+    template <class Work>
+    bool record(Stream stream, bool& capturing, Work& work) {
+        reset();
+        const auto graph = device::native::record_step_graph(stream, capturing, work);
+        if (!graph) return false;
+        std::size_t count = 0U;
+        const bool installed = device::native::inspect_raw_step_graph(graph, count) &&
+            device::native::instantiate_step_graph(&executable_, graph) == STRIX_FORWARD_GRAPH_RT(Success);
+        (void)STRIX_FORWARD_GRAPH_RT(GraphDestroy)(graph);
+        if (!installed) {
+            reset();
+            return false;
+        }
+        nodes_ = count;
+        return true;
+    }
+
+    void launch(Stream stream) const {
+        device::native::check(STRIX_FORWARD_GRAPH_RT(GraphLaunch)(executable_, stream), "launch forward graph");
+    }
+
+    void reset() noexcept {
+        if (executable_) (void)STRIX_FORWARD_GRAPH_RT(GraphExecDestroy)(executable_);
+        executable_ = nullptr;
+        nodes_ = 0U;
+    }
+
+    [[nodiscard]] bool installed() const noexcept { return executable_ != nullptr; }
+    [[nodiscard]] std::size_t nodes() const noexcept { return nodes_; }
+
+private:
+    STRIX_FORWARD_GRAPH_RT(GraphExec_t) executable_{};
+    std::size_t nodes_ = 0U;
+};
+
+// One serial owner per workspace and stream. Stages that share a binding are
+// evicted together. The owner retires an in-flight replay before reusing its
+// pinned input or captured workspace. Launch failures propagate to the owner.
+template <class Key, std::size_t Capacity>
+class ForwardGraphs {
+    struct Stage {
+        ForwardGraph graph;
+        bool failed = false;
+    };
+
+public:
+    using Stream = device::native::Stream;
+
+    struct Programs {
+        std::unique_ptr<Stage[]> stages;
+    };
+
+    explicit ForwardGraphs(std::size_t stages = 1U) : stages_(stages) {}
+    ForwardGraphs(const ForwardGraphs&) = delete;
+    ForwardGraphs& operator=(const ForwardGraphs&) = delete;
+
+    [[nodiscard]] Programs* programs(const Key& key) {
+        auto& result = cache_.touch(key);
+        if (!result.stages) result.stages.reset(new (std::nothrow) Stage[stages_]);
+        return result.stages ? &result : nullptr;
+    }
+
+    template <class Work, class Publish>
+    bool try_launch(Programs& programs, std::size_t stage, Stream stream, Work&& work, Publish&& publish) {
+        auto& program = programs.stages[stage];
+        if (program.failed) return false;
+        const bool ran = exec::submit_graph(!program.graph.installed(), [&] {
+            if (!program.graph.record(stream, capturing_, work)) return false;
+            ++instantiations_;
+            return true;
+        }, publish, [&] {
+            program.graph.launch(stream);
+        }, [&] {
+            program.graph.reset();
+            program.failed = true;
+        });
+        if (ran) ++runs_;
+        else (void)STRIX_FORWARD_GRAPH_RT(GetLastError)();
+        return ran;
+    }
+
+    template <class Work>
+    bool try_launch(Programs& programs, std::size_t stage, Stream stream, Work&& work) {
+        return try_launch(programs, stage, stream, work, [] { return true; });
+    }
+
+    template <class Work>
+    bool try_launch(const Key& key, Stream stream, Work&& work) {
+        auto* candidate = programs(key);
+        return candidate && try_launch(*candidate, 0U, stream, work);
+    }
+
+    template <class Predicate>
+    [[nodiscard]] std::size_t nodes(Predicate matches) const noexcept {
+        const auto* programs = cache_.most_recent_if(matches);
+        return programs && programs->stages ? programs->stages[0].graph.nodes() : 0U;
+    }
+
+    [[nodiscard]] bool capturing() const noexcept { return capturing_; }
+    [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
+    [[nodiscard]] std::uint64_t runs() const noexcept { return runs_; }
+    void clear() noexcept { cache_.clear(); }
+
+private:
+    exec::WidthGraphLru<Key, Programs, Capacity> cache_;
+    std::size_t stages_;
+    bool capturing_ = false;
+    unsigned instantiations_ = 0U;
+    std::uint64_t runs_ = 0U;
+};
+
+// Owned by the same serial forward as its graphs. Allocation is lazy and
+// occurs before capture. The addresses and copy extent are fixed in the graph.
+template <class Element>
+class ForwardGraphInput {
+    static_assert(std::is_trivially_copyable_v<Element>);
+
+public:
+    explicit ForwardGraphInput(std::size_t capacity = 1U) : capacity_(capacity) {}
+    ForwardGraphInput(const ForwardGraphInput&) = delete;
+    ForwardGraphInput& operator=(const ForwardGraphInput&) = delete;
+    ~ForwardGraphInput() {
+        if (device_) (void)STRIX_FORWARD_GRAPH_RT(Free)(device_);
+#if defined(__HIPCC__)
+        if (staging_) (void)hipHostFree(staging_);
+#else
+        if (staging_) (void)cudaFreeHost(staging_);
+#endif
+    }
+
+    [[nodiscard]] Element* device_data() {
+        const auto bytes = capacity_ * sizeof(Element);
+        if (!device_) {
+            void* address{};
+            device::native::check(STRIX_FORWARD_GRAPH_RT(Malloc)(&address, bytes), "allocate forward graph input");
+            device_ = static_cast<Element*>(address);
+        }
+        if (!staging_) {
+            void* address{};
+#if defined(__HIPCC__)
+            device::native::check(hipHostMalloc(&address, bytes), "allocate forward graph staging");
+#else
+            device::native::check(cudaMallocHost(&address, bytes), "allocate forward graph staging");
+#endif
+            staging_ = static_cast<Element*>(address);
+        }
+        return device_;
+    }
+
+    [[nodiscard]] Element* staging() const noexcept { return staging_; }
+
+    void enqueue(device::native::Stream stream, std::size_t count) const {
+        device::native::copy(device_, staging_, count * sizeof(Element), device::native::host_to_device, stream);
+    }
+
+private:
+    std::size_t capacity_;
+    Element* device_{};
+    Element* staging_{};
+};
+
+// Fixed descriptor ABIs for drafter and verifier forwards. A prepared key
+// binds physical launch constants only; the copy in the executable publishes
+// the descriptor and so each replay sees that invocation's frontier and taps.
+template <class Descriptor, class Key, std::size_t Capacity>
+class DescriptorForwardGraphs {
+public:
+    template <class Work>
+    bool try_launch(device::native::Stream stream, const Key& key, const Descriptor& input,
+                    unsigned rows, Work&& work) {
+        Descriptor* device = nullptr;
+        try {
+            device = input_.device_data();
+        } catch (const std::exception&) {
+            (void)STRIX_FORWARD_GRAPH_RT(GetLastError)();
+            return false;
+        }
+        auto* programs = graphs_.programs(key);
+        if (!programs) return false;
+        const bool ran = graphs_.try_launch(*programs, 0U, stream, [&] {
+            input_.enqueue(stream, 1U);
+            work(device);
+        }, [&] {
+            *input_.staging() = input;
+            return true;
+        });
+        if (ran) submissions_.submitted(graphs_.nodes([&](const Key& candidate) { return candidate == key; }), rows);
+        return ran;
+    }
+
+    void invalidate() noexcept { graphs_.clear(); }
+    [[nodiscard]] unsigned instantiations() const noexcept { return graphs_.instantiations(); }
+    [[nodiscard]] const exec::StepGraphSubmissions& submissions() const noexcept { return submissions_; }
+
+private:
+    ForwardGraphInput<Descriptor> input_;
+    ForwardGraphs<Key, Capacity> graphs_;
+    exec::StepGraphSubmissions submissions_;
+};
+
+}  // namespace strix::serve
+
+#undef STRIX_FORWARD_GRAPH_RT
+#endif

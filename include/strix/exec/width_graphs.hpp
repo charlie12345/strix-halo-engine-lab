@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <cstring>
 #include <type_traits>
-#include <new>
 
 #if defined(__HIPCC__)
 #define STRIX_WIDTH_RT(name) hip##name
@@ -37,61 +36,38 @@ public:
     using Input = std::conditional_t<Table, CohortTableSubmission, StepBlock>;
     using Stream = device::native::Stream;
 
-    explicit WidthStepStorage(std::uint32_t capacity = 1U) : capacity_(capacity) {}
-    ~WidthStepStorage() {
-        if (device_) (void)STRIX_WIDTH_RT(Free)(device_);
-#if defined(__HIPCC__)
-        if (staging_) (void)hipHostFree(staging_);
-#else
-        if (staging_) (void)cudaFreeHost(staging_);
-#endif
-    }
+    explicit WidthStepStorage(std::uint32_t capacity = 1U) : capacity_(capacity), input_(capacity) {}
 
-    WidthStepStorage(const WidthStepStorage&) = delete;
-    WidthStepStorage& operator=(const WidthStepStorage&) = delete;
+    // Stable for the lifetime of the serial owner.
+    [[nodiscard]] DeviceRow* block() { return input_.device_data(); }
 
-    // The device step block every captured kernel reads. Stable for the lifetime of this object.
-    [[nodiscard]] DeviceRow* block() {
-        const auto bytes = width_graph_descriptor_bytes<DeviceRow>(capacity_);
-        if (!device_) {
-            void* address{};
-            device::native::check(STRIX_WIDTH_RT(Malloc)(&address, bytes), "allocate device step block");
-            device_ = static_cast<DeviceRow*>(address);
-        }
-        if (!staging_) {
-            void* address{};
-#if defined(__HIPCC__)
-            device::native::check(hipHostMalloc(&address, bytes), "allocate step block staging");
-#else
-            device::native::check(cudaMallocHost(&address, bytes), "allocate step block staging");
-#endif
-            staging_ = static_cast<DeviceRow*>(address);
-        }
-        return device_;
-    }
-
-    // Stage the block for an eager lane-mode launch (no graph) in stream order.
+    // Eager lane submission uses the same descriptor address as captured work.
     void upload(Stream stream, const Input& input) {
-        (void)block();
-        std::size_t bytes = sizeof(DeviceRow);
-        if constexpr (Table) {
-            if (input.rows.size() > capacity_ || input.rows.empty() || input.rows.size() != input.header.width)
-                throw std::invalid_argument("graph table upload exceeds reserved capacity");
-            bytes = input.rows.size_bytes();
-            std::memcpy(staging_, input.rows.data(), bytes);
-        } else {
-            *staging_ = input;
-        }
-        device::native::check(STRIX_WIDTH_RT(MemcpyAsync)(device_, staging_, bytes, device::native::host_to_device, stream),
-              "upload step block");
+        stage(input);
+        enqueue_upload(stream, input);
     }
 
 protected:
+    void stage(const Input& input) {
+        (void)block();
+        if constexpr (Table) {
+            if (input.rows.size() > capacity_ || input.rows.empty() || input.rows.size() != input.header.width)
+                throw std::invalid_argument("graph table upload exceeds reserved capacity");
+            std::memcpy(input_.staging(), input.rows.data(), input.rows.size_bytes());
+        } else {
+            *input_.staging() = input;
+        }
+    }
+
+    void enqueue_upload(Stream stream, const Input& input) {
+        if constexpr (Table) input_.enqueue(stream, input.rows.size());
+        else input_.enqueue(stream, 1U);
+    }
+
     std::uint32_t capacity_;
 
 private:
-    DeviceRow* device_{};
-    DeviceRow* staging_{};
+    serve::ForwardGraphInput<DeviceRow> input_;
 };
 
 template <class Binding, bool Table = false>
@@ -116,12 +92,16 @@ public:
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable_layout, const Input& input,
                     Work&& work, const Binding& binding = {}) {
+        const auto capture = [&] {
+            this->enqueue_upload(stream, input);
+            work();
+        };
         if constexpr (Table) {
             if (input.header.width > this->capacity_) return false;
-            if (!runner_.run_table(*this, stream, enabled, stable_layout, input, binding, work)) return false;
+            if (!runner_.run_table(*this, stream, enabled, stable_layout, input, binding, capture)) return false;
             submissions_.submitted(nodes_for_key(binding.width), input.header.active_rows);
         } else {
-            if (!runner_.run(*this, stream, enabled, stable_layout, input, binding, work)) return false;
+            if (!runner_.run(*this, stream, enabled, stable_layout, input, binding, capture)) return false;
             submissions_.submitted(nodes_for_key(input.h.rows), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
         }
         return true;
@@ -132,7 +112,11 @@ public:
     template <class Work>
     bool try_launch_for_streams(Stream stream, bool enabled, bool stable_layout, const StepBlock& input,
                                 std::uint32_t active_streams, Work&& work, const Binding& binding = {}) requires (!Table) {
-        if (!runner_.run_for_streams(*this, stream, enabled, stable_layout, input, binding, work, active_streams))
+        const auto capture = [&] {
+            this->enqueue_upload(stream, input);
+            work();
+        };
+        if (!runner_.run_for_streams(*this, stream, enabled, stable_layout, input, binding, capture, active_streams))
             return false;
         submissions_.submitted(nodes_for_key(active_streams), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
         return true;
@@ -156,14 +140,15 @@ public:
 private:
     friend class StepGraphRunner<Binding, Policy>;
 
+    // The graph's first node publishes the pinned descriptor on replay.
+    void publish(Stream, const Input& input) { this->stage(input); }
+
     [[nodiscard]] std::size_t nodes_for_key(std::uint32_t width) const noexcept {
         const auto at = Policy::index(width);
-        return at < Policy::kWidths && exec_[at] ? nodes_[at] : 0U;
+        return at < Policy::kWidths ? graphs_[at].nodes() : 0U;
     }
 
-    void launch(Stream stream, std::uint32_t at) {
-        device::native::check(STRIX_WIDTH_RT(GraphLaunch)(exec_[at], stream), "launch width step graph");
-    }
+    void launch(Stream stream, std::uint32_t at) { graphs_[at].launch(stream); }
 
     template <class Work>
     bool capture(Stream stream, std::uint32_t at, Work& work) {
@@ -172,27 +157,18 @@ private:
         } catch (...) {
             return false;
         }
-        const bool installed = record(stream, at, work);
-        if (!installed) (void)STRIX_WIDTH_RT(GetLastError)();
-        return installed;
-    }
-
-    template <class Work>
-    bool record(Stream stream, std::uint32_t at, Work& work) {
-        discard(at);
-        if (!record_width_graph(stream, capturing_, work, exec_[at], nodes_[at])) return false;
+        if (!graphs_[at].record(stream, capturing_, work)) {
+            (void)STRIX_WIDTH_RT(GetLastError)();
+            return false;
+        }
         ++instantiations_;
         return true;
     }
 
-    void discard(std::uint32_t at) noexcept {
-        if (exec_[at]) (void)STRIX_WIDTH_RT(GraphExecDestroy)(exec_[at]);
-        exec_[at] = nullptr;
-        nodes_[at] = 0U;
-    }
+    void discard(std::uint32_t at) noexcept { graphs_[at].reset(); }
+
     StepGraphRunner<Binding, Policy> runner_;
-    std::array<STRIX_WIDTH_RT(GraphExec_t), Policy::kWidths> exec_{};
-    std::array<std::size_t, Policy::kWidths> nodes_{};
+    std::array<serve::ForwardGraph, Policy::kWidths> graphs_{};
     bool capturing_{};
     unsigned instantiations_{};
     StepGraphSubmissions submissions_;
@@ -219,8 +195,11 @@ public:
             layout_ == GraphRows::single ? WidthGraphKind::decode : WidthGraphKind::cohort;
         const WidthGraphShape shape{kind, input.h.rows, kind == WidthGraphKind::cohort ? input.h.rows : 1U};
         auto* programs = graphs_.programs({shape, binding});
-        if (!programs || !graphs_.try_launch(*programs, 0U, stream, work, [&] {
-                upload(stream, input);
+        if (!programs || !graphs_.try_launch(*programs, 0U, stream, [&] {
+                this->enqueue_upload(stream, input);
+                work();
+            }, [&] {
+                this->stage(input);
                 return true;
             })) return false;
         submissions_.submitted(nodes(input.h.rows), static_cast<unsigned>(std::popcount(input.h.valid_mask)));

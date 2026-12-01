@@ -1,3 +1,4 @@
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <atomic>
@@ -688,6 +689,17 @@ struct Engine::Impl {
     unsigned* flag = nullptr;
     hipStream_t stream = nullptr;
     static constexpr unsigned decode_rows = 8U;
+    struct HeadGraphBinding {
+        const float* residual;
+        float* final;
+        float* input;
+        unsigned* flags;
+        unsigned rows;
+        unsigned flag_stride;
+        bool operator==(const HeadGraphBinding&) const = default;
+    };
+    serve::ForwardGraphs<HeadGraphBinding, 4U * decode_rows> head_graphs;
+    const bool head_graph_stats = strix::envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
     using IdReply = std::array<std::uint32_t, decode_rows>;
     struct DecodeInputs {
         IdReply tokens, slots;
@@ -2739,6 +2751,29 @@ struct Engine::Impl {
         if (sp == nullptr && !(kind == ForwardKind::Plain && defer_layer_flag)) check_flag("layers");
     }
 
+    // The rank-local head consumes stable row images. The paired exchange
+    // remains stream-ordered after the graph so it can publish its next epoch.
+    void enqueue_head(unsigned rows, unsigned* flags, unsigned flag_stride, bool draft = false) {
+        const HeadGraphBinding key{draft ? nullptr : X, draft ? nullptr : hfin, draft ? m_h : hidden,
+                                   flags, rows, flag_stride};
+        const auto work = [&] {
+            if (key.residual) {
+                D::hc_final(key.residual, key.final, rows, stream);
+                D::GlmNorm::run(key.final, final_norm, D::WType::BF16, kHidden, kEps, key.input, rows, stream);
+            }
+            lib.run(head, key.input, logits, rows, stream);
+            D::argmax(logits, vocab_n, vocab0, amv, ami, flags, rows, stream, flag_stride);
+        };
+        const auto captures = head_graphs.instantiations();
+        if (profiling || !serve::forward_graphs_enabled() || !head_graphs.try_launch(key, stream, work)) {
+            work();
+            return;
+        }
+        if (head_graph_stats && captures != head_graphs.instantiations())
+            std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=%s width=%u captures=%u\n",
+                         opt.rank, draft ? "draft-head" : "target-head", rows, head_graphs.instantiations());
+    }
+
     std::vector<std::uint32_t> step(std::span<const Row> rows) {
         if (kv_shard && (rows.size() != 1 || rows[0].slot != 0))
             throw std::invalid_argument("kvshard: one committed decode row in slot zero required");
@@ -2761,11 +2796,8 @@ struct Engine::Impl {
             layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, 0U, ~0U,
                            ahead_xch ? run_ahead_inputs->get() : nullptr);
         };
-        auto enqueue_head = [&] {
-            D::hc_final(X, hfin, R, stream);
-            D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
-            lib.run(head, hidden, logits, R, stream);
-            D::argmax(logits, vocab_n, vocab0, amv, ami, flag, R, stream);
+        auto enqueue_local_head = [&] {
+            enqueue_head(R, flag, 0U);
             if (ahead_xch) ahead_xch->enqueue_argmax(amv, ami, flag, R, stream);
         };
         if (ahead_xch) {
@@ -2774,13 +2806,13 @@ struct Engine::Impl {
                 run_ahead_inputs.emplace();
                 run_ahead.emplace();
             }
-            run_ahead->submit_and_retire(enqueue_layers, enqueue_head);
+            run_ahead->submit_and_retire(enqueue_layers, enqueue_local_head);
             if (decode_overlap) decode_overlap->prepare_next();
             ahead_xch->retire_argmax();
             if (first) std::fprintf(stderr, "glm hip run-ahead active rank=%u\n", opt.rank);
         } else {
             enqueue_layers();
-            enqueue_head();
+            enqueue_local_head();
             if (decode_overlap) decode_overlap->prepare_next();
             xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
         }
@@ -3401,8 +3433,7 @@ struct Engine::Impl {
         mtp_cache(slot, h, tokens, pos0, false);
         hip_ok(hipMemcpyAsync(m_hs + static_cast<std::size_t>(slot) * 8 * kHidden, m_h, std::size_t{R} * kHidden * sizeof(float),
                               hipMemcpyDeviceToDevice, stream), "mtp hidden per slot");
-        lib.run(head, m_h, logits, R, stream);
-        D::argmax(logits, vocab_n, vocab0, amv, ami, mtp_flag, R, stream);
+        enqueue_head(R, mtp_flag, 0U, true);
         STRIX_HIP_LAUNCH(Rdna3Layout, lse_kernel<<<1, 256, 0, stream>>>(logits + static_cast<std::size_t>(R - 1) * vocab_n, vocab_n, m_mz));
         hip_ok(hipGetLastError(), "mtp kernels");
         std::vector<float> v(R), mz(2);
@@ -3474,8 +3505,7 @@ struct Engine::Impl {
             begin = ends[i];
         }
         mtp_cache_rows(m_h, std::span(tokens).first(R), false, nullptr, true);
-        lib.run(head, m_h, logits, R, stream);
-        D::argmax(logits, vocab_n, vocab0, amv, ami, mtp_flag, R, stream, 1U);
+        enqueue_head(R, mtp_flag, 1U, true);
         begin = 0;
         for (std::size_t i = 0; i < windows.size(); ++i) {
             const auto n = ends[i] - begin;
@@ -3570,10 +3600,7 @@ struct Engine::Impl {
     Engine::VerifyOut verify_rows(std::span<const Row> rows, const SpecRows& sp, Exchange::MergeCtl& ctl) {
         const auto R = static_cast<unsigned>(rows.size());
         layers_forward(rows, opt.layers, ForwardKind::Verify, &sp);
-        D::hc_final(X, hfin, R, stream);
-        D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
-        lib.run(head, hidden, logits, R, stream);
-        D::argmax(logits, vocab_n, vocab0, amv, ami, row_flag, R, stream, 1);
+        enqueue_head(R, row_flag, 1U);
         std::vector<Exchange::MergeRow> m(R);
         if (decode_overlap) {
             const auto reply = decode_readback.receive(stream, *decode_overlap, 3U * R + 1U,

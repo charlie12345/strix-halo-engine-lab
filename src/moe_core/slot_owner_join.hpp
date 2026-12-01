@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace strix::moe_core::slot_owner {
 
@@ -29,18 +30,23 @@ struct LocalIds {
 };
 
 // out[slot][c] = (expert of slot kept by `rank`) ? mine[slot][c] : peer[slot][c]  (width floats per slot row).
-struct OwnerJoin {
+template <class Word>
+struct JoinValues {
     const std::uint32_t* ids;
-    const float* mine;
-    const float* peer;
+    const Word* mine;
+    const Word* peer;
     float* out;
     std::uint32_t first, end;  // this rank's kept ids
     unsigned width;
     __device__ void operator()(std::size_t i) const {
         const std::uint32_t id = ids[i / width];
-        out[i] = id >= first && id < end ? mine[i] : peer[i];
+        const Word value = id >= first && id < end ? mine[i] : peer[i];
+        if constexpr (std::is_same_v<Word, std::uint16_t>) out[i] = __uint_as_float(unsigned{value} << 16U);
+        else out[i] = value;
     }
 };
+
+struct OwnerJoin : JoinValues<float> {};
 
 inline hipError_t local_ids(const std::uint32_t* ids, std::uint32_t* local, unsigned slots, std::uint32_t first,
                             std::uint32_t end, std::uint32_t standin, hipStream_t stream) {
@@ -49,8 +55,15 @@ inline hipError_t local_ids(const std::uint32_t* ids, std::uint32_t* local, unsi
 
 inline hipError_t join(const std::uint32_t* ids, const float* mine, const float* peer, float* out, unsigned slots,
                        unsigned width, std::uint32_t first, std::uint32_t end, hipStream_t stream) {
-    return core::row_transforms::elements(std::size_t{slots} * width, OwnerJoin{ids, mine, peer, out, first, end, width},
+    return core::row_transforms::elements(std::size_t{slots} * width, OwnerJoin{{ids, mine, peer, out, first, end, width}},
                                           stream);
+}
+
+// Read exact BF16 wire halves. Select the owner before widening.
+inline hipError_t join(const std::uint32_t* ids, const std::uint16_t* mine, const std::uint16_t* peer, float* out,
+                       unsigned slots, unsigned width, std::uint32_t first, std::uint32_t end, hipStream_t stream) {
+    const JoinValues<std::uint16_t> rows{ids, mine, peer, out, first, end, width};
+    return core::row_transforms::elements(std::size_t{slots} * width, rows, stream);
 }
 
 }  // namespace strix::moe_core::slot_owner

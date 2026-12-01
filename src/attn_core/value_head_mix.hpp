@@ -27,13 +27,13 @@ struct Rounding {
     unsigned columns = 0;   // per head, store bf16_round(out) for columns [0, columns)
 };
 
-template <unsigned Heads, bool RoundIn>
-__global__ void __launch_bounds__(kThreads) folded_tile_kernel(const float* in, const float* folded, float* out, unsigned width,
-                                                               unsigned round_columns) {
+template <unsigned Heads, unsigned OutHeads, bool RoundIn>
+__device__ __forceinline__ void folded_tile(const float* in, const float* folded, float* out, unsigned width,
+                                            unsigned round_columns, unsigned first_head, float (&tile)[Heads][kColumns]) {
 #pragma clang fp contract(off)  // the chain's only fused operation is its explicit fmaf
     static_assert(Heads % kParts == 0U && Heads <= 128U);
-    constexpr unsigned kPer = Heads / kParts;
-    __shared__ float tile[Heads][kColumns];
+    static_assert(OutHeads > 0U && OutHeads <= Heads && OutHeads % kParts == 0U);
+    constexpr unsigned kPer = OutHeads / kParts;
     const unsigned d = threadIdx.x % kColumns;
     const auto part =  // 64 threads = 2 whole waves per part
         static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x / kColumns)));
@@ -44,6 +44,7 @@ __global__ void __launch_bounds__(kThreads) folded_tile_kernel(const float* in, 
     }
     __syncthreads();
     const float* f = folded + std::size_t{part} * kPer * Heads;
+    if constexpr (OutHeads != Heads) f += std::size_t{first_head} * Heads;
     float acc[kPer];
 #pragma unroll
     for (unsigned k = 0; k < kPer; ++k) acc[k] = 0.0F;
@@ -53,9 +54,26 @@ __global__ void __launch_bounds__(kThreads) folded_tile_kernel(const float* in, 
         for (unsigned k = 0; k < kPer; ++k) acc[k] = __builtin_fmaf(f[k * Heads + g], v, acc[k]);
     }
     const bool round = blockIdx.x * kColumns < round_columns;  // uniform per work-group (round_columns % 64 == 0)
+    std::size_t output_base = base;
+    if constexpr (OutHeads != Heads)
+        output_base = std::size_t{blockIdx.y} * OutHeads * width + std::size_t{blockIdx.x} * kColumns + d;
 #pragma unroll
     for (unsigned k = 0; k < kPer; ++k)
-        out[base + std::size_t{part * kPer + k} * width] = round ? ::strix::weight::scalar_float::bf16_round(acc[k]) : acc[k];
+        out[output_base + std::size_t{part * kPer + k} * width] = round ? ::strix::weight::scalar_float::bf16_round(acc[k]) : acc[k];
+}
+
+template <unsigned Heads, bool RoundIn>
+__global__ void __launch_bounds__(kThreads) folded_tile_kernel(const float* in, const float* folded, float* out, unsigned width,
+                                                               unsigned round_columns) {
+    __shared__ float tile[Heads][kColumns];
+    folded_tile<Heads, Heads, RoundIn>(in, folded, out, width, round_columns, 0U, tile);
+}
+
+template <unsigned Heads, unsigned OutHeads, bool RoundIn>
+__global__ void __launch_bounds__(kThreads) folded_slice_kernel(const float* in, const float* folded, float* out, unsigned width,
+                                                                unsigned round_columns, unsigned first_head) {
+    __shared__ float tile[Heads][kColumns];
+    folded_tile<Heads, OutHeads, RoundIn>(in, folded, out, width, round_columns, first_head, tile);
 }
 
 // rows x Heads x width FP32 (width % 64 == 0, rows <= 65535 per launch; rounding.columns <= width, % 64 == 0).
@@ -70,6 +88,24 @@ inline hipError_t folded(const float* in, const float* folded_matrix, float* out
         folded_tile_kernel<Heads, true><<<grid, kThreads, 0, stream>>>(in, folded_matrix, out, width, rounding.columns);
     else
         folded_tile_kernel<Heads, false><<<grid, kThreads, 0, stream>>>(in, folded_matrix, out, width, rounding.columns);
+    return hipGetLastError();
+}
+
+// Compute contiguous output heads while retaining all input heads and their original FMA order; output rows are dense.
+template <unsigned Heads, unsigned OutHeads>
+inline hipError_t folded_slice(const float* in, const float* folded_matrix, float* out, unsigned rows, unsigned width,
+                               unsigned first_head, hipStream_t stream, Rounding rounding = {}) {
+    static_assert(OutHeads < Heads);
+    if (first_head > Heads - OutHeads || rows == 0U || width == 0U || width % kColumns != 0U || rows > 65535U ||
+        rounding.columns > width || rounding.columns % kColumns != 0U)
+        return hipErrorInvalidValue;
+    const dim3 grid(width / kColumns, rows);
+    if (rounding.input)
+        folded_slice_kernel<Heads, OutHeads, true><<<grid, kThreads, 0, stream>>>(in, folded_matrix, out, width,
+                                                                                  rounding.columns, first_head);
+    else
+        folded_slice_kernel<Heads, OutHeads, false><<<grid, kThreads, 0, stream>>>(in, folded_matrix, out, width,
+                                                                                   rounding.columns, first_head);
     return hipGetLastError();
 }
 

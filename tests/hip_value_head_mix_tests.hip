@@ -72,6 +72,20 @@ bool run(unsigned rows, unsigned width, bool bench, vm::Rounding rounding = {}) 
         pass = diff == 0;
         std::printf("value head mix rows %u width %u: %zu of %zu outputs differ -> %s\n", rows, width, diff, a.size(),
                     pass ? "PASS (bitwise)" : "FAIL");
+        // A TP rank receives the already rounded input and stores only its output heads. The slice must be exactly
+        // the corresponding columns of the full result, with a different output row stride.
+        constexpr unsigned kHalfHeads = kHeads / 2U;
+        const auto half_row = std::size_t{kHalfHeads} * width;
+        std::vector<float> slice(std::size_t{rows} * half_row);
+        for (unsigned rank = 0; rank < 2U; ++rank) {
+            hok(vm::folded_slice<kHeads, kHalfHeads>(dref, df, d1, rows, width, rank * kHalfHeads, nullptr,
+                                                     {false, rounding.columns}), "sliced tile form");
+            hok(hipMemcpy(slice.data(), d1, slice.size() * sizeof(float), hipMemcpyDeviceToHost), "slice download");
+            for (unsigned row = 0; row < rows; ++row)
+                pass &= std::memcmp(slice.data() + row * half_row, a.data() + (2U * row + rank) * half_row,
+                                    half_row * sizeof(float)) == 0;
+        }
+        if (!pass) std::fprintf(stderr, "value head mix slice identity failed at rows %u width %u\n", rows, width);
     } else {
         hipEvent_t e0, e1;
         hok(hipEventCreate(&e0), "e");

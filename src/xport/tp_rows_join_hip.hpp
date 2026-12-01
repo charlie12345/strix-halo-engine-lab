@@ -8,6 +8,7 @@
 // mine(per_row * rows) of the CURRENT buffer (begin() picks it), then join() swaps.
 // Home: shared (backend core, HIP). Bound by: ERNIE pair tensor-parallel decode (src/ernie/hip/tp_share.hpp).
 #include "strix/pair/gather_fn.hpp"
+#include "xport/bf16_wire_hip.hpp"
 #include "xport/tp_join_exec_hip.hpp"
 
 #include <hip/hip_runtime.h>
@@ -25,9 +26,22 @@ public:
         if (rank > 1U) throw std::invalid_argument("tp rows join: two ranks");
         ring_.bind(wire, slot_floats);
     }
+    // Separate wire ring for a phase where the producers declare BF16 stores. The caller owns the sticky device error
+    // word and checks it after the phase, before it publishes results.
+    void bind_bf16(std::uint16_t* wire, std::size_t slot_values, unsigned* error) {
+        if (error == nullptr) throw std::invalid_argument("tp rows join: BF16 wire needs a precision flag");
+        bf16_ring_.bind(wire, slot_values);
+        bf16_error_ = error;
+    }
+    void use_bf16(bool enabled) {
+        if (enabled && bf16_error_ == nullptr) throw std::logic_error("tp rows join: no BF16 wire");
+        bf16_ = enabled;
+    }
+    [[nodiscard]] bool uses_bf16() const noexcept { return bf16_; }
     [[nodiscard]] bool on() const noexcept { return gather_.fn != nullptr; }
     [[nodiscard]] unsigned rank() const noexcept { return rank_; }
     [[nodiscard]] std::uint64_t calls() const noexcept { return calls_; }
+    [[nodiscard]] std::uint64_t sent_bytes() const noexcept { return sent_bytes_; }
     // Starts a join of `count` floats per rank: returns where this rank writes its half (rank-major, contiguous).
     float* begin(std::size_t count) {
         buffer_ = ring_.next(count);
@@ -37,7 +51,12 @@ public:
     // Swaps the halves; returns the one-rank layout [rows][2 * per_row] (rows * per_row == the begin() count).
     const float* join(unsigned rows, std::size_t per_row, float* spread, hipStream_t s) {
         if (std::size_t{rows} * per_row != count_) throw std::logic_error("tp rows join: rows x per_row is not the begun count");
-        tp_join_exec::swap(gather_, s, buffer_, count_ * sizeof(float), count_ * sizeof(float), calls_);
+        if (bf16_) {
+            float* dst = rows == 1U ? buffer_ : spread;
+            place_bf16(swap_bf16(s), rows, per_row, dst, s);
+            return dst;
+        }
+        swap_fp32(s);
         if (rows == 1U) return buffer_;
         const std::size_t pitch = per_row * sizeof(float);
         for (unsigned k = 0; k < 2U; ++k)
@@ -54,17 +73,44 @@ public:
     }
     // Swap only: the rank-major halves [2][count] (callers that select per element, e.g. slot rows by owner).
     const float* swap(hipStream_t s) {
-        tp_join_exec::swap(gather_, s, buffer_, count_ * sizeof(float), count_ * sizeof(float), calls_);
+        if (bf16_) throw std::logic_error("tp rows join: use swap_bf16 for packed slots");
+        swap_fp32(s);
         return buffer_;
     }
 
+    // Swap only, retaining the packed rank-major shares so a caller can read just its selected fields.
+    const std::uint16_t* swap_bf16(hipStream_t s) {
+        if (!bf16_) throw std::logic_error("tp rows join: BF16 phase is off");
+        auto* wire = bf16_ring_.next(count_);
+        const auto off = std::size_t{rank_} * count_;
+        if (bf16_wire::enqueue_pack(buffer_ + off, wire + off, count_, bf16_error_, s) != hipSuccess)
+            throw std::runtime_error("tp rows join: BF16 pack");
+        const auto bytes = pair::bf16_wire::wire_bytes(count_);
+        tp_join_exec::swap(gather_, s, wire, bytes, bytes, calls_);
+        sent_bytes_ += bytes;
+        return wire;
+    }
+
 private:
+    void swap_fp32(hipStream_t s) {
+        const auto bytes = count_ * sizeof(float);
+        tp_join_exec::swap(gather_, s, buffer_, bytes, bytes, calls_);
+        sent_bytes_ += bytes;
+    }
+    void place_bf16(const std::uint16_t* wire, unsigned rows, std::size_t width, float* dst, hipStream_t s) const {
+        if (bf16_wire::enqueue_place({wire, count_, 0U, width, width, rows, dst, 2U * width}, s) != hipSuccess)
+            throw std::runtime_error("tp rows join: BF16 place");
+    }
+
     unsigned rank_ = 0;
     pair::GatherFn gather_{};
     pair::WireRing<float> ring_{};
     float* buffer_ = nullptr;
     std::size_t count_ = 0;
-    std::uint64_t calls_ = 0;
+    std::uint64_t calls_ = 0, sent_bytes_ = 0;
+    pair::WireRing<std::uint16_t> bf16_ring_{};
+    unsigned* bf16_error_ = nullptr;
+    bool bf16_ = false;
 };
 
 }  // namespace strix::xport::tp_rows_join

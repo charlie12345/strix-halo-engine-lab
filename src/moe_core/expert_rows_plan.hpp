@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace strix::moe_core::expert_rows {
 
@@ -38,6 +39,11 @@ constexpr unsigned verify_tile_rows(unsigned rows, unsigned top_k) {
     if (rows <= 1U || !moe::expert_union::admits(rows, top_k)) return 0U;
     return rows <= 4U ? 4U : 8U;
 }
+
+// Limit the plan to assignments whose expert is resident on this rank. Slot indices still address the original route.
+struct OwnerRange {
+    unsigned first, end;
+};
 
 struct Tables {
     unsigned *offsets, *touched, *experts, *begins, *rows, *slots, *tile_count, *failure;
@@ -87,6 +93,18 @@ struct Policy {
 };
 
 template <unsigned Experts, unsigned TopK>
+struct OwnedPolicy : Policy<Experts, TopK> {
+    using Base = Policy<Experts, TopK>;
+    struct View : Base::View {
+        OwnerRange owner;
+    };
+    __device__ static bool kept(const View& v, unsigned row, unsigned slot) {
+        const unsigned id = Base::expert(v, row, slot);
+        return id >= v.owner.first && id < v.owner.end;
+    }
+};
+
+template <unsigned Experts, unsigned TopK>
 using Planner = device_plan::PackedPlan<Policy<Experts, TopK>>;
 
 // Words of the one device buffer `enqueue` slices: planner scratch, then the tables for capacity `rows` and tiles of at least
@@ -102,10 +120,12 @@ constexpr std::size_t words(unsigned rows, unsigned min_rows_per_tile) {
 // returns the tables. cap = rows per tile (>= min_rows_per_tile).
 template <unsigned Experts, unsigned TopK>
 inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capacity, unsigned cap, unsigned min_rows_per_tile,
-                          unsigned* buffer, Tables& out, hipStream_t stream) {
+                          unsigned* buffer, Tables& out, hipStream_t stream,
+                          std::optional<OwnerRange> owner = std::nullopt) {
     using Plan = Planner<Experts, TopK>;
     if (rows == 0U || rows > capacity || rows > 65535U || cap < min_rows_per_tile || min_rows_per_tile == 0U)
         return hipErrorInvalidValue;
+    if (owner && (owner->first > owner->end || owner->end > Experts)) return hipErrorInvalidValue;
     const std::size_t assignments = std::size_t{capacity} * TopK, tiles = tile_capacity(capacity, TopK, Experts, min_rows_per_tile);
     unsigned* at = buffer;
     unsigned* const scratch = at;
@@ -118,6 +138,11 @@ inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capa
     out.slots = at; at += assignments;
     out.tile_count = at++;
     out.failure = at++;
+    if (owner) {
+        using Owned = OwnedPolicy<Experts, TopK>;
+        const typename Owned::View view{{ids, out}, *owner};
+        return device_plan::PackedPlan<Owned>::enqueue(view, rows, Experts, TopK, cap, scratch, stream, false, true);
+    }
     return Plan::enqueue(typename Policy<Experts, TopK>::View{ids, out}, rows, Experts, TopK, cap, scratch, stream);
 }
 

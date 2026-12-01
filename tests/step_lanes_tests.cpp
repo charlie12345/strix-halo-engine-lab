@@ -78,6 +78,7 @@ void width_classes() {
     const ex::CohortProgramPolicy off{false, W::exact};
     const ex::CohortProgramPolicy classes{true, W::classes};
     CHECK(off.width(4, 32) == 0U && classes.width(3, 32) == 4U && ex::CohortProgramPolicy{}.width(3, 32) == 3U);
+    CHECK(classes.width(5, 6) == 5U && classes.width(7, 6) == 0U);
     CHECK(ex::cohort_widths_name(W::exact) == "exact" && ex::cohort_widths_name(W::classes) == "classes");
 }
 
@@ -193,8 +194,10 @@ void wide_decode_table() {
     CHECK(policy.decode_width(129U, 512U) == 256U);
     CHECK(policy.decode_width(257U, 512U) == 512U);
     CHECK(policy.decode_width(513U, 1024U) == 1024U);
-    CHECK(policy.decode_width(513U, 1023U) == 0U);
-    CHECK(policy.decode_width(33U, 63U) == 0U);
+    CHECK(policy.decode_width(513U, 1023U) == 513U);
+    CHECK(policy.decode_width(33U, 63U) == 33U);
+    CHECK(policy.decode_width(63U, 63U) == 63U);
+    CHECK(policy.decode_width(64U, 63U) == 0U);
     policy.enabled = false;
     CHECK(policy.decode_width(64U, 512U) == 0U);
 

@@ -5,7 +5,7 @@
 // default wherever an engine binds it; the switches only choose the schedule.
 //   STRIX_COHORT_GRAPHS=0            every multi-request step runs eagerly (the incumbent launch sequence)
 //   STRIX_COHORT_WIDTHS=exact        one program per request count
-//   STRIX_COHORT_WIDTHS=classes      padded width classes for table-backed decode
+//   STRIX_COHORT_WIDTHS=classes      replay padded classes where they fit
 //   STRIX_COHORT_GRAPH_OUTPUT=1      capture the output of unpadded programs where the binding supports it
 
 #include "strix/env_flags.hpp"
@@ -50,12 +50,16 @@ struct CohortProgramPolicy {
     bool capture_output = false;
 
     [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
-        return enabled ? serve::forward_graph_width(lanes, std::min(capacity, kStepMaskRows),
-                                                    widths == CohortWidths::classes) : 0U;
+        return decode_width(lanes, std::min(capacity, kStepMaskRows));
     }
 
     [[nodiscard]] std::uint32_t decode_width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
-        return enabled ? serve::forward_graph_width(lanes, capacity, widths == CohortWidths::classes) : 0U;
+        if (!enabled) return 0U;
+        if (widths == CohortWidths::classes) {
+            if (const auto padded = serve::forward_graph_width(lanes, capacity, true); padded != 0U) return padded;
+        }
+        // A non-class capacity can still replay an unpadded cohort at its live width.
+        return serve::forward_graph_width(lanes, capacity, false);
     }
 };
 

@@ -3,6 +3,7 @@
 // per-lane selection transaction. Invariant: every request's ids equal its solo run (with the selection policy applied
 // row by row), whatever the hooks propose, restore or group; the backend's committed context is the request's.
 #include "strix/env_flags.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 
 #include <algorithm>
@@ -56,6 +57,12 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t max_batch_verify_rows() const override { return batch_rows; }
     std::uint32_t max_positions() const override { return 4096; }
+    bool supports_decode_overlap() const override { return record_advance; }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        advance.push_back(overlap.advances_greedy());
+        forward();
+        overlap.prepare_next();
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         if (first) ctx_.at(lane).clear();
@@ -243,6 +250,8 @@ public:
     bool reject_prefix_restore = false;
     std::vector<std::uint32_t> restored_lanes;
     bool drafts_on = false, track_weight_routes = false, in_pass = false;
+    bool record_advance = false;
+    std::vector<bool> advance;
     unsigned bound_selections = 0;
     std::map<std::uint32_t, std::shared_ptr<strix::MtpSelectionTransaction>> selections_;
     std::map<std::uint32_t, PassSelection> passes_;
@@ -339,6 +348,36 @@ void test_paged_prefix() {
     result = run_all(tight_decoder);
     check(result.at(old.id).restored == 0U && result.at(recent.id).restored == (enabled ? 16U : 0U),
           "paged budget: a newer prefix evicts the old image");
+}
+
+
+void test_decode_advance_admission() {
+    HookBackend backend(2, 16);
+    backend.record_advance = true;
+    CohortConfig config;
+    config.context_draft = false;
+    CohortDecoder decoder(backend, config);
+    const auto request_a = request(96, 3, 10, 4);
+    decoder.submit(request_a);
+    while (backend.forwards == 0U) decoder.step(1U);
+    check(std::ranges::none_of(backend.advance, [](bool advance) { return advance; }),
+          "decode advance: defer to an externally queued request");
+    const auto completed = run_all(decoder);
+    check(completed.at(96).ids == solo(request_a), "decode advance: greedy IDs");
+    const bool expect_advance = decode_advance_enabled() && strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE");
+    check(std::ranges::any_of(backend.advance, [](bool advance) { return advance; }) == expect_advance,
+          "decode advance: arm an eligible greedy step");
+    check(backend.advance.empty() || !backend.advance.back(), "decode advance: stop at the token limit");
+
+    backend.advance.clear();
+    auto sampled = request(97, 3, 6, 8);
+    sampled.sampling.temperature = 0.4F;
+    decoder.submit(sampled);
+    const auto selected = run_all(decoder);
+    check(selected.at(97).ids.size() == sampled.max_tokens && backend.logit_reads != 0U,
+          "decode advance: host sampling still reads its rows");
+    check(std::ranges::none_of(backend.advance, [](bool advance) { return advance; }),
+          "decode advance: keep host sampling on its normal completion");
 }
 
 void test_device_drafts(bool context) {
@@ -637,6 +676,7 @@ void test_selection_refusal() {
 }  // namespace
 
 int main() {
+    test_decode_advance_admission();
     test_device_drafts(false);
     test_device_drafts(true);
     test_uniform_verify_windows(64, 5);

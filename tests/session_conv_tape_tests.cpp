@@ -175,6 +175,37 @@ void tape_equals_replay(unsigned prefix, unsigned rows, unsigned keep, bool expe
     check(taped.history == replayed.history, "next append equal");
 }
 
+void adopt_taped_preview() {
+    for (const auto keep : {0U, 2U, 5U}) {
+        Lane<8U> ordinary, preview;
+        for (auto* lane : {&ordinary, &preview}) {
+            lane->tape.resize(8U * lane->state.convolution_row_elements());
+            lane->state.bind_convolution_tape(lane->tape, 8U);
+            lane->append(3U, false);
+        }
+        const auto first = preview.state.committed();
+        ordinary.append(5U, true);
+        std::ranges::copy(preview.history, preview.history_backup.begin());
+        std::ranges::copy(ordinary.history, preview.history.begin());
+        std::ranges::copy(ordinary.tape, preview.tape.begin());
+        std::ranges::copy(ordinary.keys, preview.keys.begin());
+        bool refused = false;
+        try {
+            preview.state.adopt_resident_tape({first, 5U}, preview.history);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused && !preview.state.staged(), "reject a preview that aliases its checkpoint");
+        preview.state.adopt_resident_tape({first, 5U}, preview.history_backup);
+        check(preview.state.staged() && preview.state.committed() == first, "preview remains tentative until commit");
+        ordinary.commit(keep);
+        preview.commit(keep);
+        check(preview.history == ordinary.history && preview.state.committed() == ordinary.state.committed(),
+              "adopted prefix leaves the same history and frontier");
+        check(preview.replays == 0U, "adopted tape does not replay");
+    }
+}
+
 // A staged window is offered (with its tape mode) to the backend's window program after its checkpoints; a run window publishes
 // exactly what the eager window publishes (taped partial commits, no replay); other appends are never offered.
 void window_program_gate() {
@@ -398,6 +429,7 @@ void certain_and_staged_batch() {
 }  // namespace
 
 int main() {
+    adopt_taped_preview();
     // Verify windows: R = 1..8, every kept prefix, with and without committed history before the window.
     for (unsigned prefix : {0U, 1U, 2U, 5U, 37U})
         for (unsigned rows = 1; rows <= 8U; ++rows)

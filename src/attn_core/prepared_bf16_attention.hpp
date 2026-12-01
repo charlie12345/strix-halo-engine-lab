@@ -697,4 +697,75 @@ hipError_t append_prepared_bf16_projected(unsigned kv_heads, unsigned window, co
     return hipSuccess;
 }
 
+struct PreparedBf16PrefillGroup {
+    PreparedGqaAttentionRows rows;
+    PreparedBf16Cache cache;
+    RelativeBiasProjection projection;
+};
+
+template <class Policy>
+struct PreparedBf16PrefillGrid {
+    unsigned end_tile[kMaxPreparedBf16Lanes];
+    typename Policy::Args attention[kMaxPreparedBf16Lanes];
+};
+
+template <class Policy>
+__global__ __launch_bounds__(Policy::Shape::threads)
+    __attribute__((amdgpu_waves_per_eu(waves_per_eu<Policy>()))) void flash_prefill_groups(
+        PreparedBf16PrefillGrid<Policy> grid) {
+    unsigned group = 0U;
+    while (blockIdx.x >= grid.end_tile[group]) ++group;
+    const unsigned first_tile = group == 0U ? 0U : grid.end_tile[group - 1U];
+    flash_body<Policy>(grid.attention[group], nullptr, 1U, 0U, blockIdx.x - first_tile);
+}
+
+// Every member owns its KV destination, causal range and query tile geometry.
+// Prefix sums cover the real query tiles only. The final tile of each member
+// keeps the same partial-row mask as its standalone flash.
+template <class Policy, bool ProducersCheckBiasAndSinks = false>
+hipError_t append_prepared_bf16_projected_groups(unsigned kv_heads, unsigned window,
+    std::span<const PreparedBf16PrefillGroup> groups, unsigned* failure, hipStream_t stream) {
+    static_assert(DenseProjectedBias<Policy>);
+    using Shape = typename Policy::Shape;
+    constexpr unsigned tile_rows = positions_per_block<Policy>();
+    if (groups.empty() || groups.size() > kMaxPreparedBf16Lanes || kv_heads > UINT_MAX / Shape::dim)
+        return hipErrorInvalidValue;
+
+    PreparedBf16PrefillGrid<Policy> grid{};
+    static_assert(sizeof(grid) <= 4096U);
+    unsigned tiles = 0U;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto& [rows, cache, projection] = groups[i];
+        const PreparedBf16ProjectedArgs args{
+            bind_prepared_bf16<Policy>(kv_heads, window, 0U, rows, cache, failure), projection};
+        if (!Policy::valid(args) || !rows.keys || !rows.values || cache.keys == cache.values)
+            return hipErrorInvalidValue;
+        const unsigned count = 1U + (rows.count - 1U) / tile_rows;
+        if (count > UINT_MAX - tiles) return hipErrorInvalidValue;
+        tiles += count;
+        grid.end_tile[i] = tiles;
+        grid.attention[i] = args;
+    }
+
+    const unsigned width = kv_heads * Shape::dim;
+    for (const auto& [rows, cache, projection] : groups) {
+        const attn::cache_rows::Rows layout{width, cache.wrapped ? cache.slots : 0U};
+        const auto status = cache_rows::store_pair(
+            {rows.keys, width, nullptr, rows.first_position, rows.count, layout, cache.keys, failure},
+            {rows.values, width, nullptr, rows.first_position, rows.count, layout, cache.values, failure}, stream);
+        if (status != hipSuccess) return status;
+    }
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_prefill_groups<Policy>, dim3(tiles, kv_heads),
+                         dim3(Shape::threads), 0, stream, grid);
+    if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    if constexpr (!ProducersCheckBiasAndSinks) {
+        for (const auto& group : groups) {
+            const auto status = enqueue_validate_prepared_finite(group.rows, kv_heads * Shape::group, kv_heads,
+                Shape::dim, 0U, failure, stream);
+            if (status != hipSuccess) return status;
+        }
+    }
+    return hipSuccess;
+}
+
 }  // namespace strix::attn_core::dense

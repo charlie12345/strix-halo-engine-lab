@@ -1536,22 +1536,45 @@ private:
                     rows, inputs, weights, work, prep, operand_failure, device_position, prep_groups_, prep_lanes);
             };
 #if defined(__HIPCC__)
-            // A single prefill chunk in one window (the route mini_hip_bias_in_attention admits) projects the relative
-            // bias inside the flash: the prepare stage skips the [row][head][distance] image and its producer, the
-            // flash computes the same logits and flags (shared DenseProjectedBias trait). The null-order count needs
-            // the image producer, so it keeps the image route.
+            // Both solo and grouped prefill can skip the relative-bias image.
+            // Admit every sequence before dropping the image producer.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            if (single && single->state.kv.form == kv::Form::bf16 && !adapter.null_applications &&
-                route_.attention_rows >= rows &&
-                mini_hip_bias_in_attention(rows, key_splits(image_of(*single, 0U)), device_position,
-                                           work.relative_features, bias_weights)) {
+            // The single route keeps paged BF16 KV (the flash reads the pages); the grouped batch needs linear KV.
+            const auto can_project = [&](const auto& group) {
+                return group.state.kv.form == kv::Form::bf16 && route_.attention_rows >= group.chunk.rows &&
+                    mini_hip_bias_in_attention(group.chunk.rows, key_splits(image_of(group, 0U)), device_position,
+                                               work.relative_features, bias_weights);
+            };
+            const bool projected_group = !single && packed_prompt_projections_ && host_attention_positions() &&
+                                         std::ranges::all_of(groups, [&](const auto& group) {
+                                             return !group.kv_pages && !group.state.kv.pages && can_project(group);
+                                         });
+            if (!adapter.null_applications && ((single && can_project(*single)) || projected_group)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
                     projected{{{{{{stream_}, prepared_round_fold_}, operand_image}}, chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
                               lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace};
                 check(prepare(projected));
-                check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
-                    work.relative_features, bias_weights, failure, stream_, single->state.kv.pages));
+                if (single) {
+                    check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
+                        work.relative_features, bias_weights, failure, stream_, single->state.kv.pages));
+                } else {
+                    std::array<dense::PreparedBf16PrefillGroup, dense::kMaxPreparedBf16Lanes> batch;
+                    std::size_t base = 0U, count = 0U;
+                    const auto launch = [&] {
+                        check(dense::append_prepared_bf16_projected_groups<detail::MiniHipAttentionProjectedPolicy, true>(
+                            kKvHeads, mini_prepared_gqa_window(visit), std::span(batch).first(count), failure, stream_));
+                        count = 0U;
+                    };
+                    for (const auto& group : groups) {
+                        const auto* features = work.relative_features + base * kQueryHeads * kRelativeWidth;
+                        batch[count++] = {image_of(group, base), cache_of(group),
+                            {features, bias_weights, kQueryHeads, kRelativeExtent}};
+                        base += group.chunk.rows;
+                        if (count == batch.size()) launch();
+                    }
+                    if (count != 0U) launch();
+                }
             } else
 #else
             // A single multi-row prompt chunk in one window projects the relative bias inside the CUDA flash (lever

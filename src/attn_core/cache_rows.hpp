@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 
 #include "strix/attn/cache_rows.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "wmma_types.hpp"  // ImageEpilogue: the operand rounding the attention cores read (tile::to_bf16)
 
 #include <cstddef>

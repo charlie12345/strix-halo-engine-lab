@@ -1039,7 +1039,7 @@ __global__ __launch_bounds__(256) void project_union(const unsigned char* gate,c
     const unsigned long long out_row=2ULL*top_k*rows;
     for (unsigned job = 0; job < tile.count; ++job) {
         unsigned r, slot;
-        if (!tile.assignment(plan, job, r, slot)) continue;
+        if (!tile.assignment(job, r, slot)) continue;
         __syncthreads();
         const unsigned long long at=static_cast<unsigned long long>(r)*hidden;
         for(unsigned i=threadIdx.x;i<hidden;i+=256U) local_codes[i]=codes[at+i];
@@ -1095,7 +1095,7 @@ __global__ __launch_bounds__(256) void down_rawdots_kq_union(const unsigned char
     }
     for (unsigned job = 0; job < tile.count; ++job) {
         unsigned r, slot;
-        if (!tile.assignment(plan, job, r, slot)) continue;
+        if (!tile.assignment(job, r, slot)) continue;
         const unsigned long long rs=static_cast<unsigned long long>(r)*top_k+slot;
         __syncthreads();
         for(unsigned i=16U*threadIdx.x;i<width;i+=4096U)

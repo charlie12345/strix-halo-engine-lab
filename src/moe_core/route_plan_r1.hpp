@@ -51,6 +51,7 @@ constexpr bool valid_column_limit(unsigned columns) {
     switch (format) {
     case MatrixFormat::nvfp4: block = weight::microscaled::kNvfp4BlockColumns; break;
     case MatrixFormat::mxfp8: block = weight::microscaled::kMxfp8BlockColumns; break;
+    case MatrixFormat::affine4: block = weight::microscaled::kAffine4BlockColumns; break;
     case MatrixFormat::sp3: block = weight::microscaled::PackedOperand<MatrixFormat::sp3>::kBlockColumns; break;
     default: return std::nullopt;
     }

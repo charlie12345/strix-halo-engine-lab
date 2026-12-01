@@ -385,9 +385,12 @@ bool run_r1_dot(typename Device::Stream stream, unsigned width) {
     constexpr std::array<std::uint8_t, 6> fp8_codes{0x01U, 0x30U, 0x35U, 0x3fU, 0x9bU, 0xbcU};
     using Sp3 = strix::weight::sp::SP3Storage;
     constexpr bool sp3 = Format == packed::MatrixFormat::sp3;
-    constexpr unsigned ratio = Operand::kNvfp4 ? 2U : 1U;
+    constexpr bool affine = Format == packed::MatrixFormat::affine4;
+    constexpr unsigned ratio = (Operand::kNvfp4 || affine) ? 2U : 1U;
+    const auto tag_bytes = std::size_t{rows} * width / Operand::kBlockColumns;
+    const auto aux_bytes = sp3 ? 4U : tag_bytes + (affine ? 2U * rows + packed::kAffine4TableBytes : 0U);
     Managed<Device, std::uint8_t> codes(sp3 ? rows * Sp3::row_bytes(width) : std::size_t{rows} * width / ratio);
-    Managed<Device, std::uint8_t> scales(sp3 ? 4U : std::size_t{rows} * width / Operand::kBlockColumns);
+    Managed<Device, std::uint8_t> scales(aux_bytes);
     Managed<Device, Input> input(width);
     Managed<Device, float> output(rows + 1U);
     const packed::PackedMatrix matrix{codes.data, scales.data, rows, width, sp3 ? -10.0F : 13.0F / 31.0F, order};
@@ -406,17 +409,30 @@ bool run_r1_dot(typename Device::Stream stream, unsigned width) {
             }
         }
     } else {
+        if constexpr (affine) {
+            std::ranges::fill(scales.span(), 0U);
+            // Distinct row factors and tag factors in the affine sidecar.
+            auto* row_scales = scales.data + tag_bytes;
+            auto* table = row_scales + 2U * rows;
+            for (unsigned row = 0; row < rows; ++row)
+                row_scales[2U * row + 1U] = static_cast<std::uint8_t>(0x34U + row % 5U);
+            for (unsigned tag = 0; tag < fp4_scales.size(); ++tag) {
+                table[4U * tag + 1U] = static_cast<std::uint8_t>(0x30U + tag);
+                table[4U * tag + 3U] = static_cast<std::uint8_t>(0xbcU - tag);
+            }
+        }
         for (unsigned row = 0; row < rows; ++row) {
             for (unsigned byte = 0; byte < width / ratio; ++byte) {
                 const auto index = std::size_t{row} * (width / ratio) + byte;
                 const auto seed = 11U * row + 7U * byte + byte / 3U;
-                if constexpr (Operand::kNvfp4) codes.data[index] = static_cast<std::uint8_t>(seed & 0xffU);
+                if constexpr (Operand::kNvfp4 || affine) codes.data[index] = static_cast<std::uint8_t>(seed & 0xffU);
                 else codes.data[index] = fp8_codes[seed % fp8_codes.size()];
             }
             for (unsigned block = 0; block < width / Operand::kBlockColumns; ++block) {
                 const auto index = row * (width / Operand::kBlockColumns) + block;
                 const auto variation = (row + 3U * block) % fp4_scales.size();
                 if constexpr (Operand::kNvfp4) scales.data[index] = fp4_scales[variation];
+                else if constexpr (affine) scales.data[index] = static_cast<std::uint8_t>(variation);
                 else scales.data[index] = static_cast<std::uint8_t>(125U + variation);
             }
         }

@@ -7,6 +7,7 @@
 // Block scale rule (mse@2): the candidates are the E4M3 rounding of amax_block / (6 outer) and its two neighbours on each
 // side (codes clamped to [0, 0x7e]); the candidate with the smallest squared error of the decoded block wins, ties to the
 // lower code. Codes: nearest E2M1 of value / (scale outer), ties to even, saturating at +-6.
+// The optimal21 policy considers 4 codes below and 16 above the same center, with an expert amax floor of 1e-6.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -30,13 +31,14 @@
 
 namespace strix::weight::microscaled {
 
-enum class Nvfp4ScaleSearch : std::uint8_t { mse_radius2, mse_radius10, mse_exhaustive };
+enum class Nvfp4ScaleSearch : std::uint8_t { mse_radius2, mse_radius10, mse_exhaustive, mse_optimal21 };
 
 inline constexpr std::string_view nvfp4_pack_identity(Nvfp4ScaleSearch policy) {
     switch (policy) {
         case Nvfp4ScaleSearch::mse_radius2: return "mse@2";
         case Nvfp4ScaleSearch::mse_radius10: return "nvfp4-weight-mse-radius10@1";
         case Nvfp4ScaleSearch::mse_exhaustive: return "nvfp4-weight-mse-exhaustive@1";
+        case Nvfp4ScaleSearch::mse_optimal21: return "nvfp4-weight-mse-optimal21@1";
     }
     return {};
 }
@@ -96,7 +98,15 @@ inline void encode_nvfp4_row(std::span<const float> x, float outer, std::span<st
         nvfp4_pack_identity(policy).empty())
         throw std::invalid_argument("NVFP4 encode: inconsistent row");
     constexpr int last = 0x7e;
-    const int radius = policy == Nvfp4ScaleSearch::mse_radius2 ? 2 : 10;
+    const auto [below, above] = [policy, last] {
+        switch (policy) {
+            case Nvfp4ScaleSearch::mse_radius2: return std::pair{2, 2};
+            case Nvfp4ScaleSearch::mse_radius10: return std::pair{10, 10};
+            case Nvfp4ScaleSearch::mse_optimal21: return std::pair{4, 16};
+            case Nvfp4ScaleSearch::mse_exhaustive: return std::pair{last, last};
+        }
+        throw std::invalid_argument("NVFP4 encode: unknown scale search");
+    }();
     for (std::size_t b = 0; b < scales.size(); ++b) {
         const float* block = x.data() + b * kNvfp4BlockColumns;
         float amax = 0.0F;
@@ -105,8 +115,8 @@ inline void encode_nvfp4_row(std::span<const float> x, float outer, std::span<st
             amax = std::fmax(amax, std::fabs(block[i]));
         }
         const int center = detail::nearest_scaled_code<scalar_float::e4m3, last>(amax, 6.0 * double{outer});
-        const int first = policy == Nvfp4ScaleSearch::mse_exhaustive ? 0 : std::max(0, center - radius);
-        const int end = policy == Nvfp4ScaleSearch::mse_exhaustive ? last : std::min(last, center + radius);
+        const int first = std::max(0, center - below);
+        const int end = std::min(last, center + above);
         std::uint8_t best = 0U;
         double best_error = -1.0;
         for (int s = first; s <= end; ++s) {
@@ -151,6 +161,7 @@ inline Nvfp4Matrix transcode_mxfp8_to_nvfp4(std::span<const std::uint8_t> codes,
         for (const float v : row) amax = std::fmax(amax, std::fabs(v));
     }
     Nvfp4Matrix out;
+    if (policy == Nvfp4ScaleSearch::mse_optimal21) amax = std::max(amax, 1.0e-6F);
     out.outer = nvfp4_outer_scale(amax);
     out.codes.resize(rows * columns / 2U);
     out.scales.resize(rows * (columns / kNvfp4BlockColumns));

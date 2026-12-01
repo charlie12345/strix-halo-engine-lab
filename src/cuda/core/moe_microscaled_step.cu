@@ -9,6 +9,7 @@ cudaError_t launch_width(const StepArgs& args, packed::MatrixFormat format, cuda
     switch (format) {
     case packed::MatrixFormat::nvfp4: return enqueue_step<Rows, packed::MatrixFormat::nvfp4, kStepTopK, GateUp>(args, stream);
     case packed::MatrixFormat::mxfp8: return enqueue_step<Rows, packed::MatrixFormat::mxfp8, kStepTopK, GateUp>(args, stream);
+    case packed::MatrixFormat::affine4:
     case packed::MatrixFormat::sp3: break;
     }
     return cudaErrorInvalidValue;

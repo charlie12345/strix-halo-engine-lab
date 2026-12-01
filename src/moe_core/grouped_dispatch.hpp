@@ -46,6 +46,7 @@ struct HipBackend {
     static constexpr unsigned rows_per_tile = grouped_microscaled::kRowsPerTile;
     static constexpr auto fits = grouped_microscaled::fits;
     static constexpr bool supports_sp3 = true;
+    static constexpr bool supports_affine4 = true;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto fits_matrix_tile = grouped_microscaled::fits_tile<Format>;
 
@@ -209,6 +210,12 @@ inline constexpr bool has_sp3 = requires {
 };
 
 template<class Config, class Backend>
+inline constexpr bool has_affine4 = requires {
+    requires Config::supports_affine4;
+    requires Backend::supports_affine4;
+};
+
+template<class Config, class Backend>
 inline bool fits_tile(unsigned layer, typename Config::Projection projection, const TileRows& tile) {
     using Projection = typename Config::Projection;
     using weight::microscaled::MatrixFormat;
@@ -223,6 +230,10 @@ inline bool fits_tile(unsigned layer, typename Config::Projection projection, co
     case MatrixFormat::sp3:
         if constexpr (has_sp3<Config, Backend>)
             return Backend::template fits_matrix_tile<MatrixFormat::sp3>(tile, inputs, outputs);
+        break;
+    case MatrixFormat::affine4:
+        if constexpr (has_affine4<Config, Backend>)
+            return Backend::template fits_matrix_tile<MatrixFormat::affine4>(tile, inputs, outputs);
         break;
     }
     return false;
@@ -246,6 +257,12 @@ inline typename Backend::Status project(unsigned layer, const A& args, typename 
         if constexpr (has_sp3<Config, Backend>) {
             if constexpr (in_place_rows<A>) return Backend::template launch_indirect<MatrixFormat::sp3>(args, stream);
             else return Backend::template launch_projection<MatrixFormat::sp3>(args, stream);
+        }
+        break;
+    case MatrixFormat::affine4:
+        if constexpr (has_affine4<Config, Backend>) {
+            if constexpr (in_place_rows<A>) return Backend::template launch_indirect<MatrixFormat::affine4>(args, stream);
+            else return Backend::template launch_projection<MatrixFormat::affine4>(args, stream);
         }
         break;
     }
@@ -280,6 +297,13 @@ inline typename Backend::Status project_activated(unsigned layer, const A& args,
                 else return Backend::template launch_activated<MatrixFormat::sp3>(args, stream);
             }
             break;
+        case MatrixFormat::affine4:
+            if constexpr (has_affine4<Config, Backend>) {
+                if constexpr (in_place_rows<A>)
+                    return Backend::template launch_activated_indirect<MatrixFormat::affine4>(args, stream);
+                else return Backend::template launch_activated<MatrixFormat::affine4>(args, stream);
+            }
+            break;
         }
     } else {
         (void)layer, (void)args, (void)stream;
@@ -307,6 +331,9 @@ inline typename Backend::Status project_image(unsigned layer, const A& args, typ
         case MatrixFormat::mxfp8: return Backend::template launch_image<MatrixFormat::mxfp8>(args, stream);
         case MatrixFormat::sp3:
             if constexpr (has_sp3<Config, Backend>) return Backend::template launch_image<MatrixFormat::sp3>(args, stream);
+            break;
+        case MatrixFormat::affine4:
+            if constexpr (has_affine4<Config, Backend>) return Backend::template launch_image<MatrixFormat::affine4>(args, stream);
             break;
         }
     } else {

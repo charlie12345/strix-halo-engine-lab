@@ -1671,7 +1671,7 @@ public:
     }
 
 private:
-    friend class MiniResidentDSpark;
+    friend class MiniDSparkTarget;
     friend class MiniDFlashTarget;
     [[nodiscard]] bool eager_kv() const {
         return layout_.paged() || layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;

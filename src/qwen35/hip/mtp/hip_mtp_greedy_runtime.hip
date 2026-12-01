@@ -1,4 +1,5 @@
 #include "strix/env_flags.hpp"
+#include "strix/spec/resident_runtime.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/mtp_cohort_partition.hpp"
 #include "strix/cohort_small_plan.hpp"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 namespace strix {
 namespace {
@@ -237,9 +239,12 @@ std::uint32_t HipMtpGreedyRuntime::begin_cycle_draft(const HipMtpTargetHiddenTic
     std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model) {
     ServeDraftScope serve_draft;
     const auto depth=draft_begin(initial,max_candidates,budget,eos,cost_model);
-    if(!drafting()) return depth;
-    while(draft_launch_step() && draft_after_step()) {}
-    draft_end();
+    if (spec::resident_runtime_enabled()) {
+        spec::run_resident_draft_chain(*this);
+    } else if (drafting()) {
+        while (draft_launch_step() && draft_after_step()) {}
+        draft_end();
+    }
     return depth;
 }
 std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& initial,
@@ -718,18 +723,23 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
     const bool measure_verify = strix::serve::cycle_receipt_enabled();
     const auto verify_start = measure_verify ? Clock::now() : Clock::time_point{};
     if(i.window) {
-        HipMtpVerifiedTargetRows verified;
-        try {
-            verified=i.window->verify(*i.session,*i.dispatcher,initial,i.candidates,budget,eos,
+        const auto verify = [&] {
+            return i.window->verify(*i.session,*i.dispatcher,initial,i.candidates,budget,eos,
                 i.mtp->draft_head()?std::span<const float>(i.probabilities):std::span<const float>{},
                 i.target->token_sampler()?i.mtp->sampled_drafts():std::span<const TokenDraft>{},
                 i.mtp->draft_head()?std::span<const float>(i.runner_ups):std::span<const float>{},transaction);
-        } catch(...) {fail_cycle();throw;}
-        std::optional<double> verify_ms;
-        if(measure_verify) verify_ms = std::chrono::duration<double, std::milli>(Clock::now()-verify_start).count();
-        auto out = finish_cycle(initial,std::move(verified),budget,eos);
-        out.verify_wall_ms = verify_ms;
-        return out;
+        };
+        const auto commit = [&](HipMtpVerifiedTargetRows verified) {
+            std::optional<double> verify_ms;
+            if(measure_verify) verify_ms = std::chrono::duration<double, std::milli>(Clock::now()-verify_start).count();
+            auto out = finish_cycle(initial,std::move(verified),budget,eos);
+            out.verify_wall_ms = verify_ms;
+            return out;
+        };
+        const auto cancel = [&] { if (drafting()) fail_cycle(); };
+        if (spec::resident_runtime_enabled()) return spec::settle_resident_draft(verify, commit, cancel);
+        auto verified = spec::resident_draft_transaction(verify, cancel);
+        return commit(std::move(verified));
     }
     static_cast<void>(depth);
     HipMtpGreedyCycleResult out;
@@ -1437,6 +1447,21 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
 std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,std::uint32_t cap,
     HipMtpGreedyCohortStats* stats,bool full_batches) {
     require(cap>=1U,"MTP cohort draft needs at least the pending row");
+    if (spec::resident_runtime_enabled()) {
+        const bool split = full_batches && draft_batch_enabled(members, true) &&
+                           members.size() > hip_mtp_draft_batch_rows;
+        if (split) {
+            for (std::size_t m = 0; m < members.size(); ++m)
+                for (std::size_t other = 0; other < m; ++other)
+                    require(members[m].runtime != members[other].runtime,
+                            "MTP cohort cycle requires distinct sessions");
+        }
+        const auto capacity = split ? hip_mtp_draft_batch_rows : std::numeric_limits<unsigned>::max();
+        return spec::open_resident_draft_round(members, capacity, spec::DraftPassPacking::balanced,
+            [&](auto part, auto& open) {
+                static_cast<void>(cohort_draft_phase(part, cap, open, stats, full_batches));
+            }, [](const auto& member) { member.runtime->fail_cycle(); });
+    }
     std::vector<bool> open(members.size(),false);
     try {
         if (!full_batches || !draft_batch_enabled(members, true) || members.size() <= hip_mtp_draft_batch_rows) {

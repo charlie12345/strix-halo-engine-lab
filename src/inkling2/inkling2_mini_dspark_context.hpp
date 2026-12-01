@@ -1,296 +1,31 @@
 #pragma once
 
-#include "core/bf16_reference.hpp"
-#include "core/weight_slice_loader.hpp"
 #include "inkling2_mini_dspark_cache.hpp"
-#include "inkling2_mini_resident_backend.hpp"
-#include "ops/rope/split_half_device.hpp"
-#include "strix/spec/lane/block_batch.hpp"
-#include "spec/dflash/dflash_rows.hpp"
-#include "spec/dspark/device/resident_taps.hpp"
-
-#if defined(__HIPCC__)
-#include "core/hip_weight_uploader.hpp"
-#else
-#include "cuda/core/weight_uploader.hpp"
-#endif
+#include "inkling2_mini_resident_weights.hpp"
+#include "spec/dspark/device/resident_context.hpp"
 
 namespace strix::inkling2 {
 
-class MiniDSparkDeviceWeights {
-    using D = MiniDSparkCheckpoint;
-
-    static void require(weight::Status status) {
-        if (!status) throw std::runtime_error("DSpark: " + status.detail);
-    }
-
-    static weight::ResidentSlicePlan read(const weight::TensorLookup& source) {
-        std::vector<weight::ResidentSlicePlan::NamedTensor> tensors;
-        for (const auto& tensor : D::schema().tensors)
-            tensors.push_back({tensor.name, source.find(tensor.name)});
-        return weight::ResidentSlicePlan::make(std::move(tensors), MiniResidentWeightPlan::kAlignment);
-    }
-
-    static weight::TensorLookup open(const std::string& path) {
-        weight::TensorLookup input;
-        require(input.open_safetensors(path, D::schema()));
-        return input;
-    }
-
-    MiniDSparkDeviceWeights(const weight::TensorLookup& source, mini_gpu::Stream stream)
-        : MiniDSparkDeviceWeights(source, read(source), stream) {}
-
-    MiniDSparkDeviceWeights(const weight::TensorLookup& source, const weight::ResidentSlicePlan& plan,
-                            mini_gpu::Stream stream)
-        : storage_(plan.bytes()), tensors_(weight::ResidentSlices::bind(plan, storage_.span())),
-          fusion_(MiniDSparkTapPlan::count * MiniDSparkTapPlan::count) {
-#if defined(__HIPCC__)
-        core::HipWeightUploader uploader;
-#else
-        cuda::core::WeightUploader uploader;
-#endif
-        core::WeightSliceLoader loader(uploader, {});
-        loader.load_resident(plan, storage_.span());
-        std::array<float, MiniDSparkTapPlan::count * MiniDSparkTapPlan::count> coefficients{};
-        require(source.read_floats("fuse_weight", coefficients));
-        for (unsigned row = 0; row < MiniDSparkTapPlan::count; ++row)
-            core::softmax_bf16_reference(std::span(coefficients).subspan(row * MiniDSparkTapPlan::count,
-                                                                       MiniDSparkTapPlan::count));
-        mini_gpu::copy(fusion_.data(), coefficients.data(), sizeof(coefficients), mini_gpu::host_to_device, stream);
-        mini_gpu::synchronize(stream);
-    }
-
-public:
-    MiniDSparkDeviceWeights(const std::string& path, mini_gpu::Stream stream)
-        : MiniDSparkDeviceWeights(open(path), stream) {}
-
-    // The sidecar's header against the model's MTP block schema, read before any device resource is reserved for it:
-    // empty when this loader accepts the file, else the loader's reason (an auto-discovered sidecar is then declined).
-    // The schema fixes every tensor's name and shape; no target-checkpoint identity is stored in the sidecar, so a
-    // same-schema drafter trained elsewhere loads (verification keeps the ids exact; only its acceptance can differ).
-    [[nodiscard]] static std::string sidecar_problem(const std::string& path) {
-        try {
-            weight::TensorLookup input;
-            const auto status = input.open_safetensors(path, D::schema());
-            if (!status) return status.detail.empty() ? std::string("unreadable sidecar") : status.detail;
-            for (const auto& tensor : D::schema().tensors) static_cast<void>(input.find(tensor.name));
-            return {};
-        } catch (const std::exception& error) {
-            return error.what();
-        }
-    }
-
-    [[nodiscard]] const std::uint16_t* get(std::string_view name) const { return tensors_.bf16(name).data(); }
-    [[nodiscard]] const float* fusion(unsigned row) const { return fusion_.data() + row * MiniDSparkTapPlan::count; }
-
-private:
-    mini_gpu::Buffer<std::uint8_t> storage_;
-    weight::ResidentSlices tensors_;
-    mini_gpu::Buffer<float> fusion_;
+struct MiniDSparkTraits {
+    using Checkpoint = MiniDSparkCheckpoint;
+    using Taps = MiniDSparkTapPlan;
+    using CachePlan = MiniDSparkCachePlan;
+    static constexpr auto weight_alignment = MiniResidentWeightPlan::kAlignment;
+    static constexpr auto projection_rows = kMiniDSparkContextProjectionRows;
+    static constexpr auto hidden_width = kHiddenWidth;
+    static constexpr auto head_width = kHeadWidth;
+    static constexpr auto kv_width = kKvWidth;
+    static constexpr auto kv_heads = kKvHeads;
+    static constexpr auto query_width = kQueryWidth;
+    static constexpr auto query_heads = kQueryHeads;
+    static constexpr auto vocabulary = kVocabulary;
+    static constexpr auto output_vocabulary = kOutputVocabulary;
+    static constexpr auto logit_softcap = kLogitSoftcap;
+    static constexpr auto max_context = kMaxContext;
+    static constexpr float attention_scale = 0.08838834764831845F;
+    static constexpr float attention_scale_log2 = attention_scale * 1.4426950408889634F;
 };
 
-namespace mini_dspark_device {
-
-inline void rms(float* input, const std::uint16_t* gain, float* output,
-                unsigned rows, unsigned width, mini_gpu::Stream stream) {
-#if defined(__HIPCC__)
-    const auto status = ops::norm::enqueue_rms_bf16_rows({input, gain, output, rows, width, width, width},
-        MiniDSparkCheckpoint::epsilon, ops::norm::RmsRowsReduction::parallel, stream);
-#else
-    const cuda_core::GroupedView layout{rows, 1U, width};
-    const auto status = cuda_core::rmsnorm_bf16(input, layout, gain, output, layout, MiniDSparkCheckpoint::epsilon, stream);
-#endif
-    mini_gpu::check(status, "normalize DSpark rows");
-}
-
-inline void norm_rotary(float* input, const std::uint16_t* gain, unsigned rows, unsigned heads,
-                        unsigned first, mini_gpu::Stream stream, const std::uint32_t* device_first = nullptr) {
-    rms(input, gain, input, rows * heads, kHeadWidth, stream);
-    const auto elements = std::size_t{rows} * heads * (kHeadWidth / 2U);
-    const ops::rope::SplitHalfBf16 rotation{input, kHeadWidth, heads, first, MiniDSparkCheckpoint::rope_theta};
-    const auto status = device_first
-        ? core::pointwise::elements(elements, ops::rope::SplitHalfBf16At{rotation, device_first}, stream)
-        : core::pointwise::elements(elements, rotation, stream);
-    mini_gpu::check(status, "rotate DSpark heads");
-}
-
-inline void fuse(const std::uint16_t* taps, const float* coefficients, const std::uint16_t* gain,
-                 float* output, unsigned rows, mini_gpu::Stream stream) {
-    mini_gpu::check(core::pointwise::elements(std::size_t{rows} * kHiddenWidth,
-        core::row_transforms::MixBf16Rows<MiniDSparkTapPlan::count>{taps, coefficients, output, kHiddenWidth}, stream),
-        "mix DSpark taps");
-    rms(output, gain, output, rows, kHiddenWidth, stream);
-}
-
-inline void store_context(session::VisitKvRows cache, const float* k, const float* v, unsigned first,
-                          unsigned rows, unsigned* failure, mini_gpu::Stream stream) {
-#if defined(__HIPCC__)
-    const attn::cache_rows::Rows layout{kKvWidth, cache.wrapped ? cache.slots : 0U};
-    mini_gpu::check(attn_core::cache_rows::store_pair(
-        {k, kKvWidth, nullptr, first, rows, layout, cache.keys, failure},
-        {v, kKvWidth, nullptr, first, rows, layout, cache.values, failure}, stream), "store DSpark KV");
-#else
-    (void)failure;
-    const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, 1.0F, cache.slots};
-    mini_gpu::check(cuda_core::kv_store_prepared_bf16(dims, k, v,
-        reinterpret_cast<__nv_bfloat16*>(cache.keys), reinterpret_cast<__nv_bfloat16*>(cache.values),
-        first, rows, cache.wrapped, stream), "store DSpark KV");
-#endif
-}
-
-}  // namespace mini_dspark_device
-
-class MiniDSparkDeviceContext {
-    using D = MiniDSparkCheckpoint;
-    static constexpr unsigned kChunk = kMiniDSparkContextProjectionRows;
-
-public:
-    MiniDSparkDeviceContext(unsigned positions, const MiniDSparkDeviceWeights& weights)
-        : weights_(weights), positions_(positions),
-          cache_plan_(std::min(kMaxContext, positions + D::block - 1U), 1U),
-          cache_(cache_plan_),
-          mixed_(kChunk * kHiddenWidth), keys_(kChunk * kKvWidth), values_(kChunk * kKvWidth),
-          markov_(kHiddenWidth) {}
-
-    struct TapLane {
-        MiniDSparkDeviceContext* context;
-        std::span<const std::uint16_t> taps;
-    };
-
-    // Consumes an append-only view bounded by the target's committed frontier.
-    // No tap bytes move to the host. A late refresh skips already expired local rows.
-    template <class Backend>
-    void refresh(std::span<const std::uint16_t> taps, Backend& backend, unsigned max_rows,
-                 unsigned* failure, mini_gpu::Stream stream) {
-        const TapLane lane{this, taps};
-        refresh_batch(std::span<const TapLane>(&lane, 1U), backend, max_rows, failure, stream);
-    }
-
-    template <class Backend>
-    static void refresh_batch(std::span<const TapLane> lanes, Backend& backend, unsigned max_rows,
-                              unsigned* failure, mini_gpu::Stream stream) {
-        if (lanes.empty()) return;
-        constexpr auto width = MiniDSparkTapPlan::width;
-        auto& scratch = *lanes.front().context;
-        const auto& weights = scratch.weights_;
-        const auto chunk = std::min(max_rows, kChunk);
-        std::vector<unsigned> ends;
-        ends.reserve(lanes.size());
-        bool any = false;
-        for (const auto& lane : lanes) {
-            const auto& context = *lane.context;
-            const auto count = lane.taps.size() / width;
-            if (chunk == 0U || lane.taps.size() % width != 0U || count < context.projected_ ||
-                count > context.positions_ || &context.weights_ != &weights)
-                throw std::invalid_argument("invalid committed DSpark context");
-            ends.push_back(static_cast<unsigned>(count));
-            any = any || count != context.projected_;
-        }
-        if (!any) return;
-
-        std::vector<spec::LaneTapRange> ranges(lanes.size());
-        for (unsigned layer = 0; layer < D::layers; ++layer) {
-            const auto prefix = "layers." + std::to_string(layer) + ".";
-            const auto* gain = weights.get(prefix + "dflare_norm.weight");
-            const auto* key_gain = weights.get(prefix + "self_attn.k_norm_ctx.weight");
-            const std::array projections{
-                core::Bf16RowProjection{weights.get(prefix + "self_attn.k_proj_ctx.weight"), kKvWidth, scratch.keys_.data(), true},
-                core::Bf16RowProjection{weights.get(prefix + "self_attn.v_proj_ctx.weight"), kKvWidth, scratch.values_.data(), true}};
-            const auto window = D::window(layer);
-            for (std::size_t i = 0; i < lanes.size(); ++i) {
-                const auto end = ends[i];
-                const auto first = std::max(lanes[i].context->projected_, window == 0U ? 0U : end - std::min(end, window));
-                ranges[i] = {first, end};
-            }
-            spec::for_each_tap_batch(ranges, chunk, [&](auto slices, unsigned rows) {
-                for (const auto& slice : slices)
-                    mini_dspark_device::fuse(lanes[slice.lane].taps.data() + MiniDSparkTapPlan::elements(slice.first),
-                        weights.fusion(layer), gain, scratch.mixed_.data() + std::size_t{slice.offset} * kHiddenWidth,
-                        slice.rows, stream);
-                backend.dense(scratch.mixed_.data(), kHiddenWidth, rows, projections);
-                for (const auto& slice : slices) {
-                    const auto offset = std::size_t{slice.offset} * kKvWidth;
-                    auto* keys = scratch.keys_.data() + offset;
-                    mini_dspark_device::norm_rotary(keys, key_gain, slice.rows, kKvHeads, slice.first, stream);
-                    mini_dspark_device::store_context(lanes[slice.lane].context->cache(layer),
-                        keys, scratch.values_.data() + offset, slice.first, slice.rows, failure, stream);
-                }
-            });
-        }
-        for (std::size_t i = 0; i < lanes.size(); ++i) {
-            auto& context = *lanes[i].context;
-            if (ends[i] == context.projected_) continue;
-            mini_dspark_device::fuse(lanes[i].taps.last(width).data(), weights.fusion(D::layers),
-                weights.get("markov_head.dflare_norm.weight"), context.markov_.data(), 1U, stream);
-            context.projected_ = ends[i];
-        }
-    }
-
-    // A long initial prompt keeps its eager projection widths. Subsequent
-    // passes project at most one block of newly committed taps in the graph.
-    template <class Backend>
-    [[nodiscard]] exec::DraftGraphInput stage(std::span<const std::uint16_t> taps, Backend& backend, unsigned max_rows,
-        unsigned* failure, mini_gpu::Stream stream) {
-        const auto count = taps.size() / MiniDSparkTapPlan::width;
-        if (count < projected_ || count == 0U || count > positions_ ||
-            taps.size() % MiniDSparkTapPlan::width != 0U || max_rows < D::block || D::block > kChunk)
-            throw std::invalid_argument("invalid captured DSpark tap frontier");
-        const auto end = static_cast<unsigned>(count);
-        if (end - projected_ > D::block) refresh(taps, backend, max_rows, failure, stream);
-        return {taps.data(), projected_, end - projected_, end, 0U};
-    }
-
-    template <class Backend>
-    void enqueue(const exec::DraftGraphInput* input, Backend& backend, unsigned* failure, mini_gpu::Stream stream) {
-        using Mix = core::row_transforms::MixBf16Rows<MiniDSparkTapPlan::count>;
-        const auto project = [&](const auto& operation, unsigned rows, const std::uint16_t* gain, float* output) {
-            mini_gpu::check(core::pointwise::elements(std::size_t{rows} * kHiddenWidth, operation, stream),
-                            "mix captured DSpark taps");
-            mini_dspark_device::rms(output, gain, output, rows, kHiddenWidth, stream);
-        };
-        for (unsigned layer = 0; layer < D::layers; ++layer) {
-            const auto prefix = "layers." + std::to_string(layer) + ".";
-            const std::array projections{
-                core::Bf16RowProjection{weights_.get(prefix + "self_attn.k_proj_ctx.weight"), kKvWidth, keys_.data(), true},
-                core::Bf16RowProjection{weights_.get(prefix + "self_attn.v_proj_ctx.weight"), kKvWidth, values_.data(), true}};
-            project(spec::dspark::MixCapturedTaps<MiniDSparkTapPlan::count, false>{Mix{nullptr, weights_.fusion(layer), mixed_.data(),
-                kHiddenWidth}, input}, D::block, weights_.get(prefix + "dflare_norm.weight"), mixed_.data());
-            backend.dense(mixed_.data(), kHiddenWidth, D::block, projections);
-            mini_dspark_device::norm_rotary(keys_.data(), weights_.get(prefix + "self_attn.k_norm_ctx.weight"),
-                                            D::block, kKvHeads, 0U, stream, &input->tap_begin);
-            const auto kv = cache(layer);
-            mini_gpu::check(core::pointwise::elements(std::size_t{D::block} * kKvWidth,
-                spec::dflash::row_ops::StoreIndirectKv{keys_.data(), values_.data(), kv.keys, kv.values,
-                    &input->tap_begin, &input->tap_rows, kKvWidth, kv.wrapped ? kv.slots : 0U, failure}, stream),
-                "store captured DSpark context");
-        }
-        project(spec::dspark::MixCapturedTaps<MiniDSparkTapPlan::count, true>{Mix{nullptr, weights_.fusion(D::layers), markov_.data(),
-            kHiddenWidth}, input}, 1U, weights_.get("markov_head.dflare_norm.weight"), markov_.data());
-    }
-
-    void publish(const exec::DraftGraphInput& input) {
-        if (input.tap_begin != projected_ || input.frontier < input.tap_begin ||
-            input.frontier - input.tap_begin != input.tap_rows || input.tap_rows > D::block)
-            throw std::logic_error("stale DSpark tap projection");
-        projected_ = input.frontier;
-    }
-
-    // A new target sequence (a served slot reused): the next refresh projects its rows from position 0 again.
-    void reset() noexcept { projected_ = 0U; }
-    [[nodiscard]] unsigned projected() const noexcept { return projected_; }
-
-    [[nodiscard]] session::VisitKvRows cache(unsigned layer) {
-        return session::slice_kv_visit(cache_plan_, layer, cache_.planes());
-    }
-    [[nodiscard]] const float* markov() const { return markov_.data(); }
-
-private:
-    const MiniDSparkDeviceWeights& weights_;
-    unsigned positions_;
-    unsigned projected_ = 0U;
-    MiniDSparkCachePlan cache_plan_;
-    session::ResidentRowSlot<MiniDSparkCachePlan, mini_gpu::Buffer> cache_;
-    mini_gpu::Buffer<float> mixed_, keys_, values_, markov_;
-};
+using MiniDSparkDeviceWeights = spec::dspark::ResidentWeights<MiniDSparkTraits>;
 
 }  // namespace strix::inkling2

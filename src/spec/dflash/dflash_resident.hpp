@@ -422,8 +422,7 @@ private:
 
     struct LaneContext {
         Rings rings;
-        std::uint64_t sequence = 0U;
-        unsigned projected = 0U;
+        ResidentTapFrontier frontier;
     };
 
     Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots)
@@ -514,22 +513,26 @@ public:
                 throw std::invalid_argument("invalid DFlash lane batch request");
             used[lane.slot] = true;
         }
-        try {
-            if (lanes.empty()) return;
+        if (lanes.empty()) return;
+        const auto forward = [&](auto batch, std::size_t first) { draft_lane_pass(batch, first); };
+        const auto publish = [&](std::size_t i, const LaneRequest& lane) {
+            lane_replies_.offer(i, lane.count, vocab_out_, true, offers[i]);
+        };
+        resident_draft_transaction([&] {
             lane_contexts_.resize(lane_slots_);
-            lane_replies_.start(lanes.size(), max_drafts());
-            for_each_block_batch(lanes, batch_lanes_, [&](auto batch, std::size_t first) {
-                draft_lane_pass(batch, first);
-            });
-            lane_replies_.read(stream_);
-            for (std::size_t i = 0; i < lanes.size(); ++i)
-                lane_replies_.offer(i, lanes[i].count, vocab_out_, true, offers[i]);
-        } catch (...) {
+            if (resident_runtime_enabled()) {
+                lane_replies_.collect(lanes, batch_lanes_, max_drafts(), stream_, forward, publish);
+            } else {
+                lane_replies_.start(lanes.size(), max_drafts());
+                for_each_block_batch(lanes, batch_lanes_, forward);
+                lane_replies_.read(stream_);
+                for (std::size_t i = 0; i < lanes.size(); ++i) publish(i, lanes[i]);
+            }
+        }, [&] {
             try { device_ops::gpu::synchronize(stream_); } catch (...) {}
             lane_contexts_.clear();
             for (auto& offer : offers) offer = {};
-            throw;
-        }
+        });
     }
 
 #if !defined(__HIPCC__)
@@ -908,8 +911,8 @@ private:
         for (const auto& lane : lanes) {
             auto& context = lane_contexts_[lane.slot];
             if (context.rings.empty()) context.rings = make_rings();
-            if (context.sequence != lane.sequence || context.projected > lane.position) context.projected = 0U;
-            const auto append = plan_.context_append(context.projected, lane.position);
+            context.frontier.bind(lane.sequence, lane.position, true);
+            const auto append = plan_.context_append(context.frontier.position(), lane.position);
             lane_tap_ranges_.push_back({append.begin, append.end});
         }
         const auto tw = c_.tap_width();
@@ -932,8 +935,7 @@ private:
         });
         for (const auto& lane : lanes) {
             auto& context = lane_contexts_[lane.slot];
-            context.sequence = lane.sequence;
-            context.projected = lane.position;
+            context.frontier.publish(lane.position);
         }
     }
 

@@ -1,4 +1,5 @@
 #include "strix/env_flags.hpp"
+#include "strix/spec/resident_runtime.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/host_phase_timing.hpp"
 #include "strix/model_content_hash.hpp"
@@ -120,9 +121,9 @@ struct HipMtpRuntime::Impl {
     bool draft_exact=false;
     DraftCacheProfile cache_profile=configured_draft_cache_profile();
     std::optional<HipMtpResources::NativeValidationScope> validation;
-    std::optional<HipMtpTargetHiddenTicket> last_target,cycle_base,base_previous_target,reconcile_final;
-    std::optional<std::uint32_t> last_teacher_next_input,base_previous_input;
-    std::vector<HipMtpReplayRow> replay;
+    std::optional<HipMtpTargetHiddenTicket> last_target;
+    std::optional<std::uint32_t> last_teacher_next_input;
+    spec::ResidentDraftCheckpoint<HipMtpTargetHiddenTicket, HipMtpReplayRow> checkpoint;
     std::vector<std::uint32_t> candidates;
     std::vector<float> probabilities,runner_ups; // runner_ups: draft head runner-up probabilities (0 unless enabled)
     // Sampled drafts (null: greedy drafts): one distribution per proposed draft of the last chain.
@@ -133,12 +134,12 @@ struct HipMtpRuntime::Impl {
     std::unique_ptr<HipTokenDraftSamplerDevice> draft_device;
     MtpDraftCycleInput current;
     HipMtpExecutionStats stats;
-    std::uint64_t next_source=0,base_source=0,epoch=0,profile=0;
+    std::uint64_t next_source=0,epoch=0,profile=0;
     // Rows [0, ticketless_frontier) were primed without target tickets (tiled prompt or restore):
     // the first ticketed teacher row may start there instead of at source zero.
     std::uint64_t ticketless_frontier=0;
-    std::uint32_t step=0,pending_token=0;
-    bool active=false,cycle=false,have_replay=false,broken=false,cache_only_active=false,first_cache_reusable=false;
+    std::uint32_t step=0;
+    bool active=false,broken=false,cache_only_active=false;
     // STRIX_MTP_DEVICE_HANDOFF: the next reconciliation leaves its teacher cache rows queued (owner->defer_completion).
     bool defer_reconcile=false;
     // Rows of a submitted, not yet completed prime_hidden_rows_submit (STRIX_PREFILL_PIPE).
@@ -173,7 +174,7 @@ struct HipMtpRuntime::Impl {
         owner->require_idle();
         require(owner->plan().steps.size()==native_steps.size() &&
             std::equal(native_steps.begin(),native_steps.end(),owner->plan().steps.begin()),"MTP native step order is unsupported");
-        candidates.reserve(owner->budget().maximum_candidate_depth);replay.reserve(owner->budget().maximum_candidate_depth+1U);
+        candidates.reserve(owner->budget().maximum_candidate_depth);checkpoint.replay.reserve(owner->budget().maximum_candidate_depth+1U);
         const auto pool=owner->view(HipMtpBuffer::wide_current);
         selector=std::make_unique<HipGreedyOutput>(static_cast<std::uint32_t>(owner->model().vocab_size),
             ExecutionMemoryBinding{owner->physical_identity(),pool.address,owner->reservation().device_pool_bytes,pool.allocation_generation},owner,owner->guard());
@@ -249,7 +250,7 @@ struct HipMtpRuntime::Impl {
     void failure() noexcept {
         if(owner->qsa_pool()) owner->qsa_pool()->cancel();
         if(batch_stream) {(void)hipStreamSynchronize(batch_stream);batch_stream=nullptr;}
-        broken=true;active=false;cache_only_active=false;first_cache_reusable=false;primed_rows=0;owner->fail();validation.reset();
+        broken=true;active=false;cache_only_active=false;checkpoint.first_cache_reusable=false;primed_rows=0;owner->fail();validation.reset();
     }
     // The owner stream waits for every batch step enqueued for this chain (before completion or reuse).
     void batch_leave() {
@@ -376,9 +377,9 @@ struct HipMtpRuntime::Impl {
         // The only caller is reconciliation after its full metadata admission.
         // The proof is private and minted after the first full proposal row's
         // native completion and finite selector, never by predicted-token match.
-        require(first_cache_reusable && cycle_base && !broken && !active && !validation &&
-            row.hidden.same_commit(*cycle_base) && row.hidden.source_position()==base_source &&
-            row.hidden.view()==cycle_base->view() && row.next_input_token==pending_token && next_source==base_source,
+        require(checkpoint.first_cache_reusable && checkpoint.anchor && !broken && !active && !validation &&
+            row.hidden.same_commit(*checkpoint.anchor) && row.hidden.source_position()==checkpoint.position &&
+            row.hidden.view()==checkpoint.anchor->view() && row.next_input_token==checkpoint.pending && next_source==checkpoint.position,
             "MTP first cache reuse lacks its actual completed proposal source proof");
         validate_ticket(row.hidden);
         if(last_target) {
@@ -450,25 +451,25 @@ struct HipMtpRuntime::Impl {
     }
     // False: nothing to draft (depth 0).
     bool chain_begin(std::uint32_t depth,float min_probability,const std::function<bool(std::span<const float>)>& keep_drafting) {
-        require(draft && cycle && cycle_base && !active && !validation && candidates.empty() &&
+        require(draft && checkpoint.live() && !active && !validation && candidates.empty() &&
             depth<=owner->budget().maximum_candidate_depth,"MTP draft chain requires a fresh bounded proposal");
         sampled.clear();
         if(!depth) {owner->settle_deferred();return false;}
         require(stats.full_forward_rows<=UINT64_MAX-depth && epoch!=UINT64_MAX,"MTP draft chain counters exhausted");
-        cycle_base->admit_rotary_reader(owner->model().rotary_identity());
+        checkpoint.anchor->admit_rotary_reader(owner->model().rotary_identity());
         // Deferred teacher cache rows of the last reconciliation run first on this stream; the chain's
         // completion reads their first-error status with its own.
         validation.emplace(owner->admit_native_entry(true));
         try {
-            for(std::uint32_t k=0;k<depth;++k) preflight(next_source+k,k?0U:pending_token,true);
-            validate_ticket(*cycle_base);owner->mark_submitted();
+            for(std::uint32_t k=0;k<depth;++k) preflight(next_source+k,k?0U:checkpoint.pending,true);
+            validate_ticket(*checkpoint.anchor);owner->mark_submitted();
         } catch(...) {validation.reset();throw;}
         ++epoch;active=true;
         try {
             void* stream=owner->stream();
             cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
-            copy(owner->view(HipMtpBuffer::wide_current),cycle_base->view());
+            copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
             draft->begin_chain();
             cs.device_draft=sampler && device_draft_sampling_enabled(sampler->policy());
             if(cs.device_draft) {
@@ -476,7 +477,7 @@ struct HipMtpRuntime::Impl {
                     std::max<std::uint32_t>(owner->budget().maximum_candidate_depth,1U));
                 draft_device->set_vocabulary(draft->host_ids(),draft->stats().rows,stream);
             }
-            ple_window_warm::begin(pending_token); // STRIX_PLE_WINDOW_WARM: verify row 0
+            ple_window_warm::begin(checkpoint.pending); // STRIX_PLE_WINDOW_WARM: verify row 0
             return true;
         } catch(...) {failure();throw;}
     }
@@ -491,7 +492,7 @@ struct HipMtpRuntime::Impl {
             {
                 const auto c=context(next_source+k);
                 if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
-                else launch_hip_mtp_embedding(c,pending_token,stream);
+                else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 if(draft_exact) launch_hip_mtp_input_fusion(fusion(),stream);
                 else launch_hip_mtp_input_fusion_draft(fusion(),stream);
                 stage_mark(0);
@@ -577,7 +578,7 @@ struct HipMtpRuntime::Impl {
             }
             active=false;next_source+=depth;stats.full_forward_rows+=depth;validation.reset();
             // Row zero is the pending cycle input at base_source, as in read_greedy_token.
-            first_cache_reusable=true;candidates=tokens;return tokens;
+            checkpoint.first_cache_reusable=true;candidates=tokens;return tokens;
         } catch(...) {failure();throw;}
     }
     // Batched prompt priming (STRIX_MTP_PRIME_ROWS): up to STRIX_MTP_PRIME_BATCH rows per launch on the production draft branch, each row
@@ -721,7 +722,7 @@ const char* HipMtpRuntime::draft_cache_profile() const noexcept {
 }
 HipMtpCacheStateView HipMtpRuntime::cache_state() const {
     const auto& p=*impl_;
-    require(!p.broken && !p.active && !p.cycle && !p.validation,
+    require(!p.broken && !p.active && !p.checkpoint.live() && !p.validation,
         "MTP durable cache view requires an idle completed producer outside any proposal");
     p.owner->require_idle();
     const auto kv_stride=mtp_native::product(mtp_native::product(p.owner->model().kv_heads,p.owner->model().head_dim),4U);
@@ -734,10 +735,10 @@ HipMtpCacheStateView HipMtpRuntime::cache_state() const {
     return {kv,index,p.next_source,kv_stride,index_stride};
 }
 HipMtpNativeRowResult HipMtpRuntime::execute_diagnostic(const HipMtpTargetHiddenTicket& ticket,std::uint32_t token) {
-    require(!impl_->cycle,"MTP diagnostic cannot interleave a live production proposal");return impl_->teacher(ticket,token);
+    require(!impl_->checkpoint.live(),"MTP diagnostic cannot interleave a live production proposal");return impl_->teacher(ticket,token);
 }
 void HipMtpRuntime::prime_committed_rows(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,std::span<const HipMtpReplayRow> rows) {
-    auto& p=*impl_;p.qualification(plan,activated);require(!p.cycle && !p.active,"MTP priming cannot interleave a proposal");
+    auto& p=*impl_;p.qualification(plan,activated);require(!p.checkpoint.live() && !p.active,"MTP priming cannot interleave a proposal");
     for(const auto& row:rows) row.hidden.admit_rotary_reader(p.owner->model().rotary_identity());
     {
     const auto admission=p.owner->admit_native_entry();
@@ -762,7 +763,7 @@ bool HipMtpRuntime::prime_hidden_rows_submit(const QualifiedMtpDraftPlan& plan,c
     auto& p=*impl_;
     require_rotary_producer_identity(producer_rotary,p.owner->model().rotary_identity());
     p.qualification(plan,activated);
-    require(!p.cycle && !p.active && !p.validation && !p.broken && hidden.size()==next_tokens.size() &&
+    require(!p.checkpoint.live() && !p.active && !p.validation && !p.broken && hidden.size()==next_tokens.size() &&
         p.stats.cache_only_rows<=UINT64_MAX-hidden.size(),"MTP hidden-row priming requires an idle owner and one token per row");
     if(hidden.empty()) return false;
     const auto wide=p.owner->view(HipMtpBuffer::wide_current);
@@ -800,28 +801,28 @@ bool HipMtpRuntime::prime_hidden_rows_pending() const noexcept {return impl_->pr
 std::pair<std::uint64_t,std::uint64_t> HipMtpRuntime::prime_row_counts() const noexcept {return {impl_->prime_batched_rows,impl_->prime_single_rows};}
 void HipMtpRuntime::prime_hidden_rows_complete() {
     auto& p=*impl_;
-    require(p.primed_rows && p.active && p.cache_only_active && !p.cycle,"MTP hidden-row completion requires submitted priming rows");
+    require(p.primed_rows && p.active && p.cache_only_active && !p.checkpoint.live(),"MTP hidden-row completion requires submitted priming rows");
     const auto rows=p.primed_rows;p.primed_rows=0;
     try {
         p.owner->complete();
         p.active=false;p.cache_only_active=false;p.next_source+=rows;p.stats.cache_only_rows+=rows;p.validation.reset();
         if(p.owner->qsa_pool()) p.owner->qsa_pool()->commit(true,p.next_source);
-        p.last_target.reset();p.last_teacher_next_input.reset();p.first_cache_reusable=false;p.ticketless_frontier=p.next_source;
+        p.last_target.reset();p.last_teacher_next_input.reset();p.checkpoint.first_cache_reusable=false;p.ticketless_frontier=p.next_source;
     } catch(...) {p.failure();throw;}
 }
 void HipMtpRuntime::restore_cache_frontier(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,std::uint64_t source) {
     auto& p=*impl_;p.qualification(plan,activated);
-    require(!p.cycle && !p.active && !p.validation && !p.broken && p.next_source==0U && !p.last_target &&
+    require(!p.checkpoint.live() && !p.active && !p.validation && !p.broken && p.next_source==0U && !p.last_target &&
         source<p.owner->context_capacity(),"MTP cache frontier restore requires a fresh idle owner within capacity");
     p.owner->require_idle();
     if(p.owner->qsa_pool()) {
         p.owner->qsa_pool()->invalidate(false,0);p.owner->qsa_pool()->invalidate(true,0);
         p.owner->qsa_pool()->commit(false,source+1);p.owner->qsa_pool()->commit(true,source);
     }
-    p.next_source=source;p.ticketless_frontier=source;p.first_cache_reusable=false;
+    p.next_source=source;p.ticketless_frontier=source;p.checkpoint.first_cache_reusable=false;
 }
 void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTicket& ticket) {
-    auto& p=*impl_;p.validate_ticket(ticket);require(!p.cycle && !p.active && ticket.source_position()==p.next_source &&
+    auto& p=*impl_;p.validate_ticket(ticket);require(!p.checkpoint.live() && !p.active && ticket.source_position()==p.next_source &&
         ticket.source_position()+1U==ticket.committed_session().next_position &&
         token==ticket.predicted_token(),"MTP cycle requires the actual pending target selection/frontier");
     if(p.last_target) {
@@ -834,13 +835,11 @@ void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTick
     // base_source. All earlier rows are immutable, and every later reader is
     // bounded by its current source position after that row was overwritten.
     // The first proposal input always copies the authoritative cycle ticket.
-    p.base_previous_target=p.last_target;p.base_previous_input=p.last_teacher_next_input;
-    p.cycle_base=ticket;p.base_source=p.next_source;p.pending_token=token;p.candidates.clear();p.probabilities.clear();p.runner_ups.clear();p.cycle=true;p.first_cache_reusable=false;
-    p.replay.clear();p.reconcile_final.reset();p.have_replay=false;
-    if(p.draft) p.draft->observe(std::span<const std::uint32_t>(&token,1));
+    p.checkpoint.begin(ticket, p.next_source, token, p.last_target, p.last_teacher_next_input);
+    p.candidates.clear();p.probabilities.clear();p.runner_ups.clear();
 }
 void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) {
-    auto& p=*impl_;require(!p.draft && !p.cycle && !p.active && !p.broken,"MTP draft chain must be enabled once on an idle owner");
+    auto& p=*impl_;require(!p.draft && !p.checkpoint.live() && !p.active && !p.broken,"MTP draft chain must be enabled once on an idle owner");
     const auto& m=p.owner->model();const auto& head=p.owner->tensors().lm_head;
     require(select_hip_mtp_lm_head_recipe(m,head)==HipMtpLmHeadRecipe::prefetch8_wave8_q8,
         "MTP draft chain requires the Q8_0 prefetch8 head recipe");
@@ -916,7 +915,7 @@ std::vector<std::uint32_t> HipMtpRuntime::propose_chain(const QualifiedMtpDraftP
     const std::function<bool(std::span<const float>)>& keep_drafting) {
     auto& p=*impl_;p.qualification(plan,activated);
     validate_mtp_draft_proposal_phase(p.owner->binding(),proposal,target,DraftProposalStatePhase::proposal_active);
-    require(p.cycle && p.cycle_base && same_session(target,p.cycle_base->committed_session()),"MTP draft chain does not match its native cycle");
+    require(p.checkpoint.live() && same_session(target,p.checkpoint.anchor->committed_session()),"MTP draft chain does not match its native cycle");
     return p.chain(depth,min_probability,keep_drafting);
 }
 bool HipMtpRuntime::propose_chain_begin(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,
@@ -924,7 +923,7 @@ bool HipMtpRuntime::propose_chain_begin(const QualifiedMtpDraftPlan& plan,const 
     const std::function<bool(std::span<const float>)>& keep_drafting) {
     auto& p=*impl_;p.qualification(plan,activated);
     validate_mtp_draft_proposal_phase(p.owner->binding(),proposal,target,DraftProposalStatePhase::proposal_active);
-    require(p.cycle && p.cycle_base && same_session(target,p.cycle_base->committed_session()),"MTP draft chain does not match its native cycle");
+    require(p.checkpoint.live() && same_session(target,p.checkpoint.anchor->committed_session()),"MTP draft chain does not match its native cycle");
     return p.chain_begin(depth,min_probability,keep_drafting);
 }
 namespace {
@@ -1102,7 +1101,7 @@ void HipMtpRuntime::Impl::batch_verify_poison(std::uint64_t first,std::uint64_t 
     poison(reinterpret_cast<std::uintptr_t>(draft->logits()),static_cast<std::uint64_t>(draft->stats().rows)*sizeof(float));
     poison(reinterpret_cast<std::uintptr_t>(draft->device_token(0)),static_cast<std::uint64_t>(owner->budget().maximum_candidate_depth)*4U);
     poison(kv.address+first*kv_row,(rows+guard)*kv_row);poison(ix.address+first*ix_row,(rows+guard)*ix_row);
-    copy(owner->view(HipMtpBuffer::wide_current),cycle_base->view());
+    copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
     draft->begin_chain();
     hip_check_message(hipStreamSynchronize(stream),"MTP draft batch verify poison");
 }
@@ -1115,7 +1114,7 @@ void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const>
     auto& coverage=verify_coverage();
     for(auto* m:members) {
         auto& p=*m->impl_;
-        require(m->draft_batch_open() && p.cs.k==0U && p.cycle_base,"MTP draft batch verify needs a freshly begun chain");
+        require(m->draft_batch_open() && p.cs.k==0U && p.checkpoint.anchor,"MTP draft batch verify needs a freshly begun chain");
         try {
             const auto saved=p.cs;
             const auto stream=static_cast<hipStream_t>(p.owner->stream());
@@ -1258,7 +1257,7 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
                 !p.cs.device_draft && !p.cs.stop && p.cs.k<p.cs.requested && p.cs.k==k,"MTP draft batch row is not an entered open chain at this step");
             contexts.push_back(p.context(p.next_source+k));
             fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
-            if(k) tokens[r]=p.draft->device_token(k-1U); else values[r]=p.pending_token;
+            if(k) tokens[r]=p.draft->device_token(k-1U); else values[r]=p.checkpoint.pending;
             heads[r]=p.draft.get();hidden[r]=p.cs.hidden;
         }
         const auto& lead=*rows.front()->impl_;
@@ -1292,7 +1291,7 @@ bool HipMtpRuntime::propose_chain_after_step() {return impl_->chain_after_step()
 std::vector<std::uint32_t> HipMtpRuntime::propose_chain_finish() {return impl_->chain_finish();}
 std::span<const float> HipMtpRuntime::draft_probabilities() const noexcept {return impl_->probabilities;}
 void HipMtpRuntime::set_draft_sampler(std::shared_ptr<TokenSampler> sampler) {
-    auto& p=*impl_;require(p.draft && sampler && !p.sampler && !p.cycle && !p.active && !p.broken,
+    auto& p=*impl_;require(p.draft && sampler && !p.sampler && !p.checkpoint.live() && !p.active && !p.broken,
         "MTP sampled drafts need an enabled idle draft chain, once before cycles");
     require(p.draft_exact || p.cache_profile==DraftCacheProfile::mixed,
         "uniform generation cache profiles currently require greedy drafts");
@@ -1323,27 +1322,27 @@ MtpDraftCycleInput HipMtpRuntime::make_cycle_input(const QualifiedMtpDraftPlan& 
     validate_mtp_draft_proposal_phase(binding,proposal,target,DraftProposalStatePhase::proposal_active);
     validate_mtp_draft_runtime_binding(p.owner->manifest(),p.owner->runtime_binding(),binding);
     validate_mtp_draft_state_memory_binding(plan_mtp_draft_state_memory(plan.base.proposal_identity,plan.base.state),state);
-    require(p.cycle && p.cycle_base && same_session(target,p.cycle_base->committed_session()) &&
+    require(p.checkpoint.live() && same_session(target,p.checkpoint.anchor->committed_session()) &&
         prior.size()==p.candidates.size() && prior.size()<p.owner->budget().maximum_candidate_depth &&
         std::equal(prior.begin(),prior.end(),p.candidates.begin()) && state.device_base==p.owner->state_memory().device_base &&
         state.allocation_generation==p.owner->state_memory().allocation_generation,"MTP cycle history/state does not match its native owner");
     const auto v=p.owner->view(HipMtpBuffer::wide_current);
     MtpDraftCycleInput input{plan.base.proposal_identity,activated.activation_identity,target.runtime_compatibility_identity,
-        prior.empty()?p.pending_token:prior.back(),p.next_source+1U,p.next_source,v.address,plan.base.state.state_width,2U,v.allocation_generation};
-    p.start(input,prior.empty()?&*p.cycle_base:nullptr);return input;
+        prior.empty()?p.checkpoint.pending:prior.back(),p.next_source+1U,p.next_source,v.address,plan.base.state.state_width,2U,v.allocation_generation};
+    p.start(input,prior.empty()?&*p.checkpoint.anchor:nullptr);return input;
 }
 std::uint32_t HipMtpRuntime::read_greedy_token(const QualifiedMtpDraftPlan& plan,const MtpDraftCycleInput& input,
     const MtpForwardExecutionResult& result,std::uint32_t index) {
     auto& p=*impl_;
     try {
         require_qualified_mtp_draft_plan(plan);
-        require(plan.base.plan_identity==p.owner->plan().plan_identity && p.cycle && index==p.candidates.size() && same_input(input,p.current) &&
+        require(plan.base.plan_identity==p.owner->plan().plan_identity && p.checkpoint.live() && index==p.candidates.size() && same_input(input,p.current) &&
             plan.native_arithmetic_profile_identity==p.profile &&
             result.completed_steps==native_steps.size() && result.next_state_published && result.logits_published,
             "MTP token read does not match a complete pending native forward");
         const auto token=p.finish();
-        if(index==0U) p.first_cache_reusable=p.cycle_base && p.current.hidden_source_position==p.base_source &&
-            p.current.seed_position==p.base_source+1U && p.current.seed_token_id==p.pending_token;
+        if(index==0U) p.checkpoint.first_cache_reusable=p.checkpoint.anchor && p.current.hidden_source_position==p.checkpoint.position &&
+            p.current.seed_position==p.checkpoint.position+1U && p.current.seed_token_id==p.checkpoint.pending;
         p.candidates.push_back(token);return token;
     } catch(...) {if(p.active) p.failure();throw;}
 }
@@ -1354,21 +1353,21 @@ void HipMtpRuntime::settle_deferred() {
 }
 std::array<std::uint64_t,3> HipMtpRuntime::deferred_completion_counts() const noexcept {return impl_->owner->deferred_counts();}
 void HipMtpRuntime::set_reconciliation_rows(std::span<const HipMtpReplayRow> rows,const HipMtpTargetHiddenTicket& final_target) {
-    auto& p=*impl_;require(p.cycle && !p.active && p.cycle_base && rows.size()<=p.owner->budget().maximum_candidate_depth+1U,
+    auto& p=*impl_;require(p.checkpoint.live() && !p.active && rows.size()<=p.owner->budget().maximum_candidate_depth+1U,
         "MTP reconciliation requires its bounded completed proposal");p.validate_ticket(final_target);
-    require(final_target.same_producer(*p.cycle_base) &&
+    require(final_target.same_producer(*p.checkpoint.anchor) &&
         final_target.source_position()+1U==final_target.committed_session().next_position &&
-        final_target.source_position()>=p.base_source &&
-        final_target.source_position()-p.base_source==rows.size(),"MTP reconciliation target rows do not cover the checkpoint frontier");
+        final_target.source_position()>=p.checkpoint.position &&
+        final_target.source_position()-p.checkpoint.position==rows.size(),"MTP reconciliation target rows do not cover the checkpoint frontier");
     for(std::size_t i=0;i<rows.size();++i) {
-        p.validate_ticket(rows[i].hidden);require(rows[i].hidden.source_position()==p.base_source+i &&
-            rows[i].hidden.same_producer(*p.cycle_base),"MTP reconciliation source row changed");
+        p.validate_ticket(rows[i].hidden);require(rows[i].hidden.source_position()==p.checkpoint.position+i &&
+            rows[i].hidden.same_producer(*p.checkpoint.anchor),"MTP reconciliation source row changed");
         const auto& next=i+1U<rows.size()?rows[i+1U].hidden:final_target;
         require_chain(rows[i].hidden,next);require(rows[i].next_input_token==next.input_token(),"MTP reconciliation is not actual teacher-forced target input");
-        if(!i) require(same_session(rows[i].hidden.committed_session(),p.cycle_base->committed_session()),"MTP reconciliation checkpoint history changed");
+        if(!i) require(same_session(rows[i].hidden.committed_session(),p.checkpoint.anchor->committed_session()),"MTP reconciliation checkpoint history changed");
     }
-    if(rows.empty()) require(same_session(final_target.committed_session(),p.cycle_base->committed_session()),"MTP empty reconciliation changed target history");
-    p.replay.assign(rows.begin(),rows.end());p.reconcile_final=final_target;p.have_replay=true;
+    if(rows.empty()) require(same_session(final_target.committed_session(),p.checkpoint.anchor->committed_session()),"MTP empty reconciliation changed target history");
+    p.checkpoint.stage_committed(rows, final_target);
 }
 void HipMtpRuntime::reconcile_after_target(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,
     const MtpDraftRuntimeBinding& binding,const MtpDraftStateMemoryBinding& state,const DraftProposalStateContext& proposal,
@@ -1377,7 +1376,7 @@ void HipMtpRuntime::reconcile_after_target(const QualifiedMtpDraftPlan& plan,con
     validate_mtp_draft_proposal_phase(binding,proposal,target,DraftProposalStatePhase::reconciliation_required);
     validate_mtp_draft_runtime_binding(p.owner->manifest(),p.owner->runtime_binding(),binding);
     validate_mtp_draft_state_memory_binding(plan_mtp_draft_state_memory(plan.base.proposal_identity,plan.base.state),state);
-    require(p.cycle && !p.active && p.have_replay && p.reconcile_final && same_session(target,p.reconcile_final->committed_session()) &&
+    require(p.checkpoint.live() && !p.active && p.checkpoint.final_target && same_session(target,p.checkpoint.final_target->committed_session()) &&
         state.device_base==p.owner->state_memory().device_base && state.allocation_generation==p.owner->state_memory().allocation_generation &&
         emitted.size()<=p.owner->budget().maximum_candidate_depth+1U,"MTP reconciliation requires actual committed target rows and owner state");
     // Output tokens do not attest draft-cache correctness; real committed
@@ -1386,42 +1385,46 @@ void HipMtpRuntime::reconcile_after_target(const QualifiedMtpDraftPlan& plan,con
     const bool defer=std::exchange(p.defer_reconcile,false);
     {
         const auto admission=p.owner->admit_native_entry();
-        for(const auto& row:p.replay) p.preflight(row.hidden.source_position(),row.next_input_token,true,true);
+        for(const auto& row:p.checkpoint.replay) p.preflight(row.hidden.source_position(),row.next_input_token,true,true);
     }
     host_phase_mark("9b reconcile preflight");
     try {
-        if(p.owner->qsa_pool()) p.owner->qsa_pool()->invalidate(true,p.base_source);
-        p.next_source=p.base_source;
-        // Earlier occupied rows were never overwritten. The whole proposal
-        // suffix is now logically invalid until actual teacher pairs overwrite
-        // its committed prefix in order. Bytes beyond next_source stay unused;
-        // they are not restored, compared as committed data or read by a later
-        // attention row before that row has produced its own cache values.
-        p.last_target=p.base_previous_target;p.last_teacher_next_input=p.base_previous_input;
+        // Earlier occupied rows were never overwritten. The proposal suffix
+        // is invalid until actual teacher pairs overwrite its committed prefix.
+        const auto invalidate = [&](std::uint64_t first) {
+            if (p.owner->qsa_pool()) p.owner->qsa_pool()->invalidate(true, first);
+        };
+        if (spec::resident_runtime_enabled()) {
+            p.checkpoint.rewind(p.next_source, p.last_target, p.last_teacher_next_input, invalidate);
+        } else {
+            invalidate(p.checkpoint.position);
+            p.next_source=p.checkpoint.position;
+            p.last_target=p.checkpoint.previous_target;p.last_teacher_next_input=p.checkpoint.previous_input;
+        }
         std::size_t first=0;
         if(p.draft) {
             if((p.draft_exact || p.cache_profile!=DraftCacheProfile::teacher) &&
-               !p.replay.empty() && p.first_cache_reusable && p.replay[0].hidden.same_commit(*p.cycle_base) &&
-               p.replay[0].hidden.source_position()==p.base_source && p.replay[0].hidden.view()==p.cycle_base->view() &&
-               p.replay[0].next_input_token==p.pending_token) {p.reuse_first_teacher_cache(p.replay[0]);first=1;}
+               !p.checkpoint.replay.empty() && p.checkpoint.first_cache_reusable && p.checkpoint.replay[0].hidden.same_commit(*p.checkpoint.anchor) &&
+               p.checkpoint.replay[0].hidden.source_position()==p.checkpoint.position && p.checkpoint.replay[0].hidden.view()==p.checkpoint.anchor->view() &&
+               p.checkpoint.replay[0].next_input_token==p.checkpoint.pending) {p.reuse_first_teacher_cache(p.checkpoint.replay[0]);first=1;}
             host_phase_mark("9c reuse first cache");
-            p.teacher_cache_rows(std::span<const HipMtpReplayRow>(p.replay).subspan(first),
+            p.teacher_cache_rows(std::span<const HipMtpReplayRow>(p.checkpoint.replay).subspan(first),
                 !p.draft_exact && p.cache_profile==DraftCacheProfile::fast,defer);
             host_phase_mark("9d teacher cache rows (gpu+sync)");
-            p.draft->observe(emitted);first=p.replay.size();
+            p.draft->observe(emitted);first=p.checkpoint.replay.size();
             host_phase_mark("9e draft observe");
         }
-        for(std::size_t i=first;i<p.replay.size();++i) {
-            const auto& row=p.replay[i];
-            const bool reuse=i==0U && p.first_cache_reusable && p.cycle_base &&
-                row.hidden.same_commit(*p.cycle_base) && row.hidden.source_position()==p.base_source &&
-                row.hidden.view()==p.cycle_base->view() && row.next_input_token==p.pending_token;
+        for(std::size_t i=first;i<p.checkpoint.replay.size();++i) {
+            const auto& row=p.checkpoint.replay[i];
+            const bool reuse=i==0U && p.checkpoint.first_cache_reusable && p.checkpoint.anchor &&
+                row.hidden.same_commit(*p.checkpoint.anchor) && row.hidden.source_position()==p.checkpoint.position &&
+                row.hidden.view()==p.checkpoint.anchor->view() && row.next_input_token==p.checkpoint.pending;
             if(reuse)p.reuse_first_teacher_cache(row);
             else p.teacher_cache(row.hidden,row.next_input_token);
         }
-        require(p.next_source==p.reconcile_final->source_position(),"MTP replay did not reach the actual committed target frontier");
-        p.cycle=false;p.cycle_base.reset();p.base_previous_target.reset();p.base_previous_input.reset();
-        p.replay.clear();p.reconcile_final.reset();p.have_replay=false;p.candidates.clear();p.first_cache_reusable=false;
+        require(p.next_source==p.checkpoint.final_target->source_position(),"MTP replay did not reach the actual committed target frontier");
+        p.checkpoint.finish();
+        p.candidates.clear();
         // Diagnostic only: compare the occupied proposer prefix across schedules.
         static const bool audit=strix::envcfg::flag("STRIX_MTP_CACHE_AUDIT", false);
         if(audit) {

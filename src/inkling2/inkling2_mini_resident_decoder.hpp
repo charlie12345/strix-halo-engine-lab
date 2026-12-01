@@ -33,6 +33,7 @@
 #include "strix/logit_rows.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cycle_receipt.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/session/embed_splice_device.hpp"
@@ -1852,9 +1853,11 @@ private:
         const auto view = table ? exec::cohort_table_lane_view(table, slot_directory_.data(), slot_capacity_, width)
                                 : exec::step_lane_view(step ? step : backend_.cohort_block(), slot_directory_.data(),
                                                        slot_capacity_, width);
-        return {view,
-                {reinterpret_cast<std::uintptr_t>(key_lane_base(planes)), reinterpret_cast<std::uintptr_t>(planes.values.data()),
-                 reinterpret_cast<std::uintptr_t>(owner.history().data())}, {}, table};
+        return {.lanes = view,
+                .base = {reinterpret_cast<std::uintptr_t>(key_lane_base(planes)),
+                         reinterpret_cast<std::uintptr_t>(planes.values.data()),
+                         reinterpret_cast<std::uintptr_t>(owner.history().data())},
+                .table = table};
     }
 
 #if defined(__HIPCC__)
@@ -3255,6 +3258,16 @@ private:
                                                     [[maybe_unused]] MiniAppendKind kind) const {
         if (!mixed_graphs_enabled_ || !backend_.cohort_step_graphs() ||
             lanes.size() < 2U || slot_directory_.span().empty() || eager_kv()) return 0U;
+        static const bool pad_depth = serve::dynamic_draft_depth_enabled();
+        if (pad_depth && cohort_policy_.widths == exec::CohortWidths::classes) {
+            auto capacity = mixed_verify_rows_;
+#if !defined(__HIPCC__)
+            if (kind == MiniAppendKind::verify) capacity = std::min(capacity, kMaxVerifyRows);
+#endif
+            const auto padded = serve::padded_verify_width(rows, capacity, static_cast<std::uint32_t>(lanes.size()),
+                                                            max_slot_window());
+            if (const auto width = cohort_policy_.decode_width(padded, capacity); width != 0U) return width;
+        }
         const auto width = cohort_policy_.decode_width(rows, mixed_verify_rows_);
 #if !defined(__HIPCC__)
         if (width > kMaxVerifyRows && kind == MiniAppendKind::verify) return rows;

@@ -554,6 +554,14 @@ public:
     }
 
     void read_slot_window_logits(std::uint32_t slot, std::uint32_t row, std::span<float> output) {
+        unsigned offset = 0;
+        for (const auto& w : mixed_score_windows_) {
+            if (w.slot == slot && row < w.rows) {
+                read_slot_logits(offset + row, output);
+                return;
+            }
+            offset += w.rows;
+        }
         if (staged_window_ != slot || row >= staged_window_score_rows_ || output.size() != kOutputVocabulary)
             throw std::logic_error("Inkling 2 Mini: no scores for that verify row");
         reserve_staged_logits(kOutputVocabulary);
@@ -561,6 +569,43 @@ public:
                        output.size_bytes(), mini_gpu::device_to_host, stream_.get());
         mini_gpu::synchronize(stream_.get());
         std::copy_n(staged_logits_.get(), kOutputVocabulary, output.data());
+    }
+
+    using SampleWindows = std::function<void(std::span<serve::CohortSampleWindow>, const float*, unsigned,
+                                             std::uint32_t, void*)>;
+
+    void bind_sampled_windows(SampleWindows sample) { sample_windows_ = std::move(sample); }
+    [[nodiscard]] bool samples_windows_in_round() const noexcept { return static_cast<bool>(sample_windows_); }
+    [[nodiscard]] bool samples_rejection_windows() const noexcept { return samples_windows_in_round(); }
+    [[nodiscard]] bool mixed_window_sampling_enabled() const noexcept { return samples_windows_in_round(); }
+    [[nodiscard]] std::uint32_t max_mixed_score_rows() const noexcept {
+        return mixed_window_scores_ ? mixed_window_score_rows_ : max_mixed_rows();
+    }
+
+    void reserve_mixed_window_scores() {
+        const auto rows = std::min(max_mixed_round_rows(), spec::sampled_window_batch_max_rows);
+        if (mixed_window_scores_ || !samples_windows_in_round() || rows <= max_mixed_rows()) return;
+        try {
+            mixed_window_scores_.emplace(std::size_t{rows} * kLogitPitch);
+            mixed_window_score_rows_ = rows;
+        } catch (const std::runtime_error& ex) {
+            std::fprintf(stderr, "Inkling sampled windows: retain one physical pass (%s)\n", ex.what());
+        }
+    }
+
+    void sample_slot_windows(std::span<serve::CohortSampleWindow> windows, bool mixed) {
+        if (!sample_windows_) return;
+        if (mixed) materialize_scores();
+        const auto* scores = mixed ? active_slot_scores() : verify_logits_->data();
+        const auto rows = mixed ? last_logit_rows_ : staged_window_score_rows_;
+        sample_windows_(windows, scores, rows, kLogitPitch, stream_.get());
+    }
+
+    std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t row, TokenSampler& sampler,
+                                         std::uint64_t position) {
+        window_sampling_logits_.resize(kOutputVocabulary);
+        read_slot_window_logits(slot, row, window_sampling_logits_);
+        return sampler.decide(window_sampling_logits_, position, nullptr).token;
     }
 
     // Keeps the window's leading `keep` rows (0 discards it); `ids` are the staged window's tokens.
@@ -596,7 +641,7 @@ public:
 #if defined(__HIPCC__)
         return max_mixed_rows() > 1U;
 #else
-        return false;
+        return samples_windows_in_round() && max_mixed_rows() > 1U;
 #endif
     }
     [[nodiscard]] serve::CohortVerifyWork mixed_slot_work() const noexcept { return mixed_slot_work_; }
@@ -611,12 +656,18 @@ public:
         if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total ||
             total > max_mixed_round_rows())
             throw std::invalid_argument("invalid Mini mixed verify");
-        if (reads_scores && (!mixed_slot_scores_supported() || total > max_mixed_rows()))
+        if (reads_scores && (!mixed_slot_scores_supported() || total > max_mixed_score_rows()))
             throw std::invalid_argument("Mini mixed verify cannot retain score rows");
         if ((!stops.empty() || !keep.empty()) && (reads_scores || stops.size() != lanes.size() || keep.size() != lanes.size()))
             throw std::invalid_argument("Mini mixed verify needs one greedy prefix output and stop set per lane");
         if (staged_window_) throw std::logic_error("Mini mixed verify: a window is staged");
         last_logit_rows_ = 0U;
+#if !defined(__HIPCC__)
+        split_score_rows_ = 0U;
+#endif
+        mixed_score_windows_.clear();
+        retained_mixed_scores_ = reads_scores && total > max_mixed_rows();
+        if (reads_scores && samples_windows_in_round()) mixed_score_windows_.assign(lanes.begin(), lanes.end());
         settle_pending_scores(false);
         pending_scores_ = {};
         ++mixed_calls_;
@@ -634,9 +685,12 @@ public:
                 std::size_t end = lane, rows = 0;
                 while (end < lanes.size() && rows + lanes[end].rows <= pass_rows) rows += lanes[end++].rows;
                 if (end == lane) throw std::logic_error("Mini mixed window exceeds the physical pass");
+                auto scores = retained_mixed_scores_
+                    ? mixed_window_scores_->span().subspan(row * kLogitPitch, rows * kLogitPitch)
+                    : std::span<float>{};
                 mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
                            reads_scores, keep.empty() ? stops : stops.subspan(lane, end - lane),
-                           keep.empty() ? keep : keep.subspan(lane, end - lane));
+                           keep.empty() ? keep : keep.subspan(lane, end - lane), scores);
                 lane = end;
                 row += rows;
             }
@@ -654,6 +708,8 @@ public:
     void commit_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep) {
         if (keep.size() != lanes.size()) throw std::logic_error("invalid Mini mixed commit");
+        mixed_score_windows_.clear();
+        retained_mixed_scores_ = false;
         std::size_t row = 0;
         mixed_prefixes_.clear();
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -1356,11 +1412,7 @@ public:
         if (row >= last_logit_rows_ || output.size() != kOutputVocabulary)
             throw std::logic_error("Inkling 2 Mini: no final logits for that decode lane");
         reserve_staged_logits(kOutputVocabulary);
-        const float* scores = logits_.data();
-#if !defined(__HIPCC__)
-        if (split_score_rows_ != 0U && split_score_rows_ == last_logit_rows_) scores = split_scores_.data();
-#endif
-        mini_gpu::copy(staged_logits_.get(), scores + ::strix::head::logit_row_offset(row, kLogitPitch),
+        mini_gpu::copy(staged_logits_.get(), active_slot_scores() + ::strix::head::logit_row_offset(row, kLogitPitch),
                        std::size_t{kOutputVocabulary} * sizeof(float), mini_gpu::device_to_host, stream_.get());
         mini_gpu::synchronize(stream_.get());
         std::copy_n(staged_logits_.get(), kOutputVocabulary, output.data());
@@ -1382,7 +1434,7 @@ public:
             return sampler.decide(sampling_host_, position, nullptr).token;
         }
         if (!token_sampler_) token_sampler_ = std::make_unique<HipTokenSamplerDevice>(kOutputVocabulary, 1U);
-        const auto* logits = logits_.data() + ::strix::head::logit_row_offset(row, kLogitPitch);
+        const auto* logits = active_slot_scores() + ::strix::head::logit_row_offset(row, kLogitPitch);
         const DeviceSampleRow score{{{}, reinterpret_cast<std::uintptr_t>(logits),
                                       std::uint64_t{kOutputVocabulary} * sizeof(float), 0U}, position};
         const auto decision = token_sampler_->decide(sampler, std::span(&score, 1), stream_.get()).front();
@@ -2911,6 +2963,12 @@ private:
     bool slot_windows_{false};
     std::optional<std::uint32_t> staged_window_;  // the slot holding the one staged served window
     unsigned staged_window_score_rows_ = 0U;
+    SampleWindows sample_windows_;
+    std::optional<mini_gpu::Buffer<float>> mixed_window_scores_;
+    std::uint32_t mixed_window_score_rows_ = 0U;
+    bool retained_mixed_scores_ = false;
+    std::vector<session::SlotRows> mixed_score_windows_;
+    std::vector<float> window_sampling_logits_;
 #if defined(__HIPCC__)
     std::unique_ptr<HipTokenSamplerDevice> token_sampler_;
     std::vector<float> sampling_host_;
@@ -2995,9 +3053,18 @@ private:
         staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
     }
 
+    [[nodiscard]] const float* active_slot_scores() const {
+        if (retained_mixed_scores_) return mixed_window_scores_->data();
+#if !defined(__HIPCC__)
+        if (split_score_rows_ != 0U && split_score_rows_ == last_logit_rows_) return split_scores_.data();
+#endif
+        return logits_.data();
+    }
+
     void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                     std::span<std::uint32_t> top, [[maybe_unused]] bool reads_scores,
-                    std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep) {
+                    std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
+                    std::span<float> retained_scores) {
         const auto rows = static_cast<unsigned>(ids.size());
         bool prefix = false;
         if (!keep.empty()) {
@@ -3020,7 +3087,8 @@ private:
         if (includes_slot0 && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
         const auto embeddings = embeddings_.span().first(std::size_t{rows} * kHiddenWidth);
         const auto hidden = hidden_.span().first(embeddings.size());
-        const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, kOutputVocabulary, kLogitPitch));
+        const auto score_storage = retained_scores.empty() ? logits_.span() : retained_scores;
+        const auto logits = score_storage.first(::strix::head::logit_rows_elements(rows, kOutputVocabulary, kLogitPitch));
 #if defined(__HIPCC__)
         // The aggregate may exceed the solo verify width. Every query still
         // needs the solo verify attention geometry.
@@ -3034,7 +3102,7 @@ private:
         const bool lanes_screened = mini_served_pass_screened(served_lanes_pick_, reads_scores,
             backend_.lowbit_applies(MiniAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
 #else
-        const bool lanes_screened = mixed_screened_head_enabled() && mini_cohort_lanes_screened(
+        const bool lanes_screened = !reads_scores && mixed_screened_head_enabled() && mini_cohort_lanes_screened(
             false, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
             weights_.compact_head_bound() && backend_.lowbit_chunk());
 #endif
@@ -3077,7 +3145,7 @@ private:
 #endif
             } else {
 #if defined(__HIPCC__)
-                project_head_rows(hidden.data(), rows, logits_.span().first(std::size_t{rows} * kLogitPitch));
+                project_head_rows(hidden.data(), rows, logits);
 #else
                 project_cuda_cohort_scores(hidden.data(), rows, logits, true);
 #endif

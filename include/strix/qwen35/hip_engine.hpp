@@ -24,6 +24,8 @@
 #include "strix/qwen35/engine_types.hpp"
 #include "strix/session/slot_rows.hpp"
 
+namespace strix::serve { struct CohortSampleWindow; }
+
 namespace strix::pair { struct PairHello; }
 namespace strix::spec { class DraftRows; }
 namespace strix::core { struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
@@ -219,6 +221,7 @@ public:
     std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position);
     bool sample_logits_rows(const HipRowsOut&, TokenSampler&, std::uint64_t first, std::span<std::uint32_t> ids);
     bool sample_slot_window(std::uint32_t row, TokenSampler&, std::uint64_t first, std::span<std::uint32_t> ids);
+    void sample_slot_windows(std::span<serve::CohortSampleWindow> windows);
     // Device rows of the last forward_slots in packed row order (hidden_pre / hidden_post with load_mtp; valid until the
     // next forward or MTP call).
     [[nodiscard]] HipRowsOut slot_rows() const;

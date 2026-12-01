@@ -4,6 +4,7 @@
 // Binds shared cores only: core/dense_linear (gemv_rows + weight_decode), attn_core/dense_decode, ops/norm/norm_device,
 // hip_gdn_decode_step_dims (R1 GDN launcher path, swish gated norm).
 // Home: specific = layer composition; every kernel is shared.
+#include "strix/serve/device_sampled_windows.hpp"
 #include "strix/hip_token_sampling_device.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -2928,6 +2929,18 @@ bool HipEngine::sample_slot_window(std::uint32_t row, TokenSampler& sampler, std
     auto out = p_->slot_out;
     out.logits = slot_logits_at(row);
     return sample_logits_rows(out, sampler, first, ids);
+}
+void HipEngine::sample_slot_windows(std::span<serve::CohortSampleWindow> windows) {
+    if (p_->score_prompt_count != 0U) return;
+    const auto sampler = [&]() -> HipTokenSamplerDevice& {
+        if (!p_->token_sampler) p_->token_sampler = std::make_unique<HipTokenSamplerDevice>(p_->V, HipEngine::max_rows());
+        return *p_->token_sampler;
+    };
+    serve::sample_device_windows(sampler, windows, [&](std::uint32_t row, std::size_t count) {
+        if (row >= p_->score_rows || count > p_->score_rows - row)
+            throw std::invalid_argument("invalid packed Qwen sample window");
+        return slot_logits_at(row);
+    }, p_->V, p_->V, false, p_->stream);
 }
 std::uint32_t HipEngine::sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) {
     auto out = p_->slot_out;

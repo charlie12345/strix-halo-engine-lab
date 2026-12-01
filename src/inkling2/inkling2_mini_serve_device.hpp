@@ -1,5 +1,9 @@
 #pragma once
 
+#include "strix/serve/device_sampled_windows.hpp"
+#if !defined(__HIPCC__)
+#include "strix/cuda/token_sampling_device.hpp"
+#endif
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_resident_decoder.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
@@ -179,6 +183,26 @@ inline MiniServeCohort make_mini_device_cohort(
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats, opt.expert_nvfp4_policy,
                 opt.expert_affine4_dir, resident_draft);
+            if (serve::device_sampled_windows_candidate(opt.tier)) {
+#if defined(__HIPCC__)
+                using Sampler = HipTokenSamplerDevice;
+#else
+                using Sampler = CudaTokenSamplerDevice;
+#endif
+                auto sampler = std::make_shared<std::unique_ptr<Sampler>>();
+                decoder->bind_sampled_windows([sampler](std::span<serve::CohortSampleWindow> jobs,
+                    const float* logits, unsigned score_count, std::uint32_t pitch, void* stream) {
+                    const auto device_sampler = [&]() -> Sampler& {
+                        if (!*sampler) *sampler = std::make_unique<Sampler>(kOutputVocabulary, spec::sampled_window_max_rows);
+                        return **sampler;
+                    };
+                    serve::sample_device_windows(device_sampler, jobs, [&](std::uint32_t row, std::size_t count) {
+                        if (row >= score_count || count > score_count - row)
+                            throw std::logic_error("invalid Inkling sampled window score row");
+                        return logits + ::strix::head::logit_row_offset(row, pitch);
+                    }, pitch, kOutputVocabulary, true, stream);
+                });
+            }
             decoder->set_integer_projection(integer, opt.tier);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
@@ -204,6 +228,7 @@ inline MiniServeCohort make_mini_device_cohort(
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
+            if (windows) decoder->reserve_mixed_window_scores();
             windows_declined = "decoder declined verify windows";
             const bool verify_matches_decode = packed_decode;
 

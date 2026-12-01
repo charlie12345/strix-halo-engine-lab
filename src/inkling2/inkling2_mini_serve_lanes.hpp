@@ -107,7 +107,8 @@ public:
             block_lanes_.clear();
             const MiniDFlashTarget target{decoder_};
             for (const auto& lane : lanes) {
-                if (lane.output != serve::CohortOutput::greedy || lane.room == 0U ||
+                if ((lane.output != serve::CohortOutput::greedy && !decoder_.samples_windows_in_round()) ||
+                    lane.room == 0U ||
                     !decoder_.cohort_draft_ready(lane.lane, lane.position)) continue;
                 const auto position = static_cast<unsigned>(lane.position);
                 block_lanes_.push_back({lane.lane, position, lane.pending, std::min(lane.room, dflash_->max_drafts()),

@@ -24,6 +24,7 @@
 #include "ops/rope/split_half_device.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/spec/draft/draft_runner.hpp"
+#include "serve/speculative_round.hpp"
 #include "strix/spec/lane/block_batch.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/serve/forward_graphs.hpp"
@@ -277,20 +278,24 @@ struct StoreBlockLanes {
     const float* keys;
     const float* values;
     attn::lanes::LaneBlock block;
+    attn::lanes::DeviceLanePositions positions;
     unsigned rows, width;
     unsigned* failure;
     __device__ void operator()(std::size_t i) const {
         const auto stride = std::size_t{rows} * width;
         const auto lane = block.lane[i / stride];
-        const auto first = (block.first_row + i / stride) * stride;
+        const auto index = block.first_row + i / stride;
+        const auto first = index * stride;
+        const auto position = positions.resolve(index, lane.first_position);
         StoreIndirectKv{keys + first, values + first, lane.keys, lane.values,
-                         &lane.first_position, nullptr, width, lane.cache_slots, failure}(i % stride);
+                         &position, nullptr, width, lane.cache_slots, failure}(i % stride);
     }
 };
 
 inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bool row_window, unsigned rows,
     std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k, const float* v,
-    float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream) {
+    float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
+    attn::lanes::DeviceLanePositions positions = {}) {
     const auto launches = attn::lanes::launch_count(lanes.size());
     const unsigned width = kv_heads * kHeadDim;
 #if defined(__HIPCC__)
@@ -300,7 +305,7 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
 #endif
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
-        transform(std::size_t{block.count} * rows * width, StoreBlockLanes{k, v, block, rows, width, store_failure},
+        transform(std::size_t{block.count} * rows * width, StoreBlockLanes{k, v, block, positions, rows, width, store_failure},
                   stream, "store DFlash block lanes");
     }
 #if defined(__HIPCC__)
@@ -309,14 +314,14 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
         0U, window, 0U, true, {}, {}};
     const auto status = row_window
-        ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream)
-        : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream);
+        ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream, positions)
+        : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream, positions);
     check(status, "attend DFlash block lanes");
 #else
     (void)zeros;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), 0U};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
-    check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream),
+    check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream, positions),
           "attend DFlash block lanes");
     check(attn_core::enqueue_validate_prepared_finite(
         {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
@@ -591,6 +596,9 @@ private:
 
 public:
     ~Resident() override {
+        if (round_drafts_ && round_drafts_->pending) {
+            try { device_ops::gpu::synchronize(stream_); } catch (...) {}
+        }
         if (pending_lanes_ != 0U) discard_lane_drafts();
         if (!graph_trace_) return;
         std::fprintf(stderr, "dflash graph captures=%u launches=%llu lane_captures=%u lane_launches=%llu "
@@ -617,6 +625,135 @@ public:
     };
     using LaneOffer = LaneDraftOffer;
 
+private:
+    struct RoundDrafts {
+        explicit RoundDrafts(unsigned capacity)
+            : seeds(capacity), next(capacity), input(capacity), host(capacity) { ready.reserve(); }
+
+        serve::SpeculativeRoundHostBuffer<RoundDraftSeed> seeds;
+        device_ops::gpu::Buffer<RoundDraftNext> next;
+        device_ops::gpu::Buffer<device_ops::LaneInput> input;
+        resident_block_detail::PinnedRows<RoundDraftNext> host;
+        ResidentBlockReplies replies;
+        serve::SpeculativeReplyFence ready;
+        std::vector<LaneRequest> lanes;
+        std::vector<std::pair<unsigned, unsigned>> shape, next_shape;
+        std::uint64_t binding = 0U;
+        bool pending = false;
+    };
+
+public:
+    [[nodiscard]] std::uint64_t prepare_round_lookahead(
+        std::span<const ::strix::session::SlotRows> windows, std::span<const std::uint32_t> ids, unsigned tap_limit) {
+        if (!round_lookahead_ || !supports_captured_context() || windows.size() < 2U ||
+            last_round_lanes_.empty() || last_round_lanes_.size() > windows.size() || tap_limit < c_.block || tap_limit > UINT32_MAX - c_.block)
+            return 0U;
+
+        if (!round_drafts_) round_drafts_.emplace(lane_slots_);
+        auto& round = *round_drafts_;
+        if (round.pending) return 0U;
+
+        unsigned row = 0U;
+        std::size_t next = 0U;
+        auto seeds = round.seeds.host();
+        for (unsigned i = 0U; i < windows.size(); ++i) {
+            const auto& window = windows[i];
+            if (next < last_round_lanes_.size() && window.slot == last_round_lanes_[next].slot) {
+                const auto& lane = last_round_lanes_[next];
+                if (lane.sampler || window.rows > c_.block || row >= ids.size() || ids[row] != lane.anchor ||
+                    lane.position > tap_limit || target_.lane_sequence(lane.slot) != lane.sequence ||
+                    lane_contexts_[lane.slot].frontier.position(lane.sequence) != lane.position)
+                    return 0U;
+                seeds[next++] = {{lane.taps.data(), lane.position, 0U, lane.position, lane.anchor},
+                    {lane.sequence, lane.position, lane.anchor, lane.count, false}, tap_limit, row, window.rows, i};
+            }
+            row += window.rows;
+        }
+        if (row != ids.size() || next != last_round_lanes_.size()) return 0U;
+        round.replies.start_device(next, max_drafts(), lane_slots_);
+        round.replies.reserve_pinned();
+        round.lanes.assign(last_round_lanes_.begin(), last_round_lanes_.end());
+
+        round.next_shape.clear();
+        for_each_block_batch(std::span<const LaneRequest>(round.lanes), batch_lanes_, [&](auto batch, std::size_t) {
+            const auto depth = std::ranges::max(batch, {}, &LaneRequest::count).count;
+            for (const auto& lane : batch) round.next_shape.emplace_back(lane.slot, depth);
+        });
+        if (round.shape != round.next_shape || round.binding == 0U) {
+            round.binding = ++round_binding_;
+            round.shape.swap(round.next_shape);
+        }
+        return round.binding;
+    }
+
+    void enqueue_round_lookahead(const core::CohortGreedyPrefix& prefix, const core::ResidentGreedy& greedy) {
+        auto& round = *round_drafts_;
+        const auto* batch = prefix.device_batch();
+        device_ops::transform(round.lanes.size(), serve::AdvanceRoundDrafts{
+            round.seeds.device(), prefix.device_keeps(), batch->stops, batch->stop_offsets,
+            greedy.device_picks(), round.next.data(), vocab_out_}, stream_, "advance DFlash round frontiers");
+    }
+
+    void enqueue_round_drafts(bool capturing) {
+        auto& round = *round_drafts_;
+        struct PrepareInput {
+            const RoundDraftNext* next;
+            device_ops::LaneInput* input;
+            __device__ void operator()(std::size_t i) const {
+                const auto& lane = next[i];
+                input[i] = {lane.context.anchor, lane.context.frontier, lane.frontier.depth};
+            }
+        };
+        device_ops::transform(round.lanes.size(), PrepareInput{round.next.data(), round.input.data()},
+                              stream_, "prepare resident round proposals");
+        for_each_block_batch(std::span<const LaneRequest>(round.lanes), batch_lanes_, [&](auto lanes, std::size_t first) {
+            device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+            project_round_context(lanes, round.next.data() + first);
+            const auto depth = std::ranges::max(lanes, {}, &LaneRequest::count).count;
+            forward_lane_blocks(lanes, depth, nullptr, false, round.input.data() + first, false, true);
+            round.replies.enqueue(first, lanes.size(), depth, picks_.data(), confidence_.data(), failure_.data(), stream_);
+        });
+        device_ops::gpu::copy(round.host.span().data(), round.next.data(),
+            round.lanes.size() * sizeof(RoundDraftNext), device_ops::gpu::device_to_host, stream_);
+        round.replies.enqueue_pinned_read(stream_);
+        round.ready.record(stream_, capturing);
+    }
+
+    void round_drafts_submitted() noexcept { round_drafts_->pending = true; }
+
+    bool reuse_round_drafts(std::span<const LaneRequest> lanes, std::span<LaneOffer> offers) {
+        if (!round_drafts_ || !round_drafts_->pending) return false;
+        auto& round = *round_drafts_;
+        round.pending = false;
+        // The target may have returned at the earlier event. Wait for the
+        // proposal and its frontier together before exposing either.
+        round.ready.wait();
+        round.replies.publish_pinned_read();
+        const auto next = round.host.span();
+        bool hit = !lanes.empty() && lanes.size() == round.lanes.size();
+        for (std::size_t i = 0; hit && i < lanes.size(); ++i) {
+            const auto& lane = lanes[i];
+            hit = !lane.sampler && lane.slot == round.lanes[i].slot &&
+                  next[i].frontier == RoundFrontier{lane.sequence, lane.position, lane.anchor, lane.count, true};
+        }
+        if (hit) {
+            try {
+                for (std::size_t i = 0; i < lanes.size(); ++i)
+                    round.replies.offer(i, lanes[i].count, vocab_out_, true, offers[i]);
+                for (const auto& lane : lanes) lane_contexts_[lane.slot].frontier.publish(lane.position);
+                last_round_lanes_.assign(lanes.begin(), lanes.end());
+                ++round_reused_drafts_;
+                return true;
+            } catch (const std::runtime_error&) {
+                // A failed lookahead can be retried from committed target taps.
+            }
+        }
+        for (const auto& lane : round.lanes) lane_contexts_[lane.slot].frontier.reset();
+        return false;
+    }
+
+    [[nodiscard]] std::uint64_t round_reused_drafts() const noexcept { return round_reused_drafts_; }
+
     [[nodiscard]] bool samples_lane_draft(const TokenSampler& sampler) const noexcept {
         return sampled_batches_ && c_.selector_rank != 0U && sampler.coupled() && sampler.policy().temperature > 0.0F &&
             !sampler.rng_digest() && sampler.options().force_reject_row == TokenSamplerOptions::forced_rejection_off &&
@@ -628,6 +765,7 @@ public:
     void draft_lanes(std::span<const LaneRequest> lanes, std::span<LaneOffer> offers) {
         if (lanes.size() != offers.size()) throw std::invalid_argument("invalid DFlash lane offer extent");
         if (lanes.empty()) return;
+        if (reuse_round_drafts(lanes, offers)) return;
         if (batched_proposals_) {
             (void)enqueue_lane_drafts(lanes);
             finish_lane_drafts(offers);
@@ -663,6 +801,7 @@ public:
     [[nodiscard]] std::span<const resident_block_detail::Pick> enqueue_lane_drafts(std::span<const LaneRequest> lanes) {
         if (!batched_proposals_) throw std::logic_error("DFlash batched proposal submission is disabled");
         check_lanes(lanes);
+        last_round_lanes_.clear();
         if (lanes.empty()) return {};
         return resident_draft_transaction([&] {
             lane_contexts_.resize(lane_slots_);
@@ -692,6 +831,7 @@ public:
                 draft_lane_pass(batch, first, false, lane_input_device_->data() + first, sampled);
             });
             pending_lanes_ = lanes.size();
+            last_round_lanes_.assign(lanes.begin(), lanes.end());
             return lane_replies_.device_rows();
         }, [&] { discard_lane_drafts(); });
     }
@@ -974,6 +1114,8 @@ private:
 
     void discard_lane_drafts() noexcept {
         target_.side_stream().drain_on_error();
+        last_round_lanes_.clear();
+        if (round_drafts_) round_drafts_->binding = 0U;
         try {
             device_ops::gpu::synchronize(stream_);
         } catch (...) {
@@ -1294,7 +1436,7 @@ private:
 
     void run_layer(unsigned l, unsigned anchor, const std::uint32_t* device_anchor,
                    std::span<const LaneRequest> lanes = {}, const device_ops::LaneGraphInput* device_lanes = nullptr,
-                   const device_ops::LaneInput* inputs = nullptr) {
+                   const device_ops::LaneInput* inputs = nullptr, bool resident_positions = false) {
         const auto blocks = lanes.empty() ? 1U : static_cast<unsigned>(lanes.size());
         const auto R = c_.block * blocks;
         device_ops::rms(x_.data(), weights_.layer(l, "input_layernorm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
@@ -1317,14 +1459,19 @@ private:
                 const auto& ring = *lane_contexts_[lane.slot].rings[l];
                 attention_lanes_.push_back({ring.keys.data(), ring.values.data(), lane.position, ring.slots, 1U});
             }
+            const auto positions = resident_positions ? attn::lanes::DeviceLanePositions{
+                reinterpret_cast<const unsigned char*>(inputs), sizeof(device_ops::LaneInput),
+                offsetof(device_ops::LaneInput, position)} : attn::lanes::DeviceLanePositions{};
             device_ops::attend_blocks(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window, c_.block,
-                attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(), stream_);
+                attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(), stream_, positions);
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
                 const auto row = std::size_t{block} * c_.block;
                 const auto q_offset = row * plan_.query_width, kv_offset = row * plan_.kv_width;
-                const auto position = device_lanes ? 0U : (lanes.empty() ? anchor : lanes[block].position);
-                const auto* device_position = device_lanes ? &device_lanes[block].frontier : device_anchor;
+                const auto position = resident_positions || device_lanes ? 0U
+                    : (lanes.empty() ? anchor : lanes[block].position);
+                const auto* device_position = resident_positions ? &inputs[block].position
+                    : (device_lanes ? &device_lanes[block].frontier : device_anchor);
                 const auto& ring = lanes.empty() ? *rings_[l] : *lane_contexts_[lanes[block].slot].rings[l];
                 if (!inputs) {
                     device_ops::norm_rotary(q_.data() + q_offset, q_gain, c_.block, c_.heads, position, c_.eps,
@@ -1489,14 +1636,16 @@ private:
     // embedded: the lane embedding already ran (beside the context projection on the side stream).
     void forward_lane_blocks(std::span<const LaneRequest> lanes, unsigned depth,
                              const device_ops::LaneGraphInput* device_lanes = nullptr, bool embedded = false,
-                             const device_ops::LaneInput* inputs = nullptr, bool sampled = false) {
+                             const device_ops::LaneInput* inputs = nullptr, bool sampled = false,
+                             bool resident_positions = false) {
         const auto blocks = static_cast<unsigned>(lanes.size());
         const auto rows = blocks * c_.block;
         const auto hidden_elements = std::size_t{c_.block} * c_.hidden;
         if (!embedded) embed_lane_blocks(lanes, device_lanes, inputs);
         // One rotary launch covers every block of a batched pass (each lane at its own position).
-        const auto* rotary_inputs = blocks > 1U ? inputs : nullptr;
-        for (unsigned l = 0U; l < c_.layers; ++l) run_layer(l, 0U, nullptr, lanes, device_lanes, rotary_inputs);
+        const auto* rotary_inputs = blocks > 1U || resident_positions ? inputs : nullptr;
+        for (unsigned l = 0U; l < c_.layers; ++l)
+            run_layer(l, 0U, nullptr, lanes, device_lanes, rotary_inputs, resident_positions);
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), rows, c_.hidden, c_.eps, stream_);
 
         const auto head_elements = std::size_t{depth} * c_.hidden;
@@ -1578,6 +1727,31 @@ private:
 
     [[nodiscard]] const float* path_scores() const {
         return c_.selector_rank == 0U && serve::resident_tail_overlap_enabled() ? unary_.data() : edges_.data();
+    }
+
+    void project_round_context(std::span<const LaneRequest> lanes, const RoundDraftNext* next) {
+        const auto chunk = context_chunk();
+        const auto block = c_.block;
+        const auto tap_width = c_.tap_width();
+        for_each_block_batch(lanes, chunk / block, [&](auto part, std::size_t first) {
+            for (std::size_t i = 0; i < part.size(); ++i)
+                device_ops::transform(std::size_t{block} * tap_width, device_ops::WidenGraphTaps{
+                    &next[first + i].context, wide_.data() + i * block * tap_width, tap_width, failure_.data()},
+                    stream_, "widen DFlash round taps");
+            const auto rows = static_cast<unsigned>(part.size()) * block;
+            project_context_rows(rows, [&](unsigned layer, const std::uint16_t* gain) {
+                for (std::size_t i = 0; i < part.size(); ++i) {
+                    const auto& input = next[first + i].context;
+                    const auto offset = i * block * plan_.kv_width;
+                    auto* keys = ck_.data() + offset;
+                    device_ops::norm_rotary(keys, gain, block, c_.kv_heads, 0U, c_.eps, c_.rope_theta,
+                                            stream_, &input.tap_begin);
+                    auto& ring = *lane_contexts_[part[i].slot].rings[layer];
+                    ring.store_indirect(keys, cv_.data() + offset, block, &input.tap_begin, &input.tap_rows,
+                                             failure_.data(), stream_);
+                }
+            });
+        });
     }
 
     void enqueue_lane_paths(const device_ops::LaneInput* lanes, unsigned blocks, unsigned depth, bool sampled) {
@@ -1704,6 +1878,8 @@ private:
     const unsigned batch_lanes_;
     const bool batched_proposals_ = envcfg::flag("STRIX_DFLASH_BATCH_PROPOSALS", true, EnvFlagMatch::exact);
     const bool sampled_batches_;
+    const bool round_lookahead_ = batched_proposals_ && lane_slots_ > 1U &&
+        serve::speculative_graph_lookahead_enabled() && exec::resident_draft_graph_requested();
     exec::DraftRunner draft_runner_;
 #if !defined(__HIPCC__)
     const bool radix_top16_ = envcfg::flag("STRIX_CUDA_DFLASH_RADIX_TOP16", false);
@@ -1715,6 +1891,10 @@ private:
 #endif
     Rings rings_;
     std::vector<LaneContext> lane_contexts_;
+    std::vector<LaneRequest> last_round_lanes_;
+    std::optional<RoundDrafts> round_drafts_;
+    std::uint64_t round_binding_ = 0U;
+    std::uint64_t round_reused_drafts_ = 0U;
     std::vector<LaneTapRange> lane_tap_ranges_;
     std::vector<attn::lanes::PreparedBf16Lane> attention_lanes_;
     ResidentBlockReplies lane_replies_;

@@ -121,6 +121,8 @@ public:
     void commit_selected(std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal) override;
     void discard_verify() override;
     void release(std::uint32_t lane) override;
+    [[nodiscard]] bool supports_kv_recompute() const override { return local_.supports_kv_recompute(); }
+
     // Optional hooks. Device drafts and the group capacity / route class are rank 0 queries (drafts reach rank 1 as
     // verify rows; a pair engine reports the capacity both ranks agreed, serve::agree_prefill_group); with
     // collective_reads propose is a call instead. prefill_emits_first, prefill_top and max_window are rank 0 queries

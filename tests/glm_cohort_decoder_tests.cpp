@@ -544,7 +544,7 @@ void run_sampled_pair(std::uint32_t n, strix::SampledAcceptance acceptance, bool
 
 // Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
 std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true, bool batch = false,
-                       sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy) {
+                       sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy, bool pressure = false) {
     const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush") +
                              (eager ? " eager" : " lazy");
     std::cerr << name << '\n';
@@ -575,16 +575,30 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     });
     std::vector<sv::CohortResult> res;
     auto reqs = requests(n);
-    if (wide) for (auto& req : reqs) req.stop.clear();
+    if (wide || pressure) for (auto& req : reqs) req.stop.clear();
+    if (pressure) {
+        reqs[0].prompt.assign(2U, 1U);
+        reqs[0].max_tokens = 3U;
+        reqs[1].prompt.assign(16U, 2U);
+        reqs[1].max_tokens = 5U;
+        reqs[2].prompt.assign(2U, 3U);
+        reqs[2].max_tokens = 10U;
+    }
     try {
         sv::ReplicatedCohort rep(*b0, t0, options);
         auto schedule = gs::glm_cohort_scheduling(cc);
+        if (pressure) {
+            schedule.admission = sv::QueueSelection::short_first;
+            schedule.memory_budget = 26U;
+            schedule.position_bytes = 1U;
+        }
         if (lane_spec == sv::PairLaneSpec::speculate)
             check(sv::max_draft_for_live(schedule, n) != 0U, name + ": live-width cap permits drafts");
         sv::CohortDecoder dec(rep, std::move(schedule));
         const auto first = wide ? 0U : reqs.size() / 2;
         for (std::size_t i = 0; i < first; ++i) dec.submit(reqs[i]);
-        if (!wide) for (int s = 0; s < 3; ++s) dec.step();
+        if (pressure) dec.step();
+        else if (!wide) for (int i = 0; i < 3; ++i) dec.step();
         for (std::size_t i = first; i < reqs.size(); ++i) dec.submit(reqs[i]);
         if (lane_spec == sv::PairLaneSpec::speculate) {
             bool drafted_at_width = false;
@@ -597,6 +611,9 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
         }
         dec.run();
         res = dec.take_finished();
+        if (pressure)
+            check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > 2U,
+                  name + ": byte pressure replays committed decode rows on both ranks");
         if (wide) check(dec.peak_live() == n, name + ": reached requested live width");
         rep.close();
     } catch (const std::exception& e) {
@@ -729,46 +746,53 @@ void run_pacing() {
 
 void wide_target() {
     constexpr std::uint32_t slots = 64U, width = 8U, rows = slots * width;
-    for (const auto cap : {gs::kMaxRows, rows}) {
-        FakeGlm native(slots, 0U);
-        native.target_rows = cap;
-        gs::CohortDecoderConfig cfg;
-        cfg.slots = slots;
-        cfg.capacity = 32U;
-        cfg.mtp = true;
-        cfg.kmax = width - 1U;
-        cfg.batch_mtp = true;
-        cfg.lane_spec = sv::PairLaneSpec::speculate;
-        cfg.step_rows = cap;
-        gs::GlmCohortDecoder decoder(native, cfg);
-        std::vector<strix::session::SlotRows> windows;
-        std::vector<std::uint32_t> tokens, expected, pick(rows), keep(slots, width);
-        for (std::uint32_t slot = 0; slot < slots; ++slot) {
-            const std::uint32_t prompt[] = {slot % kVocab};
-            auto next = decoder.prefill_slot_first(slot, prompt, true);
-            std::vector<std::uint32_t> ctx{prompt[0]};
-            windows.push_back({slot, width});
-            for (std::uint32_t row = 0; row < width; ++row) {
-                tokens.push_back(next);
-                ctx.push_back(next);
-                next = next_id(ctx);
-                expected.push_back(next);
+    for (const bool lookahead : {false, true}) {
+        for (const auto cap : {gs::kMaxRows, rows}) {
+            FakeGlm native(slots, 0U);
+            native.target_rows = cap;
+            gs::CohortDecoderConfig cfg;
+            cfg.slots = slots;
+            cfg.capacity = 32U;
+            cfg.mtp = true;
+            cfg.kmax = width - 1U;
+            cfg.batch_mtp = true;
+            cfg.draft_lookahead = lookahead;
+            cfg.lane_spec = sv::PairLaneSpec::speculate;
+            cfg.step_rows = cap;
+            gs::GlmCohortDecoder decoder(native, cfg);
+            std::vector<strix::session::SlotRows> windows;
+            std::vector<std::uint32_t> tokens, expected, pick(rows), keep(slots, width);
+            for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                const std::uint32_t prompt[] = {slot % kVocab};
+                auto next = decoder.prefill_slot_first(slot, prompt, true);
+                std::vector<std::uint32_t> ctx{prompt[0]};
+                windows.push_back({slot, width});
+                for (std::uint32_t row = 0; row < width; ++row) {
+                    tokens.push_back(next);
+                    ctx.push_back(next);
+                    next = next_id(ctx);
+                    expected.push_back(next);
+                }
             }
+            std::vector<sv::CohortProposal> proposals;
+            for (std::uint32_t slot = 0; slot < slots; ++slot) proposals.push_back({slot, width - 1U});
+            for (std::uint32_t first = 0; first < slots;) {
+                const auto count = std::min(slots - first, decoder.max_mixed_round_rows() / width);
+                const auto batch = std::span(windows).subspan(first, count);
+                const auto input = std::span(tokens).subspan(first * width, count * width);
+                const auto output = std::span(pick).subspan(first * width, count * width);
+                decoder.stage_slot_rows(batch, input, output);
+                decoder.commit_slot_rows(batch, input, std::span(keep).first(count));
+                check(decoder.proposal_round_is_local(std::span(proposals).subspan(first, count)) == lookahead,
+                      "GLM lookahead makes the next full-depth offer a local read");
+                const auto work = decoder.mixed_slot_work();
+                check(work.physical_rows == count * width && work.passes == count * width / cap && work.max_pass_rows == cap,
+                      "GLM target stages every window in the admitted physical passes");
+                first += count;
+            }
+            check(native.verify_calls == rows / cap && pick == expected, "GLM C64x8 wide and split picks equal solo");
+            for (const auto& ctx : native.ctx) check(ctx.size() == width + 1U, "GLM wide window commits the slot frontier");
         }
-        for (std::uint32_t first = 0; first < slots;) {
-            const auto count = std::min(slots - first, decoder.max_mixed_round_rows() / width);
-            const auto batch = std::span(windows).subspan(first, count);
-            const auto input = std::span(tokens).subspan(first * width, count * width);
-            const auto output = std::span(pick).subspan(first * width, count * width);
-            decoder.stage_slot_rows(batch, input, output);
-            decoder.commit_slot_rows(batch, input, std::span(keep).first(count));
-            const auto work = decoder.mixed_slot_work();
-            check(work.physical_rows == count * width && work.passes == count * width / cap && work.max_pass_rows == cap,
-                  "GLM target stages every window in the admitted physical passes");
-            first += count;
-        }
-        check(native.verify_calls == rows / cap && pick == expected, "GLM C64x8 wide and split picks equal solo");
-        for (const auto& ctx : native.ctx) check(ctx.size() == width + 1U, "GLM wide window commits the slot frontier");
     }
 }
 
@@ -781,11 +805,12 @@ int main() {
         run_sampled_pair(16U, strix::SampledAcceptance::rejection);
         run_sampled_pair(16U, strix::SampledAcceptance::coupled, false);
         run_sampled_pair(16U, strix::SampledAcceptance::rejection, false);
-        for (const auto n : {1U, 2U, 4U, 8U, 16U, 32U}) {
+        for (const auto n : {1U, 2U, 4U, 8U, 16U, 32U, 64U}) {
             (void)run_pair(n, 3U, true, true, true, sv::PairLaneSpec::speculate);
             (void)run_pair(n, 0U, true, true, false, sv::PairLaneSpec::plain);
         }
         (void)run_pair(7U, 3U, true, true, true);
+        (void)run_pair(3U, 0U, true, true, false, sv::PairLaneSpec::legacy, true);
         (void)run_pair(7U, 3U, true, false, true);
         for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
             run_single(n, 3U, 0U);

@@ -99,6 +99,9 @@ public:
                               "decide cohort greedy prefixes");
     }
     void read(std::span<std::uint32_t> keep) const { std::copy_n(host_->keep, keep.size(), keep.begin()); }
+    [[nodiscard]] const GreedyPrefixPass* device_batch() const noexcept { return &device_->batch; }
+    [[nodiscard]] const std::uint32_t* device_keeps() const noexcept { return device_->keep; }
+
 
 private:
     void free_host() noexcept {

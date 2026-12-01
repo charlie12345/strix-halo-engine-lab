@@ -2,15 +2,10 @@
 
 #include "core/pointwise.hpp"
 #include "strix/device/runtime.hpp"
-#include "strix/env_flags.hpp"
+#include "strix/serve/speculative_lookahead.hpp"
 #include "strix/spec/speculative_frontier.hpp"
 
 namespace strix::serve {
-
-[[nodiscard]] inline bool speculative_graph_lookahead_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_SERVE_SPECULATIVE_LOOKAHEAD", true, EnvFlagMatch::exact);
-    return enabled;
-}
 
 struct AdvanceSpeculativeFrontier {
     const exec::ResidentDraftVerifyInput* input;

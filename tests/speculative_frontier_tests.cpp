@@ -1,4 +1,6 @@
 #include "strix/spec/speculative_frontier.hpp"
+#include "strix/session/step_replay.hpp"
+#include "strix/spec/round_frontier.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -74,10 +76,39 @@ void test_speculative_frontier() {
     require(!spec::next_speculative_frontier(input, context, decision, 8, 8).active,
             "the next proposal must fit the context too");
 }
+void cohort_frontiers() {
+    using namespace strix;
+    const std::uint16_t taps = 0U;
+    const spec::RoundDraftSeed first{{&taps, 117U, 0U, 117U, 7U}, {5U, 117U, 7U, 3U, false},
+                                     120U, 0U, 4U, 0U};
+    const spec::RoundDraftSeed second{{&taps, 30U, 0U, 30U, 11U}, {6U, 30U, 11U, 1U, false},
+                                      120U, 4U, 2U, 2U};
+    const auto a = spec::advance_round_draft(first, 3U, 37U, false, 100U);
+    const auto b = spec::advance_round_draft(second, 1U, 45U, false, 100U);
+    require(a.frontier == spec::RoundFrontier{5U, 120U, 37U, 3U, true} &&
+            a.context.tap_begin == 117U && a.context.tap_rows == 3U, "advance just the retained rows");
+    require(b.frontier == spec::RoundFrontier{6U, 31U, 45U, 1U, true}, "another slot advances independently");
+    require(!spec::advance_round_draft(first, 4U, 37U, false, 100U).frontier.ready,
+            "a tail cannot project beyond the slot tap allocation");
+    require(!spec::advance_round_draft(second, 1U, 45U, true, 100U).frontier.ready,
+            "a stopped slot has no next proposal");
+    require(!spec::advance_round_draft(second, 1U, 100U, false, 100U).frontier.ready,
+            "a failed target pick may never seed a proposal");
+
+    session::StepReplayPolicy graph;
+    require(graph.select_bound(512U) == session::StepReplayAction::eager &&
+            graph.select_bound(512U, 512U) == session::StepReplayAction::capture,
+            "a cohort bucket binds its validated width while scalar users retain their cap");
+    graph.captured(512U);
+    require(graph.select_bound(512U, 512U) == session::StepReplayAction::replay,
+            "a wide binding can reuse the same executable");
+}
+
 }  // namespace
 
 int main() {
     try {
+        cohort_frontiers();
         test_speculative_frontier();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

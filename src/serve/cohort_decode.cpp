@@ -275,6 +275,12 @@ struct CohortDecoder::Lane {
     // reached it (checkpoint handed to the home, or the lane read past it in one pass).
     std::uint64_t share_at = 0;
     bool share_done = false;
+    struct PromptReplay {
+        std::size_t rows;
+        CohortPrefillScope scope;
+    };
+    std::vector<PromptReplay> prompt_replay;
+
     // Bounded slices (prompt_slice_decoding): the rows [region_start, region_end) the unbounded schedule passes in one
     // call and the end of the backend chunk being read (prompt_read units).
     std::uint64_t region_start = 0, region_end = 0, chunk_end = 0;
@@ -485,7 +491,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.uniform_verify_windows = uniform_verify != 0U && backend_.max_batch_verify_rows() > 1U;
     config_.adaptive_draft_depth = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth);
     config_.dynamic_draft_depth = dynamic_draft_depth_enabled(config_.dynamic_draft_depth);
-    config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX", config_.device_greedy_prefix);
+    config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX",
+        config_.device_greedy_prefix || backend_.prefers_device_greedy_prefix());
+    kv_preemption_ = config_.lane_home == nullptr && !backend_.live_decode_weight_routes() &&
+        backend_.supports_kv_recompute() && envcfg::flag("STRIX_SERVE_KV_PREEMPTION", true, EnvFlagMatch::exact);
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n, backend_.supports_decode_overlap());
 }
@@ -672,12 +681,107 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
     return false;
 }
 
+bool CohortDecoder::preempt_waiter(bool slots_full) {
+    if (!kv_preemption_ || waiting_.empty()) return false;
+    const auto& head = waiting_.front();
+    const auto free_bytes = config_.memory_budget == 0U ? head.bytes : config_.memory_budget - used_bytes_;
+    const auto need = head.bytes > free_bytes ? head.bytes - free_bytes : 0U;
+    const bool aged = head.skips >= kMaxQueueOvertakes ||
+        (config_.admission_max_wait_ms > 0.0 && now_ms() - head.submit_ms >= config_.admission_max_wait_ms);
+    if (need == 0U && (!slots_full || !aged)) return false;
+
+    std::vector<std::uint32_t> victims;
+    for (std::uint32_t slot = 0U; slot < lanes_.size(); ++slot) {
+        const auto* lane = lanes_[slot].get();
+        if (lane && lane->order > head.order && lane->prompt_start == 0U && lane->prompt_read > 0U &&
+            !lane->sampler && !lane->request.selection && !lane->request.turn && !lane->riding)
+            victims.push_back(slot);
+    }
+    // Older requests can displace younger ones. The same two requests
+    // cannot evict each other, and a slot or the whole byte deficit must fit.
+    std::ranges::sort(victims, [&](std::uint32_t a, std::uint32_t b) {
+        const auto& left = *lanes_[a];
+        const auto& right = *lanes_[b];
+        return left.position == right.position ? left.order > right.order : left.position < right.position;
+    });
+    std::uint64_t released = 0U;
+    std::size_t count = 0U;
+    while (count < victims.size() && (released < need || (slots_full && count == 0U)))
+        released += lanes_[victims[count++]]->bytes;
+    if (count == 0U || released < need) return false;
+
+    for (const auto slot : std::span(victims).first(count)) {
+        auto& lane = *lanes_[slot];
+        waiting_.emplace_back();
+        try {
+            if (lane.speculator) lane.speculator->suspend();
+            lane.speculator.reset();  // its backend slot is part of the binding
+            backend_.release(slot);
+        } catch (...) {
+            waiting_.pop_back();
+            throw;
+        }
+        auto& paused = waiting_.back();
+        timeline("preempt", lane, lane.position, timeline_now_ms());
+        paused.request = std::move(lane.request);
+        paused.order = lane.order;
+        paused.bytes = lane.bytes;
+        paused.submit_ms = lane.result.submit_ms;
+        used_bytes_ -= lane.bytes;
+        ++preemptions_;
+        if (config_.trace_steps)
+            std::fprintf(stderr, "cohort preempt request=%llu slot=%u rows=%llu\n",
+                         static_cast<unsigned long long>(lane.result.id), slot,
+                         static_cast<unsigned long long>(lane.position));
+        paused.suspended = std::move(lanes_[slot]);
+    }
+    waiting_.front().preemption_granted = true;
+    return true;
+}
+
+void CohortDecoder::recompute_lane(std::uint32_t slot, Lane& lane) {
+    const auto prompt = std::span<const std::uint32_t>(lane.request.prompt);
+    std::size_t position = 0U;
+    for (const auto& piece : lane.prompt_replay) {
+        backend_.prefill_request(slot, prompt.subspan(position, piece.rows), position == 0U, piece.scope);
+        position += piece.rows;
+    }
+    if (position != lane.prompt_read)
+        throw std::logic_error("cohort decoder: incomplete prompt replay");
+    if (lane.whole && !lane.result.ids.empty() && backend_.prefill_top(slot) != lane.result.ids.front())
+        throw std::runtime_error("cohort decoder: recomputed prefill ID differs from the delivered ID");
+
+    const auto emitted = std::span<const std::uint32_t>(lane.result.ids);
+    const auto token = [&](std::size_t row) {
+        return row < prompt.size() ? prompt[row] : emitted[row - prompt.size()];
+    };
+    if (lane.position >= prompt.size() + emitted.size() && lane.position > position)
+        throw std::logic_error("cohort decoder: incomplete decode replay");
+    const std::uint32_t keep = 1U;
+    for (; position < lane.position; ++position) {
+        const CohortGroup group{slot, 1U, false, lane.order + 1U, position, 0U, CohortOutput::greedy};
+        const auto input = token(position);
+        std::uint32_t pick{};
+        backend_.verify(std::span(&group, 1U), std::span(&input, 1U), std::span(&pick, 1U));
+        if (pick != token(position + 1U)) {
+            backend_.discard_verify();
+            throw std::runtime_error("cohort decoder: recomputed decode ID differs from the delivered ID");
+        }
+        backend_.commit(std::span(&keep, 1U));
+    }
+    recomputed_kv_rows_ += position;
+    if (config_.trace_steps)
+        std::fprintf(stderr, "cohort recompute request=%llu slot=%u rows=%zu\n",
+                     static_cast<unsigned long long>(lane.request.id), slot, position);
+    timeline("recompute", lane, position, timeline_now_ms());
+}
+
 // Join at the step boundary using the configured queue policy, while a lane is free and the
 // reserved bytes fit. An aged request that does not fit blocks younger ones (no starvation by smaller requests).
 void CohortDecoder::admit() {
     std::erase_if(waiting_, [&](const Waiting& w) {
         if (!w.request.cancelled || !w.request.cancelled()) return false;
-        CohortResult r;
+        CohortResult r = w.suspended ? std::move(w.suspended->result) : CohortResult{};
         r.id = w.request.id;
         r.submit_ms = w.submit_ms;
         r.done_ms = now_ms();
@@ -688,7 +792,10 @@ void CohortDecoder::admit() {
     });
     while (!waiting_.empty()) {
         auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
-        if (free == lanes_.end()) return;
+        if (free == lanes_.end()) {
+            if (preempt_waiter(true)) continue;
+            return;
+        }
         const auto fits = [&](Waiting& w) {
             if (burst_prefix_wait(w.request)) {
                 if (!w.share_wait) ++burst_prefix_waits_;
@@ -697,22 +804,24 @@ void CohortDecoder::admit() {
             }
             return config_.memory_budget == 0U || w.bytes <= config_.memory_budget - used_bytes_;
         };
-        const auto policy = config_.admission_max_wait_ms > 0.0 &&
-            now_ms() - waiting_.front().submit_ms >= config_.admission_max_wait_ms
+        const auto policy = waiting_.front().preemption_granted ||
+            (config_.admission_max_wait_ms > 0.0 && now_ms() - waiting_.front().submit_ms >= config_.admission_max_wait_ms)
             ? QueueSelection::fifo : config_.admission;
         const std::size_t pick = select_waiting(
             waiting_, policy, [](const Waiting& w) { return w.request.prompt.size(); },
             [](Waiting& w) -> unsigned& { return w.skips; }, waiting_.size(), fits);
         if (pick >= waiting_.size()) {
             ++admission_blocked_;
+            if (preempt_waiter(false)) continue;
             return;
         }
-        auto lane = std::make_unique<Lane>();
+        const bool resumed = waiting_[pick].suspended != nullptr;
+        auto lane = resumed ? std::move(waiting_[pick].suspended) : std::make_unique<Lane>();
         Waiting w = std::move(waiting_[pick]);
         waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
         lane->request = std::move(w.request);
         const auto& request = lane->request;
-        if (request.reuse || config_.lane_home) {
+        if (!resumed && (request.reuse || config_.lane_home)) {
             std::pair<std::uint64_t, unsigned> best{};
             for (auto slot = free; slot != lanes_.end(); ++slot) {
                 if (*slot) continue;
@@ -734,7 +843,7 @@ void CohortDecoder::admit() {
         lane->bytes = w.bytes;
         lane->whole = backend_.prefill_emits_first();
         const bool lazy_draft = step_scratch_->lazy_context_draft;
-        if (token_sampling_enabled(lane->request.sampling)) {
+        if (!resumed && token_sampling_enabled(lane->request.sampling)) {
             // A stable request identity makes an explicit seed replayable across lane assignments (the request's
             // options carry it: the default identity, or the one the engine's own job sampler would have drawn).
             lane->sampler = std::make_shared<TokenSampler>(lane->request.sampling, lane->request.sampler_options);
@@ -743,7 +852,7 @@ void CohortDecoder::admit() {
                 lane->sampled_drafts = true;
             }
         }
-        if ((!lane->sampler || lane->sampled_drafts) && (!lazy_draft || token_limit(lane->request) > 1U) &&
+        if (!resumed && (!lane->sampler || lane->sampled_drafts) && (!lazy_draft || token_limit(lane->request) > 1U) &&
             (config_.context_draft || backend_.device_drafts() || lane->sampled_drafts ||
              (config_.dynamic_draft_depth && config_.lane_speculation.batch_verify))) {
             if (config_.context_draft) {
@@ -774,7 +883,9 @@ void CohortDecoder::admit() {
             l.result.weight_route =
                 backend_.request_weight_route_scoped(index, {l.request.prompt.size(), l.result.weight_extent});
         // With a shared KV home every admitted lane opens there (it decides reuse); without one, the round-1 calls.
-        if (config_.lane_home != nullptr || l.request.reuse) {
+        if (resumed) {
+            recompute_lane(index, l);
+        } else if (config_.lane_home != nullptr || l.request.reuse) {
             // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
             const auto& p = l.request.prompt;
             const std::uint64_t restored = config_.lane_home != nullptr
@@ -1323,6 +1434,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (const auto i : group) {
             Lane& m = *lanes_[static_cast<std::size_t>(i)];
             const std::uint64_t rows = m.prompt_left();
+            if (kv_preemption_) m.prompt_replay.push_back({static_cast<std::size_t>(rows),
+                {m.request.prompt.size(), m.result.weight_extent, true}});
             prompt_rows += rows;
             prefill_rows_ += rows;
             timeline("prefill", m, rows, t0, prompt_ms);
@@ -1373,6 +1486,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // a ~280-row lane prompt priced the first piece of an 8K prompt at ~2 s against a 1000 ms target).
         if (one_pass && prompt_rows != 0U && prompt_rows >= std::max<std::uint64_t>(config_.prompt_slice_decoding, 1U))
             last_row_ms_ = std::max(0.0, prompt_ms - config_.prompt_pass_fixed_ms) / static_cast<double>(prompt_rows);
+        if (kv_preemption_ && !l.riding) l.prompt_replay.push_back({static_cast<std::size_t>(prompt_rows),
+            {l.request.prompt.size(), l.result.weight_extent, prompt_rows == l.prompt_left()}});
         l.prompt_read += prompt_rows;
         l.position += prompt_rows;
         if (config_.lane_home)

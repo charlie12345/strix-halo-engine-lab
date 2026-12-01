@@ -235,6 +235,7 @@ public:
     // guaranteed row inside verify() when every group has exactly one row.
     virtual void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                         std::span<std::uint32_t> top) = 0;
+    [[nodiscard]] virtual bool prefers_device_greedy_prefix() const { return false; }
     // Greedy mixed verify with a kept-row count per group, including the
     // anchor. The picks, stop semantics and commit contract match verify().
     // False declines before staging; the caller then runs ordinary verify.
@@ -270,6 +271,10 @@ public:
     // Drains an outstanding transaction after a failed decision or submission.
     virtual void discard_verify() {}
     virtual void release(std::uint32_t lane) = 0;  // the lane is free
+    // Rebuilding prompt pieces and then replaying committed IDs as single
+    // decode rows must restore the target state of a released lane exactly.
+    [[nodiscard]] virtual bool supports_kv_recompute() const { return false; }
+
 
     // Optional hooks. Each default keeps the behaviour of a backend that does not bind it.
 
@@ -849,6 +854,9 @@ public:
     [[nodiscard]] std::uint32_t live() const noexcept;
     [[nodiscard]] std::uint32_t peak_live() const noexcept { return peak_live_; }
     [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
+    [[nodiscard]] std::uint64_t preemptions() const noexcept { return preemptions_; }
+    [[nodiscard]] std::uint64_t recomputed_kv_rows() const noexcept { return recomputed_kv_rows_; }
+
     [[nodiscard]] std::uint64_t physical_rows() const noexcept { return rows_; }
     [[nodiscard]] bool burst_admission() const noexcept { return config_.burst_admission; }
     [[nodiscard]] double prompt_gap_ms() const noexcept { return config_.prompt_gap_ms; }
@@ -913,12 +921,18 @@ private:
         unsigned skips = 0;
         std::uint64_t order = 0, bytes = 0;
         bool share_wait = false;  // counted once in burst_prefix_waits
+        std::unique_ptr<Lane> suspended;
+        bool preemption_granted = false;
+
+
     };
     // CohortConfig::burst_prefix_rows: true = the waiting request waits for a live lane's shared boundary checkpoint
     // (that lane's share_at is set here).
     [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
+    [[nodiscard]] bool preempt_waiter(bool slots_full);
+    void recompute_lane(std::uint32_t slot, Lane& lane);
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,
                   double duration_ms = 0.0) noexcept;
     [[nodiscard]] double timeline_now_ms();
@@ -936,6 +950,9 @@ private:
 
     CohortBackend& backend_;
     CohortConfig config_;
+    bool kv_preemption_ = false;
+    std::uint64_t preemptions_ = 0U, recomputed_kv_rows_ = 0U;
+
     std::optional<std::pair<std::uint64_t, bool>> weight_turn_;
     const char* weight_turn_route_ = nullptr;
     StepPlanner planner_;

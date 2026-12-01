@@ -9,6 +9,7 @@
 
 #include "core/resident_greedy.hpp"
 #include "core/cohort_greedy_prefix.hpp"
+#include "serve/speculative_round.hpp"
 #include "core/weight_slice_loader.hpp"
 #include "inkling2_mini_resident_backend.hpp"
 #include "inkling2_mini_schedule.hpp"
@@ -481,6 +482,11 @@ public:
         if (!slot_directory_.span().empty()) publish_slot_directory();
     }
 
+    [[nodiscard]] bool supports_kv_recompute() const {
+        return layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
+            layout_.host_kv_elements_per_plane() == 0U && !calibrated_decode_;
+    }
+
     void release_slot(unsigned slot) {
         // The cohort calls this after retiring any pending window on the slot.
         if (layout_.paged()) slots_.at(slot)->release_pages();
@@ -493,6 +499,19 @@ public:
     }
 
     [[nodiscard]] unsigned cohort_draft_tap_rows() const noexcept { return cohort_tap_rows_; }
+
+    void bind_speculative_round(serve::SpeculativeRoundDraft* binding) {
+        if (!binding) {
+            speculative_round_graph_.reset();
+            speculative_round_histories_.clear();
+        }
+        speculative_round_draft_ = binding;
+    }
+
+    [[nodiscard]] bool prefers_device_greedy_prefix() const noexcept {
+        return speculative_round_draft_ && serve::speculative_graph_lookahead_enabled();
+    }
+
 
     [[nodiscard]] bool cohort_draft_ready(unsigned slot, std::uint64_t position) const {
         if (cohort_tap_rows_ == 0U || position == 0U || position > cohort_tap_rows_ || slot >= slots_.size())
@@ -694,6 +713,7 @@ public:
         if ((!stops.empty() || !keep.empty()) && (reads_scores || stops.size() != lanes.size() || keep.size() != lanes.size()))
             throw std::invalid_argument("Mini mixed verify needs one greedy prefix output and stop set per lane");
         if (staged_window_) throw std::logic_error("Mini mixed verify: a window is staged");
+        speculative_round_keeps_.clear();
         last_logit_rows_ = 0U;
 #if !defined(__HIPCC__)
         split_score_rows_ = 0U;
@@ -723,7 +743,8 @@ public:
                     : std::span<float>{};
                 mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
                            reads_scores, keep.empty() ? stops : stops.subspan(lane, end - lane),
-                           keep.empty() ? keep : keep.subspan(lane, end - lane), scores);
+                           keep.empty() ? keep : keep.subspan(lane, end - lane), scores,
+                           lane == 0U && end == lanes.size());
                 lane = end;
                 row += rows;
             }
@@ -743,6 +764,7 @@ public:
         if (keep.size() != lanes.size()) throw std::logic_error("invalid Mini mixed commit");
         mixed_score_windows_.clear();
         retained_mixed_scores_ = false;
+        const bool tape_ready = speculative_round_keeps_.size() == lanes.size();
         std::size_t row = 0;
         mixed_prefixes_.clear();
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -753,6 +775,13 @@ public:
             if (keep[i] > ids.size()) throw std::logic_error("invalid Mini mixed commit");
             mixed_prefixes_.push_back({&state, ids, keep[i]});
         }
+        if (tape_ready && mixed_prefixes_.size() == lanes.size()) {
+            for (std::size_t i = 0U; i < keep.size(); ++i)
+                if (keep[i] != 0U && keep[i] == speculative_round_keeps_[i])
+                    mixed_prefixes_[i].state->publish_resident_tape(keep[i]);
+            std::erase_if(mixed_prefixes_, [](const auto& prefix) { return !prefix.state->staged(); });
+        }
+        speculative_round_keeps_.clear();
         MiniResidentSessionState::commit_staged_batch(backend_, mixed_prefixes_,
             [&](MiniResidentSessionState& state, std::span<const std::uint32_t> kept) {
                 (void)append(state, kept, kept.size() == 1U, {}, MiniAppendKind::verify);
@@ -2044,10 +2073,10 @@ private:
 #if !defined(__HIPCC__)
     // The device descriptor supplies each embedding ID. Padding reads ID 0.
     void embed_lanes(MiniMutableRows output, unsigned rows, MiniAppendKind kind,
-                     const exec::StepBlock* block = nullptr, const exec::CohortTableRow* row_table = nullptr) {
+                     const exec::StepBlock* block = nullptr, const exec::CohortTableRow* row_table = nullptr, unsigned cohort_width = 0U) {
         const auto table = weights_.bf16("embed.weight");
         const auto gain = weights_.bf16("embed_norm.weight");
-        backend_.start_chunk(rows, kind);
+        backend_.start_chunk(rows, kind, cohort_width);
         if (row_table) {
             backend_.check(cuda::core::step_inputs::enqueue_cohort_tokens(row_table, rows, lane_ids_.data(), stream_.get()));
         } else {
@@ -3193,7 +3222,7 @@ private:
     void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                     std::span<std::uint32_t> top, [[maybe_unused]] bool reads_scores,
                     std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
-                    std::span<float> retained_scores) {
+                    std::span<float> retained_scores, bool whole_round) {
         const auto rows = static_cast<unsigned>(ids.size());
         bool prefix = false;
         if (!keep.empty()) {
@@ -3237,16 +3266,30 @@ private:
 #endif
         MiniResidentForward forward(backend_, workspace());
         const auto width = mixed_program_width(lanes, rows, kind);
+        const auto bucket = width == 0U ? rows : width;
+        const auto cohort_width = width == 0U ? rows : 0U;
         auto* graphs = width == 0U ? nullptr : &backend_.mixed_graphs(mixed_verify_rows_);
         const auto captures_before = graphs ? graphs->instantiations() : 0U;
         bool graphed = false;
-        MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
-            if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs);
-            if (!graphed) {
-                forward.run_batch(groups_, rows, embeddings, hidden, [&] {
-                    embed(pass_ids_, embeddings, rows, kind, rows);
-                });
+        auto* draft = whole_round && prefix && !reads_scores ? speculative_round_draft_ : nullptr;
+        std::uint64_t draft_key = 0U;
+        bool repair_tapes = false;
+        if (draft && !speculative_round_allocation_failed_ && admits_speculative_round()) {
+            try {
+                draft_key = draft->prepare(lanes, ids);
+                if (draft_key != 0U && bucket <= exec::kCohortTableMaxRows) {
+                    if (!speculative_round_graph_)
+                        speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows));
+                    repair_tapes = prepare_speculative_histories(lanes);
+                }
+            } catch (const std::runtime_error& error) {
+                std::fprintf(stderr, "Inkling speculative round setup declined: %s\n", error.what());
+                speculative_round_allocation_failed_ = true;
+                draft_key = 0U;
             }
+        }
+        serve::SpeculativeRoundGraph::Submission speculative{};
+        const auto output = [&] {
             // Batched head (mixed_graph): the mixed pass's picks are read as tokens only (the shared decoder accepts on
             // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
             // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
@@ -3271,12 +3314,39 @@ private:
                 greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
             }
             if (prefix) mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get());
+        };
+        MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
+            if (draft_key != 0U) {
+                speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
+                    draft_key, repair_tapes, [&](const exec::CohortTableRow* table) {
+                        run_mixed_program(forward, bucket, kind, cohort_width, table);
+                    }, output);
+                if (speculative.launched) {
+                    greedy_.replayed(rows);
+                    draft->submitted();
+                    return;
+                }
+            }
+            if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs);
+            if (!graphed) {
+                forward.run_batch(groups_, rows, embeddings, hidden, [&] {
+                    embed(pass_ids_, embeddings, rows, kind, rows);
+                });
+            }
+            output();
         }, [&] {
             for (unsigned r = 0; r < rows; ++r) (void)checked_token(greedy_, r);
+        }, {}, [&] {
+            if (speculative.launched) {
+                backend_.finish_speculative_round([&] { return speculative_round_graph_->wait_reply(); });
+            } else {
+                backend_.finish();
+            }
         });
         for (unsigned r = 0; r < rows; ++r) top[r] = greedy_.token(r);
         if (prefix) {
             mixed_greedy_prefix_->read(keep);
+            if (speculative.launched && repair_tapes) speculative_round_keeps_.assign(keep.begin(), keep.end());
         } else if (!keep.empty()) {
             std::size_t offset = 0U;
             for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -3289,11 +3359,19 @@ private:
             pending_scores_ = {hidden.data(), rows, logits.data()};  // a score read projects from hidden_ (materialize)
             ++mixed_screened_;
         }
-        const auto physical_rows = graphed ? width : rows;
+        const auto physical_rows = graphed || speculative.launched ? bucket : rows;
         mixed_slot_work_.physical_rows += physical_rows;
         mixed_slot_work_.max_pass_rows = std::max(mixed_slot_work_.max_pass_rows, physical_rows);
         ++mixed_slot_work_.passes;
-        if (!graphed) ++mixed_slot_work_.eager;
+        if (!graphed && !speculative.launched) ++mixed_slot_work_.eager;
+        if (speculative.launched) {
+            mixed_slot_work_.h2d_bytes += std::size_t{bucket} * sizeof(exec::CohortTableRow);
+            if (speculative.captured) ++mixed_slot_work_.captures;
+            else ++mixed_slot_work_.replays;
+            if (speculative_round_launches_++ == 0U)
+                std::fprintf(stderr, "Inkling %s speculative round lanes=%zu rows=%u bucket=%u\n",
+                             kMiniBuildBackend.data(), lanes.size(), rows, bucket);
+        }
         ++mixed_passes_;
         if (graphed) mixed_slot_work_.h2d_bytes += std::size_t{width} * sizeof(exec::CohortTableRow);
         mixed_slot_work_.d2h_bytes += std::size_t{rows} * sizeof(std::uint32_t);
@@ -3328,40 +3406,16 @@ private:
     template <class Forward>
     bool mixed_program(std::span<const ::strix::session::SlotRows> lanes, std::uint32_t width, MiniAppendKind kind,
                        Forward& forward, exec::CohortTableGraphs& graphs) {
-        mixed_windows_.clear();
-        std::size_t taped = lanes.size();
-        bool republish = false;
-        for (std::size_t i = 0; i < lanes.size(); ++i) {
-            const auto& state = *groups_[i].state;
-            const bool tape = state.taping_rows() != 0U;
-            const auto& entry = slot_directory_host_.at(std::size_t{kMiniLaneTape} * slot_capacity_ + lanes[i].slot);
-            if (tape && entry.base != reinterpret_cast<std::uintptr_t>(state.convolution_tape_data())) republish = true;
-            mixed_windows_.push_back({lanes[i].slot, state.committed(), lanes[i].rows, tape});
-            if (tape) taped = std::min(taped, i);
-        }
-        if (republish) publish_slot_directory();
+        const auto taped = describe_mixed_windows(lanes);
         cohort_table_.resize(width);
         const auto table = exec::fill_cohort_window_table(cohort_table_, mixed_windows_, pass_ids_,
             static_cast<std::uint32_t>(slots_.size()), cohort_context_);
-        const auto program_rows = std::size_t{width} * kHiddenWidth;
         backend_.prepare_route(width, kind);
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = exec::CohortEpilogue::scores,
             .layout = static_cast<std::uint64_t>(kind) * 2U + unsigned{taped < lanes.size()},
             .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
-        const auto program = [&] {
-            padded_groups_.assign(groups_.begin(), groups_.end());
-            for (auto rows = static_cast<std::uint32_t>(pass_ids_.size()); rows < width; ++rows)
-                padded_groups_.push_back({groups_.front().state, {groups_.front().chunk.first_position, 1U}});
-            auto embeddings = embeddings_.span().first(program_rows);
-            forward.run_batch(padded_groups_, width, embeddings, hidden_.span().first(program_rows), [&] {
-#if defined(__HIPCC__)
-                embed(pass_ids_, embeddings, width, kind);
-#else
-                embed_lanes(embeddings, width, kind, nullptr, graphs.block());
-#endif
-            });
-        };
+        const auto program = [&] { run_mixed_program(forward, width, kind, 0U, graphs.block()); };
         const auto bind = [&] {
             auto view = cohort_lanes(lanes.front().slot, width, graphs.block());
             if (taped < lanes.size()) {
@@ -3373,10 +3427,135 @@ private:
         return backend_.try_bound_cohort_graph(graphs, true, table, bind, program, key);
     }
 
-    std::vector<exec::CohortWindow> mixed_windows_;
     std::uint64_t mixed_graphed_ = 0;
+
+    std::size_t describe_mixed_windows(std::span<const ::strix::session::SlotRows> lanes) {
+        mixed_windows_.clear();
+        std::size_t taped = lanes.size();
+        bool refresh_directory = false;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& state = *groups_[i].state;
+            // The directory must name the tape this lane records into (tapes are rebound when slots are added).
+            const auto* tape = state.convolution_tape_data();
+            const auto& entry = slot_directory_host_.at(std::size_t{kMiniLaneTape} * slot_capacity_ + lanes[i].slot);
+            const bool records = state.taping_rows() != 0U;
+            if (records) {
+                refresh_directory |= !tape || entry.base != reinterpret_cast<std::uint64_t>(tape);
+                taped = std::min(taped, i);
+            }
+            mixed_windows_.push_back({lanes[i].slot, state.committed(), lanes[i].rows, records});
+        }
+        if (refresh_directory) publish_slot_directory();
+        return taped;
+    }
+
+    [[nodiscard]] bool admits_speculative_round() const {
+        return prefers_device_greedy_prefix() && backend_.admits_speculative_round() && !slot_directory_.span().empty() &&
+               backend_.cohort_step_graphs() && cohort_policy_.enabled && replayable_kv();
+    }
+
+    template <class Forward>
+    void run_mixed_program(Forward& forward, unsigned width, MiniAppendKind kind, unsigned cohort_width,
+                           const exec::CohortTableRow* table) {
+        padded_groups_.assign(groups_.begin(), groups_.end());
+        for (auto rows = static_cast<std::uint32_t>(pass_ids_.size()); rows < width; ++rows)
+            padded_groups_.push_back({groups_.front().state, {groups_.front().chunk.first_position, 1U}});
+        const auto elements = std::size_t{width} * kHiddenWidth;
+        const auto embeddings = embeddings_.span().first(elements);
+        forward.run_batch(padded_groups_, width, embeddings, hidden_.span().first(elements), [&] {
+#if defined(__HIPCC__)
+            (void)table;
+            embed(pass_ids_, embeddings, width, kind, cohort_width);
+#else
+            embed_lanes(embeddings, width, kind, nullptr, table, cohort_width);
+#endif
+        });
+    }
+
+    bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes) {
+        for (const auto& group : staged_groups_)
+            if (!group.state->admits_resident_tape(group.chunk, group.history_checkpoint, group.kv_checkpoint))
+                return false;
+        if (speculative_round_histories_.empty()) speculative_round_histories_.resize(slot_capacity_);
+
+        const bool same_slots = speculative_round_history_slots_.size() == lanes.size() &&
+            std::ranges::equal(lanes, speculative_round_history_slots_, {}, &::strix::session::SlotRows::slot);
+        bool rebind = !same_slots;
+        if (!same_slots) {
+            speculative_round_history_slots_.clear();
+            for (const auto& lane : lanes) speculative_round_history_slots_.push_back(lane.slot);
+        }
+        for (std::size_t i = 0U; i < lanes.size(); ++i) {
+            const auto& group = staged_groups_[i];
+            auto& history = speculative_round_histories_[lanes[i].slot];
+            const auto* tape = group.state->convolution_tape_data();
+            if (history.plan && history.tape == tape) continue;
+            std::vector<serve::RoundHistoryRegion> regions;
+            group.state->visit_resident_history(group.history_checkpoint,
+                [&](float* dst, const float* checkpoint, const float* source, unsigned rows, unsigned width) {
+                    regions.push_back({dst, checkpoint, source, rows, width});
+                });
+            history.plan = std::make_unique<serve::SpeculativeRoundHistory>(regions, stream_.get());
+            history.tape = tape;
+            rebind = true;
+        }
+        if (rebind) ++speculative_round_history_epoch_;
+        return true;
+    }
+
+    template <class Forward, class Output>
+    serve::SpeculativeRoundGraph::Submission submit_speculative_round(
+        std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
+        unsigned width, MiniAppendKind kind, unsigned cohort_width, bool screened,
+        std::uint64_t draft_key, bool repair_tapes, Forward&& forward, Output&& output) {
+        if (width > exec::kCohortTableMaxRows) return {};
+        backend_.prepare_route(width, kind, cohort_width);
+        const auto taped = describe_mixed_windows(lanes);
+        const bool records = taped < lanes.size();
+        speculative_round_table_.resize(width);
+        const auto submission = exec::fill_cohort_window_table(speculative_round_table_, mixed_windows_, ids,
+            static_cast<unsigned>(slots_.size()), cohort_context_);
+        const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
+            .epilogue = screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores,
+            .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
+            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 1U) |
+                      static_cast<std::uint64_t>(backend_.lowbit_chunk()),
+            .profile = (static_cast<std::uint64_t>(kind) << 32U) |
+                       (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
+            .arena_epoch = draft_key, .capture_output = true};
+        return speculative_round_graph_->submit(submission.rows, key, [&](const auto* table, bool capturing) {
+            auto lane_view = cohort_lanes(lanes.front().slot, width, table);
+            if (records) {
+                lane_view.tape_group = taped;
+                lane_view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
+            }
+            backend_.with_speculative_round_lanes(lane_view, [&] { forward(table); });
+            output();
+            if (repair_tapes)
+                for (unsigned i = 0U; i < lanes.size(); ++i)
+                    speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
+            auto& tail = *speculative_round_draft_;
+            tail.enqueue(*mixed_greedy_prefix_, greedy_);
+            speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing);
+            tail.enqueue_draft(capturing);
+        });
+    }
+
+    std::vector<exec::CohortWindow> mixed_windows_;
+    std::vector<exec::CohortTableRow> speculative_round_table_;
+    struct RoundHistoryBinding {
+        const float* tape = nullptr;
+        std::unique_ptr<serve::SpeculativeRoundHistory> plan;
+    };
+    std::vector<RoundHistoryBinding> speculative_round_histories_;
+    std::vector<std::uint32_t> speculative_round_history_slots_, speculative_round_keeps_;
+    std::uint64_t speculative_round_history_epoch_ = 0U;
+    bool speculative_round_allocation_failed_ = false;
+    std::optional<serve::SpeculativeRoundGraph> speculative_round_graph_;
+    serve::SpeculativeRoundDraft* speculative_round_draft_ = nullptr;
+    std::uint64_t speculative_round_launches_ = 0U;
 #if !defined(__HIPCC__)
-    // STRIX_INKLING_MIXED_SCREENED_HEAD=0: the mixed pass keeps one full head per row (A/B switch).
+    // STRIX_INKLING_MIXED_SCREENED_HEAD=0 keeps the full head.
     static bool mixed_screened_head_enabled() {
         static const bool on = envcfg::flag("STRIX_INKLING_MIXED_SCREENED_HEAD", true);
         return on;

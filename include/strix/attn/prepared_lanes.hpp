@@ -26,6 +26,21 @@ struct PreparedBf16Lane {
     unsigned wrapped;       // nonzero: slot = absolute position % cache_slots
 };
 
+// Optional resident positions for a captured block batch. Cache addresses
+// travel in the launch block, while the request frontier can move on replay.
+struct DeviceLanePositions {
+    const unsigned char* rows = nullptr;
+    std::size_t stride = 0U;
+    std::size_t offset = 0U;
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    unsigned resolve(std::size_t lane, unsigned fallback) const {
+        return rows ? *reinterpret_cast<const unsigned*>(rows + lane * stride + offset) : fallback;
+    }
+};
+
 // Bounded so that a launch block travels as a kernel argument (graph-capturable, no descriptor upload).
 inline constexpr unsigned kMaxPreparedBf16Lanes = 16U;
 

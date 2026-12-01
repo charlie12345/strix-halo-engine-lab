@@ -217,9 +217,10 @@ public:
     // or the destination of a captured host reply.
     template <class Work>
     bool try_launch_bound(Stream stream, unsigned rows, Descriptor input, Work&& work,
-                          StepDescriptorUpload upload = StepDescriptorUpload::ahead) {
+                          StepDescriptorUpload upload = StepDescriptorUpload::ahead,
+                          unsigned row_limit = session::step_replay_max_rows) {
         bind_upload(upload);
-        const auto action = policy_.select_bound(rows);
+        const auto action = policy_.select_bound(rows, row_limit);
         if (action == session::StepReplayAction::eager) return false;
         if (action == session::StepReplayAction::capture) discard_exec();
         return submit(stream, rows, input, action, work);
@@ -228,8 +229,9 @@ public:
     // The producer and consumer share device-owned state. No host descriptor
     // allocation or copy is needed between replays.
     template <class Work>
-    bool try_launch_resident(Stream stream, unsigned rows, Work&& work) {
-        return try_launch_bound(stream, rows, Descriptor{}, work, StepDescriptorUpload::resident);
+    bool try_launch_resident(Stream stream, unsigned rows, Work&& work,
+                             unsigned row_limit = session::step_replay_max_rows) {
+        return try_launch_bound(stream, rows, Descriptor{}, work, StepDescriptorUpload::resident, row_limit);
     }
 
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }

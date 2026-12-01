@@ -1596,6 +1596,10 @@ int main(int argc, char** argv) {
         // Bit 3 identifies the packed MTP result frame. Older peers
         // advertising batched catch-up alone must fail the startup hello.
         hello.g2 = g2_on ? (1U | (batch_mtp_catchup ? (2U | 8U) : 0U) | (sparse_g2 ? 4U : 0U)) : 0U;
+        const bool cohort_draft_lookahead = cohort_route && g2_on && lane_spec == sv::PairLaneSpec::speculate &&
+            batch_mtp_catchup && sv::speculative_graph_lookahead_enabled();
+        if (cohort_draft_lookahead) hello.g2 |= 16U;  // both ranks must enter the same follow-up collectives
+
         if (g2_on && (sparse_g2 || batch_mtp_catchup))
             std::printf("glm g2: sparse=%u batched-catch-up=%u\n", sparse_g2 ? 1U : 0U, batch_mtp_catchup ? 1U : 0U);
         if (!vision_file.empty()) {
@@ -1761,6 +1765,7 @@ int main(int argc, char** argv) {
             cc.lane_spec_regime = !lane_spec_explicit;
             cc.sparse_drafts = sparse_g2;
             cc.batch_mtp = batch_mtp_catchup;
+            cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
             cc.sampled_windows = ch.hello(hello, sampling_vote && cc.mtp && eff.sampled_mtp.on(),
                                           &ops.turbo_prefill_pair);

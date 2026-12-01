@@ -21,7 +21,7 @@ namespace strix::inkling2 {
 
 // The single-lane selector uses the slot-0 resident drafters. The
 // multi-lane round reads the committed tap plane and sequence of each slot.
-class MiniServeLaneBinding final : public serve::FixedKvLaneBinding {
+class MiniServeLaneBinding final : public serve::FixedKvLaneBinding, private serve::SpeculativeRoundDraft {
 public:
     // dspark / dflash: the resolved sidecar file / block drafter directory (empty: not bound; at least one is set).
     MiniServeLaneBinding(MiniResidentDecoder& decoder, unsigned positions, const std::string& dspark,
@@ -35,9 +35,17 @@ public:
             dflash_.emplace(MiniDFlashTarget{decoder}, dflash, tier, spec::dflash::BlockSplitQualification{},
                             mixed_dflash ? lane_slots : 1U);
         if (!dspark_ && !dflash_) throw std::invalid_argument("served lane binding: no drafter");
+        if (mixed_dflash_ && dflash_ && dflash_->batches_lane_drafts() && !mixed_dspark_)
+            decoder_.bind_speculative_round(this);
     }
 
-    ~MiniServeLaneBinding() override { resident_owner_.report(dflash_ && !dflash_->failed() ? "dflash" : "dspark"); }
+    ~MiniServeLaneBinding() override {
+        decoder_.bind_speculative_round(nullptr);
+        if (dflash_ && dflash_->round_reused_drafts() != 0U)
+            std::fprintf(stderr, "Inkling speculative round reused_drafts=%llu\n",
+                         static_cast<unsigned long long>(dflash_->round_reused_drafts()));
+        resident_owner_.report(dflash_ && !dflash_->failed() ? "dflash" : "dspark");
+    }
 
     // Every healthy model drafter is offered alongside the lookup arm.
     [[nodiscard]] std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor,
@@ -121,6 +129,10 @@ public:
             try {
                 const bool sidecar = mixed_dspark_ && dspark_ && !dspark_->failed();
                 if (!sidecar && !block_lanes_.empty() && dflash_->batches_lane_drafts()) {
+                    if (dflash_->reuse_round_drafts(block_lanes_, block_proposals_)) {
+                        publish_block_offers();
+                        return;
+                    }
                     (void)dflash_->enqueue_lane_drafts(block_lanes_);
                     block_reply_pending_ = true;
                     return;
@@ -172,6 +184,18 @@ public:
     }
 
 private:
+    std::uint64_t prepare(std::span<const ::strix::session::SlotRows> windows,
+                          std::span<const std::uint32_t> ids) override {
+        if (block_declined_ || block_reply_pending_) return 0U;
+        return dflash_->prepare_round_lookahead(windows, ids, decoder_.cohort_draft_tap_rows());
+    }
+
+    void enqueue(const core::CohortGreedyPrefix& prefix, const core::ResidentGreedy& greedy) override {
+        dflash_->enqueue_round_lookahead(prefix, greedy);
+    }
+    void enqueue_draft(bool capturing) override { dflash_->enqueue_round_drafts(capturing); }
+    void submitted() noexcept override { dflash_->round_drafts_submitted(); }
+
     void finish_block_round() {
         if (!block_reply_pending_) return;
         block_reply_pending_ = false;

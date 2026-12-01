@@ -33,6 +33,8 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
 #include "strix/serve/pair_sampled_windows.hpp"
+#include "strix/serve/round_mtp.hpp"
+#include "strix/serve/speculative_lookahead.hpp"
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 
@@ -85,6 +87,7 @@ struct CohortDecoderConfig {
     std::uint32_t step_rows = kMaxRows;  // physical target capacity agreed by the pair
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
     bool sampled_windows = false;
+    bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
 };
 
 // Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
@@ -360,6 +363,15 @@ public:
             staged_ = false;
             count_pass(rows);
         });
+        if (wide_lookahead_) {
+            std::array<std::uint32_t, ::strix::serve::kPairLaneSpecSlots> rooms{};
+            for (std::size_t i = 0U; i < lanes.size(); ++i) {
+                if (round_keep_[i] == 0U) continue;
+                const auto slot = lanes[i].slot;
+                rooms[slot] = ::strix::serve::round_mtp_room(pos_[slot], cfg_.capacity, lanes[i].rows, cfg_.kmax);
+            }
+            extend_drafts(rooms);
+        }
         round_staged_ = true;
     }
 
@@ -599,6 +611,8 @@ public:
         for (std::size_t j = 0; j < n; ++j) probability.push_back(j < st.conf.size() ? double(st.conf[j]) : 0.0);
     }
 
+    [[nodiscard]] bool supports_kv_recompute() const { return true; }
+
     // The next prompt resets the slot (Engine::reset): a released lane's unsettled keep is dropped (its commit and
     // catch-up would only feed state the reset discards).
     void release_slot(std::uint32_t slot) {
@@ -636,19 +650,13 @@ private:
     // hidden row. Mirrors the round proposals when eager drafting can prepare
     // them inside verify's replicated call.
     void extend_drafts(std::span<const std::uint32_t> rooms) {
-        std::array<std::uint32_t, ::strix::serve::kPairLaneSpecSlots> slots{};
-        for (;;) {
-            std::size_t count = 0;
-            for (std::uint32_t slot = 0; slot < cfg_.slots; ++slot)
-                if (rooms[slot] != 0U && usable(slot) && ops_.spec_state(slot).drafts.size() < rooms[slot])
-                    slots[count++] = slot;
-            if (count == 0U) return;
-            for (std::size_t first = 0; first < count; first += kMaxRows) {
-                const auto n = std::min<std::size_t>(kMaxRows, count - first);
-                if (n == 1U) (void)ops_.spec_draft(slots[first]);
-                else ops_.spec_draft_batch(std::span(slots).subspan(first, n));
-            }
-        }
+        ::strix::serve::extend_round_mtp<::strix::serve::kPairLaneSpecSlots>(rooms.first(cfg_.slots), kMaxRows,
+            [this](std::uint32_t slot, std::uint32_t room) {
+                return usable(slot) && ops_.spec_state(slot).drafts.size() < room;
+            }, [this](std::span<const std::uint32_t> slots) {
+                if (slots.size() == 1U) (void)ops_.spec_draft(slots.front());
+                else ops_.spec_draft_batch(slots);
+            });
     }
 
     void keep_now(std::uint32_t slot, std::uint32_t row0, std::uint64_t pos, std::uint32_t keep,
@@ -746,6 +754,8 @@ private:
 
     Ops& ops_;
     CohortDecoderConfig cfg_;
+    const bool wide_lookahead_ = cfg_.lane_spec == ::strix::serve::PairLaneSpec::speculate &&
+        cfg_.batch_mtp && cfg_.draft_lookahead;
     std::vector<std::uint64_t> pos_;  // per slot: the next position (rows committed)
     std::uint64_t prompt_rows_ = 0;
     std::vector<std::size_t> order_, lane_order_;

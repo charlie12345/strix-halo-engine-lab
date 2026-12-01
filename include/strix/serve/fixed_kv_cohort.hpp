@@ -520,6 +520,12 @@ public:
         verify_pending_ = true;
     }
 
+    [[nodiscard]] bool prefers_device_greedy_prefix() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.prefers_device_greedy_prefix(); })
+            return decoder_->prefers_device_greedy_prefix();
+        return false;
+    }
+
     bool verify_greedy_prefixes(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                                 std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
                                 std::span<std::uint32_t> keep) override {
@@ -683,6 +689,12 @@ public:
 
     // The lane is free: its pending results (first id, score row) are withdrawn; a released row of a pending window
     // keeps its place for commit. A subsequent first prefill resets the reused slot's frontier and history.
+    [[nodiscard]] bool supports_kv_recompute() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.supports_kv_recompute(); })
+            return decoder_->supports_kv_recompute();
+        return false;
+    }
+
     void release(std::uint32_t lane) override {
         if (prefill_arena_ && !prefill_arena_->can_retire(lane))
             throw std::runtime_error("fixed KV cohort: retiring lane still has prefill work in flight");
@@ -889,7 +901,7 @@ public:
             if (window == windows_.end() && row == 0U) return read_final_logits(lane);
             if (window == windows_.end() || row >= window->rows || !window->reads_scores)
                 throw std::logic_error("fixed KV cohort: no scored verify row for the lane");
-            if constexpr (requires(std::span<float> out) { decoder_->read_slot_logits(row, out); }) {
+            if constexpr (kReadsLogits) {
                 if (co_forward_scores_) return read_row(*co_forward_scores_ + window->offset + row);
             }
             if constexpr (kSelectiveWindowLogits) {

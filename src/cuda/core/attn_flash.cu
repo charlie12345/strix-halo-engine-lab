@@ -1581,9 +1581,11 @@ __global__ void __launch_bounds__(256, 1)
 template <bool RowWindow>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
-                             attn::lanes::LaneBlock block, unsigned rows, unsigned tiles) {
+                             attn::lanes::LaneBlock block, unsigned rows, unsigned tiles,
+                             attn::lanes::DeviceLanePositions positions) {
     const auto index = std::size_t{block.first_row} + blockIdx.y;
-    const auto b = lanes_detail::bind_lane(dims, shape, image, block.lane[blockIdx.y], index * rows);
+    auto b = lanes_detail::bind_lane(dims, shape, image, block.lane[blockIdx.y], index * rows);
+    b.pos0 = positions.resolve(index, b.pos0);
     flash_body<PadLayoutShape<128>, true, false, true, ContiguousFlashKeys, false, false, false, false, false,
                false, RowWindow>(
         b.dims, b.q, {rows, dims.heads, dims.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
@@ -1678,7 +1680,7 @@ cudaError_t lanes_detail::launch_prepared_bf16_lanes_flash(const AttentionDims& 
 
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& image, unsigned rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,
-    cudaStream_t stream) {
+    cudaStream_t stream, attn::lanes::DeviceLanePositions positions) {
     if (!shape.bidirectional || rows == 0U || lanes.empty() || lanes.size() > UINT_MAX / rows ||
         !image.q || !image.out || image.relative_bias || image.sinks) return cudaErrorInvalidValue;
     for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -1695,7 +1697,7 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
         kernel<<<dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream>>>(
-            dims, shape, image, block, rows, tiles);
+            dims, shape, image, block, rows, tiles, positions);
         if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
     }
     return cudaSuccess;

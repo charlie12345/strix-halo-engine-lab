@@ -695,11 +695,31 @@ public:
     [[nodiscard]] bool cohort_step_graphs() const noexcept { return cohort_step_graphs_; }
     [[nodiscard]] bool cohort_lanes_active() const noexcept { return cohort_lanes_.has_value(); }
     [[nodiscard]] bool cohort_capturing() const noexcept {
-        return cohort_graphs_.capturing() || (wide_cohort_graphs_ && wide_cohort_graphs_->capturing()) ||
-               (mixed_graphs_ && mixed_graphs_->capturing());
+        return speculative_round_lanes_ || cohort_graphs_.capturing() ||
+               (wide_cohort_graphs_ && wide_cohort_graphs_->capturing()) || (mixed_graphs_ && mixed_graphs_->capturing());
     }
     [[nodiscard]] const exec::CohortTableRow* captured_cohort_table() const noexcept {
         return cohort_lanes_ ? cohort_lanes_->table : nullptr;
+    }
+
+    [[nodiscard]] bool admits_speculative_round() const noexcept { return host_taps_off() && !cold_load_; }
+
+    template <class Work>
+    void with_speculative_round_lanes(MiniCohortLanes lanes, Work&& work) {
+        struct Exit {
+            MiniResidentBackend& backend;
+            ~Exit() { backend.speculative_round_lanes_ = false; backend.cohort_lanes_.reset(); }
+        } exit{*this};
+        cohort_lanes_ = lanes;
+        speculative_round_lanes_ = true;
+        work();
+    }
+
+    template <class Wait>
+    void finish_speculative_round(Wait&& wait) {
+        if (decode_overlap_) decode_overlap_->prepare_next();
+        const auto status = wait();
+        validate_finish(std::span(&status, 1U), 0U);
     }
 
 #if defined(__HIPCC__)
@@ -2479,6 +2499,7 @@ private:
     serve::ResidentPagedAttention paged_attention_;
     unsigned paged_attention_group_{};
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
+    bool speculative_round_lanes_ = false;
 #if defined(__HIPCC__)
     exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{
         exec::GraphRows::inclusive_window};

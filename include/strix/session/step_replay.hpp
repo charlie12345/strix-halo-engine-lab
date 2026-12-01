@@ -95,8 +95,9 @@ public:
 
     // The program executor has already validated the shape and owns one
     // policy per graph key. Legacy callers have only the scalar descriptor.
-    [[nodiscard]] StepReplayAction select_bound(unsigned rows) const noexcept {
-        if (rows == 0 || rows > step_replay_max_rows || failed_) return StepReplayAction::eager;
+    [[nodiscard]] StepReplayAction select_bound(unsigned rows,
+                                                unsigned row_limit = step_replay_max_rows) const noexcept {
+        if (rows == 0 || rows > row_limit || failed_) return StepReplayAction::eager;
         return ready_rows_ == rows ? StepReplayAction::replay : StepReplayAction::capture;
     }
 

@@ -92,20 +92,12 @@ public:
         }
     }
 
-    static constexpr unsigned max_device_pick_rows = exec::kStepMaxRows;
+    static constexpr unsigned max_device_pick_rows = exec::kCohortTableMaxRows;
     struct DevicePicks {
-        const HipGreedyRowsReply* groups[(max_device_pick_rows + hip_greedy_rows_max - 1U) / hip_greedy_rows_max]{};
-        __device__ std::uint32_t operator()(unsigned row) const {
-            return greedy_reply_token(groups[row / hip_greedy_rows_max][row % hip_greedy_rows_max]);
-        }
+        const HipGreedyRowsReply* replies;
+        __device__ std::uint32_t operator()(unsigned row) const { return greedy_reply_token(replies[row]); }
     };
-    [[nodiscard]] DevicePicks device_picks() const {
-        DevicePicks view;
-        // The replies are one mapped array (one per row): each group views its hip_greedy_rows_max rows.
-        for (std::size_t g = 0; g < std::size(view.groups) && g * hip_greedy_rows_max < capacity_; ++g)
-            view.groups[g] = device_replies_ + g * hip_greedy_rows_max;
-        return view;
-    }
+    [[nodiscard]] DevicePicks device_picks() const { return {device_replies_}; }
 
     // Row 0 picked by another device producer that writes the same token and status as enqueue over the full row
     // (e.g. the EXACT screened head, core/hip_screened_head.hpp): `produce` enqueues it on the stream with the

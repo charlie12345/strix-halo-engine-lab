@@ -142,11 +142,17 @@ public:
         if (!event_) event_.emplace();
     }
 
-    void read_pinned(Stream stream) {
+    void enqueue_pinned_read(Stream stream) {
         const auto host = pinned_->span().first(rows_);
         device::native::copy(host.data(), resident_->data(), host.size_bytes(), device::native::device_to_host, stream);
+    }
+
+    void publish_pinned_read() { reply_ = pinned_->span().first(rows_); }
+
+    void read_pinned(Stream stream) {
+        enqueue_pinned_read(stream);
         event_->wait(stream);
-        reply_ = host;
+        publish_pinned_read();
     }
 
     void abandon_pinned() noexcept {

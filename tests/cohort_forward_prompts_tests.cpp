@@ -58,6 +58,8 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t max_positions() const override { return 4096; }
     bool prefill_emits_first() const override { return whole_; }
+    bool supports_kv_recompute() const override { return true; }
+
     ForwardPromptRows forward_prompt_rows() const override { return limits_; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
@@ -243,6 +245,38 @@ void chunked_burst(bool whole, bool on) {
         check(be.prompt_pass_rows == passes_before, "the long burst has no separate prefill pass");
     } else {
         check(be.mixed_forwards == 0U && be.prompt_pass_rows > passes_before, "off switch preserves separate service");
+    }
+}
+
+void pressure_recomputes_committed_rows(bool whole) {
+    MixBackend be(3U, 8U, {}, whole);
+    CohortConfig cfg;
+    cfg.admission = QueueSelection::short_first;
+    cfg.context_draft = false;
+    cfg.forward_prompts = false;
+    cfg.max_draft = 0U;
+    cfg.prompt_slice = 8U;
+    cfg.position_bytes = 1U;
+    cfg.memory_budget = 26U;
+    CohortDecoder dec(be, cfg);
+
+    const auto first = request(1U, 2U, 3U, 1U);
+    const auto oldest_waiter = request(2U, 16U, 5U, 2U);
+    const auto younger = request(3U, 2U, 10U, 3U);
+    dec.submit(first);
+    dec.step();
+    dec.submit(oldest_waiter);
+    dec.submit(younger);
+    dec.run();
+
+    const auto finished = dec.take_finished();
+    check(finished.size() == 3U, "preemption completes each request once");
+    check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > 2U,
+          "the oldest byte-blocked request displaces a lane and rebuilds committed decode rows");
+    for (const auto* q : {&first, &oldest_waiter, &younger}) {
+        const auto it = std::ranges::find(finished, q->id, &CohortResult::id);
+        check(it != finished.end() && it->error.empty() && it->ids == solo(*q),
+              "KV recompute preserves the complete output");
     }
 }
 
@@ -615,6 +649,7 @@ int main() {
         for (bool on : {false, true}) chunked_burst(whole, on);
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
+    for (bool whole : {false, true}) pressure_recomputes_committed_rows(whole);
     unified_token_budget();
     wide_unified_token_budget(64U, 512U, false);
     wide_unified_token_budget(64U, 512U, true);

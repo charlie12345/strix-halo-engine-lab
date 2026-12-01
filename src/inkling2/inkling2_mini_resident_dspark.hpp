@@ -156,7 +156,7 @@ public:
             throw std::invalid_argument("invalid resident DSpark proposal binding");
         context_.enqueue(context, target_.backend_, failure_.data(), stream_);
         enqueue_block_rows(0U, 0U, input);
-        enqueue_proposals(count, 0U, false, {}, input, sampler, storage.batch, storage.tokens.data(), storage.probabilities.data());
+        enqueue_proposals(count, 0U, false, {}, input, sampler, storage);
         if (sampler) transform(1U, spec::PublishCompactDraft{input, failure_.data(), storage.batch, count});
         return {picks_.data(), failure_.data(), storage.batch};
     }
@@ -364,8 +364,7 @@ private:
 
     void enqueue_proposals(unsigned depth, std::uint32_t anchor, bool confidence,
                            std::span<const LaneJob> lanes = {}, const exec::ResidentDraftVerifyInput* input = nullptr,
-                           const TokenSampler* sampler = nullptr, ResidentTokenDraftBatch* batch = nullptr,
-                           std::uint32_t* support = nullptr, double* probabilities = nullptr) {
+                           const TokenSampler* sampler = nullptr, spec::ResidentBlockProposalStorage storage = {}) {
         if ((input || sampler) && !lanes.empty()) throw std::invalid_argument("resident DSpark capture binds one slot");
         using namespace core::markov_device;
         constexpr auto hidden_bytes = kHiddenWidth * sizeof(float);
@@ -417,8 +416,8 @@ private:
                 transform(kOutputVocabulary, ComposeHead{scores, correction_.data() + std::size_t{lane} * kOutputVocabulary,
                                                           bias_.data(), kLogitSoftcap});
                 if (sampler)
-                    compact_picker_->enqueue(scores, kOutputVocabulary, j, next, input, *sampler, batch,
-                                             support, probabilities, failure_.data(), stream_);
+                    compact_picker_->enqueue(scores, kOutputVocabulary, j, next, input, *sampler, storage.batch,
+                                             storage.tokens.data(), storage.probabilities.data(), failure_.data(), stream_);
                 else pick(scores, next);
                 if (confidence) {
                     transform(kConfidenceChunks, spec::pick_confidence::PickConfidencePartials{

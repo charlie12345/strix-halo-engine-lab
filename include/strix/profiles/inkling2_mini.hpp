@@ -493,7 +493,7 @@ inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
     {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {}, .builtin = "0",
      .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true},
      .target = "1", .off = "0",
-     .source = "SM120 wide served decode with grouped BF16 expert tiles; requires Gate v2 and a workload speed receipt",
+     .source = "CUDA SM120 and HIP RDNA3 wide served decode with grouped BF16 expert tiles; requires Gate v2 and a workload speed receipt",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),

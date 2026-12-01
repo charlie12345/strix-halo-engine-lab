@@ -27,8 +27,10 @@ struct GroupedDecodeCapability {
 // Implementation availability. Per-profile defaults additionally require a
 // model, device and workload receipt for this identity.
 [[nodiscard]] constexpr GroupedDecodeCapability grouped_decode_capability(DeviceCaps caps) noexcept {
-    if (caps.device == Device::sm_120 && caps.supports(MatrixClass::bf16))
-        return {MatrixClass::bf16, 33U, exec::kCohortTableMaxRows};
+    if (!caps.supports(MatrixClass::bf16)) return {};
+    if (caps.device == Device::sm_120) return {MatrixClass::bf16, 33U, exec::kCohortTableMaxRows};
+    if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
+        return {MatrixClass::bf16, 8U, exec::kCohortTableMaxRows};
     return {};
 }
 

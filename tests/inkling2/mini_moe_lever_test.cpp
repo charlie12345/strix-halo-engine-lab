@@ -121,8 +121,10 @@ void test_wide_grouped_decode() {
     require(!capability.admits(32U, nvfp4) && capability.admits(33U, nvfp4) &&
             capability.admits(512U, mxfp8) && !capability.admits(513U, mxfp8) && !capability.admits(64U, sp3),
             "grouped BF16 decode only admits the implemented widths and weight storage");
-    require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151)).admits(64U, nvfp4) &&
-            !lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
+    const auto hip = lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151));
+    require(!hip.admits(7U, nvfp4) && hip.admits(8U, nvfp4) && hip.admits(64U, mxfp8) &&
+            !hip.admits(64U, affine4), "HIP WMMA candidate covers the declared packed formats");
+    require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto args = inputs(name);

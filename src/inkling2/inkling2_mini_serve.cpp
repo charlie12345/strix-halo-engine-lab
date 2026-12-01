@@ -150,9 +150,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
-    if (out.wide_grouped_moe && (resolved.backend != "cuda" || out.grouped_decode_flag || out.route_prune ||
+    if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed CUDA decode without route or MoE overrides");
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs

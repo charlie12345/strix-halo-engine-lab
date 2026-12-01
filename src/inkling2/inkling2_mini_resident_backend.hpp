@@ -20,7 +20,7 @@
 #include "inkling2_mini_controller_operands_cuda.hpp"
 #endif
 #include "inkling2_mini_weight_options.hpp"
-#include "moe_core/microscaled_r1.hpp"
+#include "moe_core/microscaled_grouped_decode.hpp"
 #include "moe_core/route_prune.hpp"
 
 #include <algorithm>
@@ -270,7 +270,11 @@ public:
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
           lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs && serve::forward_graphs_enabled()), cold_load_(std::move(cold_load)),
-          tiles_(moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)),
+          tiles_(std::max(
+              moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile),
+              packed_decode && moe_core::grouped_decode::selected() ?
+                  moe_core::grouped_decode::tile_capacity(std::min(max_rows_, exec::kCohortTableMaxRows),
+                                                         kExpertsPerToken, kExperts) : 0U)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
           attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
@@ -1906,13 +1910,14 @@ private:
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
         const auto matrices = matrices_.span().subspan(std::size_t{layer} * kExperts, kExperts);
-        const bool grouped_decode = chunk_kind_ == MiniAppendKind::decode &&
+        const bool grouped_decode = integer_kind_ == MiniAppendKind::decode &&
             wide_grouped_decode_.admits(rows, weights_.expert_format(layer));
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             // These grouped-plan arrays are idle on the packed path and disjoint from the full router output.
             enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
-                                  prune, planned.combine_rows, planned.assignment_weights, tail);
+                                  prune, planned.combine_rows, planned.assignment_weights, tail,
+                                  {csr, tile_count, tiles_, buffers.scratch, moe_fp32_.span(), moe_bf16_.span().size()});
             return;
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
@@ -2231,7 +2236,8 @@ private:
     void enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
-                               unsigned* packed_ids, float* packed_weights, const Tail& tail) {
+                               unsigned* packed_ids, float* packed_weights, const Tail& tail,
+                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& grouped) {
 #if defined(__HIPCC__)
         check(moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
             logits.data(), bias.data(), route.ids.data(), route.weights.data(), failure, rows, stream_));
@@ -2249,17 +2255,18 @@ private:
                                                     kExpertsPerToken, kMiniRoutePruneKeep, prune,
                                                     packed_ids, packed_weights, stream_));
             enqueue_packed_experts<kMiniRoutePruneKeep>(layer, rows, input, output, packed_ids, packed_weights,
-                                                       matrices, failure, tail);
+                                                       matrices, failure, tail, grouped);
         } else {
             enqueue_packed_experts<kExpertsPerToken>(layer, rows, input, output, route.ids.data(), route.weights.data(),
-                                                    matrices, failure, tail);
+                                                    matrices, failure, tail, grouped);
         }
     }
 
     template <unsigned TopK, class Tail>
     void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
-                                unsigned* failure, [[maybe_unused]] const Tail& tail) {
+                                unsigned* failure, [[maybe_unused]] const Tail& tail,
+                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& grouped) {
         namespace decode = moe_core::microscaled_r1;
         using weight::microscaled::MatrixFormat;
         const auto format = weights_.expert_format(layer);
@@ -2300,6 +2307,34 @@ private:
                     batch, stream_, rows, moe_verify_union_.data()));
             return;
         }
+#if !defined(__HIPCC__)
+        if (chunk_kind_ != MiniAppendKind::prefill && !moe_cohort_gate_.span().empty() &&
+            moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
+            const bool fits = launch([&]<MatrixFormat F>() { return decode::fits_cohort_gate<F, TopK>(batch, rows); });
+            if (fits) {
+                check(launch([&]<MatrixFormat F>() {
+                    return decode::launch_cohort_gate<F, TopK>(batch, rows, moe_cohort_gate_.data(), stream_);
+                }));
+                return;
+            }
+        }
+#endif
+        if (chunk_kind_ != MiniAppendKind::prefill && rows >= moe_core::grouped_decode::kMinRows &&
+            rows <= exec::kCohortTableMaxRows && moe_core::grouped_decode::selected() &&
+            (format == MatrixFormat::nvfp4 || format == MatrixFormat::mxfp8)) {
+            const bool fits = launch([&]<MatrixFormat F>() {
+                return decode::fits_grouped_decode<F, kExperts, TopK>(batch, rows, grouped);
+            });
+            if (fits) {
+                check(launch([&]<MatrixFormat F>() {
+                    if constexpr (F == MatrixFormat::nvfp4 || F == MatrixFormat::mxfp8)
+                        return decode::launch_grouped_decode<F, kExperts, TopK>(batch, rows, grouped, stream_);
+                    else
+                        return decode::kVerifyUnionInvalid;
+                }));
+                return;
+            }
+        }
 #if defined(__HIPCC__)
         // HIP: one microscaled_r1 rows launch serves the routed rows (row r's bits are those of a one-row launch,
         // ink_hip_dec); the route status words stay one per row, contiguous from failure.
@@ -2311,18 +2346,6 @@ private:
             };
             check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(args, stream_, rows); }));
             return;
-        }
-#endif
-#if !defined(__HIPCC__)
-        if (chunk_kind_ != MiniAppendKind::prefill && !moe_cohort_gate_.span().empty() &&
-            moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
-            const bool fits = launch([&]<MatrixFormat F>() { return decode::fits_cohort_gate<F, TopK>(batch, rows); });
-            if (fits) {
-                check(launch([&]<MatrixFormat F>() {
-                    return decode::launch_cohort_gate<F, TopK>(batch, rows, moe_cohort_gate_.data(), stream_);
-                }));
-                return;
-            }
         }
 #endif
         // Packed cohort rows (the HIP served route lever; every packed CUDA decoder, mini_packed_cohort_rows):

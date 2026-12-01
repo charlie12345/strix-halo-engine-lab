@@ -191,7 +191,7 @@
 {"src/minimax/model_description.cpp", 0xe50ef0f76d9bfcc5ULL},
 {"src/minimax/model_graph.cpp", 0xd9fc7e674b160052ULL},
 {"src/minimax/model_graph.hpp", 0x6da3d65a441de0c4ULL},
-{"src/minimax/moe/mmx_moe.hip", 0xc21c56d25e13121cULL},
+{"src/minimax/moe/mmx_moe.hip", 0xda0ea2c0777327acULL},
 {"src/minimax/moe/mmx_moe.hpp", 0xb9d08456ae07920cULL},
 {"src/minimax/moe/mmx_moe_traits.hpp", 0x8dc548751f4e9c34ULL},
 {"src/minimax/moe/mmx_prefill.hip", 0x3753cc2caaaea8dcULL},

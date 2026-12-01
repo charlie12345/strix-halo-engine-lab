@@ -13,6 +13,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "moe_core/compact_route_plan.hpp"
 #include "moe_core/route.hpp"
 #include "moe_core/route_project_kernel.hpp"
 
@@ -1209,6 +1210,24 @@ __device__ __forceinline__ void build_routes_body(const BuildRoutesView& view) {
 
 __global__ __launch_bounds__(64) void build_routes_kernel(BuildRoutesView view) { build_routes_body(view); }
 
+namespace grouped = strix::moe_core::grouped_decode;
+
+template<unsigned Threads>
+__device__ void build_compact_routes(const BuildRoutesView& view) {
+    const unsigned assignments = view.rows * view.top_k;
+    grouped::build_compact<Threads, Threads>(
+        {view.ids, nullptr, assignments, view.top_k, view.first, view.end},
+        {view.counts, view.experts, view.begins, view.rows_out, view.slots, nullptr, nullptr,
+         view.counts + 1U, view.base});
+    for (unsigned at = threadIdx.x; at < assignments; at += Threads)
+        grouped::write_ascending_slots(view.ids, view.top_k, view.split, at, view.order, view.low_counts);
+}
+
+template<unsigned Threads>
+__global__ __launch_bounds__(Threads) void build_compact_routes_kernel(BuildRoutesView view) {
+    build_compact_routes<Threads>(view);
+}
+
 __device__ __forceinline__ void combine_body(const float* __restrict__ raw, const float* __restrict__ shared,
                                              const float* __restrict__ weights, const std::uint32_t* __restrict__ order,
                                              const std::uint32_t* __restrict__ low_counts, unsigned top_k, unsigned hidden,
@@ -1541,11 +1560,12 @@ __global__ __launch_bounds__(32U * product_max_rows) void router_select_waves_ke
 // build_routes_fast_kernel's (the default builder): r1fuse took build_routes_kernel's, whose
 // thread 0 reduces every entry against every entry alone (2,352 serial steps at 8 rows), which made the fused form
 // slower than selection + fast builder at R6/N8.
-__global__ __launch_bounds__(256) void router_select_routes_kernel(RouterView view, BuildRoutesView routes, bool fast) {
+__global__ __launch_bounds__(256) void router_select_routes_kernel(RouterView view, BuildRoutesView routes, bool fast, bool compact) {
     const unsigned r = threadIdx.x / 32U;
     if (r < view.rows) router_select_wave(view, r, threadIdx.x % 32U);
     __syncthreads();
-    if (fast) build_routes_fast_body(routes);
+    if (compact) build_compact_routes<256U>(routes);
+    else if (fast) build_routes_fast_body(routes);
     else build_routes_body(routes);
 }
 void launch_router_row_select(const RouterView& v, hipStream_t s) {
@@ -2211,8 +2231,13 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
     else if (view.rows <= 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<2>, grid, block, 0, queue, view);
     else if (view.rows <= 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<4>, grid, block, 0, queue, view);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<8>, grid, block, 0, queue, view);
-    if (routes) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_routes_kernel, dim3(1), dim3(256), 0, queue, view, *routes, routes_fast_enabled());
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_kernel, dim3(view.rows), dim3(256), 0, queue, view);
+    if (routes) {
+        const bool fast_routes = routes_fast_enabled();
+        const bool compact = fast_routes && view.rows > 1U && routes->end - routes->first <= 256U && grouped::selected();
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_routes_kernel, dim3(1), dim3(256), 0, queue, view, *routes, fast_routes, compact);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_kernel, dim3(view.rows), dim3(256), 0, queue, view);
+    }
     check(hipGetLastError(), "router launch");
 }
 void enqueue_router(const RouterView& view, void* stream) { enqueue_router_impl(view, stream, nullptr); }
@@ -2286,7 +2311,20 @@ void enqueue_build_routes(const BuildRoutesView& view, void* stream) {
         !view.counts || view.rows == 0U || view.top_k == 0U || view.rows > 16U || view.top_k > 128U / view.rows || view.first >= view.end ||
         view.base > view.first)
         throw std::invalid_argument("ds41 build routes view is inconsistent");
-    if (routes_fast_enabled()) { enqueue_build_routes_fast(view, stream); return; }  // STRIX_DS41_ROUTES_FAST=1, same outputs
+    if (routes_fast_enabled()) {
+        const unsigned range = view.end - view.first;
+        if (view.rows > 1U && range <= 512U && grouped::selected()) {
+            const auto queue = static_cast<hipStream_t>(stream);
+            if (range <= 256U)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_compact_routes_kernel<256U>, dim3(1), dim3(256), 0, queue, view);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_compact_routes_kernel<512U>, dim3(1), dim3(512), 0, queue, view);
+            check(hipGetLastError(), "compact routes launch");
+        } else {
+            enqueue_build_routes_fast(view, stream);
+        }
+        return;
+    }
     if (view.rows * view.top_k > 64U)
         enqueue_build_routes_wide_serial(view, stream);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_routes_kernel, dim3(1), dim3(64), 0, static_cast<hipStream_t>(stream), view);

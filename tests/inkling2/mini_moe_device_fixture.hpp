@@ -2,7 +2,7 @@
 
 #include "core/linear_microscaled_reference.hpp"
 #include "inkling2/inkling2_mini_moe_dispatch.hpp"
-#include "moe_core/microscaled_r1.hpp"
+#include "moe_core/microscaled_grouped_decode.hpp"
 #include "strix/moe/combine.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
@@ -351,11 +351,90 @@ bool run_r1_rows(typename Device::Stream stream) {
     constexpr float sentinel = -171.0F;
     failure.data[1] = 1U;
     std::ranges::fill(output.span(), sentinel);
-    Device::require(r1::launch<format, top_k>(args, stream, rows));
+    Device::require(r1::launch_rows<format, top_k>(args, stream, rows, rows, false, wide));
     Device::sync(stream);
     for (unsigned i = 0; i < rows * kHiddenWidth; ++i)
         if ((output.data[i] == sentinel) != (i / kHiddenWidth == 1U)) return false;
     return true;
+}
+
+// Compare packed arithmetic, including a split expert, short expert tails, a
+// replayed duplicate, an invalid id, and a failed row in a healthy batch.
+template <class Device, bool Nvfp4>
+bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
+    namespace grouped = strix::moe_core::grouped_decode;
+    namespace r1 = strix::moe_core::microscaled_r1;
+    constexpr unsigned top_k = model::kExpertsPerToken, experts = model::kExperts;
+    constexpr auto format = Nvfp4 ? packed::MatrixFormat::nvfp4 : packed::MatrixFormat::mxfp8;
+    const unsigned assignments = rows * top_k;
+    const unsigned capacity = grouped::tile_capacity(rows, top_k, experts);
+    Matrices<Device, Nvfp4> positive(false), negative(true);
+    Managed<Device, model::MiniMoeExpert> matrices(experts);
+    Managed<Device, unsigned> ids(assignments), status(rows), offsets(experts + 1U), touched(experts),
+        tile_experts(capacity), begins(capacity + 1U), plan_rows(assignments), plan_slots(assignments), tile_count(1U),
+        scratch(grouped::Planner<experts, top_k>::scratch_bytes(rows) / sizeof(unsigned));
+    Managed<Device, float> weights(assignments), input(std::size_t{rows} * kHiddenWidth),
+        output(input.size), reference(input.size), terms(std::size_t{assignments} * kHiddenWidth);
+    Managed<Device, std::uint16_t> activation(std::size_t{assignments} * kExpertWidth),
+        reference_activation(activation.size);
+
+    for (unsigned e = 0; e < experts; ++e) matrices.data[e] = e % 3U ? negative.view() : positive.view();
+    for (unsigned r = 0; r < rows; ++r) {
+        ids.data[r * top_k] = 0U;
+        for (unsigned slot = 1U; slot < top_k; ++slot) {
+            ids.data[r * top_k + slot] = 1U + (r * 13U + slot * 17U) % (experts - 1U);
+        }
+    }
+    for (unsigned a = 0; a < assignments; ++a) weights.data[a] = static_cast<float>(a % 17U + 1U) / 29.0F;
+    for (std::size_t i = 0; i < input.size; ++i)
+        input.data[i] = static_cast<float>(static_cast<int>((i * 37U + i / kHiddenWidth) % 23U) - 11) / 8.0F;
+
+    std::ranges::fill(status.span(), 0U);
+    status.data[1] = 1U;
+    ids.data[2U * top_k + 1U] = ids.data[2U * top_k];
+    ids.data[3U * top_k + 1U] = experts;
+    std::ranges::fill(output.span(), -171.0F);
+    std::ranges::fill(reference.span(), -171.0F);
+    std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
+    std::ranges::fill(reference_activation.span(), std::uint16_t{0xDEAD});
+
+    const r1::GroupedDecodeWorkspace workspace{
+        {offsets.data, touched.data, tile_experts.data, begins.data, plan_rows.data, plan_slots.data},
+        tile_count.data, capacity, scratch.span(), terms.span(), activation.size};
+    r1::Args args{matrices.data, ids.data, weights.data, status.data, input.data, reference_activation.data, reference.data,
+                  experts, kHiddenWidth, kExpertWidth, model::kMlpGateSoftcap, model::kMlpUpSoftcap};
+    for (unsigned r = 0; r < rows; ++r) {
+        auto row = r1::rows_chunk<top_k>(args, r);
+        row.activation += std::size_t{r} * top_k * kExpertWidth;
+        Device::require(r1::launch<format, top_k>(row, stream));
+    }
+    args.activation = activation.data;
+    args.output = output.data;
+    Device::require(r1::launch_grouped_decode<format, experts, top_k>(args, rows, workspace, stream));
+    Device::sync(stream);
+    if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
+        std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
+        std::cerr << "Packed grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
+        return false;
+    }
+
+    unsigned first = 0U, expected_tiles = 0U;
+    for (unsigned e = 0; e < experts; ++e) {
+        if (offsets.data[e] != first) return false;
+        unsigned position = first;
+        for (unsigned a = 0; a < assignments; ++a) {
+            if (ids.data[a] != e || status.data[a / top_k] != 0U) continue;
+            if (plan_rows.data[position] != a / top_k || plan_slots.data[position] != a % top_k) return false;
+            if ((position - first) % grouped::kTileAssignments == 0U) {
+                if (tile_experts.data[expected_tiles] != e || begins.data[expected_tiles] != position) return false;
+                ++expected_tiles;
+            }
+            ++position;
+        }
+        first = position;
+    }
+    return offsets.data[experts] == first && tile_count.data[0] == expected_tiles &&
+           begins.data[expected_tiles] == first;
 }
 
 // Check the FP32 R1 dot before BF16 epilogues can hide a projection error.
@@ -521,6 +600,8 @@ int verify() {
                         run_r1_rows<Device, true>(stream) && run_r1_rows<Device, false>(stream) &&
                         run_r1_rows<Device, true, 8U>(stream) && run_r1_rows<Device, false, 8U>(stream) &&
                         run_r1_rows<Device, false, 32U>(stream) &&
+                        run_r1_grouped<Device, true>(stream, 8U) && run_r1_grouped<Device, false>(stream, 8U) &&
+                        run_r1_grouped<Device, true>(stream, 64U) && run_r1_grouped<Device, false>(stream, 64U) &&
                         run_r1_dot<Device, MatrixFormat::nvfp4, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
                         run_r1_dot<Device, MatrixFormat::mxfp8, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
                         run_r1_dot<Device, MatrixFormat::nvfp4, std::uint16_t, r1::kDownColumns, 1U>(stream, kExpertWidth) &&

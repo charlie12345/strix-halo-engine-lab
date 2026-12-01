@@ -1,5 +1,6 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "moe_core/compact_route_plan.hpp"
 #include "../../moe_core/decode.hpp"
 #include "../../moe_core/route.hpp"
 #include "../../core/exl3_rows_plan.hpp"
@@ -27,6 +28,8 @@ namespace strix::minimax::moe::opt {
 namespace {
 
 namespace d = dev;
+namespace grouped = strix::moe_core::grouped_decode;
+using RouteTable = grouped::CompactStorage<kMaxRows * kTopE>;
 namespace route = strix::minimax::route;
 
 constexpr unsigned kOutBlocks = kHidden / 128;    // 48 down output blocks
@@ -86,6 +89,7 @@ struct Args {
     bool split_out = false;
     PublishTarget pub_head{};
     bool wide_down_stage = false;
+    bool compact_routes = false;
     __device__ std::size_t split_index(unsigned r, unsigned c) const {
         return xport::SplitLayout{rows, kHidden, kHidden / 2}.index(r, c);
     }
@@ -201,6 +205,7 @@ __device__ void route_tail(const Args& a) {
     __shared__ float s_ch[kMaxRows][kExperts], s_sc[kMaxRows][kExperts], s_w[kMaxRows][kTopE];
     __shared__ std::uint32_t s_id[kMaxRows][kTopE], slot_of[kExperts], s_present[kExperts], s_expert[kMaxSlots],
         s_nrows[kMaxSlots], s_first[kMaxSlots + 1], s_count;
+    __shared__ RouteTable plan;
     const unsigned t = threadIdx.x, rows = a.rows;
     for (unsigned q = t; q < rows * kExperts; q += NT) {
         s_ch[q / kExperts][q % kExperts] = load_agent(a.choice() + q);
@@ -212,32 +217,45 @@ __device__ void route_tail(const Args& a) {
         strix::moe_core::route_topk(DispatchRoutePolicy{a, s_sc[t], s_ch[t], t, dp, s_id, s_w});
     }
     __syncthreads();
-    if (t < kExperts) {
-        std::uint32_t present = 0;
-        for (unsigned q = 0; q < rows * kTopE; ++q) present |= s_id[q / kTopE][q % kTopE] == t ? 1U : 0U;
-        s_present[t] = present;
-    }
-    __syncthreads();
-    if (t == 0) {  // slots = distinct experts in ascending id
-        unsigned count = 0;
-        for (unsigned x = 0; x < kExperts; ++x) {
-            slot_of[x] = count;
-            if (s_present[x]) s_expert[count++] = x;
+    if (a.compact_routes) {
+        grouped::build_compact<kExperts, NT>({&s_id[0][0], nullptr, rows * kTopE, kTopE, 0U, kExperts},
+                                             plan.view());
+        if (t < plan.count) {
+            const unsigned first = plan.begins[t];
+            const unsigned n = plan.begins[t + 1U] - first;
+            for (unsigned r = 0; r < n; ++r) dp->row[t][r] = plan.rows[first + r];
+            dp->expert[t] = plan.experts[t];
+            s_nrows[t] = n;
+            dp->nrows[t] = n;
         }
-        s_count = count;
+    } else {
+        if (t < kExperts) {
+            std::uint32_t present = 0;
+            for (unsigned q = 0; q < rows * kTopE; ++q) present |= s_id[q / kTopE][q % kTopE] == t ? 1U : 0U;
+            s_present[t] = present;
+        }
+        __syncthreads();
+        if (t == 0) {  // slots = distinct experts in ascending id
+            unsigned count = 0;
+            for (unsigned x = 0; x < kExperts; ++x) {
+                slot_of[x] = count;
+                if (s_present[x]) s_expert[count++] = x;
+            }
+            s_count = count;
+        }
+        __syncthreads();
+        if (t < s_count) {  // each slot's rows in ascending order
+            const std::uint32_t x = s_expert[t];
+            unsigned n = 0;
+            for (unsigned r = 0; r < rows; ++r)
+                for (unsigned k = 0; k < kTopE; ++k)
+                    if (s_id[r][k] == x) dp->row[t][n++] = r;
+            s_nrows[t] = n;
+            dp->expert[t] = x;
+            dp->nrows[t] = n;
+        }
     }
-    __syncthreads();
-    const unsigned count = s_count;
-    if (t < count) {  // each slot's rows in ascending order
-        const std::uint32_t x = s_expert[t];
-        unsigned n = 0;
-        for (unsigned r = 0; r < rows; ++r)
-            for (unsigned k = 0; k < kTopE; ++k)
-                if (s_id[r][k] == x) dp->row[t][n++] = r;
-        s_nrows[t] = n;
-        dp->expert[t] = x;
-        dp->nrows[t] = n;
-    }
+    const unsigned count = a.compact_routes ? plan.count : s_count;
     __syncthreads();
     if (t == 0) {  // pairs numbered slot by slot, then the shared expert's rows
         unsigned pairs = 0;
@@ -269,10 +287,16 @@ __device__ void route_tail(const Args& a) {
         const std::uint32_t x = s_id[r][k];
         unsigned rank = 0;  // position of x among the row's (distinct) ids
         for (unsigned q = 0; q < kTopE; ++q) rank += s_id[r][q] < x ? 1U : 0U;
-        unsigned local = 0;  // rows before r that selected x
-        for (unsigned q = 0; q < r; ++q)
-            for (unsigned kk = 0; kk < kTopE; ++kk) local += s_id[q][kk] == x ? 1U : 0U;
-        dp->row_pair[r][rank] = s_first[slot_of[x]] + local;
+        unsigned pair;
+        if (a.compact_routes) {
+            pair = plan.inverse[t];
+        } else {
+            unsigned local = 0;  // rows before r that selected x
+            for (unsigned q = 0; q < r; ++q)
+                for (unsigned kk = 0; kk < kTopE; ++kk) local += s_id[q][kk] == x ? 1U : 0U;
+            pair = s_first[slot_of[x]] + local;
+        }
+        dp->row_pair[r][rank] = pair;
         dp->row_weight[r][rank] = s_w[r][k];
         dp->row_expert[r][rank] = x;
     }
@@ -1120,6 +1144,7 @@ Args make_args(const MoeView& v) {
     a.controlled_weights = v.controlled_weights;
     a.single_reader_counts = v.single_reader_counts;
     a.wide_down_stage = strix::moe_core::decode_wide_down_stage(v.rows);
+    a.compact_routes = v.rows > 1U && grouped::selected();
     const char* interleave = std::getenv("STRIX_MMX_MOE_GU_INTERLEAVE");
     if (interleave != nullptr && std::string(interleave) != "0" && std::string(interleave) != "1")
         throw std::invalid_argument("STRIX_MMX_MOE_GU_INTERLEAVE must be 0 or 1");

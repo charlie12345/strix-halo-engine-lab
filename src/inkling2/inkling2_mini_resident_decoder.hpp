@@ -787,7 +787,7 @@ public:
         return token;
     }
     void set_co_forward(bool enabled) {
-        co_forward_enabled_ = enabled && served_cli_route_ && backend_.packed_decode() &&
+        co_forward_enabled_ = enabled && served_cli_route_ &&
             decode_rows_ > 1U && prefill_rows_ > 1U && !eager_kv() && !lowbit_timing_ && !backend_.integer_prefill() &&
             !backend_.lowbit_applies(MiniAppendKind::decode, 1U) &&
             !backend_.lowbit_applies(MiniAppendKind::prefill, prefill_rows_);

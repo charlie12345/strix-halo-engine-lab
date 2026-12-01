@@ -3,6 +3,7 @@
 
 #include "../../core/reduce.cuh"
 #include "ds41_moe_device.cuh"
+#include "moe_core/compact_route_plan.hpp"
 
 #include "strix/ds41_formats.hpp"
 
@@ -119,6 +120,17 @@ __global__ __launch_bounds__(1024) void routes_small_kernel(RouteArgs a) {
         if (present[le]) fill_expert(a, le + a.first, count[le]);
     for (std::uint32_t r = threadIdx.x; r < a.rows; r += blockDim.x) row_order(a, r);
     (void)lane;
+}
+
+namespace grouped = strix::moe_core::grouped_decode;
+
+__global__ __launch_bounds__(1024) void routes_compact_kernel(RouteArgs a) {
+    grouped::build_compact<1024U, 1024U>(
+        {a.ids, nullptr, a.rows * a.top_k, a.top_k, a.first, a.end},
+        {a.out.counts, a.out.experts, a.out.begins, a.out.rows, a.out.slots, nullptr, nullptr,
+         a.out.counts + 1U, a.base});
+    for (unsigned at = threadIdx.x; at < a.rows * a.top_k; at += blockDim.x)
+        grouped::write_ascending_slots(a.ids, a.top_k, a.split, at, a.out.order, a.out.low_counts);
 }
 
 __global__ __launch_bounds__(256) void routes_count_kernel(RouteArgs a, std::uint32_t* count) {
@@ -560,7 +572,10 @@ void enqueue_moe_routes(const MoeRoutesView& v, cudaStream_t stream) {
     const RouteArgs a{v.ids, v.rows, v.top_k, v.experts, v.split, v.first, end, v.base, v.out};
     const std::uint64_t slots = std::uint64_t{v.rows} * v.top_k;
     if (slots <= 4096U) {
-        routes_small_kernel<<<1, 1024, 0, stream>>>(a);
+        if (v.rows > 1U && grouped::selected())
+            routes_compact_kernel<<<1, 1024, 0, stream>>>(a);
+        else
+            routes_small_kernel<<<1, 1024, 0, stream>>>(a);
         STRIX_CUDA_CHECK(cudaGetLastError());
         return;
     }

@@ -46,8 +46,8 @@ inline MiniServeCohort make_mini_device_cohort(
     // Draft verification still uses the short descriptor. Its policy is independent of plain decode width.
     const auto verify_pass = kServeHip ? rows : std::min(rows, exec::kStepMaxRows);
     // A split round can stage packed windows across physical passes.
-    const bool default_mixed = opt.lane_max_live > 1U && serve::mixed_rounds_enabled(true);
-    const bool split_spec_default = (packed_decode && default_mixed) ||
+    const bool mixed_requested = serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
+    const bool split_spec_default = (packed_decode && mixed_requested) ||
                                     (!kServeHip && opt.tier != profile::Name::standard);
     const bool spec_blocked = !serve::windows_in_split_round(verify_pass, slot_cap, split_spec_default);
     const auto extent = mini_serve_weight_extent(opt, slot_cap);

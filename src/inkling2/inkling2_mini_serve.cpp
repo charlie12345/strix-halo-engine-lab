@@ -198,9 +198,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.speculation_requested = out.speculation_policy.requested;
     out.speculation = out.speculation_policy.admitted;
     out.probe_loss = mini_probe_loss(resolved.backend == "hip");
-    out.lane_max_live = serve::mixed_rounds_enabled()
-        ? serve::kCohortServingSlots
-        : mini_served_lane_max_live(resolved.backend == "hip", UINT32_MAX);
+    out.lane_max_live = mini_served_lane_max_live(resolved.backend == "hip", UINT32_MAX);
     mini_record_verify_rows_idle(mini_verify_rows(resolution), out.speculation, std::cerr);
     out.verify_rows = mini_speculation_verify_rows(mini_verify_rows(resolution), out.speculation);
     // The W4A4 class is admitted for the resolved backend (HIP refuses a selected class instead of running BF16).
@@ -292,14 +290,13 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
                               serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
     const auto spec_lanes = mixed_rounds
         ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
-    const bool mixed_candidate = mixed_rounds && serve::mixed_rounds_enabled();
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
-                                                          backend.max_window(0U), mixed_candidate);
+                                                         backend.max_window(0U), mixed_rounds);
     config.lane_speculation.batch_verify = mixed_rounds;
     if (mixed_rounds) {
         config.context_draft = backend.device_drafts();
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
-        config.max_draft_by_live = mini_served_draft_by_live(mixed_candidate);
+        config.max_draft_by_live = mini_served_draft_by_live(mixed_rounds);
         config.max_draft = backend.max_window(0U) - 1U;
     }
     return config;

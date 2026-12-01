@@ -653,11 +653,11 @@ inline std::string mini_speculation_line(const MiniSpeculationPolicy& policy, un
 }
 
 // The mixed-round candidate offers the configured solo depth on each admitted lane.
-inline std::vector<std::uint32_t> mini_served_draft_by_live(bool mixed_candidate = false) {
+inline std::vector<std::uint32_t> mini_served_draft_by_live(bool mixed_rounds = false) {
     constexpr auto& policy = model_data::inkling2_mini::drafter::policy::max_draft_by_live;
     std::vector<std::uint32_t> rows;
     for (const auto depth : policy)
-        rows.push_back(static_cast<std::uint32_t>(mixed_candidate ? policy[0] : depth));
+        rows.push_back(static_cast<std::uint32_t>(mixed_rounds ? policy[0] : depth));
     return rows;
 }
 

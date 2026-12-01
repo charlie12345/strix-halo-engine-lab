@@ -1,5 +1,6 @@
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
+#include "strix/lowprec/tensor_projection.hpp"
 
 #include <array>
 #include <cmath>
@@ -43,6 +44,26 @@ void pack_cases() {
         rejected = true;
     }
     require(rejected && canary == std::array<std::uint8_t, 4>{1U, 2U, 3U, 4U}, "nonfinite row refuses before writing");
+}
+
+void e4m3_scaled_midpoints() {
+    namespace sf = w::scalar_float;
+    const w::lowbit::NearestRounding rounding;
+    for (float scale : {std::numeric_limits<float>::denorm_min(), 0x1p-90F, 0.0071F, 0.0025F, 1.0F, 113.0F, 0x1p80F}) {
+        for (unsigned bits = 0U; bits < 0x7f80U; ++bits) {
+            const double x = sf::u2f(bits << 16U);
+            const auto exact = w::microscaled::detail::nearest_scaled_code<sf::e4m3, 0x7e>(x, scale);
+            require(lp::detail::e4m3_scaled(x, scale, 1.0 / double{scale}) == exact, "E4M3 BF16 code equivalence");
+        }
+        for (unsigned code = 0U; code < 0x7eU; ++code) {
+            const double mid = 0.5 * (double{sf::e4m3(static_cast<std::uint8_t>(code))} +
+                                      double{sf::e4m3(static_cast<std::uint8_t>(code + 1U))}) * scale;
+            for (double x : {std::nextafter(mid, 0.0), mid, std::nextafter(mid, std::numeric_limits<double>::infinity())}) {
+                const auto exact = w::microscaled::detail::nearest_scaled_code<sf::e4m3, 0x7e>(x, scale);
+                require(lp::detail::e4m3_scaled(x, scale, 1.0 / double{scale}) == exact, "E4M3 midpoint identity");
+            }
+        }
+    }
 }
 
 void source_and_sizes() {
@@ -102,6 +123,22 @@ void plans_and_resolution() {
     require(!lp::resolve_required(caps, lp::Tier::exact, exact, candidate), "EXACT refuses a lossy pack");
 }
 
+void tensor_projection_capabilities() {
+    using enum lp::TensorWeight;
+    constexpr auto cuda = lp::capabilities(lp::Device::sm_120);
+    constexpr auto halo = lp::capabilities(lp::Device::gfx1151);
+    const auto* int8 = lp::tensor_projection_capability(int8_row, cuda, 2304);
+    const auto* w6 = lp::tensor_projection_capability(w6_group32, halo, 2304);
+    require(int8 && int8->split_k && int8->pdl && int8->group == 0U &&
+            w6 && w6->split_k && !w6->pdl && w6->group == 32U, "native projection contract");
+    require(!lp::tensor_projection_capability(e4m3_row, halo, 2304) &&
+            !lp::tensor_projection_capability(w8_group32, halo, 2305) &&
+            !lp::tensor_projection_capability(bf16, cuda, 2304), "formats, device and group layout are checked");
+    require(lp::tensor_projection_splits(200058, 2304, 188, 32) == 1U &&
+            lp::tensor_projection_splits(2304, 2304, 188, 32) == 8U &&
+            lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");
+}
+
 void nvfp4_outer_pitches() {
     constexpr lp::Operand row_outer{lp::Format::nvfp4,
         {lp::ScaleGranularity::group, lp::ScaleEncoding::e4m3, 16U, lp::ScaleGranularity::row}};
@@ -138,8 +175,10 @@ void interleaved_operands() {
 
 int main() try {
     pack_cases();
+    e4m3_scaled_midpoints();
     source_and_sizes();
     plans_and_resolution();
+    tensor_projection_capabilities();
     nvfp4_outer_pitches();
     interleaved_operands();
     return 0;

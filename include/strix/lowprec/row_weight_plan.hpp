@@ -14,7 +14,7 @@ namespace strix::lowprec {
 #define STRIX_ROW_WEIGHT_HD
 #endif
 
-enum class RowWeightEpilogue { raw, bf16_softcap };
+enum class RowWeightEpilogue { raw, bf16_softcap, bf16 };
 
 struct RowWeightRange {
     std::size_t first{}, end{};

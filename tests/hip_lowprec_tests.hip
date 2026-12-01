@@ -5,6 +5,8 @@
 #include "strix/hip_check.hpp"
 #include "strix/lowprec/reference.hpp"
 
+#include "lowprec_tensor_projection_device.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -169,6 +171,10 @@ int main() try {
     hip_check(hipGetDeviceProperties(&properties, device), "read fixture device properties");
     if (strix::hip::arch::base_name(properties.gcnArchName) != "gfx1151" || properties.warpSize != 32) return 77;
     const Stream stream;
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w8_group32, stream.handle);
+    std::cout << "TENSOR_PROJECTION HIP PASS\n";
+
 
     using lp::Accumulate;
     using lp::Format;

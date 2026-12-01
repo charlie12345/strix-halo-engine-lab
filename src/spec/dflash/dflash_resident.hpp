@@ -15,6 +15,7 @@
 // drafter: verification decides every token.
 
 #include "core/row_transforms.hpp"
+#include "core/lowprec_resident_projection.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 #include "spec/dflash/resident_plan.hpp"
 #include "spec/lane/resident_block_replies.hpp"
@@ -237,9 +238,54 @@ inline lowprec::w6::Options w6_options(profile::Name tier) {
 
 }  // namespace device_ops
 
+namespace tensor_projection = lowprec::resident_projection;
+
+// The model adapter may supply a profile-resolved format. Other consumers
+// keep the established W6 opt-in and BF16 defaults.
+template <class Target>
+lowprec::TensorWeight draft_tensor_format(const Target& target, profile::Name tier) {
+    if constexpr (requires { target.draft_tensor_format(); }) {
+        if (tier == profile::Name::fast || tier == profile::Name::turbo)
+            return target.draft_tensor_format();
+    }
+    return lowprec::TensorWeight::bf16;
+}
+
 // The drafter's config.json + model.safetensors, with optional packed layer linears.
 class ResidentWeights {
 private:
+    struct TensorLayers {
+        using Image = tensor_projection::Image;
+        std::vector<std::array<std::unique_ptr<Image>, kLayerLinearNames.size()>> linears;
+        std::vector<std::string> replaced;
+        tensor_projection::WorkspaceShape scratch;
+        std::size_t bytes{};
+    };
+
+    static TensorLayers pack_tensor_layers(const Config& config, const weight::TensorLookup& lookup,
+        device_ops::gpu::Stream stream, lowprec::TensorWeight format) {
+        if (format == lowprec::TensorWeight::bf16) return {};
+        const auto device = tensor_projection::Device::current();
+        TensorLayers packed;
+        packed.linears.resize(config.layers);
+        for (unsigned layer = 0U; layer < config.layers; ++layer) {
+            for (std::size_t i = 0U; i < kLayerLinearNames.size(); ++i) {
+                auto name = layer_linear_name(layer, static_cast<LayerLinear>(i));
+                const auto* tensor = lookup.find(name);
+                if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
+                    tensor->shape.dims[0] > UINT32_MAX || tensor->shape.dims[1] > UINT32_MAX)
+                    throw std::invalid_argument("invalid source for packed DFlash tensor " + name);
+                auto image = TensorLayers::Image::load(format, device, tensor->payload,
+                    static_cast<unsigned>(tensor->shape.dims[0]), static_cast<unsigned>(tensor->shape.dims[1]), stream);
+                image->include_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows);
+                packed.bytes += image->bytes();
+                packed.linears[layer][i] = std::move(image);
+                packed.replaced.push_back(std::move(name));
+            }
+        }
+        return packed;
+    }
+
 #if defined(__HIPCC__)
     struct PackedLayers {
         using Image = device_ops::w6::ResidentImage;
@@ -270,13 +316,16 @@ private:
 #endif
 
 public:
-    ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6)
+    ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6,
+                    lowprec::TensorWeight format = lowprec::TensorWeight::bf16)
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
+          tensor_(pack_tensor_layers(config_, lookup_, stream, format)),
+          tensor_workspace_(tensor_.scratch),
 #if defined(__HIPCC__)
-          packed_(pack_layers(config_, lookup_, stream, layer_w6)),
-          plan_(resident_plan(config_, lookup_, 256U, packed_.replaced)),
+          packed_(pack_layers(config_, lookup_, stream, layer_w6 && tensor_.replaced.empty())),
+          plan_(resident_plan(config_, lookup_, 256U, tensor_.replaced.empty() ? packed_.replaced : tensor_.replaced)),
 #else
-          plan_(resident_plan(config_, lookup_, 256U)),
+          plan_(resident_plan(config_, lookup_, 256U, tensor_.replaced)),
 #endif
           storage_(plan_.bytes()), tensors_(weight::ResidentSlices::bind(plan_, storage_.span())) {
 #if defined(__HIPCC__)
@@ -288,6 +337,9 @@ public:
         core::WeightSliceLoader loader(uploader, {});
         loader.load_resident(plan_, storage_.span());
         device_ops::gpu::synchronize(stream);
+        if (tensor_bound())
+            std::fprintf(stderr, "strix-tensor-draft/v1 format %u packed_bytes %zu replaced %zu\n",
+                         static_cast<unsigned>(format), tensor_.bytes, tensor_.replaced.size());
     }
 
 #if defined(__HIPCC__)
@@ -296,6 +348,27 @@ public:
         return packed_.linears[l][static_cast<std::size_t>(role)]->view();
     }
 #endif
+    [[nodiscard]] bool tensor_bound() const noexcept { return !tensor_.linears.empty(); }
+
+    template <class Projection, std::size_t Count>
+    void tensor_project(unsigned layer, unsigned width, const float* input, unsigned rows,
+        const std::array<Projection, Count>& projections, device_ops::gpu::Stream stream) {
+        const auto& images = tensor_.linears[layer];
+        std::array<core::ResidentRowProjection, Count> packed{};
+        for (std::size_t i = 0U; i < Count; ++i) {
+            const auto& p = projections[i];
+            packed[i] = {images[static_cast<std::size_t>(p.role)]->matrix(), p.outputs, p.output};
+        }
+        device_ops::check(tensor_projection::dispatch<Count>(input, width, rows, packed,
+            [&images](const weight::ResidentMatrixView& view) -> const TensorLayers::Image* {
+                for (const auto& image : images)
+                    if (image->matrix().bytes.data() == view.bytes.data()) return image.get();
+                return nullptr;
+            }, tensor_workspace_, stream,
+            [](std::span<const core::Bf16RowProjection>) { return core::row_transforms::invalid; },
+            lowprec::TensorEpilogue::bf16), "project packed DFlash tensor group");
+    }
+
     [[nodiscard]] const Config& config() const noexcept { return config_; }
     [[nodiscard]] const std::uint16_t* get(const std::string& name) const { return tensors_.bf16(name).data(); }
     [[nodiscard]] const std::uint16_t* layer(unsigned l, const char* rest) const {
@@ -305,6 +378,8 @@ public:
 private:
     Config config_;
     weight::TensorLookup lookup_;
+    TensorLayers tensor_;
+    tensor_projection::Workspace tensor_workspace_;
 #if defined(__HIPCC__)
     PackedLayers packed_;
 #endif
@@ -379,7 +454,7 @@ private:
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
           w6_options_(device_ops::w6_options(tier)),
-          weights_(std::move(asset), stream_, w6_options_.layers), c_(weights_.config()),
+          weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier)), c_(weights_.config()),
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
@@ -499,7 +574,7 @@ public:
         namespace body = cuda::core::lowprec;
         const auto& shape = offer.plan;
         const auto& contract = offer.candidate.contract;
-        if (projection_binding_frozen_ || failed_ || !shape || shape.k == 0U ||
+        if (projection_binding_frozen_ || failed_ || weights_.tensor_bound() || !shape || shape.k == 0U ||
             shape != lowprec::row_weight_plan(shape.m, shape.n, shape.k, shape.splits) || offer.image_generation == 0U ||
             (offer.tensor != "fc.weight" && !offer.tensor.starts_with("layers.")) ||
             (!offer.tensor.ends_with("_proj.weight") && offer.tensor != "fc.weight") ||
@@ -723,6 +798,10 @@ private:
     template <std::size_t Count>
     void layer_dense(const float* input, unsigned width, unsigned rows, unsigned layer,
                      const std::array<LayerProjection, Count>& projections) {
+        if (weights_.tensor_bound()) {
+            weights_.tensor_project(layer, width, input, rows, projections, stream_);
+            return;
+        }
 #if defined(__HIPCC__)
         if (weights_.w6_bound()) {
             std::array<device_ops::w6::Projection, Count> packed{};

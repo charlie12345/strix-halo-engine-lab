@@ -166,22 +166,30 @@ __global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* ro
     *valid = count;
 }
 
+struct ResidentSamplePicks {
+    const session::ResidentVerifyMetadata* metadata;
+    const Result* results;
+    const RowState* state;
+    std::uint32_t count;
+    SampledAcceptance acceptance;
+
+    __host__ __device__ session::ResidentVerifyPick operator()(std::uint32_t i) const noexcept {
+        if (i >= count || (state && (state[i].flags & flag_nonfinite) != 0U)) return {};
+        const auto result = results[i];
+        if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft)) != 0U ||
+            (result.flags & flag_done) == 0U) return {};
+        const bool has_draft = i + 1U < count;
+        const bool accepted = has_draft && (acceptance == SampledAcceptance::coupled ?
+            result.token == metadata->step.row[i + 1U].token : (result.flags & flag_accepted) != 0U);
+        return {result.token, accepted, false};
+    }
+};
+
 __global__ void finish_resident_sample_kernel(ResidentSampleRows args, const Result* results,
     const std::uint32_t* valid, SampledAcceptance acceptance, const RowState* state) {
     enter_sample_tail(state != nullptr);
-    session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
-    for (std::uint32_t i = 0; i < *valid; ++i) {
-        if (state && (state[i].flags & flag_nonfinite) != 0U) break;
-        const auto result = results[i];
-        if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft)) != 0U ||
-            (result.flags & flag_done) == 0U) break;
-        const bool has_draft = i + 1U < *valid;
-        const bool accepted = has_draft && (acceptance == SampledAcceptance::coupled ?
-            result.token == args.metadata->step.row[i + 1U].token : (result.flags & flag_accepted) != 0U);
-        picks[i] = {result.token, accepted, false};
-        if (!accepted || exec::resident_draft_verify_stops(*args.input, result.token)) break;
-    }
-    *args.output = session::decide_resident_verify(*args.input, *args.metadata, picks);
+    session::decide_resident_verify_into(*args.input, *args.metadata, *args.output,
+        ResidentSamplePicks{args.metadata, results, state, *valid, acceptance});
 }
 
 __device__ __forceinline__ std::uint32_t order_key(float x) {
@@ -1740,38 +1748,46 @@ TokenDraft STRIX_SAMPLE_TEST_DRAFT(std::span<const float> logits, std::span<cons
 namespace strix {
 namespace {
 
+struct ResidentProposalTokens {
+    const ResidentTokenDraft* rows;
+
+    __host__ __device__ std::uint32_t operator()(std::uint32_t i) const noexcept { return rows[i].token; }
+};
+
 __global__ void prepare_resident_verify_kernel(ResidentVerify args, bool early) {
     enter_sample_tail(early);
     auto& metadata = *args.metadata;
     const auto& input = *args.input;
-    metadata = {};
-    if (!args.draft_failure || *args.draft_failure == 0U) {
-        const auto* batch = args.sampled_proposals;
-        if (!batch) {
-            (void)session::prepare_resident_verify(input, args.width, args.draft_block, args.greedy_proposals,
-                                                   args.greedy_count, args.rows, metadata);
-        } else if (exec::same_resident_pass(input.lease, batch->lease) && batch->count < exec::kResidentDraftVerifyRows) {
-            std::uint32_t tokens[exec::kResidentDraftVerifyRows - 1U]{};
-            for (std::uint32_t row = 0; row < batch->count; ++row) tokens[row] = batch->rows[row].token;
-            (void)session::prepare_resident_verify(input, args.width, args.draft_block, tokens, batch->count,
-                                                   args.rows, metadata);
-        }
+    const auto* batch = args.sampled_proposals;
+    if ((args.draft_failure && *args.draft_failure != 0U) ||
+        (batch && !exec::same_resident_pass(input.lease, batch->lease))) {
+        session::clear_resident_verify(metadata);
+    } else if (!batch) {
+        (void)session::prepare_resident_verify(input, args.width, args.draft_block, args.greedy_proposals,
+                                               args.greedy_count, args.rows, metadata);
+    } else {
+        (void)session::prepare_resident_verify_from(input, args.width, args.draft_block, batch->count, args.rows,
+                                                   metadata, ResidentProposalTokens{batch->rows});
     }
     if (args.target_step) *args.target_step = metadata.step;
 }
+
+struct ResidentGreedyPicks {
+    const exec::StepBlock* step;
+    const std::uint32_t* tokens;
+
+    __host__ __device__ session::ResidentVerifyPick operator()(std::uint32_t i) const noexcept {
+        const auto token = tokens[i];
+        const bool has_draft = exec::step_row_valid(*step, i + 1U);
+        return {token, has_draft && token == step->row[i + 1U].token, false};
+    }
+};
 
 __global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInput* input,
     const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output,
     bool early) {
     enter_sample_tail(early);
-    session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
-    if (exec::same_resident_pass(input->lease, metadata->lease)) {
-        for (std::uint32_t i = 0U; i < exec::kResidentDraftVerifyRows && exec::step_row_valid(metadata->step, i); ++i) {
-            const bool has_draft = exec::step_row_valid(metadata->step, i + 1U);
-            picks[i] = {tokens[i], has_draft && tokens[i] == metadata->step.row[i + 1U].token, false};
-        }
-    }
-    *output = session::decide_resident_verify(*input, *metadata, picks);
+    session::decide_resident_verify_into(*input, *metadata, *output, ResidentGreedyPicks{&metadata->step, tokens});
 }
 
 } // namespace

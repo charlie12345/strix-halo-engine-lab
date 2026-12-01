@@ -36,43 +36,62 @@ struct ResidentVerifyPick {
 
 // Each decided row retains its input. The last output remains pending at the
 // new frontier. The caller owns the checkpoint until it publishes that prefix.
-[[nodiscard]] STRIX_DRAFT_VERIFY_HD constexpr exec::ResidentDraftVerifyOutput decide_resident_verify(
+template <class PickAt>
+STRIX_DRAFT_VERIFY_HD constexpr void decide_resident_verify_into(
     const exec::ResidentDraftVerifyInput& input, const ResidentVerifyMetadata& metadata,
-    const ResidentVerifyPick* picks) noexcept {
-    exec::ResidentDraftVerifyOutput out{};
-    out.lease = input.lease;
-    out.frontier = input.frontier;
-    if (!picks || !exec::same_resident_pass(input.lease, metadata.lease) ||
+    exec::ResidentDraftVerifyOutput& out, PickAt pick_at) noexcept {
+    const auto reset = [&] {
+        out.lease = input.lease;
+        out.frontier = input.frontier;
+        for (auto& id : out.ids) id = 0U;
+        out.keep = out.proposed = out.accepted = 0U;
+        out.status = exec::ResidentDraftVerifyStatus::invalid;
+        out.stop = false;
+    };
+    reset();
+    if (!exec::same_resident_pass(input.lease, metadata.lease) ||
         metadata.step.row[0].position != input.frontier || metadata.step.row[0].token != input.anchor)
-        return out;
+        return;
     const auto width = metadata.step.h.rows;
     const auto mask = metadata.step.h.valid_mask;
     if (width == 0U || width > exec::kResidentDraftVerifyRows || mask == 0U ||
         (mask & (mask + 1U)) != 0U || mask >= (std::uint32_t{1} << width))
-        return out;
+        return;
     std::uint32_t valid = 0U;
     while (exec::step_row_valid(metadata.step, valid)) ++valid;
     if (valid == 0U || valid > exec::resident_draft_verify_room(input) ||
         mask != (std::uint32_t{1} << valid) - 1U)
-        return out;
-    out.proposed = valid - 1U;
+        return;
+    const auto proposed = valid - 1U;
+    out.proposed = proposed;
     for (std::uint32_t i = 0; i < valid; ++i) {
-        const auto pick = picks[i];
-        const bool has_draft = i < out.proposed;
+        const auto pick = pick_at(i);
+        const bool has_draft = i < proposed;
         if (pick.token == exec::kStepNoParent ||
             (pick.accepted && (!has_draft || pick.token != metadata.step.row[i + 1U].token))) {
-            return {.lease = input.lease, .frontier = input.frontier};
+            reset();
+            return;
         }
-        out.ids[out.keep++] = pick.token;
-        out.accepted += static_cast<std::uint32_t>(pick.accepted);
+        out.ids[i] = pick.token;
+        out.keep = i + 1U;
+        // Every preceding pick accepted the next draft.
+        out.accepted = i + static_cast<std::uint32_t>(pick.accepted);
         if (pick.stop || exec::resident_draft_verify_stops(input, pick.token)) {
             out.status = exec::ResidentDraftVerifyStatus::stopped;
             out.stop = true;
-            return out;
+            return;
         }
         if (!pick.accepted) break;
     }
     out.status = exec::ResidentDraftVerifyStatus::decided;
+}
+
+[[nodiscard]] STRIX_DRAFT_VERIFY_HD constexpr exec::ResidentDraftVerifyOutput decide_resident_verify(
+    const exec::ResidentDraftVerifyInput& input, const ResidentVerifyMetadata& metadata,
+    const ResidentVerifyPick* picks) noexcept {
+    if (!picks) return {.lease = input.lease, .frontier = input.frontier};
+    exec::ResidentDraftVerifyOutput out{};
+    decide_resident_verify_into(input, metadata, out, [picks](std::uint32_t row) { return picks[row]; });
     return out;
 }
 

@@ -14,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace {
 
@@ -524,6 +525,7 @@ void resident_transaction_test() {
     const std::array<std::uint32_t, 3> proposals{10U, 11U, 12U};
     const std::array<std::uint32_t, 4> ids{9U, 10U, 11U, 12U};
     se::ResidentVerifyMetadata metadata{};
+    const std::array<std::pair<std::uint32_t, float>, 3> sampled{{{10U, 1.0F}, {11U, 1.0F}, {12U, 1.0F}}};
     for (const auto convention : {se::LinearVerifyRows::exclusive_pending, se::LinearVerifyRows::inclusive_valid}) {
         check(se::prepare_resident_verify(input, 8U, 8U, proposals.data(), 3U, convention, metadata),
               "resident verify did not admit the fitting prefix");
@@ -532,6 +534,11 @@ void resident_transaction_test() {
         check(metadata.tap_first == 13U && metadata.tap_end == 15U && metadata.draft_key_first == 8U &&
               metadata.draft_key_end == 23U && metadata.verify_key_limits[3] == 11U &&
               metadata.verify_key_limits[4] == 0U, "resident attention ranges or padding");
+        metadata.step.row[ex::kStepMaxRows - 1U].token = 99U;
+        check(se::prepare_resident_verify_from(input, 8U, 8U, static_cast<std::uint32_t>(sampled.size()), convention,
+                   metadata, [&](std::uint32_t row) { return sampled[row].first; }) &&
+              std::memcmp(&original, &metadata.step, sizeof(original)) == 0,
+              "projected draft IDs changed the descriptor or retained a stale padding row");
     }
     for (std::uint32_t rejected = 0; rejected < proposals.size(); ++rejected) {
         std::array<se::ResidentVerifyPick, 4> picks{{{10U, true}, {11U, true}, {12U, true}, {13U, false}}};
@@ -543,6 +550,14 @@ void resident_transaction_test() {
     const std::array<se::ResidentVerifyPick, 4> picks{{{10U, true}, {11U, true}, {12U, true}, {13U, false}}};
     const auto stopped = se::decide_resident_verify(input, metadata, picks.data());
     check(stopped.keep == 3U && stopped.stop, "EOS must retain the producing input without the later bonus");
+    auto reused = stopped;
+    se::decide_resident_verify_into(input, metadata, reused, [&](std::uint32_t row) {
+        return row == 1U ? se::ResidentVerifyPick{} : picks[row];
+    });
+    check(reused.status == ex::ResidentDraftVerifyStatus::invalid && ex::same_resident_pass(input.lease, reused.lease) &&
+          reused.frontier == input.frontier && reused.keep == 0U && reused.proposed == 0U && reused.accepted == 0U &&
+          !reused.stop && std::ranges::all_of(reused.ids, [](const auto id) { return id == 0U; }),
+          "an invalid pick after an accepted draft did not clear the reused reply");
     se::ResidentVerifyTransaction transaction(input);
     transaction.submit();
     auto stale = stopped;

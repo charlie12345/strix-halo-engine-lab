@@ -2,6 +2,7 @@
 
 #include "strix/model_registry.hpp"
 #include "strix/profile/model_preset.hpp"
+#include "strix/session/kv_precision.hpp"
 #include "strix/support/matrix.hpp"
 
 #include <cstdint>
@@ -23,6 +24,7 @@ struct Request {
     std::vector<std::string> args;
     support::Filter support_filter;
     std::optional<profile::Name> profile;
+    session::kv_precision::Request kv;
     bool native_profile = false;
     bool all_on = false;          // --all-on (or STRIX_ALL_ON=1): the shared resolver in strix/profile/all_on.hpp
     std::string all_on_band;      // --all-on-band any|prefill[:N]|decode[:N]

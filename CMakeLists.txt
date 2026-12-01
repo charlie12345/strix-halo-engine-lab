@@ -14,6 +14,7 @@ if(NOT strix_multi_config AND "${CMAKE_BUILD_TYPE}" STREQUAL "")
 endif()
 
 project(strix_engine_lab VERSION 0.1.0 LANGUAGES CXX)
+include(cmake/StrixCompilerLauncher.cmake)
 include(cmake/StrixHostFp.cmake)
 cmake_language(DEFER CALL strix_host_reference_fp)
 include(cmake/StrixWeight.cmake)
@@ -2180,6 +2181,13 @@ if(WIN32)
     target_link_libraries(strix_serve PUBLIC ws2_32)
 endif()
 strix_target_warnings(strix_serve)
+
+option(STRIX_SERVE_HOST_PCH "Precompile standard C++ headers for strix_serve" OFF)
+if(STRIX_SERVE_HOST_PCH)
+    target_precompile_headers(strix_serve PRIVATE
+        <algorithm> <array> <chrono> <cstdint> <memory> <optional> <span>
+        <string> <string_view> <unordered_map> <utility> <vector>)
+endif()
 
 if(BUILD_TESTING AND TARGET strix_inkling2_mini_checkpoint)
     add_executable(inkling2-mini-tokenizer-test tests/inkling2/mini_tokenizer_test.cpp)

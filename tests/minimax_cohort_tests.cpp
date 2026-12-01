@@ -446,6 +446,22 @@ void wide_pair_drafts() {
     }
 }
 
+void wide_score_rows() {
+    constexpr std::size_t rows = 64U;
+    strix::TokenSampler sampler(strix::TokenSamplingPolicy{.temperature = 1.0F, .top_k = 1U});
+    sv::CohortSample samples[] = {{.lane = 63U, .sampler = &sampler, .position = 17U},
+                                  {.lane = 0U, .sampler = &sampler, .position = 11U}};
+    std::vector<std::size_t> visited;
+    const std::array<float, 2> logits{0.0F, 1.0F};
+    sv::sample_cohort_pair_rows(std::span<sv::CohortSample>(samples), rows, [&](const auto& mask, auto choices, auto out) {
+        sv::sample_pair_rows(mask, true, 0U, logits.size(), choices, out,
+            [&](std::size_t row) { visited.push_back(row); return std::span<const float>(logits); },
+            [](auto, auto) {});
+    });
+    check(visited == std::vector<std::size_t>{0U, 63U}, "wide pair sampling reads only selected rows in order");
+    check(samples[0].token == 1U && samples[1].token == 1U, "wide pair sampling publishes both selected rows");
+}
+
 void wide_target() {
     constexpr std::uint32_t slots = 64U, width = 8U, rows = slots * width;
     std::vector<strix::session::SlotRows> windows;
@@ -1011,6 +1027,7 @@ void default_route_by_slots() {
 
 int main() {
     wide_target();
+    wide_score_rows();
     default_route_by_slots();
     decoder_contract();
     pair_grouped();

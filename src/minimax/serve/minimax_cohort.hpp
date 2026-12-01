@@ -46,6 +46,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/minimax/prefill_types.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_sampling.hpp"
@@ -69,7 +70,11 @@
 
 namespace strix::minimax::serve::cohort {
 
-inline constexpr std::uint32_t kStepRows = 8;  // legacy physical rows and maximum per-slot verify window
+inline constexpr std::uint32_t kStepRows = 8;  // native attention tile and legacy target workspace
+
+[[nodiscard]] inline std::uint32_t score_rows(std::uint32_t target_rows) {
+    return strix::serve::wide_cohort_rows_enabled() ? target_rows : std::min(target_rows, kStepRows);
+}
 // Prompt route classes of the grouped prefill (bits: PrefillGroupCapacity::rejected_class_mask): a prompt of one engine
 // chunk on the EXL3 route groups; a longer prompt or one in the INT4 regime runs alone.
 inline constexpr std::uint32_t kRouteGroup = 1U, kRouteSolo = 2U;
@@ -100,7 +105,7 @@ public:
     }
 
     void allocate_slots(std::uint32_t lanes) {
-        const auto limit = wide() ? strix::serve::kPairLaneSpecSlots : kStepRows;
+        const auto limit = wide() ? strix::serve::kPairLaneSpecSlots : options_.step_rows;
         if (lanes == 0U || lanes > native_.slots() || lanes > limit)
             throw std::invalid_argument("minimax cohort: invalid slot count");
         frontier_.assign(lanes, 0U);
@@ -285,7 +290,7 @@ public:
                          std::span<std::uint32_t> top, bool reads_scores = false) {
         resolve_stage();
         strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(), limits());
-        if (reads_scores && (!options_.sampling || tokens.size() > kStepRows))
+        if (reads_scores && (!options_.sampling || tokens.size() > max_mixed_score_rows()))
             throw std::logic_error("minimax cohort: sampled windows require one readable verify pass");
         mixed_work_ = {};
         strix::serve::for_each_slot_pass(lanes, options_.step_rows, [&](std::size_t first, std::size_t count,
@@ -334,6 +339,10 @@ public:
 
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return options_.step_rows; }
     [[nodiscard]] bool mixed_slot_scores_supported() const { return options_.sampling; }
+    [[nodiscard]] bool mixed_window_sampling_enabled() const {
+        return strix::serve::wide_cohort_rows_enabled() || max_mixed_round_rows() == max_mixed_rows();
+    }
+    [[nodiscard]] std::uint32_t max_mixed_score_rows() const { return score_rows(options_.step_rows); }
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const {
         return strix::serve::pair_round_rows(options_.lane_spec, static_cast<std::uint32_t>(frontier_.size()), options_.step_rows);
     }
@@ -453,19 +462,12 @@ public:
     // One pair sampling call over the last call's rows (the private path's per-step sample mask).
     void sample_slot_rows(std::span<strix::serve::CohortSample> samples) {
         if (!options_.sampling) throw std::logic_error("minimax cohort: sampling is not agreed on this pair");
-        std::array<strix::serve::PairSamplingRow, kStepRows> choices{};
-        std::array<std::uint32_t, kStepRows> out{};
-        std::uint32_t mask = 0;
-        for (const auto& s : samples) {
-            if (s.lane >= last_rows_ || s.sampler == nullptr || ((mask >> s.lane) & 1U) != 0U)
-                throw std::logic_error("minimax cohort: a sampled row outside the last call's score rows");
-            mask |= 1U << s.lane;
-            choices[s.lane] = {s.sampler, s.position, {}};
-        }
-        if (mask == 0U) return;
-        native_.sample_outputs(last_rows_, mask, std::span<const strix::serve::PairSamplingRow>(choices).first(last_rows_),
-                               std::span(out).first(last_rows_));
-        for (auto& s : samples) s.token = out[s.lane];
+        strix::serve::sample_cohort_pair_rows(samples, last_rows_, [&](const auto& mask, auto choices, auto out) {
+            if constexpr (requires { native_.sample_outputs(last_rows_, mask, choices, out); })
+                native_.sample_outputs(last_rows_, mask, choices, out);
+            else
+                native_.sample_outputs(last_rows_, strix::serve::sampling_row_wire_mask(mask), choices, out);
+        });
     }
 
     // Lane state of the shared KV home (CohortLaneStore through FixedKvCohort capture_lane / restore_lane): each rank

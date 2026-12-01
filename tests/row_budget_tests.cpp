@@ -427,6 +427,13 @@ void plane_slot_tests() {
           "plane: retain the separately resident slot bytes");
 }
 
+void secondary_target_capacity_tests() {
+    check(cohort_target_rows({}, 1024U, 32U, 64U, 8U) == 512U, "C64 reserves all verify rows");
+    check(cohort_target_rows({128U, 64U}, 1024U, 32U, 64U, 8U) == 128U, "token cap bounds the workspace");
+    check(cohort_target_rows({4U, 0U}, 1024U, 32U, 64U, 8U) == 32U, "short native allocation floor");
+    check(cohort_target_rows({}, 8U, 32U, UINT32_MAX, UINT32_MAX) == 8U, "native capacity wins without overflow");
+}
+
 void wide_reservation_tests() {
     constexpr CohortStepLimits capped{192U, 256U};
     static_assert(capped.rows(1024U) == 192U && capped.slots(256U) == 192U);
@@ -509,7 +516,7 @@ int main() {
     measured_depth_test();
     large_cohort_confidence_test();
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
-    plane_slot_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
+    plane_slot_tests(); secondary_target_capacity_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

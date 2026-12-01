@@ -512,6 +512,14 @@ cudaError_t dense_bf16_fp32_step(const float* input, unsigned in,
 cudaError_t dense_gate_up_silu_rows(const DenseWeight& gate, const DenseWeight& up, const float* x, float* y,
                                     std::uint32_t rows, cudaStream_t stream, DenseArith arithmetic) {
     if (gate.format == WeightFormat::nvfp4) return nvfp4_gate_up_silu_rows(gate, up, x, y, rows, stream);
+    if (rows > kMaxShortRows) {
+        if (rows > kMaxRows || !x || !y) return cudaErrorInvalidValue;
+        return core::for_each_dense_chunk<kMaxShortRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                return dense_gate_up_silu_rows(gate, up, x + std::size_t{first} * gate.in,
+                    y + std::size_t{first} * gate.out, count, stream, arithmetic);
+            });
+    }
     if (!valid(gate, rows) || !valid(up, rows) || gate.format != up.format || gate.in != up.in || gate.out != up.out)
         return cudaErrorInvalidValue;
     MultiArgs ma{};
@@ -539,7 +547,14 @@ cudaError_t embedding_rows(const DenseWeight& table, const std::uint32_t* ids, f
 
 cudaError_t argmax_rows(const float* logits, std::uint32_t vocab, std::uint32_t rows, std::uint32_t* out, void* workspace,
                         cudaStream_t stream) {
-    if (workspace == nullptr || rows == 0 || rows > kMaxShortRows) return cudaErrorInvalidValue;
+    if (workspace == nullptr || rows == 0 || rows > kMaxRows) return cudaErrorInvalidValue;
+    if (rows > kMaxShortRows) {
+        if (!logits || !out) return cudaErrorInvalidValue;
+        return core::for_each_dense_chunk<kMaxShortRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                return argmax_rows(logits + std::size_t{first} * vocab, vocab, count, out + first, workspace, stream);
+            });
+    }
     namespace hp = strix::cuda::core::head_argmax;  // the shared head pick (strix/head_argmax.hpp)
     hp::View v;
     v.logits = logits;

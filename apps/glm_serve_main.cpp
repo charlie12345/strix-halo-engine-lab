@@ -420,7 +420,7 @@ struct EngineOps {
     } packed_mtp_stats{};
 
     std::vector<ge::Engine::MtpOut> packed_mtp(std::span<const ge::Engine::MtpWindow> windows, unsigned kind) {
-        std::array<ge::Exchange::MergeCtl, gs::kMaxRows> controls{};
+        std::array<ge::Exchange::MergeCtl, ge::Engine::kMtpRows> controls{};
         auto active = std::span(controls).first(windows.size());
         for (auto& c : active) c = control.next(kind);
         auto out = eng.mtp_batch(windows, active);
@@ -441,7 +441,7 @@ struct EngineOps {
 
     void spec_draft_batch(std::span<const std::uint32_t> slots) {
         plain_call();
-        std::array<ge::Engine::MtpWindow, gs::kMaxRows> windows{};
+        std::array<ge::Engine::MtpWindow, ge::Engine::kMtpRows> windows{};
         for (std::size_t i = 0; i < slots.size(); ++i) windows.at(i) = draft_window(slots[i]);
         const auto out = packed_mtp(std::span(windows).first(slots.size()), 3);
         for (std::size_t i = 0; i < slots.size(); ++i) (void)finish_draft(slots[i], out[i]);
@@ -539,7 +539,7 @@ struct EngineOps {
             return;
         }
         plain_call();
-        std::array<ge::Engine::MtpWindow, gs::kMaxRows> windows{};
+        std::array<ge::Engine::MtpWindow, ge::Engine::kMtpRows> windows{};
         std::size_t count = 0;
         for (const auto& k : keeps) {
             keep_target(k.slot, k.keep, k.pos, !k.catch_up.empty());
@@ -1446,7 +1446,7 @@ int main(int argc, char** argv) {
         // As the CLI: the exchange starts at the fallback and grows once the 8192-row candidate is admitted on both ranks.
         opt.exchange_rows = opt.auto_rows ? rd::kFallbackMaxRows : opt.max_rows;
         opt.step_rows = sv::pair_step_rows(wide_targets, gs::kMaxRows, opt.slots,
-            lane_spec == sv::PairLaneSpec::speculate ? eff.kmax + 1U : 1U, opt.exchange_rows);
+            lane_spec == sv::PairLaneSpec::speculate ? eff.kmax + 1U : 1U, opt.exchange_rows, sv::cohort_startup_step_limits());
         // Prefill units (rd::resolve, serving-only): the decode row window is reserved at load, before admission.
         opt.prefill_units = mtp_on && eff.prefill == "gemv" && eff.prefill_units.value == "1";
         const std::string& id = eff.identity.value;
@@ -1777,6 +1777,7 @@ int main(int argc, char** argv) {
                 ops.sampling_vocab = ops.cohort_scores.pitch();
             }
             cc.step_rows = eng.max_step_rows();
+            cc.mtp_rows = ge::Engine::kMtpRows;
             auto local = gs::make_glm_cohort(ops, cc);
             sv::ReplicaOptions replica;
             // commit is rank-local bookkeeping: its engine work (kept rows + drafter catch-up) is settled by the next

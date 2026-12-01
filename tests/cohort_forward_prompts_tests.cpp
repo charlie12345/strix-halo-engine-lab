@@ -74,6 +74,7 @@ public:
         check(window_.empty(), "verify with an open window");
         run_groups(groups, tokens, top);
         check(tokens.size() <= rows_, "verify within rows_per_forward");
+        for (const auto& group : groups) max_verify_rows = std::max(max_verify_rows, group.rows);
         ++forwards;
     }
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
@@ -143,6 +144,7 @@ public:
     PromptPieceRule pieces{};
     std::size_t last_mixed_verify_rows = 0, last_mixed_decode_lanes = 0;
     std::size_t max_members = 0, max_mixed_rows = 0;
+    std::uint32_t max_verify_rows = 0;
     std::uint64_t forwards = 0, mixed_forwards = 0, mixed_with_groups = 0, prompt_passes = 0, prompt_pass_rows = 0,
                   riding_rows = 0;
 
@@ -264,13 +266,16 @@ void pressure_recomputes_committed_rows(bool whole) {
     cfg.forward_prompts = false;
     cfg.max_draft = 0U;
     cfg.prompt_slice = 8U;
+    cfg.max_num_batched_tokens = 4U;
     cfg.position_bytes = 1U;
     cfg.memory_budget = 26U;
     CohortDecoder dec(be, cfg);
 
-    const auto first = request(1U, 2U, 3U, 1U);
+    // The older waiter cannot fit while the first request is live, even if it
+    // displaces the younger request. The younger lane starts emitting meanwhile.
+    const auto first = request(1U, 2U, 8U, 1U);
     const auto oldest_waiter = request(2U, 16U, 5U, 2U);
-    const auto younger = request(3U, 2U, 10U, 3U);
+    const auto younger = request(3U, 2U, 12U, 3U);
     dec.submit(first);
     dec.step();
     dec.submit(oldest_waiter);
@@ -279,10 +284,13 @@ void pressure_recomputes_committed_rows(bool whole) {
 
     const auto finished = dec.take_finished();
     check(finished.size() == 3U, "preemption completes each request once");
-    // The younger lane is displaced as soon as its 2-row prompt is read (the next admission), so the replay rebuilds
-    // its committed prompt rows; replay of decoded rows is checked by the IDs below only when a victim had decoded.
-    check(dec.preemptions() == 1U && dec.recomputed_kv_rows() >= 2U,
-          "the oldest byte-blocked request displaces a lane and rebuilds its committed rows");
+    check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > younger.prompt.size() + 1U,
+          "the oldest waiter displaces a decoding lane and rebuilds its prompt and decode suffix");
+    const auto chunked = strix::envcfg::flag("STRIX_SERVE_CHUNKED_KV_RECOMPUTE", true, strix::EnvFlagMatch::exact);
+    if (!chunked) check(be.max_verify_rows == 1U, "recompute OFF uses one target row at a time");
+    else if (unified_token_budget_enabled()) check(be.max_verify_rows == 4U, "recompute fills the shared token budget");
+    else check(be.max_verify_rows > 1U && be.max_verify_rows <= be.rows_per_forward(),
+               "recompute follows the backend capacity with the shared budget OFF");
     for (const auto* q : {&first, &oldest_waiter, &younger}) {
         const auto it = std::ranges::find(finished, q->id, &CohortResult::id);
         check(it != finished.end() && it->error.empty() && it->ids == solo(*q),

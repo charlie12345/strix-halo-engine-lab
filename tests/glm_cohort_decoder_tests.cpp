@@ -747,6 +747,19 @@ void run_pacing() {
     check(!admits_after_one_round(1.0), name + ": (contrast) a share of 1 holds it while 320 ms are owed");
 }
 
+void retained_target_catchup_uses_drafter_capacity() {
+    const std::vector<gs::SpecKeep> keeps{{0U, 0U, 0U, 5U, {}, 40U}, {1U, 5U, 0U, 4U, {}, 40U},
+                                         {2U, 9U, 0U, 3U, {}, 40U}, {3U, 40U, 0U, 1U, {}, 80U}};
+    std::vector<std::uint32_t> passed;
+    sv::for_each_keep_pass(std::span<const gs::SpecKeep>(keeps), true, 64U, 8U,
+        [](const auto&) { throw std::logic_error("unexpected single keep"); },
+        [&](std::span<const gs::SpecKeep> pass) {
+            passed.push_back(static_cast<std::uint32_t>(pass.size()));
+        });
+    check(passed == std::vector<std::uint32_t>{1U, 2U, 1U},
+          "wide retained scores keep their target boundaries and fit the native MTP workspace");
+}
+
 void wide_target() {
     constexpr std::uint32_t slots = 64U, width = 8U, rows = slots * width;
     for (const bool lookahead : {false, true}) {
@@ -870,6 +883,7 @@ int main() {
         graph_binding();
         linear_workspace();
         wide_target();
+        retained_target_catchup_uses_drafter_capacity();
         run_pacing();
         run_sampled_pair(1U, strix::SampledAcceptance::coupled);
         run_sampled_pair(16U, strix::SampledAcceptance::coupled);

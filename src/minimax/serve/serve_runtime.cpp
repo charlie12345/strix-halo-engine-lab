@@ -98,9 +98,9 @@ struct CohortNative {
                            std::span<std::array<std::uint32_t, ds::block>> tokens) {
         run.draft_owned_slots(lanes, tokens);
     }
-    void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
+    void sample_outputs(std::size_t rows, const sv::SamplingRowMask& mask, std::span<const sv::PairSamplingRow> choices,
                         std::span<std::uint32_t> out) {
-        run.sample_outputs(rows, mask, choices, out);
+        run.sample_cohort_outputs(rows, mask, choices, out);
     }
     // Lane state (the shared KV home): this rank's K / V / index rows of the slot, rank-local, no exchange.
     std::size_t state_row_bytes() const { return mm::Engine::kStateRowBytes; }
@@ -225,7 +225,8 @@ public:
             deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
         }
         opt.step_rows = sv::pair_step_rows(wide_cohort && sv::wide_cohort_rows_enabled(),
-            cohort::kStepRows, opt.slots, lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U, opt.max_rows);
+            cohort::kStepRows, opt.slots, lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U, opt.max_rows,
+            sv::cohort_startup_step_limits());
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
@@ -448,9 +449,9 @@ public:
             // Drafter contexts as the private lead keeps them: auto only while one request is in flight, on while at
             // most --dspark-inflight are.
             cohort_options.capacity = eng.capacity();
-            cohort_options.sampling = shared.sampling && (!wide_cohort || eng.slots() <= cohort::kStepRows);
             cohort_options.lane_spec = lane_spec;
             cohort_options.step_rows = eng.max_step_rows();
+            cohort_options.sampling = shared.sampling && eng.slots() <= cohort::score_rows(cohort_options.step_rows);
             cohort_options.drafter_inflight = drafter == nullptr || dspark_mode == ds::Mode::off || lane_spec == sv::PairLaneSpec::plain ? 0U :
                 dspark_mode == ds::Mode::automatic && !slot_draft && !wide_cohort ? std::min<std::uint32_t>(dspark_inflight, 1U) : dspark_inflight;
             if (wide_cohort)

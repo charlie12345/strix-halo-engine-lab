@@ -23,6 +23,7 @@
 #include "attn_core/masks.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
 #include "core/byte_range.hpp"
+#include "core/dense_row_plan.hpp"
 #include "strix/cuda_core/attention_row_walk.hpp"
 #include "strix/cuda_core/attention_score_reduce.hpp"
 
@@ -1234,6 +1235,21 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
 cudaError_t attention_decode(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate,
                              const GroupedView& gv, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                              const std::uint32_t* pos0, std::uint32_t rows, float* out, float* scratch, cudaStream_t stream, const RowMap& rm) {
+    if (rows > kMaxShortRows) {
+        if (rows > kMaxRows || !rm.pos || !rm.slot || rm.self || !q || !out || !valid_decode_shape(d, kMaxShortRows))
+            return cudaErrorInvalidValue;
+        // Each mapped query reads its absolute causal prefix. Tiles reuse the score workspace in stream order.
+        return core::for_each_dense_chunk<kMaxShortRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                auto q_tile = qv;
+                auto gate_tile = gv;
+                q_tile.rows = gate_tile.rows = count;
+                const RowMap tile_map{rm.pos + first, rm.slot + first, rm.slot_stride};
+                const auto* tile_gate = gate ? gate + std::size_t{first} * gv.rs() : nullptr;
+                return dispatch_split(d, q + std::size_t{first} * qv.rs(), q_tile, tile_gate, gate_tile,
+                    k_cache, v_cache, pos0, count, out + std::size_t{first} * d.heads * d.head_dim, scratch, stream, tile_map);
+            });
+    }
     if (!valid_decode_shape(d, rows)) return cudaErrorInvalidValue;
     return dispatch_split(d, q, qv, gate, gv, k_cache, v_cache, pos0, rows, out, scratch, stream, rm);
 }

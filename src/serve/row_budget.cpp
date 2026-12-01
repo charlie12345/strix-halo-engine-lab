@@ -31,6 +31,10 @@ CohortStepLimits resolve_cohort_step_limits(bool enabled, CohortStepLimits defau
     };
 }
 
+CohortStepLimits cohort_startup_step_limits() {
+    return resolve_cohort_step_limits(envcfg::flag("STRIX_SERVE_UNIFIED_TOKEN_BUDGET", true));
+}
+
 CohortRowPlan plan_cohort_rows(CohortRowGeometry geometry, CohortStepLimits step, bool reserve_wide_verify,
                               const char* legacy_verify_override) {
     const bool wide = wide_cohort_admits(geometry.slots, geometry.wide_cohort_enabled);

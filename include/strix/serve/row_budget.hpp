@@ -77,6 +77,16 @@ struct CohortRowPlan {
     return lanes > limit / window ? limit : lanes * window;
 }
 
+// Limit the requested window by the native workspace and the shared token budget.
+// A native path may need to reserve its short workspace even for a smaller logical budget.
+[[nodiscard]] constexpr std::uint32_t cohort_target_rows(CohortStepLimits step, std::uint32_t native_rows,
+    std::uint32_t short_rows, std::uint32_t lanes, std::uint32_t window) noexcept {
+    const auto wanted = cohort_verify_rows(lanes, window, step.rows(native_rows));
+    return std::min(native_rows, std::max(short_rows, wanted));
+}
+
+[[nodiscard]] CohortStepLimits cohort_startup_step_limits();
+
 // Every active lane gets an anchor. Some schedulers also require enough
 // remaining rows to give every lane a draft before enabling speculation.
 [[nodiscard]] constexpr std::uint32_t cohort_draft_rows(std::uint32_t active, std::uint32_t rows,

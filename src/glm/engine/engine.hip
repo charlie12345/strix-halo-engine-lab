@@ -3661,7 +3661,7 @@ struct Engine::Impl {
             throw std::logic_error("mtp batch requires the drafter layer and head");
         if (windows.size() < 2 || windows.size() != controls.size())
             throw std::invalid_argument("mtp batch: windows / controls");
-        constexpr unsigned max_rows = 8;
+        constexpr unsigned max_rows = Engine::kMtpRows;
         std::array<std::uint32_t, max_rows> tokens{}, id{};
         std::array<float, max_rows> v{};
         std::array<std::array<float, 2>, max_rows> mz{};

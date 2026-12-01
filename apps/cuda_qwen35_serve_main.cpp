@@ -60,8 +60,9 @@ Options parse(int argc, char** argv) {
         else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
-    if (o.model.empty() || o.engine.max_positions == 0U || o.slots == 0U || o.slots > q::CudaCohortSlots::max_rows)
-        throw std::invalid_argument("--model, positive --context, and --slots in 1..32 are required");
+    const auto slot_limit = q::cuda_cohort_slot_limit();
+    if (o.model.empty() || o.engine.max_positions == 0U || o.slots == 0U || o.slots > slot_limit)
+        throw std::invalid_argument("--model, positive --context, and --slots in 1.." + std::to_string(slot_limit) + " are required");
     if (!o.draft) o.engine.load_mtp = false;
     return o;
 }
@@ -128,10 +129,11 @@ private:
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = options.mixed,
                                      draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity(),
+                                     row_limit = backend_.rows_per_forward(),
                                      lane_spec = options.draft && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)](sv::Json& value) {
             cohort(value);
             value.set("mixed_prefill", mixed);
-            value.set("row_limit", std::uint64_t(q::CudaCohortSlots::max_rows));
+            value.set("row_limit", std::uint64_t(row_limit));
             value.set("identity", identity);
             value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
             value.set("lane_speculation", lane_spec);

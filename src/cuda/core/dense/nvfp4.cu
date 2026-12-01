@@ -3,6 +3,7 @@
 #include "strix/cuda_core/nvfp4.hpp"
 #include "rows_fp4.cuh"
 #include "../../../core/rows_plan.hpp"
+#include "core/dense_row_plan.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/registry.hpp"
@@ -847,6 +848,20 @@ cudaError_t run_jobs(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t
 
 cudaError_t nvfp4_dense_rows_multi(const Nvfp4Job* jobs, std::uint32_t n, const float* x, std::uint32_t rows, cudaStream_t s) {
     if (n == 0 || n > 4) return cudaErrorInvalidValue;
+    if (rows > kNvfp4MaxRows) {
+        if (rows > kMaxRows || !x || !jobs) return cudaErrorInvalidValue;
+        for (std::uint32_t j = 0; j < n; ++j)
+            if (!jobs[j].y) return cudaErrorInvalidValue;
+        return core::for_each_dense_chunk<kNvfp4MaxRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                Nvfp4Job tile[4];
+                for (std::uint32_t j = 0; j < n; ++j) {
+                    const auto offset = std::size_t{first} * jobs[j].w.out;
+                    tile[j] = {jobs[j].w, jobs[j].y + offset, jobs[j].residual ? jobs[j].residual + offset : nullptr};
+                }
+                return nvfp4_dense_rows_multi(tile, n, x + std::size_t{first} * jobs[0].w.in, count, s);
+            });
+    }
     Jobs J{};
     J.n = static_cast<int>(n);
     for (std::uint32_t q = 0; q < n; ++q) {
@@ -871,6 +886,14 @@ cudaError_t nvfp4_dense_rows(const DenseWeight& w, const float* x, float* y, std
 
 cudaError_t nvfp4_gate_up_silu_rows(const DenseWeight& gate, const DenseWeight& up, const float* x, float* y,
                                     std::uint32_t rows, cudaStream_t s) {
+    if (rows > kNvfp4MaxRows) {
+        if (rows > kMaxRows || !x || !y) return cudaErrorInvalidValue;
+        return core::for_each_dense_chunk<kNvfp4MaxRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                return nvfp4_gate_up_silu_rows(gate, up, x + std::size_t{first} * gate.in,
+                    y + std::size_t{first} * gate.out, count, s);
+            });
+    }
     if (!ok(gate, rows) || !ok(up, rows) || gate.out != up.out || gate.in != up.in) return cudaErrorInvalidValue;
     Jobs J{};
     J.n = 1;

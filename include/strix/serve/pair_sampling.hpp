@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/serve/batch_sampling.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/token_sampling.hpp"
@@ -62,13 +63,13 @@ void move_pair_slice(bool lead, std::span<const float> local, std::size_t follow
 // The follower sends its vocabulary slice; only the lead assembles the row and samples it.
 // A zero follower width is the one-node route. A zero mask leaves the greedy picks in place.
 template<class Read, class Exchange>
-void sample_pair_rows(std::uint32_t mask, bool lead, std::size_t follower_width, std::size_t vocabulary,
+void sample_pair_rows(const SamplingRowMask& mask, bool lead, std::size_t follower_width, std::size_t vocabulary,
                       std::span<const PairSamplingRow> choices, std::span<std::uint32_t> tokens,
                       Read&& read, Exchange&& exchange) {
-    if (mask == 0) return;
     std::vector<float> scratch, full;
-    for (std::size_t row = 0; mask != 0; ++row, mask >>= 1) {
-        if ((mask & 1U) == 0) continue;
+    for (std::size_t row = 0, remaining = mask.count(); remaining != 0U; ++row) {
+        if (!mask[row]) continue;
+        --remaining;
         const std::span<const float> local = read(row);
         if (lead && (row >= choices.size() || row >= tokens.size() || !choices[row].sampler))
             throw std::logic_error("pair sampling: missing lead sampler");
@@ -78,6 +79,32 @@ void sample_pair_rows(std::uint32_t mask, bool lead, std::size_t follower_width,
             tokens[row] = choices[row].sampler->decide(logits, choices[row].position, nullptr).token;
         }
     }
+}
+
+template<class Read, class Exchange>
+void sample_pair_rows(std::uint32_t mask, bool lead, std::size_t follower_width, std::size_t vocabulary,
+                      std::span<const PairSamplingRow> choices, std::span<std::uint32_t> tokens,
+                      Read&& read, Exchange&& exchange) {
+    sample_pair_rows(SamplingRowMask{mask}, lead, follower_width, vocabulary, choices, tokens,
+                     std::forward<Read>(read), std::forward<Exchange>(exchange));
+}
+
+// Collect the selected rows of a retained score image for a rank-local binding.
+template<class Sample, class Run>
+void sample_cohort_pair_rows(std::span<Sample> samples, std::size_t rows, Run&& run) {
+    if (samples.empty()) return;
+    if (rows > kSamplingRowCapacity) throw std::invalid_argument("pair sampling: score row capacity exceeded");
+    std::vector<PairSamplingRow> choices(rows);
+    std::vector<std::uint32_t> tokens(rows);
+    SamplingRowMask mask;
+    for (const auto& sample : samples) {
+        if (sample.lane >= rows || !sample.sampler || mask[sample.lane])
+            throw std::logic_error("pair sampling: invalid or duplicate score row");
+        mask.set(sample.lane);
+        choices[sample.lane] = {sample.sampler, sample.position, {}};
+    }
+    run(mask, std::span<const PairSamplingRow>(choices), std::span(tokens));
+    for (auto& sample : samples) sample.token = tokens[sample.lane];
 }
 
 // The lead's message after each row of a window: [kPairWindowMore] while another row follows, then

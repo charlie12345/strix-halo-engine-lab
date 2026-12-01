@@ -28,6 +28,11 @@ void exchange_tokens(mm::Engine& eng, std::vector<std::uint32_t>& tokens, std::s
 
 void Runner::sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
                             std::span<std::uint32_t> out) {
+    sample_cohort_outputs(rows, sv::SamplingRowMask{mask}, choices, out);
+}
+
+void Runner::sample_cohort_outputs(std::size_t rows, const sv::SamplingRowMask& mask,
+                                  std::span<const sv::PairSamplingRow> choices, std::span<std::uint32_t> out) {
     const std::size_t width = eng.vocab_range().second;
     const auto local = eng.last_logits(rows);
     constexpr std::size_t follower_width = mm::detail::kVocab - mm::detail::kVocabPad;

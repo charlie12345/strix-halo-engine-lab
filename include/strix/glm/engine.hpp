@@ -519,6 +519,7 @@ public:
     // greedy draft, the last row's merged confidence (softmax probability of its argmax) and a drafter non-finite flag
     // (drafts are then discarded; output exactness never depends on the drafter). h' rows: mtp_hidden().
     // v1 selects the indexer pools afresh for every row (llama.cpp variant; vLLM/SGLang index sharing to follow).
+    static constexpr unsigned kMtpRows = 8U;  // row capacity of the packed drafter workspace
     struct MtpOut {
         std::vector<std::uint32_t> id;
         float confidence = 0;

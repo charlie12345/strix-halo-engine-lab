@@ -40,32 +40,27 @@ namespace strix::serve {
 template <class Keep, class Single, class Run>
 void for_each_keep_pass(std::span<const Keep> keeps, bool batch, std::uint32_t target_rows,
                         std::uint32_t replay_rows, Single&& one, Run&& run) {
-    if (keeps.empty()) return;
-    if (keeps.front().retained_pass_end != 0U) {
-        while (!keeps.empty()) {
-            const auto pass_end = keeps.front().retained_pass_end;
+    while (!keeps.empty()) {
+        auto pass = keeps;
+        if (const auto pass_end = keeps.front().retained_pass_end; pass_end != 0U) {
             const auto end = std::ranges::find_if(keeps, [pass_end](const auto& k) { return k.row0 >= pass_end; });
-            const auto count = static_cast<std::size_t>(end - keeps.begin());
-            if (count == 0U) throw std::logic_error("kept rows start outside the retained pass");
-            run(keeps.first(count));
-            keeps = keeps.subspan(count);
+            pass = keeps.first(static_cast<std::size_t>(end - keeps.begin()));
+            if (pass.empty()) throw std::logic_error("kept rows start outside the retained pass");
         }
-        return;
+        if (!batch && pass.front().retained_pass_end == 0U) {
+            for (const auto& keep : pass) one(keep);
+        } else if (!batch || target_rows <= replay_rows) {
+            run(pass);
+        } else {
+            std::vector<session::SlotRows> windows;
+            windows.reserve(pass.size());
+            for (const auto& keep : pass) windows.push_back({keep.slot, keep.keep});
+            for_each_slot_pass(windows, replay_rows, [&](std::size_t first, std::size_t count, std::size_t, std::size_t) {
+                run(pass.subspan(first, count));
+            });
+        }
+        keeps = keeps.subspan(pass.size());
     }
-    if (!batch) {
-        for (const auto& keep : keeps) one(keep);
-        return;
-    }
-    if (target_rows <= replay_rows) {
-        run(keeps);
-        return;
-    }
-    std::vector<session::SlotRows> windows;
-    windows.reserve(keeps.size());
-    for (const auto& keep : keeps) windows.push_back({keep.slot, keep.keep});
-    for_each_slot_pass(windows, replay_rows, [&](std::size_t first, std::size_t count, std::size_t, std::size_t) {
-        run(keeps.subspan(first, count));
-    });
 }
 
 // Fixed scratch tiles retain their original row order and keep the short final tile.

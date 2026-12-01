@@ -276,7 +276,7 @@ struct StepUpload {
 
 void set_step_width(exec::StepBlock& step, std::uint32_t rows) {
     step.h.rows = std::bit_ceil(rows);
-    step.h.valid_mask = 0xffffffffU >> (si::kRows - rows);
+    step.h.valid_mask = exec::step_mask_bit(rows) - 1U;
 }
 
 exec::StepBlock linear_inputs(const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0) {
@@ -1165,14 +1165,14 @@ struct CudaEngine::Impl {
     RowsOut forward_slots(const SlotRows* g, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
                           bool auto_commit, std::uint32_t eager_groups) {
         if (ss.n == 0) throw std::runtime_error("forward_slots: configure_slots first");
-        if (n == 0 || n > RM) throw std::runtime_error("forward_slots: 1..32 groups");
+        if (n == 0 || n > ss.book.max_rows()) throw std::runtime_error("forward_slots: group capacity exceeded");
         if (eager_groups > n || (auto_commit && eager_groups != 0U))
             throw std::invalid_argument("forward_slots: invalid eager groups");
         StepUpload in{};
         in.groups = {};
         std::vector<strix::session::SlotRows> want_groups(n);
         for (std::uint32_t i = 0; i < n; ++i) want_groups[i] = {g[i].slot, g[i].rows};
-        const auto& plan = ss.book.plan(want_groups.data(), n);  // slot range, one group per slot, <= 32 rows, capacity
+        const auto& plan = ss.book.plan(want_groups.data(), n);  // validates slot range, unique groups and row/position capacity
         std::uint32_t rows = 0;
         for (std::uint32_t i = 0; i < n; ++i) {
             core::validate_token_ids(tokens ? tokens + rows : nullptr, plan[i].rows, c.vocab);
@@ -1181,7 +1181,7 @@ struct CudaEngine::Impl {
             in.groups.slot[i] = plan[i].slot;
             std::uint32_t ancestors = 0;
             for (std::uint32_t r = 0; r < plan[i].rows; ++r, ++rows) {
-                ancestors |= 1U << rows;
+                ancestors |= exec::step_mask_bit(rows);
                 in.step.row[rows] = {tokens[rows], plan[i].pos0 + r, plan[i].slot,
                                      r == 0 ? exec::kStepNoParent : rows - 1, ancestors, exec::step_valid, 0U, 0U};
             }
@@ -1190,7 +1190,9 @@ struct CudaEngine::Impl {
         upload_step(d_step, in, offsetof(StepUpload, groups) + sizeof(in.groups));
         CK(si::enqueue(&d_step->step, si::Slots{&d_step->groups, ss.dev.ids, ss.dev.pos, ss.dev.slot,
                                                 ss.dev.g_row0, ss.dev.g_rows, ss.dev.g_slot}, s));
-        const std::uint32_t key = rows | (n << 8) | (static_cast<std::uint32_t>(want) << 16) | (auto_commit ? 1u << 20 : 0u);
+        constexpr auto row_bits = std::bit_width(RM);
+        const std::uint32_t key = rows | (n << row_bits) |
+            (static_cast<std::uint32_t>(want) << (2U * row_bits)) | (std::uint32_t{auto_commit} << (2U * row_bits + 2U));
         const auto enqueue = [&] { trunk_slots(rows, n, want, auto_commit); };
         const bool replay = graphs_on && ss.graphs.try_launch(key, s, [&] {
             // The slot graph's existing organization uses the same no-read-ahead binding.
@@ -1912,9 +1914,9 @@ struct CudaEngine::Impl {
     // its hidden output over its own input. Rows of one slot are causal inside the call, in order.
     void mtp_slot_rows(const CudaEngine::MtpSlotRow* rows, std::uint32_t n, bool post) {
         if (!mtp_ok || !ss.mtp_k) throw std::runtime_error("mtp_slot_rows: no slot MTP caches");
-        if (n == 0 || n > RM) throw std::runtime_error("mtp_slot_rows: 1..32 rows");
+        if (n == 0 || n > cc::kMaxShortRows) throw std::runtime_error("mtp_slot_rows: short MTP capacity exceeded");
         const std::uint32_t H = c.hidden;
-        std::uint32_t ids[32], pos[32], slot[32];
+        std::uint32_t ids[cc::kMaxShortRows], pos[cc::kMaxShortRows], slot[cc::kMaxShortRows];
         for (std::uint32_t r = 0; r < n; ++r) {
             const auto& row = rows[r];
             if (row.slot >= ss.n) throw std::runtime_error("mtp_slot_rows: slot out of range");

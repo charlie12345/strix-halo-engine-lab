@@ -778,19 +778,31 @@ void CohortDecoder::recompute_lane(std::uint32_t slot, Lane& lane) {
     const auto token = [&](std::size_t row) {
         return row < prompt.size() ? prompt[row] : emitted[row - prompt.size()];
     };
-    if (lane.position >= prompt.size() + emitted.size() && lane.position > position)
+    if (lane.position < position || (lane.position > position &&
+        lane.position >= prompt.size() && lane.position - prompt.size() >= emitted.size()))
         throw std::logic_error("cohort decoder: incomplete decode replay");
-    const std::uint32_t keep = 1U;
-    for (; position < lane.position; ++position) {
-        const CohortGroup group{slot, 1U, false, lane.order + 1U, position, 0U, CohortOutput::greedy};
-        const auto input = token(position);
-        std::uint32_t pick{};
-        backend_.verify(std::span(&group, 1U), std::span(&input, 1U), std::span(&pick, 1U));
-        if (pick != token(position + 1U)) {
-            backend_.discard_verify();
-            throw std::runtime_error("cohort decoder: recomputed decode ID differs from the delivered ID");
+    const bool chunked = envcfg::flag("STRIX_SERVE_CHUNKED_KV_RECOMPUTE", true, EnvFlagMatch::exact);
+    const auto limits = CohortStepLimits{config_.max_num_batched_tokens, config_.max_num_seqs};
+    const auto capacity = chunked ? limits.rows(std::min(backend_.rows_per_forward(), backend_.max_window(slot))) : 1U;
+    const auto width = static_cast<std::size_t>(std::max(capacity, 1U));
+    std::vector<std::uint32_t> input(std::min(width, static_cast<std::size_t>(lane.position - position)));
+    std::vector<std::uint32_t> picks(input.size());
+    // The prompt pieces retain their original numerical route. Refill the known decode suffix
+    // through the target window, keeping the pending input just outside the committed frontier.
+    while (position < lane.position) {
+        const auto count = std::min(input.size(), static_cast<std::size_t>(lane.position - position));
+        const auto keep = static_cast<std::uint32_t>(count);
+        for (std::size_t row = 0; row < count; ++row) input[row] = token(position + row);
+        const CohortGroup group{slot, keep, false, lane.order + 1U, position, 0U, CohortOutput::greedy};
+        backend_.verify(std::span(&group, 1U), std::span(input).first(count), std::span(picks).first(count));
+        for (std::size_t row = 0; row < count; ++row) {
+            if (picks[row] != token(position + row + 1U)) {
+                backend_.discard_verify();
+                throw std::runtime_error("cohort decoder: recomputed decode ID differs from the delivered ID");
+            }
         }
         backend_.commit(std::span(&keep, 1U));
+        position += count;
     }
     recomputed_kv_rows_ += position;
     if (config_.trace_steps)

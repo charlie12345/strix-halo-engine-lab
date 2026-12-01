@@ -281,8 +281,8 @@ public:
     // Drains an outstanding transaction after a failed decision or submission.
     virtual void discard_verify() {}
     virtual void release(std::uint32_t lane) = 0;  // the lane is free
-    // Rebuilding prompt pieces and then replaying committed IDs as single
-    // decode rows must restore the target state of a released lane exactly.
+    // Replay the original prompt pieces and committed greedy IDs to restore the
+    // target state exactly. The replay may use the lane's advertised verify window.
     [[nodiscard]] virtual bool supports_kv_recompute() const { return false; }
 
 

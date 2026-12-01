@@ -57,6 +57,8 @@ struct ChannelOptions {
 
 template<class Traits>
 class Channel {
+    struct Job;
+
 public:
     template<class Ops> using Staging = StagingChannel<typename Traits::Tag, Ops>;
     using Options = ChannelOptions<Traits>;
@@ -84,6 +86,7 @@ public:
     // The channel owns this staging storage; producers publish through its existing flags.
     [[nodiscard]] StagingView staging() { return {tx(), producer_target()}; }
     [[nodiscard]] Ticket post(const Tag& tag, StagingView source, std::size_t bytes, Publish how) {
+        if (recording_) throw std::logic_error("xport: tagged posting inside a recorded round");
         if (source.data != tx() || source.producer.sequence != next_ + 1)
             throw std::invalid_argument("xport: stale or foreign staging view");
         send(bytes, tag, how);
@@ -131,7 +134,7 @@ public:
     // processor's wake-up and the launch behind it. Same lifetime rules as recv().
     [[nodiscard]] RxView recv_view();
     // The local payload of the exchange recv() just returned (its TX slot), for consumers of (part0, part1).
-    [[nodiscard]] const void* last_local() const noexcept { return last_local_; }
+    [[nodiscard]] const void* last_local() const noexcept;
     // Exchange row fold. fold_next(op): the next send()'s exchange is folded by the progress thread before its RX flag
     // is published: fold slot = op(rank 0's partial, rank 1's partial) over the message bytes. last_folded(): the fold
     // slot (device pointer) of the exchange recv() / recv_view() just returned, or nullptr if it was not folded. The
@@ -143,7 +146,7 @@ public:
         if (op != RowFold::none && fx_host_ == nullptr) throw std::logic_error("xport: fold_next() without fold slots");
         fold_next_ = op;
     }
-    [[nodiscard]] const void* last_folded() const noexcept { return last_folded_; }
+    [[nodiscard]] const void* last_folded() const noexcept;
     // Split-producer chunk frame (opt-in; multi-row decode). The next send()'s message is produced in two parts: the
     // first `head` bytes of the TX slot by the producers enqueued before split_head(), the rest by those enqueued after
     // it. split_head(head, how) publishes the head (per `how`; Publish::producer: the head producer's own last block
@@ -163,7 +166,33 @@ public:
     void check() const;
     // Counters of the progress thread: read only after drain() (its acquire of the completion count orders them).
     [[nodiscard]] Stats stats() const;
-    [[nodiscard]] std::uint64_t sent() const noexcept { return next_; }
+    // A round records stream work and a list of wire jobs without posting them.
+    // Submit on the same stream and channel, with the same starting ring slot.
+    // The caller retires the previous graph before publishing a new epoch.
+    class Replay {
+        friend class Channel;
+        std::vector<Job> jobs;
+        std::size_t received = 0;
+        const Channel* owner = nullptr;
+        unsigned phase = 0;
+    };
+    [[nodiscard]] bool supports_replay() const noexcept {
+        return wait_budget_ != 0 && options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
+    }
+    [[nodiscard]] unsigned replay_phase() const noexcept { return static_cast<unsigned>(next_ % options_.depth); }
+    template <class Work>
+    void record_replay(Replay& replay, std::size_t messages, Work&& work) {
+        begin_replay(replay, messages);
+        struct Restore {
+            Channel& owner;
+            ~Restore() { owner.end_replay(); }
+        } restore{*this};
+        work();
+    }
+    [[nodiscard]] bool prepare_replay(const Replay& replay, std::size_t messages);
+    void submit_replay(const Replay& replay, std::uint64_t step);
+    [[noreturn]] void fail_replay();
+    [[nodiscard]] std::uint64_t sent() const noexcept { return next_ + (recording_ ? recording_->jobs.size() : 0U); }
     [[nodiscard]] const Options& options() const noexcept { return options_; }
     [[nodiscard]] std::string name() const;
 
@@ -186,6 +215,13 @@ private:
     void run();
     void process(const Job& job, const Job& previous_job);
     void post(const Job& job);
+    void publish_jobs();
+    void begin_replay(Replay& replay, std::size_t messages);
+    void end_replay() noexcept;
+    [[nodiscard]] std::uint64_t last_received() const noexcept {
+        return received_ + (recording_ ? recording_->received : 0U);
+    }
+    [[nodiscard]] ProducerTarget target(std::size_t flag, unsigned* counter) const noexcept;
     void require_run_ahead_slot();
     Job& job_at(std::uint64_t sequence) noexcept {
         return run_ahead_jobs_.empty() ? jobs_[sequence % kQueue]
@@ -238,6 +274,8 @@ private:
     std::string rx_trace_path_;
     std::vector<RxTrace> rx_trace_;
     std::uint64_t folds_ = 0;  // progress thread only
+    Replay* recording_ = nullptr;
+    const Replay* prepared_ = nullptr;
     Job jobs_[kQueue];
     std::vector<Job> run_ahead_jobs_;
     dist::RunAheadWake run_ahead_wake_;

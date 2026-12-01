@@ -108,7 +108,9 @@ private:
 // One serial owner per workspace and stream. Stages that share a binding are
 // evicted together. The owner retires an in-flight replay before reusing its
 // pinned input or captured workspace. Launch failures propagate to the owner.
-template <class Key, std::size_t Capacity>
+struct ForwardGraphNoMetadata {};
+
+template <class Key, std::size_t Capacity, class Metadata = ForwardGraphNoMetadata>
 class ForwardGraphs {
     struct Stage {
         ForwardGraph graph;
@@ -120,6 +122,7 @@ public:
 
     struct Programs {
         std::unique_ptr<Stage[]> stages;
+        [[no_unique_address]] Metadata metadata;
     };
 
     ForwardGraphs() = default;

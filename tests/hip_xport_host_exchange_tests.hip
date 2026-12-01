@@ -6,6 +6,7 @@
 //   2. exchange_host() with an earlier send() not received is refused before anything is published;
 //   3. a host message corrupted on receipt fails its own exchange_host() and the peer sees the same cause;
 //   4. stream-ordered aliases exchange directly and preserve the sequence before the next caller-ordered message.
+//   5. captured rounds wrap the real ring, and eager and replay ranks can exchange the same wire frames.
 // Every wait is bounded by the channel timeout (5 s here), so a hang fails the test instead of blocking it.
 #include <hip/hip_runtime.h>
 
@@ -13,6 +14,7 @@
 #include "xport/channel_device.hpp"
 #include "xport/channel_impl.hip"
 #include "strix/dist/communicator.hpp"
+#include "strix/serve/pair_forward_graph.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -204,6 +206,78 @@ void test_stream_ordered_host() {
         hip_ok(hipHostFree(mapped), "free coherent aliases");
     });
 }
+__global__ void send_segment(std::uint8_t* tx, std::size_t bytes, unsigned value, xport::ProducerTarget target) {
+    for (std::size_t i = threadIdx.x; i < bytes; i += blockDim.x) tx[i] = static_cast<std::uint8_t>(value);
+    xport::publish(target, gridDim.x);
+}
+
+__global__ void capture_peer(const void* payload, std::uint8_t* result, std::size_t offset) {
+    result[0] = static_cast<const std::uint8_t*>(payload)[offset];
+}
+
+void test_replay_round() {
+    pair_run([](Chan& x, hipStream_t stream, unsigned rank, void* dbuf) {
+        constexpr std::size_t short_bytes = 16, head = 64, long_bytes = Chan::kInlineCrcMax + 4096U;
+        constexpr unsigned messages = 2;
+        constexpr unsigned rounds = 7;
+        auto* source = static_cast<std::uint8_t*>(dbuf);
+        auto* result = source + short_bytes;
+        serve::PairForwardGraph<unsigned, Chan::Replay, 4> graphs;
+        const auto enqueue = [&](std::uint64_t step) {
+            x.send_copy(source, short_bytes, Tag{Kind::attn_sum, 1U, step});
+            const void* first = x.recv();
+            capture_peer<<<1, 1, 0, stream>>>(first, result, 0U);
+            auto* tx = static_cast<std::uint8_t*>(x.tx());
+            send_segment<<<1, 64, 0, stream>>>(tx, head, rank + 32U, x.head_target());
+            x.split_head(head, xport::Publish::producer);
+            send_segment<<<1, 64, 0, stream>>>(tx + head, long_bytes - head, rank + 64U, x.producer_target());
+            x.send(long_bytes, Tag{Kind::ffn_sum, 1U, step}, xport::Publish::producer);
+            const void* peer = x.recv();
+            capture_peer<<<1, 1, 0, stream>>>(peer, result + 1U, 0U);
+            capture_peer<<<1, 1, 0, stream>>>(peer, result + 2U, head);
+            hip_ok(hipGetLastError(), "check graph payload");
+        };
+        for (unsigned round = 0; round < rounds; ++round) {
+            const unsigned data = 1U + round * 3U + rank;
+            const std::uint64_t step = 100U + round;
+            hip_ok(hipMemsetAsync(source, static_cast<int>(data), short_bytes, stream), "new graph input");
+            const unsigned phase = x.replay_phase();
+            // Deliberately decline a partial recording on one rank. The peer
+            // runs the complete graph, and both must still see matching tags.
+            const bool decline = rank == 0U && round == 0U;
+            const bool ran = graphs.try_run(phase + (decline ? x.options().depth : 0U), stream,
+                [&](Chan::Replay& replay) {
+                    x.record_replay(replay, messages, [&] {
+                        if (decline) {
+                            x.send_copy(source, short_bytes, Tag{Kind::attn_sum, 1U, step});
+                            throw std::runtime_error("decline partial graph");
+                        }
+                        enqueue(step);
+                    });
+                }, [&](const Chan::Replay& replay) {
+                    expect(x.sent() == round * messages, rank, "recording posted a real exchange");
+                    return x.prepare_replay(replay, messages);
+                }, [&](const Chan::Replay& replay) {
+                    x.submit_replay(replay, step);
+                });
+            expect(ran != decline, rank, "unexpected replay admission");
+            if (!ran) {
+                expect(x.sent() == round * messages, rank, "declined recording advanced the sequence");
+                enqueue(step);
+            }
+            std::uint8_t reply[3]{};
+            hip_ok(hipMemcpyAsync(reply, result, sizeof(reply), hipMemcpyDeviceToHost, stream), "graph reply");
+            hip_ok(hipStreamSynchronize(stream), "retire graph replay");
+            x.drain();  // seals the large split frame before relying on its contents
+            expect(reply[0] == 1U + round * 3U + (1U - rank) && reply[1] == 33U - rank && reply[2] == 65U - rank,
+                   rank, "graph replay returned stale payload data");
+        }
+        expect(x.sent() == rounds * messages, rank, "replay sequence after wrapping");
+        expect(x.stats().exchanges == rounds * messages && x.stats().splits == rounds, rank, "replay wire counters");
+        expect(graphs.instantiations() == 2U && graphs.runs() == rounds - (rank == 0U ? 1U : 0U),
+               rank, "both fixed ring phases should replay");
+    });
+}
 }  // namespace
 
 int main() {
@@ -212,6 +286,7 @@ int main() {
         test_refused_with_pending_send();
         test_corrupt_fails();
         test_stream_ordered_host();
+        test_replay_round();
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;

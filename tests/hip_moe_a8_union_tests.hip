@@ -107,11 +107,16 @@ a8::DownRequest down_request() {
     return dq;
 }
 
-void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s, bool repeat_in_row) {
+void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s, bool repeat_in_row,
+              a8::UnionPlanLayout layout = a8::UnionPlanLayout::row_mask) {
+    const bool compact = layout == a8::UnionPlanLayout::compact;
     std::vector<std::uint32_t> ids(std::size_t{R} * K);
     for (std::uint32_t r = 0; r < R; ++r)
         for (std::uint32_t k = 0; k < K; ++k) ids[std::size_t{r} * K + k] = (k * 5U + r * 3U) % E;  // distinct per row, shared across rows
-    if (repeat_in_row) ids[1] = ids[0];
+    if (repeat_in_row) {
+        const unsigned base = compact ? K : 0U;
+        ids[base + 1U] = ids[base] = ids[0];
+    }
     std::vector<float> x(std::size_t{R} * L);
     std::normal_distribution<float> nd(0.0F, 1.5F);
     for (auto& v : x) v = nd(g);
@@ -120,7 +125,7 @@ void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s,
         check(hipMemcpy(p->input.p, x.data(), p->input.bytes, hipMemcpyHostToDevice), "input");
         check(hipMemcpy(p->routes.p, ids.data(), p->routes.bytes, hipMemcpyHostToDevice), "routes");
     }
-    Buffer plan(eu::plan_bytes);
+    Buffer plan(compact ? a8::compact_union_plan_bytes(R, K, E) : eu::plan_bytes);
     const auto dq = down_request();
     if (!repeat_in_row) {
         for (std::uint32_t r = 0; r < R; ++r) {
@@ -135,13 +140,14 @@ void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s,
     }
     const a8::Bindings ub{un.input.all(), w.gate.all(), w.up.all(), un.routes.all(), un.codes.all(), un.deltas.all(),
                           un.sums.all(), un.status.all(), un.output.all()};
-    a8::enqueue_probe_union(probe_request(R), ub, plan.all(), s);
+    a8::enqueue_probe_union(probe_request(R), ub, plan.all(), s, layout);
     const a8::DownBindings udb{un.output.all(), w.down.all(), un.routes.all(), un.dcodes.all(), un.ddeltas.all(),
                                un.dsums.all(), un.rawdots.all(), un.dstatus.all(), {0, 0}};
-    a8::enqueue_down_activation_quantize_union(dq, udb, R, plan.all(), s);
-    a8::enqueue_down_rawdots_union(dq, udb, R, plan.all(), s);
+    a8::enqueue_down_activation_quantize_union(dq, udb, R, plan.all(), s, layout);
+    a8::enqueue_down_rawdots_union(dq, udb, R, plan.all(), s, layout);
     check(hipStreamSynchronize(s), "sync");
-    const std::string tag = "R" + std::to_string(R) + (repeat_in_row ? " repeat" : "");
+    const std::string tag = (compact ? "compact R" : "mask R") + std::to_string(R) +
+                            (repeat_in_row ? " repeat" : "");
     std::uint32_t status = 0;
     std::memcpy(&status, un.status.host().data(), 4);
     if (repeat_in_row) {
@@ -153,15 +159,17 @@ void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s,
     expect(status == 0U, tag + ": union down status 0");
     std::memcpy(&status, c1.status.host().data(), 4);
     expect(status == 0U, tag + ": C1 status 0");
-    const auto ph = plan.host();
-    eu::Header h{};
-    std::memcpy(&h, ph.data(), sizeof h);
-    const auto ref = eu::build(ids, R, K, E);
-    bool plan_ok = h.count == ref.size() && h.rows == R && h.top_k == K;
-    for (std::size_t u = 0; plan_ok && u < ref.size(); ++u)
-        plan_ok = std::memcmp(ph.data() + sizeof(eu::Header) + u * sizeof(eu::Entry), &ref[u], sizeof(eu::Entry)) == 0;
-    expect(plan_ok, tag + ": device plan == expert_union::build");
-    std::cout << tag << ": " << h.count << " distinct experts of " << R * K << " assignments\n";
+    if (!compact) {
+        const auto ph = plan.host();
+        eu::Header h{};
+        std::memcpy(&h, ph.data(), sizeof h);
+        const auto ref = eu::build(ids, R, K, E);
+        bool plan_ok = h.count == ref.size() && h.rows == R && h.top_k == K;
+        for (std::size_t u = 0; plan_ok && u < ref.size(); ++u)
+            plan_ok = std::memcmp(ph.data() + sizeof(eu::Header) + u * sizeof(eu::Entry), &ref[u], sizeof(eu::Entry)) == 0;
+        expect(plan_ok, tag + ": device plan == expert_union::build");
+        std::cout << tag << ": " << h.count << " distinct experts of " << R * K << " assignments\n";
+    }
     const std::pair<const Buffer*, const Buffer*> same[] = {
         {&c1.codes, &un.codes},     {&c1.deltas, &un.deltas},   {&c1.sums, &un.sums},   {&c1.output, &un.output},
         {&c1.dcodes, &un.dcodes},   {&c1.ddeltas, &un.ddeltas}, {&c1.dsums, &un.dsums}, {&c1.rawdots, &un.rawdots}};
@@ -178,6 +186,8 @@ int main() {
         const Weights w(g);
         for (std::uint32_t R : {1U, 2U, 3U, 8U}) run_case(R, w, g, s, false);
         run_case(2U, w, g, s, true);
+        for (std::uint32_t R : {2U, 8U, 64U}) run_case(R, w, g, s, false, a8::UnionPlanLayout::compact);
+        run_case(2U, w, g, s, true, a8::UnionPlanLayout::compact);
         check(hipStreamDestroy(s), "stream destroy");
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';

@@ -57,7 +57,8 @@ void validate_down(const DownRequest&,const DownBindings&);
 // Union rows form (strix/moe/expert_union.hpp) of the K-quant class (weight type 12 Q4_K / 14 Q6_K): rows = R (1..8).
 // intermediates / routes / codes / deltas / sums / rawdots are R contiguous C1 extents (each row slice passes validate_down);
 // weights / status / aggregate_status are shared; plan is the expert_union plan built by the probe (read only here).
-void validate_down_union(const DownRequest&,const DownBindings&,std::uint32_t rows,DeviceBytes plan);
+void validate_down_union(const DownRequest&,const DownBindings&,std::uint32_t rows,DeviceBytes plan,
+                         UnionPlanLayout layout = UnionPlanLayout::row_mask);
 // Independent original-byte CPU reference, no GPU or candidate output dependency.
 [[nodiscard]] std::array<std::uint8_t,32> decode_down_q51_codes(std::span<const std::byte> block);
 [[nodiscard]] QuantizedRow quantize_down_values(std::span<const float> activated);

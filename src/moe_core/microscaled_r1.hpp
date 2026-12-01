@@ -1694,9 +1694,9 @@ __device__ __forceinline__ unsigned union_take(unsigned (&mask)[Words], unsigned
     return count;
 }
 
-template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, unsigned kInputs, bool CanStageCuda = true,
-          unsigned Words>
-__device__ __forceinline__ void gate_up_union_expert(Args args, unsigned expert, unsigned (&mask)[Words]) {
+template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, unsigned kInputs, bool CanStageCuda,
+          class Assignments>
+__device__ __forceinline__ void project_grouped_gate_up(Args args, unsigned expert, Assignments assignments) {
     const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, GateColumns);
 #if defined(__HIPCC__)
     // Staged passes (union_stage_bytes; the launcher sized the dynamic LDS with the same rule): every wave of the CTA
@@ -1716,13 +1716,13 @@ __device__ __forceinline__ void gate_up_union_expert(Args args, unsigned expert,
     constexpr unsigned kOutputs = 2U * GateColumns;
     const cuda_body::UnionWeightTile<Format, GateColumns, kOutputs, CanStageCuda> tile{
         args.matrices[expert].gate_up, col, args.intermediate, live, args.hidden, lane,
-        union_assignment_count(mask) > kInputs, packed_tiles,
+        assignments.size() > kInputs, packed_tiles,
         static_cast<unsigned>(cuda_union_warp_words<Format>(args.hidden, kOutputs))};
 #endif
     const moe::SoftcappedSwiglu<activation::DeviceMath> swiglu{args.gate_cap, args.up_cap};
     for (;;) {
         unsigned taken[kInputs];
-        const unsigned count = union_take(mask, taken);
+        const unsigned count = assignments.take(taken);
         if (count == 0U) break;
         const float* inputs[kInputs];
 #pragma unroll
@@ -1788,6 +1788,21 @@ __device__ __forceinline__ void gate_up_union_expert(Args args, unsigned expert,
             }
         }
     }
+}
+
+template <unsigned Words>
+struct MaskAssignments {
+    unsigned (&mask)[Words];
+
+    __device__ unsigned size() const { return union_assignment_count(mask); }
+    template <unsigned Inputs>
+    __device__ unsigned take(unsigned (&taken)[Inputs]) { return union_take(mask, taken); }
+};
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, unsigned Inputs,
+          bool CanStageCuda = true, unsigned Words>
+__device__ __forceinline__ void gate_up_union_expert(Args args, unsigned expert, unsigned (&mask)[Words]) {
+    project_grouped_gate_up<Format, TopK, GateColumns, Inputs, CanStageCuda>(args, expert, MaskAssignments<Words>{mask});
 }
 
 // ROCm 7.2.4 (the CI image) cannot fully unroll some constant-trip loops of the union kernels after inlining and
@@ -1861,21 +1876,20 @@ void gate_up_verify_union(Args args, const verify_union::Plan* plan) {
         args, entry.expert, mask);
 }
 
-template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned DownColumns, unsigned Inputs,
-          bool CanStageCuda = true, unsigned Words>
-__device__ __forceinline__ void down_union_expert(Args args, const unsigned* route_ids, const float* route_weights,
-                                                 float (&terms)[MaxRows][DownColumns][TopK], unsigned expert,
-                                                 unsigned col, unsigned live, unsigned lane, unsigned (&mask)[Words]) {
+template <packed::MatrixFormat Format, unsigned DownColumns, unsigned Inputs, bool CanStageCuda,
+          class Assignments, class Store>
+__device__ __forceinline__ void project_grouped_down(Args args, unsigned expert, unsigned col, unsigned live,
+                                                    unsigned lane, Assignments assignments, Store store) {
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     extern __shared__ unsigned packed_tiles[];
     const cuda_body::UnionWeightTile<Format, DownColumns, DownColumns, CanStageCuda> tile{
         args.matrices[expert].down, col, 0U, live, args.intermediate, lane,
-        union_assignment_count(mask) > Inputs, packed_tiles,
+        assignments.size() > Inputs, packed_tiles,
         static_cast<unsigned>(cuda_union_warp_words<Format>(args.intermediate, DownColumns))};
 #endif
     for (;;) {
         unsigned taken[Inputs];
-        const unsigned count = union_take(mask, taken);
+        const unsigned count = assignments.take(taken);
         if (count == 0U) break;
         const std::uint16_t* inputs[Inputs];
 #pragma unroll
@@ -1893,18 +1907,30 @@ __device__ __forceinline__ void down_union_expert(Args args, const unsigned* rou
 #pragma unroll
             for (unsigned n = 0; n < Inputs; ++n) {
                 if (n >= count) break;
-                const unsigned row = taken[n] / TopK, slot = taken[n] % TopK;
-                const auto* ids = route_ids + row * TopK;
-                unsigned rank = 0;
-#pragma unroll
-                for (unsigned i = 0; i < TopK; ++i) rank += ids[i] < expert || (ids[i] == expert && i < slot);
-#pragma unroll
-                for (unsigned i = 0; i < DownColumns; ++i) {
-                    terms[row][i][rank] = combine::weighted_bf16<false>(route_weights[taken[n]], projected[n][i]);
-                }
+                store(taken[n], projected[n]);
             }
         }
     }
+}
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned DownColumns, unsigned Inputs,
+          bool CanStageCuda = true, unsigned Words>
+__device__ __forceinline__ void down_union_expert(Args args, const unsigned* route_ids, const float* route_weights,
+                                                 float (&terms)[MaxRows][DownColumns][TopK], unsigned expert,
+                                                 unsigned col, unsigned live, unsigned lane, unsigned (&mask)[Words]) {
+    project_grouped_down<Format, DownColumns, Inputs, CanStageCuda>(
+        args, expert, col, live, lane, MaskAssignments<Words>{mask},
+        [&](unsigned assignment, const float (&projected)[DownColumns]) {
+            const unsigned row = assignment / TopK, slot = assignment % TopK;
+            const auto* ids = route_ids + row * TopK;
+            unsigned rank = 0;
+#pragma unroll
+            for (unsigned i = 0; i < TopK; ++i) rank += ids[i] < expert || (ids[i] == expert && i < slot);
+#pragma unroll
+            for (unsigned i = 0; i < DownColumns; ++i) {
+                terms[row][i][rank] = combine::weighted_bf16<false>(route_weights[assignment], projected[i]);
+            }
+        });
 }
 
 template <unsigned TopK, unsigned MaxRows, unsigned DownColumns>

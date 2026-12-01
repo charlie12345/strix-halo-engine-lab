@@ -144,5 +144,10 @@ void validate(const Request& request, const Bindings& bindings);
 // bounds (c1_max_rows / c1_max_top_k). The union form is a trait of this family for that wide geometry, not a second
 // family. Convergence (open): one plan for both forms, and one window form once a receipt at the top-8 geometry says
 // which is faster.
-void validate_union(const Request& request, const Bindings& bindings, DeviceBytes plan);
+// The compact layout groups token and slot indices into bounded expert tiles.
+enum class UnionPlanLayout { row_mask, compact };
+
+[[nodiscard]] std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept;
+void validate_union(const Request& request, const Bindings& bindings, DeviceBytes plan,
+                    UnionPlanLayout layout = UnionPlanLayout::row_mask);
 }  // namespace strix::moe_q4k_a8

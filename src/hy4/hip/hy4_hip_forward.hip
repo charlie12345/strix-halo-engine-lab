@@ -1028,7 +1028,7 @@ struct Forward::Impl {
         // ":gptq": one layer's moments at a time (w is name-ordered, so a layer's tensors are contiguous); one inverse
         // factor per input, shared by the classes that read it, computed only on a cache miss. Cache: the coder is
         // deterministic, so a copy is stored content-addressed (FNV-1a 64 of the coder tag, the moments file bytes and
-        // the source Q8_0 bytes) in <calib dir>/q6p32/ and reused by later loads of the same inputs.
+        // the damping and the source Q8_0 bytes) in <calib dir>/q6p32/ and reused by later loads of the same inputs.
         namespace calib = strix::weight::calib;
         namespace gq = strix::weight::lowbit::gptq;
         struct Calib {
@@ -1081,7 +1081,7 @@ struct Forward::Impl {
                     moments.emplace(calib::MomentSet::read(path));
                     std::ifstream fin(path, std::ios::binary);
                     std::vector<char> chunk(1U << 20);
-                    moments_digest = fnv(0xcbf29ce484222325ULL, "q6p32-gptq-v1 damp 0.01", 23U);
+                    moments_digest = fnv(0xcbf29ce484222325ULL, "q6p32-gptq-v2", 13U);
                     while (fin.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) || fin.gcount() > 0)
                         moments_digest = fnv(moments_digest, chunk.data(), static_cast<std::size_t>(fin.gcount()));
                 }
@@ -1119,9 +1119,10 @@ struct Forward::Impl {
             Calib* cal = qs.gptq ? calibration(name, K) : nullptr;
             strix::q6p::RequantStats stats;
             if (cal) {
+                const double damp = strix::q6p::calibrated_damp(cal->in->rows, K);
                 char hex[17];
                 std::snprintf(hex, sizeof hex, "%016llx",
-                              static_cast<unsigned long long>(fnv(moments_digest, source.data(), source.size())));
+                              static_cast<unsigned long long>(fnv(fnv(moments_digest, &damp, sizeof damp), source.data(), source.size())));
                 const auto cached = std::filesystem::path(calib_dir) / "q6p32" / (name + "." + hex + ".bin");
                 std::error_code ec;
                 const auto size = std::filesystem::file_size(cached, ec);
@@ -1132,7 +1133,7 @@ struct Forward::Impl {
                     ++cache_hits;
                 } else {
                     if (cal->factor.empty()) {
-                        cal->factor = gq::inverse_factor(cal->in->h, K, 0.01, cal->dead, 16U);
+                        cal->factor = gq::inverse_factor(cal->in->h, K, damp, cal->dead, 16U);
                         cal->importance.resize(K);
                         for (std::uint32_t j = 0; j < K; ++j) cal->importance[j] = static_cast<float>(cal->in->diagonal(j));
                     }

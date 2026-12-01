@@ -30,6 +30,7 @@
 #include "f16_dense_tall.hpp"
 #include "iu4a4_rot.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>

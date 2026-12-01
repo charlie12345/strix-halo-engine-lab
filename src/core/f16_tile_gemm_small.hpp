@@ -22,6 +22,7 @@
 // the grouped expert tiles in moe_core/grouped_microscaled.hpp). Every operand and binding runs this one schedule.
 
 #include "core/f16_tile_gemm.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "core/lowbit_f16_staging.hpp"
 #include "strix/env_flags.hpp"
 

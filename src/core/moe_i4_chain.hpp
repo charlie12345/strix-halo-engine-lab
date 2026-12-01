@@ -4,6 +4,7 @@
 #include "tiled_core.hpp"
 #include "activation_quant.hpp"
 #include "linear_plan.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "moe_i4_arithmetic.hpp"
 #include "moe_i4_chain_plan.hpp"
 #include <cstdlib>

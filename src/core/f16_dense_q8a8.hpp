@@ -12,6 +12,7 @@
 // filling View; nothing here names a model.
 // Limits (callers check with supported()): in % 128 == 0, x_stride % 32 == 0, in <= x_stride.
 #include "f16_dense_tall.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "wmma_tiled_panel_hip.hpp"
 #include "../attn_core/wmma_types.hpp"  // the operand-image epilogue rounds with the attention cores' to_operand
 #include "../hip/weight/ggml_sources.hpp"

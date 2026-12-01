@@ -10,6 +10,7 @@
 // block at the last unit as before. Output y[r * outputs + o] (row-major, `outputs` floats per row); a non-finite stored
 // value sets *failure |= 1.
 #include "f16_dense_tall.hpp"
+#include "strix/hip/legacy_launch.hpp"
 
 namespace strix::core::f16_dense_tall::hilo {
 

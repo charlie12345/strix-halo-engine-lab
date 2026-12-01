@@ -40,6 +40,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_ext.h>
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
 #include "core/gemv_rows.hpp"

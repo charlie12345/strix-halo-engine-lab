@@ -5,6 +5,7 @@
 //    B: b_i = column g, k 8 t + 32 i + j; scale of A row m from lane 4 (m % 8) + m / 8, of B column n from lane 4 n; byte b of
 //    a scale word = inputs 16 b ..), give every live (row, output) exactly once, equal (double, same k order) to the scalar
 //    product of the canonical operands; padding rows are zero and never stored.
+#include "moe_core/grouped_dispatch.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/core/dense_prefill.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
@@ -87,12 +88,57 @@ void admission() {
     check(!gw::fits(args), "max_tile_rows above the plan tile refused");
 }
 
+struct DecodeBanks {
+    static constexpr unsigned hidden = 256U, intermediate = 128U, experts = 1U;
+    static constexpr unsigned top_k = 1U, layers = 3U, max_rows = 128U;
+    static constexpr auto format(unsigned layer) {
+        return layer == 0U ? packed::MatrixFormat::nvfp4 : packed::MatrixFormat::mxfp8;
+    }
+};
+
+void decode_binding() {
+    namespace dispatch = strix::moe_core::grouped_dispatch;
+    namespace lp = strix::lowprec;
+    using A = gw::Activations;
+    alignas(16) const std::uint8_t code[16]{}, scale[16]{};
+    const dispatch::ExpertWeights weights{
+        {code, scale, 256U, 256U, 1.F, packed::RowOrder::contiguous},
+        {code, scale, 256U, 128U, 1.F, packed::RowOrder::contiguous}};
+    auto rejected = weights;
+    rejected.down.block_scales = scale + 1U;
+    const auto bank = [&](unsigned layer) {
+        return std::span<const dispatch::ExpertWeights>(layer == 1U ? &rejected : &weights, 1U);
+    };
+    const auto format = [](unsigned layer) {
+        return layer == 2U ? packed::MatrixFormat::affine4 : DecodeBanks::format(layer);
+    };
+    const auto caps = lp::block_scaled_decode_capability(lp::capabilities(lp::Device::sm_120));
+    const auto nvfp4 = dispatch::bind_block_scaled_decode<DecodeBanks>(caps, 1U, bank, format);
+    check(nvfp4.operands == std::array{A::nvfp4, A::bf16, A::bf16} && nvfp4.nvfp4_layers == 1U &&
+              nvfp4.mxfp8_layers == 0U && nvfp4.workspace_bytes != 0U,
+          "one-row decode binds matching banks and rejects misaligned or substituted storage");
+    const auto aligned_bank = [&](unsigned) { return std::span(&weights, 1U); };
+    const auto both = dispatch::bind_block_scaled_decode<DecodeBanks>(caps, 64U, aligned_bank, format);
+    check(both.operands == std::array{A::nvfp4, A::mxfp8, A::bf16} && both.mxfp8_layers == 1U &&
+              both.workspace_bytes >= gw::mxfp8_image_bytes(64U, 64U, DecodeBanks::hidden, DecodeBanks::intermediate),
+          "wide decode shares a workspace sized for both native images");
+    const auto unavailable = dispatch::bind_block_scaled_decode<DecodeBanks>({}, 64U, aligned_bank, format);
+    check(unavailable.workspace_bytes == 0U && unavailable.operands == std::array{A::bf16, A::bf16, A::bf16},
+          "an unavailable device leaves the incumbent projection selected");
+}
+
 struct Case {
     unsigned outputs, inputs, rows, first;
     packed::RowOrder order;
 };
 
+template <unsigned Rows = lay::kRows>
 void simulate(const Case& c, std::mt19937& rng) {
+    using Layout = lay::TileLayout<lay::kOutputs, Rows>;
+    constexpr unsigned threads = Layout::threads;
+    constexpr unsigned fragments = Layout::row_fragments;
+    constexpr unsigned stage_rows = lay::kOutputs + Rows;
+    constexpr unsigned stage_bytes = (lay::kOutputs + Rows) * lay::kRowBytes;
     const unsigned out_total = c.outputs, k_total = c.inputs, image_rows = c.first + c.rows + 3U;
     std::vector<std::uint8_t> w_codes(std::size_t{out_total} * k_total / 2U), w_scales(std::size_t{out_total} * k_total / 16U);
     std::vector<std::uint8_t> x_codes(std::size_t{image_rows} * k_total / 2U), x_scales(std::size_t{image_rows} * k_total / 16U);
@@ -103,19 +149,19 @@ void simulate(const Case& c, std::mt19937& rng) {
     for (auto& b : x_scales) b = static_cast<std::uint8_t>(scale(rng));
     const unsigned w_code_row = k_total / 2U, w_scale_row = k_total / 16U;
     std::vector<int> seen(std::size_t{c.rows} * out_total, 0);
-    const unsigned rows = c.rows < lay::kRows ? c.rows : lay::kRows, rows8 = lay::scale_copy_rows(rows),
+    const unsigned rows = std::min(c.rows, Rows), rows8 = lay::scale_copy_rows(rows),
                    rows16 = lay::code_copy_rows(rows);
-    constexpr unsigned kAcc = 4U * 4U * 4U;  // acc[mt][nt][z] per lane
+    constexpr unsigned kAcc = 4U * fragments * 4U;  // acc[mt][nt][z] per lane
     for (unsigned block = 0; block < out_total / lay::kOutputs; ++block) {
         const unsigned first_output = block * lay::kOutputs;
-        std::vector<double> acc(std::size_t{8} * 32U * kAcc, 0.0);  // [warp][lane][mt nt z]
+        std::vector<double> acc(std::size_t{threads} * kAcc, 0.0);  // [warp][lane][mt nt z]
         std::vector<int> touched(acc.size(), 0);
-        std::vector<std::uint8_t> smem(lay::kStageBytes, 0xA5);  // one stage slot; bytes never copied are flagged when read
-        std::vector<std::uint8_t> written(lay::kStageBytes, 0);
+        std::vector<std::uint8_t> smem(stage_bytes, 0xA5);  // one stage slot; bytes never copied are flagged when read
+        std::vector<std::uint8_t> written(stage_bytes, 0);
         for (unsigned stage = 0; stage < k_total / lay::kStageInputs; ++stage) {
-            for (unsigned thread = 0; thread < lay::kThreads; ++thread) {
-                for (unsigned j = 0; j < lay::kCodeChunksPerThread; ++j) {
-                    const auto ch = lay::code_chunk(thread, j);
+            for (unsigned thread = 0; thread < threads; ++thread) {
+                for (unsigned j = 0; j < 4U * stage_rows / threads; ++j) {
+                    const auto ch = lay::code_chunk<lay::kOutputs, Rows>(thread, j);
                     if (ch.activation && ch.row >= rows16) continue;  // not issued: never read
                     const std::size_t off = lay::stage_offset(ch.activation, ch.row, 16U * ch.part);
                     std::uint8_t* dst = slot(smem, off, 16);
@@ -130,20 +176,21 @@ void simulate(const Case& c, std::mt19937& rng) {
                         std::memcpy(dst, w_codes.data() + row * w_code_row + lay::kCodeBytes * stage + 16U * ch.part, 16);
                     }
                 }
-                if (!lay::has_scale_chunk(thread)) continue;
-                const auto ch = lay::scale_chunk(thread);
-                if (ch.activation && ch.row >= rows8) continue;
-                const std::size_t off = lay::stage_offset(ch.activation, ch.row, lay::kScaleOffset);
-                std::uint8_t* dst = slot(smem, off, 8);
-                std::memset(written.data() + off, 1, 8);
-                if (ch.activation) {
-                    if (ch.row < rows)
-                        std::memcpy(dst, x_scales.data() + (c.first + ch.row) * std::size_t{w_scale_row} +
-                                             lay::kScaleBytes * stage, 8);
-                    else std::memset(dst, 0, 8);
-                } else {
-                    const auto row = packed::physical_row(c.order, out_total, first_output + ch.row);
-                    std::memcpy(dst, w_scales.data() + row * w_scale_row + lay::kScaleBytes * stage, 8);
+                for (unsigned j = 0; thread + j * threads < stage_rows; ++j) {
+                    const auto ch = lay::scale_chunk<lay::kOutputs, Rows>(thread, j);
+                    if (ch.activation && ch.row >= rows8) continue;
+                    const std::size_t off = lay::stage_offset(ch.activation, ch.row, lay::kScaleOffset);
+                    std::uint8_t* dst = slot(smem, off, 8);
+                    std::memset(written.data() + off, 1, 8);
+                    if (ch.activation) {
+                        if (ch.row < rows)
+                            std::memcpy(dst, x_scales.data() + (c.first + ch.row) * std::size_t{w_scale_row} +
+                                                 lay::kScaleBytes * stage, 8);
+                        else std::memset(dst, 0, 8);
+                    } else {
+                        const auto row = packed::physical_row(c.order, out_total, first_output + ch.row);
+                        std::memcpy(dst, w_scales.data() + row * w_scale_row + lay::kScaleBytes * stage, 8);
+                    }
                 }
             }
             bool stale = false;
@@ -162,29 +209,29 @@ void simulate(const Case& c, std::mt19937& rng) {
                         r[l][j] = word(row_addr + 4U * (l % 4U));
                     }
             };
-            for (unsigned warp = 0; warp < 8U; ++warp) {
-                const unsigned live = lay::live_blocks(warp, rows);
+            for (unsigned warp = 0; warp < threads / 32U; ++warp) {
+                const unsigned live = lay::live_blocks<lay::kOutputs, Rows>(warp, rows);
                 if (live == 0U) continue;
                 for (unsigned kb = 0; kb < 2U; ++kb) {
-                    std::uint32_t a[4][32][4], b[2][32][4], sa[32][4], sb[32][4];
+                    std::uint32_t a[4][32][4], b[fragments / 2U][32][4], sa[32][4], sb[32][fragments];
                     for (unsigned mt = 0; mt < 4U; ++mt) {
                         unsigned addr[32];
                         for (unsigned l = 0; l < 32U; ++l)
                             addr[l] = lay::stage_offset(false, lay::ldsm_a_row(warp, mt, l), lay::ldsm_a_byte(kb, l));
                         ldsm(addr, a[mt]);
                     }
-                    for (unsigned p = 0; p < 2U; ++p) {
+                    for (unsigned p = 0; p < fragments / 2U; ++p) {
                         if (2U * p >= live) continue;
                         unsigned addr[32];
                         for (unsigned l = 0; l < 32U; ++l)
-                            addr[l] = lay::stage_offset(true, lay::ldsm_b_row(warp, p, l), lay::ldsm_b_byte(kb, l));
+                            addr[l] = lay::stage_offset(true, lay::ldsm_b_row<lay::kOutputs, Rows>(warp, p, l), lay::ldsm_b_byte(kb, l));
                         ldsm(addr, b[p]);
                     }
                     for (unsigned l = 0; l < 32U; ++l) {
                         for (unsigned mt = 0; mt < 4U; ++mt)
                             sa[l][mt] = word(lay::stage_offset(false, lay::a_scale_row(warp, mt, l), lay::scale_byte(kb)));
                         for (unsigned nt = 0; nt < live; ++nt)
-                            sb[l][nt] = word(lay::stage_offset(true, lay::b_scale_row(warp, nt, l), lay::scale_byte(kb)));
+                            sb[l][nt] = word(lay::stage_offset(true, lay::b_scale_row<lay::kOutputs, Rows>(warp, nt, l), lay::scale_byte(kb)));
                     }
                     // ISA semantics of one m16n8k64 per (mt, nt < live): element maps of the fragments.
                     for (unsigned mt = 0; mt < 4U; ++mt) {
@@ -208,7 +255,7 @@ void simulate(const Case& c, std::mt19937& rng) {
                             }
                             for (unsigned lane = 0; lane < 32U; ++lane)
                                 for (unsigned z = 0; z < 4U; ++z) {
-                                    const std::size_t i = (std::size_t{warp} * 32U + lane) * kAcc + (mt * 4U + nt) * 4U + z;
+                                    const std::size_t i = (std::size_t{warp} * 32U + lane) * kAcc + (mt * fragments + nt) * 4U + z;
                                     acc[i] += d[lane / 4U + 8U * (z >> 1U)][2U * (lane % 4U) + (z & 1U)];
                                     ++touched[i];
                                 }
@@ -219,14 +266,14 @@ void simulate(const Case& c, std::mt19937& rng) {
             if (stale) check(false, "every fragment / scale word read was copied (or zero-filled) in a stage");
         }
         // Epilogue map vs the scalar product of the canonical operands (same k order: 64-blocks ascending, k ascending).
-        for (unsigned warp = 0; warp < 8U; ++warp) {
+        for (unsigned warp = 0; warp < threads / 32U; ++warp) {
             for (unsigned lane = 0; lane < 32U; ++lane) {
                 for (unsigned mt = 0; mt < 4U; ++mt) {
-                    for (unsigned nt = 0; nt < 4U; ++nt) {
+                    for (unsigned nt = 0; nt < fragments; ++nt) {
                         for (unsigned z = 0; z < 4U; ++z) {
-                            const unsigned row = lay::acc_row(warp, nt, lane, z);
+                            const unsigned row = lay::acc_row<lay::kOutputs, Rows>(warp, nt, lane, z);
                             const unsigned o = first_output + lay::acc_output(warp, mt, lane, z);
-                            const std::size_t i = (std::size_t{warp} * 32U + lane) * kAcc + (mt * 4U + nt) * 4U + z;
+                            const std::size_t i = (std::size_t{warp} * 32U + lane) * kAcc + (mt * fragments + nt) * 4U + z;
                             const double got = acc[i];
                             if (row >= rows) {
                                 if (got != 0.0) check(false, "padding row accumulates zero");
@@ -446,6 +493,7 @@ int main() {
     mxfp8_vectors();
     mxfp8_layout_round_trip();
     admission();
+    decode_binding();
     using strix::moe_core::grouped_mxfp8::activation_exponent;
     check(activation_exponent(0.0F) == -126 && activation_exponent(448.0F) == 0 &&
           activation_exponent(449.0F) == 1 && activation_exponent(224.0F) == -1, "MXFP8 activation scale boundaries");
@@ -463,10 +511,17 @@ int main() {
                           {128, 256, 8, 4, packed::RowOrder::contiguous},
                           {256, 128, 17, 6, packed::RowOrder::interleaved_halves}};
     for (const auto& c : cases) simulate(c, rng);
+    for (unsigned rows : {1U, 8U, 9U, 16U})
+        simulate<16U>({128U, 256U, rows, 5U, packed::RowOrder::interleaved_halves}, rng);
+    simulate<64U>({128U, 128U, 64U, 5U, packed::RowOrder::interleaved_halves}, rng);
+    check(gw::decode_tile_rows(0U) == 128U && gw::decode_tile_rows(1U) == 16U &&
+          gw::decode_tile_rows(16U) == 16U && gw::decode_tile_rows(17U) == 64U &&
+          gw::decode_tile_rows(64U) == 64U && gw::decode_tile_rows(65U) == 128U,
+          "decode tile geometry and unknown bound");
     if (failures != 0) {
         std::printf("grouped_w4a4_host_test: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("grouped_w4a4_host_test: PASS (admission + fragment simulation, %zu cases)\n", std::size(cases));
+    std::printf("grouped_w4a4_host_test: PASS (admission + fragment simulation, %zu cases)\n", std::size(cases) + 5U);
     return 0;
 }

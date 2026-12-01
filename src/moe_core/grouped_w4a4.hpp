@@ -34,8 +34,8 @@ inline constexpr unsigned kTileOutputs = 128U;
 inline constexpr unsigned kInputBlock = 128U;   // inputs per pipeline stage (two 64-input MMA blocks)
 inline constexpr unsigned kGroup = 16U;
 
-// Scheduling only. Stage zero selects the incumbent depth for the number
-// of activation terms. K panels and the reduction order are fixed.
+// Scheduling only. Stage zero resolves the depth from the tile geometry
+// and activation terms. K panels and the reduction order are fixed.
 struct Tile {
     unsigned rows = kTileRows;
     unsigned outputs = kTileOutputs;
@@ -45,9 +45,18 @@ struct Tile {
 };
 
 constexpr bool valid_tile(Tile tile) {
+    if (tile.rows == 16U)
+        return tile.outputs == kTileOutputs && (tile.stages == 0U || tile.stages == 2U);
     return (tile.rows == 64U || tile.rows == kTileRows) &&
            (tile.outputs == 64U || tile.outputs == kTileOutputs) &&
            (tile.stages == 0U || (tile.stages >= 2U && tile.stages <= 4U));
+}
+
+// The device plan supplies a conservative maximum. A short tile avoids
+// staging inactive rows, while a large tile reads its expert panel once.
+constexpr unsigned decode_tile_rows(unsigned max_tile_rows) {
+    if (max_tile_rows == 0U || max_tile_rows > 64U) return kTileRows;
+    return max_tile_rows <= 16U ? 16U : 64U;
 }
 
 // Activation operand class of a grouped projection pair (backend-neutral trait; bf16 = grouped_microscaled, the default).
@@ -226,6 +235,7 @@ struct Args {
     Tile tile{};
     // Optional W8A8 gate-up epilogue. The output row uses assignment order.
     Image activated{};
+    bool adaptive_decode_rows = false;
 };
 
 // Quantiser launch: dst row a = quantise(source row (index ? index[a] : a)), rows x width.
@@ -266,7 +276,8 @@ inline bool fits(const Args& args) {
 
 inline bool fits_mxfp8(const Args& args) {
     const auto& tiles = args.tiles;
-    if (!grouped_microscaled::fits_args(tiles, kInputBlock, kTileOutputs) || !args.row_base ||
+    if (!valid_tile(args.tile) || args.tile.outputs != kTileOutputs || args.tile.stages != 0U ||
+        !grouped_microscaled::fits_args(tiles, kInputBlock, kTileOutputs) || !args.row_base ||
         tiles.max_tile_rows > kMaxTileRows || args.terms != 1U || !fits_mxfp8_image(args.input, tiles.inputs))
         return false;
     if (!args.activated.codes) return !args.activated.scales;

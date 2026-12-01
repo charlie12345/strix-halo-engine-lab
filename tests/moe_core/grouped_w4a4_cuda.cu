@@ -159,10 +159,11 @@ struct Expert {
 
 void check_tiles(gw::Args args, float* output, const std::vector<float>& incumbent, std::vector<float>& result) {
     const auto bytes = incumbent.size() * sizeof(float);
-    for (unsigned rows : {64U, 128U}) {
+    for (unsigned rows : {16U, 64U, 128U}) {
         for (unsigned outputs : {64U, 128U}) {
             for (unsigned stages : {2U, 3U, 4U}) {
                 args.tile = {rows, outputs, stages};
+                if (!gw::valid_tile(args.tile)) continue;
                 CK(cudaMemset(output, 0xff, bytes));
                 CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr));
                 CK(cudaMemcpy(result.data(), output, bytes, cudaMemcpyDeviceToHost));
@@ -709,12 +710,13 @@ void ragged_bench() {
         const auto sweep = [&](gw::Args args, float quant_ms) {
             namespace layout = strix::cuda::core::grouped_w4a4::sm120;
             const auto histogram = view::row_histogram(count);
-            for (unsigned rows : {64U, 128U}) {
+            for (unsigned rows : {16U, 64U, 128U}) {
                 for (unsigned outputs : {64U, 128U}) {
                     for (unsigned stages : {2U, 3U, 4U}) {
                         const auto smem = layout::tile_smem_bytes(outputs, rows, stages, args.terms);
                         if (smem > layout::kMaxSharedBytes || kOut % outputs != 0U) continue;
                         args.tile = {rows, outputs, stages};
+                        if (!gw::valid_tile(args.tile)) continue;
                         const auto ms = median_ms([&] { CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr)); });
                         std::printf("candidate %s terms %u K %u M %u N %u stages %u shared %u panels64 %llu panels128 %llu "
                                     "pack %.3f ms GEMM %.3f ms\n", pj.name, args.terms, K, rows, outputs, stages, smem,
@@ -853,11 +855,11 @@ struct SmokeMath {
     __host__ __device__ static float tanh(float x) { return ::tanhf(x); }
 };
 
-void mxfp8_smoke() {
+void mxfp8_smoke(unsigned rows) {
     namespace cuda_gw = strix::cuda::core::grouped_w4a4;
     namespace mx = strix::core::mxfp8_quant;
     namespace sf = strix::weight::scalar_float;
-    constexpr unsigned hidden = 256U, inner = 128U, tokens = 5U, rows = 17U, first = 2U;
+    constexpr unsigned hidden = 256U, inner = 128U, tokens = 5U, first = 2U;
     constexpr float cap = 4.F;
 
     std::vector<float> input(tokens * hidden);
@@ -894,6 +896,7 @@ void mxfp8_smoke() {
     std::uint8_t* images{};
     CK(cudaMalloc(&bf16, (first + rows) * hidden * sizeof(std::uint16_t)));
     CK(cudaMalloc(&results, (first + rows) * hidden * sizeof(float)));
+    CK(cudaMemset(results, 0xff, (first + rows) * hidden * sizeof(float)));
     const auto bytes = gw::mxfp8_image_bytes(tokens, first + rows, hidden, inner);
     const auto inputs_bytes = gw::mxfp8_layout(tokens, hidden).bytes;
     CK(cudaMalloc(&images, bytes));
@@ -922,6 +925,23 @@ void mxfp8_smoke() {
     CK(cudaMemcpy(image_bytes.data(), images, bytes, cudaMemcpyDeviceToHost));
     std::vector<float> result((first + rows) * hidden);
     CK(cudaMemcpy(result.data(), results, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<std::uint8_t> alternate_image(bytes);
+    std::vector<float> alternate_result(result.size());
+    for (unsigned block_rows : {16U, 64U}) {
+        auto alternate_fused = fused;
+        auto alternate_down = project_down;
+        alternate_fused.tile.rows = alternate_down.tile.rows = block_rows;
+        CK(cudaMemset(images, 0xa5, bytes));
+        CK(cudaMemset(results + first * hidden, 0xff, rows * hidden * sizeof(float)));
+        CK(cuda_gw::quantize_mxfp8({d_input, hidden, nullptr, tokens, hidden, token_image}, nullptr));
+        CK(cuda_gw::launch_mxfp8_image(alternate_fused, nullptr));
+        CK(cuda_gw::launch_mxfp8_image(alternate_down, nullptr));
+        CK(cudaMemcpy(alternate_image.data(), images, bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(alternate_result.data(), results, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(alternate_image == image_bytes, "MXFP8 tile schedule preserves activation image bytes");
+        check(std::memcmp(result.data(), alternate_result.data(), result.size() * sizeof(float)) == 0,
+              "MXFP8 tile schedule preserves projection bits and prefix sentinel");
+    }
     const auto host_token = gw::make_mxfp8_image(image_bytes.data(), tokens, hidden);
     const auto host_down = gw::make_mxfp8_image(image_bytes.data() + inputs_bytes, first + rows, inner);
     for (unsigned r = 0; r < tokens; ++r)
@@ -964,8 +984,9 @@ void mxfp8_smoke() {
     check(host_down.codes[0] == 0xa5U && host_down.scales[first * host_down.scale_row - 1U] == 0xa5U,
           "MXFP8 epilogue keeps prefix rows intact");
     if (failures == 0) {
-        std::puts("SMOKE MXFP8 PASS token bytes, fused gate/up bytes, down projection");
-        std::printf("SMOKE MXFP8 no-model visit %.4f ms\n", static_cast<double>(median_ms(visit)));
+        std::printf("SMOKE MXFP8 PASS rows=%u token bytes, fused gate/up bytes, down projection\n", rows);
+        if (rows == 17U)
+            std::printf("SMOKE MXFP8 no-model visit %.4f ms\n", static_cast<double>(median_ms(visit)));
     }
     for (void* p : {static_cast<void*>(d_input), static_cast<void*>(d_index), static_cast<void*>(d_gate_codes),
                     static_cast<void*>(d_gate_scales), static_cast<void*>(d_down_codes), static_cast<void*>(d_down_scales),
@@ -977,7 +998,8 @@ void mxfp8_smoke() {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--mxfp8") == 0) {
-        mxfp8_smoke();
+        mxfp8_smoke(17U);
+        mxfp8_smoke(73U);
         return failures == 0 ? 0 : 1;
     }
     std::mt19937 rng(20261122U);

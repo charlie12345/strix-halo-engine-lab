@@ -166,7 +166,7 @@ __device__ __forceinline__ void store_mxfp8_activation(const contract::Args& a, 
 // (one FP32 chain per accumulator: block 0 q1, block 0 q2, block 1 q1, ...); same epilogue.
 template <unsigned Terms = 1U, unsigned Outputs = kOutputs, unsigned Rows = kRows,
           unsigned Stages = stage_count(Terms), bool MxFp8 = false, bool Activate = false>
-__global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Args a, bool overlap) {
+__global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) projection(const contract::Args a, bool overlap) {
     ::strix::cuda_core::resident_tail::enter_if(overlap);
     static_assert(Terms == 1U || Terms == 2U, "one or two terms");
     static_assert(!MxFp8 || Terms == 1U);
@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
     bool code_ok[kCodeChunksT], code_issue[kCodeChunksT];
 #pragma unroll
     for (unsigned j = 0; j < kCodeChunksT; ++j) {
-        const Chunk c = code_chunk<Outputs>(thread, j);
+        const Chunk c = code_chunk<Outputs, Rows>(thread, j);
         if (c.activation) {
             const unsigned r = c.row % Rows, term = c.row / Rows;
             code_ok[j] = r < rows;
@@ -231,7 +231,7 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
     for (unsigned j = 0; j < kScaleChunksT; ++j) {
         scale_ok[j] = scale_issue[j] = thread + Layout::threads * j < kStageRows;
         if (!scale_issue[j]) continue;
-        const Chunk sc = scale_chunk<Outputs>(thread, j);
+        const Chunk sc = scale_chunk<Outputs, Rows>(thread, j);
         if (sc.activation) {
             const unsigned r = sc.row % Rows, term = sc.row / Rows;
             scale_ok[j] = scale_ok[j] && r < rows;

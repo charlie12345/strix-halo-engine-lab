@@ -110,9 +110,11 @@ cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
         const unsigned slices = ::strix::moe_core::grouped_microscaled::tile_row_slices(
             args.tiles.max_tile_rows, contract::kMaxTileRows, Rows);
         const dim3 grid(args.tiles.outputs / Outputs, slices, args.tiles.count);
-        const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        if (attr != cudaSuccess) return attr;
+        if (smem > sm120::kDefaultSharedBytes || !args.adaptive_decode_rows) {
+            const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+            if (attr != cudaSuccess) return attr;
+        }
         return step::launch_step(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
                                  grid, Layout::threads, smem, stream, args);
     }
@@ -133,8 +135,22 @@ cudaError_t launch_tile(const contract::Args& args, cudaStream_t stream) {
     if (args.tile.outputs == 64U)
         return args.tile.rows == 64U ? launch_stages<Terms, 64U, 64U>(args, stream)
                                      : launch_stages<Terms, 64U, 128U>(args, stream);
+    if (args.tile.rows == 16U) return launch_projection<Terms, 128U, 16U, 2U>(args, stream);
     return args.tile.rows == 64U ? launch_stages<Terms, 128U, 64U>(args, stream)
                                  : launch_stages<Terms, 128U, 128U>(args, stream);
+}
+bool adaptive_decode_rows(const contract::Args& args) {
+    static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_ADAPTIVE_ROWS");
+    return args.adaptive_decode_rows && enabled;
+}
+
+template <bool Activate>
+cudaError_t launch_mxfp8_tile(const contract::Args& args, cudaStream_t stream) {
+    return args.tile.rows == 16U
+        ? launch_projection<1U, sm120::kOutputs, 16U, 2U, true, Activate>(args, stream)
+        : args.tile.rows == 64U
+            ? launch_projection<1U, sm120::kOutputs, 64U, 3U, true, Activate>(args, stream)
+            : launch_projection<1U, sm120::kOutputs, sm120::kRows, sm120::kStages, true, Activate>(args, stream);
 }
 }  // namespace
 
@@ -153,7 +169,11 @@ cudaError_t launch(const contract::Args& args, cudaStream_t stream) {
     };
     auto selected = args;
     static const bool rows64 = ::strix::env_flag_default_off("STRIX_CUDA_MOE_NVFP4_ROWS64");
-    if (rows64 && args.tile == contract::Tile{} &&
+    if (adaptive_decode_rows(args) && args.tile == contract::Tile{}) {
+        selected.tile.rows = contract::decode_tile_rows(args.tiles.max_tile_rows);
+        if (selected.tile.rows == 16U) selected.tile.stages = 2U;
+        if (selected.tile.rows == 64U) selected.tile.stages = 3U;
+    } else if (rows64 && !args.adaptive_decode_rows && args.tile == contract::Tile{} &&
         ((args.tiles.max_tile_rows != 0U && args.tiles.max_tile_rows <= 64U) ||
          (args.tiles.mean_tile_rows != 0U && args.tiles.mean_tile_rows <= 64U)))
         selected.tile.rows = 64U;
@@ -186,9 +206,11 @@ cudaError_t quantize_mxfp8(const contract::QuantizeArgs<float>& args, cudaStream
 cudaError_t launch_mxfp8_image(const contract::Args& args, cudaStream_t stream) {
     if (!contract::fits_mxfp8(args)) return cudaErrorInvalidValue;
     if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
-    if (args.activated.codes)
-        return launch_projection<1U, sm120::kOutputs, sm120::kRows, sm120::kStages, true, true>(args, stream);
-    return launch_projection<1U, sm120::kOutputs, sm120::kRows, sm120::kStages, true>(args, stream);
+    auto selected = args;
+    if (adaptive_decode_rows(args) && args.tile == contract::Tile{})
+        selected.tile.rows = contract::decode_tile_rows(args.tiles.max_tile_rows);
+    return args.activated.codes ? launch_mxfp8_tile<true>(selected, stream)
+                                : launch_mxfp8_tile<false>(selected, stream);
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4

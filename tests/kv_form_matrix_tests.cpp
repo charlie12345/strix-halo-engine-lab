@@ -275,16 +275,7 @@ void exact_unchanged() {
     // Tier defaults through the table: Qwen 27B HIP FAST int8 / TURBO int4 (gate receipts), others native.
     const auto q27 = [](strix::profile::Name t) { return kf::resolve(kf::Engine::qwen27, kf::Backend::hip, t, kvp::Request{}).precision; };
     check(q27(strix::profile::Name::fast) == kvp::Precision::int8, "qwen27 hip fast default int8");
-    check(q27(strix::profile::Name::turbo) == kvp::Precision::bf16, "qwen27 hip turbo default is native BF16");
-    namespace q27hip = strix::qwen35::hip_profile;
-    const auto automatic = q27hip::resolve_decode_kv(strix::profile::Name::turbo, {});
-    q27hip::KvFlags flags;
-    kvp::set(flags.kv, "int4");
-    const auto explicit_shadow = q27hip::resolve_decode_kv(strix::profile::Name::turbo, flags);
-    check(automatic.split && !automatic.shadow() && automatic.kv.source == kvp::Source::native &&
-          automatic.kv.precision == q27(strix::profile::Name::turbo), "Qwen decode/spec and the shared table use native TURBO");
-    check(explicit_shadow.split && explicit_shadow.kv4 && explicit_shadow.kv.source == kvp::Source::explicit_option,
-          "Qwen TURBO retains the explicit Int4G16 read path");
+    check(q27(strix::profile::Name::turbo) == kvp::Precision::int4, "qwen27 hip turbo default int4");
     check(kf::resolve(kf::Engine::hy4, kf::Backend::hip, strix::profile::Name::turbo, kvp::Request{}).precision == kvp::Precision::bf16,
           "hy4 turbo keeps native (no receipt)");
 }

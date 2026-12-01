@@ -307,8 +307,12 @@ Plan resolve(std::span<const Lever> levers, const Query& query) {
         Slot slot;
         slot.lever = &lever;
         if (lever.cls == Class::kv) {
-            slot.state = State::refused;
-            slot.reason = "KV precision is resolved by the engine; use --kv to override";
+            // KV precision is the preset's toggle: reported, never switched.
+            if (contains(lever.default_tiers, tier_word(query.tier))) slot.state = State::def;
+            else {
+                slot.state = State::refused;
+                slot.reason = "KV precision is a separate toggle, off in " + std::string(tier_word(query.tier));
+            }
         } else if (lever.cls == Class::unclassified) {
             slot.state = State::refused;
             slot.reason = "unclassified" + (lever.reason.empty() ? std::string{} : ": " + lever.reason);

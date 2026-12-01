@@ -298,7 +298,8 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
                         "DeepSeek implicit preset is the FAST product default");
             }
             require(exact.kv != "fp8" && fast.kv != "fp8", "FP8 KV shadow is TURBO only");
-            require(turbo.kv != "fp8", "TURBO does not force FP8 ahead of engine admission");
+            require((turbo.kv == "fp8") == (entry.family == "qwen35" && std::string_view(backend) == "cuda"),
+                    "only the CUDA dense route has an FP8 KV shadow");
             require(fast.config.find("weights")->find("role")->is_object() && fast.config.find("drafter"),
                     "host configuration reports weight roles and drafter");
         }
@@ -360,7 +361,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     auto command = resolve(req, entries, matrix, probes, "bin", exists, &dense);
     require(command.executable.stem() == "strix-cuda-qwen35-decode", "launches the qualified backend route");
     require(command.args == std::vector<std::string>{"--model", "model.gguf", "--n-gen", "32", "--profile",
-        "fast", "--print-effective-config"}, "the CUDA preset leaves KV admission to the engine");
+        "fast", "--kv", "fp8", "--print-effective-config"}, "TURBO and native config arguments");
     {
         // --device-count / --placement are resolver inputs: the engine arguments do not change, and the effective config
         // is the shared resolver's for the same query (strix-serve builds the same query from the same options).

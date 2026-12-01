@@ -70,6 +70,7 @@ NATIVE_HEADERS = {
     "src/attn_core/index_score_band.hpp",
     "src/attn_core/index_score_wmma.hpp",
     "src/attn_core/kv_publication_device.hpp",  # HIP / CUDA staged FP32 KV publication kernels.
+    "src/attn_core/kv_pack_head.hpp",  # CUDA / HIP packed KV head codec bodies (paged and linear appends).
     "src/attn_core/kv_q_read.hpp",  # HIP body of the quantised KV read.
     "src/attn_core/paged_prepared_kv.hpp",  # CUDA / HIP paged KV append kernels and their launch.
     "src/attn_core/q4_kv_prelude_device.hpp",  # CUDA / HIP fused Q4_0 prelude.
@@ -123,6 +124,7 @@ NATIVE_HEADERS = {
     "src/core/iu4a4_dense.hpp",
     "src/core/iu4a4_projections.hpp",
     "src/core/loop_adapter_device.hpp",  # HIP / CUDA device bodies of the loop adapter.
+    "src/core/lowprec_resident_projection.hpp",  # CUDA / HIP resident INT8 / E4M3 / groupwise projection launch glue.
     "src/core/lowbit_f16_staging.hpp",  # HIP FP16 staging and packed-code operands.
     "src/core/moe_i4_chain.hpp",
     "src/core/null_ulp.hpp",  # host / device one-ulp null; its HIP launch is the device half.

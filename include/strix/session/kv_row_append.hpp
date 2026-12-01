@@ -265,7 +265,7 @@ struct VisitKvRows {
     std::uint16_t* host_values{};
     unsigned device_slots{};
     attn::kv_grouped_rows::Pages pages{};
-    attn::kv_grouped_rows::Pages host_pages{};  // only used when this visit has a host tail
+    attn::kv_grouped_rows::Pages host_pages{};  // host mirror of the paged visit's directory
 };
 
 template <class Plan>
@@ -1023,16 +1023,20 @@ public:
             group.allocations.clear();
             group.mapped = 0U;
         }
+        mapped_through_page_ = 0U;
         // Every used entry is republished before any read of the new slot.
     }
 
     void ensure(unsigned end) {
         if (end == 0U) return;
+        constexpr auto page_rows = attn::kv_grouped_rows::page_rows;
+        const unsigned needed = 1U + (end - 1U) / page_rows;
+        if (needed <= mapped_through_page_) return;
         const auto layout = plan_.page_groups();
         for (std::size_t i = 0; i < layout.size(); ++i) {
             const auto group = layout[i];
             auto& state = groups_[i];
-            const unsigned last = (std::min(end, group.slots) - 1U) / attn::kv_grouped_rows::page_rows + 1U;
+            const unsigned last = std::min(needed, group.blocks());
             if (last <= state.mapped) continue;
             const auto bytes = cache_buffer_elements<std::uint8_t>(
                 checked_cache_bytes(last - state.mapped, group.block_bytes));
@@ -1049,6 +1053,7 @@ public:
             upload_(table, directory_.span().subspan(offset, count));
             state.mapped = last;
         }
+        mapped_through_page_ = needed;
     }
 
     KvRowPlanes planes() {
@@ -1070,6 +1075,7 @@ private:
     Buffer<std::uintptr_t> directory_;
     std::vector<std::uintptr_t> host_;
     std::vector<Group> groups_;
+    unsigned mapped_through_page_ = 0U;
 };
 
 // Storage binding for a resident lane. Buffer<T> allocates a typed span. Reset

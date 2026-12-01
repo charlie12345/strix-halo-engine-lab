@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace strix::attn_core::dense {
 
@@ -143,12 +144,15 @@ struct PreparedBf16ProjectedBias : Base {
     static constexpr unsigned kBiasWidth = Width, kBiasMaxExtent = MaxExtent;
 
     __host__ __device__ static bool valid(const Args& a) {
+        return Base::valid(a) && valid_projection(a);
+    }
+    __host__ __device__ static bool valid_projection(const Args& a) {
         const RelativeBiasProjection& p = a.relative_projection;
-        return Base::valid(a) && (p.extent == 0U ||
+        return p.extent == 0U ||
             (p.features && p.weights && p.extent <= MaxExtent && p.extent % 8U == 0U &&
              p.heads == a.kv_heads * Base::Shape::group &&
              reinterpret_cast<std::uintptr_t>(p.features) % 16U == 0U &&
-             reinterpret_cast<std::uintptr_t>(p.weights) % 16U == 0U));
+             reinterpret_cast<std::uintptr_t>(p.weights) % 16U == 0U);
     }
     __device__ static RelativeBiasProjection bias_projection(const Args& a) { return a.relative_projection; }
 };
@@ -157,7 +161,7 @@ struct PreparedBf16ProjectedBias : Base {
 // covers the maximum visible prefix and excess split blocks do no work.
 template <class Policy>
 struct PreparedBf16StepPolicy : Policy {
-    struct Args : PreparedBf16Args {
+    struct Args : Policy::Args {
         const std::uint32_t* device_position;
     };
 
@@ -272,49 +276,115 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
 // The shared flash loop still owns the mask, score order, bias and sinks.
 template <class Base, kv::Form F>
 struct PreparedPagedRowPolicy : Base {
-    struct Args : PreparedBf16Args {
+    struct Args : Base::Args {
         attn::kv_grouped_rows::Pages pages;
     };
+    static constexpr bool kKvStoreCanSkip = F != kv::Form::bf16;
 
     __host__ __device__ static bool valid(const Args& a) {
         if (!a.pages || !Base::valid_geometry(a)) return false;
+        if constexpr (DenseProjectedBias<Base>) {
+            if (!Base::valid_projection(a)) return false;
+        }
 #if defined(__HIP_DEVICE_COMPILE__)
-        return *a.failure == 0U;
-#else
-        return true;
+        if constexpr (kKvStoreCanSkip) return *a.failure == 0U;
 #endif
+        return true;
     }
 
-    __device__ static U4 read_kv_piece(const Args& a, unsigned position, unsigned head, unsigned col, bool value) {
-        if (position < mask::window_lo(a.first_position, a.window) || position >= a.first_position + a.rows)
-            return U4{};
-        const attn::kv_grouped_rows::Row<F> layout{a.kv_heads, Base::Shape::dim};
-        const auto slot = a.wrapped ? position % a.cache_slots : position;
-        return attn::kv_grouped_rows::read_piece<U4>(layout, a.pages.row(slot, value, layout.bytes()), head, col);
+    struct Tile {
+        attn::kv_grouped_rows::Pages pages;
+        attn::kv_grouped_rows::Row<F> layout;
+        std::uint8_t* block;
+        unsigned slot, ring, head, begin, end;
+
+        template <bool Contiguous>
+        __device__ U4 piece(unsigned row, unsigned col, bool value) const {
+            if (row < begin || row >= end) return U4{};
+            namespace grouped = attn::kv_grouped_rows;
+            const auto* src = [&] {
+                if constexpr (Contiguous) {
+                    return pages.row_in_block(block, slot % grouped::page_rows + row, value, layout.bytes());
+                } else {
+                    return pages.row(grouped::physical_slot(slot + row, ring), value, layout.bytes());
+                }
+            }();
+            return grouped::read_piece<U4>(layout, src, head, col);
+        }
+    };
+
+    __device__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
+        namespace grouped = attn::kv_grouped_rows;
+        constexpr unsigned rows = kDecodeKeyTileRows;
+        static_assert(grouped::page_rows % rows == 0U);
+        const unsigned ring = a.wrapped ? a.cache_slots : 0U;
+        const unsigned slot = grouped::physical_slot(key, ring);
+        const unsigned lo = mask::window_lo(a.first_position, a.window);
+        const unsigned end = a.first_position + a.rows;
+        const unsigned begin = min(rows, max(key, lo) - key);
+        const unsigned live = min(rows, max(key, end) - key);
+        // Aligned tiles fit in one page in the full cache and standard window
+        // rings. Small or unaligned rings can wrap inside a tile.
+        const bool one_block = (ring == 0U || ring - slot >= rows) &&
+                               grouped::page_rows - slot % grouped::page_rows >= rows;
+        auto* block = one_block && begin < live ? a.pages.block(slot) : nullptr;
+        return {a.pages, {a.kv_heads, Base::Shape::dim}, block, slot, ring, head, begin, live};
     }
 };
 
-template <class Base>
+template <class Base, bool ProducersCheckBiasAndSinks = false>
 hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                       const PreparedGqaAttentionRows& rows, const PreparedBf16Cache& cache,
                                       attn::kv_grouped_rows::Pages pages, kv::Form form, unsigned* failure,
-                                      hipStream_t stream, std::span<float> workspace, unsigned splits) {
+                                      hipStream_t stream, std::span<float> workspace, unsigned splits,
+                                      const std::uint32_t* device_position = nullptr,
+                                      RelativeBiasProjection projection = {}) {
     constexpr unsigned dim = Base::Shape::dim;
-    const auto attention = bind_prepared_bf16<Base>(kv_heads, window, relative_extent, rows, cache, failure);
+    const unsigned heads = kv_heads * Base::Shape::group;
+    const auto base = bind_prepared_bf16<Base>(kv_heads, window, relative_extent, rows, cache, failure);
+    const auto attention = [&] {
+        if constexpr (DenseProjectedBias<Base>) return typename Base::Args{base, projection};
+        else return base;
+    }();
     const paged_kv::Append store{pages, rows.keys, rows.values, rows.first_position, rows.count,
                                  kv_heads, dim, cache.slots, cache.wrapped, failure};
     if (!paged_kv::valid(store)) return hipErrorInvalidValue;
-    return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
+    const auto run = [&]<kv::Form F>() {
         using Policy = PreparedPagedRowPolicy<Base, F>;
         const typename Policy::Args args{attention, pages};
-        if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), splits)) return hipErrorInvalidValue;
-        const auto status = paged_kv::enqueue<F>(store, stream);
-        if (status != hipSuccess) return status;
-        const auto result = launch_prepared_bf16<Policy>(args, stream, workspace, splits);
+        const auto enqueue = [&] {
+            if (!device_position) {
+                if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), splits)) return hipErrorInvalidValue;
+                const auto status = paged_kv::enqueue<F>(store, stream);
+                if (status != hipSuccess) return status;
+                return launch_prepared_bf16<Policy>(args, stream, workspace, splits);
+            }
+            if constexpr (F == kv::Form::bf16 && !DenseProjectedBias<Base>) {
+                const unsigned bound = window == 0U ? cache.slots : std::min(window, cache.slots);
+                const unsigned max_splits = small_row_key_splits(bound - 1U, 1U, window);
+                if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), max_splits))
+                    return hipErrorInvalidValue;
+                const auto status = paged_kv::enqueue<F>(store, stream, device_position);
+                if (status != hipSuccess) return status;
+                using Step = PreparedBf16StepPolicy<Policy>;
+                return launch<Step, true>({args, device_position}, heads, stream, workspace.data(), max_splits);
+            } else {
+                return hipErrorInvalidValue;
+            }
+        };
+        const auto result = enqueue();
         if (result != hipSuccess) return result;
-        return enqueue_validate_prepared_finite(rows, kv_heads * Base::Shape::group, kv_heads,
-                                                dim, relative_extent, failure, stream);
-    }, hipErrorNotSupported);
+        if constexpr (!ProducersCheckBiasAndSinks) {
+            return enqueue_validate_prepared_finite(rows, heads, kv_heads, dim, relative_extent, failure, stream);
+        }
+        return hipSuccess;
+    };
+    if constexpr (DenseProjectedBias<Base>) {
+        if (form != kv::Form::bf16) return hipErrorNotSupported;
+        return run.template operator()<kv::Form::bf16>();
+    } else {
+        return attn::kv_grouped_rows::dispatch(form, run, hipErrorNotSupported);
+    }
 }
 
 // Decode lanes (prepared_bf16_lanes_plan.hpp): lane l = blockIdx.x binds its one-row arguments and runs the single-row
@@ -362,6 +432,31 @@ struct PreparedPagedLaneTable {
         return {prepared_bf16_lane_args(base, {nullptr, nullptr, lane.position, base.cache_slots,
                     base.wrapped ? 1U : 0U}, block.first_row + index,
                     base.kv_heads * Policy::Shape::group, Policy::Shape::dim), lane.pages};
+    }
+};
+
+// The slot directory contains the stable page-table address. A graph binds
+// the visit's offsets once and reads each replay's slot and position on device.
+struct PreparedPagedStepLanes {
+    state::LaneView view;
+    state::LanePlane table;
+    std::size_t key_offset, value_offset;
+    unsigned cache_slots;
+    bool wrapped;
+    unsigned first_lane = 0U;
+
+    __device__ bool writes(unsigned index) const { return state::lane_writes(view, first_lane + index); }
+    __device__ attn::kv_grouped_rows::Lane operator[](unsigned index) const {
+        const unsigned lane = first_lane + index;
+        return {{state::lane_plane<const std::uintptr_t>(view, table, lane), key_offset, value_offset},
+                state::lane_position(view, lane)};
+    }
+
+    template <class Policy>
+    __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
+        const auto lane = (*this)[index];
+        return {prepared_bf16_lane_args(base, {nullptr, nullptr, lane.position, cache_slots, wrapped ? 1U : 0U},
+                    index, base.kv_heads * Policy::Shape::group, Policy::Shape::dim), lane.pages};
     }
 };
 
@@ -465,7 +560,7 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
     return hipSuccess;
 }
 
-template <class Base>
+template <class Base, bool ProducersCheckBiasAndSinks = false>
 hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                        const PreparedGqaAttentionRows& image, const PreparedBf16Cache& cache,
                                        std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
@@ -513,18 +608,22 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             }
             first += width;
         }
-        return enqueue_validate_prepared_finite(image, heads, kv_heads, dim, relative_extent, failure, stream);
+        if constexpr (!ProducersCheckBiasAndSinks) {
+            return enqueue_validate_prepared_finite(image, heads, kv_heads, dim, relative_extent, failure, stream);
+        }
+        return hipSuccess;
     }, hipErrorNotSupported);
 }
 
-// Stable dispatch geometry over the largest visible key span. Active splits
-// still use each lane's eager partition and ascending merge at its current position.
+// Replay dispatch covers the largest visible key span. Eager callers with
+// known positions may pass their live split ceiling. Each lane still derives
+// its own partition and ascending merge order from the device position.
 // The caller admits the per-slot geometry and all concurrent K/V writes.
-template <class Policy>
+template <class Policy, class Lanes = PreparedBf16StepLanes>
 hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
-                                          const PreparedGqaAttentionRows& image, PreparedBf16StepLanes lanes,
+                                          const PreparedGqaAttentionRows& image, Lanes lanes,
                                           const std::uint16_t* zero_padding, unsigned* failure, hipStream_t stream,
-                                          std::span<float> workspace) {
+                                          std::span<float> workspace, unsigned eager_splits = 0U) {
     using Shape = typename Policy::Shape;
     constexpr unsigned dim = Shape::dim;
     const unsigned heads = kv_heads * Shape::group;
@@ -533,7 +632,7 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         !image.queries || !image.output || !image.keys || !image.values || !zero_padding || !failure)
         return hipErrorInvalidValue;
     const unsigned visible = window == 0U ? lanes.cache_slots : std::min(window, lanes.cache_slots);
-    const unsigned splits = lane_key_splits(visible - 1U, window);
+    const unsigned splits = eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
     const auto lane_ws = lane_workspace_floats(heads, dim);
     const unsigned per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
     if (per_launch == 0U) return hipErrorInvalidValue;
@@ -545,17 +644,25 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
             nullptr, nullptr, zero_padding, failure, 1U, kv_heads, 0U, window, lanes.cache_slots, lanes.wrapped,
             {image.relative_logits ? image.relative_logits + row * heads * relative_extent : nullptr, heads, relative_extent},
             {image.sinks ? image.sinks + row * heads : nullptr, heads}};
-        constexpr unsigned kBlock = 128U;
-        cache_rows::store_lanes_kernel<kBlock><<<dim3(count, 2U), dim3(kBlock), 0, stream>>>(
-            image.keys + row * width, image.values + row * width, width, PreparedBf16StepStores{lanes, width}, failure);
-        auto status = hipGetLastError();
+        auto status = [&] {
+            if constexpr (std::is_same_v<Lanes, PreparedPagedStepLanes>) {
+                const paged_kv::Append store{{}, image.keys, image.values, 0U, count, kv_heads, dim,
+                                             lanes.cache_slots, lanes.wrapped, failure};
+                return paged_kv::enqueue_bf16(store, lanes, begin, count, stream);
+            } else {
+                constexpr unsigned kBlock = 128U;
+                cache_rows::store_lanes_kernel<kBlock><<<dim3(count, 2U), dim3(kBlock), 0, stream>>>(
+                    image.keys + row * width, image.values + row * width, width, PreparedBf16StepStores{lanes, width}, failure);
+                return hipGetLastError();
+            }
+        }();
         if (status != hipSuccess) return status;
         auto* ws = splits > 1U ? workspace.data() : nullptr;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, PreparedBf16StepLanes>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>),
                              dim3(count, kv_heads, splits), dim3(Shape::threads), 0, stream, base, lanes, ws, lane_ws);
         if ((status = hipGetLastError()) != hipSuccess) return status;
         if (splits > 1U) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, PreparedBf16StepLanes>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Lanes>),
                                  dim3(count, heads), dim3(dim / 4U), 0, stream, base, lanes,
                                  static_cast<const float*>(ws), lane_ws);
             if ((status = hipGetLastError()) != hipSuccess) return status;

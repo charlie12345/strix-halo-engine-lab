@@ -132,7 +132,7 @@ template <class P> concept DenseSink = requires(const typename P::Args& a, float
 template <class P> concept DenseRebasedSink = DenseSink<P> && requires { P::kRebaseSink; } && P::kRebaseSink;
 template <class P> concept DenseValueRows = requires { P::kValueRows; } && P::kValueRows;
 template <class P> concept DensePagedPieces = requires(const typename P::Args& a) {
-    P::read_kv_piece(a, 0U, 0U, 0U, false);
+    P::read_kv_tile_pieces(a, 0U, 0U);
 };
 template <class P> concept DenseRopeKey = requires { P::kRope; };
 template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
@@ -309,50 +309,59 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         constexpr bool packed = DensePagedPieces<P>;
         static_assert(!(paged || packed) || (VRows && !Two && KR == 0U));
         [[maybe_unused]] const auto page = [&] {
-            if constexpr (paged) return P::read_kv_tile(a, kt, kvh, pos_last + 1U);
+            if constexpr (packed) return P::read_kv_tile_pieces(a, kt, kvh);
+            else if constexpr (paged) return P::read_kv_tile(a, kt, kvh, pos_last + 1U);
             else return 0U;
         }();
+        const auto load = [&]<bool Contiguous>() {
 #pragma unroll
-        for (unsigned i = 0; i < S::per_thread; ++i) {
-            const unsigned idx = tid + i * T;
-            if (S::pieces % T == 0 || idx < S::pieces) {
-                const unsigned key = idx / (D / 8U), c = idx % (D / 8U);
-                if constexpr (packed) {
-                    kreg[i] = P::read_kv_piece(a, kt + key, kvh, 8U * c, false);
-                } else if constexpr (paged) {
-                    kreg[i] = *reinterpret_cast<const U4*>(page.key(key) + 8U * c);
-                } else if constexpr (KR != 0U) {  // MLA: the head's own columns, then the rope key every head shares
-                    const std::uint16_t* kp = 8U * c < KN ? P::key(a, kt + key, kvh) + 8U * c : P::rope_key(a, kt + key) + (8U * c - KN);
-                    kreg[i] = *reinterpret_cast<const U4*>(kp);
-                } else {
-                    const auto* k = P::key(a, kt + key, kvh);
-                    if constexpr (DenseCanonicalDecode<P>) {
-                        if (kt + key < read_begin || kt + key > pos_last) k = P::padding(a);
+            for (unsigned i = 0; i < S::per_thread; ++i) {
+                const unsigned idx = tid + i * T;
+                if (S::pieces % T == 0 || idx < S::pieces) {
+                    const unsigned key = idx / (D / 8U), c = idx % (D / 8U);
+                    if constexpr (packed) {
+                        kreg[i] = page.template piece<Contiguous>(key, 8U * c, false);
+                    } else if constexpr (paged) {
+                        kreg[i] = *reinterpret_cast<const U4*>(page.key(key) + 8U * c);
+                    } else if constexpr (KR != 0U) {  // MLA: the head's own columns, then the rope key every head shares
+                        const std::uint16_t* kp = 8U * c < KN ? P::key(a, kt + key, kvh) + 8U * c : P::rope_key(a, kt + key) + (8U * c - KN);
+                        kreg[i] = *reinterpret_cast<const U4*>(kp);
+                    } else {
+                        const auto* k = P::key(a, kt + key, kvh);
+                        if constexpr (DenseCanonicalDecode<P>) {
+                            if (kt + key < read_begin || kt + key > pos_last) k = P::padding(a);
+                        }
+                        kreg[i] = *reinterpret_cast<const U4*>(k + 8U * c);
                     }
-                    kreg[i] = *reinterpret_cast<const U4*>(k + 8U * c);
-                }
-                if constexpr (packed) {
-                    vreg[i] = P::read_kv_piece(a, kt + idx % 16U, kvh, 8U * (idx / 16U), true);
-                } else if constexpr (VRows) {  // piece = 8 columns of one key row; consecutive threads = consecutive keys
-                    const unsigned row = idx % 16U;
-                    const auto* v = [&] {
-                        if constexpr (paged) return page.value(row);
-                        else if constexpr (DenseCanonicalDecode<P>) {
-                            const auto pos = kt + row;
-                            return pos < read_begin || pos > pos_last ? P::padding(a) : P::value(a, pos, kvh);
-                        } else return P::value(a, kt + row, kvh);
-                    }();
-                    vreg[i] = *reinterpret_cast<const U4*>(v + 8U * (idx / 16U));
-                } else {
-                    const unsigned d = idx >> 1, h = idx & 1U;
-                    vreg[i] = *reinterpret_cast<const U4*>(P::value_t(a, kvh, d) + kt + 8U * h);
-                }
-                if constexpr (Two) {
-                    const unsigned d = idx >> 1, h = idx & 1U;
-                    klreg[i] = *reinterpret_cast<const U4*>(P::key_lo(a, kt + key, kvh) + 8U * c);
-                    vlreg[i] = *reinterpret_cast<const U4*>(P::value_t_lo(a, kvh, d) + kt + 8U * h);
+                    if constexpr (packed) {
+                        vreg[i] = page.template piece<Contiguous>(idx % 16U, 8U * (idx / 16U), true);
+                    } else if constexpr (VRows) {  // piece = 8 columns of one key row; consecutive threads = consecutive keys
+                        const unsigned row = idx % 16U;
+                        const auto* v = [&] {
+                            if constexpr (paged) return page.value(row);
+                            else if constexpr (DenseCanonicalDecode<P>) {
+                                const auto pos = kt + row;
+                                return pos < read_begin || pos > pos_last ? P::padding(a) : P::value(a, pos, kvh);
+                            } else return P::value(a, kt + row, kvh);
+                        }();
+                        vreg[i] = *reinterpret_cast<const U4*>(v + 8U * (idx / 16U));
+                    } else {
+                        const unsigned d = idx >> 1, h = idx & 1U;
+                        vreg[i] = *reinterpret_cast<const U4*>(P::value_t(a, kvh, d) + kt + 8U * h);
+                    }
+                    if constexpr (Two) {
+                        const unsigned d = idx >> 1, h = idx & 1U;
+                        klreg[i] = *reinterpret_cast<const U4*>(P::key_lo(a, kt + key, kvh) + 8U * c);
+                        vlreg[i] = *reinterpret_cast<const U4*>(P::value_t_lo(a, kvh, d) + kt + 8U * h);
+                    }
                 }
             }
+        };
+        if constexpr (packed) {
+            if (page.block) load.template operator()<true>();
+            else load.template operator()<false>();
+        } else {
+            load.template operator()<true>();
         }
     };
     const auto stage = [&] {
@@ -782,7 +791,9 @@ template <class P>
 __device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
                                              unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
     if constexpr (DensePagedPieces<P>) {
-        if (*P::failure(a) != 0U) return;
+        if constexpr (P::kKvStoreCanSkip) {
+            if (*P::failure(a) != 0U) return;
+        }
     }
     constexpr unsigned D = P::Shape::dim;
     const unsigned rows = P::rows(a), d = threadIdx.x * 4U;

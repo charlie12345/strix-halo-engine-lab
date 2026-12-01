@@ -42,15 +42,27 @@ struct Fp8 {
 // offsets into the block, while visits of equal ring geometry share the table.
 inline constexpr unsigned page_rows = 128U;
 
+STRIX_KV_GROUPED_HD constexpr unsigned physical_slot(unsigned position, unsigned ring) {
+    if (ring == 0U) return position;
+    if ((ring & (ring - 1U)) == 0U) return position & (ring - 1U);
+    return position % ring;
+}
+
 struct Pages {
     const std::uintptr_t* blocks{};
     std::size_t key_offset{};
     std::size_t value_offset{};
 
     STRIX_KV_GROUPED_HD constexpr explicit operator bool() const { return blocks != nullptr; }
+    STRIX_KV_GROUPED_HD std::uint8_t* block(unsigned slot) const {
+        return reinterpret_cast<std::uint8_t*>(blocks[slot / page_rows]);
+    }
+    STRIX_KV_GROUPED_HD std::uint8_t* row_in_block(std::uint8_t* page, unsigned row, bool value,
+                                                  std::size_t stride) const {
+        return page + (value ? value_offset : key_offset) + row * stride;
+    }
     STRIX_KV_GROUPED_HD std::uint8_t* row(unsigned slot, bool value, std::size_t stride) const {
-        auto* const page = reinterpret_cast<std::uint8_t*>(blocks[slot / page_rows]);
-        return page + (value ? value_offset : key_offset) + (slot % page_rows) * stride;
+        return row_in_block(block(slot), slot % page_rows, value, stride);
     }
 };
 
@@ -64,6 +76,8 @@ struct LaneBlock {
     Lane lanes[lane_block_width];
     unsigned first_row;
     unsigned count;
+
+    STRIX_KV_GROUPED_HD const Lane& operator[](unsigned index) const { return lanes[index]; }
 };
 
 inline LaneBlock lane_block(std::span<const Lane> lanes, unsigned first, unsigned limit = lane_block_width) {

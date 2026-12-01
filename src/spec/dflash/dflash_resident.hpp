@@ -778,17 +778,19 @@ public:
             stream_, "advance DFlash round frontiers");
     }
 
+    // Class scope, not function-local: nvcc rejects a type local to a host function as a __global__ template argument.
+    struct PrepareRoundInput {
+        const RoundDraftNext* next;
+        device_ops::LaneInput* input;
+        __device__ void operator()(std::size_t i) const {
+            const auto& lane = next[i];
+            input[i] = {lane.context.anchor, lane.context.frontier, lane.frontier.depth};
+        }
+    };
+
     void enqueue_round_drafts(bool capturing, bool resident) {
         auto& round = *round_drafts_;
-        struct PrepareInput {
-            const RoundDraftNext* next;
-            device_ops::LaneInput* input;
-            __device__ void operator()(std::size_t i) const {
-                const auto& lane = next[i];
-                input[i] = {lane.context.anchor, lane.context.frontier, lane.frontier.depth};
-            }
-        };
-        device_ops::transform(round.lanes.size(), PrepareInput{round.next.data(), round.input.data()},
+        device_ops::transform(round.lanes.size(), PrepareRoundInput{round.next.data(), round.input.data()},
                               stream_, "prepare resident round proposals");
         for_each_block_batch(std::span<const LaneRequest>(round.lanes), batch_lanes_, [&](auto lanes, std::size_t first) {
             device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);

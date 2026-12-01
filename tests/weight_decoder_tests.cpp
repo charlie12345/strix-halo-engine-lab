@@ -806,6 +806,9 @@ void q6_requant_calibrated() {
         refused = true;
     }
     check(refused, "calibrated q6 requantize without a factor must be refused");
+    check(q6p::calibrated_damp(2048U, 3072U) == 0.3 && q6p::calibrated_damp(6144U, 3072U) == 0.01 &&
+              q6p::calibrated_damp(samples, width) == 0.01,
+          "calibrated q6 damping rule");
     std::cout << "q6 requantize calibrated: output error " << out_cal / out_plain << " of the uncalibrated copy, weight error "
               << s1.error / s1.energy << "\n";
 }

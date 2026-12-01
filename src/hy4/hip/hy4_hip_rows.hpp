@@ -9,6 +9,7 @@
 // k rows (position p0 + k, token history cut); the device rows of the rejected positions are rewritten by the next pass
 // before any read, which holds when every ring is sized for the verify rows (check_rewind below replays it).
 // Home: src/hy4 (binding: Hy4 positions / rings data); the controller, proposer and Arbiter are shared (strix::spec).
+#include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/env_flags.hpp"
@@ -41,6 +42,11 @@ namespace strix::hy4::hipbind::rows {
 // Rows of one verify pass: the q8_rows direct / stepped forms keep the single-row arithmetic up to 8 rows and the shared
 // device greedy selects 1..8 rows (strix::hip_greedy_rows_max).
 inline constexpr std::uint32_t kMaxVerifyRows = 8;
+inline constexpr std::uint32_t kMaxServeSlots = 32;
+// Keep at least one full window beyond the live anchors.
+[[nodiscard]] constexpr std::uint32_t serve_verify_rows(std::uint32_t slots) {
+    return std::max(kMaxVerifyRows, slots + kMaxVerifyRows - 1U);
+}
 // Seeds of the speculative decode (the record route, strix-hy4-rows --mtp): the verify-pass byte model's bandwidth (GB/s)
 // and the chain's stated confidence, the host oracle's prose conditionals P(run >= k) .714 .452 .197 .133 .034 .017.
 inline constexpr double kVerifySeedGbps = 207.0;
@@ -238,6 +244,17 @@ public:
         std::copy_n(greedy.begin(), n, host);
     }
     [[nodiscard]] bool has_mtp() const { return f_.has_nextn(); }
+    using MtpSlotRow = Forward::MtpSlotRow;
+    static constexpr std::uint32_t kMtpRoundFeed = Forward::kMtpRoundFeed;
+    void mtp_slot_rows(const MtpSlotRow* input, std::uint32_t count, bool post)
+        requires requires(Fwd& f) { f.mtp_slot_rows(std::span(input, count), post); } {
+        f_.mtp_slot_rows(std::span(input, count), post);
+    }
+    std::uint32_t* mtp_round_feed() requires requires(Fwd& f) { f.mtp_round_feed(); } { return f_.mtp_round_feed(); }
+    void mtp_round_read(std::uint32_t count, std::uint32_t* host)
+        requires requires(Fwd& f) { f.mtp_round_read(count, host); } {
+        f_.mtp_round_read(count, host);
+    }
     void select_mtp_slot(std::uint32_t slot) { f_.bind_slot(slot); }
     MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows, std::uint32_t pos0, bool want_top) {
         return mtp_.mtp_forward(next, hidden, rows, pos0, want_top);

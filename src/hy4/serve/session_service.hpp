@@ -42,6 +42,7 @@ struct Options {
     // requests queue (the drafter selector with DFly2); N > 1 = N lanes, MTP chain per lane (DFly2 is one sequence's).
     std::uint32_t slots = 1;
     bool slots_given = false;
+    bool lane_speculation = false;
     std::uint32_t pair_cut = 0, prefix_cache_mb = 0;
     std::optional<unsigned> pair_rank;
     std::uint16_t pair_port = 29651;

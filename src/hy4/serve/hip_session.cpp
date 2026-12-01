@@ -198,7 +198,7 @@ struct SlotService {
     hb::Forward forward;
     hb::HipCohortBackend backend;
     SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows, bool group_prompts)
-        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows, group_prompts) {}
+        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows, group_prompts, options.wide_cohort) {}
 };
 class PairStage {
 public:
@@ -371,6 +371,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     ::strix::profile::apply(resolved->resolution);
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
+        native.wide_cohort = options.lane_speculation;
+        if (native.wide_cohort) native.verify_rows = rows::serve_verify_rows(options.slots);
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
         const std::uint32_t prefill_rows = native.context;
         const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
@@ -385,7 +387,12 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         assets.cohort_config.context_draft = enabled && draft_data::lookup;
         assets.cohort_config.lane_speculation.enabled = enabled;
         // round (one rows pass for every lane) or lanes (each lane's own speculator step) per live count, measured
-        assets.cohort_config.lane_speculation.select_by_live = enabled && slots->backend.select_by_live();
+        assets.cohort_config.lane_speculation.select_by_live =
+            enabled && !options.lane_speculation && slots->backend.select_by_live();
+        if (options.lane_speculation) {
+            assets.cohort_config.max_draft = enabled ? rows::kMaxVerifyRows - 1U : 0U;
+            assets.cohort_config.price_mixed_rows = true;
+        }
         assets.cohort_config.prompt_slice = prefill_rows;
         assets.cohort_config.prompt_group = grouping;
         assets.cohort_config.burst_admission = assets.cohort->prompt_group_capacity().members > 1U;

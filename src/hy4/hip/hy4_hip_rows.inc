@@ -36,7 +36,7 @@ struct VerifyRows {
     // ng == 1 is the lone sequence of every other path: rows 0 .. R-1 at p0 + r, the incumbent launches unchanged.
     std::uint32_t ng = 1;
     std::vector<strix::session::SlotBook::Group> grp;
-    std::array<std::uint32_t, rows::kMaxVerifyRows> rpos{};
+    std::vector<std::uint32_t> rpos;
     std::uint32_t* rpos_dev = nullptr;
     float *x0 = nullptr, *x1 = nullptr, *u = nullptr, *xn = nullptr, *f = nullptr, *partial = nullptr;
     hcc::MixRow<kSub>* mix = nullptr;
@@ -57,6 +57,7 @@ struct VerifyRows {
     std::size_t engram_row_bytes = 0;
     PinnedRows pos_pin, reply_pin, engram_pin;
     std::uint32_t* pos_host = nullptr;          // [max][4] position words
+    strix::HipGreedyRowsReply* device_replies = nullptr;
     strix::HipGreedyRowsReply* replies = nullptr;  // host-mapped coherent, [max]
     std::uint8_t* engram_host = nullptr;        // [max] x the step's Engram staging (one slot per ordinal)
     std::uint8_t* erows = nullptr;              // [max][heads x dim] the window's Engram rows (batched form)
@@ -104,6 +105,7 @@ void allocate_verify() {
     }
     vr.routed = alloc<float>(R * h); vr.shared = alloc<float>(R * h);
     vr.dpos = alloc<std::uint32_t>(4U * R);
+    vr.rpos.resize(R);
     vr.rpos_dev = alloc<std::uint32_t>(R);
     // [R][4] position words, then [R] row positions (multi-slot passes only)
     vr.pos_host = static_cast<std::uint32_t*>(vr.pos_pin.get(5U * R * sizeof(std::uint32_t), hipHostMallocDefault));
@@ -116,10 +118,13 @@ void allocate_verify() {
     vr.engram_host = static_cast<std::uint8_t*>(vr.engram_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
     if (last == c.layers) {
         vr.logits = alloc<float>(R * c.vocab);
-        vr.greedy_bytes = strix::hip_greedy_rows_scratch_bytes(vr.max, c.vocab);
+        vr.greedy_bytes = strix::hip_greedy_rows_scratch_bytes(std::min(vr.max, strix::hip_greedy_rows_max), c.vocab);
         vr.greedy_partials = alloc<std::uint8_t>(vr.greedy_bytes);
         vr.replies = static_cast<strix::HipGreedyRowsReply*>(
             vr.reply_pin.get(R * sizeof(strix::HipGreedyRowsReply), hipHostMallocMapped | hipHostMallocCoherent));
+        void* mapped_replies = nullptr;
+        check(hipHostGetDevicePointer(&mapped_replies, vr.replies, 0), "verify reply mapping");
+        vr.device_replies = static_cast<strix::HipGreedyRowsReply*>(mapped_replies);
     }
 }
 
@@ -476,7 +481,9 @@ void expert_row(std::uint32_t l, const float* z_r, const std::uint32_t* ids_r, f
 // K-quant down) and the rows that chose it are computed with their own A8 codes: raw[r][K][latent] bitwise == expert_row(r)
 // for every r (tests/hip_moe_a8_union_tests.hip); 5 launches per layer instead of 5 x R.
 void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* row_ids = nullptr, std::uint32_t kslots = 0U,
-                       float* raw_out = nullptr) {  // defaults: vr.ids [R][top_k] -> vr.rawdots; a TP share passes its slots
+                       float* raw_out = nullptr, const float* input = nullptr) {
+    // A TP share passes its own ids. Wider whole-model forwards use consecutive
+    // tiles of the same shared expert union kernel.
     const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
     const auto& wu = t(blk(l, "ffn_up_exps.weight"));
     const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -495,7 +502,7 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     rq.shape = {c.latent, c.expert_ff, c.experts, nk, R};
     rq.gate_type = wg.type;
     rq.up_type = wu.type;
-    a8::Bindings b{dev(vr.z, n * L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, n * K * 4U), dev(vr.ucodes, n * L),
+    a8::Bindings b{dev(input ? input : vr.z, n * L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, n * K * 4U), dev(vr.ucodes, n * L),
                    dev(vr.udeltas, n * (L / 32U) * 4U), dev(vr.usums, n * (L / 32U) * 4U), dev(ps, 4U), dev(vr.upout, n * K * 2U * I * 4U)};
     a8::enqueue_probe_union(rq, b, plan, s);
     a8::DownRequest dq;
@@ -563,8 +570,14 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
                               vr.rawdots + r * K * L);
-        else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down)
-            expert_rows_union(l, R);
+        else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
+            constexpr auto width = strix::moe::expert_union::max_rows;
+            for (std::uint32_t base = 0; base < R; base += width) {
+                const auto at = std::size_t{base};
+                expert_rows_union(l, std::min(width, R - base), vr.ids + at * K, c.top_k,
+                                  vr.rawdots + at * K * L, vr.z + at * L);
+            }
+        }
         else
             for (std::uint32_t r = 0; r < R; ++r) expert_row(l, vr.z + r * L, vr.ids + r * K, vr.rawdots + r * K * L);
         if (verify_combine_fuse) {
@@ -808,6 +821,21 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
     vrows_run(toks.data(), R, want_logits, start);
 }
 
+void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* out) {
+    std::array<strix::ExecutionBufferAddress, strix::hip_greedy_rows_max> logits{};
+    const strix::ExecutionBufferAddress partials{
+        {}, reinterpret_cast<std::uintptr_t>(vr.greedy_partials), vr.greedy_bytes, 0U};
+    for (std::uint32_t base = 0; base < count_rows; base += strix::hip_greedy_rows_max) {
+        const auto count = std::min(strix::hip_greedy_rows_max, count_rows - base);
+        for (std::uint32_t r = 0; r < count; ++r) {
+            logits[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{base + r} * c.vocab),
+                         std::uint64_t{c.vocab} * 4U, 0U};
+        }
+        strix::enqueue_hip_greedy_rows_device(std::span(logits).first(count), c.vocab, partials,
+                                             out + base, s);
+    }
+}
+
 // The rows pass after the position words are uploaded: embedding, layers, head, greedy, checks (forward_rows and
 // forward_groups). The row positions come from vr.p0 (one group) or vr.rpos / vr.grp (several); after the layers every
 // row's sequence position moves past its rows.
@@ -864,11 +892,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
             check(hcc::enqueue_collapse<kHead>(vr.x0, vr.mixh, R, c.hidden, vr.u, s), "head collapse verify rows");
             norm_rows(vr.u, t("output_norm.weight").f(), c.hidden, R, vr.xn);
             linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
-            std::array<strix::ExecutionBufferAddress, rows::kMaxVerifyRows> lg{};
-            for (std::uint32_t r = 0; r < R; ++r)
-                lg[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{r} * c.vocab), std::uint64_t{c.vocab} * 4U, 0U};
-            const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(vr.greedy_partials), vr.greedy_bytes, 0U};
-            strix::enqueue_hip_greedy_rows(std::span<const strix::ExecutionBufferAddress>(lg.data(), R), c.vocab, pa, vr.replies, s);
+            enqueue_vrows_greedy(R, vr.device_replies);
         });
         if (want_logits) {
             vr.logits_host.resize(std::size_t{R} * c.vocab);
@@ -962,8 +986,9 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
             };
         slot_last = prefill(std::vector<std::uint32_t>(toks, toks + n));  // the last row's logits (the lone serve's)
     } else {
-        for (std::uint32_t off = 0; off < n; off += vr.max) {
-            const std::uint32_t k = std::min(vr.max, n - off);
+        const auto width = std::min(vr.max, rows::kMaxVerifyRows);
+        for (std::uint32_t off = 0; off < n; off += width) {
+            const std::uint32_t k = std::min(width, n - off);
             forward_rows({toks + off, k}, false);
             if (keep)
                 check(hipMemcpyAsync(slot_ph + std::size_t{off} * h, vr.xn, std::size_t{k} * h * 4U, hipMemcpyDeviceToDevice, s),

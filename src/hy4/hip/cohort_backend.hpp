@@ -35,13 +35,19 @@ class HipCohortBackend {
 public:
     // prompt_rows: the widest prompt piece of one lane (the serve passes whole prompts: the lone serve's prefill, so a
     // lane's ids equal the lone run's; Forward::prefill windows inside the piece).
-    HipCohortBackend(Forward& forward, std::uint32_t lanes, std::uint32_t prompt_rows, bool group_prompts = false)
+    HipCohortBackend(Forward& forward, std::uint32_t lanes, std::uint32_t prompt_rows, bool group_prompts = false,
+                     bool wide = false)
         : engine_(forward, prompt_rows),
-          cohort_(engine_, lanes, rows::kMaxVerifyRows, forward.max_positions(),
-                  SlotDrafts::Declared{Forward::kNextnRows, cohort_arms()}) {
+          cohort_(engine_, lanes, wide ? rows::serve_verify_rows(lanes) : rows::kMaxVerifyRows, forward.max_positions(),
+                  SlotDrafts::Declared{wide ? std::min(rows::serve_verify_rows(lanes), Forward::kMtpPassRows)
+                                           : Forward::kNextnRows, cohort_arms()}),
+          round_supported_(wide && forward.supports_mtp_round()) {
+        set_round_drafts(true);
+        if (wide) cohort_.drafts().set_round_verify_rows(cohort_.rows_per_forward());
         const bool shared = group_prompts && forward.slot_prefill_uses_verify_rows();
-        auto passes = ::strix::serve::packed_short_prompt_passes(prompt_rows, rows::kMaxVerifyRows, 0U,
-                                                                shared, shared);
+        const auto solo_rows = wide ? std::max(prompt_rows, cohort_.rows_per_forward()) : prompt_rows;
+        auto passes = ::strix::serve::packed_short_prompt_passes(solo_rows, rows::kMaxVerifyRows, 0U,
+                                                                shared, shared && !wide);
         if (!forward.slot_prefill_uses_verify_rows()) passes.group_reason = "hy4-solo-tiled-prefill";
         cohort_.set_prompt_passes(passes);
     }
@@ -51,7 +57,7 @@ public:
     [[nodiscard]] SlotCohort& cohort() { return cohort_; }
     [[nodiscard]] std::uint32_t lanes() const { return cohort_.lanes(); }
     void set_drafting(bool on) { cohort_.drafts().set_drafting(on); }
-    void set_round_drafts(bool on) { cohort_.drafts().set_round_drafts(on); }
+    void set_round_drafts(bool on) { cohort_.drafts().set_round_drafts(on && round_supported_); }
     [[nodiscard]] std::uint32_t prompt_rows() const { return engine_.prefill_cap(); }
     // lanes' own speculator steps or the round, chosen per live count from measured cost (CohortConfig::lane_speculation)
     [[nodiscard]] bool select_by_live() const { return lanes() > 1U; }
@@ -59,6 +65,7 @@ public:
 private:
     rows::SlotEngine<Forward> engine_;  // constructed before the shared cohort that holds a reference to it
     SlotCohort cohort_;
+    const bool round_supported_;
 };
 
 }  // namespace strix::hy4::hipbind

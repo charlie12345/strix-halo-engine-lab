@@ -511,6 +511,8 @@ struct Forward::Impl {
 
     // next-token (MTP) block, block id c.layers (ForwardOptions::nextn): output rows, its workspace, the prompt sink
     struct Nextn {
+        std::uint32_t* round_feed = nullptr;
+        strix::HipGreedyRowsReply* round_picks = nullptr;
         bool on = false;
         std::uint32_t* top = nullptr;              // pinned host [kNextnRows]: the greedy id of a want_top row
         float *pre = nullptr, *post = nullptr;     // device [kNextnRows][hidden]
@@ -2209,7 +2211,7 @@ struct Forward::Impl {
     // ---- next-token (MTP) block (Forward::nextn_rows; host oracle HostRef::nextn_step) ----------------------------------
     // Its caches at index c.layers of the per-layer arrays (the plan's layout of an indexed / sliding block), its output
     // rows and workspace. Called after allocate() / allocate_prompt() / allocate_verify() (ring sizes from rmax / vr.max).
-    void allocate_nextn() {
+    void allocate_nextn(bool round) {
         const std::uint32_t L = c.layers;
         const std::size_t h = c.hidden;
         if (c.nextn != 1U) throw std::runtime_error("hy4 hip forward: the pack has no next-token block");
@@ -2233,6 +2235,11 @@ struct Forward::Impl {
             seq_bytes[gkeys[L]] = std::size_t{group_cap} * kIdxDim * 2U;
         }
         seq_bytes[latent[L]] = std::size_t{k.latent_rows} * k.latent.width * 2U;
+        if (round) {
+            nx.round_feed = alloc<std::uint32_t>(Forward::kMtpRoundFeed);
+            nx.round_picks = alloc<strix::HipGreedyRowsReply>(vr.max);
+            check(hipMemsetAsync(nx.round_feed, 0, Forward::kMtpRoundFeed * sizeof(std::uint32_t), s), "MTP feed clear");
+        }
         nx.pre = alloc<float>(kNextnRows * h);
         nx.post = alloc<float>(kNextnRows * h);
         nx.x = alloc<float>(h);
@@ -2271,8 +2278,7 @@ struct Forward::Impl {
     // are left as they were and their top is 0.
     void nextn_chunk_rows(const std::uint32_t* toks, const float* hid, std::uint32_t off, std::uint32_t rows_n, std::uint32_t p0,
                           bool kv_only) {
-        const std::uint32_t L = c.layers;
-        const std::size_t h = c.hidden, nh = std::size_t{rows_n} * h;
+        const std::size_t h = c.hidden;
         vr.p0 = p0 + off;
         std::uint32_t* const words = nx.words + 4U * std::size_t{off};  // the rows' own pinned slots: no sync inside a call
         for (std::uint32_t r = 0; r < rows_n; ++r) {
@@ -2283,18 +2289,26 @@ struct Forward::Impl {
         const auto& te = t("token_embd.weight");
         launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32,
                                   std::span<const std::uint32_t>(toks + off, rows_n), nx.xr, c.hidden, s);
+        nextn_loaded_rows(rows_n, off, kv_only, [&](std::uint32_t r) { return hid + (off + r) * h; });
+        std::fill(nx.top + off, nx.top + off + rows_n, 0U);
+    }
+
+    // Same MTP block for contiguous and independently addressed rows.
+    template <class Hidden>
+    void nextn_loaded_rows(std::uint32_t rows_n, std::uint32_t off, bool kv_only, Hidden&& hidden) {
+        const std::uint32_t L = c.layers;
+        const std::size_t h = c.hidden, nh = std::size_t{rows_n} * h;
         glu::launch_epilogue<glu::Round::bf16>(nx.xr, nullptr, nh, nh, nx.xr, s);  // e: BF16 values
         const float* const en = t(blk(L, "nextn.enorm.weight")).f();
         const float* const hn = t(blk(L, "nextn.hnorm.weight")).f();
         for (std::uint32_t r = 0; r < rows_n; ++r) {
             norm(nx.xr + r * h, en, c.hidden, c.rms_eps, nx.catr + 2U * r * h);
-            norm(hid + (off + r) * h, hn, c.hidden, c.rms_eps, nx.catr + 2U * r * h + h);
+            norm(hidden(r), hn, c.hidden, c.rms_eps, nx.catr + 2U * r * h + h);
         }
         linear_vrows(blk(L, "nextn.eh_proj.weight"), nx.catr, 2U * c.hidden, c.hidden, rows_n, nx.xr);
         norm_rows(nx.xr, t(blk(L, "attn_norm.weight")).f(), c.hidden, rows_n, vr.xn);
         if (kv_only) {
             cache_vrows(L, rows_n);
-            std::fill(nx.top + off, nx.top + off + rows_n, 0U);
             return;
         }
         // the drafter under TP (Forward::set_nextn_tp, both ranks in the draft rounds): this rank's heads / slots, joined
@@ -2307,7 +2321,112 @@ struct Forward::Impl {
         glu::launch_epilogue<glu::Round::bf16>(nx.xr, vr.f, nh, nh, nx.xr, s);    // x = bf(x + ffn)
         check(hipMemcpyAsync(nx.pre + off * h, nx.xr, nh * 4U, hipMemcpyDeviceToDevice, s), "next-token hidden rows copy");
         norm_rows(nx.xr, t(blk(L, "nextn.shared_head_norm.weight")).f(), c.hidden, rows_n, nx.post + off * h);
-        std::fill(nx.top + off, nx.top + off + rows_n, 0U);
+    }
+
+    [[nodiscard]] bool supports_mtp_round() const {
+        return nx.on && nx.round_feed && !nx.row_loop && tp.world == 1U;
+    }
+
+    void mtp_slot_rows(std::span<const Forward::MtpSlotRow> input, bool post) {
+        if (!supports_mtp_round() || !post || input.empty() || input.size() > std::min(vr.max, kNextnRows) ||
+            vr.rows != 0U || !book.pending().empty())
+            throw std::logic_error("hy4 HIP: invalid MTP round state");
+        const auto count = static_cast<std::uint32_t>(input.size());
+        const auto saved_slot = bound;
+        const auto saved_p0 = vr.p0;
+        const std::size_t h = c.hidden;
+        vr.grp.clear();
+        // Catch-up rows arrive as a contiguous interval per slot. Every depth
+        // pass then contains one row for each of the slots still drafting.
+        for (std::uint32_t r = 0; r < count; ++r) {
+            const auto& row = input[r];
+            if (row.slot >= book.slots() || row.pos >= context || !row.hidden ||
+                (!row.dev_id && row.host_id >= c.vocab))
+                throw std::invalid_argument("hy4 HIP: invalid MTP slot row");
+            if (vr.grp.empty() || vr.grp.back().slot != row.slot) {
+                if (std::ranges::any_of(vr.grp, [&](const auto& group) { return group.slot == row.slot; }))
+                    throw std::invalid_argument("hy4 HIP: repeated MTP slot interval");
+                vr.grp.push_back({row.slot, 1U, r, row.pos});
+            } else {
+                auto& group = vr.grp.back();
+                if (row.pos != group.pos0 + group.rows)
+                    throw std::invalid_argument("hy4 HIP: non-contiguous MTP slot interval");
+                ++group.rows;
+            }
+        }
+        const bool read_top = std::ranges::any_of(input, [](const auto& row) { return row.top_out != nullptr; });
+        const bool read_hidden = std::ranges::any_of(input, [](const auto& row) { return row.hidden_out != nullptr; });
+        const auto restore = [&] {
+            vr.ng = 1U;
+            vr.p0 = saved_p0;
+            bind_slot(saved_slot);
+        };
+        try {
+            vr.ng = static_cast<std::uint32_t>(vr.grp.size());
+            vr.p0 = vr.grp.front().pos0;
+            if (vr.ng == 1U) bind_slot(vr.grp.front().slot);
+            auto* positions = vr.pos_host + 4U * vr.max;
+            const auto& te = t("token_embd.weight");
+            const HipEmbeddingTable table{te.p, te.type, c.hidden, c.vocab};
+            for (std::uint32_t r = 0; r < count; ++r) {
+                const auto& row = input[r];
+                vr.rpos[r] = positions[r] = row.pos;
+                const auto words = rows::position_words(row.pos, kIdxRatio);
+                std::copy(words.begin(), words.end(), vr.pos_host + 4U * r);
+                if (row.dev_id)
+                    launch_hip_embedding_device_row(table, HipActivationStorage::fp32, row.dev_id, nx.xr + r * h, s);
+                else
+                    launch_hip_embedding_rows(table, HipActivationStorage::fp32, std::span(&row.host_id, 1U),
+                                              nx.xr + r * h, h, s);
+            }
+            check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * count, hipMemcpyHostToDevice, s), "MTP round positions");
+            if (vr.ng > 1U)
+                check(hipMemcpyAsync(vr.rpos_dev, positions, 4U * count, hipMemcpyHostToDevice, s), "MTP round positions");
+            nextn_loaded_rows(count, 0U, !read_top && !read_hidden, [&](std::uint32_t r) { return input[r].hidden; });
+            strix::HipMtpDraftHead* compact_head = nullptr;
+            if (read_top) {
+                if (nx.head == NextnHead::full) {
+                    linear_vrows("output.weight", nx.post, c.hidden, c.vocab, count, vr.logits, false);
+                    enqueue_vrows_greedy(count, nx.round_picks);
+                    check(hipMemcpyAsync(vr.replies, nx.round_picks, count * sizeof(*nx.round_picks),
+                                         hipMemcpyDeviceToHost, s), "MTP round result status");
+                } else {
+                    compact_head = &draft_head();
+                    compact_head->begin_chain();
+                }
+            }
+            std::uint32_t picked = 0;
+            for (std::uint32_t r = 0; r < count; ++r) {
+                if (input[r].hidden_out)
+                    check(hipMemcpyAsync(input[r].hidden_out, nx.post + r * h, h * sizeof(float),
+                                         hipMemcpyDeviceToDevice, s), "MTP round hidden");
+                if (input[r].top_out) {
+                    const auto* token = &nx.round_picks[r].token;
+                    if (compact_head) {
+                        compact_head->launch(nx.post + r * h, picked, s);
+                        token = compact_head->device_token(picked++);
+                    }
+                    check(hipMemcpyAsync(input[r].top_out, token, sizeof(std::uint32_t),
+                                         hipMemcpyDeviceToDevice, s), "MTP round pick");
+                }
+            }
+            std::uint32_t bad = 0;
+            check(hipMemcpyAsync(&bad, flag, sizeof(bad), hipMemcpyDeviceToHost, s), "MTP round status");
+            // Position words reuse the target's pinned row staging. Complete
+            // this pass before the next depth can replace those words.
+            check(hipStreamSynchronize(s), "MTP round sync");
+            if (bad) throw std::runtime_error("hy4 HIP: non-finite MTP round row");
+            if (compact_head) (void)compact_head->read(picked);
+            else if (read_top)
+                for (std::uint32_t r = 0; r < count; ++r)
+                    if (input[r].top_out && vr.replies[r].status != 0U)
+                        throw std::runtime_error("hy4 HIP: non-finite MTP round pick");
+        } catch (...) {
+            (void)hipStreamSynchronize(s);
+            restore();
+            throw;
+        }
+        restore();
     }
 
     Forward::NextnOut nextn_rows(const std::uint32_t* toks, const float* hid, std::uint32_t R, std::uint32_t p0, bool want_top,
@@ -2332,9 +2451,10 @@ struct Forward::Impl {
         try {
             if (rows_form) {  // KV-only rows [0, R - outputs), then the output rows: each range in chunks of vr.max
                 const std::uint32_t kv_end = R - outputs;
-                for (std::uint32_t off = 0, rows_n = 0; (rows_n = rows::nextn_chunk(off, kv_end, vr.max)) != 0U; off += rows_n)
+                const auto width = std::min(vr.max, rows::kMaxVerifyRows);
+                for (std::uint32_t off = 0, rows_n = 0; (rows_n = rows::nextn_chunk(off, kv_end, width)) != 0U; off += rows_n)
                     nextn_chunk_rows(toks, hid, off, rows_n, p0, true);
-                for (std::uint32_t off = kv_end, rows_n = 0; (rows_n = rows::nextn_chunk(off, R, vr.max)) != 0U; off += rows_n)
+                for (std::uint32_t off = kv_end, rows_n = 0; (rows_n = rows::nextn_chunk(off, R, width)) != 0U; off += rows_n)
                     nextn_chunk_rows(toks, hid, off, rows_n, p0, false);
             }
             for (std::uint32_t r = 0; !rows_form && r < R; ++r) {
@@ -2422,7 +2542,7 @@ struct Forward::Impl {
             strix::HipMtpDraftHeadConfig cfg;
             cfg.hidden_size = c.hidden;
             cfg.vocab_size = c.vocab;
-            cfg.max_depth = 1U;  // one selection per call (begin_chain per call)
+            cfg.max_depth = nx.round_feed ? std::min(vr.max, Forward::kMtpPassRows) : 1U;
             cfg.full = false;
             cfg.source = strix::HipMtpDraftHeadSource::bf16;
             cfg.q4 = nx.head == NextnHead::q4;
@@ -2690,7 +2810,9 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
         throw std::invalid_argument("hy4 hip forward: layer range / context");
     if (o.prompt_rows != 0U && !prompt_window_ok(o.prompt_rows))
         throw std::invalid_argument("hy4 hip forward: prompt rows must be a multiple of 8, at least 16");
-    if (o.verify_rows > rows::kMaxVerifyRows) throw std::invalid_argument("hy4 hip forward: verify rows outside 0..8");
+    const auto verify_limit = o.wide_cohort && impl_->first == 0U && impl_->last == impl_->c.layers
+        ? rows::serve_verify_rows(rows::kMaxServeSlots) : rows::kMaxVerifyRows;
+    if (o.verify_rows > verify_limit) throw std::invalid_argument("hy4 hip forward: verify rows exceed the arena");
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
@@ -2706,7 +2828,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_iu4();
     if (impl_->rmax) impl_->allocate_prompt();
     if (impl_->vr.max) impl_->allocate_verify();
-    if (impl_->nx.on) impl_->allocate_nextn();
+    if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
 void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits) { impl_->forward_rows(tokens, logits); }
@@ -2776,6 +2898,18 @@ void Forward::import_slot_state(std::uint32_t lane, std::uint32_t rows, std::spa
     m.book.set_committed(lane, rows);
 }
 
+bool Forward::supports_mtp_round() const { return impl_->supports_mtp_round(); }
+void Forward::mtp_slot_rows(std::span<const MtpSlotRow> input, bool post) {
+    for (std::size_t base = 0; base < input.size(); base += kMtpPassRows)
+        impl_->mtp_slot_rows(input.subspan(base, std::min<std::size_t>(kMtpPassRows, input.size() - base)), post);
+}
+std::uint32_t* Forward::mtp_round_feed() { return impl_->nx.round_feed; }
+void Forward::mtp_round_read(std::uint32_t count, std::uint32_t* host) {
+    const auto* feed = impl_->nx.round_feed;
+    if (!feed || !host || count > kMtpRoundFeed) throw std::invalid_argument("hy4 HIP: invalid MTP round read");
+    check(hipMemcpyAsync(host, feed, count * sizeof(std::uint32_t), hipMemcpyDeviceToHost, impl_->s), "MTP feed read");
+    check(hipStreamSynchronize(impl_->s), "MTP feed sync");
+}
 bool Forward::slot_prefill_uses_verify_rows() const noexcept { return impl_->rmax == 0U; }
 void Forward::commit_slots(const std::uint32_t* accept) { impl_->commit_slots(accept); }
 const std::vector<float>& Forward::slot_prompt_logits() const noexcept { return impl_->slot_last; }

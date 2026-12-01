@@ -117,6 +117,7 @@ public:
 
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
+    o.lane_speculation = envcfg::flag("STRIX_HY4_LANE_SPEC", false);
     std::vector<std::string> args(arguments.begin(), arguments.end());
     const auto overrides = take_profile_options(args, o.profile);
     o.prompt_rows = overrides.prompt_rows;
@@ -147,8 +148,9 @@ Options parse_options(std::span<const std::string> arguments) {
             if (o.dfly.empty()) throw std::invalid_argument("--dfly takes FILE, beside or off");
         } else if (a == "--slots") {
             o.slots = number<std::uint32_t>(a, value());
-            if (o.slots == 0U || o.slots > hipbind::rows::kMaxVerifyRows)
-                throw std::invalid_argument("--slots must be 1.." + std::to_string(hipbind::rows::kMaxVerifyRows));
+            const auto maximum = o.lane_speculation ? hipbind::rows::kMaxServeSlots : hipbind::rows::kMaxVerifyRows;
+            if (o.slots == 0U || o.slots > maximum)
+                throw std::invalid_argument("--slots must be 1.." + std::to_string(maximum));
             o.slots_given = true;
         } else if (a == "--pair-cut") {
             o.pair_cut = number<std::uint32_t>(a, value());
@@ -172,7 +174,7 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
     if (o.pair_cut != 0U) {
-        if (!o.pair_rank || o.slots < 2U || o.prompt_rows.value_or(0U) != 0U)
+        if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows || o.prompt_rows.value_or(0U) != 0U)
             throw std::invalid_argument("Hy4 pair requires --rank 0|1, --slots 2..8 and verify-row prefill");
         if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
             o.head_q8.value_or(false))
@@ -293,6 +295,10 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("enabled", sv::Json(decision.enabled));
     speculation.set("source", sv::Json(std::string(decision.source)));
     speculation.set("exact", sv::Json(true));
+    const bool wide = options.lane_speculation && options.slots > 1U && options.pair_cut == 0U;
+    speculation.set("shared_row_cost", sv::Json(wide));
+    speculation.set("verify_round_rows", sv::Json(std::uint64_t{
+        wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows}));
     const auto block = ::strix::hy4::resolve_block_drafter(
         options.slots > 1U ? "off" : options.dfly, options.gguf, decision.enabled);
     speculation.set("mtp", sv::Json(decision.enabled && pack.next_token_block && draft_data::mtp));
@@ -333,6 +339,7 @@ const char* usage() {
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
            "  --slots N                 concurrent requests on one forward (default 1; N > 1: MTP chain per lane, no DFly2)\n"
+           "  STRIX_HY4_LANE_SPEC=1     up to 32 slots with shared MTP and verify rows on one node\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --pair-cut L --rank 0|1   exact layer pair with 2..8 slots and verify-row prefill\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"

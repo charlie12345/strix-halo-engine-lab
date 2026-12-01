@@ -1,12 +1,11 @@
 #pragma once
 
 #include "inkling2_mini_drafters.hpp"
-#include "inkling2_mini_resident_model.hpp"
+#include "inkling2_mini_resident_cohort.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
 #include "inkling2_mini_serve_options.hpp"
 #include "inkling2_mini_weight_device.hpp"
 #include "strix/device/gate.hpp"
-#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"

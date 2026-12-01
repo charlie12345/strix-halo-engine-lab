@@ -29,13 +29,7 @@ namespace strix::serve {
 template <class Model>
 class ResidentForwardPrograms {
 public:
-    ResidentForwardPrograms(Model& model, device::native::Stream stream, bool step_graphs)
-        : model_(model), stream_(stream), step_graphs_(step_graphs) {
-        if (decode_advance_enabled()) cohort_graphs_.use_external_upload();
-#if defined(__HIPCC__)
-        if (dist::hip_run_ahead_enabled()) run_ahead_.emplace();
-#endif
-    }
+    ResidentForwardPrograms(Model& model, device::native::Stream stream, bool step_graphs);
 
     static constexpr bool default_step_graphs =
 #if defined(__HIPCC__)
@@ -82,20 +76,9 @@ public:
     }
 
     void set_step_token(std::optional<unsigned> token) { step_token_ = token; }
-    void reset_step_graph() noexcept {
-        graph_.reset();
-        cohort_graphs_.reset();
-        window_graphs_.reset();
-        if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
-        if (mixed_graphs_) mixed_graphs_->reset();
-    }
+    void reset_step_graph() noexcept;
 
-    void invalidate_width_graphs() noexcept {
-        cohort_graphs_.invalidate();
-        window_graphs_.invalidate();
-        if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
-        if (mixed_graphs_) mixed_graphs_->invalidate();
-    }
+    void invalidate_width_graphs() noexcept;
 
     void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); }
     [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
@@ -325,12 +308,7 @@ public:
     }
 #endif
 
-    bool abandon_capture() noexcept {
-        graph_.invalidate();
-        window_graphs_.invalidate();
-        // try_launch closes even a failed capture before it returns or throws.
-        return false;
-    }
+    bool abandon_capture() noexcept;
     // A prompt drops the one-row step program only. The verify window programs are position-free like the cohort
     // programs (row positions and the slot come from the step block, every other address is fixed for this backend's
     // lifetime), so they stay captured across requests; a change of levers, head form or low-bit arithmetic still drops
@@ -341,10 +319,7 @@ public:
     }
 
     // Decode expert form this backend was built with (packed one-row form or the grouped tile kernel).
-    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
-        if (decode_readback_.reserve(model_.status_capacity() + 1U)) overlap.bind(decode_overlap_, forward);
-        else forward();
-    }
+    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward);
 
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
 
@@ -375,7 +350,7 @@ public:
         if (decode_overlap_) decode_overlap_->prepare_next();
     }
 
-    void finish() { finish_after(DeviceDecodeReadback::NoMainWork{}); }
+    void finish();
 
     // The head reads the final hidden rows and owns its own reply/status.
     // Layer flags can travel while that independent epilogue runs.

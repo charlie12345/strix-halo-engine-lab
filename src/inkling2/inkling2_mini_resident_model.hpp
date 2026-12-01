@@ -120,3 +120,7 @@ struct MiniResidentModel {
 using MiniResidentDecoder = serve::ResidentDecoder<MiniResidentModel>;
 
 }  // namespace strix::inkling2
+
+namespace strix::serve {
+extern template class ResidentDecoder<inkling2::MiniResidentModel>;
+}  // namespace strix::serve

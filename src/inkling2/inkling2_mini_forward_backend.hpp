@@ -2290,3 +2290,7 @@ private:
 };
 
 }  // namespace strix::inkling2
+
+namespace strix::serve {
+extern template class ResidentForwardPrograms<inkling2::MiniForwardBackend>;
+}  // namespace strix::serve

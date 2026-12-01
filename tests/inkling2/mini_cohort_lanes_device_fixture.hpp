@@ -6,9 +6,8 @@
 // lane appended at every visit and the lane's recurrent histories must equal those of the same sequence stepped
 // alone through slot 0. The DIGEST lines (FNV-1a 64) let two builds be compared without logits leaving the process.
 
-#include "inkling2/inkling2_mini_resident_model.hpp"
+#include "inkling2/inkling2_mini_resident_cohort.hpp"
 #include "strix/serve/cohort_decode.hpp"
-#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prompt_piece.hpp"
 #if !defined(__HIPCC__)
 #include "mini_cohort_grouped_gate_cuda.hpp"

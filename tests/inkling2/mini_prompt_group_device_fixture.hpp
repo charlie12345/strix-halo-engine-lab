@@ -14,10 +14,9 @@
 // member). --sliced exercises the experimental shared projection passes with the same BF16 operands and checks
 // whether their state and scores are bitwise identical to the solo reference.
 
-#include "inkling2/inkling2_mini_resident_model.hpp"
+#include "inkling2/inkling2_mini_resident_cohort.hpp"
 #include "inkling2/inkling2_mini_serve_options.hpp"
 #include "strix/serve/cohort_decode.hpp"
-#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
 
 #include <algorithm>

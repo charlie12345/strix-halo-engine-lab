@@ -32,11 +32,12 @@ struct PreparedPolicy : strix::attn_core::dense::PreparedBf16Policy<128U, 2U, tr
     static constexpr float kScaleLog2 = 0.125F * 1.4426950408889634F;
 };
 
-bool prepared_row_pages(strix::kv::Form form, bool bench) {
+bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U) {
     namespace dense = strix::attn_core::dense;
     namespace grouped = strix::attn::kv_grouped_rows;
-    constexpr unsigned slots = 512U, first = 511U, width = 256U, heads = 2U, extent = 24U, decode_rows = 64U;
-    constexpr unsigned rows_per_prefill = 128U, window = 257U, blocks = slots / grouped::page_rows;
+    constexpr unsigned width = 256U, heads = 2U, extent = 24U, decode_rows = 64U;
+    constexpr unsigned rows_per_prefill = 128U, window = 257U;
+    const unsigned first = slots - 1U, blocks = 1U + first / grouped::page_rows;
     using strix::attn_core::PreparedGqaAttentionRows;
     const auto stride = grouped::stride(form, 128U, 128U);
     const auto plane_bytes = stride * grouped::page_rows;
@@ -103,6 +104,72 @@ bool prepared_row_pages(strix::kv::Form form, bool bench) {
         reference(image(first + row, 1U, row, b.get()));
     Runtime::synchronize();
     if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), decode_rows * width * sizeof(float)) != 0) return false;
+    if (form == strix::kv::Form::bf16 && slots == 512U) {
+        using Paged = dense::PreparedPagedRowPolicy<PreparedPolicy, strix::kv::Form::bf16>;
+        kv_q_cases::Buffer<Runtime, unsigned> descriptor(6U);
+        auto* const pos = descriptor.get();
+        auto* const slot = pos + 2U;
+        auto* const writes = slot + 2U;
+        slot[0] = slot[1] = 0U;
+        writes[0] = writes[1] = strix::state::kLaneWrites;
+        kv_q_cases::Buffer<Runtime, strix::state::SlotEntry> entry(2U);
+        entry.get()[0] = {reinterpret_cast<std::uintptr_t>(batch_table.get()), 0U, 0U, blocks, 0U};
+        entry.get()[1] = {reinterpret_cast<std::uintptr_t>(solo_table.get()), 0U, 0U, blocks, 0U};
+        const dense::PreparedPagedStepLanes step{{pos, slot, writes, entry.get(), 1U, 2U, 2U},
+            {0U, 0U}, batch_pages.key_offset, batch_pages.value_offset, slots, true};
+        const unsigned frontier = first + decode_rows;
+        const auto copy_slot = [&](unsigned index) {
+            for (const bool value : {false, true})
+                std::memcpy(solo_pages.row(index, value, stride), batch_pages.row(index, value, stride), stride);
+        };
+        bool identical = true;
+        for (const bool cohort : {false, true}) {
+            if (cohort) {
+                for (unsigned index = 0U; index < slots; ++index) copy_slot(index);
+            }
+            hipStream_t stream{};
+            hipGraph_t graph{};
+            hipGraphExec_t executable{};
+            Runtime::check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+            Runtime::check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+            const unsigned count = cohort ? 2U : 1U;
+            const auto prepared = image(frontier, count, 0U, a.get());
+            if (cohort) {
+                Runtime::check(dense::append_prepared_bf16_step_lanes<Paged>(1U, window, extent, prepared, step,
+                    zero.get(), failure.get(), stream, workspace));
+            } else {
+                Runtime::check(dense::append_prepared_paged_rows<PreparedPolicy, true>(1U, window, extent,
+                    prepared, cache, batch_pages, form, failure.get(), stream, workspace,
+                    dense::lane_key_splits(frontier, window), pos));
+            }
+            Runtime::check(hipStreamEndCapture(stream, &graph));
+            Runtime::check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0U));
+            for (unsigned repeat = 0U; repeat < 2U; ++repeat) {
+                pos[0] = frontier + (cohort ? 2U : 0U) + repeat * count;
+                pos[1] = pos[0] + 1U;
+                slot[0] = slot[1] = cohort ? repeat : 0U;
+                Runtime::check(hipGraphLaunch(executable, stream));
+                Runtime::check(hipStreamSynchronize(stream));
+                for (unsigned row = 0U; row < count; ++row) reference(image(pos[row], 1U, row, b.get()));
+                Runtime::synchronize();
+                identical = identical && *failure.get() == 0U &&
+                    std::memcmp(a.get(), b.get(), count * width * sizeof(float)) == 0;
+                const auto pages = slot[0] == 0U ? batch_pages : solo_pages;
+                for (unsigned row = 0U; row < count; ++row) {
+                    const unsigned index = pos[row] % slots;
+                    identical = identical && std::memcmp(pages.row(index, false, stride), cache.keys + index * 128U,
+                        stride) == 0 && std::memcmp(pages.row(index, true, stride), cache.values + index * 128U,
+                        stride) == 0;
+                    if (cohort && repeat == 0U) copy_slot(index);
+                }
+            }
+            Runtime::check(hipGraphExecDestroy(executable));
+            Runtime::check(hipGraphDestroy(graph));
+            Runtime::check(hipStreamDestroy(stream));
+        }
+        if (!identical) return false;
+        std::puts("prepared paged BF16 single-row and cohort graphs replay at new positions and slots OK");
+    }
     const auto name = strix::kv::name(form);
     std::printf("prepared paged %.*s prefill and %u-row ring wrap OK\n",
                 static_cast<int>(name.size()), name.data()(), decode_rows);
@@ -111,16 +178,41 @@ bool prepared_row_pages(strix::kv::Form form, bool bench) {
         hipEvent_t start{}, stop{};
         Runtime::check(hipEventCreate(&start));
         Runtime::check(hipEventCreate(&stop));
-        Runtime::check(hipEventRecord(start, nullptr));
-        for (unsigned i = 0U; i < repeats; ++i) batch();
-        Runtime::check(hipEventRecord(stop, nullptr));
-        Runtime::check(hipEventSynchronize(stop));
-        float ms = 0.0F;
-        Runtime::check(hipEventElapsedTime(&ms, start, stop));
+        const auto measure = [&](auto run) {
+            run();
+            Runtime::check(hipEventRecord(start, nullptr));
+            for (unsigned i = 0U; i < repeats; ++i) run();
+            Runtime::check(hipEventRecord(stop, nullptr));
+            Runtime::check(hipEventSynchronize(stop));
+            float ms = 0.0F;
+            Runtime::check(hipEventElapsedTime(&ms, start, stop));
+            return static_cast<double>(ms) * 1000.0 / repeats;
+        };
+        std::printf("prepared paged %.*s: %.3f us / %u rows, window %u\n",
+                    static_cast<int>(name.size()), name.data(), measure(batch), decode_rows, window);
+        if (form == strix::kv::Form::bf16) {
+            std::array<dense::PreparedBf16Lane, 16U> linear{};
+            for (unsigned i = 0U; i < linear.size(); ++i)
+                linear[i] = {cache.keys, cache.values, first + i, slots, 1U};
+            for (const unsigned rows : {1U, 8U, 16U}) {
+                const auto paged_run = [&] {
+                    Runtime::check(dense::append_prepared_paged_lanes<PreparedPolicy, true>(1U, window, extent,
+                        image(0U, rows, 0U, a.get()), cache, std::span(lanes).first(rows), form,
+                        failure.get(), nullptr, workspace));
+                };
+                const auto linear_run = [&] {
+                    Runtime::check(dense::append_prepared_bf16_lanes<PreparedPolicy>(1U, window, extent,
+                        image(0U, rows, 0U, b.get()), std::span(linear).first(rows), zero.get(),
+                        failure.get(), nullptr, workspace));
+                };
+                const auto la = measure(linear_run), pa = measure(paged_run);
+                const auto pb = measure(paged_run), lb = measure(linear_run);
+                std::printf("prepared BF16 %u rows, window %u: linear %.3f/%.3f us, paged %.3f/%.3f us\n",
+                            rows, window, la, lb, pa, pb);
+            }
+        }
         Runtime::check(hipEventDestroy(start));
         Runtime::check(hipEventDestroy(stop));
-        std::printf("prepared paged %.*s: %.3f us / %u rows, window 65\n",
-                    static_cast<int>(name.size()), name.data()(), static_cast<double>(ms) * 1000.0 / repeats, decode_rows);
     }
     return true;
 }
@@ -148,6 +240,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "prepared page fixture differs for %s\n", strix::kv::name(form).data());
                 return 1;
             }
+        }
+        if (!prepared_row_pages(Form::bf16, false, 509U)) {
+            std::fputs("prepared BF16 pages differ at an unaligned ring wrap\n", stderr);
+            return 1;
         }
     }
     const bool pass =

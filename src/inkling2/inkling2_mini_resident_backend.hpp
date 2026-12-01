@@ -49,7 +49,7 @@
 
 namespace strix::inkling2 {
 
-// Slot directory states of the cohort decode programs (strix/exec/step_lanes.hpp): every slot's K plane,
+// Slot directory states of the cohort decode programs: every slot's K plane (or its KV page table),
 // V plane, convolution histories and convolution tape (staged windows of a mixed step), in that order.
 inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneTape = 3U,
                                kMiniLaneDraftTaps = 4U, kMiniLaneStates = 5U;
@@ -1256,8 +1256,13 @@ private:
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
         namespace dense = attn_core::dense;
+        const auto& front_kv = visits.front().state.kv;
+        const bool cohort_capture = cohort_graphs_.capturing();
+        const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
+        const auto* indirect = window_lanes_ ? window_lanes_ :
+            (cohort_lanes_ && (cohort_capture || paged_bf16) ? &*cohort_lanes_ : nullptr);
         const auto host_attention_positions = [&] {
-            return !step && !device_position && !window_lanes_ && !cohort_graphs_.capturing();
+            return !step && !device_position && !window_lanes_ && !cohort_capture;
         };
         const auto share_kv = [&](const MiniResidentAttentionGroup& group) {
             return share_decode_kv_ && host_attention_positions() && route_.attention_rows == 1U &&
@@ -1267,7 +1272,8 @@ private:
         const auto admit = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto attention = image_of(group, base);
             if (group.state.kv.pages) {
-                if (!host_attention_positions() || !valid_mini_hip_attention_rows(visit, attention))
+                const bool replay = group.state.kv.form == kv::Form::bf16 && (indirect || (step && device_position));
+                if ((!replay && !host_attention_positions()) || !valid_mini_hip_attention_rows(visit, attention))
                     check(hipErrorInvalidValue);
                 return;
             }
@@ -1307,7 +1313,7 @@ private:
                 const auto window_splits = key_splits(window);
                 if (group.state.kv.pages)
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
-                        failure, stream_, workspace(window_splits), window_splits);
+                        failure, stream_, workspace(window_splits), window_splits, device_position);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
                                                         workspace(window_splits), window_splits, device_position);
             };
@@ -1339,12 +1345,27 @@ private:
                 failure, stream_, attention_partials_.span());
         };
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
-            const auto* indirect = window_lanes_ ? window_lanes_ :
-                (cohort_graphs_.capturing() && cohort_lanes_ ? &*cohort_lanes_ : nullptr);
             if (indirect) {
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
+                if (kv.pages) {
+                    using Policy = dense::PreparedPagedRowPolicy<detail::MiniHipAttentionPolicy, strix::kv::Form::bf16>;
+                    const unsigned window = mini_prepared_gqa_window(visit);
+                    unsigned eager_splits = 0U;
+                    if (host_attention_positions()) {
+                        for (const auto& group : lanes) {
+                            const auto last = group.chunk.first_position + group.chunk.rows - 1U;
+                            eager_splits = std::max(eager_splits, dense::lane_key_splits(last, window));
+                        }
+                    }
+                    check(dense::append_prepared_bf16_step_lanes<Policy>(
+                        kKvHeads, window, kRelativeExtent, packed,
+                        dense::PreparedPagedStepLanes{indirect->lanes, indirect->plane(kMiniLaneKeys, kv.pages.blocks),
+                            kv.pages.key_offset, kv.pages.value_offset, kv.slots, kv.wrapped},
+                        zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits));
+                    return;
+                }
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kMiniLaneKeys, kv.keys), indirect->plane(kMiniLaneValues, kv.values),
@@ -1521,7 +1542,8 @@ private:
             // the image producer, so it keeps the image route.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            if (single && !single->state.kv.pages && !adapter.null_applications && route_.attention_rows >= rows &&
+            if (single && single->state.kv.form == kv::Form::bf16 && !adapter.null_applications &&
+                route_.attention_rows >= rows &&
                 mini_hip_bias_in_attention(rows, key_splits(image_of(*single, 0U)), device_position,
                                            work.relative_features, bias_weights)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
@@ -1529,7 +1551,7 @@ private:
                               lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace};
                 check(prepare(projected));
                 check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
-                                                                 work.relative_features, bias_weights, failure, stream_));
+                    work.relative_features, bias_weights, failure, stream_, single->state.kv.pages));
             } else
 #else
             // A single multi-row prompt chunk in one window projects the relative bias inside the CUDA flash (lever

@@ -185,7 +185,7 @@ public:
           tensor_formats_(tensor_formats),
           tensor_weights_(tensor_formats.target() ? std::make_unique<MiniTargetTensorWeights>(
               checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows, stream_.get()) : nullptr),
-          backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && !eager_kv() && cold_layers == 0U,
+          backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && replayable_kv() && cold_layers == 0U,
                    admits_served_route(served_route) || explicit_packed_cohort, lowbit.arithmetic, verify_limit_,
                    cold_layers ? std::function<void(unsigned)>{[this](unsigned layer) { load_cold_experts(layer); }}
                                : std::function<void(unsigned)>{}),
@@ -1625,6 +1625,14 @@ private:
         return layout_.paged() || layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;
     }
 
+    [[nodiscard]] bool replayable_kv() const {
+#if defined(__HIPCC__)
+        return layout_.kv_form() == kv::Form::bf16 && layout_.host_kv_elements_per_plane() == 0U;
+#else
+        return !eager_kv();
+#endif
+    }
+
     static kv::Form resident_kv_form(kv::Form form, [[maybe_unused]] unsigned kv_host_tail_rows,
                                      [[maybe_unused]] bool paged) {
 #if defined(__HIPCC__)
@@ -1641,7 +1649,11 @@ private:
     using Slot = session::ResidentRowSlot<MiniSessionStatePlan, mini_gpu::Buffer, mini_gpu::MappedHostBuffer>;
 #endif
 
-    // Directory entry of every allocated slot (K plane, V plane, histories): the state::StateTable layout the
+    static const void* key_lane_base(const session::KvRowPlanes& planes) {
+        return planes.page_table ? static_cast<const void*>(planes.page_table) : planes.keys.data();
+    }
+
+    // Directory entry of every allocated slot (KV or page table, histories): the state::StateTable layout the
     // cohort programs read. Slots never move, so programs stay valid when slots are added.
     void publish_slot_directory() {
         slot_directory_host_.assign(std::size_t{kMiniLaneStates} * slot_capacity_, state::SlotEntry{});
@@ -1651,7 +1663,7 @@ private:
                 slot_directory_host_[std::size_t{lane_state} * slot_capacity_ + slot] = {
                     reinterpret_cast<std::uint64_t>(base), 0U, 0U, capacity, 0U};
             };
-            entry(kMiniLaneKeys, planes.keys.data(), cohort_context_);
+            entry(kMiniLaneKeys, key_lane_base(planes), cohort_context_);
             entry(kMiniLaneValues, planes.values.data(), cohort_context_);
             entry(kMiniLaneHistory, slots_[slot]->history().data(), cohort_context_);
             const auto taps = group_draft_taps(static_cast<unsigned>(slot));
@@ -1672,7 +1684,7 @@ private:
         const auto view = table ? exec::cohort_table_lane_view(table, slot_directory_.data(), slot_capacity_, width)
                                 : exec::step_lane_view(backend_.cohort_block(), slot_directory_.data(), slot_capacity_, width);
         return {view,
-                {reinterpret_cast<std::uintptr_t>(planes.keys.data()), reinterpret_cast<std::uintptr_t>(planes.values.data()),
+                {reinterpret_cast<std::uintptr_t>(key_lane_base(planes)), reinterpret_cast<std::uintptr_t>(planes.values.data()),
                  reinterpret_cast<std::uintptr_t>(owner.history().data())}};
     }
 
@@ -1772,7 +1784,7 @@ private:
         const auto planes = owner.planes();
         program.lanes.lanes.entries = slot_directory_.data();
         program.lanes.lanes.slots = slot_capacity_;
-        program.lanes.base = {reinterpret_cast<std::uintptr_t>(planes.keys.data()),
+        program.lanes.base = {reinterpret_cast<std::uintptr_t>(key_lane_base(planes)),
                               reinterpret_cast<std::uintptr_t>(planes.values.data()),
                               reinterpret_cast<std::uintptr_t>(owner.history().data())};
         return program;
@@ -3058,7 +3070,7 @@ private:
 #if defined(__HIPCC__)
     // Cohort lane mode (EXACT: each lane keeps its one-row step bits), on by default for the served passes and the
     // incumbent cohort body; STRIX_INKLING_HIP_LANES=0 keeps one launch per lane for those stages.
-    const bool hip_eager_lanes_{!layout_.paged() && strix::envcfg::flag("STRIX_INKLING_HIP_LANES", true)};
+    const bool hip_eager_lanes_{strix::envcfg::flag("STRIX_INKLING_HIP_LANES", true)};
     const bool hip_cohort_graphs_{strix::envcfg::flag("STRIX_COHORT_GRAPHS", true)};
     mini_gpu::Buffer<state::SlotEntry> slot_directory_{(hip_eager_lanes_ || backend_.step_graphs() || resident_draft_window_) ?
         std::size_t{kMiniLaneStates} * slot_capacity_ : 0U};

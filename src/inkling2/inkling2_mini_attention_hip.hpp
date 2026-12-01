@@ -89,13 +89,14 @@ inline hipError_t enqueue_mini_hip_attention(
 
 inline hipError_t enqueue_mini_hip_paged_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
-    MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits) {
+    MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits,
+    const std::uint32_t* device_position = nullptr) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
     namespace dense = attn_core::dense;
     const auto launch = [&]<class Policy>() {
-        return dense::append_prepared_paged_rows<Policy>(
+        return dense::append_prepared_paged_rows<Policy, true>(
             kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache,
-            kv.pages, kv.form, failure, stream, workspace, splits);
+            kv.pages, kv.form, failure, stream, workspace, splits, device_position);
     };
     return detail::mini_hip_prefill_rows(rows.count, splits)
         ? launch.template operator()<detail::MiniHipAttentionPrefillPolicy>()
@@ -107,7 +108,7 @@ inline hipError_t enqueue_mini_hip_paged_lanes(
     std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form, unsigned* failure,
     hipStream_t stream, std::span<float> workspace) {
     if (!valid_mini_visit(visit)) return hipErrorInvalidValue;
-    return attn_core::dense::append_prepared_paged_lanes<detail::MiniHipAttentionPolicy>(
+    return attn_core::dense::append_prepared_paged_lanes<detail::MiniHipAttentionPolicy, true>(
         kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, lanes, form,
         failure, stream, workspace);
 }
@@ -135,12 +136,19 @@ inline hipError_t enqueue_mini_hip_paged_lanes(
 template <bool ProducersCheckBiasAndSinks = false>
 inline hipError_t enqueue_mini_hip_attention_projected(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
-    const float* features, const std::uint16_t* weights, unsigned* failure, hipStream_t stream) {
+    const float* features, const std::uint16_t* weights, unsigned* failure, hipStream_t stream,
+    attn::kv_grouped_rows::Pages pages = {}) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
+    const attn_core::RelativeBiasProjection projection{features, weights, kQueryHeads, kRelativeExtent};
+    if (pages) {
+        return attn_core::dense::append_prepared_paged_rows<detail::MiniHipAttentionProjectedPolicy,
+                                                            ProducersCheckBiasAndSinks>(
+            kKvHeads, mini_prepared_gqa_window(visit), 0U, rows, cache, pages, kv::Form::bf16,
+            failure, stream, {}, 1U, nullptr, projection);
+    }
     return attn_core::dense::append_prepared_bf16_projected<detail::MiniHipAttentionProjectedPolicy,
                                                             ProducersCheckBiasAndSinks>(
-        kKvHeads, mini_prepared_gqa_window(visit), rows, cache,
-        attn_core::RelativeBiasProjection{features, weights, kQueryHeads, kRelativeExtent}, failure, stream);
+        kKvHeads, mini_prepared_gqa_window(visit), rows, cache, projection, failure, stream);
 }
 
 inline hipError_t enqueue_mini_hip_attention(

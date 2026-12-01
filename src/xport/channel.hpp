@@ -24,14 +24,14 @@ struct RxView {
     const void* payload = nullptr;
     const std::uint64_t* flag = nullptr;  // device pointer of the RX flag
     std::uint64_t sequence = 0;
-    // Device-memory gate (measurement: with every block polling the host flag, a 196 KB consumer's 192 pollers slowed the whole
-    // exchange 2.4x): block 0 polls the host flag and opens the gate, the other blocks poll the gate in L2. nullptr:
-    // every block polls the host flag.
+    // Device-memory gate: block 0 caches the host release in L2. Other blocks poll
+    // the gate with periodic probes of the host flag so they can run before block 0.
+    // nullptr: every block polls the host flag directly.
     std::uint64_t* gate = nullptr;
     // Bounded wait (backstop for a host side that never releases the flag: dead or stuck progress thread): after
     // `budget` shader cycles spent polling (channel_device.hpp WaitMeter: clock64 deltas, no message inside the poll
-    // loop) the poller records `sequence` once in `abort` (host-mapped, sticky: the first expiry stays), opens the gate
-    // and traps before reading payload; the owner's check() publishes terminal failure to the peer.
+    // loop) the poller records `sequence` once in `abort` (host-mapped, sticky: the first expiry stays)
+    // and traps before reading payload. The host progress thread or owner publishes terminal failure to the peer.
     // budget 0 (or abort nullptr) = unbounded: the form of every view built without them.
     std::uint64_t* abort = nullptr;
     std::uint64_t budget = 0;

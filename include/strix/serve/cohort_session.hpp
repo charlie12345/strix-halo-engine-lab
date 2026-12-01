@@ -108,6 +108,7 @@ private:
     double queue_max_wait_ms_;
     const std::uint32_t prompt_slice_;
     const std::uint32_t prompt_slice_decoding_;
+    const PrefillGroupPolicy prompt_group_;
     std::unique_ptr<CohortLaneStore> home_;  // before cohort_: the decoder borrows it (CohortConfig::lane_home)
     CohortDecoder cohort_;
     session::KvStore store_;

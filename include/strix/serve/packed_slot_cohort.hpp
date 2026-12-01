@@ -28,7 +28,16 @@ struct PackedPromptPasses {
     std::uint32_t group_rows = 0;
     PromptPieceRule pieces{};  // optional bit-safe cuts of a lone prompt chunk
     bool emits_first = true;   // false holds back the prompt's last token for decode
+    const char* group_reason = "packed-slot-rows";
 };
+
+// A wider native prefill window is optional. When the packed forward has the solo
+// row arithmetic, its own width is still available for short whole prompts.
+[[nodiscard]] constexpr PackedPromptPasses packed_short_prompt_passes(std::uint32_t solo_rows,
+    std::uint32_t packed_rows, std::uint32_t wide_rows, bool group, bool ride, PromptPieceRule pieces = {}) noexcept {
+    return {.rows = solo_rows, .members = group ? 0U : 1U, .ride = ride,
+            .group_rows = group ? std::max(packed_rows, wide_rows) : 0U, .pieces = pieces};
+}
 
 // No device drafter (the default Drafts of PackedSlotCohort).
 struct NoSlotDrafts {
@@ -88,6 +97,7 @@ public:
         ride_ = passes.ride;
         pieces_ = passes.pieces;
         emits_first_ = passes.emits_first;
+        group_reason_ = passes.group_reason;
         const auto rows = std::max(prompt_rows_, group_rows_);
         if (picks_.size() < rows) picks_.resize(rows);
     }
@@ -108,7 +118,7 @@ public:
         const auto rows = group_rows_ != 0U ? group_rows_ : prompt_rows_;
         const auto window = group_rows_ != 0U ? group_rows_ : row_limit_;
         return {.members = prompt_members_, .rows = rows, .member_rows = rows, .windows = prompt_members_,
-                .local_rows = rows, .window_rows = window, .burst_rows = group_rows_};
+                .local_rows = rows, .window_rows = window, .reason = group_reason_, .burst_rows = group_rows_};
     }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -254,6 +264,7 @@ private:
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
     std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_, group_rows_ = 0;
+    const char* group_reason_ = "packed-slot-rows";
     bool ride_ = true, emits_first_ = true;
     PromptPieceRule pieces_{};
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;

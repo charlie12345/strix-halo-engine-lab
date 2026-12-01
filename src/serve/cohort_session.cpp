@@ -43,6 +43,7 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
       queue_selection_(config.memory_budget == 0U ? config.admission : QueueSelection::fifo),
       queue_max_wait_ms_(config.admission_max_wait_ms),
       prompt_slice_(config.prompt_slice), prompt_slice_decoding_(config.prompt_slice_decoding),
+      prompt_group_(config.prompt_group),
       home_(lane_home(backend, owner_.retention)), cohort_(backend, with_home(std::move(config), home_.get())),
       store_(slots_, 1U, request_lease_hooks()),
       runtime_(queue, *this, store_, {.enabled = false, .store = false}, [&] {
@@ -85,9 +86,27 @@ void CohortSession::configure_api(ApiConfig& config) const {
     runtime_.configure_api(config);
     config.http_slots = slots_;
     const auto sampling = config.capabilities_extra;
+    const auto capacity = backend_.prompt_group_capacity();
+    const auto members = std::min<std::uint64_t>({slots_, prompt_group_.max_members, capacity.members});
+    const auto rows = std::min<std::uint64_t>(prompt_group_.max_rows, capacity.rows);
+    const bool groups = prompt_group_.groups() && members >= 2U && rows >= 2U &&
+                        capacity.member_rows != 0U && capacity.windows >= 2U &&
+                        capacity.window_rows != 0U && capacity.local_rows >= 2U;
+    Json prefill = Json::object();
+    prefill.set("requested", prompt_group_.name());
+    prefill.set("effective", groups);
+    prefill.set("max_members", groups ? members : std::uint64_t{1});
+    prefill.set("max_rows", rows);
+    prefill.set("short_rows", std::uint64_t{prompt_group_.short_rows});
+    prefill.set("rejected_class_mask", std::uint64_t{capacity.rejected_class_mask});
+    prefill.set("reason", !prompt_group_.groups() ? "policy-off" : slots_ < 2U ? "one-slot" : capacity.reason);
     config.capabilities_extra = [sampling, slots = slots_, physical = backend_.rows_per_forward(),
-                                 round = backend_.rows_per_round(), selection = queue_selection_](Json& value) {
-        sampling(value);
+                                 round = backend_.rows_per_round(), selection = queue_selection_,
+                                 gather = owner_.arrival_gather, prefill = std::move(prefill)](Json& value) {
+        if (sampling) sampling(value);
+        value.set("scheduler", "cohort");
+        value.set("arrival_gather_us", static_cast<std::uint64_t>(slots > 1U ? gather.count() : 0));
+        value.set("prefill_group", prefill);
         value.set("batch_decode", Json(slots > 1U));
         value.set("decode_slots", Json(static_cast<std::uint64_t>(slots)));
         value.set("decode_physical_rows", Json(static_cast<std::uint64_t>(physical)));

@@ -55,6 +55,31 @@ bool throws(F&& f) {
     return false;
 }
 
+void packed_width_survives_wide_decline() {
+    constexpr std::array prompts{std::array{1U, 2U}, std::array{3U, 4U}};
+    Engine engine;
+    engine.group_rows = kRows;
+    sv::PackedSlotCohort cohort(engine, 2U, kRows, 4096U);
+    cohort.set_prompt_passes(sv::packed_short_prompt_passes(kPromptRows, kRows, 0U, true, false));
+    sv::CohortConfig config;
+    config.prompt_slice = kPromptRows;
+    config.burst_admission = true;
+    config.context_draft = false;
+    sv::CohortDecoder decoder(cohort, config);
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+        sv::CohortRequest request;
+        request.id = i;
+        request.prompt.assign(prompts[i].begin(), prompts[i].end());
+        request.max_tokens = 1U;
+        decoder.submit(std::move(request));
+    }
+    decoder.run();
+    CHECK(decoder.prompt_groups() == 1U && engine.widest_group == kRows);
+    for (const auto& result : decoder.take_finished()) {
+        CHECK(result.error.empty() && result.ids == std::vector<std::uint32_t>{pick(prompts[result.id].back(), 1U)});
+    }
+}
+
 void grouped_burst_matches_solo() {
     constexpr std::uint32_t kDecodeRows = 16, kLoneRows = 64, kGroupRows = 512;
     constexpr std::array lengths{177U, 203U, 143U, 121U, 206U, 119U, 150U, 115U};
@@ -138,6 +163,7 @@ int main() {
     const std::uint32_t five[] = {1, 2, 3, 4, 5};
     std::uint32_t top5[5] = {};
     CHECK(throws([&] { cohort.verify(over, five, top5); }));  // a verify forward keeps the row limit
+    packed_width_survives_wide_decline();
     grouped_burst_matches_solo();
     {
         Engine wide_engine;

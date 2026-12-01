@@ -53,7 +53,7 @@ std::uint32_t guess(const std::vector<std::uint32_t>& ctx) {
 
 // Fake engine with the EngineOps surface the adapter uses; logs every call (the pair test compares both ranks).
 struct FakeGlm {
-    explicit FakeGlm(std::uint32_t slots, std::uint32_t chunk) : ctx(slots), spec(slots), chunk_rows(chunk) {}
+    explicit FakeGlm(std::uint32_t slots, std::uint32_t chunk) : ctx(slots), spec(slots), chunk_rows(chunk), pending_(slots) {}
     std::vector<std::vector<std::uint32_t>> ctx;  // per slot: committed tokens (prompt, then kept rows)
     std::vector<gs::SlotSpec> spec;
     std::uint32_t chunk_rows;
@@ -103,6 +103,7 @@ struct FakeGlm {
         st.conf.push_back(0.7F);
     }
     std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows) {
+        if (rows.size() > gs::kMaxRows) throw std::logic_error("step exceeds the physical row budget");
         ++step_calls;
         std::string s = "step";
         std::vector<std::uint32_t> out;
@@ -139,6 +140,7 @@ struct FakeGlm {
         for (const auto slot : slots) (void)spec_draft(slot);
     }
     gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
+        if (rows.size() > gs::kMaxRows) throw std::logic_error("verify exceeds the physical row budget");
         ++verify_calls;
         std::string s = "verify";
         gs::SpecStageOut out;
@@ -187,7 +189,7 @@ struct FakeGlm {
         if (rows > gs::kMaxRows) throw std::logic_error("catch-up batch exceeds the verify budget");
         if (keeps.size() > 1) ++keep_batches;
     }
-    std::vector<std::uint32_t> pending_ = std::vector<std::uint32_t>(8, 0U);
+    std::vector<std::uint32_t> pending_;
 };
 
 // prefill_mtp's seed records the pending token for spec_draft's context
@@ -339,14 +341,20 @@ private:
 };
 
 // Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
-std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true, bool batch = false) {
+std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true, bool batch = false,
+                       sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy) {
     const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush") +
                              (eager ? " eager" : " lazy");
     std::cerr << name << '\n';
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
-    Engine e0(8, 4), e1(8, 4);
+    const bool wide = lane_spec != sv::PairLaneSpec::legacy;
+    const auto slots = wide ? n : 8U;
+    Engine e0(slots, 4), e1(slots, 4);
     auto cc = config(kmax, 4, eager);
+    cc.slots = slots;
+    cc.lane_spec = lane_spec;
+    cc.mtp = cc.mtp || wide;
     cc.batch_mtp = batch;
     cc.sparse_drafts = batch;
     auto b0 = gs::make_glm_cohort(e0, cc);
@@ -364,15 +372,30 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
         }
     });
     std::vector<sv::CohortResult> res;
-    const auto reqs = requests(n);
+    auto reqs = requests(n);
+    if (wide) for (auto& req : reqs) req.stop.clear();
     try {
         sv::ReplicatedCohort rep(*b0, t0, options);
-        sv::CohortDecoder dec(rep, gs::glm_cohort_scheduling(cc));
-        for (std::size_t i = 0; i < reqs.size() / 2; ++i) dec.submit(reqs[i]);
-        for (int s = 0; s < 3; ++s) dec.step();
-        for (std::size_t i = reqs.size() / 2; i < reqs.size(); ++i) dec.submit(reqs[i]);
+        auto schedule = gs::glm_cohort_scheduling(cc);
+        if (lane_spec == sv::PairLaneSpec::speculate)
+            check(sv::max_draft_for_live(schedule, n) != 0U, name + ": live-width cap permits drafts");
+        sv::CohortDecoder dec(rep, std::move(schedule));
+        const auto first = wide ? 0U : reqs.size() / 2;
+        for (std::size_t i = 0; i < first; ++i) dec.submit(reqs[i]);
+        if (!wide) for (int s = 0; s < 3; ++s) dec.step();
+        for (std::size_t i = first; i < reqs.size(); ++i) dec.submit(reqs[i]);
+        if (lane_spec == sv::PairLaneSpec::speculate) {
+            bool drafted_at_width = false;
+            for (unsigned step = 0; step < 512 && !drafted_at_width; ++step) {
+                const auto before = e0.accepted_drafts;
+                dec.step();
+                drafted_at_width = dec.live() == n && e0.last_flags == n && e0.accepted_drafts > before;
+            }
+            check(drafted_at_width, name + ": accepted drafts while all lanes were decoding");
+        }
         dec.run();
         res = dec.take_finished();
+        if (wide) check(dec.peak_live() == n, name + ": reached requested live width");
         rep.close();
     } catch (const std::exception& e) {
         check(false, name + ": rank 0 threw " + e.what());
@@ -380,11 +403,13 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     }
     follower.join();
     check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
+    if (lane_spec == sv::PairLaneSpec::plain)
+        check(e0.verify_calls == 0U && e0.step_calls > 0U, name + ": plain steps only");
     check_results(res, reqs, name);
     check(e0.log == e1.log, name + ": both ranks' engines made the same calls in the same order (" +
                                 std::to_string(e0.log.size()) + " vs " + std::to_string(e1.log.size()) + ")");
     if (kmax != 0U) check(e0.accepted_drafts != 0U, name + ": drafts are accepted on the pair");
-    if (batch) check(e0.keep_batches > 0 && e0.keep_batches == e1.keep_batches,
+    if (batch && n > 1U) check(e0.keep_batches > 0 && e0.keep_batches == e1.keep_batches,
                      name + ": both ranks use the batched keep path");
     return messages;
 }
@@ -503,6 +528,10 @@ void run_pacing() {
 int main() {
     try {
         run_pacing();
+        for (const auto n : {1U, 2U, 4U, 8U, 16U, 32U}) {
+            (void)run_pair(n, 3U, true, true, true, sv::PairLaneSpec::speculate);
+            (void)run_pair(n, 0U, true, true, false, sv::PairLaneSpec::plain);
+        }
         (void)run_pair(7U, 3U, true, true, true);
         (void)run_pair(7U, 3U, true, false, true);
         for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {

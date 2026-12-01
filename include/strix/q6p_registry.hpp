@@ -132,6 +132,13 @@ RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, 
 // amax / k for k in requant_steps, by the squared error weighted by importance (the H diagonal, cols entries; null =
 // unweighted); codes round-half-away, clamped to [-32, 31]. No block is kept exact. dead (cols flags from
 // inverse_factor) columns code as zero. stats are over the source values. Same bytes for every thread count.
+// Damping for the factor (lowbit::gptq::inverse_factor damp, times the mean diagonal): 0.01 when the moments hold at least
+// 2 rows per input column, else 0.3 (rank-deficient H). Evidence (hy4_strata 12-01, CPU proxy on Hy4 attention, 2048 fit
+// rows for width 3072, 768 held-out rows): damp 0.01 left the layer-39 copies of attn_gate / attn_q_a / attn_kv_a_mqa
+// WORSE than the uncalibrated rule (+8 / +20 / +22 % output error); 0.3 gave attn_gate -45 % (L39) and -54 % (L30).
+[[nodiscard]] constexpr double calibrated_damp(std::uint64_t rows, std::uint64_t width) noexcept {
+    return rows >= 2U * width ? 0.01 : 0.3;
+}
 struct Q6P32Calibration {
     const float* factor = nullptr;       // required: cols x cols U
     const std::uint8_t* dead = nullptr;  // optional: cols flags

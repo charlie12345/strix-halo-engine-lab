@@ -52,6 +52,9 @@ struct ReplicaOptions {
     std::function<void()> on_keepalive;
     // Sample on both ranks while drafting entirely on the lead.
     bool local_proposals = false;
+    // The verify call already gathered its score rows on rank 0.
+    // Prompt sampling can still be collective.
+    bool window_scores_on_lead = false;
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.
@@ -111,6 +114,11 @@ public:
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override;
     void commit(std::span<const std::uint32_t> accept) override;
+    [[nodiscard]] bool selected_commit_pending() const override { return local_.selected_commit_pending(); }
+    [[nodiscard]] bool aborts_verify_lanes() const override {
+        return selected_commit_pending() && local_.aborts_verify_lanes();
+    }
+    void commit_selected(std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal) override;
     void discard_verify() override;
     void release(std::uint32_t lane) override;
     // Optional hooks. Device drafts and the group capacity / route class are rank 0 queries (drafts reach rank 1 as

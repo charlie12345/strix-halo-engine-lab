@@ -260,6 +260,12 @@ public:
     // an eager guaranteed row may be retired by release without publishing it.
     [[nodiscard]] virtual bool aborts_verify_lanes() const { return false; }
     virtual void commit_or_abort(std::span<const std::uint32_t> keep) { commit(keep); }
+    // A staged backend can require the next input as well as the kept row count.
+    // terminal[g] is the last selected token when keep[g] is positive.
+    [[nodiscard]] virtual bool selected_commit_pending() const { return false; }
+    virtual void commit_selected(std::span<const std::uint32_t> keep, std::span<const std::uint32_t>) {
+        commit_or_abort(keep);
+    }
     // Drains an outstanding transaction after a failed decision or submission.
     virtual void discard_verify() {}
     virtual void release(std::uint32_t lane) = 0;  // the lane is free
@@ -766,6 +772,7 @@ struct CohortConfig {
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
+    bool group_sampled_prompts = true; // group must expose each member's final scores and bootstrap state
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.

@@ -5,6 +5,7 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/token_sampling_device.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -32,8 +33,10 @@ void sample_device_windows(GetSampler get_sampler, std::span<CohortSampleWindow>
         w.result = {};
         const auto rows = w.drafts.size() + 1U;
         if (!w.sampler || !device_token_sampling_enabled(w.sampler->policy()) || w.sampler->rng_digest() ||
+            w.sampler->options().force_reject_row != TokenSamplerOptions::forced_rejection_off ||
             (!allow_rejection && rows > 1U && !w.sampler->coupled()) || rows > spec::sampled_window_max_rows ||
-            w.stop.size() > spec::sampled_window_max_stops || rows > spec::sampled_window_batch_max_rows - total)
+            w.stop.size() > spec::sampled_window_max_stops || rows > spec::sampled_window_batch_max_rows - total ||
+            std::ranges::any_of(w.drafts, [vocabulary](auto token) { return token >= vocabulary; }))
             continue;
         const auto* logits = score_rows(w.lane, rows);
         if (!logits) continue;

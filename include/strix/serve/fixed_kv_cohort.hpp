@@ -446,6 +446,10 @@ public:
                 const bool lone_window = kWindows && groups.size() == 1U;
                 mixed = !lone_window && std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; });
             }
+            if constexpr (kSelectiveMixedScores) {
+                mixed = mixed || (decoder_->mixed_slot_scores_supported() &&
+                    std::ranges::any_of(groups, &CohortGroup::reads_scores));
+            }
             if (mixed) {
                 verify_mixed(groups, tokens, top);
                 return;
@@ -577,9 +581,18 @@ public:
     void commit(std::span<const std::uint32_t> keep) override { finish_verify(keep, false); }
     void commit_or_abort(std::span<const std::uint32_t> keep) override { finish_verify(keep, true); }
     void discard_verify() override { before_work(); }
+    [[nodiscard]] bool selected_commit_pending() const override {
+        if constexpr (kSelectedCommit) return mixed_staged_ && decoder_->selected_commit_pending();
+        return false;
+    }
+    void commit_selected(std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal) override {
+        if (keep.size() != terminal.size()) throw std::invalid_argument("fixed KV cohort: one terminal token per group");
+        finish_verify(keep, true, terminal);
+    }
 
 private:
-    void finish_verify(std::span<const std::uint32_t> keep, bool allow_abort) {
+    void finish_verify(std::span<const std::uint32_t> keep, bool allow_abort,
+                       std::span<const std::uint32_t> terminal = {}) {
         if (!verify_pending_) throw std::logic_error("fixed KV cohort: commit without a pending verify window");
         require_prefill_idle();
         if (keep.size() != groups_.size())
@@ -599,9 +612,17 @@ private:
                 for (std::size_t g = 0; g < groups_.size(); ++g)
                     if (groups_[g] != kOneRow && windows_[groups_[g]].lane != kNoLane)
                         mixed_keep_[groups_[g]] = keep[g];  // a lane released since the verify discards its rows
-                decoder_->commit_slot_rows(std::span<const SlotRows>(mixed_lanes_),
-                                           std::span<const std::uint32_t>(window_tokens_),
-                                           std::span<const std::uint32_t>(mixed_keep_));
+                if constexpr (kSelectedCommit) {
+                    if (selected_commit_pending()) {
+                        if (terminal.size() != windows_.size())
+                            throw std::logic_error("fixed KV cohort: missing staged terminal tokens");
+                        decoder_->commit_slot_rows(mixed_lanes_, window_tokens_, mixed_keep_, terminal);
+                    } else {
+                        decoder_->commit_slot_rows(mixed_lanes_, window_tokens_, mixed_keep_);
+                    }
+                } else {
+                    decoder_->commit_slot_rows(mixed_lanes_, window_tokens_, mixed_keep_);
+                }
                 mixed_staged_ = false;
                 staged_ = false;
                 withdraw();
@@ -845,7 +866,10 @@ public:
         if constexpr (kSamples) return decoder_->samples_on_device();
         else return false;
     }
-    [[nodiscard]] bool reads_window_rows() const override { return kWindowLogits || kWindowSamples; }
+    [[nodiscard]] bool reads_window_rows() const override {
+        if constexpr (kSelectiveMixedScores) return decoder_->mixed_slot_scores_supported();
+        return kWindowLogits || kWindowSamples;
+    }
     [[nodiscard]] bool reads_mixed_window_rows() const override {
         if constexpr (kWindowSamples && requires { decoder_->mixed_window_sampling_enabled(); })
             return decoder_->mixed_window_sampling_enabled() && decoder_->mixed_slot_scores_supported();
@@ -866,9 +890,13 @@ public:
             if (window == windows_.end() || row >= window->rows || !window->reads_scores)
                 throw std::logic_error("fixed KV cohort: no scored verify row for the lane");
             if (co_forward_scores_) return read_row(*co_forward_scores_ + window->offset + row);
-            logits_.resize(decoder_->logit_width());
-            decoder_->read_slot_window_logits(window->slot, row, logits_);
-            return logits_;
+            if constexpr (kSelectiveWindowLogits) {
+                return decoder_->slot_window_logits(window->slot, row);
+            } else {
+                logits_.resize(decoder_->logit_width());
+                decoder_->read_slot_window_logits(window->slot, row, logits_);
+                return logits_;
+            }
         }
         return CohortBackend::read_row_logits(lane, row);
     }
@@ -985,13 +1013,26 @@ private:
         { decoder.max_mixed_rows() } -> std::convertible_to<std::uint32_t>;
         { decoder.max_slot_window() } -> std::convertible_to<std::uint32_t>;
     };
-    // A mixed pass may keep its full packed score rows for one-row consumers.
-    // This also leaves the plain decode and the dedicated lone window in place.
-    static constexpr bool kMixedScoreReads = kMixed &&
+    // A selective score owner stages one transaction for the whole round,
+    // including the anchors, and sees exactly which windows need scores.
+    static constexpr bool kSelectiveMixedScores = kMixed &&
+        requires(Decoder& decoder, const Decoder& view, std::span<const SlotRows> lanes,
+                 std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+                 std::span<const CohortGroup> groups) {
+            { view.mixed_slot_scores_supported() } -> std::convertible_to<bool>;
+            decoder.stage_slot_rows(lanes, tokens, top, groups);
+        };
+    static constexpr bool kMixedScoreReads = kSelectiveMixedScores || (kMixed &&
         requires(Decoder& decoder, const Decoder& view, std::span<const SlotRows> lanes,
                  std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
             { view.mixed_slot_scores_supported() } -> std::convertible_to<bool>;
             decoder.stage_slot_rows(lanes, tokens, top, bool{});
+        });
+    static constexpr bool kSelectedCommit = kSelectiveMixedScores &&
+        requires(Decoder& decoder, const Decoder& view, std::span<const SlotRows> lanes,
+                 std::span<const std::uint32_t> words) {
+            { view.selected_commit_pending() } -> std::convertible_to<bool>;
+            decoder.commit_slot_rows(lanes, words, words, words);
         };
     // Backends with readable final rows in their staged pass can commit every
     // lane together, including one-row sampled and plain lanes.
@@ -1002,10 +1043,14 @@ private:
         requires(Decoder& decoder, std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
             decoder.stage_slot_window(std::uint32_t{}, tokens, top, true);
         };
-    static constexpr bool kWindowLogits = kReadsLogits && (kStageScoredWindow || kStageWholeRound) &&
+    static constexpr bool kSelectiveWindowLogits = kSelectiveMixedScores && requires(Decoder& decoder) {
+        { decoder.slot_window_logits(std::uint32_t{}, std::uint32_t{}) } -> std::same_as<std::span<const float>>;
+    };
+    static constexpr bool kWindowLogits = kSelectiveWindowLogits ||
+        (kReadsLogits && (kStageScoredWindow || kStageWholeRound) &&
         requires(Decoder& decoder, std::span<float> logits) {
             decoder.read_slot_window_logits(std::uint32_t{}, std::uint32_t{}, logits);
-        };
+        });
     static constexpr bool kWindowSamples = kMixedScoreReads && requires(Decoder& decoder, TokenSampler& sampler) {
         { decoder.sample_slot_window_row(std::uint32_t{}, std::uint32_t{}, sampler, std::uint64_t{}) }
             -> std::convertible_to<std::uint32_t>;
@@ -1322,6 +1367,8 @@ private:
             const auto lanes = std::span<const SlotRows>(mixed_lanes_);
             if constexpr (requires { decoder_->stage_slot_rows(lanes, tokens, top, reads_scores, stops, keep); })
                 decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
+            else if constexpr (kSelectiveMixedScores)
+                decoder_->stage_slot_rows(mixed_lanes_, window_tokens_, packed_top, groups);
             else if constexpr (kMixedScoreReads)
                 decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores);
             else

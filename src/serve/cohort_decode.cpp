@@ -389,7 +389,7 @@ struct CohortDecoder::StepScratch {
     std::vector<std::uint32_t> device;
     std::vector<double> device_p, acc, device_acc;
     std::vector<CohortSampleWindow> sample_windows;
-    std::vector<std::uint32_t> sampled_windows;
+    std::vector<std::uint32_t> sampled_windows, commit_terminal;
     std::vector<std::uint32_t> rooms, bounded_rooms;       // each decoding lane's draft room this round
     // Exact decoding width, context band, verify budgets and depth limit.
     std::map<std::tuple<std::size_t, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t>, spec::RoundDepth> draft_depths;
@@ -1230,7 +1230,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const bool head_first = wide || group_window != 0U;
         // A whole-prompt group cannot capture a state at an intermediate boundary. Let the ordinary slice stop there
         // so requests already waiting for the checkpoint can restore it in the next admission round.
-        if (capacity.members >= 2U && !h.needs_prefix_checkpoint() && h.prompt_start == 0 && h.prompt_read == 0 &&
+        if (capacity.members >= 2U && (config_.group_sampled_prompts || !h.sampler) && !h.needs_prefix_checkpoint() && h.prompt_start == 0 && h.prompt_read == 0 &&
             h.prompt_left() <= head_rows) {
             auto& others = round.others;
             others.clear();
@@ -1238,7 +1238,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 const auto& c = lanes_[i];
                 // A prefill burst also takes waiting prompts older than the head (the planner's short-first pick):
                 // they are served earlier, never later, than they would be alone
-                if (c && i != head && ride[i] == 0 && c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
+                if (c && i != head && (config_.group_sampled_prompts || !c->sampler) && ride[i] == 0 &&
+                    c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
                     (head_first || c->order > h.order))
                     others.push_back(static_cast<std::uint32_t>(i));
             }
@@ -2185,9 +2186,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         sample_windows.clear();
         sampled_windows.clear();
         static const bool batch_sampled_windows = envcfg::flag("STRIX_SERVE_BATCH_SAMPLED_WINDOWS", true);
-        const auto drafted_sample = [&](std::size_t k) { return groups[k].rows > 1U && run[k]->sampler; };
-        if (batch_sampled_windows && backend_.samples_windows_in_round() &&
-            std::ranges::any_of(std::views::iota(std::size_t{0}, n), drafted_sample)) {
+        const bool scored_commit = backend_.selected_commit_pending();
+        const auto eligible_sample = [&](std::size_t k) { return (scored_commit || groups[k].rows > 1U) && run[k]->sampler; };
+        if ((batch_sampled_windows || scored_commit) && backend_.samples_windows_in_round() &&
+            std::ranges::any_of(std::views::iota(std::size_t{0}, n), eligible_sample)) {
             sampled_windows.resize(n);
             base = 0;
             for (std::size_t k = 0; k < n; ++k) {
@@ -2202,11 +2204,17 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 base += rows;
             }
             if (!sample_windows.empty()) {
-                backend_.sample_windows(sample_windows);
+                if (batch_sampled_windows) {
+                    backend_.sample_windows(sample_windows);
+                } else {
+                    // The scored commit route keeps the device policy in the
+                    // A/B reference arm and submits one window at a time.
+                    for (auto& sample : sample_windows) backend_.sample_windows(std::span(&sample, 1U));
+                }
                 if (config_.trace_steps) {
                     const auto settled = std::ranges::count_if(sample_windows, [](const auto& w) { return w.result.keep != 0U; });
-                    std::fprintf(stderr, "cohort sampled windows lanes=%zu settled=%zu\n", sample_windows.size(),
-                                 static_cast<std::size_t>(settled));
+                    std::fprintf(stderr, "cohort sampled windows lanes=%zu settled=%zu mode=%s\n", sample_windows.size(),
+                                 static_cast<std::size_t>(settled), batch_sampled_windows ? "batch" : "one");
                 }
             }
         }
@@ -2305,6 +2313,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                             if (!decision.accepted || std::ranges::find(l.request.stop, decision.token) != l.request.stop.end())
                                 break;
                         }
+                    } else if (scored_commit &&
+                               sampler->options().force_reject_row != TokenSamplerOptions::forced_rejection_off) {
+                        std::vector<TokenDraft> drafts;
+                        drafts.reserve(rows - 1U);
+                        for (std::uint32_t r = 1U; r < rows; ++r) {
+                            drafts.push_back({l.position + r, tokens[base + r], {}, {}});
+                            sampler->count_draft();
+                        }
+                        const auto decisions = sampler->decide_rows(rows, l.position + 1U, drafts, l.request.stop,
+                            [&](std::uint32_t row) { return backend_.read_row_logits(groups[k].lane, row); });
+                        a = static_cast<std::uint32_t>(decisions.size());
+                        for (std::uint32_t r = 0; r < a; ++r) top[base + r] = decisions[r].token;
                     } else {
                         // Sampled drafts (coupled): row r is decided as without a draft at its position, so a draft row is
                         // kept while it equals the id before it; rows after a rejection or a stop id are not decided.
@@ -2353,7 +2373,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto commit_begin = stamp();
     const double decision_ms = millis(commit_begin - decision_begin);
     try {
-        backend_.commit_or_abort(keep);
+        if (backend_.selected_commit_pending()) {
+            auto& terminal = round.commit_terminal;
+            terminal.assign(n, 0U);
+            std::size_t offset = 0;
+            for (std::size_t k = 0; k < n; ++k) {
+                if (keep[k] != 0U) terminal[k] = top[offset + keep[k] - 1U];
+                offset += groups[k].rows;
+            }
+            backend_.commit_selected(keep, terminal);
+        } else {
+            backend_.commit_or_abort(keep);
+        }
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("commit", ex); });
         throw;

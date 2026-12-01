@@ -376,7 +376,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
             const auto* value = envcfg::text(name);
             return std::string(value ? value : "");
-        }, sv::PrefillGroupPolicy::Mode::off);
+        });
         auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows, grouping.groups());
         slots->backend.set_drafting(enabled);
         SessionAssets assets;

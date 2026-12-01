@@ -5520,7 +5520,7 @@ int main() { return 0; }"
         # decode attention tests use this one variable, so a test compares against the bits the engine build computes.
         set(STRIX_HIP_EXACT_FP_OPTIONS "-ffp-contract=off")
         set_source_files_properties(src/qwen35/hip/engine.hip PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
-        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core)
+        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling)
         target_include_directories(strix_qwen35_hip_engine PRIVATE src)  # attn_core headers include "attn_core/..."
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -8818,7 +8818,7 @@ if(STRIX_FAMILY_GLM5)
             target_compile_definitions(strix-hip-idx-wmma-glm-tests PRIVATE IDXW_GLM)
             list(APPEND strix_glm5_hip_targets strix-hip-idx-wmma-glm-tests)
             add_executable(strix-glm5-rank apps/glm_rank_main.cpp src/glm/spec/glm_spec_run.cpp)
-            target_link_libraries(strix-glm5-rank PRIVATE strix_state_cache strix_spec strix_glm5_engine strix_device_profile strix_device_hip)
+            target_link_libraries(strix-glm5-rank PRIVATE strix_state_cache strix_spec strix_serve strix_glm5_engine strix_device_profile strix_device_hip)
             target_include_directories(strix-glm5-rank PRIVATE "${STRIX_GLM5_TRELLIS_DIR}/include")
             target_compile_features(strix-glm5-rank PRIVATE cxx_std_20)
             strix_target_warnings(strix-glm5-rank)
@@ -9301,7 +9301,7 @@ if(STRIX_FAMILY_HY4)
         -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
     target_link_libraries(strix_hy4_hip PUBLIC strix_hy4_ref strix_hip_runtime strix_q4k_a8_hip_probe strix_engram strix_ds41_hip)
     target_link_libraries(strix_hy4_hip PRIVATE strix_state_cache strix_tiled_core)  # state image files; head Q8_0 transcode
-    target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec)  # DFly2 drafter pack (host) + its block preset
+    target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec strix_hip_token_sampling)  # DFly2 drafter pack (host) + its block preset
     target_link_libraries(strix_hy4_hip PRIVATE strix-weight)  # decode_q6 ":gptq": calibration moments (calib provenance)
     strix_target_warnings(strix_hy4_hip)
     add_executable(strix-hy4-rank apps/hy4_rank_main.cpp)

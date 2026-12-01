@@ -278,9 +278,11 @@ public:
 
     // The mixed pass: every lane's rows (its pending token, then its drafts) at consecutive positions in ONE step.
     void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
-                         std::span<std::uint32_t> top) {
+                         std::span<std::uint32_t> top, bool reads_scores = false) {
         resolve_stage();
         strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(), limits());
+        if (reads_scores && (!options_.sampling || tokens.size() > kStepRows))
+            throw std::logic_error("minimax cohort: sampled windows require one readable verify pass");
         mixed_work_ = {};
         strix::serve::for_each_slot_pass(lanes, kStepRows, [&](std::size_t first, std::size_t count,
                                                              std::size_t offset, std::size_t rows) {
@@ -289,7 +291,7 @@ public:
         });
         staged_.assign(lanes.begin(), lanes.end());
         staged_top_.assign(top.begin(), top.end());
-        last_rows_ = 0U;  // a staged pass writes picks, not readable score rows
+        last_rows_ = reads_scores ? static_cast<std::uint32_t>(tokens.size()) : 0U;
     }
 
     void stage_pass(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
@@ -327,6 +329,7 @@ public:
     }
 
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return kStepRows; }
+    [[nodiscard]] bool mixed_slot_scores_supported() const { return options_.sampling; }
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const {
         return strix::serve::pair_round_rows(options_.lane_spec, static_cast<std::uint32_t>(frontier_.size()), kStepRows);
     }
@@ -346,6 +349,12 @@ public:
         else return false;
     }
     void propose_slots(std::span<const strix::serve::CohortProposal> proposals) {
+        for (const auto& proposal : proposals) {
+            if (proposal.output == strix::serve::CohortOutput::sampled) {
+                check_slot(proposal.lane);
+                pending_[proposal.lane] = proposal.pending;
+            }
+        }
         if constexpr (requires { native_.draft_batch(proposals, std::span(round_drafts_)); }) {
             if (batch_drafts()) {
                 resolve_stage();
@@ -391,6 +400,12 @@ public:
         return proposes_in_round() && slot < draft_ready_.size() &&
             (draft_ready_[slot] || room == 0U || !context_[slot] || !draft_position(slot));
     }
+    void propose_slot(const strix::serve::CohortProposal& proposal, std::vector<std::uint32_t>& tokens,
+                      std::vector<double>& probability) {
+        check_slot(proposal.lane);
+        if (proposal.output == strix::serve::CohortOutput::sampled) pending_[proposal.lane] = proposal.pending;
+        propose_slot(proposal.lane, proposal.room, tokens, probability);
+    }
     void propose_slot(std::uint32_t slot, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                       std::vector<double>& probability) {
         check_slot(slot);
@@ -420,6 +435,16 @@ public:
         strix::serve::CohortSample sample{row, &sampler, position, 0U};
         sample_slot_rows(std::span(&sample, 1));
         return sample.token;
+    }
+    std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t row, TokenSampler& sampler,
+                                         std::uint64_t position) {
+        std::uint32_t offset = 0;
+        for (const auto& group : staged_) {
+            if (group.slot == slot && row < group.rows)
+                return sample_slot_row(offset + row, sampler, position);
+            offset += group.rows;
+        }
+        throw std::logic_error("minimax cohort: no scored row for the staged slot");
     }
     // One pair sampling call over the last call's rows (the private path's per-step sample mask).
     void sample_slot_rows(std::span<strix::serve::CohortSample> samples) {
@@ -654,6 +679,7 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
+    c.sampled_drafts = windows && lane_spec != strix::serve::PairLaneSpec::plain;
     c.burst_admission = true;
     // Grouped whole prompts (Decoder::prefill_group_first): default on; STRIX_SERVE_PREFILL_GROUP=0 keeps one prefill per
     // prompt (STRIX_SERVE_PREFILL_GROUP_MEMBERS / _ROWS narrow it). A group stays within the engine's capacity.
@@ -746,7 +772,7 @@ struct DrafterPolicy {
 
 [[nodiscard]] inline bool drafter_trait(const DrafterPolicy& p, const strix::serve::GenerationJob& job,
                                         std::uint64_t capacity) {
-    if (!p.assets || p.mode == dspark::Mode::off || p.inflight == 0U || job.sampling.temperature != 0.0) return false;
+    if (!p.assets || p.mode == dspark::Mode::off || p.inflight == 0U) return false;
     const std::uint64_t prompt = job.prompt.size();
     const bool room = prompt + dspark::block + 1U < capacity;
     if (p.mode == dspark::Mode::on) return prompt <= p.max_rows && room;
@@ -779,6 +805,7 @@ struct DrafterPolicy {
     hooks.prepare = [capacity, sampler_options, drafter = std::move(drafter)](const strix::serve::GenerationJob& job,
                                                                              strix::serve::CohortRequest& request) {
         request.sampler_options = sampler_options;
+        request.sampler_options.acceptance = SampledAcceptance::coupled;
         request.context_tokens = static_cast<std::uint32_t>(capacity - job.prompt.size());
         // named requests decode without the device drafter (as the private session cache: restores keep the lane)
         const bool named = !job.session.empty() || !job.session_id.empty();

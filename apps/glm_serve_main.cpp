@@ -1367,7 +1367,7 @@ int main(int argc, char** argv) {
                         mtp_on ? "on" : "off", eff.kmax, eff.adaptive ? 1 : 0, mtp_cycles);
             std::printf("serve route=%s packed-mtp=%s (STRIX_GLM_SERVE_G2_BATCH_CATCHUP, requires G2)\n",
                         cohort_route ? "cohort" : "lead", batch_mtp_catchup && serve_g2 && mtp_on ? "requested" : "off");
-            // Sampled requests through MTP at C1 (resolved row serve_sampled_mtp; opt-in until its pair gates pass).
+            // Sampled requests through MTP at C1 use the resolved acceptance rule.
             std::printf("serve sampled-mtp=%s (STRIX_GLM_SERVE_SAMPLED_MTP, identity %s) sampled-accept=%s\n",
                         eff.sampled_mtp.on() ? (mtp_on ? eff.sampled_mtp.name() : "off (MTP off)") : "off",
                         eff.sampled_mtp.identity(),

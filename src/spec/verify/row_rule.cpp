@@ -7,7 +7,7 @@
 namespace strix::spec {
 
 RowRule::RowRule(TokenSamplingPolicy policy, std::uint64_t request_identity)
-    : policy_(policy), sampled_(token_sampling_enabled(policy)) {
+    : policy_(policy), request_identity_(request_identity), sampled_(token_sampling_enabled(policy)) {
     validate_token_sampling_policy(policy_);
     if (sampled()) rng_ = token_sampling_rng(policy_, request_identity);
 }
@@ -32,6 +32,13 @@ std::uint32_t RowRule::draft_token(std::span<const float> logits, std::span<cons
             (logits[i] == logits[best] && !ids.empty() && ids[i] < ids[best])) best = i;
     }
     return ids.empty() ? static_cast<std::uint32_t>(best) : ids[best];
+}
+
+TokenSampler RowRule::make_sampler() const {
+    TokenSamplerOptions options;
+    options.acceptance = SampledAcceptance::coupled;
+    options.request_identity = request_identity_;
+    return TokenSampler(policy_, options);
 }
 
 std::uint64_t RowRule::identity() const {

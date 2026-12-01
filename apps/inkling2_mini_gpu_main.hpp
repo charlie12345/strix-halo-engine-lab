@@ -199,9 +199,19 @@ public:
     }
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
     // Sampled rows on the plain-row route: the step program's full-head row sampled on the device (decode_sampled).
-    [[nodiscard]] bool samples_on_device() const override { return plain_.has_value() && decoder_.plain_row_applies(); }
+    [[nodiscard]] bool samples_on_device() const override {
+#if defined(__HIPCC__)
+        return true;
+#else
+        return plain_.has_value() && decoder_.plain_row_applies();
+#endif
+    }
     std::uint32_t decode_sampled(std::uint32_t token, TokenSampler& sampler, std::uint64_t position) override {
+#if defined(__HIPCC__)
+        return decoder_.decode_sampled(token, sampler, position);
+#else
         return plain_->decode_sampled(token, sampler, position);
+#endif
     }
 #endif
     unsigned prefill_embedded(std::span<const unsigned> ids, const std::shared_ptr<const session::EmbedTable>& table,

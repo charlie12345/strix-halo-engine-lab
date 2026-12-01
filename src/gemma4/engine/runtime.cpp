@@ -11,6 +11,7 @@
 #include "strix/session/speculation_default.hpp"
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 #include "strix/spec/drafter_source.hpp"
+#include "strix/serve/sampling_cli.hpp"
 
 #include <charconv>
 #include <fstream>
@@ -201,6 +202,7 @@ DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider 
 }
 Options parse_options(int argc, char** argv) {
     Options o;
+    strix::serve::SamplingCli sampling;
     auto selected = profile::Name::standard;
     session::kv_precision::Request kv_request;
     bool dflash_given = false, draft_off = false, allow_pending = false, no_mtp = false;
@@ -237,10 +239,7 @@ Options parse_options(int argc, char** argv) {
             if (!o.deployment_context) throw std::invalid_argument("--context must be positive");
         }
         else if (arg == "--max-tokens" || arg == "--generate") o.request.max_tokens = std::size_t(number(65536));
-        else if (arg == "--temperature") o.request.sampling.temperature = std::stof(value());
-        else if (arg == "--top-p") o.request.sampling.top_p = std::stof(value());
-        else if (arg == "--top-k") o.request.sampling.top_k = std::uint32_t(number(UINT32_MAX));
-        else if (arg == "--seed") o.request.sampling.seed = number(UINT64_MAX);
+        else if (sampling.read(arg, value)) {}
         else if (arg == "--draft-k") o.request.draft_k = std::uint32_t(number(7));
         else if (arg == "--ignore-eos") o.request.stop_ids.clear();
         else if (arg == "--profile") selected = profile::parse(value());
@@ -260,7 +259,10 @@ Options parse_options(int argc, char** argv) {
     const bool device_kv = o.backend == "device" && std::string_view(Options::default_backend) == "device";
     o.kv = profile::resolve_kv(selected, kv_request, device_kv);
     validate_sampling_startup_environment();
-    o.request.sampling.validate();
+    const auto sampling_policy = sampling.policy();
+    o.request.sampling = {sampling_policy.temperature, sampling_policy.top_p, sampling_policy.top_k,
+                          sampling_policy.seed, 0, sampling_policy.min_p};
+    o.request.sampling.explicit_temperature = sampling.temperature_supplied();
     if (!o.threads || !o.streams || !o.request.max_tokens || o.model.empty() || (o.rope.empty() && !o.deploy_check)) throw std::invalid_argument("model, --rope-tables and positive limits required; use --help");
     if (o.output != "json" && o.output != "ids" && o.output != "text") throw std::invalid_argument("output must be json/ids/text");
     if (o.backend != "host" && o.backend != "device" && o.backend != "intel" && o.backend != "cuda")

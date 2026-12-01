@@ -57,7 +57,7 @@ public:
         if (!book_.pending().empty()) throw std::logic_error("ernie serve: unresolved verify");
         extents_.clear();
         for (const auto& g : groups) {
-            if (g.scores > 1U || (!prompt && g.extent.rows > verify_room(book_.committed(g.extent.slot))))
+            if (g.scores > 2U || (!prompt && g.extent.rows > verify_room(book_.committed(g.extent.slot))))
                 throw std::invalid_argument("ernie serve: invalid grouped row policy");
             extents_.push_back(g.extent);
         }
@@ -127,14 +127,25 @@ public:
     std::uint32_t logit_width() const { return static_cast<std::uint32_t>(draft_data::dims::vocab); }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
         const auto& scores = reply_.scores.at(row);
-        if (out.size() != scores.size()) throw std::logic_error("ernie serve: missing score row");
-        std::ranges::copy(scores, out.begin());
+        if (out.empty() || scores.size() % out.size() != 0U || out.size() > scores.size())
+            throw std::logic_error("ernie serve: missing score row");
+        std::ranges::copy(std::span(scores).last(out.size()), out.begin());
     }
-    // Per-request score policy (--greedy-id-only): one trait word, 0 = ids only, 1 = full scores; none = full scores.
+    void read_slot_window_logits(std::uint32_t slot, std::uint32_t row, std::span<float> out) const {
+        const auto group = std::ranges::find_if(groups_, [slot](const auto& g) { return g.extent.slot == slot; });
+        if (group == groups_.end() || group->scores != 2U || row >= group->extent.rows)
+            throw std::logic_error("ernie serve: missing scored window");
+        const auto& scores = reply_.scores.at(static_cast<std::size_t>(group - groups_.begin()));
+        const auto offset = std::size_t(row) * logit_width();
+        if (out.size() != logit_width() || offset + out.size() > scores.size())
+            throw std::logic_error("ernie serve: missing window score row");
+        std::ranges::copy(std::span(scores).subspan(offset, out.size()), out.begin());
+    }
+    // Per-request score policy: 0 = ids, 1 = final scores, 2 = all verification scores.
     void bind_slot(std::uint32_t lane, std::uint64_t, std::span<const std::uint32_t> traits) {
-        if (traits.size() > 1U || (!traits.empty() && traits.front() > 1U))
+        if (traits.size() > 1U || (!traits.empty() && traits.front() > 2U))
             throw std::logic_error("ernie serve: invalid score policy");
-        lanes_.at(lane).scores = traits.empty() || traits.front() != 0U;
+        lanes_.at(lane).scores = traits.empty() ? 1U : traits.front();
     }
     void abort() { failed_ = true; }
     void close() noexcept {}

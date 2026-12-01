@@ -1,5 +1,8 @@
 #pragma once
 
+#if defined(__HIPCC__)
+#include "strix/hip_token_sampling_device.hpp"
+#endif
 #include "strix/serve/prefill_group_rows.hpp"
 
 #include "inkling2_mini_dspark_cache.hpp"
@@ -529,7 +532,8 @@ public:
     // append on another slot would overwrite it, so a window runs alone (serve::FixedKvCohort refuses a mixed verify).
     [[nodiscard]] bool slot_window_alone() const noexcept { return true; }
 
-    void stage_slot_window(std::uint32_t slot, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+    void stage_slot_window(std::uint32_t slot, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
+                           bool reads_scores = false) {
         if (!slot_windows_ || ids.size() < 2U || ids.size() > max_verify_rows() || top.size() != ids.size())
             throw std::invalid_argument("invalid Mini served verify window");
         // The staged slot is tracked here: an idle slot holds no state to ask (device ticket t1 try 2).
@@ -538,9 +542,20 @@ public:
         validate_inputs(state, ids, {});
         last_logit_rows_ = 0U;  // the window's score rows are not a decode_slots window
         const auto picks = std::span(verify_top_).first(ids.size());
-        (void)append(state, ids, true, {}, MiniAppendKind::verify, picks);
+        (void)append(state, ids, true, {}, MiniAppendKind::verify, picks, nullptr, reads_scores);
         staged_window_ = slot;
+        staged_window_score_rows_ = reads_scores ? static_cast<unsigned>(ids.size()) : 0U;
         std::ranges::copy(picks, top.begin());
+    }
+
+    void read_slot_window_logits(std::uint32_t slot, std::uint32_t row, std::span<float> output) {
+        if (staged_window_ != slot || row >= staged_window_score_rows_ || output.size() != kOutputVocabulary)
+            throw std::logic_error("Inkling 2 Mini: no scores for that verify row");
+        reserve_staged_logits(kOutputVocabulary);
+        mini_gpu::copy(staged_logits_.get(), verify_logits_->data() + ::strix::head::logit_row_offset(row, kLogitPitch),
+                       output.size_bytes(), mini_gpu::device_to_host, stream_.get());
+        mini_gpu::synchronize(stream_.get());
+        std::copy_n(staged_logits_.get(), kOutputVocabulary, output.data());
     }
 
     // Keeps the window's leading `keep` rows (0 discards it); `ids` are the staged window's tokens.
@@ -1323,6 +1338,31 @@ public:
         mini_gpu::synchronize(stream_.get());
         std::copy_n(staged_logits_.get(), kOutputVocabulary, output.data());
     }
+
+#if defined(__HIPCC__)
+    [[nodiscard]] bool samples_on_device() const { return true; }
+    std::uint32_t decode_sampled(std::uint32_t token, TokenSampler& sampler, std::uint64_t position) {
+        (void)append(slots_.front()->state(), std::span(&token, 1), true, {}, MiniAppendKind::decode, {}, nullptr, true);
+        last_logit_rows_ = 1U;
+        return sample_slot_row(0U, sampler, position);
+    }
+    std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) {
+        materialize_scores();
+        if (row >= last_logit_rows_) throw std::logic_error("Inkling 2 Mini: invalid sample row");
+        if (!device_token_sampling_enabled(sampler.policy())) {
+            sampling_host_.resize(kOutputVocabulary);
+            read_slot_logits(row, sampling_host_);
+            return sampler.decide(sampling_host_, position, nullptr).token;
+        }
+        if (!token_sampler_) token_sampler_ = std::make_unique<HipTokenSamplerDevice>(kOutputVocabulary, 1U);
+        const auto* logits = logits_.data() + ::strix::head::logit_row_offset(row, kLogitPitch);
+        const DeviceSampleRow score{{{}, reinterpret_cast<std::uintptr_t>(logits),
+                                      std::uint64_t{kOutputVocabulary} * sizeof(float), 0U}, position};
+        const auto decision = token_sampler_->decide(sampler, std::span(&score, 1), stream_.get()).front();
+        sampler.count(decision);
+        return decision.token;
+    }
+#endif
 
     // Read-only view of one lane's device state for state digests (tests, receipts): its cache plan, K and V
     // planes, recurrent histories and committed frontier. Slots never move; the view holds no copy.
@@ -2839,6 +2879,11 @@ private:
     // Served verify windows (set_slot_windows) and the convolution tapes of slots 1.. (slot 0 binds conv_tape_).
     bool slot_windows_{false};
     std::optional<std::uint32_t> staged_window_;  // the slot holding the one staged served window
+    unsigned staged_window_score_rows_ = 0U;
+#if defined(__HIPCC__)
+    std::unique_ptr<HipTokenSamplerDevice> token_sampler_;
+    std::vector<float> sampling_host_;
+#endif
     std::unique_ptr<mini_gpu::Buffer<float>> slot_tapes_;
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {

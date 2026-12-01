@@ -90,6 +90,7 @@ struct MtpServeRequest {
     std::function<void()> on_admitted;
     serve::BackendProbeSlot* backend_probe = nullptr;
     std::shared_ptr<MtpConstraintRow> constraint;
+    std::shared_ptr<TokenSampler> sampler;
     serve::CacheRetention cache_retention = serve::CacheRetention::server_policy;
     std::string session_id, session_operation, session_durability;
     std::span<const std::uint32_t> prompt;
@@ -3297,6 +3298,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     const auto vocabulary=model.vocab_size;
                     if(q.prompt.empty() || q.prompt.size()>=options.context_tokens || !q.max_tokens || !q.on_tokens)
                         throw std::invalid_argument("served request needs a prompt shorter than the context, a token budget and a sink");
+                    if(q.sampler && q.constraint)
+                        throw SessionApiError(400,"invalid_request","sampled single-runner requests cannot combine with logit selection");
                     for(const auto t:q.prompt)if(t>=vocabulary)throw std::invalid_argument("served prompt token outside the vocabulary");
                     for(const auto t:q.stop_tokens)if(t>=vocabulary)throw std::invalid_argument("served stop token outside the vocabulary");
                     MtpServeResult out;
@@ -3318,12 +3321,13 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         // Keep predictor priming/checkpoints identical under the shared cache identity.
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(q.cache_retention != serve::CacheRetention::no_store, q.session_id);
                         enable_draft(q.prompt);
+                        if (q.sampler && m.sample_speculation && m.draft_chain) runtime->set_draft_sampler(q.sampler);
                         std::string request_receipt;
                         DeferredMtpPriming request_priming;
                         const bool defer_request=spec::mtp_defer::decode_phase_priming() &&
                             !q.constraint && !parents->tiled.cache && !prompt_state_digest_request();
                         pending=run_tiled_mtp_prompt(q.prompt,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
-                            r,dispatcher,tiled_held,request_receipt,{},
+                            r,dispatcher,tiled_held,request_receipt,q.sampler,
                             q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress,
                             q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false,
                             q.prefix_intermediate_limit,q.message_starts);
@@ -3353,7 +3357,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
                         // false = off), else the engine's mode.
-                        if(!q.constraint && (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) : !m.ngram_off && ngram_wanted(m.ngram_draft)))
+                        if(!q.constraint && !q.sampler && (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) : !m.ngram_off && ngram_wanted(m.ngram_draft)))
                             enable_ngram(greedy,q.prompt);
                         const auto is_stop=[&](std::uint32_t t){return std::find(q.stop_tokens.begin(),q.stop_tokens.end(),t)!=q.stop_tokens.end();};
                         const std::array<std::uint32_t,1> first{pending.predicted_token()};
@@ -3381,8 +3385,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             }
                             const auto budget=std::min<std::uint64_t>(q.max_tokens-out.generated_tokens,UINT32_MAX);
                             auto transaction=q.constraint?q.constraint->window_transaction():nullptr;
-                            auto wide=!q.constraint && wide_copy?wide_copy->cycle(greedy,pending,static_cast<std::uint32_t>(budget),q.stop_tokens):std::nullopt;
-                            auto result=wide?std::move(*wide):greedy.cycle(pending,m.candidate_depth,static_cast<std::uint32_t>(budget),q.stop_tokens,transaction.get());
+                            auto wide=!q.constraint && !q.sampler && wide_copy?wide_copy->cycle(greedy,pending,static_cast<std::uint32_t>(budget),q.stop_tokens):std::nullopt;
+                            const auto depth=q.sampler && !m.sample_speculation?0U:m.candidate_depth;
+                            auto result=wide?std::move(*wide):greedy.cycle(pending,depth,static_cast<std::uint32_t>(budget),q.stop_tokens,transaction.get());
                             if(result.emitted_tokens.empty() && !result.selection_failure)throw std::runtime_error("MTP generation made no completed target progress");
                             if(result.selection_receipt){result.selection_receipt->publish();result.selection_receipt.reset();}
                             if(result.selection_failure.has_value()) {
@@ -3885,7 +3890,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 const bool defer_here=(defer_prime || whole_prompt) && !separated_prompt && !qualify &&
                     !component_diagnostic && !prompt_state_digest_request();
                 pending=run_tiled_mtp_prompt(options.tokens,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
-                    r,dispatcher,tiled_held,tiled_receipt,{},{},{},0U,defer_here?&deferred_priming:nullptr,whole_prompt,defer_prime);
+                    r,dispatcher,tiled_held,tiled_receipt,sampler,{},{},0U,
+                    defer_here?&deferred_priming:nullptr,whole_prompt,defer_prime);
             }
         } else
         // Prefill handoff: every later target row, window and checkpoint runs the decode execution

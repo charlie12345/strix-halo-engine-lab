@@ -482,9 +482,29 @@ template <class Fwd>
 class RowsTarget final : public spec::VerifyTarget {
 public:
     explicit RowsTarget(Fwd& f, MtpDrafter<Fwd>* chain = nullptr) : f_(f), chain_(chain) {}
+    [[nodiscard]] bool supports_row_rule(bool sampled) const override { return !sampled || kScores; }
+    void set_row_rule(const spec::RowRule& rule) override {
+        rule_ = rule;
+        if constexpr (kDeviceSampling) {
+            if (rule_.sampled()) sampler_.emplace(rule_.make_sampler());
+            else sampler_.reset();
+        }
+    }
+    void set_first_position(std::uint64_t position) override { first_position_ = position; }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
+        verify_rows(tokens, greedy, false);
+        if (rule_.sampled()) {
+            if constexpr (kDeviceSampling) {
+                if (f_.sample_verify_rows(0U, *sampler_, first_position_, greedy)) return;
+            }
+            spec::select_linear_rows(tokens.subspan(1), greedy, [&](std::uint32_t row) {
+                return rule_.row_token(logits(row), first_position_ + row);
+            });
+        }
+    }
+    void verify_rows(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy, bool scores) {
         const auto t0 = std::chrono::steady_clock::now();
-        f_.forward_rows(tokens, false);  // synchronises
+        f_.forward_rows(tokens, scores);  // synchronises
         verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const auto g = f_.rows_greedy();
         const auto R = static_cast<std::uint32_t>(tokens.size());
@@ -493,16 +513,36 @@ public:
         if constexpr (requires { f_.rows_hidden(); })
             if (chain_) chain_->observe_verify(typename MtpEngine<Fwd>::Rows{nullptr, nullptr, f_.rows_hidden()}, R);
     }
+    std::span<const float> logits(std::uint32_t row) {
+        if constexpr (kScores) {
+            logits_.resize(f_.config().vocab);
+            f_.read_f32(f_.rows_logits_device() + std::size_t(row) * logits_.size(), logits_.size(), logits_.data());
+            return logits_;
+        }
+        throw std::logic_error("Hy4 target cannot read verification logits");
+    }
     void commit(std::uint32_t k) override { f_.commit_rows(k); }
     [[nodiscard]] double verify_ms() const noexcept { return verify_ms_; }  // wall of the verify passes (receipt)
 
 private:
+    static constexpr bool kDeviceSampling = requires(Fwd& f, TokenSampler& sampler, std::span<std::uint32_t> ids) {
+        f.sample_verify_rows(0U, sampler, std::uint64_t{}, ids);
+    };
+    static constexpr bool kScores = requires(Fwd& f, float* host) {
+        f.read_f32(f.rows_logits_device(), std::size_t{}, host);
+        f.config().vocab;
+    };
     Fwd& f_;
     MtpDrafter<Fwd>* chain_;
+    spec::RowRule rule_;
+    std::optional<TokenSampler> sampler_;
+    std::uint64_t first_position_ = 0;
+    std::vector<float> logits_;
     double verify_ms_ = 0.0;
 };
 
 struct SpecOptions {
+    spec::RowRule row_rule;
     std::uint32_t max_rows = kMaxVerifyRows;  // anchor + drafts per pass
     std::vector<double> verify_ms;            // seeds ms[R - 1], R = 1 .. max_rows (fixed costs: the Arbiter's model)
     std::uint32_t trace = 0;                  // first steps printed by the caller from SpecResult::steps
@@ -709,7 +749,7 @@ inline SpecResult spec_run(std::uint64_t position, std::span<const std::uint32_t
         position + n, n, no_eos};
     const auto start = std::chrono::steady_clock::now();
     result.ids = spec::execute_block_token_continuation(
-        request, prompt, selector, target, options.max_rows, {}, {}, &result).generated_tokens;
+        request, prompt, selector, target, options.max_rows, {}, options.row_rule, &result).generated_tokens;
     result.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     // Receipt slots by name (mtp first) whatever the start order (ordered_arms).
     result.selector = arms.size() == 2U && (arms[0].name == "mtp" || arms[1].name == "mtp");

@@ -252,17 +252,14 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     request.set("tool_grammar", sv::Json("shared chat_kit key/value parser with the dialect's spellings (parse_hy4_output)"));
     auto sampling = sv::Json::object();
     sampling.set("default", sv::Json("greedy (exact)"));
-    sampling.set("policy", sv::Json("greedy"));
-    sampling.set("engine_samples", sv::Json(options.pair_cut != 0U));
+    sampling.set("policy", sv::Json("sampling-v1"));
+    sampling.set("engine_samples", sv::Json(options.pair_cut == 0U));
     auto card = sv::Json::object();
     card.set("temperature", sv::Json(pack.card_temperature));
     card.set("top_p", sv::Json(pack.card_top_p));
     card.set("top_k", sv::Json(pack.card_top_k));
     sampling.set("card", entry(std::move(card), pack.card_from_pack ? "pack general.sampling" : "builtin generation_config.json"));
-    sampling.set("rule", sv::Json(options.pair_cut != 0U
-        ? "the shared HTTP sampler uses the layer pair's final logits"
-        : "the card values are the model's generation_config; they apply only when the client sends them and the engine "
-          "samples; until then a request with temperature > 0 runs greedy and the response says so (shared api.cpp)"));
+    sampling.set("rule", sv::Json("temperature 0 selects the first maximum; temperature > 0 uses the shared sampler"));
     request.set("sampling", std::move(sampling));
 
     auto serve_only = sv::Json::array();
@@ -318,7 +315,7 @@ void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pa
     config.default_max_tokens = options.max_tokens;
     config.default_thinking = true;  // the generation prompt opens the reasoning block (effort high)
     config.thinking_off_efforts = thinking_off(pack.dialect);
-    config.sampling_policy = "greedy";
+    config.sampling_policy = "reject";
     const auto dialect = pack.dialect;
     config.chat_renderer = [dialect](const sv::ChatTemplateInput& in) { return sv::render_hy4_chat(in, dialect); };
     config.output_parser = [dialect](const std::string& text, bool thinking, const sv::Json& tools) {

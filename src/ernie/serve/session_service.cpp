@@ -106,11 +106,10 @@ sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
         if (job.copy_rows) throw std::invalid_argument("ERNIE serving does not support copy_rows");
         if (job.window_rows) throw std::invalid_argument("ERNIE serving does not support window_rows");
     };
-    if (assets.greedy_id_only) {
-        h.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
-            request.traits = {static_cast<std::uint32_t>(token_sampling_enabled(request.sampling))};
-        };
-    }
+    h.prepare = [ids_only = assets.greedy_id_only](const sv::GenerationJob&, sv::CohortRequest& request) {
+        request.traits = {token_sampling_enabled(request.sampling) ? 2U : ids_only ? 0U : 1U};
+        request.sampler_options.acceptance = SampledAcceptance::coupled;
+    };
     if (assets.abort)
         h.finished = [abort = assets.abort](const sv::GenerationJob&, const sv::CohortResult& result) {
             if (result.finish == "error") abort();
@@ -276,8 +275,7 @@ sv::Json effective_config(const Options& options) {
     auto sampling = sv::Json::object();
     sampling.set("default", sv::Json("greedy (exact)"));
     sampling.set("engine_samples", sv::Json(true));
-    sampling.set("rule", sv::Json("temperature 0 is the follower id (first maximum, device argmax); temperature > 0: the "
-                                  "follower returns the last row's scores and the lead samples them with the shared sampler"));
+    sampling.set("rule", sv::Json("temperature 0 selects the first maximum; temperature > 0 uses the shared sampler"));
     request.set("sampling", std::move(sampling));
     request.set("greedy_scores", sv::Json(options.pair.greedy_id_only ? "ids only" : "full scores"));
     request.set("prompt", sv::Json("chat template, or /v1/completions with a token-id prompt and return_token_ids"));

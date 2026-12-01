@@ -8,6 +8,7 @@
 //   from the saved raw inputs; k == 0 restores only. Rows are bitwise equal to row-by-row decode (every reduction order is
 //   independent of the row count).
 // Home: specific (model layer composition: qwen35 GDN/attention interleave); every kernel is shared (backend core).
+#include "strix/token_sampling.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -215,6 +216,9 @@ public:
                        std::uint32_t eager, std::span<std::uint32_t> top);
     void commit_slots(std::span<const std::uint32_t> keep);
     void read_slot_logits(std::uint32_t row, std::span<float> logits) const;
+    std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position);
+    bool sample_logits_rows(const HipRowsOut&, TokenSampler&, std::uint64_t first, std::span<std::uint32_t> ids);
+    bool sample_slot_window(std::uint32_t row, TokenSampler&, std::uint64_t first, std::span<std::uint32_t> ids);
     // Device rows of the last forward_slots in packed row order (hidden_pre / hidden_post with load_mtp; valid until the
     // next forward or MTP call).
     [[nodiscard]] HipRowsOut slot_rows() const;
@@ -302,6 +306,7 @@ public:
 
 private:
     HipEngine();
+    const float* slot_logits_at(std::uint32_t row) const;
     struct Impl;
     std::unique_ptr<Impl> p_;
 };

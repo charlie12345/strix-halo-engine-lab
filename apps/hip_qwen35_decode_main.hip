@@ -42,6 +42,7 @@
 #include "strix/core/loop_spec.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/serial_request.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -115,6 +116,7 @@ int main(int argc, char** argv) try {
     // of the thinking block (the extrapolation runs on its rows; none without them).
     std::string loop_text, loop_spec_path, loop_adapter_path, loop_think;
     hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
+    strix::serve::SamplingCli sampling;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
         auto next = [&]() -> std::string {
@@ -125,6 +127,7 @@ int main(int argc, char** argv) try {
         else if (a == "--model") model = next();
         else if (a == "--prompt-ids") ids_arg = next();
         else if (a == "--gen") gen = strix::core::parse_u32(next());
+        else if (sampling.read(a, next)) {}
         else if (a == "--rows") pf.rows = strix::core::parse_u32(next());  // diagnostic: prompt on the decode row path, windows of N rows
         else if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
         else if (hip_profile::take_kv_flag(a, next, kv_flags)) {}
@@ -176,6 +179,9 @@ int main(int argc, char** argv) try {
         ids_arg.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         while (!ids_arg.empty() && std::isspace(static_cast<unsigned char>(ids_arg.back()))) ids_arg.pop_back();
     }
+    const auto sampling_policy = sampling.policy();
+    const bool samples = strix::token_sampling_enabled(sampling_policy);
+    const strix::spec::RowRule row_rule(sampling_policy, strix::next_token_sampling_request_identity());
     const auto prompt = parse_ids(ids_arg);
     // The prefill regime (shared with the speculative app, hip_profile::run_regime): device product, prompt, capacity and
     // settings; unreadable GGUF header: no IU4 pack, no FAST cell (the load below reports it).
@@ -337,6 +343,17 @@ int main(int argc, char** argv) try {
                 chain && chain->device_feed() ? "device" : "host");
     std::vector<std::uint32_t> uprompt(prompt.begin(), prompt.end());
     std::vector<float> dumped;
+    std::vector<float> sample_logits(samples ? V : 0U);
+    std::optional<strix::TokenSampler> token_sampler;
+    if (samples) token_sampler.emplace(sampling_policy, strix::TokenSamplerOptions{.acceptance = strix::SampledAcceptance::coupled});
+    const auto sample_row = [&](HipRowsOut row, unsigned index, std::uint64_t position) {
+        if (!row.logits) throw std::logic_error("sampled decode requires target logits");
+        row.logits += std::size_t(index) * V;
+        std::uint32_t id{};
+        if (E->sample_logits_rows(row, *token_sampler, position, std::span(&id, 1))) return id;
+        E->read_logits(row, 1U, sample_logits.data());
+        return row_rule.row_token(sample_logits, position);
+    };
     std::uint32_t top[HipEngine::max_rows()];
     auto forward = [&](unsigned n, const int* ids) {
         std::uint32_t t[HipEngine::max_rows()];
@@ -387,7 +404,7 @@ int main(int argc, char** argv) try {
                 pplan.requested ? std::to_string(pplan.requested).c_str() : "engine default", pplan.width,
                 pplan.row_path ? "row (diagnostic)" : "forward_commit", pplan.windows.size(), logit_windows);
     std::vector<std::uint32_t> ptop(std::max(E->prefill_rows(), HipEngine::max_rows()));
-    std::uint32_t first_top = 0;  // the greedy token after the prompt
+    std::uint32_t first_top = 0;  // the selected token after the prompt
     double pf_ms = 0.0;
     // Layer-split prefill of the tensor-parallel pair (shared layer pipeline, strix/pair/layer_pipeline.hpp): stage 0 runs
     // the leading layers, stage 1 the rest, window by window over the pair link (a flow shop: the wall is ~(W + 1) / 2 window
@@ -433,7 +450,10 @@ int main(int argc, char** argv) try {
         ops.forward = [&](std::span<const std::uint32_t> tok, const layers::Window& w, bool head) {
             o = E->forward_range(place.first(), place.last(), tok.data(), w.rows, head ? LogitRows::last : LogitRows::none);
             if (!place.head()) return;
-            if (head) E->read_top(o, 1, &first_top);
+            if (head) {
+                if (samples) first_top = sample_row(o, 0U, uprompt.size());
+                else E->read_top(o, 1, &first_top);
+            }
             if (!chain) return;
             observe(o, w);
             hk(hipMemcpyAsync(tail_store.data() + std::size_t(w.start) * row_bytes, o.hidden_post, std::size_t(w.rows) * row_bytes,
@@ -515,20 +535,24 @@ int main(int argc, char** argv) try {
     const auto t_pf0 = std::chrono::steady_clock::now();
     for (const auto& w : pplan.windows) {
         const auto o = E->forward_prefill(uprompt.data() + resumed + w.at, w.rows, w.want);
+        const bool last = resumed + w.at + w.rows == prompt.size();
         if (const unsigned m = w.tops()) {
             // A window of more rows than the decode window returns every row's logits but only the last row's argmax
             // (engine: the all-rows head of a wide window); read what it returns.
             const unsigned tops = m > HipEngine::max_rows() ? 1U : m;
-            E->read_top(o, tops, ptop.data());
-            first_top = ptop[tops - 1U];
+            if (samples && last) first_top = sample_row(o, m - 1U, uprompt.size());
+            else {
+                E->read_top(o, tops, ptop.data());
+                first_top = ptop[tops - 1U];
+            }
             if (!dump.empty()) {
                 const auto at = dumped.size();
                 dumped.resize(at + std::size_t(m) * V);
                 E->read_logits(o, m, dumped.data() + at);
             }
         }
-        const bool last = w.at + w.rows == prompt.size();
-        if (chain) chain->observe_prefill(o, w.rows, uprompt.data() + w.at, last ? first_top : uprompt[w.at + w.rows]);
+        if (chain) chain->observe_prefill(o, w.rows, uprompt.data() + resumed + w.at,
+                                         last ? first_top : uprompt[resumed + w.at + w.rows]);
     }
     pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
     if (repeat > 1U)
@@ -617,7 +641,9 @@ int main(int argc, char** argv) try {
         std::printf("tp placement: one rank %.1f ms/pass, %zu ranks %.1f ms/pass -> %s\n", tp_plan.single_ms, tp_rates.size(), tp_pred_ms,
                     tp_on ? (tp_force ? "decode on all ranks (forced)" : "decode on all ranks") : "decode stays on one node (both ranks)");
         if (tp_on) {
-            E->enable_tp(std::uint32_t(tp_rank), tp_rates, HipEngine::TpGather{&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn}, !dump.empty());
+            E->enable_tp(std::uint32_t(tp_rank), tp_rates,
+                         HipEngine::TpGather{&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn},
+                         samples || !dump.empty());
             std::printf("%s\n", E->tp_receipt().c_str());
         }
     }
@@ -647,7 +673,7 @@ int main(int argc, char** argv) try {
     std::uint64_t steps = 0, accepted = 0;
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const bool speculative = !plan.speculation_off && state_in.empty() && state_out.empty();
-    const bool pipelined = gen > 1U && !speculative && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
+    const bool pipelined = gen > 1U && !speculative && !samples && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
         E->supports_pipelined_decode() && strix::envcfg::flag("STRIX_RESIDENT_DECODE", false);
     const auto t0 = std::chrono::steady_clock::now();
     if (speculative) {  // every proposed token is verified against the target
@@ -680,8 +706,9 @@ int main(int argc, char** argv) try {
         std::uint64_t k_hist[HipEngine::max_rows()] = {};  // drafts verified per step
         E->set_draft_rows(drows.get());
         sp::EngineVerifyTarget<HipEngine> target(*E);
+        if (token_sampler) target.bind_device_sampler(&*token_sampler);
         if (chain) target.set_observer([&](const HipRowsOut& o, std::uint32_t r) { chain->observe_verify(o, r); });
-        sp::BlockSpeculator spec(selector, target);
+        sp::BlockSpeculator spec(selector, target, row_rule);
         spec.start(out[0]);
         while (out.size() < gen) {
             sp::StepParams p;
@@ -708,9 +735,10 @@ int main(int argc, char** argv) try {
     } else {
         const strix::SerialTokenContinuationRequest request{
             first_top, E->committed(), V, maxpos, std::max(gen, 1U), 0U, false};
-        generated = strix::execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t) {
+        generated = strix::execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
             const auto id = static_cast<int>(input);
-            forward(1, &id);
+            const auto row = forward(1, &id);
+            if (samples) return sample_row(row, 0U, position + 1U);
             return top[0];
         }).generated_tokens;
     }
@@ -719,6 +747,7 @@ int main(int argc, char** argv) try {
     sampler.join();
     if (tpg) tpg->finish();  // the channel's last gathers are checked before any result is printed
     std::printf("decode host loop: %s\n", speculative ? "speculative" : pipelined ? "resident" : "scalar");
+    if (samples) std::puts("sampling-v1: target rows use position-keyed coupled draws");
     if (chain)
         std::printf("mtp catch-up: K/V-only chunks %llu\n", static_cast<unsigned long long>(chain->kv_calls()));
     std::printf("generated:");

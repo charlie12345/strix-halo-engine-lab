@@ -249,16 +249,10 @@ struct Value {
     std::string source;  // default | explicit | baseline | auto-8192 | auto-4096-memory
 };
 
-// Sampled requests through MTP on the server: row serve_sampled_mtp of the pair profile table, resolved by the shared
-// profile resolution (resolve below, the one resolver of the command line and the server). Off unless
-// STRIX_GLM_SERVE_SAMPLED_MTP names a rule; no profile column selects it. coupled: a draft is accepted only when it
-// equals the row's plainly sampled token, so a seed gives the tokens of plain sampling (EXACT class, explicit opt-in
-// pending its pair gates). rejection: speculative rejection sampling, exact in distribution but per-seed tokens differ
-// from plain sampling, so only --profile fast / turbo admit it (pending its acceptance/state oracle and quality gate).
-// The rank command line decodes greedy: there the row is resolved and admitted the same way and reported inapplicable.
+// Coupled shares the target draw with plain decoding. Rejection preserves the distribution and is explicit.
 enum class SampledMtp { off, coupled, rejection };
 struct SampledMtpPolicy {
-    SampledMtp route = SampledMtp::off;
+    SampledMtp route = SampledMtp::coupled;
     std::string source = "builtin";  // builtin | explicit
     [[nodiscard]] bool on() const noexcept { return route != SampledMtp::off; }
     [[nodiscard]] const char* name() const noexcept {
@@ -325,7 +319,8 @@ inline void resolve_sampled_mtp(Effective& e, const EnvGet& env) {
     const std::string& v = row->value;
     SampledMtpPolicy p;
     p.source = set ? "explicit" : "builtin";
-    if (v == "0" || (!set && v == row->lever->builtin)) p.route = SampledMtp::off;
+    if (set && v == "0") p.route = SampledMtp::off;
+    else if (!set) p.route = SampledMtp::coupled;
     else if (v == "coupled") p.route = SampledMtp::coupled;
     else if (v == "rejection") p.route = SampledMtp::rejection;
     else throw std::invalid_argument("STRIX_GLM_SERVE_SAMPLED_MTP must be 0, coupled or rejection (got '" + v + "')");

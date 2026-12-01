@@ -64,8 +64,8 @@ public:
     // Speculation keeps the full lm_head on both ranks and binds the DSpark tensors on the drafter rank.
     // Plain decode can split the head by vocabulary. The caller owns the stream used by the pair gather.
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
-           bool speculate = false)
-        : rank_(rank), stream_(stream), head_split_(!speculate && envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true)),
+           bool speculate = false, bool sampled = false)
+        : rank_(rank), stream_(stream), head_split_(!speculate && !sampled && envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true)),
           w_(model, tp_checkpoint_read_policy(rank, speculate)) {
         set_tp_windows(w_, rank, head_split_);  // before any layer loads: this node uploads only its halves
         const auto residency = ::strix::pair::experts::Residency::by_rates(kFfnExperts, std::array{1.0, 1.0});
@@ -101,6 +101,17 @@ public:
     [[nodiscard]] std::uint64_t joins() const { return join_.calls(); }
     [[nodiscard]] std::uint32_t kept_first() const { return ffn_.first; }
     [[nodiscard]] std::uint32_t kept_end() const { return ffn_.end; }
+    void request_scores(bool sampled) {
+        if (sampled && head_split_) throw std::invalid_argument("ERNIE TP sampling requires a complete vocabulary");
+        score_rows_ = sampled;
+    }
+    void read_scores(std::uint32_t row, std::span<float> output) const {
+        const auto width = static_cast<std::size_t>(head_->vocab());
+        const auto first = std::size_t{row} * width;
+        if (!score_rows_ || output.size() != width || first + width > logits_.size())
+            throw std::logic_error("ERNIE TP: sampled row scores unavailable");
+        std::ranges::copy(std::span(logits_).subspan(first, width), output.begin());
+    }
     void reset() {
         forward_->reset();
         check(hipDeviceSynchronize(), "reset sync");
@@ -143,7 +154,7 @@ private:
     // maximum) on every rank. Split head: each rank's first maximum of its vocabulary half, then per row the pick of the
     // two (value, id) pairs through the join (the larger value; rank 0's on a tie = the lower id): the one-rank first maximum.
     void pick(const float* first, unsigned rows, std::span<std::uint32_t> top) {
-        if (!head_split_ && head_->tokens(first, rows, top, stream_)) return;
+        if (!head_split_ && !score_rows_ && head_->tokens(first, rows, top, stream_)) return;
         check(head_->rows(first, rows, stream_), "head");
         const unsigned share = head_->vocab();  // the whole vocabulary, or this rank's half
         logits_.resize(std::size_t{rows} * share);
@@ -186,6 +197,7 @@ private:
     unsigned rank_;
     hipStream_t stream_ = nullptr;
     bool head_split_;  // the lm_head by vocabulary halves (see the constructor)
+    bool score_rows_ = false;
     Weights w_;
     float* wire_ = nullptr;
     xport::tp_rows_join::RowsJoin join_;

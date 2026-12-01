@@ -33,6 +33,7 @@
 #include <memory>
 #include "strix/token_sampling.hpp"
 #include "strix/serve/job_sampling.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "qwen_mtp_bundle.hpp"
@@ -1352,26 +1353,20 @@ inline void resolve_http_route(Options& o) {
         o.http_batch = o.http_batch_cap ? o.http_batch_cap : 1U;
         o.http_slot_reason = "capacity pending measured startup";
     }
-    // An explicit --http-sampling is pinned here. An omitted one is the single runner's "greedy" (a positive temperature
-    // runs greedy, announced as "downgrade" in /v1/capabilities) until admit_http_batch_slots resolves it from the
-    // admitted route: the cohort runner samples. Both are the policies an omitted flag always had.
-    if (!o.http_sampling || o.http_sampling == "greedy") o.http_sampling_policy = "greedy";
-    else if (o.http_sampling == "sample" && o.http_batch && !o.session_live_control && o.mtp.sample_speculation)
+    if (o.http_sampling == "greedy") o.http_sampling_policy = "greedy";
+    else if ((!o.http_sampling || o.http_sampling == "sample") &&
+             !o.session_live_control && !o.session_management_requested && !o.rtx_state_import &&
+             o.rotary.mode() != RotaryMode::yarn)
         o.http_sampling_policy = "sample";
     else o.http_sampling_policy = "reject";
 }
 
-// Keep the incumbent single/cohort route choice. Only an explicit --http-sampling sample is a startup requirement
-// (refused when measured capacity selects the single route); an omitted policy follows the admitted route.
+// Admission chooses the runner. Both native runners can sample an ordinary request.
 [[nodiscard]] inline std::uint32_t admit_http_batch_slots(Options& o, std::uint32_t capacity, bool deployment_planned) {
     const bool cohort = capacity && o.http_batch && !o.session_live_control &&
         (capacity > 1U || ((o.http_batch_explicit || deployment_planned) && o.http_batch_cap == 1U));
     if (!cohort && o.http_build_slots_at_admission)
         throw std::runtime_error("--http-slot-build admission requires a cohort; measured capacity selects the single route");
-    if (!cohort && o.http_sampling_policy == "sample")
-        throw std::runtime_error("HTTP sampling capability requires the cohort runner: measured capacity selects the single route; "
-            "use --http-batch 1 for a one-slot cohort or --http-sampling reject for a single runner");
-    if (!o.http_sampling) o.http_sampling_policy = cohort && o.mtp.sample_speculation ? "sample" : "greedy";
     return cohort ? capacity : 0U;
 }
 
@@ -1431,11 +1426,8 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
         (o.http_sampling && *o.http_sampling != "greedy" && *o.http_sampling != "reject" && *o.http_sampling != "sample"))
         throw std::invalid_argument("--http-* values: port <= 65535, non-empty bind/model id, positive limits, batch cap or 0, "
             "sampling greedy|reject|sample, keepalive/progress seconds >= 0");
-    if (o.http_sampling == "sample" && (!o.http_batch || o.session_live_control))
-        throw std::invalid_argument("--http-sampling sample runs on the batched route (automatic or --http-batch N; "
-            "it needs prefix windows over rows 2,4,8 and the draft chain)");
     if (o.http_sampling == "sample" && o.http_sampling_policy != "sample")
-        throw std::invalid_argument("--http-sampling sample requires --mtp-sample-speculation on for HTTP cohorts");
+        throw std::invalid_argument("--http-sampling sample is unavailable with live sessions, state import or YaRN");
     if (o.http_batch && (!o.mtp.window_prefix || !o.mtp.draft_chain || o.mtp.window_rows_set != std::vector<std::uint32_t>{2U, 4U, 8U}))
         throw std::invalid_argument("--http-batch requires prefix windows over the row set 2,4,8 and the draft chain");
 }
@@ -1927,17 +1919,14 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
         const bool samples=token_sampling_enabled(policy);
         if(m.sample_temperature>0.0 && !samples)
             throw std::invalid_argument("MTP sampling temperature is too small to sample with");
-        if(!samples && (!m.sample_speculation || m.sample_timing_schedule || m.sample_repeats!=1U))
+        if(!samples && ((!m.sample_speculation && !o.http_serve) || m.sample_timing_schedule || m.sample_repeats!=1U))
             throw std::invalid_argument("MTP sampling schedule options require --mtp-sample-temperature above zero");
         if(samples && m.sample_speculation && !m.draft_chain)
             throw std::invalid_argument("MTP speculative sampling requires --mtp-draft-chain (or --mtp-sample-speculation off)");
         if(!m.sample_repeats || (samples && (m.metadata_only || !m.golden_dump.empty())))
             throw std::invalid_argument("MTP sampling needs a generation route and at least one request");
-        // Not combined with the other request forms yet (each was qualified alone), except cohort requests on
-        // the tiled prompt (the batched route samples per request).
-        if(samples && tiled==m.cohort.empty())
-            throw std::invalid_argument("MTP sampling combines with the tiled MTP prompt only for cohort requests, "
-                "and with cohort requests only on the tiled prompt");
+        if(samples && !tiled && !m.cohort.empty())
+            throw std::invalid_argument("sampled cohort requests require the tiled MTP prompt");
     }
     if(m.window_rows && m.candidate_depth<m.window_rows-1U)
         throw std::invalid_argument("MTP target window requires candidate depth at least rows minus one");
@@ -2372,13 +2361,16 @@ inline Options parse_options(
         std::uint64_t generate=0;
         for (int i=0;i<argc;++i) {
             const std::string arg=argv[i];
+            const auto eq=arg.find('=');
+            const auto flag=std::string_view(arg).substr(0,eq);
+            const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
             if (i>=2) {
                 if (value_next) {
                     value_next=false;
                     if (argv[i-1]==std::string_view("--generate")) generate=std::strtoull(arg.c_str(),nullptr,10);
                     else if (argv[i-1]==std::string_view("--prompt-ids")) prompt_ids_path=arg;
-                } else if (arg=="--generate" || arg=="--context" || arg=="--prefill-moe-route-bf16" ||
+                } else if ((sample_flag && eq==std::string::npos) || arg=="--generate" || arg=="--context" || arg=="--prefill-moe-route-bf16" ||
                            strix::session::speculation_neutral_value_option(arg) ||
                            strix::onfly_i4::weight_format_value_option(arg)) {
                     value_next=true;
@@ -2389,7 +2381,7 @@ inline Options parse_options(
                 else if (arg.starts_with("--")) {
                     leading=false;
                     http_serve |= arg=="--http-serve";
-                    plain &= arg.starts_with("--context=") || arg=="--unqualified-context" ||
+                    plain &= sample_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
                 } else {
@@ -2406,7 +2398,7 @@ inline Options parse_options(
                 if (bundle.empty()) throw std::invalid_argument("--mtp-bundle requires FILE");
                 continue;
             }
-            explicit_mtp |= arg=="--mtp" || arg.starts_with("--mtp-");
+            explicit_mtp |= !sample_flag && (arg=="--mtp" || arg.starts_with("--mtp-"));
             if (arg=="--baseline") baseline=true;
             if (arg=="--rope-yarn" && i+1<argc) yarn=std::string_view(argv[i+1])!="off";
             if (arg.starts_with("--rope-yarn=")) yarn=arg.substr(12)!="off";
@@ -2562,6 +2554,8 @@ inline Options parse_options(
         argv[1];
     std::set<std::string_view> execution_option_names;
     std::set<std::string> mtp_option_names;
+    serve::SamplingCli sampling;
+    bool standard_sampling = false;
 
     for (int index = 2;
          index < argc;
@@ -2569,6 +2563,15 @@ inline Options parse_options(
         const std::string_view argument =
             argv[index];
         if (argument.starts_with("--")) options.supplied_options.emplace(argument.substr(0, argument.find('=')));
+        const auto equals = argument.find('=');
+        if (sampling.read(argument.substr(0, equals), [&]() -> std::string_view {
+            if (equals != std::string_view::npos) return argument.substr(equals + 1U);
+            if (index + 1 >= argc) throw std::invalid_argument(std::string(argument) + " needs a value");
+            return argv[++index];
+        })) {
+            standard_sampling = true;
+            continue;
+        }
         if (strix::qwen::profile::take_option(argc, argv, index,
                 options.product_profile_requested, options.product_profile_inputs)) continue;
         // These switches alter arithmetic only; they must not claim an explicit
@@ -4141,6 +4144,25 @@ inline Options parse_options(
     validate_numerical_profile_cli(options);
     if (!options.prefill_profile_deferred || options.route_owned || options.numerical_profile_explicit)
         validate_prefill_numerical_profile_cli(options);
+    if (standard_sampling) {
+        if (options.http_serve)
+            throw std::invalid_argument("set sampling parameters in the HTTP request body");
+        for (const auto* key : {"--mtp-sample-temperature", "--mtp-sample-top-k", "--mtp-sample-top-p",
+                                "--mtp-sample-min-p", "--mtp-sample-seed"})
+            if (mtp_option_names.contains(key)) throw std::invalid_argument("use one spelling for CLI sampling parameters");
+        const auto policy = sampling.policy();
+        auto& m = options.mtp;
+        m.sample_temperature = policy.temperature;
+        m.sample_top_k = policy.top_k;
+        m.sample_top_p = policy.top_p;
+        m.sample_min_p = policy.min_p;
+        m.sample_seed = policy.seed;
+        m.sample_options = m.sample_options || m.enabled;
+        if (!m.enabled && token_sampling_enabled(policy) &&
+            (options.prompt_lookup || options.session_options_requested || options.teacher_forced_score ||
+             options.rtx_state_import || !options.rtx_state_import_file.empty()))
+            throw std::invalid_argument("sampling requires fresh generation without prompt-lookup or capture modes");
+    }
     apply_mtp_draft_profile(options.mtp);
     options.mtp.sampler_options = validate_sampling_startup_environment(SampledAcceptance::coupled);
     resolve_http_route(options);

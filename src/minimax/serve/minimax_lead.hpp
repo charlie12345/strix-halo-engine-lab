@@ -401,7 +401,7 @@ private:
                 r->context = false;
                 r->x.context = false;
                 r->x.dspark_reason = "plain:policy_epoch";
-                if (!r->prefilling && !r->sampler && pol_.lookup != sh_.policy.lookup)
+                if (!r->prefilling && pol_.lookup != sh_.policy.lookup)
                     start_speculation(*r, sh_.policy.lookup);
             }
             costs_.reset();
@@ -695,7 +695,7 @@ private:
         r.x.prompt_fnv = strix::session::state_image::fnv64(std::as_bytes(std::span(prompt)));
         r.x.ids_fnv = 14695981039346656037ULL;
         // Capture the target taps before asking the selector to price the model arm.
-        const bool wants = !r.sampler && run_.dd && pol_.dspark_mode != ds::Mode::off &&
+        const bool wants = run_.dd && pol_.dspark_mode != ds::Mode::off &&
                            (pol_.dspark_mode == ds::Mode::on || pol_.dspark_prior != ds::Prior::unqualified_v1) &&
                            inflight() + 1 <= pol_.inflight && !nested &&
                            (lease.stats.cached_tokens == 0 || pol_.dspark_mode == ds::Mode::on) &&
@@ -707,7 +707,7 @@ private:
         }
         r.context = wants && taps_;
         r.x.dspark_mode = ds::mode_name(pol_.dspark_mode);
-        r.x.dspark_reason = r.sampler ? "plain:sampling" : r.context ? "auto:selector" : "plain:ineligible";
+        r.x.dspark_reason = r.context ? "auto:selector" : "plain:ineligible";
         r.reused = lease.stats.cached_tokens;
         if (reuse_rows_) {  // reported only when resident reuse is on, so the default response is unchanged
             r.x.resident_reported = true;
@@ -899,7 +899,7 @@ private:
         r->x.prefill_wall_ms = r->stats.prefill_ms;
         r->pos = r->stats.prompt_tokens;
         r->last = picked;
-        if (!r->sampler) start_speculation(*r, pol_.lookup);
+        start_speculation(*r, pol_.lookup);
         r->decode_start = Time::now();
         if (!r->job.ticket->cancelled()) (void)emit(r, std::span(&picked, 1));
         else finish(r, "cancelled");
@@ -937,24 +937,22 @@ private:
             const auto s = order[i];
             auto& r = plans_[s];
             const auto first = c.rows;
-            if (r->sampler) {
-                c.row[c.rows++] = mm::Row{s, r->last, r->pos};
-                c.pflags |= 1U << first;
-                choices[first] = {&*r->sampler, r->pos + 1};
-            } else {
-                const auto lanes_left = n - static_cast<std::uint32_t>(i);
-                const auto rows = std::min<std::uint64_t>((kStepRows - first) / lanes_left, capacity_ - r->pos - 1);
-                const auto remaining = static_cast<std::uint32_t>(r->job.job.max_tokens - r->stats.generated_tokens);
-                r->drafted = false;
-                if (r->chain) r->chain->position(r->last, r->pos);
-                const bool ready = r->context && r->pos + ds::block + 1 < capacity_ && draft_calls < pol_.draft_slots;
-                const auto tokens = r->speculator->prepare({remaining, static_cast<std::uint32_t>(rows), r->pos, 0, {}, n}, ready);
-                for (auto id : tokens) {
-                    const auto pos = r->pos + c.rows - first;
-                    c.row[c.rows++] = mm::Row{s, id, pos};
+            const auto lanes_left = n - static_cast<std::uint32_t>(i);
+            const auto rows = std::min<std::uint64_t>((kStepRows - first) / lanes_left, capacity_ - r->pos - 1);
+            const auto remaining = static_cast<std::uint32_t>(r->job.job.max_tokens - r->stats.generated_tokens);
+            r->drafted = false;
+            if (r->chain) r->chain->position(r->last, r->pos);
+            const bool ready = r->context && r->pos + ds::block + 1 < capacity_ && draft_calls < pol_.draft_slots;
+            const auto tokens = r->speculator->prepare({remaining, static_cast<std::uint32_t>(rows), r->pos, 0, {}, n}, ready);
+            for (auto id : tokens) {
+                const auto pos = r->pos + c.rows - first;
+                if (r->sampler) {
+                    c.pflags |= 1U << c.rows;
+                    choices[c.rows] = {&*r->sampler, pos + 1U};
                 }
-                if (r->drafted) ++draft_calls;
+                c.row[c.rows++] = mm::Row{s, id, pos};
             }
+            if (r->drafted) ++draft_calls;
             span_of.emplace_back(first, c.rows - first);
         }
         const auto t_draft = secs(c0, Time::now());
@@ -980,12 +978,6 @@ private:
             auto& r = plans_[s];
             const auto [first, rows] = span_of[i];
             ++r->x.cycles;
-            if (r->sampler) {
-                ++r->pos;
-                r->last = next[first];
-                (void)emit(r, std::span(next).subspan(first, 1));
-                continue;
-            }
             std::vector<std::uint32_t> emitted;
             const auto v = r->speculator->finish(std::span(next).subspan(first, rows), r->job.job.stop_tokens,
                                                   t_step * 1000.0, emitted);

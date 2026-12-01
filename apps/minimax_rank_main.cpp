@@ -1,3 +1,5 @@
+#include "strix/serve/pair_sampling.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/route_receipt.hpp"
 #include "core/trellis_tile_policy.hpp"
 #include "strix/prefill_headless.hpp"
@@ -73,6 +75,7 @@
 #include "strix/minimax/engine.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "../src/minimax/model_graph.hpp"
+#include "minimax/engine/mm_common.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "xport/borrowed_transport.hpp"
@@ -141,8 +144,10 @@ std::uint64_t fnv(const void* p, std::size_t bytes, std::uint64_t h = 1469598103
 }
 
 std::vector<std::uint32_t> read_u32(const std::string& path);
+class RankSampler;
 std::vector<double> decode_session_tail(mm::Engine& eng, std::span<const std::uint32_t> prompt, int steps,
-                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen);
+                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen,
+                                        RankSampler* sampler = nullptr);
 #include "minimax_layercut.inc"
 
 // The transport shared in turn by the communicator and the exchange module (shared exchange form).
@@ -225,12 +230,45 @@ bool state_fnv_on() {
     return v == nullptr || v[0] != '0';
 }
 
-// Prefill then `steps` greedy steps in slot 0. Returns the generated ids (first = the prefill's token).
+class RankSampler {
+public:
+    RankSampler(mm::Engine& engine, const strix::TokenSamplingPolicy& policy, std::size_t vocabulary)
+        : engine_(engine), vocabulary_(vocabulary) {
+        if (engine_.rank() == 0U)
+            sampler_.emplace(policy, strix::TokenSamplerOptions{.acceptance = strix::SampledAcceptance::coupled});
+    }
+
+    void select(std::vector<std::uint32_t>& picks, std::span<const std::uint32_t> drafts, std::uint64_t position) {
+        const auto local = engine_.last_logits(picks.size());
+        const std::size_t width = engine_.vocab_range().second;
+        constexpr std::size_t follower_width = mm::detail::kVocab - mm::detail::kVocabPad;
+        std::vector<strix::TokenDraft> proposals(drafts.size());
+        for (std::size_t i = 0; i < drafts.size(); ++i) {
+            proposals[i].position = position + i;
+            proposals[i].token = drafts[i];
+        }
+        const auto exchange = [&](auto send, auto receive) {
+            engine_.exchange_bytes(send.data(), receive.data(), send.size_bytes());
+        };
+        const auto sampled = strix::serve::decide_pair_window(engine_.rank() == 0U, follower_width,
+            vocabulary_, sampler_ ? &*sampler_ : nullptr, position, proposals,
+            static_cast<std::uint32_t>(picks.size()), {},
+            [&](std::size_t row) { return std::span(local).subspan(row * width, width); }, exchange, exchange);
+        std::ranges::copy(sampled.tokens, picks.begin());
+    }
+
+private:
+    mm::Engine& engine_;
+    std::size_t vocabulary_;
+    std::optional<strix::TokenSampler> sampler_;
+};
+
+// Prefill then `steps` decode steps in slot 0. The first generated ID comes from prefill.
 class RankSessionTarget final : public strix::spec::VerifyTarget {
 public:
     RankSessionTarget(mm::Engine& engine, ds::DeviceDrafter* drafter, std::uint64_t position,
-                      std::vector<std::uint32_t>& output)
-        : engine_(engine), drafter_(drafter), position_(position), output_(output) {}
+                      std::vector<std::uint32_t>& output, RankSampler* sampler)
+        : engine_(engine), drafter_(drafter), position_(position), output_(output), sampler_(sampler) {}
 
     [[nodiscard]] std::uint32_t anchor() const { return output_.back(); }
     [[nodiscard]] std::uint64_t position() const { return position_; }
@@ -242,13 +280,14 @@ public:
         auto rows = std::span(buffer).first(tokens.size());
         for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = {0, tokens[i], position_ + i};
         greedy = engine_.step(rows);
+        if (sampler_) sampler_->select(greedy, tokens.subspan(1), position_ + 1U);
         pending_ = greedy;
-        if (drafter_)
-            ms::append_draft_taps(*drafter_, rows.front(), engine_.last_taps(), ms::kept_rows(rows, greedy), true);
+        input_ = rows.front();
     }
     void commit(std::uint32_t k) override {
         if (k == 0 || k > pending_.size())
             throw std::logic_error("rank session: invalid commit");
+        if (drafter_) ms::append_draft_taps(*drafter_, input_, engine_.last_taps(), k, true);
         position_ += k;
         output_.insert(output_.end(), pending_.begin(), pending_.begin() + k);
         pending_.clear();
@@ -259,13 +298,16 @@ private:
     ds::DeviceDrafter* drafter_;
     std::uint64_t position_;
     std::vector<std::uint32_t>& output_;
+    RankSampler* sampler_;
+    mm::Row input_{};
     std::vector<std::uint32_t> pending_;
 };
 
 void shared_session_decode(mm::Engine& eng, ds::DeviceDrafter* drafter, std::span<const std::uint32_t> prompt,
-                           std::uint32_t steps, std::vector<std::uint32_t>& gen, std::vector<double>& dt) try {
+                           std::uint32_t steps, std::vector<std::uint32_t>& gen, std::vector<double>& dt,
+                           RankSampler* sampler, bool speculate) try {
     namespace pair = strix::spec::pair_round;
-    RankSessionTarget target(eng, drafter, prompt.size(), gen);
+    RankSessionTarget target(eng, drafter, prompt.size(), gen, sampler);
     const pair::Exchange wire = [&](const std::uint8_t* out, std::uint8_t* in) {
         eng.exchange_bytes(out, in, pair::kMessageBytes);
     };
@@ -283,7 +325,7 @@ void shared_session_decode(mm::Engine& eng, ds::DeviceDrafter* drafter, std::spa
     }
     pair::PairVerifyLeader lead(target, wire, position);
     constexpr std::uint32_t rows_max = static_cast<std::uint32_t>(ms::draft_data::block) + 1;
-    ms::SpecLane speculator(ms::spec_lane_config(rows_max, ms::draft_data::lookup,
+    ms::SpecLane speculator(ms::spec_lane_config(rows_max, speculate && ms::draft_data::lookup,
                                                 static_cast<std::uint32_t>(ms::draft_data::lookup_tokens)),
                             drafter ? &lead.chain(chain) : nullptr);
     speculator.start(prompt, target.anchor());
@@ -318,14 +360,15 @@ void shared_session_decode(mm::Engine& eng, ds::DeviceDrafter* drafter, std::spa
 }
 
 std::vector<double> decode_session_tail(mm::Engine& eng, std::span<const std::uint32_t> prompt, int steps,
-                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen) {
+                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen,
+                                        RankSampler* sampler) {
     std::vector<double> dt;
     if (steps <= 0) return dt;
     if (prompt.size() > eng.capacity() || static_cast<std::uint64_t>(steps) > eng.capacity() - prompt.size())
         throw std::invalid_argument("rank session: continuation exceeds capacity");
     const auto begin = Clock::now();
-    if (speculate) {
-        shared_session_decode(eng, drafter, prompt, static_cast<std::uint32_t>(steps), gen, dt);
+    if (speculate || sampler) {
+        shared_session_decode(eng, drafter, prompt, static_cast<std::uint32_t>(steps), gen, dt, sampler, speculate);
     } else {
         for (int s = 0; s < steps; ++s) {
             const auto t0 = Clock::now();
@@ -341,7 +384,8 @@ std::vector<double> decode_session_tail(mm::Engine& eng, std::span<const std::ui
 
 std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
                                    const std::string& out_dir, bool speculate = false,
-                                   ds::DeviceDrafter* drafter = nullptr) {
+                                   ds::DeviceDrafter* drafter = nullptr,
+                                   const strix::TokenSamplingPolicy& sampling = {}, std::size_t sampling_vocab = 0U) {
     if (steps < 0 || prompt.empty() || prompt.size() > eng.capacity() ||
         static_cast<std::uint64_t>(steps) > eng.capacity() - prompt.size())
         throw std::invalid_argument("rank session: prompt or steps exceed capacity");
@@ -364,6 +408,11 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
         strix::minimax::msa::fused::set_select_dump(
             (std::string(qsel_out) + "-" + name + "-sel-r" + std::to_string(eng.rank()) + ".u32").c_str());
     std::vector<std::uint32_t> gen{eng.prefill(0, prompt, 0)};
+    std::optional<RankSampler> sampler;
+    if (strix::token_sampling_enabled(sampling)) {
+        sampler.emplace(eng, sampling, sampling_vocab);
+        sampler->select(gen, {}, prompt.size());
+    }
     if (drafter) eng.set_prefill_tap_sink({});
     if (sel_dump) strix::minimax::msa::fused::set_select_dump(nullptr);
     const double ttft = secs(t0, Clock::now());
@@ -410,7 +459,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
                     eng.rank(), name.c_str(), static_cast<unsigned long long>(eng.state_fnv(0, prompt.size())), prompt.size(),
                     static_cast<unsigned long long>(eng.prefill_out_fnv()));
     std::fflush(stdout);
-    const auto dt = decode_session_tail(eng, prompt, steps, speculate, drafter, gen);
+    const auto dt = decode_session_tail(eng, prompt, steps, speculate, drafter, gen, sampler ? &*sampler : nullptr);
     if (drafter) eng.set_taps(false);
     const auto st2 = eng.comm_stats();
     if (steps > 0) {
@@ -2088,6 +2137,7 @@ int main(int argc, char** argv) {
         unsigned gate_layers = 6;
         bool tf_write = false, session_hash_only = false;
         bool speculate = !strix::session::speculation_environment_requested_off();
+        strix::serve::SamplingCli sampling;
         double deadline = 1e9;
         std::vector<std::string> sessions, batches, split_abs, ab_runs, specs, dchecks, ddumps, vtraces, offloads, offload_imports, offload_listens, xbchecks, selchecks;
         const auto& cut_cfg = cut_args.config;
@@ -2106,6 +2156,7 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
                 return argv[++i];
             };
+            if (sampling.read(a, next)) continue;
             if (a == "--print-model-graph") print_graph = true;
             else if (a == "--print-plan") print_plan = true;
             else if (a == "--gate") gate_dir = next();
@@ -2146,6 +2197,10 @@ int main(int argc, char** argv) {
             else if (strix::minimax::session::parse_option(session_options,a,next)) {}
             else throw std::invalid_argument("unknown option " + a);
         }
+        const auto sampling_policy = sampling.policy();
+        if (strix::token_sampling_enabled(sampling_policy) && (sessions.empty() || !specs.empty() ||
+            !offloads.empty() || !offload_imports.empty() || !offload_listens.empty() || !layercut_listens.empty()))
+            throw std::invalid_argument("sampling applies to the native --session generation path");
         if (!layercut_listens.empty()) {
             if (cut_cfg.split != lc::chain::Split::layer_cut || opt.rank >= 2 || cut_relay_port > 65535)
                 throw std::invalid_argument("--layercut-listen needs layer-cut policy, rank 0/1 and valid relay port");
@@ -2186,6 +2241,9 @@ int main(int argc, char** argv) {
         const auto capabilities = strix::minimax::defaults::transport_capabilities(
             argv[3], [](const char* key) { return strix::envcfg::lookup_unrecorded(key); });
         const auto pair_model_identity = mm::Engine::pair_model_identity(opt.model_dir);
+        const auto sampling_vocab = strix::token_sampling_enabled(sampling_policy)
+            ? strix::minimax::serve::MinimaxTokenizer::load(opt.model_dir + "/tokenizer.json")->vocab_size()
+            : 0U;
         auto opened = strix::dist::open_pair(argv[3], opt.rank, {std::chrono::seconds(180), capabilities});
         auto transport = std::move(opened.host);
         if (!opened.receipt.empty()) std::printf("transport: %s\n", opened.receipt.c_str());
@@ -2237,7 +2295,13 @@ int main(int argc, char** argv) {
         const auto lr = eng.load();
         const bool shared_tail = speculate && (!sessions.empty() || !offloads.empty() || !offload_imports.empty() ||
                                                 !offload_listens.empty() || !layercut_listens.empty());
-        eng.agree_pair(pair_model_identity, false, shared_tail ? (0x4d4d0500U | (default_draft ? 1U : 0U)) : 0U);
+        auto decode_protocol = shared_tail ? (0x4d4d0500U | (default_draft ? 1U : 0U)) : 0U;
+        if (sampling_vocab != 0U) {
+            const std::uint64_t fields[]{strix::token_sampling_policy_identity(sampling_policy), sampling_policy.seed,
+                                         sampling_vocab, decode_protocol};
+            decode_protocol = 0x80000000U | (static_cast<std::uint32_t>(fnv(fields, sizeof fields)) & 0x7fffffffU);
+        }
+        eng.agree_pair(pair_model_identity, false, decode_protocol);
         std::printf("rank %u: load %.1f s, %.1f GiB read (%s), device used %.1f GiB\n", opt.rank, lr.seconds, lr.gib_read,
                     lr.direct_io ? "O_DIRECT" : "buffered", lr.device_gib);
         std::fflush(stdout);
@@ -2362,7 +2426,7 @@ int main(int argc, char** argv) {
             const auto prompt = read_u32(path);
             // The grouped prefill above one chunk keeps its original target route.
             auto* drafter = steps > 2 && prompt.size() <= opt.max_rows ? default_drafter.get() : nullptr;
-            const auto g = session(eng, name, prompt, steps, out_dir, speculate, drafter);
+            const auto g = session(eng, name, prompt, steps, out_dir, speculate, drafter, sampling_policy, sampling_vocab);
             if (!prof) g_session_tokens[path] = g;
             plain[name] = g;
             hs = fnv(g.data(), g.size() * 4, hs);

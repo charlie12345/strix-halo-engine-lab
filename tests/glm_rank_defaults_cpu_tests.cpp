@@ -935,10 +935,10 @@ void test_sampled_mtp_admission() {
         try { (void)resolve(a, env); } catch (const std::invalid_argument& x) { return std::string(x.what()).find(needle) != std::string::npos; }
         return false;
     };
-    // default: off, builtin, in the receipt of both entry points; the rank command line names it inapplicable
+    // Default: coupled, builtin. The rank command line names it inapplicable.
     const auto def = resolve(args, {});
-    CHECK(def.sampled_mtp.route == rd::SampledMtp::off && def.sampled_mtp.source == "builtin" && !def.product);
-    CHECK(line_of(def).rfind("effective serve-sampled-mtp=off (builtin, row serve_sampled_mtp, identity none;", 0) == 0);
+    CHECK(def.sampled_mtp.route == rd::SampledMtp::coupled && def.sampled_mtp.source == "builtin" && !def.product);
+    CHECK(line_of(def).rfind("effective serve-sampled-mtp=coupled (builtin, row serve_sampled_mtp, identity glm-sampled-mtp-coupled-v1;", 0) == 0);
     CHECK(line_of(def).find("inapplicable there") != std::string::npos);
     CHECK(resolve(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "0"}}).sampled_mtp.route == rd::SampledMtp::off);
     // coupled: any profile, also without one (resolved from the same table for the default column)
@@ -962,7 +962,8 @@ void test_sampled_mtp_admission() {
     CHECK(fast.product && fast.product->engine_overrides.size() == 1 &&
           fast.product->engine_overrides[0] == "STRIX_GLM_SERVE_SAMPLED_MTP=rejection");
     // all-on record: the route that does not run says why (nullptr: it runs or the row is off)
-    CHECK(rd::sampled_mtp_decline(def.sampled_mtp, false, false) == nullptr);
+    const auto off = resolve(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "0"}});
+    CHECK(rd::sampled_mtp_decline(off.sampled_mtp, false, false) == nullptr);
     const auto coupled = resolve(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "coupled"}});
     CHECK(rd::sampled_mtp_decline(coupled.sampled_mtp, true, true) == nullptr);
     CHECK(std::string(rd::sampled_mtp_decline(coupled.sampled_mtp, false, true)) == "MTP self-speculation is off in this run");

@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+namespace strix { class TokenSampler; }
+
 namespace strix::hy4::hipbind {
 
 // Head of the next-token block's drafts (want_top). full: the pack's BF16 output.weight through the shared device greedy
@@ -165,6 +167,8 @@ public:
     void forward_rows(std::span<const std::uint32_t> tokens, bool logits);
     [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept;
     [[nodiscard]] const std::vector<float>& rows_logits() const noexcept;
+    bool sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
+                            std::span<std::uint32_t> ids);
     void commit_rows(std::uint32_t k);
     void set_rows_expert_union(bool on) noexcept;  // routed experts of a window read once (bitwise); A/B aid of the bench
     // Device [R][hidden] rows of output_norm(hidden) (the head's input) of the last forward_rows pass; valid until the next

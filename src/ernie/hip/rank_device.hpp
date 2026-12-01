@@ -414,8 +414,9 @@ private:
             reply.ids[row] = pair::first_argmax(std::span<const float>(id_logits_).subspan(std::size_t{row} * vocab, vocab));
         for (std::size_t i = 0; i < groups.size(); ++i) {
             if (groups[i].scores == 0U) continue;
-            const auto row = prompt ? i : plan[i].row0 + plan[i].rows - 1U;
-            const auto logits = std::span<const float>(id_logits_).subspan(row * vocab, vocab);
+            const auto score_rows = !prompt && groups[i].scores == 2U ? plan[i].rows : 1U;
+            const auto row = prompt ? i : plan[i].row0 + plan[i].rows - score_rows;
+            const auto logits = std::span<const float>(id_logits_).subspan(row * vocab, score_rows * vocab);
             reply.scores[i].assign(logits.begin(), logits.end());
         }
     }

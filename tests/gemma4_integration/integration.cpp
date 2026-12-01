@@ -283,14 +283,16 @@ void host_tests(bool off) {
         const auto s = native_draft.submit(req); native_draft.run(); check_equal(native_draft.result(s),reference);
         if (!off) CHECK(native_draft.result(s).acceptance.attempted > 0);
     }
-    // Sampling RNG is per stream and disables speculative selection.
+    // Sampled streams use independent state and the same draws as serial.
     auto sampled = r; sampled.sampling = {0.8F,0.9F,12,123,0};
     const auto sampled_gold = serial(backend,sampled);
-    auto log = std::make_shared<DraftLog>(); sampled.dflash = e::DraftMode::on;
-    e::Coordinator sampling(backend,[=] { return std::make_unique<FakeDraft>(reference.ids,r.prompt.size()-1,0,0,log); });
+    sampled.dflash = e::DraftMode::on;
+    e::Coordinator sampling(backend,[&] { return std::make_unique<FakeDraft>(
+        reference.ids,r.prompt.size()-1,0,0,std::make_shared<DraftLog>()); });
     for (unsigned s = 0; s < 4; ++s) sampling.submit(sampled);
     sampling.run(); for (unsigned s = 0; s < 4; ++s) check_equal(sampling.result(s),sampled_gold);
-    CHECK(log->proposals == 0); CHECK(sampled_gold.rng_draws == sampled.max_tokens);
+    CHECK((sampling.result(0).acceptance.attempted == 0) == off);
+    CHECK(sampled_gold.rng_draws == sampled.max_tokens);
     e::CostModel costs; CHECK(costs.choose(1,7) == 0);
     for (unsigned n = 0; n < 8; ++n) { costs.observe(1,0,10,1); costs.observe(1,3,20,4); costs.observe(1,7,100,8); }
     CHECK(costs.choose(1,7) == 3); CHECK(costs.choose(4,7) == 0);
@@ -618,9 +620,8 @@ void decode_export_tests() {
                 e::Coordinator c(backend,factory); const auto s = c.submit(q); c.run();
                 check_equal(c.result(s),reference);
                 results[trim] = c.result(s);
-                // Greedy drafting: only the MTP shape (no tap consumer) skips taps.
-                // Sampled requests run without a drafter, so every pass may skip them.
-                if (trim && req.sampling.temperature == 0) CHECK((trimmed.taps_skipped > 0) == (family == 2));
+                // The MTP shape skips taps because it has no tap consumer.
+                if (trim) CHECK((trimmed.taps_skipped > 0) == (family == 2));
             }
             CHECK(results[0].ids == results[1].ids && results[0].digest == results[1].digest);
             CHECK(results[0].acceptance.accepted == results[1].acceptance.accepted);
@@ -790,15 +791,14 @@ void chat_tests(const std::filesystem::path& tokenizer_path) {
 #endif
     for (const auto* path : {"/health","/v1/models","/v1/capabilities"}) { req.method = "GET"; req.path = path; Writer w; api.handle(req,w); CHECK(w.status == 200); }
     refuses([&] { auto bad = Json(request_json.as_object()); bad.set("logprobs",true); (void)e::parse_chat_request(bad); });
-    // Sampled requests force serial selection even when DFlash was requested
-    // and no drafter is installed. Keep API admission aligned with Coordinator.
+    // Forced DFlash requires a drafter for both greedy and sampled requests.
     const auto sampled_json = strix::serve::parse_json_unique(R"({"messages":[{"role":"user","content":"OK"}],"temperature":1,"top_k":1,"dflash":"on","max_tokens":4})");
     const auto sampled_request = e::parse_chat_request(sampled_json);
     ScriptBackend sampled; sampled.scripts = {{adapter.prepare(sampled_request.input).ids.size(),tokenizer->encode("OK<eos>")}};
     e::Api sample_api(sampled,tokenizer);
     strix::serve::HttpRequest sample_req; sample_req.method = "POST"; sample_req.path = "/v1/chat/completions"; sample_req.body = sampled_json.dump();
-    Writer sample_writer; sample_api.handle(sample_req,sample_writer); CHECK(sample_writer.status == 200);
-    CHECK(sample_writer.body.find("serial-sampling") != std::string::npos);
+    Writer sample_writer; sample_api.handle(sample_req,sample_writer); CHECK(sample_writer.status == 400);
+    CHECK(sample_writer.body.find("DFlash on requires a drafter") != std::string::npos);
     req.method = "GET"; req.path = "/v1/deployment";
     Writer plan; api.handle(req,plan);
     CHECK(plan.status == 200 && plan.body == R"({"schema":"strix-deployment-v1"})");

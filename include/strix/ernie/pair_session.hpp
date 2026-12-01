@@ -25,6 +25,7 @@
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "strix/profiles/ernie.hpp"
+#include "strix/token_sampling.hpp"
 
 namespace strix::ernie::pair {
 
@@ -74,7 +75,7 @@ enum class WindowOp : std::uint32_t { end, verify, commit, propose, live };
 struct WindowCommand {
     WindowOp op;
     std::uint32_t rows;
-    std::uint32_t anchor = 0;
+    std::uint32_t anchor = 0;  // proposal anchor, or 1 to return every scored verify row
 };
 static_assert(sizeof(WindowCommand) == 12);
 
@@ -300,6 +301,7 @@ struct LeadRequest {
     // Speculative verify carries the scores of each window's last row (and of the prompt's last row) to the lead, so a
     // sampled lane of the served cohort can decide its token (read_slot_logits). Implied by `sample`.
     bool final_logits = false;
+    TokenSamplingPolicy sampling;
 };
 struct LeadResult {
     std::uint32_t generated = 0;
@@ -486,8 +488,10 @@ bool follow_window(Device& device, Link& link, FollowerWindowState& state, const
         if (staged || rows == 0U || rows > verify_room(position) || rows > request.rows + request.tokens - 1U - position)
             throw std::runtime_error("ernie pair: invalid verify window");
     {
+        if (command.anchor > 1U || (command.anchor != 0U && !scores))
+            throw std::runtime_error("ernie pair: invalid verify score policy");
         // The window in ONE receive and ONE forward of k rows (the lead's single seam send); greedy picks on the
-        // device (follow_ids), a sampled request takes every row's scores and returns the last row's.
+        // device (follow_ids), a sampled request can read the entire verify window.
         const auto window = seam.first(std::size_t{rows} * kFlatFloats);
         link.receive(std::as_writable_bytes(window));
         const StepInfo info{request.chat, position, rows, false};
@@ -500,7 +504,10 @@ bool follow_window(Device& device, Link& link, FollowerWindowState& state, const
             device.follow_ids(info, window, std::span(ids).first(rows));
         }
         link.send(std::as_bytes(std::span(ids).first(rows)));
-        if (scores) send_scores(link, std::span<const float>(logits).last(logits.size() / rows));
+        if (scores) {
+            const auto payload = std::span<const float>(logits);
+            send_scores(link, command.anchor != 0U ? payload : payload.last(logits.size() / rows));
+        }
     }
         staged = rows;
         break;

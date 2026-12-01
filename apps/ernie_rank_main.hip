@@ -11,6 +11,7 @@
 //                    HIDDEN.tsv: the host run's per position / layer RMS + sha256 of the streams: the trace)
 // Prints per chat: prefill rows, TTFT, decode tok/s, ids and the count equal to EXPECT (host ids), and the seam
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
+#include "strix/serve/sampling_cli.hpp"
 #include "ernie/hip/rank_device.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
@@ -475,15 +476,17 @@ struct LateGather {  // the gather callback bound once the pair transport is ope
     }
 };
 
-int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigned generate) {
+int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigned generate,
+           const strix::TokenSamplingPolicy& sampling) {
     const unsigned rank = settings.rank;
     hipStream_t stream = nullptr;
     dev::check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "tp stream");
     LateGather late;
     const std::string draft_mode(settings.draft_depth == 0U ? std::string_view("off") : pr::draft_mode(settings));
     const bool speculate = draft_mode != "off";
+    const bool sampled = strix::token_sampling_enabled(sampling);
     const auto t_load = clock_type::now();
-    dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream, speculate);
+    dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream, speculate, sampled);
     std::optional<dev::RankDsparkBinding<dev::TpRank>> draft;
     if (speculate && rank == strix::ernie::kTpDrafterRank) draft.emplace(device, draft_mode);
     std::printf("rank%u tp load_s=%.1f device_GiB=%.2f experts=[%u,%u)\n", rank, ms_since(t_load) / 1000.0,
@@ -505,7 +508,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     unsigned all_equal = 0, agreed = 0, with_expect = 0;
     for (std::size_t c = 0; c < chats.size(); ++c) {
         const auto& chat = chats[c];
-        if (speculate) {  // the rounds check that both ranks end at the same position (pair_follow's end message)
+        if (speculate || sampled) {  // the rounds check that both ranks end at the same position (pair_follow's end message)
             std::vector<std::uint32_t> ids;
             const auto joins0 = device.joins();
             std::uint64_t mine = 1, peer = 0;
@@ -513,6 +516,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
                 pr::LeadRequest request;
                 request.prompt = chat.prompt;
                 request.max_tokens = generate;
+                request.sampling = sampling;
                 request.chat = static_cast<unsigned>(c);
                 request.context = settings.context;
                 request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
@@ -592,6 +596,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
 }
 
 int run(int argc, char** argv) {
+    strix::serve::SamplingCli sampling;
     bool tp = false;
     unsigned generate = 16;
     pr::Settings settings;
@@ -629,6 +634,7 @@ int run(int argc, char** argv) {
             for (std::string item; std::getline(list, item, ',');) decode_lengths.push_back(static_cast<unsigned>(std::stoul(item)));
             if (decode_lengths.empty()) throw std::invalid_argument("--decode-timing LEN[,LEN...]");
         } else if (a == "--generate") generate = static_cast<unsigned>(std::stoul(value()));
+        else if (sampling.read(a, value)) {}
         else if (a == "--print-effective-config") print_effective_config = true;
         else if (a == "--chat") {
             const auto spec = value();
@@ -648,6 +654,7 @@ int run(int argc, char** argv) {
         std::printf("%s\n", pr::profile_json(settings).c_str());
         return 0;
     }
+    const auto sampling_policy = sampling.policy();
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--expert-pack FILE]"
@@ -664,7 +671,7 @@ int run(int argc, char** argv) {
             throw std::invalid_argument("chat too long for --ctx " + std::to_string(settings.context));
     if (tp) {
         if (chats.empty()) throw std::invalid_argument("--tp needs --chat on both ranks");
-        return tp_run(settings, chats, generate);
+        return tp_run(settings, chats, generate, sampling_policy);
     }
 
     // Probes of the native rank: host trace per layer, seam digest of the prompt rows.
@@ -723,6 +730,7 @@ int run(int argc, char** argv) {
             pr::LeadRequest request;
             request.prompt = chat.prompt;
             request.max_tokens = generate;
+            request.sampling = sampling_policy;
             request.chat = static_cast<unsigned>(c);
             request.context = settings.context;
             request.window = pr::prompt_window(settings, chat.prompt.size());

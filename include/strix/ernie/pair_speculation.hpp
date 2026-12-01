@@ -37,16 +37,22 @@ public:
             receive_value(link_, ready);
             model_ready_ = ready != 0U;
         }
-        if (scores_) receive_scores(link_, final_);
+        if (scores_) {
+            receive_scores(link_, final_);
+            vocab_ = static_cast<std::uint32_t>(final_.size());
+        }
         live_ = model_ready_;
         opened_ = true;
         return id;
     }
 
-    void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+    void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
+                           bool read_scores = false) {
         if (ids.size() != top.size()) throw std::logic_error("ernie pair: verify ids and top differ");
-        issue_window(ids);
+        issue_window(ids, read_scores);
         receive_window(top);
+        if (read_scores && final_.size() != ids.size() * vocab_)
+            throw std::logic_error("ernie pair: follower did not return every verify row");
     }
     // One-row decode split for strix/pair/lane_overlap.hpp: issue_decode runs stage 0 and sends the row, finish_decode
     // takes the last stage's id and commits the row. decode_slots = issue_decode + finish_decode.
@@ -81,10 +87,11 @@ public:
     }
 
 private:
-    void issue_window(std::span<const std::uint32_t> ids) {
+    void issue_window(std::span<const std::uint32_t> ids, bool read_scores = false) {
         if (ids.empty() || ids.size() > verify_room(position_))
             throw std::logic_error("ernie pair: verify outside compressor group");
-        send_window(WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size())});
+        if (read_scores && !scores_) throw std::logic_error("ernie pair: verify scores were not enabled");
+        send_window(WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size()), read_scores ? 1U : 0U});
         // The window in ONE forward of k rows (shared verify window): the rank's rows are batch invariant (bits of every
         // row = the serial one-row step, decode-timing identity of fd5cd0e0f9); one contiguous seam send.
         const auto rows = static_cast<unsigned>(ids.size());
@@ -100,10 +107,16 @@ private:
 public:
     // Sampled lanes (LeadRequest::final_logits / sample): the scores of the last window's last row (or the prompt's).
     [[nodiscard]] bool final_logits_supported() const { return scores_; }
-    [[nodiscard]] std::uint32_t logit_width() const { return static_cast<std::uint32_t>(final_.size()); }
+    [[nodiscard]] std::uint32_t logit_width() const { return vocab_; }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
         if (row != 0U || out.size() != final_.size()) throw std::logic_error("ernie pair: final logits row");
         std::copy(final_.begin(), final_.end(), out.begin());
+    }
+    void read_slot_window_logits(std::uint32_t, std::uint32_t row, std::span<float> out) const {
+        const auto vocab = logit_width();
+        if (out.size() != vocab || std::size_t(row + 1U) * vocab > final_.size())
+            throw std::logic_error("ernie pair: missing verify logits row");
+        std::ranges::copy(std::span(final_).subspan(std::size_t(row) * vocab, vocab), out.begin());
     }
     // The lead's selector left the model arm: the follower stops feeding the drafter for this request (once).
     void set_live(bool live) {
@@ -154,10 +167,10 @@ private:
     const LeadRequest& request_;
     bool model_requested_, model_ready_ = false;
     bool send_noise_ = true, started_ = false, opened_ = false, live_ = false;
-    bool scores_ = static_cast<bool>(request_.sample) || request_.final_logits;
+    bool scores_ = static_cast<bool>(request_.sample) || request_.final_logits || token_sampling_enabled(request_.sampling);
     std::optional<std::uint32_t> cohort_lane_;
     std::vector<float> final_;
-    std::uint32_t position_ = 0, end_ = 0;
+    std::uint32_t position_ = 0, end_ = 0, vocab_ = 0;
 };
 
 // Lead half of the packed decode command. Each slot owns its score row and
@@ -351,6 +364,7 @@ private:
     serve::CohortConfig config;
     config.prompt_slice = context;
     config.context_draft = false;
+    config.sampled_drafts = mode != "off" && depth != 0U;
     config.lane_speculation = {.enabled = mode != "off" && depth != 0U, .max_rows = depth + 1U, .log = true};
     if (drafted_rounds) {
         config.context_draft = mode == "auto" || mode == draft_data::drafter::policy::lookup_arm;
@@ -367,8 +381,15 @@ LeadResult generate(Device& device, Link& link, const LeadRequest& request,
                     std::string_view mode = draft_data::drafter::policy::default_arm, std::uint32_t depth = kVerifyRows - 1U) {
     const auto context = std::min(request.context, kContextMax);
     if (mode == "off" || depth == 0U || request.sample || request.prompt.empty() ||
-        request.prompt.size() >= context || request.max_tokens <= 1U)
-        return lead_generate(device, link, request);
+        request.prompt.size() >= context || request.max_tokens <= 1U) {
+        if (!token_sampling_enabled(request.sampling)) return lead_generate(device, link, request);
+        TokenSampler sampler(request.sampling, {});
+        auto sampled = request;
+        sampled.sample = [&](std::span<const float> logits, std::uint64_t position) {
+            return sampler.decide(logits, position, nullptr).token;
+        };
+        return lead_generate(device, link, sampled);
+    }
     check_window(request.window);
     const bool model = mode == "auto" || mode == dspark_declaration.id;
     // The session uses the same context ceiling in the wire header and the cohort.
@@ -384,6 +405,8 @@ LeadResult generate(Device& device, Link& link, const LeadRequest& request,
     run.max_tokens = request.max_tokens;
     run.context_tokens = context - static_cast<std::uint32_t>(request.prompt.size());
     run.stop.assign(request.stops.begin(), request.stops.end());
+    run.sampling = request.sampling;
+    run.sampler_options.acceptance = SampledAcceptance::coupled;
     run.publish = request.publish;
     run.reuse = run.retain = false;
     decoder.submit(std::move(run));

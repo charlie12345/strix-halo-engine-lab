@@ -110,15 +110,18 @@ class MtpBridgeEngine final : public serve::GenerationEngine {
 public:
     MtpBridgeEngine(const MtpServeRunner& run, std::uint64_t context_tokens,
         HttpConstraintRequests& constraints, bool enabled, bool thinking_enabled, bool selection_mtp_available,
-        serve::BackendProbeSlot* probe = nullptr, strix::qwen::profile::Resolution profile = {})
+        serve::BackendProbeSlot* probe = nullptr, strix::qwen::profile::Resolution profile = {},
+        bool samples = false, TokenSamplerOptions sampler_options = {})
         : run_(run), context_(context_tokens), constraints_(constraints), constraints_enabled_(enabled),
-          thinking_enabled_(thinking_enabled), selection_mtp_available_(selection_mtp_available), probe_(probe), profile_(std::move(profile)) {}
+          thinking_enabled_(thinking_enabled), selection_mtp_available_(selection_mtp_available), probe_(probe),
+          profile_(std::move(profile)), samples_(samples), sampler_options_(sampler_options) {}
     serve::GenerationStats generate(serve::GenerationJob& job) override {
         if (failed_.load()) throw std::runtime_error("the engine failed during an earlier request; restart the server");
         if (job.prompt.empty() || job.prompt.size() >= context_) throw std::invalid_argument("prompt is empty or fills the context");
         MtpServeRequest request;
         request.backend_probe = probe_;
         request.constraint = constraints_.make(job.constraint);
+        if (samples_) request.sampler = serve::make_job_sampler(job.sampling, sampler_options_);
         request.on_admitted = job.on_admitted;
         request.session_id = job.session_id;
         request.cache_retention = job.cache_retention;
@@ -171,6 +174,7 @@ public:
         stats.constraint = result.constraint;
         stats.finish = result.finish;
         stats.sampling = job.constraint && job.constraint->transform.active() ? "greedy-logit-transform-v1" : "greedy";
+        serve::record_job_sampling(stats, request.sampler.get());
         if (!result.final_state_digest.empty()) {
             stats.engine_extra.push_back({"final_state_digest", "\"" + result.final_state_digest + "\""});
             if (!result.final_target_state_digest.empty())
@@ -187,6 +191,7 @@ public:
         return stats;
     }
     [[nodiscard]] std::uint64_t context_tokens() const override { return context_; }
+    [[nodiscard]] bool supports_sampling() const override { return samples_; }
     [[nodiscard]] bool supports_thinking_budget() const override {return thinking_enabled_;}
     [[nodiscard]] bool supports_constraints() const override {return constraints_enabled_;}
     [[nodiscard]] std::vector<std::string> constraint_execution_routes() const override {return selection_mtp_available_?std::vector<std::string>{"mtp-host","serial-host"}:std::vector<std::string>{"serial-host"};}
@@ -201,6 +206,8 @@ private:
     std::atomic<bool> failed_{false};
     serve::BackendProbeSlot* probe_;
     strix::qwen::profile::Resolution profile_;
+    bool samples_;
+    TokenSamplerOptions sampler_options_;
 };
 
 inline std::atomic<bool>& http_serve_stop_requested() {
@@ -329,6 +336,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.default_max_tokens = options.http_default_max_tokens;
         config.api_key = read_http_api_key(options.http_api_key_file);
         config.sampling_policy = options.http_sampling_policy;
+        config.infer_filter_temperature = true;
         config.responses = options.http_responses;
         config.capabilities = options.http_capabilities;
         config.capabilities_extra = [modes=session_modes_json(options), policy=cache_activation_json(options), &options](serve::Json& out) {
@@ -386,7 +394,8 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             config.health_provider = [&] { return probe.snapshot(); };
         }
         MtpBridgeEngine engine(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
-            selection_mtp_available, probing ? &probe : nullptr, options.product_profile);
+            selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
+            options.http_sampling_policy == "sample", options.mtp.sampler_options);
         // Serial native-control binding begin.
         serve::SerialSessionOwner owner(queue, engine);
         // Serial native-control binding end.
@@ -438,6 +447,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     // The startup sampling policy is the private route's: "sample" serves a temperature through the engine's device
     // sampler (HipMtpCohortBackend::bind_sampler), any other policy refuses it in the API as there.
     config.sampling_policy = options.http_sampling_policy;
+    config.infer_filter_temperature = true;
     if (options.context_tokens > UINT32_MAX) throw std::invalid_argument("--serve-route cohort context exceeds uint32");
     // The decoder's lanes are the runner's slots: build the lazily grown ones up to the batch capacity first.
     if (!runner.prepare_admission_slots(runner.slots_capacity))
@@ -531,6 +541,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
                logprobs_on = config.engine_logprobs, transforms_on = config.engine_logit_transforms;
     session.configure_api(config);
     config.sampling_policy = options.http_sampling_policy;
+    config.infer_filter_temperature = true;
     config.engine_constraints = constraints_on;
     config.engine_thinking_budget = thinking_on;
     config.engine_logprobs = logprobs_on;
@@ -567,6 +578,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         config.default_max_tokens = options.http_default_max_tokens;
         config.api_key = read_http_api_key(options.http_api_key_file);
         config.sampling_policy = options.http_sampling_policy;
+        config.infer_filter_temperature = true;
         const bool samples = options.http_sampling_policy == "sample";
         config.responses = options.http_responses;
         config.capabilities = options.http_capabilities;

@@ -112,6 +112,7 @@ struct FakeEngine {
     std::vector<float> slice;
     bool mismatch = false;
     bool slot_owner = false;
+    bool sample_greedy_logits = false;
     bool has_drafter = false;  // a DSpark drafter is loaded
     bool taps = false;         // the engine's draft taps
     std::uint64_t device_kept = 0;  // device draft rows a step verified correct
@@ -287,7 +288,10 @@ struct FakeEngine {
             [&](std::size_t row) {
                 slice.clear();
                 const auto [slot, p] = last.at(row);
-                for (std::uint32_t v = lo; v < hi; ++v) slice.push_back(logit_at(cache[slot], p, v));
+                for (std::uint32_t v = lo; v < hi; ++v) {
+                    const bool preferred = sample_greedy_logits && v == greedy_at(cache[slot], p);
+                    slice.push_back(preferred ? 10.0F : logit_at(cache[slot], p, v));
+                }
                 return std::span<const float>(slice);
             },
             [&](std::span<const float> send, std::span<float> receive) {
@@ -354,7 +358,7 @@ void collect(sv::CohortDecoder& decoder, std::vector<sv::CohortResult>& results)
 
 // Both ranks through the production assembly (make_lead / follow) over one pipe.
 void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false,
-              unsigned group_width = 0, bool slot_owner = false) {
+              unsigned group_width = 0, bool slot_owner = false, bool sample_greedy_logits = false) {
     const std::uint64_t cap = options.capacity;
     Pipe pipe;
     const auto slots = options.lane_spec == sv::PairLaneSpec::legacy ? kSlots : static_cast<std::uint32_t>(reqs.size());
@@ -362,6 +366,7 @@ void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Op
     run.rank1 = FakeEngine(1, true, &pipe, cap, slots);
     run.rank0.width = run.rank1.width = group_width;
     run.rank0.slot_owner = run.rank1.slot_owner = slot_owner;
+    run.rank0.sample_greedy_logits = run.rank1.sample_greedy_logits = sample_greedy_logits;
     run.rank0.has_drafter = run.rank1.has_drafter = options.drafter_inflight != 0U;
     run.rank0.taps = run.rank1.taps = options.taps_always;
     std::thread follower([&] {
@@ -461,6 +466,30 @@ void pair_greedy() {
         std::uint64_t decoded = 0;
         for (const auto& r : run.results) decoded += r.ids.size() - 1U;
         check(rows == decoded, tag + "no extra rows: one row per emitted id after the first");
+    }
+}
+
+void pair_sampled_drafts() {
+    auto reqs = requests(1, 0U, false);
+    auto& request = reqs.front();
+    request.sampling.temperature = 0.6F;
+    request.sampling.top_k = 1U;
+    request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+    request.max_tokens = 20U;
+    request.traits = {1U};
+    Run sampled, plain;
+    run_pair(sampled, reqs, opts(256, true, 1U), true, 0U, false, true);
+    request.traits = {0U};
+    run_pair(plain, reqs, opts(256, true), false, 0U, false, true);
+    check(sampled.follower_error.empty() && sampled.rank0.trace == sampled.rank1.trace,
+          "sampled draft window: both ranks complete the same forward and sampling calls");
+    check(sampled.results.size() == 1U && plain.results.size() == 1U, "sampled draft window: both arms finished");
+    if (sampled.results.size() == 1U && plain.results.size() == 1U) {
+        const auto& result = sampled.results.front();
+        check(result.error.empty() && result.ids == plain.results.front().ids,
+              "sampled draft window: same IDs as the plain sampler");
+        check(result.drafted > 0U && result.accepted > 0U,
+              "sampled draft window: DSpark proposes and the target keeps a prefix");
     }
 }
 
@@ -693,7 +722,7 @@ void admission_hooks() {
     on.inflight = 2U;
     on.max_rows = 64U;
     check(mc::drafter_trait(on, ok, 100), "drafter: mode on asks a context for a greedy prompt with room");
-    check(!mc::drafter_trait(on, hot, 100), "drafter: a sampled request holds no context");
+    check(mc::drafter_trait(on, hot, 100), "drafter: a sampled request may have a scored window");
     check(!mc::drafter_trait(on, ok, 10), "drafter: no context without room for the block");
     auto off = on;
     off.mode = strix::minimax::dspark::Mode::off;
@@ -939,6 +968,7 @@ int main() {
     session_pair();
     pair_greedy();
     pair_sampled();
+    pair_sampled_drafts();
     pair_drafts();
     pair_slot_owner_drafts();
     wide_pair_drafts();

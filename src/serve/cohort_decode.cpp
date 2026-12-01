@@ -159,7 +159,8 @@ std::uint32_t sample_window_row(CohortBackend& backend, std::uint32_t lane, std:
 }
 
 bool can_sample_round_drafts(const CohortBackend& backend, SampledAcceptance acceptance) {
-    return backend.device_drafts() && backend.reads_window_rows() &&
+    // A drafter can become ready only after the request binds its slot and prefills.
+    return backend.reads_window_rows() &&
         (acceptance == SampledAcceptance::coupled || !backend.samples_on_device());
 }
 

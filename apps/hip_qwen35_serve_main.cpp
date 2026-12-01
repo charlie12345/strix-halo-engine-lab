@@ -145,6 +145,7 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
     config.prompt_share = 0;
     config.forward_prompts = o.mixed;
     config.context_draft = !spec.speculation_off;
+    config.sampled_drafts = !spec.speculation_off;
     if (spec.speculation_off) config.max_draft = 0;
     config.price_mixed_rows = !spec.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
     config.trace_steps = o.trace;
@@ -159,12 +160,19 @@ public:
           backend_(*engine_, o.slots, o.engine.packed_rows, o.engine.max_positions,
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
-          session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
-              if (job.copy_rows || job.window_rows)
-                  throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-              if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-                  throw std::invalid_argument("invalid dense prompt token IDs");
-          }),
+          session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()] {
+              sv::CohortSessionHooks hooks;
+              hooks.validate = [vocab](const sv::GenerationJob& job) {
+                  if (job.copy_rows || job.window_rows)
+                      throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
+                  if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
+                      throw std::invalid_argument("invalid dense prompt token IDs");
+              };
+              hooks.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
+                  request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+              };
+              return hooks;
+          }()),
           api_(api_config(o), tokenizer_, queue_, o.engine.max_positions, backend_.supports_final_logits()) {}
 
     sv::SessionRuntime& runtime() override { return session_.runtime(); }
@@ -194,7 +202,7 @@ private:
         session_.configure_api(config);
         config.model_id = "qwen3.8-27b";
         config.engine_description = "HIP dense packed CohortDecoder";
-        config.default_temperature = 0.0;
+        config.infer_filter_temperature = true;
         config.default_max_tokens = o.max_tokens;
         config.request_timings = true;
         config.stop_tokens = {tokenizer_->eos_token()};

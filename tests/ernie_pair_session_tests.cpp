@@ -816,7 +816,7 @@ void missing_model_arm() {
     check(result.speculation.find("\"lookup_only\":true") != std::string::npos, "lookup fallback in the lane receipt");
 }
 
-void default_arms_identity() {
+void default_arms_identity(float temperature = 0.0F) {
     constexpr std::uint32_t period = 8U;
     std::uint32_t proposals = 0;
     pr::FollowerDraft hooks;
@@ -838,6 +838,8 @@ void default_arms_identity() {
         pr::LeadRequest req;
         req.prompt = prompt;
         req.max_tokens = 106U;
+        if (temperature > 0.0F)
+            req.sampling = {.temperature = temperature, .top_k = 2, .top_p = 0.98F, .min_p = 0.1F, .seed = 37};
         req.publish = [&](std::span<const std::uint32_t> tokens) {
             ids.insert(ids.end(), tokens.begin(), tokens.end());
             return true;
@@ -849,7 +851,7 @@ void default_arms_identity() {
     const auto selected = run(automatic, actual, false);
     serial.finish();
     automatic.finish();
-    check(want == actual && selected.generated == reference.generated, "default arms preserve every greedy id");
+    check(want == actual && selected.generated == reference.generated, "default arms preserve every serial id");
     check(serial.follow_device.last_state == automatic.follow_device.last_state,
           "default arms preserve committed input state after rejection and the compressor boundary");
     check(serial.follow_device.last_hashes == automatic.follow_device.last_hashes,
@@ -858,7 +860,7 @@ void default_arms_identity() {
           "the selector exercises the model arm");
     check(automatic.lead_device.widest_step > 1U && serial.lead_device.widest_step <= 1U,
           "a verify window runs as ONE forward of k rows on the lead rank (ids and bits equal the serial steps)");
-    check(selected.speculation.find(" | lookup passes ") != std::string::npos &&
+    if (temperature == 0.0F) check(selected.speculation.find(" | lookup passes ") != std::string::npos &&
               selected.speculation.find(" | lookup passes 0 ") == std::string::npos,
           "the shared selector runs the lookup arm");
     check(pr::verify_room(126U) == 2U && pr::verify_room(127U) == 1U && pr::verify_room(128U) == pr::kVerifyRows,
@@ -1240,6 +1242,8 @@ int main() {
         greedy_verify_wire_identity();
         missing_model_arm();
         default_arms_identity();
+        default_arms_identity(0.6F);
+        default_arms_identity(1.0F);
         draft_frontier();
         options();
         served_local_groups();

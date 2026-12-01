@@ -137,9 +137,9 @@ public:
         return {.physical_rows = rows, .passes = 1U, .max_pass_rows = rows};
     }
     [[nodiscard]] bool final_logits_supported() const { return true; }
-    // Per-request score policy (--greedy-id-only): one trait word, 0 = ids only, 1 = full scores; none = full scores.
+    // Per-request score policy: 0 = ids, 1 = final scores, 2 = sampled window scores.
     void bind_slot(std::uint32_t lane, std::uint64_t, std::span<const std::uint32_t> traits) {
-        if (traits.size() > 1U || (!traits.empty() && traits.front() > 1U))
+        if (traits.size() > 1U || (!traits.empty() && traits.front() > 2U))
             throw std::logic_error("ernie serve: invalid score policy");
         lanes_.at(lane).final_logits = traits.empty() || traits.front() != 0U;
     }
@@ -165,10 +165,14 @@ public:
         score_lanes_.assign(1U, lane);
         return entry.slot->prefill_slot_first(lane, prompt, first);
     }
-    void stage_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+    void stage_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
+                           bool read_scores = false) {
         rank_.select_slot(lane);
         score_lanes_.assign(1U, lane);
-        lanes_.at(lane).slot.value().stage_slot_window(lane, ids, top);
+        lanes_.at(lane).slot.value().stage_slot_window(lane, ids, top, read_scores);
+    }
+    void read_slot_window_logits(std::uint32_t lane, std::uint32_t row, std::span<float> out) const {
+        lanes_.at(lane).slot.value().read_slot_window_logits(lane, row, out);
     }
     void commit_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::uint32_t keep) {
         rank_.select_slot(lane);

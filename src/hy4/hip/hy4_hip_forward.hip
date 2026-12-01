@@ -12,6 +12,7 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/ref/hy4_dfly_pack.hpp"
 #include "strix/hy4/tp_layout.hpp"
+#include "strix/hip_token_sampling_device.hpp"
 
 #include "attn_core/cache_rows.hpp"
 #include "attn_core/dense_flash_prefill.hpp"
@@ -409,6 +410,7 @@ struct Forward::Impl {
     std::uint32_t *flag = nullptr, *dpos = nullptr, *iota = nullptr, *list_n = nullptr;
     std::uint8_t* erows = nullptr;
     float *e = nullptr, *kvout = nullptr, *logits_d = nullptr;
+    std::unique_ptr<HipTokenSamplerDevice> token_sampler;
     std::vector<float> logits, empty;
     std::uint8_t* greedy_partials = nullptr;  // shared device greedy (strix/hip_generation_output.hpp) scratch, one row
     std::uint64_t greedy_bytes = 0;
@@ -3036,6 +3038,24 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
 }
 void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits) { impl_->forward_rows(tokens, logits); }
 const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
+bool Forward::sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
+                                 std::span<std::uint32_t> ids) {
+    if (!device_token_sampling_enabled(sampler.policy())) return false;
+    const auto& vr = impl_->vr;
+    if (!has_head() || ids.empty() || row >= vr.rows || ids.size() > vr.rows - row ||
+        ids.size() > device_sample_max_rows)
+        throw std::invalid_argument("invalid Hy4 sample rows");
+    const auto vocab = impl_->c.vocab;
+    if (!impl_->token_sampler)
+        impl_->token_sampler = std::make_unique<HipTokenSamplerDevice>(vocab, std::min(vr.max, device_sample_max_rows));
+    std::array<DeviceSampleRow, device_sample_max_rows> rows{};
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        rows[i] = {{{}, reinterpret_cast<std::uintptr_t>(vr.logits + (row + i) * vocab),
+                    std::uint64_t{vocab} * sizeof(float), 0U}, first + i};
+    const auto decided = impl_->token_sampler->decide(sampler, std::span(rows).first(ids.size()), impl_->s);
+    for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = decided[i].token;
+    return true;
+}
 std::uint32_t Forward::max_positions() const noexcept { return impl_->context; }
 void Forward::configure_slots(std::uint32_t n, std::uint32_t prefill_cap) { impl_->configure_slots(n, prefill_cap); }
 std::uint32_t Forward::slot_count() const noexcept { return static_cast<std::uint32_t>(impl_->seqs.size()); }

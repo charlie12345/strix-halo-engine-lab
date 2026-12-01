@@ -1,6 +1,7 @@
 #include "strix/pair/control_channel.hpp"
 #include "strix/pair/handshake.hpp"
 #include "strix/pair/argmax_status.hpp"
+#include "strix/serve/cohort_pair_hello.hpp"
 
 #include "strix/deepseek41_serve_control.hpp"
 #include "strix/dist/host_wait.hpp"
@@ -226,6 +227,41 @@ void test_startup_hello() {
 }
 
 
+void test_cohort_step_rows() {
+    using namespace strix;
+    constexpr unsigned base = 8U;
+    static_assert(serve::pair_step_rows(false, base, 64U, 8U, 512U) == base);
+    static_assert(serve::pair_step_rows(true, base, 1U, 1U, 512U) == base);
+    static_assert(serve::pair_step_rows(true, base, 64U, 1U, 512U) == 64U);
+    static_assert(serve::pair_step_rows(true, base, 64U, 8U, 128U) == 128U);
+    static_assert(serve::pair_step_rows(true, base, std::numeric_limits<unsigned>::max(), 8U,
+                                        std::numeric_limits<unsigned>::max()) == exec::kCohortTableMaxRows);
+    std::array<std::string_view, pair::PairHello{}.contract.size()> fields{};
+    fields.back() = serve::kPairStepRowsField;
+    for (const auto& widths : {std::array{8U, 8U}, std::array{64U, 64U}, std::array{8U, 64U}}) {
+        std::array<pair::PairHello, 2> hello{};
+        for (unsigned rank = 0U; rank < 2U; ++rank) {
+            hello[rank].protocol = 23U;
+            hello[rank].rank = rank;
+            serve::bind_pair_step_rows(hello[rank], widths[rank]);
+        }
+        for (unsigned rank = 0U; rank < 2U; ++rank) {
+            unsigned exchanges = 0U;
+            const auto error = thrown([&] {
+                (void)pair::exchange_hello(hello[rank], [&](auto out, auto in) {
+                    ++exchanges;
+                    expect(out.size() == in.size(), "both ranks send the same startup frame extent");
+                    std::memcpy(in.data(), &hello[1U - rank], in.size());
+                }, fields);
+            });
+            expect(exchanges == 1U, "legacy and wide ranks both exchange the same hello");
+            expect(widths[0] == widths[1] ? error.empty() : error.find(fields.back()) != std::string::npos,
+                   "both ranks agree equal widths or reject the same width mismatch");
+        }
+    }
+}
+
+
 // G12: the head argmax collective carries the non-finite status. Healthy rows merge exactly as the R18 rule
 // (larger value, ties -> lower id); a flagged rank's sentinel dominates on both ranks after the same exchange.
 struct Cand { float v; std::uint32_t id; bool bad; };
@@ -278,6 +314,7 @@ int main() {
     test_bounded_host_wait();
     test_deepseek_control_extension();
     test_startup_hello();
+    test_cohort_step_rows();
     test_argmax_nonfinite_status();
     if (failures) return EXIT_FAILURE;
     std::printf("PASS pair lockstep\n");

@@ -107,16 +107,19 @@ a8::DownRequest down_request() {
     return dq;
 }
 
-void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s, bool repeat_in_row,
+enum class RouteCase { valid, repeated, out_of_range };
+
+void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s, RouteCase route_case,
               a8::UnionPlanLayout layout = a8::UnionPlanLayout::row_mask) {
     const bool compact = layout == a8::UnionPlanLayout::compact;
+    const bool valid = route_case == RouteCase::valid;
     std::vector<std::uint32_t> ids(std::size_t{R} * K);
     for (std::uint32_t r = 0; r < R; ++r)
         for (std::uint32_t k = 0; k < K; ++k) ids[std::size_t{r} * K + k] = (k * 5U + r * 3U) % E;  // distinct per row, shared across rows
-    if (repeat_in_row) {
-        const unsigned base = compact ? K : 0U;
-        ids[base + 1U] = ids[base] = ids[0];
-    }
+    // A previous row already selected the repeated expert. Validation
+    // must compare against earlier slots in the current row as well.
+    if (route_case == RouteCase::repeated) ids[K + 1U] = ids[K] = ids[0];
+    if (route_case == RouteCase::out_of_range) ids[K] = E;
     std::vector<float> x(std::size_t{R} * L);
     std::normal_distribution<float> nd(0.0F, 1.5F);
     for (auto& v : x) v = nd(g);
@@ -127,7 +130,7 @@ void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s,
     }
     Buffer plan(compact ? a8::compact_union_plan_bytes(R, K, E) : eu::plan_bytes);
     const auto dq = down_request();
-    if (!repeat_in_row) {
+    if (valid) {
         for (std::uint32_t r = 0; r < R; ++r) {
             const a8::Bindings b{c1.input.row(r, R), w.gate.all(), w.up.all(), c1.routes.row(r, R), c1.codes.row(r, R),
                                  c1.deltas.row(r, R), c1.sums.row(r, R), c1.status.all(), c1.output.row(r, R)};
@@ -147,11 +150,16 @@ void run_case(std::uint32_t R, const Weights& w, std::mt19937& g, hipStream_t s,
     a8::enqueue_down_rawdots_union(dq, udb, R, plan.all(), s, layout);
     check(hipStreamSynchronize(s), "sync");
     const std::string tag = (compact ? "compact R" : "mask R") + std::to_string(R) +
-                            (repeat_in_row ? " repeat" : "");
+                            (valid ? "" : route_case == RouteCase::repeated ? " repeat" : " out of range");
     std::uint32_t status = 0;
     std::memcpy(&status, un.status.host().data(), 4);
-    if (repeat_in_row) {
-        expect(status == a8::invalid_route, tag + ": a repeated expert within a row sets invalid_route");
+    if (!valid) {
+        expect(status == a8::invalid_route, tag + ": malformed route sets invalid_route");
+        std::uint32_t tiles = 0;
+        std::memcpy(&tiles, plan.host().data(), sizeof tiles);
+        expect(tiles == 0U, tag + ": malformed route publishes an empty plan");
+        expect(un.output.host() == c1.output.host(), tag + ": invalid plan leaves projection untouched");
+        expect(un.rawdots.host() == c1.rawdots.host(), tag + ": invalid plan leaves down raw dots untouched");
         return;
     }
     expect(status == 0U, tag + ": union probe status 0");
@@ -184,10 +192,12 @@ int main() {
         check(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), "stream");
         std::mt19937 g(20261119U);
         const Weights w(g);
-        for (std::uint32_t R : {1U, 2U, 3U, 8U}) run_case(R, w, g, s, false);
-        run_case(2U, w, g, s, true);
-        for (std::uint32_t R : {2U, 8U, 64U}) run_case(R, w, g, s, false, a8::UnionPlanLayout::compact);
-        run_case(2U, w, g, s, true, a8::UnionPlanLayout::compact);
+        for (std::uint32_t R : {1U, 2U, 3U, 8U}) run_case(R, w, g, s, RouteCase::valid);
+        for (std::uint32_t R : {2U, 8U, 64U}) run_case(R, w, g, s, RouteCase::valid, a8::UnionPlanLayout::compact);
+        for (const auto layout : {a8::UnionPlanLayout::row_mask, a8::UnionPlanLayout::compact}) {
+            run_case(2U, w, g, s, RouteCase::repeated, layout);
+            run_case(2U, w, g, s, RouteCase::out_of_range, layout);
+        }
         check(hipStreamDestroy(s), "stream destroy");
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';

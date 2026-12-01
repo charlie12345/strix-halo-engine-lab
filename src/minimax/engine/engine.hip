@@ -29,6 +29,7 @@
 #include "strix/head_argmax.hpp"
 #include "strix/pair/prefill_group.hpp"
 #include "strix/pair/handshake_hip.hpp"
+#include "strix/serve/cohort_pair_hello.hpp"
 
 #include "mm_kernels.hpp"
 #include "strix/hip_minimax_moe.hpp"
@@ -4596,9 +4597,10 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             (m.xfer_on ? 1U : 0U) | (m.pf_on ? 2U : 0U) | (m.pf_interleave ? 4U : 0U) |
                 (m.pf_force_comm ? 8U : 0U) | (m.comm.device_exchange() != nullptr ? 16U : 0U),
             static_cast<std::uint64_t>(m.pf_fmt), m.opt.unit_chunks, decode_wire, prefill_wire, prefill_chunk};
-        constexpr std::array<std::string_view, 9> fields{"group or deployment", "DSpark protocol", "split frame policy",
+        if (serving) strix::serve::bind_pair_step_rows(hello, m.opt.step_rows);
+        constexpr std::array<std::string_view, 10> fields{"group or deployment", "DSpark protocol", "split frame policy",
             "decode or prefill exchange route", "prefill wire format", "prefill unit size", "decode CRC or row fold",
-            "prefill framing or CRC", "prefill message chunk"};
+            "prefill framing or CRC", "prefill message chunk", strix::serve::kPairStepRowsField};
         const strix::dist::Tag tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4d4d484cU, 0U};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { m.comm.exchange_host(out, in, tag); }, fields);
         if (m.pf_fmt == strix::xport::ExchangeFormat::bf16 && (!m.pf_on || m.pf_force_comm))

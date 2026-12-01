@@ -72,7 +72,7 @@
 #include "glm_route_levers.hpp"
 #include "strix/glm/engine.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
-#include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_pair_hello.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -1445,10 +1445,8 @@ int main(int argc, char** argv) {
         opt.auto_rows = rd::max_rows_auto(eff);
         // As the CLI: the exchange starts at the fallback and grows once the 8192-row candidate is admitted on both ranks.
         opt.exchange_rows = opt.auto_rows ? rd::kFallbackMaxRows : opt.max_rows;
-        if (wide_targets) {
-            const auto window = lane_spec == sv::PairLaneSpec::speculate ? eff.kmax + 1U : 1U;
-            opt.step_rows = std::max(gs::kMaxRows, sv::cohort_window_rows(opt.slots, window, opt.exchange_rows));
-        }
+        opt.step_rows = sv::pair_step_rows(wide_targets, gs::kMaxRows, opt.slots,
+            lane_spec == sv::PairLaneSpec::speculate ? eff.kmax + 1U : 1U, opt.exchange_rows);
         // Prefill units (rd::resolve, serving-only): the decode row window is reserved at load, before admission.
         opt.prefill_units = mtp_on && eff.prefill == "gemv" && eff.prefill_units.value == "1";
         const std::string& id = eff.identity.value;

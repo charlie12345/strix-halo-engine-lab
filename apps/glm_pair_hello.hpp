@@ -8,6 +8,7 @@
 #include "strix/glm/engine.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/profile/promotion_scope.hpp"
+#include "strix/serve/cohort_pair_hello.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -54,9 +55,10 @@ inline bool agree_glm_pair(dist::Transport& transport, const engine::Options& op
                 (eff.kv_shard_auto ? 8U : 0U) | (eff.kv_shard ? 16U : 0U),
             (std::uint64_t{opt.layers} << 32U) | eff.kmax, eff.adaptive ? 1U : 0U, prompt_and_decode, lane_contract, config,
             idx_mode == idx::kModeExact ? 0U : idx_mode};
-        constexpr std::array<std::string_view, 9> fields{"split frame policy", "CRC and row fold", "row, device or KV layout policy",
+        if (serving) strix::serve::bind_pair_step_rows(hello, opt.step_rows);
+        constexpr std::array<std::string_view, 10> fields{"split frame policy", "CRC and row fold", "row, device or KV layout policy",
             "model depth or MTP window", "MTP adaptive policy", "prompt or decode count", "serve lane or import policy",
-            "effective runtime flags", "indexer score mode"};
+            "effective runtime flags", "indexer score mode", strix::serve::kPairStepRowsField};
         hello.offers[0] = turbo ? 1U : 0U;
         // Offers may differ without refusing the pair. Both ranks discard a scoped promotion when either
         // device product, pack or negotiated link disagrees. Unscoped FAST rows use their original offer.

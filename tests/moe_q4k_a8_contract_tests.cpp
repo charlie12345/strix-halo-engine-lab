@@ -220,6 +220,14 @@ void tests(bool exhaustive) {
         }
         expect(rejected,"invalid probe admission fails before enqueue");
     }
+    expect(compact_union_plan_bytes(1U, 4U, 16U) == 18U * sizeof(unsigned),
+           "one compact tile per assignment leaves a start sentinel");
+    expect(compact_union_plan_bytes(64U, 4U, 16U) == 576U * sizeof(unsigned),
+           "wide compact view has room for split experts and both assignment arrays");
+    expect(compact_union_plan_bytes(0U, 4U, 16U) == 0U &&
+           compact_union_plan_bytes(64U, c1_max_top_k + 1U, 16U) == 0U &&
+           compact_union_plan_bytes(64U, 4U, max_experts + 1U) == 0U,
+           "compact scratch rejects invalid shapes");
     // f16x K-quant prefill envelope (model-B top-16): the prefill CSR layout admits top_k <= 16 and stays linear in rows x top_k;
     // decode windows keep top_k <= 10; the SwiGLU clamp defaults to none.
     {

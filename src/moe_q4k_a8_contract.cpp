@@ -375,9 +375,7 @@ void validate(const Request& request, const Bindings& b) {
 std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept {
     if (rows == 0U || rows > exec::kCohortTableMaxRows || top_k == 0U || top_k > c1_max_top_k ||
         experts == 0U || experts > max_experts) return 0U;
-    const auto tiles = moe_core::grouped_decode::tile_capacity(rows, top_k, experts);
-    // Count, tile experts, tile starts plus sentinel, rows, slots.
-    return (2U + 2U * std::uint64_t{tiles} + 2U * std::uint64_t{rows} * top_k) * sizeof(unsigned);
+    return moe_core::grouped_decode::compact_tile_bytes(rows, top_k, experts);
 }
 
 void validate_union(const Request& request, const Bindings& b, DeviceBytes plan, UnionPlanLayout layout) {

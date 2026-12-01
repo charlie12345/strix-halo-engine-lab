@@ -14,7 +14,7 @@
 #include "minimax/xfer/minimax_xfer.hpp"
 #include "minimax/pfx/pf_startup.hpp"
 #include "strix/minimax/session_startup.hpp"
-#include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_pair_hello.hpp"
 #include "strix/serve/startup_phases.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include <csignal>
@@ -224,16 +224,13 @@ public:
             cli.capacity = opt.capacity; cli.slots = opt.slots;
             deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
         }
-        if (wide_cohort && sv::wide_cohort_rows_enabled()) {
-            const auto window = lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U;
-            opt.step_rows = std::max(cohort::kStepRows, sv::cohort_window_rows(opt.slots, window, opt.max_rows));
-        }
+        opt.step_rows = sv::pair_step_rows(wide_cohort && sv::wide_cohort_rows_enabled(),
+            cohort::kStepRows, opt.slots, lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U, opt.max_rows);
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
         group.world = 2;
         group.plan = 0x4d4d5331ULL;  // "MMS1"
-        if (opt.step_rows > cohort::kStepRows) group.plan ^= std::uint64_t{opt.step_rows} << 32U;
         if (deployment_plan) group.plan ^= std::stoull(deployment_plan->hash(),nullptr,16);
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * 6144, 256 * 782 * 128) * sizeof(float);
         // exchange module for the decode steps (default on, STRIX_MM_XFER=off disables)
@@ -278,14 +275,6 @@ public:
         }
         const auto lr = eng.load();
         phases.mark("weights");
-        auto target_rows = eng.max_step_rows();
-        if (opt.step_rows > cohort::kStepRows) {
-            std::uint32_t peer_rows = 0;
-            eng.exchange_bytes(&target_rows, &peer_rows, sizeof(peer_rows));
-            if (peer_rows < cohort::kStepRows || peer_rows > opt.step_rows)
-                throw std::runtime_error("MiniMax pair: invalid target row capacity");
-            target_rows = std::min(target_rows, peer_rows);
-        }
         slot_draft = !wide_cohort && strix::envcfg::flag("STRIX_MM_SERVE_SLOT_DRAFT", false, strix::EnvFlagMatch::exact) &&
                      !strix::envcfg::flag("STRIX_MM_BASELINE", false, strix::EnvFlagMatch::exact) &&
                      !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
@@ -461,7 +450,7 @@ public:
             cohort_options.capacity = eng.capacity();
             cohort_options.sampling = shared.sampling && (!wide_cohort || eng.slots() <= cohort::kStepRows);
             cohort_options.lane_spec = lane_spec;
-            cohort_options.step_rows = target_rows;
+            cohort_options.step_rows = eng.max_step_rows();
             cohort_options.drafter_inflight = drafter == nullptr || dspark_mode == ds::Mode::off || lane_spec == sv::PairLaneSpec::plain ? 0U :
                 dspark_mode == ds::Mode::automatic && !slot_draft && !wide_cohort ? std::min<std::uint32_t>(dspark_inflight, 1U) : dspark_inflight;
             if (wide_cohort)

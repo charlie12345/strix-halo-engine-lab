@@ -1761,7 +1761,7 @@ public:
     // Check room and rollback safety at the furthest start the accepted
     // prefix can select, including a full-width acceptance.
     [[nodiscard]] bool admits_resident_preview(unsigned first, unsigned width) {
-        if (eager_kv() || first >= cohort_context_ || width > (cohort_context_ - first) / 2U) return false;
+        if (!preview_kv_is_preallocated() || first >= cohort_context_ || width > (cohort_context_ - first) / 2U) return false;
         auto& state = slots_.front()->state();
         return state.admits_resident_tape({first + width, width}, history_backup_.span(), kv_backup_.span());
     }
@@ -2548,6 +2548,13 @@ private:
         return checked_pick(greedy.token(row));
     }
 
+    // A replayable graph can use paged KV. A tentative successor needs its
+    // writes to be preallocated before the host reserves that next frontier.
+    [[nodiscard]] bool preview_kv_is_preallocated() const {
+        return !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
+            layout_.host_kv_elements_per_plane() == 0U;
+    }
+
     [[nodiscard]] bool decode_advance_position(unsigned position) const {
         if (!layout_.admits(position, 1U)) return false;
         const session::KvAppendChunk chunk{position, 1U};
@@ -2557,7 +2564,7 @@ private:
     }
 
     [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots) {
-        if (!backend_.programs().advances_greedy() || eager_kv() || calibrated_decode_ || lowbit_timing_ ||
+        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() || calibrated_decode_ || lowbit_timing_ ||
             !draft_taps_.span().empty() || cohort_tap_rows_ != 0U || speculative_round_draft_) return false;
         async_rows_.clear();
         for (const auto slot : slots) {
@@ -3889,7 +3896,7 @@ private:
     }
 
     [[nodiscard]] bool reserve_mixed_preview(std::span<const ::strix::session::SlotRows> lanes) {
-        if (eager_kv() || mixed_preview_unavailable_) return false;
+        if (!preview_kv_is_preallocated() || mixed_preview_unavailable_) return false;
         mixed_preview_rows_.clear();
         for (const auto& lane : lanes) {
             auto& owner = *slots_[lane.slot];

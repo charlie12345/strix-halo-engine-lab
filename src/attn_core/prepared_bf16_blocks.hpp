@@ -42,8 +42,8 @@ hipError_t launch_prepared_bf16_blocks(PreparedBf16Args image, std::span<const a
     for (unsigned i = 0; i < lanes.size(); ++i) {
         if (!Policy::valid(bind_prepared_block<Policy>(image, i, lanes[i]))) return hipErrorInvalidValue;
     }
-    constexpr auto positions = positions_per_block<Policy>();
-    const unsigned tiles = (image.rows + positions - 1U) / positions;
+    constexpr auto per_block = positions_per_block<Policy>();
+    const unsigned tiles = (image.rows + per_block - 1U) / per_block;
     const auto launches = attn::lanes::launch_count(lanes.size());
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);

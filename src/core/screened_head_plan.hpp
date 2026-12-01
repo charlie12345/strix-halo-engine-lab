@@ -429,4 +429,13 @@ inline bool rescore_launch_valid(const RescoreLaunch& a) noexcept {
            !byte_ranges_overlap(scores, scratch);
 }
 
+// Resident binding defaults (a decode-only low-bit head beside its resident BF16 rows). k 256: on Inkling 2 Mini's
+// 200,064-score SP4 head (gate v2 replay, 6 held-out windows, CPU emulation from the arm's own BF16-head capture) the
+// rescored rows remove 92 % of the head's KL share (k 64: 81 %, k 16: 65 %); pass 2 reads ~1.2 MB of BF16 rows per
+// lane. Capacity 1024 leaves room for key-prefix ties at the k-th score; beyond it the lane recomputes every row.
+inline constexpr unsigned kRescoreResidentK = 256U;
+inline constexpr unsigned kRescoreResidentCapacity = 1024U;
+// Off switch of every resident rescore binding (STRIX_HEAD_RESCORE=0: the approximate scores stay as computed).
+inline bool rescore_enabled() { return env_flag_default_on("STRIX_HEAD_RESCORE"); }
+
 }  // namespace strix::core::screened_head_plan

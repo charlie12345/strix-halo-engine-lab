@@ -201,6 +201,16 @@ public:
             core::hip_screened_head::enabled())
             emplace_screen(1U);
         head_ = {screen_.has_value(), MiniHeadReason::hip_binding};
+        // FAST: the decode-only low-bit head keeps its BF16 rows resident, so its score rows take the exact BF16 rows
+        // of their largest scores (core::hip_screened_head::ResidentRescore; STRIX_HEAD_RESCORE=0: the SP4 scores).
+        if (weights_.compact_head_bound() && weights_.bf16_bound() && core::screened_head_plan::rescore_enabled()) {
+            rescore_.emplace(weights_.bf16("unembed.weight").data(), kOutputVocabulary, kHiddenWidth, kLogitSoftcap,
+                             std::min(decode_rows_, core::screened_head_plan::kMaxLanes));
+            if (!rescore_->usable()) rescore_.reset();
+            if (rescore_)
+                std::cerr << "inkling2 head rescore k " << core::screened_head_plan::kRescoreResidentK << " lanes "
+                          << rescore_->max_lanes() << " scratch_kib " << (rescore_->device_bytes() >> 10U) << '\n';
+        }
 #endif
 #if !defined(__HIPCC__)
         if (eager_kv()) cohort_policy_.enabled = false;
@@ -2258,6 +2268,7 @@ private:
             backend_.check(core::enqueue_resident_q8_softcap_head_rows(
                 weights_.compact_head(), kOutputVocabulary, static_cast<unsigned>(kLogitPitch), input, rows,
                 scores.first(std::size_t{rows} * kLogitPitch), kLogitSoftcap, stream_.get(), backend_.lowbit_arithmetic()));
+            rescore_head_scores(input, rows, scores.data(), static_cast<unsigned>(kLogitPitch));
             return;
         }
         if (rows > 1U) {
@@ -2283,10 +2294,13 @@ private:
         if (project_tensor_head(input, rows, row_scores, kOutputVocabulary, softcap)) return;
         if (weights_.compact_head_bound() && backend_.lowbit_chunk()) {
             const auto& head = weights_.compact_head();
-            if (softcap)
+            if (softcap) {
                 backend_.check(core::enqueue_resident_q8_softcap_head(head, kOutputVocabulary, input, 1U,
                                                                      row_scores, kLogitSoftcap, stream, backend_.lowbit_arithmetic()));
-            else
+#if defined(__HIPCC__)
+                rescore_head_scores(input, 1U, row_scores.data(), kOutputVocabulary);
+#endif
+            } else
                 backend_.check(core::enqueue_resident_q8_rows(head, kOutputVocabulary, input, rows,
                                                              row_scores.data(), stream
 #if !defined(__HIPCC__)
@@ -2796,6 +2810,13 @@ private:
         float* scores = nullptr;
     } pending_scores_;
     std::optional<Screen> screen_;
+#if defined(__HIPCC__)
+    // Rescore of the decode-only low-bit head's score rows (set at construction; empty: the scores stay as computed).
+    std::optional<core::hip_screened_head::ResidentRescore> rescore_;
+    void rescore_head_scores(const float* input, unsigned rows, float* scores, unsigned pitch) {
+        if (rescore_) backend_.check(rescore_->enqueue(input, rows, kHiddenWidth, scores, pitch, stream_.get()));
+    }
+#endif
     PlainRowRoute plain_row_;  // set_plain_row_route: the speculator's one-row steps (empty: this decoder's decode)
     unsigned cohort_tap_rows_ = 0U;
     std::uint64_t cohort_drafter_bytes_ = 0U;

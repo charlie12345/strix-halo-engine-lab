@@ -444,9 +444,12 @@ inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
                "top-1 0.981, dNLL -0.00014; 0 windows FAIL). CLI B=1 FAST with speculation, same binary, 6 prompts "
                "2026-11-27: 1.19x tok/s geometric mean (0.95x .. 1.37x; one code prompt slower: its SP4 text takes 2.71 "
                "tokens per pass against 4.40), plain decode 1.18x (code and prose); served 8 / 16 slots 1.05x / 1.04x "
-               "(one sample). \"sp4t\" (head alone) stays explicit: its gate fails 1/39 FAST windows",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"sp4t", "sp4t-head-v1"}, {"sp4t-attn", "sp4t-attention-head-v1"},
-                  {"sp4t-attn-gate", "sp4t-attention-gate-head-v1"}}}},
+               "(one sample). \"sp4t\" (head alone) stays explicit: its gate fails 1/39 FAST windows. v2 (2026-12-01): "
+               "the score rows of every SP4 head arm take the exact BF16 rows of their top 256 scores from the resident "
+               "BF16 head (core::hip_screened_head::ResidentRescore, STRIX_HEAD_RESCORE=0 = v1 scores); greedy picks "
+               "already ran the EXACT screened BF16 head. See kMiniSp4AttnGate",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"sp4t", "sp4t-head-v2"}, {"sp4t-attn", "sp4t-attention-head-v2"},
+                  {"sp4t-attn-gate", "sp4t-attention-gate-head-v2"}}}},
     {.name = kMiniDecodeSplit, .env = "STRIX_INKLING_DECODE_SPLIT", .option = "",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
@@ -531,11 +534,16 @@ inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
 inline constexpr std::string_view kMiniSp4AttnDecodeReceipt =
     "sp4t-attention-head-v1 decode timing, gfx1151, CLI one lane, FAST + speculation ABBA vs FAST builtin, 256 tokens, "
     "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141); extension ink_hip t4/t5 (175 / 256 / "
-    "8,320 / 32,832 positions, speculation ABBA + plain AB, lowest arm 1.04x)";
+    "8,320 / 32,832 positions, speculation ABBA + plain AB, lowest arm 1.04x). v2 head rescore: greedy decode unchanged "
+    "(not called); sampled decode 256 tokens AB/BA vs STRIX_HEAD_RESCORE=0: 2,030-token prompt -0.4 %, 7,974-token "
+    "prompt -0.04 %";
 inline constexpr std::string_view kMiniSp4AttnGate =
     "Gate v2 decode 2026-11-26, 39 held-out windows / 2,457 rows at 8K / 32K / 64K contexts: FAST PASS (KL 0.00207, "
     "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The band's positions below 8K reuse this gate: the arm's per-row "
-    "weight error does not depend on the context; no window of that length was scored.";
+    "weight error does not depend on the context; no window of that length was scored. v2 (head rescore k 256) "
+    "2026-12-01, gate v2 decode on the 36 held-out windows / 2,268 rows at 2K / 8K that failed v1 on 3 windows "
+    "(dNLL noise at KL 0.0036): FAST PASS replay KL 0.00190, top-1 0.981, dNLL -0.00114, 0 windows FAIL; "
+    "free-running KL 0.00489, 0 windows FAIL.";
 // FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
 // inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
 // one lane, FAST, speculation off; regime context = the instance's resident positions (prompt + generated), the value
@@ -555,7 +563,7 @@ inline constexpr auto kMiniLadder = [] {
     constexpr std::array<profile::LadderRow, 3> rows{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
+     .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v2",
      .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),

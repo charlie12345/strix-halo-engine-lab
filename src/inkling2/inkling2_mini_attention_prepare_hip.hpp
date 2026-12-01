@@ -158,7 +158,7 @@ struct MiniPreparedHipImageBackend : MiniPreparedHipBackend {
     core::fma_rows::Bf16ImageCallPlan output_image_plan(unsigned width, unsigned rows,
                                                         std::span<const MiniAttentionLinear> views, const float* input,
                                                         const float* logits) const {
-        if (exact_wide(rows)) return {};
+        if (exact_wide(rows)) return core::fma_rows::Bf16ImageCallPlan::refused();
         const float* sources[2] = {input, logits};
         return core::fma_rows::plan_bf16_rows_from_image(width, rows, views, kVocabulary, operand_image, sources);
     }

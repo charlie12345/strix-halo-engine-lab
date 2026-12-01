@@ -1461,6 +1461,9 @@ private:
             device_ops::transform<true>(count, score, stream_, "DFlash selector scores");
     }
 
+    // inputs (batched proposals): one embedding launch over every lane block; else one launch per lane.
+    void embed_lane_blocks(std::span<const LaneRequest> lanes, const device_ops::LaneGraphInput* device_lanes,
+                           const device_ops::LaneInput* inputs = nullptr) {
         const auto blocks = static_cast<unsigned>(lanes.size());
         const auto rows = blocks * c_.block;
         const auto hidden_elements = std::size_t{c_.block} * c_.hidden;
@@ -1477,7 +1480,7 @@ private:
                                           stream_, "DFlash lane embedding");
                 else
                     device_ops::transform(hidden_elements, embedding, stream_, "DFlash lane embedding");
-        }
+            }
         }
         if (const auto* gain = target_.embed_norm())
             device_ops::rms(x_.data(), gain, x_.data(), rows, c_.hidden, target_.embed_eps(), stream_);

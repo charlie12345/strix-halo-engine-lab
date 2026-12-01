@@ -169,7 +169,6 @@ public:
 
 private:
     struct Slots;
-    float* staging(std::uint32_t slot) const;  // the slot's next free staging row
     void stage(std::uint32_t slot, std::uint32_t first, std::uint32_t count);
     void stage_from(std::uint32_t slot, std::array<const float*, 3> streams, std::uint32_t first, std::uint32_t count, void* stream);
     void flush(std::uint32_t slot);           // staged rows and pending context tokens -> the slot's drafting context

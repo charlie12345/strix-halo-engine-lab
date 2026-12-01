@@ -1297,6 +1297,35 @@ void DeviceDrafter::append_hidden_device(const float* main_hidden, std::uint32_t
     check(hipStreamSynchronize(m.stream), "append");
 }
 
+DeviceTapStaging::DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots,
+                                   std::size_t row_elements, void* target_stream)
+    : drafter_(drafter), rows_(slots), row_elements_(row_elements), target_stream_(target_stream) {
+    check(hipMalloc(reinterpret_cast<void**>(&buffer_), bytes(slots)), "tap staging");
+}
+
+DeviceTapStaging::~DeviceTapStaging() { (void)hipFree(buffer_); }
+
+void DeviceTapStaging::stage(std::uint32_t slot, std::array<const float*, 3> taps, std::uint32_t first,
+                            std::uint32_t count, void* stream) {
+    if (count > capacity) throw std::invalid_argument("ds41 dspark: at most 128 tap rows per stage");
+    if (count == 0U) return;
+    auto& rows = rows_.at(slot);
+    if (count > capacity - rows) flush(slot);
+    const auto at = std::size_t{first} * row_elements_;
+    auto* out = buffer_ + (std::size_t{slot} * capacity + rows) * main_width;
+    enqueue_main_hidden(taps[0] + at, taps[1] + at, taps[2] + at, count, out, stream);
+    if (stream != target_stream_) check(hipStreamSynchronize(as_stream(stream)), "seed rows");
+    rows += count;
+}
+
+void DeviceTapStaging::flush(std::uint32_t slot) {
+    auto& rows = rows_.at(slot);
+    if (rows == 0U) return;
+    drafter_.select(slot);
+    drafter_.append_hidden_device(buffer_ + std::size_t{slot} * capacity * main_width, rows, target_stream_);
+    rows = 0U;
+}
+
 Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* times) {
     using clock = std::chrono::steady_clock;
     auto& m = *impl_;

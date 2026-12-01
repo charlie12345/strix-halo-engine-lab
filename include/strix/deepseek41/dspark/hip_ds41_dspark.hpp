@@ -8,6 +8,8 @@
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -129,6 +131,33 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+// Retain the target's committed tap rows until this slot next drafts. The three
+// target streams are transient; the reduced rows are ordered on target_stream.
+class DeviceTapStaging {
+public:
+    static constexpr std::uint32_t capacity = 128U;
+    DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots, std::size_t row_elements, void* target_stream);
+    ~DeviceTapStaging();
+    DeviceTapStaging(const DeviceTapStaging&) = delete;
+    DeviceTapStaging& operator=(const DeviceTapStaging&) = delete;
+
+    [[nodiscard]] static constexpr std::uint64_t bytes(std::uint32_t slots) noexcept {
+        return std::uint64_t{slots} * capacity * main_width * sizeof(float);
+    }
+    [[nodiscard]] std::uint32_t pending(std::uint32_t slot) const { return rows_.at(slot); }
+    void reset(std::uint32_t slot) { rows_.at(slot) = 0U; }
+    void stage(std::uint32_t slot, std::array<const float*, 3> taps, std::uint32_t first, std::uint32_t count,
+               void* stream);
+    void flush(std::uint32_t slot);
+
+private:
+    DeviceDrafter& drafter_;
+    std::vector<std::uint32_t> rows_;
+    std::size_t row_elements_;
+    void* target_stream_;
+    float* buffer_ = nullptr;
 };
 
 // The device drafter behind the speculative driver's Drafter interface.

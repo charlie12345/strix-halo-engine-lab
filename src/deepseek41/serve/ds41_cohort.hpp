@@ -22,12 +22,19 @@
 //    family, batch invariant per row), so decode rows are reusable.
 // Every engine call is collective on the pair (both ranks make it): rank 1 runs the same adapter behind follow_cohort
 // with ReplicaOptions{local_ops = true (commit and release touch only rank-local state: positions and slot room)}.
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/session/kv.hpp"
+#include "strix/spec/block/block_parallel.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -39,6 +46,7 @@ namespace strix::deepseek41::serve {
 using ::strix::serve::FixedKvCohort;
 using ::strix::serve::PromptPieceRule;
 using ::strix::serve::SlotRows;
+namespace dspark = ::strix::ds41::dspark;
 
 // One step row (BatchRow's fields): the slot and the token the row reads.
 struct CohortRow {
@@ -59,6 +67,11 @@ struct CohortDecoderConfig {
     // prefix (the prefix cache block of the private lead, --prefix-block; a multiple of window_rows, so the device
     // prefill continues the restored state at a window boundary); 0 = off (no KV home).
     std::uint32_t prefix_block = 0;
+    std::uint32_t draft_ranks = 0;  // 0 = lookup only, 1 = rank 0, 2 = each slot's owner
+    std::uint32_t rank = 0;
+    std::uint32_t draft_live = 0;  // 0 = limited only by the row budget
+    bool context_draft = true;
+    bool price_mixed_rows = false;
 };
 
 template <class Ops>
@@ -70,7 +83,14 @@ public:
             throw std::invalid_argument("DeepSeek cohort decoder: slots 1..row_limit, a capacity and window rows");
         if (cfg_.max_draft + 1U > cfg_.window_rows)
             throw std::invalid_argument("DeepSeek cohort decoder: max_draft + 1 exceeds the window rows");
+        if (cfg_.rank > 1U || cfg_.draft_ranks > 2U || (cfg_.draft_ranks != 0U && !kModelDraft))
+            throw std::invalid_argument("DeepSeek cohort decoder: invalid DSpark binding");
         pos_.assign(cfg_.slots, 0U);
+        if (cfg_.draft_ranks != 0U) {
+            pending_.resize(cfg_.slots);
+            proposals_.resize(cfg_.slots);
+            staged_top_.reserve(cfg_.row_limit);
+        }
         usable_.assign(cfg_.slots, false);
     }
 
@@ -92,6 +112,7 @@ public:
         if (end >= cfg_.capacity) throw std::invalid_argument("DeepSeek cohort decoder: prompt exceeds the slot capacity");
         const std::uint32_t next = ops_.prefill(slot, tokens, pos_[slot]);
         pos_[slot] = static_cast<std::uint32_t>(end);
+        if (device_drafts()) pending_[slot] = next;
         return next;
     }
     // Grouped whole prompts (fresh slots): ONE device pass; each member's state and first id equal its solo prefill.
@@ -120,7 +141,10 @@ public:
             for (const auto slot : slots) usable_[slot] = false;
             throw;
         }
-        for (std::size_t i = 0; i < slots.size(); ++i) pos_[slots[i]] = static_cast<std::uint32_t>(prompts[i].size());
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            pos_[slots[i]] = static_cast<std::uint32_t>(prompts[i].size());
+            if (device_drafts()) pending_[slots[i]] = firsts[i];
+        }
     }
 
     // One call reads the whole piece the decoder hands (the device prefill plans its own pieces inside the call).
@@ -142,6 +166,7 @@ public:
         if (ids.size() != rows_.size()) throw std::runtime_error("DeepSeek cohort decoder: step returned a wrong row count");
         for (std::size_t k = 0; k < rows_.size(); ++k) {
             top[k] = ids[k];
+            keep_rows(rows_[k].slot, static_cast<std::uint32_t>(k), 1U, top[k]);
             ++pos_[rows_[k].slot];
         }
     }
@@ -164,6 +189,7 @@ public:
         const auto ids = ops_.step(std::span<const CohortRow>(rows_));
         if (ids.size() != rows_.size()) throw std::runtime_error("DeepSeek cohort decoder: step returned a wrong row count");
         std::copy(ids.begin(), ids.end(), top.begin());
+        if (device_drafts()) staged_top_.assign(ids.begin(), ids.end());
         staged_ = true;
     }
 
@@ -172,13 +198,17 @@ public:
         if (!staged_) throw std::logic_error("DeepSeek cohort decoder: commit without a staged pass");
         staged_ = false;  // resolved whatever happens below: the engine holds no second checkpoint
         ::strix::serve::check_slot_keeps(kWho, lanes, keep);
+        std::uint32_t first = 0;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto at = first;
+            first += lanes[i].rows;
             const auto slot = lanes[i].slot;
             if (keep[i] == 0U) {  // discarded: no rollback to zero rows exists; the slot waits for its next prompt
                 usable_[slot] = false;
                 continue;
             }
             if (keep[i] < lanes[i].rows) ops_.commit(slot, keep[i]);
+            if (device_drafts()) keep_rows(slot, at, keep[i], staged_top_[at + keep[i] - 1U]);
             pos_[slot] += keep[i];
         }
     }
@@ -188,6 +218,69 @@ public:
         ops_.release(slot);
         usable_[slot] = false;
         pos_[slot] = 0U;
+    }
+
+    // CohortDecoder owns selection, room, row prices, acceptance and stop handling.
+    // The pair replica only sends (slot, room) for proposals, so use the last
+    // committed target pick and position, which the same verify supplied on both ranks.
+    [[nodiscard]] bool device_drafts() const { return cfg_.draft_ranks != 0U; }
+    [[nodiscard]] bool proposes_in_round() const { return device_drafts(); }
+    [[nodiscard]] bool propose_slot_local(std::uint32_t, std::uint32_t) const { return true; }
+
+    void propose_slots(std::span<const ::strix::serve::CohortProposal> lanes) {
+        if constexpr (kModelDraft) {
+            if (!device_drafts()) return;
+            constexpr auto batch = spec::pair_round::kMaxRows;
+            using Wire = std::array<std::uint32_t, 2U * dspark::block_size>;
+            for (auto& proposal : proposals_) proposal.count = 0U;
+            const auto draft = [this](const spec::pair_round::SlotDraft& lane) {
+                const auto result = ops_.draft(lane.slot, lane.anchor, lane.position);
+                Wire words{};
+                for (std::size_t i = 0; i < dspark::block_size; ++i) {
+                    words[i] = result.tokens[i + 1U];
+                    words[dspark::block_size + i] = std::bit_cast<std::uint32_t>(result.confidence[i]);
+                }
+                return words;
+            };
+            for (std::size_t first = 0; first < lanes.size(); first += batch) {
+                const auto slice = lanes.subspan(first, std::min<std::size_t>(lanes.size() - first, batch));
+                std::array<spec::pair_round::SlotDraft, batch> inputs{};
+                std::array<Wire, batch> results{};
+                for (std::size_t i = 0; i < slice.size(); ++i) {
+                    const auto& lane = slice[i];
+                    check_slot(lane.lane);
+                    require_usable(lane.lane);
+                    inputs[i] = {lane.lane, pending_[lane.lane], pos_[lane.lane]};
+                    if (lane.position != 0U &&
+                        (lane.pending != inputs[i].anchor || lane.position != inputs[i].position))
+                        throw std::logic_error("DeepSeek cohort decoder: DSpark frontier is out of step");
+                }
+                if (cfg_.draft_ranks == 2U) {
+                    spec::pair_round::draft_from_slot_owners(cfg_.rank, std::span(inputs).first(slice.size()),
+                        std::span<Wire>(results).first(slice.size()), draft,
+                        [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
+                } else {
+                    for (std::size_t i = 0; i < slice.size(); ++i) results[i] = draft(inputs[i]);
+                }
+                for (std::size_t i = 0; i < slice.size(); ++i) {
+                    auto& proposal = proposals_[slice[i].lane];
+                    proposal.words = results[i];
+                    proposal.count = std::min(slice[i].room, dspark::block_size);
+                }
+            }
+        }
+    }
+
+    void propose_slot(std::uint32_t slot, std::uint32_t room, std::vector<std::uint32_t>& tokens,
+                      std::vector<double>& probability) const {
+        tokens.clear();
+        probability.clear();
+        if (!device_drafts()) return;
+        const auto& proposal = proposals_.at(slot);
+        const auto count = std::min(room, proposal.count);
+        tokens.assign(proposal.words.begin(), proposal.words.begin() + count);
+        for (std::size_t i = 0; i < count; ++i)
+            probability.push_back(dspark::sigmoid(std::bit_cast<float>(proposal.words[dspark::block_size + i])));
     }
 
     // ---- slot state (the shared KV home)
@@ -223,6 +316,19 @@ public:
     [[nodiscard]] std::uint32_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
+    static constexpr bool kModelDraft = requires(Ops& ops, std::span<const std::byte> out, std::span<std::byte> in) {
+        { ops.draft(0U, 0U, std::uint64_t{0}) } -> std::same_as<dspark::Draft>;
+        ops.keep_rows(0U, 0U, 1U, 0U);
+        ops.exchange_drafts(out, in);
+    };
+    void keep_rows(std::uint32_t slot, std::uint32_t first, std::uint32_t count, std::uint32_t next) {
+        if constexpr (kModelDraft) {
+            if (!device_drafts()) return;
+            ops_.keep_rows(slot, first, count, next);
+            pending_[slot] = next;
+        }
+    }
+
     static constexpr const char* kWho = "DeepSeek cohort decoder";
     [[nodiscard]] ::strix::serve::SlotWindowLimits limits() const {
         return {cfg_.slots, max_slot_window(), cfg_.row_limit};
@@ -237,7 +343,78 @@ private:
     std::vector<std::uint32_t> pos_;
     std::vector<bool> usable_;
     std::vector<CohortRow> rows_;
+    std::vector<std::uint32_t> staged_top_;
+    struct Proposal {
+        std::array<std::uint32_t, 2U * dspark::block_size> words{};
+        std::uint32_t count = 0;
+    };
+    std::vector<std::uint32_t> pending_;
+    std::vector<Proposal> proposals_;
     bool staged_ = false;
+};
+
+// The lone lane uses the same DSpark forward and the same two-rank proposal
+// call as a mixed round. The shared block policy and row prior own the window.
+class Ds41LaneDraft final : public ::strix::serve::FixedKvLaneBinding {
+public:
+    Ds41LaneDraft(::strix::serve::CohortBackend& target, const ::strix::serve::CohortConfig& config)
+        : target_(target), slots_(target.lanes()), prior_(config.prior), lookup_(config.context_draft) {}
+
+    [[nodiscard]] bool ready(std::uint32_t lane) const override { return lane < slots_.size(); }
+    spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
+        auto& slot = slots_.at(lane);
+        slot = std::make_unique<Slot>(target_, lane, prior_);
+        slot->chain.start(anchor, position);
+        return &slot->chain;
+    }
+    std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
+        if (!lookup_) return {};
+        return {{.chain = chain_drafter(lane, anchor, position), .name = "dspark", .copy = false},
+                {.name = "lookup", .tune = [](spec::BlockConfig& c) { c.copy = true; }, .base = true}};
+    }
+    void tune(spec::BlockConfig& config) const override {
+        config = spec::parallel_block_config(spec::ds41_dspark(), config.chain_seed_flush_ms, config);
+        config.copy = false;
+    }
+    void seed(spec::BlockDrafter& drafter) const override {
+        std::array<double, dspark::block_size + 1U> curve{};
+        for (std::size_t i = 0; i < curve.size(); ++i)
+            curve[i] = verify_prior(prior_, static_cast<std::uint32_t>(i + 1U));
+        drafter.seed_verify_curve(std::span<const double>(curve), static_cast<std::uint32_t>(curve.size()));
+    }
+
+private:
+    static double verify_prior(const ::strix::serve::CycleCost& prior, std::uint32_t rows) {
+        return prior.fixed_ms + prior.lane_ms + prior.row_ms * rows;
+    }
+
+    struct Slot final : spec::BlockForward {
+        Slot(::strix::serve::CohortBackend& backend, std::uint32_t slot, const ::strix::serve::CycleCost& prior)
+            : target(backend), lane(slot), chain(spec::ds41_dspark(), *this) {
+            chain.bind_row_prior([prior](std::uint32_t rows) {
+                return verify_prior(prior, rows);
+            }, {});
+        }
+
+        void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& tokens,
+                     std::vector<float>& confidence) override {
+            const ::strix::serve::CohortProposal proposal{lane, req.k, 0U, req.anchor_pos, req.ids.front()};
+            target.propose_round(std::span(&proposal, 1));
+            target.propose(lane, req.k, tokens, probability);
+            for (const auto p : probability) confidence.push_back(static_cast<float>(p));
+        }
+        void accept(std::span<const std::uint32_t>) override {}  // the target's commit already delivered the kept taps
+
+        ::strix::serve::CohortBackend& target;
+        std::uint32_t lane;
+        spec::ParallelBlockDrafter chain;
+        std::vector<double> probability;
+    };
+
+    ::strix::serve::CohortBackend& target_;
+    std::vector<std::unique_ptr<Slot>> slots_;
+    ::strix::serve::CycleCost prior_;
+    bool lookup_;
 };
 
 // The shared decoder's scheduling data for DeepSeek: context drafts (the lane's own n-gram copies, the prompt-lookup
@@ -250,8 +427,16 @@ private:
 // 60.8 ms for lanes in phase (same-turn pair arms, no drafts: C8 prose 82 vs 127 tok/s of the private lead).
 [[nodiscard]] inline ::strix::serve::CohortConfig ds41_cohort_scheduling(const CohortDecoderConfig& c) {
     ::strix::serve::CohortConfig config;
-    config.context_draft = c.max_draft != 0U;
+    config.context_draft = c.context_draft && c.max_draft != 0U;
     config.max_draft = c.max_draft;
+    config.price_mixed_rows = c.price_mixed_rows;
+    if (c.draft_ranks != 0U && c.max_draft != 0U) {
+        const auto live = c.draft_live == 0U ? c.row_limit - 1U : std::min(c.draft_live, c.row_limit - 1U);
+        config.max_draft_by_live.assign(live, c.max_draft);
+        config.max_draft_by_live.push_back(0U);
+        config.lane_speculation = {.enabled = true, .max_rows = 1U + std::min(c.max_draft, dspark::block_size), .log = true,
+                                   .max_draft_by_live = {std::min(c.max_draft, dspark::block_size), 0U}};
+    }
     config.prompt_slice = c.capacity;
     config.prompt_share = 0.0;
     config.burst_admission = true;

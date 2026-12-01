@@ -28,7 +28,7 @@ void check(hipError_t e, const char* what) {
     ::strix::hip_check_prefixed("deepseek41 batch dspark: ", e, what);
 }
 
-constexpr std::uint32_t stage_rows = 128;  // kept rows staged per slot before they go to its drafting context
+constexpr std::uint32_t stage_rows = ds::DeviceTapStaging::capacity;
 // prompt lookup (the Nemotron selector's constants): shortest match, decay of the evidence, candidates a bucket needs,
 // pending candidates per request, prompt tokens indexed per plan
 constexpr std::uint32_t lookup_min_match = 2, lookup_evidence = 4, lookup_pending = 16, lookup_chunk = 1024;
@@ -74,14 +74,10 @@ void accumulate(double& mean, std::uint32_t& n, double sample) {
 
 struct BatchSpeculator::Slots {
     std::uint32_t count = 0;
-    float* staging = nullptr;                          // [count][stage_rows][main_width]
-    std::vector<std::uint32_t> staged;                 // rows staged per slot
+    std::unique_ptr<ds::DeviceTapStaging> taps;
     std::vector<std::vector<std::uint32_t>> context;   // committed tokens not yet in the slot's draft vocabulary
     // The cooperative callback completes both transfers before the next exchange.
     std::vector<std::byte> coop_out, coop_in;
-    ~Slots() {
-        if (staging) (void)hipFree(staging);
-    }
 };
 
 BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafter, std::uint32_t slots, BatchSpecOptions options)
@@ -125,7 +121,6 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     }
     auto& S = *slots_;
     S.count = slots;
-    S.staged.assign(slots, 0U);
     lookup_on_ = options_.lookup && options_.rank == 0U;
     if (const char* v = std::getenv("STRIX_DS41_LOOKUP"); v != nullptr && v[0] == '0') lookup_on_ = false;
     if (lookup_on_ && options_.world == 2U && slots > 32U) {  // the step command carries lookup windows as a 32-slot mask
@@ -147,26 +142,24 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     if (!drafter_ && !arbiter_on_)
         throw std::invalid_argument("deepseek41 batch dspark: without a drafter the copy windows need STRIX_DS41_SPEC_ARBITER=1 and lookup");
     S.context.resize(slots);
-    if (drafter_) check(hipMalloc(reinterpret_cast<void**>(&S.staging), std::size_t{slots} * stage_rows * ds::main_width * sizeof(float)), "staging");
+    if (drafter_) {
+        const auto& c = target_.model().config;
+        S.taps = std::make_unique<ds::DeviceTapStaging>(*drafter_, slots, std::size_t{c.hc_mult} * c.hidden_size,
+                                                        target_.stream());
+    }
 }
 
 BatchSpeculator::~BatchSpeculator() = default;
 
 std::uint64_t BatchSpeculator::staging_bytes(std::uint32_t slots) noexcept {
-    return std::uint64_t{slots} * stage_rows * ds::main_width * sizeof(float);
-}
-
-float* BatchSpeculator::staging(std::uint32_t slot) const {
-    return slots_->staging + (std::size_t{slot} * stage_rows + slots_->staged[slot]) * ds::main_width;
+    return ds::DeviceTapStaging::bytes(slots);
 }
 
 void BatchSpeculator::flush(std::uint32_t slot) {
     auto& S = *slots_;
-    if (S.staged[slot] == 0U && S.context[slot].empty()) return;
+    if (S.taps->pending(slot) == 0U && S.context[slot].empty()) return;
     drafter_->select(slot);
-    if (S.staged[slot] != 0U)
-        drafter_->append_hidden_device(S.staging + std::size_t{slot} * stage_rows * ds::main_width, S.staged[slot], target_.stream());
-    S.staged[slot] = 0;
+    S.taps->flush(slot);
     if (!S.context[slot].empty()) (void)drafter_->add_vocabulary(S.context[slot]);
     S.context[slot].clear();
 }
@@ -177,14 +170,10 @@ void BatchSpeculator::stage(std::uint32_t slot, std::uint32_t first, std::uint32
 }
 
 void BatchSpeculator::stage_from(std::uint32_t slot, std::array<const float*, 3> streams, std::uint32_t first, std::uint32_t count, void* stream) {
-    auto& S = *slots_;
     if (count > stage_rows) throw std::invalid_argument("deepseek41 batch dspark: at most 128 rows staged at once");
-    if (S.staged[slot] + count > stage_rows) flush(slot);
-    const auto& c = target_.model().config;
-    const std::size_t row = std::size_t{c.hc_mult} * c.hidden_size;
-    ds::enqueue_main_hidden(streams[0] + first * row, streams[1] + first * row, streams[2] + first * row, count, staging(slot), stream);
-    if (stream != target_.stream()) check(hipStreamSynchronize(static_cast<hipStream_t>(stream)), "seed rows");  // flush() orders on the target's
-    S.staged[slot] += count;
+    auto& taps = *slots_->taps;
+    if (taps.pending(slot) + count > stage_rows) flush(slot);
+    taps.stage(slot, streams, first, count, stream);
 }
 
 void BatchSpeculator::Moments::add(double tokens, double window_rows) {
@@ -272,7 +261,7 @@ void BatchSpeculator::start(std::uint32_t slot, std::span<const std::uint32_t> p
         drafter_->reset();
         drafter_->set_vocabulary(ds::choose_vocabulary(options_.vocabulary, prompt).vocabulary);
     }
-    S.staged[slot] = 0;
+    if (S.taps) S.taps->reset(slot);
     S.context[slot].clear();
     controller_.reset(slot);
     if (++epoch_.at(slot) == 0U) epoch_.at(slot) = 1U;  // a new request (1..255): the cost fits of the steps it joins restart

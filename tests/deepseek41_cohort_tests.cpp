@@ -8,8 +8,19 @@
 #include "deepseek41/serve/ds41_cohort.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
+#include "strix/serve/cohort_session.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/dist/transport.hpp"
+#ifdef STRIX_DS41_TEST_PAIR
+#include "strix/dist/communicator.hpp"
+#include "strix/serve/replicated_cohort.hpp"
+#include <hip/hip_runtime.h>
+#endif
 
+#include <atomic>
+#include <cstring>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -17,6 +28,14 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef STRIX_DS41_TEST_PAIR
+namespace strix::dist {
+void enqueue_host_d2h_copy(void* mapped_host, const void* device, std::size_t bytes, hipStream_t) {
+    std::memcpy(mapped_host, device, bytes);
+}
+}
+#endif
 
 namespace {
 
@@ -28,7 +47,7 @@ using strix::serve::CohortResult;
 using strix::serve::CohortRetention;
 using Rows = std::vector<std::uint32_t>;
 
-int failures = 0;
+std::atomic<int> failures{0};
 void check(bool ok, const std::string& what) {
     if (!ok) {
         ++failures;
@@ -361,6 +380,204 @@ void test_capture_position() {
     check(late, "max_draft + 1 above the window rows is refused");
 }
 
+namespace dsp = strix::ds41::dspark;
+namespace sv = strix::serve;
+
+dsp::Draft synthetic_draft(Rows history, std::uint32_t anchor) {
+    const auto position = history.size();
+    dsp::Draft draft;
+    draft.tokens[0] = anchor;
+    for (std::size_t i = 0; i < dsp::block_size; ++i) {
+        history.push_back(draft.tokens[i]);
+        auto next = next_id(history);
+        // Produce both accepted prefixes and first-row rejections, independently of window width.
+        if (i == position % 3U) next = (next + 1U) % kVocab;
+        draft.tokens[i + 1U] = next;
+        draft.confidence[i] = 4.0F;
+    }
+    return draft;
+}
+
+struct SoloDraftTarget final : dsp::SpeculativeTarget {
+    Rows history;
+    std::uint32_t step(std::uint32_t token) override {
+        history.push_back(token);
+        return next_id(history);
+    }
+    void main_hidden(std::span<float> out) const override { out.front() = static_cast<float>(history.back()); }
+};
+
+struct SoloDrafter final : dsp::Drafter {
+    Rows taps;
+    void append(std::span<const float> hidden, std::uint32_t rows) override {
+        for (std::uint32_t r = 0; r < rows; ++r)
+            taps.push_back(static_cast<std::uint32_t>(hidden[std::size_t{r} * dsp::main_width]));
+    }
+    dsp::Draft draft(std::uint32_t anchor) override { return synthetic_draft(taps, anchor); }
+};
+
+struct DraftOps : FakeOps {
+    DraftOps(std::uint32_t slots, std::uint32_t rank_id, std::uint32_t draft_ranks)
+        : FakeOps(slots), taps(slots), rank(rank_id), ranks(draft_ranks) {}
+    std::vector<Rows> taps;
+    std::vector<ds::CohortRow> staged;
+    std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> verifies;
+    strix::dist::Transport* link = nullptr;
+    std::uint32_t rank, ranks;
+    std::size_t draft_calls = 0, kept_rows = 0, mixed_windows = 0;
+
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+        const auto first = FakeOps::prefill(slot, tokens, at);
+        taps[slot] = ctx[slot];
+        return first;
+    }
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        FakeOps::prefill_group(slots, prompts, firsts);
+        for (const auto slot : slots) taps[slot] = ctx[slot];
+    }
+    std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+        staged.assign(rows.begin(), rows.end());
+        auto& verify = verifies.emplace_back();
+        for (const auto& row : rows) verify.emplace_back(row.slot, row.token);
+        const auto top = FakeOps::step(rows);
+        if (std::ranges::count_if(last, [](const auto& segment) { return segment.second > 1U; }) > 1) ++mixed_windows;
+        return top;
+    }
+    void keep_rows(std::uint32_t slot, std::uint32_t first, std::uint32_t count, std::uint32_t next) {
+        if (strix::spec::pair_round::slot_drafter_rank(slot, ranks) != rank) return;
+        for (const auto& row : std::span(staged).subspan(first, count)) {
+            check(row.slot == slot, "committed taps select the correct verify segment");
+            taps[slot].push_back(row.token);
+        }
+        kept_rows += count;
+        check(taps[slot] == ctx[slot] && next == next_id(ctx[slot]), "only kept rows and their last pick reach the drafter");
+    }
+    dsp::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position) {
+        check(strix::spec::pair_round::slot_drafter_rank(slot, ranks) == rank, "only the slot owner drafts");
+        check(taps[slot] == ctx[slot] && taps[slot].size() == position && anchor == next_id(taps[slot]),
+              "DSpark receives the committed taps and the pending anchor");
+        ++draft_calls;
+        return synthetic_draft(taps[slot], anchor);
+    }
+    void exchange_drafts(std::span<const std::byte> out, std::span<std::byte> in) {
+        if (!link) throw std::logic_error("unexpected two-rank draft");
+        link->exchange(out, in);
+    }
+};
+
+Rows solo_dspark(const sv::GenerationJob& job) {
+    SoloDraftTarget target;
+    SoloDrafter drafter;
+    dsp::SpeculativeStats stats;
+    auto ids = dsp::generate_speculative(target, drafter, job.prompt, static_cast<std::uint32_t>(job.max_tokens),
+                                          dsp::WindowPolicy{}, &stats);
+    check(stats.verified > 0U, "CLI oracle exercised DSpark");
+    for (const auto stop : job.stop_tokens) {
+        const auto at = std::ranges::find(ids, stop);
+        if (at != ids.end()) ids.erase(at + 1, ids.end());
+    }
+    return ids;
+}
+
+void check_served_dspark(sv::CohortBackend& target, DraftOps& ops, const ds::CohortDecoderConfig& cfg, unsigned requests) {
+    sv::GenerationQueue queue;
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.learn_cost = false;
+    sv::CohortSession server(queue, target, scheduling);
+    server.set_fake_clock(1.0);
+    std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+    std::vector<Rows> expected;
+    for (unsigned i = 0; i < requests; ++i) {
+        sv::GenerationJob job;
+        job.prompt = prompt_of(17U + i % 4U, i);
+        job.max_tokens = 20U + i % 4U;
+        if (i % 5U == 4U) job.stop_tokens.push_back(solo(job.prompt, 8U).back());
+        expected.push_back(solo_dspark(job));
+        tickets.push_back(queue.submit(std::move(job)));
+        if (!tickets.back()) throw std::runtime_error("DSpark fixture queue capacity");
+    }
+    for (unsigned step = 0; step < 100; ++step) {
+        const auto snapshot = queue.snapshot();
+        if (snapshot.running == 0U && snapshot.queued == 0U) break;
+        server.runtime().step(false);
+    }
+    std::uint64_t proposed = 0;
+    for (std::size_t i = 0; i < tickets.size(); ++i) {
+        bool done = false;
+        const auto actual = tickets[i]->wait(std::chrono::milliseconds(0), done, false);
+        check(done && tickets[i]->error().empty() && actual == expected[i], "served request ids == solo DSpark CLI ids");
+        proposed += tickets[i]->stats().proposed;
+    }
+    if (cfg.draft_ranks != 0U) {
+        check(proposed > 0U && ops.kept_rows > 0U && ops.draft_calls > 0U, "DSpark exercised in the served requests");
+        if (requests >= 2U) check(ops.mixed_windows > 0U, "two drafted lanes verify together");
+    } else {
+        check(proposed == 0U && ops.draft_calls == 0U, "speculation opt-out keeps plain rows");
+    }
+}
+
+ds::CohortDecoderConfig draft_config(std::uint32_t ranks) {
+    auto cfg = config(8U, ranks != 0U ? dsp::block_size : 0U);
+    cfg.context_draft = false;
+    cfg.draft_ranks = ranks;
+    cfg.draft_live = 8U;
+    cfg.price_mixed_rows = true;
+    cfg.group.members = 8U;
+    cfg.group.rows = 1024U;
+    cfg.group.member_rows = 512U;
+    return cfg;
+}
+
+void test_dspark_binding() {
+    for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
+        for (const auto ranks : {0U, 1U}) {
+            DraftOps ops(8U, 0U, ranks);
+            const auto cfg = draft_config(ranks);
+            auto backend = ds::make_ds41_cohort(ops, cfg);
+            const auto scheduling = ds::ds41_cohort_scheduling(cfg);
+            if (scheduling.lane_speculation.enabled)
+                backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+            check_served_dspark(*backend, ops, cfg, requests);
+        }
+    }
+}
+
+#ifdef STRIX_DS41_TEST_PAIR
+void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
+    auto [lead, follow] = strix::dist::memory_pair();
+    DraftOps a(8U, 0U, ranks), b(8U, 1U, ranks);
+    a.link = lead.get();
+    b.link = follow.get();
+    auto cfg = draft_config(ranks);
+    cfg.context_draft = ranks != 0U && requests == 1U;  // also exercise the lone lane's DSpark/lookup arms
+    auto local = ds::make_ds41_cohort(a, cfg);
+    auto follower = cfg;
+    follower.rank = 1U;
+    auto remote = ds::make_ds41_cohort(b, follower);
+    sv::ReplicaOptions options;
+    options.collective_reads = ranks == 2U;
+    sv::ReplicatedCohort pair(*local, *lead, options);
+    const auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    if (scheduling.lane_speculation.enabled)
+        local->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(pair, scheduling));
+    auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, options); });
+    try {
+        check_served_dspark(pair, a, cfg, requests);
+        pair.close();
+    } catch (...) {
+        lead->abort("DSpark host fixture");
+        throw;
+    }
+    check(replica.get() > 0U, "rank 1 followed the same verify calls");
+    check(a.verifies == b.verifies && a.commits == b.commits,
+          "rank 1 verified and rolled back the same target rows");
+    if (ranks == 2U && requests > 1U)
+        check(b.draft_calls > 0U && b.kept_rows > 0U, "rank 1 proposed for its own slots");
+    if (ranks == 0U) check(b.draft_calls == 0U, "speculation opt-out keeps rank 1 target-only");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -372,6 +589,13 @@ int main() {
     test_burst_prefix(false);
     test_group_preserves_prefix_checkpoint();
     test_capture_position();
+    test_dspark_binding();
+#ifdef STRIX_DS41_TEST_PAIR
+    for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
+        test_dspark_pair(requests, 2U);
+        test_dspark_pair(requests, 0U);
+    }
+#endif
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

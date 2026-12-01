@@ -851,20 +851,28 @@ void ds41() {
             if (dir != "/md") return std::vector<std::string>{};
             return std::vector<std::string>{"z-DSpark-MXFP4.gguf", "a-DSpark-MXFP4.gguf", "unrelated.gguf"};
         };
-        const auto draft_args = [&](pd::App app, bool opt_out, bool explicit_draft = false) {
-            std::vector<std::string> args{model, "--rank", "0", "--transport", "usb4auto", "--profile", "fast"};
+        const auto draft_args = [&](pd::App app, bool opt_out, bool explicit_draft = false, const char* profile = "fast") {
+            std::vector<std::string> args{model, "--rank", "0", "--transport", "usb4auto", "--profile", profile};
+            if (app == pd::App::serve) args.insert(args.end(), {"--serve-route", "cohort"});
             if (opt_out) args.emplace_back("--no-dspark");
             if (explicit_draft) args.insert(args.end(), {"--dspark", "/md/z-DSpark-MXFP4.gguf"});
             const auto resolved = pd::resolve(app, args, [](const char*) -> const char* { return nullptr; },
                                               with_draft, pd::Build{true});
-            return sp::from_args(std::span<const std::string>(resolved.args).subspan(1));
+            auto options = sp::from_args(std::span<const std::string>(resolved.args).subspan(1));
+            for (const auto& [key, value] : resolved.set_env) options["env:" + key] = value;
+            return options;
         };
-        const auto served = draft_args(pd::App::serve, false);
-        const auto draft = served.find("arg:--dspark");
-        check(draft != served.end() && draft->second == "/md/a-DSpark-MXFP4.gguf",
-              "ds41: serve discovers the first eligible draft beside the target");
-        check(!draft_args(pd::App::serve, true).contains("arg:--dspark"),
-              "ds41: the server opt-out suppresses discovery");
+        for (const char* profile : {"exact", "fast", "turbo"}) {
+            const auto served = draft_args(pd::App::serve, false, false, profile);
+            const auto draft = served.find("arg:--dspark");
+            check(draft != served.end() && draft->second == "/md/a-DSpark-MXFP4.gguf",
+                  std::string("ds41: cohort discovers the first eligible draft under ") + profile);
+            const auto off = draft_args(pd::App::serve, true, false, profile);
+            check(!off.contains("arg:--dspark"),
+                  std::string("ds41: the cohort opt-out suppresses discovery under ") + profile);
+            check(served.at("env:STRIX_DS41_BATCH_ROWS16") == "1" && off.at("env:STRIX_DS41_BATCH_ROWS16") == "1",
+                  "ds41: the cohort has the same 16-row budget with or without DSpark");
+        }
         check(!draft_args(pd::App::rank, false).contains("arg:--dspark"),
               "ds41: automatic DSpark discovery applies only to serve");
         const auto explicit_cli = draft_args(pd::App::rank, false, true);

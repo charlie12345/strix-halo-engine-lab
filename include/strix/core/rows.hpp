@@ -95,7 +95,8 @@ struct ChunkRange {
 };
 
 // Floor division fixes the chunk boundaries for the device and host trees.
-[[nodiscard]] #if defined(__CUDACC__) || defined(__HIPCC__)
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
 constexpr ChunkRange split_range(std::uint32_t chunks, std::uint32_t splits, std::uint32_t split) {

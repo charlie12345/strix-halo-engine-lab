@@ -16,7 +16,8 @@ struct KvTailRows {
     unsigned host = 0;
 };
 
-[[nodiscard]] #if defined(__CUDACC__) || defined(__HIPCC__)
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
 constexpr unsigned kv_tail_local_row(unsigned position, unsigned device_rows) noexcept {

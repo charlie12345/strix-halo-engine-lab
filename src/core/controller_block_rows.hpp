@@ -159,19 +159,6 @@ __device__ __forceinline__ void gate_pair_sums(const Args& a, unsigned n, unsign
     gain = gain + __shfl_xor(gain, 1, 32);
 }
 
-// The scratch rows (core/controller_block_plan.hpp scratch_elements_for).
-struct SplitRows {
-    float* controlled;  // [rows][width] controller values (input of the final norm)
-    float* message;     // [rows][width] readout message (banks form)
-    float* latent;      // [rows][kRank]
-    unsigned* ticket;   // [rows]
-};
-__device__ __forceinline__ SplitRows split_rows(const Args& a) {
-    const std::size_t rows = std::size_t{a.rows} * a.width;
-    float* const latent = a.scratch + 2U * rows;
-    return {a.scratch, a.scratch + rows, latent, reinterpret_cast<unsigned*>(latent + std::size_t{a.rows} * kRank)};
-}
-
 // Launch 1 over (kDownBlocks, rows): the row's message and operand rows (recomputed by every block), then one
 // latent per wave.
 template <unsigned Regs>

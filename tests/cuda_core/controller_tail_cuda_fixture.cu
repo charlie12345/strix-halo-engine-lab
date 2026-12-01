@@ -7,7 +7,10 @@
 //             structured ones (zero weights, negative-zero weights, zero rows, a huge feature).
 //   --bench N: graph replay of 96 controllers (distinct weights) per arm; prints us per controller.
 // Device execution is an operator task: never registered with CTest.
+#include "cuda/core/dense/bf16_rows.hpp"
+#include "cuda/core/dense/controller_block_cuda.hpp"
 #include "exec/catalog_cuda_decode.hpp"
+#include "strix/cuda_core/norms.hpp"
 #include "exec/cuda_decode_lowering.hpp"
 #include "strix/device/runtime.hpp"
 
@@ -119,6 +122,55 @@ void tail(const Weights& w, const Device<float>& raw, const Device<float>& messa
     if (fused != forms.controller || leaves != (fused ? 2U : 5U)) throw std::runtime_error("unexpected tail leaves");
 }
 
+// Use the same grouped MMA3 and final norm as the eager controller.
+struct GroupedReference {
+    cudaStream_t queue;
+    [[nodiscard]] cudaStream_t stream() const { return queue; }
+    void check(cudaError_t status) const { native::check(status, "grouped controller reference"); }
+
+    void dense(const float* input, unsigned width, unsigned rows,
+               std::span<const strix::core::Bf16RowProjection> projections) {
+        check(strix::cuda_core::enqueue_bf16_dense_rows(input, width, rows, projections, queue,
+                                                       strix::cuda_core::DenseArith::mma3, nullptr));
+    }
+
+    void rms(const float* input, const std::uint16_t* scale, float* output, unsigned rows) {
+        const strix::cuda_core::GroupedView shape{rows, 1U, kWidth};
+        check(strix::cuda_core::rmsnorm_bf16(input, shape, scale, output, shape, 1e-6F, queue));
+    }
+};
+
+void grouped_identity(const Weights& weights, cudaStream_t stream) {
+    namespace mix = strix::core::residual_mix;
+    namespace block = strix::core::controller_block;
+    constexpr mix::LowRankController plan{kWidth, kRank, 2U, 1e-6F, true, true};
+    const mix::ControllerWeights views{{}, weights.down.data, weights.forget.data, weights.gain.data, weights.scale.data};
+    for (const auto rows : {2U, 8U, 16U}) {
+        const auto elements = std::size_t{rows} * kWidth;
+        Device<float> raw(elements), message(elements), reference(elements);
+        Device<float> reference_scratch(plan.scratch_elements(rows)), fused_scratch(block::scratch_elements_for(rows, kWidth));
+        std::uint32_t seed = 0x37A5U + rows;
+        std::vector<float> raw_values(elements), messages(elements);
+        for (auto& value : raw_values) value = sample(seed, 8.0F);
+        for (auto& value : messages) value = sample(seed, 2.0F);
+        raw.put(raw_values);
+        message.put(messages);
+        GroupedReference operations{stream};
+        mix::enqueue_low_rank_controller_tail(plan, views, rows, {raw.data, elements}, {message.data, elements},
+            {reference.data, elements}, {reference_scratch.data, reference_scratch.count}, operations);
+        auto args = mix::detail::fused_controller_args(plan, views, rows, {raw.data, elements},
+            nullptr, nullptr, message.data, raw.data, {fused_scratch.data, fused_scratch.count});
+        args.norm_epsilon = plan.epsilon;
+        check(strix::cuda_core::controller_block_down(args, stream), "grouped controller down");
+        check(strix::cuda_core::controller_block_gate(args, stream), "grouped controller epilogue");
+        check(cudaStreamSynchronize(stream), "grouped controller sync");
+        const auto expected = reference.get(), actual = raw.get();
+        if (std::memcmp(expected.data(), actual.data(), elements * sizeof(float)) != 0)
+            throw std::runtime_error("grouped controller output differs at " + std::to_string(rows) + " rows");
+    }
+    std::puts("controller-tail grouped identity: PASS rows=2,8,16");
+}
+
 int identity() {
     const std::vector<Case> cases = {
         {"random-small", 0.02F, 0.1F, 1.0F, 0.5F, 1e-6F},
@@ -169,6 +221,8 @@ int identity() {
             ++runs;
         }
     }
+    fill_weights(w, cases.front(), 17U);
+    grouped_identity(w, stream);
     cudaStreamDestroy(stream);
     if (failures != 0U) {
         std::printf("controller-tail identity: FAIL %u of %u\n", failures, runs);

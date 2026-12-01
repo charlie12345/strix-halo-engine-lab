@@ -246,7 +246,7 @@ template <class Policy, bool ProducersCheckBiasAndSinks = false>
 hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                  const PreparedGqaAttentionRows& rows, const PreparedBf16Cache& cache,
                                  unsigned* failure, hipStream_t stream, std::span<float> workspace,
-                                 unsigned splits, const std::uint32_t* device_position = nullptr) {
+                                 unsigned splits, const std::uint32_t* device_position = nullptr, bool kv_written = false) {
     const auto attention = bind_prepared_bf16<Policy>(kv_heads, window, relative_extent, rows, cache, failure);
     if (!can_launch_prepared_bf16<Policy>(attention, workspace.size(), splits)) return hipErrorInvalidValue;
 
@@ -258,11 +258,13 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
 
     constexpr unsigned dim = Policy::Shape::dim;
     const unsigned width = kv_heads * dim;
-    const attn::cache_rows::Rows layout{width, cache.wrapped ? cache.slots : 0U};
-    const auto status = attn_core::cache_rows::store_pair(
-        {rows.keys, width, device_position, rows.first_position, rows.count, layout, cache.keys, failure},
-        {rows.values, width, device_position, rows.first_position, rows.count, layout, cache.values, failure}, stream);
-    if (status != hipSuccess) return status;
+    if (!kv_written) {
+        const attn::cache_rows::Rows layout{width, cache.wrapped ? cache.slots : 0U};
+        const auto status = attn_core::cache_rows::store_pair(
+            {rows.keys, width, device_position, rows.first_position, rows.count, layout, cache.keys, failure},
+            {rows.values, width, device_position, rows.first_position, rows.count, layout, cache.values, failure}, stream);
+        if (status != hipSuccess) return status;
+    }
     using Step = PreparedBf16StepPolicy<Policy>;
     const auto launched = device_position
         ? launch<Step, true>({attention, device_position}, heads, stream, workspace.data(), max_splits)

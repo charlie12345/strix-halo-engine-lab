@@ -59,6 +59,10 @@ cudaError_t enqueue(const AppendKvBf16& a, cudaStream_t stream) {
         reinterpret_cast<__nv_bfloat16*>(a.value_cache), a.first_position, 1, a.wrapped, stream, a.position);
 }
 
+cudaError_t enqueue(const cuda::PreparedKvConvolution& a, cudaStream_t stream) {
+    return cuda::enqueue_prepared_kv_convolution(a, stream);
+}
+
 constexpr unsigned prepared_head_width = 128;
 
 cudaError_t enqueue(const PreparedFlashBf16& a, cudaStream_t stream) {
@@ -387,6 +391,8 @@ constexpr LauncherRef prepared_flash_split{"strix::cuda_core::attention_decode_p
     "src/cuda/core/attn_flash_decode_split.cu", "step.split", 1};
 constexpr LauncherRef prepared_flash_split_host{"strix::cuda_core::attention_decode_prepared_split_lanes_bf16",
     "src/cuda/core/attn_flash_decode_split.cu", "host.r1.split", 1};
+constexpr LauncherRef kv_convolution{"strix::cuda_core::enqueue_prepared_kv_convolution",
+    "src/cuda/core/attn_production.cu", "r1", 1};
 constexpr LauncherRef finite{"strix::attn_core::enqueue_validate_prepared_finite",
     "src/attn_core/prepared_gqa_attention.hpp", "r1", 1};
 constexpr LauncherRef convolution{"strix::core::causal_conv::launch_with_store", "src/core/short_convolution.hpp", "r1", 1};
@@ -512,7 +518,7 @@ enum Leaf { embed, rms_bf16, kv_store, flash, finite_check, conv, head_clip, ban
             linear_fp32_round, linear_fp32_softcap, conv_round, linear_independent, bank_mix_tiled, linear_mma3_split,
             gate_up_pipe_nvfp4, gate_up_pipe_mxfp8, down_pipe_nvfp4, down_pipe_mxfp8, screened_prep, screened_pass1,
             screened_compact, screened_pass2, screened_pick, screened_pick_rows, down_tail_nvfp4,
-            down_tail_mxfp8, bank_batch, transition, flash_split, flash_split_host, slice_store, controller_down, controller_gate, linear_sp4 };
+            down_tail_mxfp8, bank_batch, transition, flash_split, flash_split_host, slice_store, controller_down, controller_gate, linear_sp4, kv_convolution_store };
 constexpr KernelEntry catalogue[] = {
     [] {
         auto instance = embedding;
@@ -627,8 +633,10 @@ constexpr KernelEntry catalogue[] = {
         instance.exact = lever::Exactness::bit_changing;
         return instance;
     }(),
+    entry<cuda::PreparedKvConvolution>(graph::Op::store, "prepared.kv.convolution.bf16", {},
+        "cuda-sm120-prepared-kv-convolution-bf16-v1", kv_convolution),
 };
-static_assert(std::size(catalogue) == linear_sp4 + 1U, "decode catalogue order follows Leaf");
+static_assert(std::size(catalogue) == kv_convolution_store + 1U, "decode catalogue order follows Leaf");
 
 template <class Args>
 KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite& site = {}) {
@@ -682,6 +690,7 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case bank_mix:
     case controller_pair:
     case kv_store_host:
+    case kv_convolution_store:
     case flash_host:
     case group_gather:
     case group_nvfp4:
@@ -751,6 +760,12 @@ KernelBinding bind(const RmsBf16& a) {
 KernelBinding bind(const AppendKvBf16& a) {
     if (!a.position) throw std::invalid_argument("missing device position for CUDA KV step");
     return bind_leaf(kv_store, geo::prepared_kv(a.kv_heads, 1, a.width), a);
+}
+
+KernelBinding bind(const cuda_core::PreparedKvConvolution& a) {
+    if (!cuda_core::prepared_kv_convolution_admits(a))
+        throw std::invalid_argument("invalid CUDA prepared KV convolution");
+    return bind_leaf(kv_convolution_store, cuda_core::prepared_kv_convolution_geometry(a.heads), a);
 }
 
 KernelBinding bind(const PreparedFlashBf16& a) {

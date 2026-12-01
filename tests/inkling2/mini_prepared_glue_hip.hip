@@ -1,11 +1,11 @@
 // Isolated identity of the grouped decode glue of the HIP prepared attention (no model): one-row decode visits of one
 // stream through the shared enqueue_prepared_gqa with the stage-by-stage sequence (glue off) and with the one grouped
 // launch (glue on) store the same bits: prepared query / key / value / relative logits / sinks, the clipped relative
-// features, both convolution histories, the failure word, for the base and the projected-bias backends, on local and
+// features, both convolution histories, ring cache bytes, the failure word, for the base and the projected-bias backends, on local and
 // full visits (dynamic taps, position scaled clips across the 8192 floor), with and without a failure word, with
 // NaN / Inf operands next to finite ones. A two-row chunk inside the stream keeps the separate stages in both arms.
 // The launches of the prepare stage are counted (captured graph nodes): the grouped arm launches exactly
-// PreparedGqaGluePlan::launches_saved fewer kernels per one-row visit. `bench` times the prepare stage of both arms.
+// PreparedGqaGluePlan::launches_saved plus one fewer kernel per one-row visit. `bench` times the prepare stage of both arms.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "inkling2/inkling2_mini_attention_prepare_hip.hpp"
@@ -57,7 +57,7 @@ std::vector<std::uint16_t> weights_bf16(std::size_t n, float scale, Rng& rng, bo
     return w;
 }
 
-// The production backend with the glue decision forced by the fixture (the production one is an env opt-in).
+// The production backend with the glue decision forced by the fixture (the production one reads its environment switch).
 template <class Base>
 struct Arm : Base {
     bool glue{};
@@ -153,18 +153,33 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
     const MiniPreparedAttention prepared{query, key, value, logits, sinks, gate_logits};
     unsigned* failure = device_zeros<unsigned>(1);
     const auto backend = make_backend(glue);
+    constexpr unsigned cache_slots = 5U;
+    auto* key_cache = device_zeros<std::uint16_t>(cache_slots * kKvWidth);
+    auto* value_cache = device_zeros<std::uint16_t>(cache_slots * kKvWidth);
+    auto* device_position = device_zeros<std::uint32_t>(1U);
     Result result;
+    const auto stage = [&](const MiniProjectionInputs& inputs, unsigned position, unsigned rows,
+                           const std::uint32_t* positions) {
+        auto* flag = with_failure ? failure : nullptr;
+        gqa::PreparedKvWrite write{{key_cache, value_cache, cache_slots, true, flag}};
+        ok(gqa::enqueue_prepared_gqa<MiniPreparedGqaShape>(backend, full, position, rows, inputs, weights, work,
+            prepared, flag, positions, {}, nullptr, &write), "prepare");
+        if (!write.written) {
+            const strix::attn::cache_rows::Rows layout{kKvWidth, cache_slots};
+            ok(gqa::cache_rows::store_pair({key, kKvWidth, positions, position, rows, layout, key_cache, flag},
+                {value, kKvWidth, positions, position, rows, layout, value_cache, flag}, stream), "separate KV store");
+        }
+    };
     unsigned position = first_position, offset = 0;
     for (const unsigned rows : chunks) {
         ok(hipMemcpy(x, input_all.data() + std::size_t{offset} * kHiddenWidth, std::size_t{rows} * kHiddenWidth * 4U,
                      hipMemcpyHostToDevice), "x");
         const MiniProjectionInputs inputs{x, x, x};
-        const auto stage = [&] {
-            ok(gqa::enqueue_prepared_gqa<MiniPreparedGqaShape>(backend, full, position, rows, inputs, weights, work,
-                                                               prepared, with_failure ? failure : nullptr), "prepare");
-        };
-        if (rows == 1U) result.prepare_nodes += graph_nodes(stream, stage);
-        stage();
+        const auto* positions = rows == 1U && (offset & 1U) != 0U ? device_position : nullptr;
+        if (positions) ok(hipMemcpy(device_position, &position, sizeof(position), hipMemcpyHostToDevice), "position");
+        const auto enqueue = [&] { stage(inputs, position, rows, positions); };
+        if (rows == 1U) result.prepare_nodes += graph_nodes(stream, enqueue);
+        enqueue();
         ok(hipStreamSynchronize(stream), "sync");
         append(result, query, std::size_t{rows} * kQueryWidth);
         append(result, key, std::size_t{rows} * kKvWidth);
@@ -174,6 +189,11 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
         append(result, sinks, std::size_t{rows} * kQueryHeads);
         append(result, key_history, (kConvTaps - 1U) * kKvWidth);
         append(result, value_history, (kConvTaps - 1U) * kKvWidth);
+        std::vector<std::uint16_t> cache(cache_slots * kKvWidth);
+        for (const auto* image : {key_cache, value_cache}) {
+            ok(hipMemcpy(cache.data(), image, cache.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost), "cache");
+            result.bits.insert(result.bits.end(), cache.begin(), cache.end());
+        }
         unsigned word = 0;
         ok(hipMemcpy(&word, failure, 4, hipMemcpyDeviceToHost), "failure");
         result.bits.push_back(word);
@@ -182,14 +202,11 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
     }
     if (bench_iterations != 0U) {
         const MiniProjectionInputs inputs{x, x, x};
-        const auto stage = [&] {
-            ok(gqa::enqueue_prepared_gqa<MiniPreparedGqaShape>(backend, full, position, 1U, inputs, weights, work,
-                                                               prepared, with_failure ? failure : nullptr), "bench prepare");
-        };
-        for (unsigned i = 0; i < 200U; ++i) stage();
+        const auto enqueue = [&] { stage(inputs, position, 1U, nullptr); };
+        for (unsigned i = 0; i < 200U; ++i) enqueue();
         ok(hipStreamSynchronize(stream), "bench warm");
         const auto begin = std::chrono::steady_clock::now();
-        for (unsigned i = 0; i < bench_iterations; ++i) stage();
+        for (unsigned i = 0; i < bench_iterations; ++i) enqueue();
         ok(hipStreamSynchronize(stream), "bench sync");
         const std::chrono::duration<double, std::micro> elapsed = std::chrono::steady_clock::now() - begin;
         result.us_per_visit = elapsed.count() / bench_iterations;
@@ -198,7 +215,8 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
                     static_cast<void*>(dyn_keys), static_cast<void*>(dyn_values), static_cast<void*>(features),
                     static_cast<void*>(key_history), static_cast<void*>(value_history), static_cast<void*>(query),
                     static_cast<void*>(key), static_cast<void*>(value), static_cast<void*>(logits),
-                    static_cast<void*>(sinks), static_cast<void*>(gate_logits), static_cast<void*>(failure)})
+                    static_cast<void*>(sinks), static_cast<void*>(gate_logits), static_cast<void*>(failure),
+                    static_cast<void*>(key_cache), static_cast<void*>(value_cache), static_cast<void*>(device_position)})
         (void)hipFree(p);
     return result;
 }
@@ -220,7 +238,7 @@ bool compare(const char* variant, const Operands& o, bool full, unsigned first, 
     std::size_t one_row = 0;
     for (const auto c : chunks) one_row += c == 1U ? 1U : 0U;
     using Plan = gqa::PreparedGqaGluePlan<MiniPreparedGqaShape>;
-    const std::size_t saved = Plan::launches_saved(!projected);
+    const std::size_t saved = Plan::launches_saved(!projected) + 1U;  // the separate KV store
     const bool counted = off.prepare_nodes == on.prepare_nodes + one_row * saved;
     // Equal bits, NaN payloads included: where two activations meet (convolution taps and sums, value RMS tree and
     // product) both arms keep the source operand order (core::ordered_fp), so a NaN met by a NaN of another payload

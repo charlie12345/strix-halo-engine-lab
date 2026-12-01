@@ -19,6 +19,7 @@
 
 #include "common.cuh"
 #include "resident_tail.cuh"
+#include "prepared_kv_write.cuh"
 #include "attn_core/masks.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
 #include "core/byte_range.hpp"
@@ -896,14 +897,16 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
                                            const float* q, const float* k, const float* v,
                                            __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
                                            std::uint32_t rows, float* out, cudaStream_t stream,
-                                           FlashPipe pipe, unsigned* failure, const std::uint32_t* device_position) {
+                                           FlashPipe pipe, unsigned* failure, const std::uint32_t* device_position, bool kv_written) {
     if ((device_position && rows > 1U && !prepared.bidirectional) ||
         !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe))
         return cudaErrorInvalidValue;
-    auto status = kv_store_prepared_bf16_impl(d, k, v, k_cache, v_cache, pos0, rows, prepared.wrapped, stream,
-                                              device_position, prepared.window, prepared.row_window, failure);
-    if (status != cudaSuccess) return status;
-    status = attention_prefill_prepared_bf16(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream, pipe, device_position);
+    if (!kv_written) {
+        const auto status = kv_store_prepared_bf16_impl(d, k, v, k_cache, v_cache, pos0, rows, prepared.wrapped, stream,
+                                                       device_position, prepared.window, prepared.row_window, failure);
+        if (status != cudaSuccess) return status;
+    }
+    const auto status = attention_prefill_prepared_bf16(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream, pipe, device_position);
     if (status != cudaSuccess || !failure) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {q, k, v, prepared.relative_bias, prepared.sinks, out, pos0, rows},

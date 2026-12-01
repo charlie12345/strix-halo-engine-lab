@@ -1,5 +1,8 @@
+#include "core/row_transforms.hpp"
+#include "cuda/core/prepared_kv_write.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/cuda_core/attention.hpp"
+#include "strix/cuda_core/norms.hpp"
 #include "strix/device/runtime.hpp"
 
 #include <array>
@@ -112,6 +115,93 @@ std::vector<float> run(const std::vector<float>& keys, const std::vector<float>&
     return result;
 }
 
+template <class T>
+std::vector<T> download(const device::Buffer<T>& source) {
+    std::vector<T> result(source.span().size());
+    device::check(cudaMemcpy(result.data(), source.data(), source.span().size_bytes(), cudaMemcpyDeviceToHost), "read");
+    return result;
+}
+
+template <bool Ordered>
+std::vector<std::uint32_t> convolution_store(bool fused, bool dynamic, bool wrapped, bool device_position) {
+    namespace conv = strix::core::causal_conv;
+    namespace transforms = strix::core::row_transforms;
+    using Ops = std::conditional_t<Ordered, conv::OrderedOps, conv::IncumbentOps>;
+    constexpr unsigned heads = 2U, width = heads * kDim, taps = 4U;
+    constexpr float epsilon = 1e-6F, clip = 0.125F;
+    const unsigned slots = wrapped ? 5U : kRows;
+    const strix::core::ShortConvolution plan{width, taps, dynamic ? heads : 0U, 1.0F, dynamic ? 3.0F : 2.0F};
+    device::Buffer<float> raw_k(width), raw_v(width), lags_k(width * taps), lags_v(width * taps);
+    device::Buffer<float> dyn_k(heads * taps), dyn_v(heads * taps);
+    device::Buffer<float> history_k(width * (taps - 1U)), history_v(width * (taps - 1U)), key(width), value(width);
+    device::Buffer<std::uint16_t> cache_k(slots * width), cache_v(slots * width);
+    device::Buffer<unsigned> position(1U), failure(1U);
+    upload(make_image(lags_k.span().size(), 21U), lags_k);
+    upload(make_image(lags_v.span().size(), 17U), lags_v);
+    upload(make_image(history_k.span().size(), 23U), history_k);
+    upload(make_image(history_v.span().size(), 27U), history_v);
+    device::check(cudaMemset(cache_k.data(), 0x37, cache_k.span().size_bytes()), "seed K cache");
+    device::check(cudaMemset(cache_v.data(), 0x37, cache_v.span().size_bytes()), "seed V cache");
+    device::check(cudaMemset(failure.data(), 0, sizeof(unsigned)), "clear failure");
+    const auto* positions = device_position ? position.data() : nullptr;
+    std::vector<std::uint32_t> output;
+    for (unsigned row = 3U; row < 11U; ++row) {
+        upload(make_image(width, 31U + row), raw_k);
+        upload(make_image(width, 47U + row), raw_v);
+        if (dynamic) {
+            upload(make_image(heads * taps, 51U + row), dyn_k);
+            upload(make_image(heads * taps, 71U + row), dyn_v);
+        }
+        device::check(cudaMemcpy(position.data(), &row, sizeof(row), cudaMemcpyHostToDevice), "position");
+        const auto host_position = device_position ? 0U : row;
+        const auto* dk = dynamic ? dyn_k.data() : nullptr;
+        const auto* dv = dynamic ? dyn_v.data() : nullptr;
+        if (fused) {
+            device::check(cuda::enqueue_prepared_kv_convolution({plan,
+                {raw_k.data(), lags_k.data(), dk, history_k.data(), key.data()},
+                {raw_v.data(), lags_v.data(), dv, history_v.data(), value.data()},
+                {cache_k.data(), cache_v.data(), slots, wrapped, failure.data()},
+                positions, host_position, heads, epsilon, clip, Ordered}, nullptr), "fused convolution and store");
+        } else {
+            for (float* raw : {raw_k.data(), raw_v.data(), dyn_k.data(), dyn_v.data()})
+                device::check(transforms::elements(raw == raw_k.data() || raw == raw_v.data() ? width : heads * taps,
+                    transforms::Bf16Round{raw}, nullptr), "round operands");
+            device::check(conv::launch_with_store<false, false, Ops>(
+                plan, {1U, raw_k.data(), lags_k.data(), dk, history_k.data(), key.data()}, nullptr), "key convolution");
+            device::check(conv::launch_with_store<false, false, Ops>(
+                plan, {1U, raw_v.data(), lags_v.data(), dv, history_v.data(), value.data()}, nullptr), "value convolution");
+            device::check(transforms::l2_clip_bf16(
+                {key.data(), nullptr, key.data(), 1U, heads, kDim, epsilon, clip, {}}, nullptr), "clip");
+            device::check(transforms::elements(width, transforms::Bf16Round{value.data()}, nullptr), "round value");
+            const cuda::GroupedView shape{1U, heads, kDim};
+            device::check(cuda::rmsnorm_bf16(value.data(), shape, nullptr, value.data(), shape, epsilon, nullptr), "RMS");
+            const cuda::AttentionDims dims{heads, heads, kDim, 0.125F, slots};
+            device::check(cuda::kv_store_prepared_bf16(dims, key.data(), value.data(),
+                reinterpret_cast<__nv_bfloat16*>(cache_k.data()), reinterpret_cast<__nv_bfloat16*>(cache_v.data()),
+                host_position, 1U, wrapped, nullptr, positions), "separate store");
+        }
+        for (const auto* image : {&key, &value, &history_k, &history_v})
+            for (float element : download(*image)) output.push_back(sf::f2u(element));
+        for (const auto* cache : {&cache_k, &cache_v})
+            for (const auto element : download(*cache)) output.push_back(element);
+        output.push_back(download(failure).front());
+    }
+    return output;
+}
+
+template <bool Ordered>
+void check_fused_convolution_store() {
+    for (const bool dynamic : {false, true}) {
+        for (const bool device_position : {false, true}) {
+            for (const bool wrapped : {false, true}) {
+                if (convolution_store<Ordered>(false, dynamic, wrapped, device_position) !=
+                    convolution_store<Ordered>(true, dynamic, wrapped, device_position))
+                    throw std::runtime_error("short convolution and KV store changed bits");
+            }
+        }
+    }
+}
+
 void same(const std::vector<float>& expected, const std::vector<float>& actual, const char* label) {
     if (expected.size() != actual.size() ||
         std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) != 0)
@@ -130,6 +220,9 @@ int main() try {
     same(run(qk, qv, false, false, false), fp8, "fp8-reference");
     same(fp8, run(k, v, true, true, false), "fp8-mapped");
     same(run(qk, qv, false, false, true), run(k, v, true, false, true), "fp8-ring");
+    check_fused_convolution_store<false>();
+    check_fused_convolution_store<true>();
+    std::puts("prepared-kv-view: fused short convolution PASS");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "prepared-kv-view: FAIL %s\n", e.what());

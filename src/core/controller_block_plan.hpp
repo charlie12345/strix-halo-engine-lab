@@ -67,9 +67,20 @@ constexpr std::size_t ticket_offset(unsigned rows, unsigned width) noexcept {
     return latent_offset(rows, width) + std::size_t{rows} * kRank;
 }
 
-// Tensor-core form (the down and gate projections ride the MMA column dimension, bits fixed by the incumbent's fragment
-// and warp order): one row per launch pair; taller calls keep the tiled launches.
-constexpr bool preferred_single_row(unsigned rows) noexcept { return rows == 1U; }
+#if defined(__HIPCC__) || defined(__CUDACC__)
+// Views of the shared scratch layout. Each device body applies its row offset.
+struct SplitRows {
+    float* controlled;  // [rows][width] controller values (input of the final norm)
+    float* message;     // [rows][width] readout message (banks form)
+    float* latent;      // [rows][kRank]
+    unsigned* ticket;   // [rows]
+};
+__device__ __forceinline__ SplitRows split_rows(const Args& a) {
+    const std::size_t rows = std::size_t{a.rows} * a.width;
+    float* const latent = a.scratch + 2U * rows;
+    return {a.scratch, a.scratch + rows, latent, reinterpret_cast<unsigned*>(latent + std::size_t{a.rows} * kRank)};
+}
+#endif
 
 namespace detail {
 inline bool overlaps(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) noexcept {

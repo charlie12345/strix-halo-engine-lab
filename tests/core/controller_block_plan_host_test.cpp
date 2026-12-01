@@ -21,8 +21,8 @@ static_assert(cb::scratch_elements_for(16U, 2304U) <= 16U * (4U * 2304U + 64U) -
 static_assert(cb::controlled_offset() == 0U && cb::latent_offset(1U, 2304U) == 2U * 2304U);
 static_assert(cb::ticket_offset(1U, 2304U) + 1U == cb::scratch_elements_for(1U, 2304U));
 static_assert(cb::ticket_offset(16U, 2304U) + 16U == cb::scratch_elements_for(16U, 2304U));
-// Tensor-core form: one row only.
-static_assert(cb::preferred_single_row(1U) && !cb::preferred_single_row(2U) && !cb::preferred_single_row(0U));
+// Supported batch heights of the fused controller.
+static_assert(cb::preferred(1U) && cb::preferred(16U) && !cb::preferred(17U));
 
 namespace {
 

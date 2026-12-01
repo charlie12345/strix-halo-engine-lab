@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/controller_fusion.hpp"
+
 #include "exec/cuda_decode_epilogue.hpp"
 #include "exec/cuda_decode_lowering.hpp"
 #include "exec/cuda_decode_transition.hpp"
@@ -322,6 +324,8 @@ public:
         }
         const auto weights = compact ? MiniProjectionWeights{} : mini_device_projection_weights(weights_, visit, lag);
         const auto* position = mode_.key.program.tap ? nullptr : &descriptor_->row[0].position;
+        auto kv_write = attn_core::bind_prepared_kv_write(state.kv, MiniAppendKind::decode, 1U,
+            chunk.first_position, storage_.flags.data() + visit.logical_layer);
         // These scratch images have no readers before their in-place round in prepared GQA.
         // Only full-attention visits consume the last two images, the dynamic taps.
         std::array round_sites{
@@ -335,7 +339,7 @@ public:
         const Attention lowering{*this, std::span(round_sites).first(count)};
         const auto prepare = [&](const auto& backend, const auto& selected) {
             require(attn_core::enqueue_prepared_gqa<Shape>(backend, full, chunk.first_position, 1U,
-                                                           inputs, selected, work, prep, nullptr, position));
+                inputs, selected, work, prep, nullptr, position, {}, nullptr, &kv_write));
         };
         if (compact) {
             prepare(lowering, *compact);
@@ -357,13 +361,13 @@ public:
         // The FAST split binds where this window class engages at all (a window shorter than the crossover never does).
         const bool split = attn_split::crossover_position(flash.window) != attn_split::kNeverEngages;
         if (mode_.key.program.tap) {
-            add_leaf(AppendKvHostBf16{append});
+            if (!kv_write.written) add_leaf(AppendKvHostBf16{append});
             if (split && mode_.attention_split_host)
                 add_leaf(PreparedFlashSplitHostBf16{flash, mode_.attention_split_host, mode_.attention_split_host_bytes});
             else
                 add_leaf(PreparedFlashHostBf16{flash});
         } else {
-            add_leaf(append);
+            if (!kv_write.written) add_leaf(append);
             if (split && mode_.attention_split)
                 add_leaf(PreparedFlashSplitBf16{flash, mode_.attention_split, mode_.attention_split_bytes});
             else
@@ -544,6 +548,7 @@ private:
         auto forms = mode.key.forms;
         // The route-tapped (gate) recipe keeps every incumbent leaf, like the epilogue fusion.
         if (mode.key.program.tap) forms.transition = false;
+        forms.controller &= serve::controller_fusion_enabled();
         return forms;
     }
 
@@ -692,6 +697,10 @@ private:
                 return success;
             }
             lower.add_leaf(exec::cuda_decode::Bf16Round{row, elements});
+            return success;
+        }
+        bool decode_kv_write(const attn_core::PreparedGqaGlueArgs& glue) const {
+            lower.add_leaf(cuda_core::bind_prepared_kv_convolution<Shape>(glue, false));
             return success;
         }
         bool rms_values(float* row, unsigned) const {

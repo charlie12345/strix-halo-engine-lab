@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/controller_fusion.hpp"
+
 #include "serve/resident_forward_programs.hpp"
 
 #include "strix/lowprec/moe_projection.hpp"
@@ -43,6 +45,7 @@
 #else
 #include "serve/resident_attention_split.hpp"
 #include "inkling2_mini_attention_cuda.hpp"
+#include "cuda/core/dense/controller_block_cuda.hpp"
 #include "inkling2_mini_attention_prepare_cuda.hpp"
 #include "inkling2_mini_moe_cuda.hpp"
 #endif
@@ -763,19 +766,24 @@ public:
     }
 #endif
 
-#if defined(__HIPCC__)
     // The whole low-rank controller (readout or given message, operand norms, down, gates, controller, final norm) as the
     // shared fused controller (two launches) for the row counts the shared plan prefers it at (controller_block::preferred:
     // 1..16 decode, verify and cohort rows; STRIX_RESIDUAL_CONTROLLER_FUSED=0 keeps the launches); false = the caller
     // keeps the launches. Same bits either way.
     bool fused_controller(core::controller_block::Args args) {
-        if (!controller_fused_ || !core::controller_block::preferred(args.rows)) return false;
+        if (!serve::controller_fusion_enabled()) return false;
+#if defined(__HIPCC__)
         args.norm_epsilon = kMiniHipRmsEpsilon;
         if (!core::controller_block::admits(args)) return false;
         check(core::controller_block::enqueue(args, stream_));
+#else
+        args.norm_epsilon = kMiniController.epsilon;
+        if (!cuda_core::controller_block_admits(args)) return false;
+        check(cuda_core::controller_block_down(args, stream_));
+        check(cuda_core::controller_block_gate(args, stream_));
+#endif
         return true;
     }
-#endif
 
     void rms(const float* input, const std::uint16_t* scale, float* output, unsigned rows) {
 #if defined(__HIPCC__)
@@ -972,6 +980,9 @@ private:
         const auto integer_dense = integer_ ? integer_->dense(integer_kind_, visit.physical_layer) : MiniIntegerDenseBinding{};
         const auto* tensor_layer = tensor_weights_ ? &tensor_weights_->layers[visit.physical_layer] : nullptr;
         auto* tensor_workspace = tensor_weights_ ? tensor_weights_->workspace.get() : nullptr;
+        auto kv_write = attn_core::bind_prepared_kv_write(visits.front().state.kv, chunk_kind_,
+            rows, visits.front().chunk.first_position, failure, !single || single->kv_pages ||
+                programs_.active_cohort_lanes() || programs_.active_window_lanes());
         const auto image_of = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             return attn_core::PreparedGqaAttentionRows{
                 prep.query + base * kQueryWidth, prep.key + base * kKvWidth, prep.value + base * kKvWidth,
@@ -1057,7 +1068,7 @@ private:
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
                         failure, stream_, workspace(window_splits), window_splits, device_position);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
-                                                        workspace(window_splits), window_splits, device_position);
+                    workspace(window_splits), window_splits, device_position, kv_write.written);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.
@@ -1154,8 +1165,8 @@ private:
         const detail::MiniResidentGqaBackend<> adapter{native, gate_order_null_ ? &null_applications_ : nullptr,
                                                        kMiniLowBitArithmetic, integer_dense, tensor_layer, tensor_workspace};
         // One-row decode over native BF16 weights with a rows profile issues the
-        // projection groups as one grouped rows call at the first round (the
-        // incumbent CUDA prepare); resident Q8_0 weights keep the plain adapter.
+        // projection groups as one grouped rows call before preparation consumes the images.
+        // Resident Q8_0 weights use the plain adapter.
         const auto prepare_with = [&](const auto& body) {
             if (rows_profile_ && rows == 1U && !lowbit_chunk_ && !integer_dense && !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
@@ -1171,7 +1182,7 @@ private:
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto launch = [&](const auto& window) {
                 return enqueue_mini_cuda_attention(visit, window, group.state.kv, stream_,
-                                                   cuda_core::FlashPipe::pad2, failure, device_position);
+                                                   cuda_core::FlashPipe::pad2, failure, device_position, kv_write.written);
             };
             return attn_core::for_each_prepared_gqa_window<MiniPreparedGqaShape>(
                 image_of(group, base), route_.attention_rows, adapter.success, launch);
@@ -1270,7 +1281,8 @@ private:
             const auto prepare = [&](const auto& backend) {
                 return attn_core::enqueue_prepared_gqa<MiniPreparedGqaShape>(
                     backend, is_full_attention(visit.physical_layer), single ? single->chunk.first_position : 0U,
-                    rows, inputs, weights, work, prep, operand_failure, device_position, prep_groups_, prep_lanes);
+                    rows, inputs, weights, work, prep, operand_failure, device_position, prep_groups_, prep_lanes,
+                    &kv_write);
             };
 #if defined(__HIPCC__)
             // Both solo and grouped prefill can skip the relative-bias image.
@@ -2165,8 +2177,6 @@ private:
     // Fused decode transitions (HIP), read once: the residual bank batch of each pass's controller messages
     // (STRIX_RESIDUAL_BANK_BATCH=0 keeps one readout per controller) and the MoE tail (STRIX_MOE_TAIL=0).
     bool bank_batch_ = mini_residual_bank_batch_switch();
-    // The shared fused controller (STRIX_RESIDUAL_CONTROLLER_FUSED=0 keeps the launches).
-    bool controller_fused_ = env_flag_default_on("STRIX_RESIDUAL_CONTROLLER_FUSED");
     bool moe_tail_ = mini_moe_tail_switch();
 #if defined(__HIPCC__)
     // attention_tail(): the switch, and the tail of the one attention call in flight (set only inside attention_tail).

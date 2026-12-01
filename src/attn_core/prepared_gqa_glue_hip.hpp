@@ -18,6 +18,21 @@
 namespace strix::attn_core {
 namespace glue_detail {
 
+template <class Shape>
+__device__ __forceinline__ void store_prepared_head(const PreparedGqaGlueArgs& args, unsigned head,
+                                                   unsigned lane, bool key) {
+    if (!args.kv.keys || lane >= Shape::kHeadWidth) return;
+    const auto position = args.device_position ? *args.device_position : args.position;
+    if (!prepared_kv_position_valid(args.kv, position)) return;
+    const auto channel = std::size_t{head} * Shape::kHeadWidth + lane;
+    const auto offset = prepared_kv_offset(args.kv, Shape::kKvWidth, position);
+    const auto value = (key ? args.key : args.value)[channel];
+    const auto encoded = attn::cache_rows::encode(value);
+    (key ? args.kv.keys : args.kv.values)[offset + channel] = encoded;
+    if (args.kv.failure && !(attn::cache_rows::finite(value) && attn::cache_rows::finite(encoded)))
+        atomicOr(args.kv.failure, 1U);
+}
+
 // The thread count of ops::norm::l2_clip_bf16 for a head of this width (device::decode_geometry::head_clip).
 constexpr unsigned lane_tree(unsigned width) { return width <= 32U ? 32U : width <= 128U ? 128U : 256U; }
 // The J of ops::norm::enqueue_rms_bf16_rows' wave-per-row form for a row of this width.
@@ -58,6 +73,7 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
         const ops::norm::Bf16HeadClipArgs clip{args.key, nullptr, args.key, 1U, Shape::kKvHeads, Shape::kHeadWidth,
                                                Shape::kAttentionEpsilon, Shape::kQkClip, {}};
         ops::norm::clip_head_lanes<lane_tree(Shape::kHeadWidth)>(clip, head, 0U, reductions, lane);
+        store_prepared_head<Shape>(args, head, lane, true);
     } else if (block.role == PreparedGqaGlueRole::value_chain) {
         const core::causal_conv::Args conv{1U, args.raw_values, args.value_convolution,
                                            Full ? args.dynamic_values : nullptr, args.value_history, args.value};
@@ -70,6 +86,10 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
                 args.value, Shape::kHeadWidth, nullptr, typename ops::norm::Bf16OrderedOperandsTraits::ScaleFormat{},
                 Shape::kHeadWidth, args.value_rms_epsilon, args.value,
                 Shape::kHeadWidth, head, lane);
+        if (args.kv.keys) {
+            __syncthreads();  // the norm wrote the head from its first wave
+            store_prepared_head<Shape>(args, head, lane, false);
+        }
     } else {
         const ops::norm::Bf16HeadClipArgs clip{args.relative_features, args.relative_gain, args.relative_features, 1U,
                                                Shape::kQueryHeads, Shape::kRelativeWidth, Shape::kAttentionEpsilon,

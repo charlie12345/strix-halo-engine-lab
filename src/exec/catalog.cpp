@@ -157,6 +157,8 @@ constexpr LauncherRef cuda_decode_rms{"strix::cuda_core::rmsnorm_bf16",
     "src/cuda/core/norms/norms.cu", "r1", 1U};
 constexpr LauncherRef cuda_decode_append_kv{"strix::cuda_core::kv_store_prepared_bf16",
     "src/cuda/core/attn_production.cu", "step", 1U};
+constexpr LauncherRef cuda_decode_kv_convolution{"strix::cuda_core::enqueue_prepared_kv_convolution",
+    "src/cuda/core/attn_production.cu", "r1", 1U};
 constexpr LauncherRef cuda_decode_prepared_flash{"strix::cuda_core::attention_prefill_prepared_bf16",
     "src/cuda/core/attn_flash.cu", "step.pad2", 1U};
 constexpr LauncherRef cuda_decode_prepared_flash_split{"strix::cuda_core::attention_decode_prepared_split_bf16",
@@ -473,6 +475,9 @@ constexpr KernelEntry cuda_entries[] = {
         graph::Op::gather, "embedding.bf16_to_f32", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-embedding-bf16-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_rms, unpriced_single_launch, workspace>(
         graph::Op::norm, "rms.bf16_gain.f32_image", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-rms-bf16-image-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_kv_convolution, unpriced_single_launch, no_workspace>(
+        graph::Op::store, "prepared.kv.convolution.bf16", {"", 0U}, device::ArchMask::sm120,
+        "cuda-sm120-prepared-kv-convolution-bf16-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_append_kv, unpriced_single_launch, workspace>(
         graph::Op::store, "prepared.kv.bf16", {"", 0U}, device::ArchMask::sm120, "cuda-sm120-prepared-bf16-kv-step-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_prepared_flash, unpriced_single_launch, workspace>(

@@ -9,6 +9,7 @@
 #include "cuda/core/dense/controller_block_cuda_plan.hpp"
 #include "cuda/core/dense/rows_bf16_narrow_plan.hpp"
 #include "cuda/core/mix_cuda_latency_plan.hpp"
+#include "cuda/core/prepared_kv_write.hpp"
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "moe_core/grouped_rows.hpp"
@@ -296,6 +297,7 @@ struct ScreenedHeadPickRows {
 [[nodiscard]] KernelBinding bind(const Embedding&);
 [[nodiscard]] KernelBinding bind(const RmsBf16&);
 [[nodiscard]] KernelBinding bind(const AppendKvBf16&);
+[[nodiscard]] KernelBinding bind(const cuda_core::PreparedKvConvolution&);
 [[nodiscard]] KernelBinding bind(const PreparedFlashBf16&);
 [[nodiscard]] KernelBinding bind(const PreparedFinite&);
 [[nodiscard]] KernelBinding bind(const CausalConvolution&);

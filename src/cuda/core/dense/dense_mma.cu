@@ -685,13 +685,13 @@ cudaError_t dense_bf16_mma3_step(const float* input, unsigned in,
 
 cudaError_t controller_block_down(const core::controller_block::Args& args, cudaStream_t stream) {
     if (!controller_block_admits(args)) return cudaErrorInvalidValue;
-    const auto geometry = controller_down_geometry();
+    const auto geometry = controller_down_geometry(args.rows);
     return launch_pdl(controller_down_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
 }
 
 cudaError_t controller_block_gate(const core::controller_block::Args& args, cudaStream_t stream) {
     if (!controller_block_admits(args)) return cudaErrorInvalidValue;
-    const auto geometry = controller_gate_geometry(args.width);
+    const auto geometry = controller_gate_geometry(args.width, args.rows);
     return launch_pdl(controller_gate_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
 }
 

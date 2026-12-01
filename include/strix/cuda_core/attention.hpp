@@ -309,7 +309,7 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
                                            __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
                                            std::uint32_t rows, float* out, cudaStream_t stream,
                                            FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr,
-                                           const std::uint32_t* device_position = nullptr);
+                                           const std::uint32_t* device_position = nullptr, bool kv_written = false);
 
 // The same append + attend with the relative bias projected inside the prompt flash (PreparedBf16Projection): no
 // [row][head][distance] image is read or checked, the output and the cache bytes are those of the image route on the

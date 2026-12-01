@@ -1,5 +1,7 @@
 #pragma once
 
+#include "serve/prepared_kv_write.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +46,7 @@ struct PreparedGqaGlueArgs {
     unsigned* failure{};                  // non-null: the checked logits and sinks rounds
     float value_rms_epsilon{};            // the engine's RMS epsilon of the value heads
     const std::uint32_t* device_position{}; // stream-ordered decode descriptor, when replaying
+    PreparedKvDestination kv{};
 };
 
 // One block per (role, head); blocks of a role are consecutive in this order.

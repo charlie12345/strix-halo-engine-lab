@@ -1,4 +1,4 @@
-// Included in dense_mma.cu after mma_dot. Fused low-rank controller tail, one row (dense/controller_block_cuda.hpp). Each
+// Included in dense_mma.cu after mma_dot. Fused low-rank controller tail (dense/controller_block_cuda.hpp). Each
 // value is produced by the arithmetic of the launch it replaces:
 // - operand norms (residual_mix normalize_pair, BankNorm): lane-strided FMA chain, 256-lane LDS halving tree, BF16-rounded
 //   output, kept as the FP32 operand rows [raw | message] (the row layout the down projection reads). rmsnorm_row_regs is
@@ -15,7 +15,7 @@
 __global__ void __launch_bounds__(core::controller_block::kThreads)
 controller_down_kernel(const __grid_constant__ core::controller_block::Args a) {
     namespace plan = core::controller_block;
-    constexpr unsigned kWidth = 2304U, kIn = 2U * kWidth;
+    constexpr unsigned kWidth = kControllerWidth, kIn = 2U * kWidth;
     static_assert(kBf16NarrowOutputs * kControllerDownBlocks == plan::kRank);
     __shared__ __align__(16) float stage[kIn];
     __shared__ float scratch[plan::kThreads];
@@ -29,16 +29,17 @@ controller_down_kernel(const __grid_constant__ core::controller_block::Args a) {
     for (unsigned line = threadIdx.x; line < kBf16NarrowOutputs * kIn * 2U / 128U; line += plan::kThreads)
         prefetch_l2(weight_rows + std::size_t{line} * 128U);
     pdl_wait();
+    const unsigned row = blockIdx.y;
+    const auto offset = std::size_t{row} * kWidth;
     using BankNorm = core::residual_mix::detail::BankNorm;
-    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, 9U>(scratch, a.raw, nullptr, nullptr, nullptr, true,
+    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, 9U>(scratch, a.raw + offset, nullptr, nullptr, nullptr, true,
         kWidth, a.operand_epsilon, stage, 0, ops::norm::NoStore{});
     __syncthreads();
-    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, 9U>(scratch, a.message, nullptr, nullptr, nullptr, true,
+    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, 9U>(scratch, a.message + offset, nullptr, nullptr, nullptr, true,
         kWidth, a.operand_epsilon, stage + kWidth, 0, ops::norm::NoStore{});
     __syncthreads();
-    float* const state = a.scratch;
-    if (blockIdx.x == 0U && threadIdx.x == 0U)
-        reinterpret_cast<unsigned*>(state + kControllerTicket)[0] = 0U;
+    const auto state = plan::split_rows(a);
+    if (blockIdx.x == 0U && threadIdx.x == 0U) state.ticket[row] = 0U;
     float accumulator[1][4]{};
     mma_dot<WeightFormat::bf16, 1, 3, 4, true>(a.down, kIn, first, stage, 1U, warp, g, qd, accumulator, nullptr, lane, upper);
     if (qd == 0) partial[warp][g] = accumulator[0][upper ? 2 : 0];
@@ -48,14 +49,14 @@ controller_down_kernel(const __grid_constant__ core::controller_block::Args a) {
         float value = partial[0][o];
 #pragma unroll
         for (int w = 1; w < 8; ++w) value = __fadd_rn(value, partial[w][o]);
-        state[kControllerLatent + first + o] = attn::group_indexer::bf16_round(value);
+        state.latent[std::size_t{row} * plan::kRank + first + o] = attn::group_indexer::bf16_round(value);
     }
 }
 
 __global__ void __launch_bounds__(core::controller_block::kThreads)
 controller_gate_kernel(const __grid_constant__ core::controller_block::Args a) {
     namespace plan = core::controller_block;
-    constexpr unsigned kWidth = 2304U, kNreg = kWidth / plan::kThreads;
+    constexpr unsigned kWidth = kControllerWidth, kNreg = kWidth / plan::kThreads;
     static_assert(kWidth % plan::kThreads == 0U && kNreg == 9U);
     __shared__ float reduction[8];
     __shared__ bool last;
@@ -67,26 +68,27 @@ controller_gate_kernel(const __grid_constant__ core::controller_block::Args a) {
     if (lane < 16) prefetch_l2(forget_rows + lane * 128);
     else prefetch_l2(gain_rows + (lane - 16) * 128);
     pdl_wait();
-    float* const state = a.scratch;
-    const float* const latent = state + kControllerLatent;
+    const unsigned row = blockIdx.y;
+    const auto offset = std::size_t{row} * kWidth;
+    const auto state = plan::split_rows(a);
+    const float* const latent = state.latent + std::size_t{row} * plan::kRank;
     float forget[1][4]{}, gain[1][4]{};
     mma_dot<WeightFormat::bf16, 1, 3, 4>(a.forget, plan::kRank, o0, latent, 1U, 0, g, qd, forget, nullptr, lane);
     mma_dot<WeightFormat::bf16, 1, 3, 4>(a.gain, plan::kRank, o0, latent, 1U, 0, g, qd, gain, nullptr, lane);
-    float* const controlled = state + kControllerControlled;
+    float* const controlled = state.controlled + offset;
     if (qd == 0) {
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const unsigned n = o0 + static_cast<unsigned>(g) + 8U * static_cast<unsigned>(half);
             // The 8-warp sum of the other warps' +0 accumulators.
             const float f = __fadd_rn(forget[0][2 * half], 0.0F), c = __fadd_rn(gain[0][2 * half], 0.0F);
-            controlled[n] = core::controller_mix(a.raw[n], a.message[n], f, c);
+            controlled[n] = core::controller_mix(a.raw[offset + n], a.message[offset + n], f, c);
         }
     }
     // Publish this block's controller values; the last block of the row to take the ticket runs the final norm.
     __threadfence();
     __syncthreads();
-    auto* const ticket = reinterpret_cast<unsigned*>(state + kControllerTicket);
-    if (threadIdx.x == 0U) last = atomicAdd(ticket, 1U) == gridDim.x - 1U;
+    if (threadIdx.x == 0U) last = atomicAdd(state.ticket + row, 1U) == gridDim.x - 1U;
     __syncthreads();
     if (!last) return;
     __threadfence();
@@ -103,6 +105,6 @@ controller_gate_kernel(const __grid_constant__ core::controller_block::Args a) {
         const unsigned idx = threadIdx.x + plan::kThreads * i;
         float v = __fmul_rn(values[i], inverse);
         v = __fmul_rn(v, bf16_lo(a.scale[idx]));
-        a.output[idx] = __bfloat162float(__float2bfloat16_rn(v));
+        a.output[offset + idx] = __bfloat162float(__float2bfloat16_rn(v));
     }
 }

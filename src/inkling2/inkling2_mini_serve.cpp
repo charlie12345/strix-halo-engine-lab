@@ -306,13 +306,21 @@ public:
                   config.lane_home = &*conversation_;
               }
               return config;
-          }(), [](const serve::GenerationJob& job) {
-              if (job.copy_rows) throw std::invalid_argument("Inkling serving does not support copy_rows");
-              if (job.window_rows) throw std::invalid_argument("Inkling serving does not support window_rows");
-              if (job.prompt.size() < 2 ||
-                  std::ranges::any_of(job.prompt, [](auto id) { return id >= kVocabulary; }))
-                  throw std::invalid_argument("invalid Inkling prompt");
-          }),
+          }(), [&] {
+              serve::CohortSessionHooks hooks;
+              hooks.validate = [](const serve::GenerationJob& job) {
+                  if (job.copy_rows) throw std::invalid_argument("Inkling serving does not support copy_rows");
+                  if (job.window_rows) throw std::invalid_argument("Inkling serving does not support window_rows");
+                  if (job.prompt.size() < 2 ||
+                      std::ranges::any_of(job.prompt, [](auto id) { return id >= kVocabulary; }))
+                      throw std::invalid_argument("invalid Inkling prompt");
+              };
+              if (device_.backend->resident_draft_available())
+                  hooks.prepare = [sampler = selection.sampler_options](const serve::GenerationJob&, serve::CohortRequest& request) {
+                      request.sampler_options = sampler;
+                  };
+              return hooks;
+          }()),
           api_(api_config(selection, opt, std::move(chat)), tokenizer_, queue_, device_.backend->max_positions(),
                device_.backend->supports_final_logits()) {}
 

@@ -216,7 +216,8 @@ private:
 
 std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynamic) {
     const auto budget = 2U * lanes + 4U;
-    ProposalDepthFixture backend(lanes, dynamic_draft_depth_enabled(dynamic) ? budget : 0U);
+    const bool unified = unified_token_budget_enabled();
+    ProposalDepthFixture backend(lanes, unified && dynamic_draft_depth_enabled(dynamic) ? budget : 0U);
     CohortConfig cfg;
     cfg.context_draft = false;
     cfg.burst_admission = true;
@@ -241,7 +242,7 @@ std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynami
     for (const auto& result : results)
         check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U), "dynamic K preserves greedy IDs");
     check(backend.max_groups == lanes, "dynamic K reached " + std::to_string(lanes) + " decoding lanes");
-    check(backend.max_total <= cfg.max_num_batched_tokens, "dynamic K stays within the unified verify budget");
+    check(backend.max_total <= (unified ? budget : backend.rows_per_round()), "dynamic K stays within the active verify budget");
     return backend.proposed;
 }
 
@@ -318,7 +319,7 @@ public:
                                 std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
                                 std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
         check(reserved_, "resident target consumes the active reservation");
-        check(tokens.size() <= budget_, "resident target receives at most the configured token budget");
+        if (budget_ != 0U) check(tokens.size() <= budget_, "resident target receives at most the configured token budget");
         reserved_ = false;
         std::vector<std::uint32_t> device(tokens.begin(), tokens.end());
         std::size_t offset = 0;
@@ -368,6 +369,7 @@ void test_resident_round_inputs() {
           !spec::matches_round_draft({9U, 32U, 4U, 7U, false}, wanted, 3U),
           "resident proposals reject changed leases, changed frontiers and unavailable picks");
 
+    const bool unified = unified_token_budget_enabled();
     struct Mode {
         std::uint32_t lanes;
         bool resident, lookup, observe_lookup;
@@ -375,7 +377,7 @@ void test_resident_round_inputs() {
     for (const auto mode : {Mode{8U, false, false, false}, Mode{8U, true, false, false},
                             Mode{8U, true, true, false}, Mode{8U, true, true, true}, Mode{64U, true, true, true}}) {
         const auto budget = 2U * mode.lanes + 4U;
-        ResidentRoundFixture backend(mode.lanes, budget, mode.resident);
+        ResidentRoundFixture backend(mode.lanes, unified ? budget : 0U, mode.resident);
         CohortConfig cfg;
         cfg.context_draft = mode.lookup;
         cfg.resident_drafts_with_lookup = mode.observe_lookup;
@@ -400,7 +402,8 @@ void test_resident_round_inputs() {
         for (const auto& result : results)
             check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
                   "resident greedy inputs preserve target IDs, including stopped and unavailable offers");
-        check(backend.max_total <= cfg.max_num_batched_tokens, "resident windows fit the scheduler budget");
+        check(backend.max_total <= (unified ? cfg.max_num_batched_tokens : backend.rows_per_round()),
+              "resident windows fit the active verify budget");
         check(backend.max_groups == mode.lanes, "resident fixture reaches the requested live width");
         const bool can_observe_lookup = mode.observe_lookup &&
             strix::envcfg::flag("STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP", true, strix::EnvFlagMatch::exact);

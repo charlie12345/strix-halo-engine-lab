@@ -76,6 +76,7 @@
 // rows() is __host__ __device__. Launch: launch<P>(args, heads, stream, workspace, splits) - grid (row blocks, heads / Group, splits), longest
 // blocks first; workspace_floats(rows, heads, D, splits) FP32 when splits > 1.
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 
 #include <cstdint>
 #include <type_traits>

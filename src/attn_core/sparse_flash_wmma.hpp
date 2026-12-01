@@ -70,6 +70,7 @@
 #include "strix/env_flags.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 
 #include <atomic>
 #include <cstdint>

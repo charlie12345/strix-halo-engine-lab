@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prepared_bf16_attention.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/attn/kv_page_rows.hpp"
 #include "strix/lowprec/contract.hpp"
 

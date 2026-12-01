@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cache_rows.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "dense_flash_prefill.hpp"
 #include "attn_core/paged_prepared_kv.hpp"
 #include "masks.hpp"
@@ -300,7 +301,7 @@ struct PreparedPagedRowPolicy : Base {
         unsigned slot, ring, head, begin, end;
 
         template <bool Contiguous>
-        __device__ U4 piece(unsigned row, unsigned col, bool value) const {
+        __device__ __forceinline__ U4 piece(unsigned row, unsigned col, bool value) const {
             if (row < begin || row >= end) return U4{};
             namespace grouped = attn::kv_grouped_rows;
             const auto* src = [&] {

@@ -7,10 +7,14 @@
 #include <cstdint>
 #include <span>
 
+// The row decode runs inside the attention tile loaders: FI keeps it inline
+// (gfx1151 otherwise outlines read_piece, and a device call pins VGPRs).
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_KV_GROUPED_HD __host__ __device__
+#define STRIX_KV_GROUPED_FI __host__ __device__ __forceinline__
 #else
 #define STRIX_KV_GROUPED_HD
+#define STRIX_KV_GROUPED_FI inline
 #endif
 
 namespace strix::attn::kv_grouped_rows {
@@ -184,7 +188,7 @@ struct Row {
             return reinterpret_cast<float*>(row + outer_offset()) + head;
         return nullptr;
     }
-    STRIX_KV_GROUPED_HD Bits read(const std::uint8_t* row, unsigned head, unsigned col) const {
+    STRIX_KV_GROUPED_FI Bits read(const std::uint8_t* row, unsigned head, unsigned col) const {
         namespace sf = weight::scalar_float;
         const auto* const code = codes(row, head);
         const auto* const scale = scales(row, head);
@@ -213,7 +217,7 @@ struct Row {
     // multiple of 8. They share one scale group in every compressed form, so
     // the codes load as one aligned word and the scale and outer load and
     // decode once. Each value is the product read() forms, in its order.
-    STRIX_KV_GROUPED_HD void read8(const std::uint8_t* row, unsigned head, unsigned col, Bits (&out)[8]) const {
+    STRIX_KV_GROUPED_FI void read8(const std::uint8_t* row, unsigned head, unsigned col, Bits (&out)[8]) const {
         namespace sf = weight::scalar_float;
         const auto* const code = codes(row, head);
         const auto* const scale = scales(row, head);
@@ -251,7 +255,7 @@ struct Row {
 // tile shape. CUDA and HIP supply their shared-memory vector types. Pieces on
 // an 8-column boundary take the one-word path (read8), others read per value.
 template <class Vector, kv::Form F>
-STRIX_KV_GROUPED_HD Vector read_piece(Row<F> layout, const std::uint8_t* row, unsigned head, unsigned col) {
+STRIX_KV_GROUPED_FI Vector read_piece(Row<F> layout, const std::uint8_t* row, unsigned head, unsigned col) {
     if constexpr (F == kv::Form::bf16) {
         return *reinterpret_cast<const Vector*>(layout.codes(row, head) + 2U * col);
     } else {
@@ -269,3 +273,4 @@ STRIX_KV_GROUPED_HD Vector read_piece(Row<F> layout, const std::uint8_t* row, un
 }  // namespace strix::attn::kv_grouped_rows
 
 #undef STRIX_KV_GROUPED_HD
+#undef STRIX_KV_GROUPED_FI

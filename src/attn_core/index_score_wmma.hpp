@@ -28,6 +28,7 @@
 //       c[f][e] = dot(query vector wave * 32 + f * 16 + 2 e + lane / 16, key kt * 128 + kf * 16 + lane % 16)
 //   void tile_end(const Args&, const Ctx&, State&, unsigned kt)
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 
 #include "attn_core/index_score_mode.hpp"
 #include "attn_core/index_score_tile.hpp"

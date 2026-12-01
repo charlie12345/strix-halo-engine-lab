@@ -4,6 +4,7 @@
 // Engines with a fused cache kernel (GLM DSA store: LayerNorm + flag + pooling in one launch) call the same
 // cache_rows::encode / finite in their kernels instead of this launch.
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 
 #include "strix/attn/cache_rows.hpp"
 #include "strix/hip/legacy_launch.hpp"

@@ -375,6 +375,15 @@ many rows, as before. The server's startup line prints `served_route` (`off`
 or `declined` on the existing route; `on` adds `prefill_chunk`, `prefill_tail`
 and `first_id prefill`); the command line prints `strix-prefill-route/v1`.
 
+`STRIX_INK_CO_FORWARD=1` enables the FAST/TURBO qualification arm on a packed
+server with the emits-first prompt route and resident BF16 KV. It is off by
+default pending mixed-workload quality and timing qualification. The server
+uses the admitted prefill chunk as the total token budget, reserves a row for
+each decoding request and fills the remainder with chunks of waiting prompts.
+`co_forward_tokens` in startup output and `/v1/capabilities` gives the admitted
+budget (zero indicates off). `STRIX_SERVE_STEP_TRACE=1` reports prompt rows and
+members sharing the forward. EXACT keeps the existing schedule.
+
 Under memory pressure on CUDA, a GPU that cannot hold the 8192-row workspaces
 of the EXACT default loads with 2048-row chunks instead: the command line
 prints `strix-prefill-chunk 8192 -> 2048 (device memory)` (a shorter prompt

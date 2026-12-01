@@ -140,6 +140,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
+    out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
@@ -348,6 +349,7 @@ private:
         config.infer_filter_temperature = true;
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,
+                                     co_forward = device_.backend->forward_prompt_rows().co_forward_rows,
                                      weights = device_.weights, conversation_bytes = opt.conversation_cache_bytes,
                                      kv = serve::parse_json(opt.kv.json()), paged = opt.kv_paged,
                                      speculation = std::string(mini_served_speculation_name(opt))](serve::Json& value) {
@@ -355,6 +357,7 @@ private:
             value.set("profile", serve::Json(mini_profile_name(tier)));
             value.set("kv", kv);
             value.set("kv_layout", serve::Json(paged ? "paged128" : "linear"));
+            value.set("co_forward_tokens", serve::Json(static_cast<std::uint64_t>(co_forward)));
             if (conversation_bytes != 0U) value.set("conversation_cache_bytes", serve::Json(conversation_bytes));
             // The served route lever, only when requested (absent: the held-back route): what was requested, what this
             // backend admitted, and the qualification of the admitted route (the lever row's receipts, q44 / q45).

@@ -36,6 +36,7 @@ struct MiniServeOptions {
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
     bool served_cli_route = false;
+    bool co_forward_requested = false;
     // Tail capacity of the admitted route (the command line's tail rule).
     unsigned prefill_tail = 0;
     // Physical offer and expected concurrency of the automatic packed service.

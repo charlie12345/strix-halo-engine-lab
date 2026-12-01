@@ -685,6 +685,92 @@ public:
         last_logit_rows_ = project ? 1U : 0U;
         return token;
     }
+    void set_co_forward(bool enabled) {
+        co_forward_enabled_ = enabled && served_cli_route_ && backend_.packed_decode() &&
+            decode_rows_ > 1U && prefill_rows_ > 1U && !eager_kv() && !lowbit_timing_ && !backend_.integer_prefill() &&
+            !backend_.lowbit_applies(MiniAppendKind::decode, 1U) &&
+            !backend_.lowbit_applies(MiniAppendKind::prefill, prefill_rows_);
+    }
+
+    [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
+        if (!co_forward_enabled_) return {};
+        return {.rows = prefill_rows_, .prompt_rows = std::numeric_limits<unsigned>::max(), .co_forward_rows = prefill_rows_,
+                .members = decode_rows_, .decode_windows = false};
+    }
+
+    [[nodiscard]] bool co_forward_prompt_eligible(const serve::CohortPrefillScope& scope) const {
+        return co_forward_enabled_ && (!prompt_integer_rows_ || !prompt_integer_rows_(scope.prompt_rows, scope.positions));
+    }
+
+    // One resident prefill-form layer walk over ragged prompt chunks and certain decode rows.
+    // Each group owns its causal positions, recurrence and KV; only completed prompts and
+    // decode rows take the output head. This arithmetic needs its own quality qualification.
+    void forward_slots_with_prompts(std::span<const serve::CohortPrompt> prompts,
+                                    std::span<const serve::CohortGroup> decode, std::span<const unsigned> tokens,
+                                    std::span<unsigned> prompt_top, std::span<unsigned> top) {
+        if (!co_forward_enabled_ || prompts.empty() || prompts.size() + decode.size() > decode_rows_ ||
+            tokens.size() != decode.size() || top.size() != decode.size() || staged_window_)
+            throw std::invalid_argument("Inkling 2 Mini: invalid co-forward batch");
+        last_logit_rows_ = 0U;
+#if !defined(__HIPCC__)
+        split_score_rows_ = 0U;
+#endif
+        pending_scores_ = {};
+        groups_.clear();
+        pass_ids_.clear();
+        co_forward_picks_.clear();
+        const auto append_member = [&](unsigned slot, std::span<const unsigned> ids, bool score) {
+            auto& state = slots_.at(slot)->state();
+            validate_inputs(state, ids, {});
+            groups_.push_back({&state, {state.committed(), static_cast<unsigned>(ids.size())}});
+            pass_ids_.insert(pass_ids_.end(), ids.begin(), ids.end());
+            if (score) co_forward_picks_.push_back(pass_ids_.size() - 1U);
+            if (slot == 0U && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
+        };
+        for (const auto& member : prompts) {
+            if (member.first) reset_slot(member.lane);
+            append_member(member.lane, member.tokens, member.final);
+        }
+        if (co_forward_picks_.size() != prompt_top.size())
+            throw std::invalid_argument("Inkling 2 Mini: invalid co-forward prompt picks");
+        for (std::size_t i = 0; i < decode.size(); ++i)
+            append_member(decode[i].lane, tokens.subspan(i, 1U), true);
+        if (pass_ids_.size() > prefill_rows_)
+            throw std::invalid_argument("Inkling 2 Mini: co-forward exceeds the prefill tile");
+        const auto rows = static_cast<unsigned>(pass_ids_.size());
+        const auto scored = static_cast<unsigned>(co_forward_picks_.size());
+        const auto embeddings = embeddings_.span().first(std::size_t{rows} * kHiddenWidth);
+        const auto hidden = hidden_.span().first(embeddings.size());
+        const auto scores = logits_.span().first(std::size_t{scored} * kLogitPitch);
+        // Request-scoped integer prefill switches may have been left on by a standalone prompt.
+        set_moe_w4a4(moe_core::grouped_w4a4::Activations::bf16);
+        static_cast<void>(set_dense_a4w4(0U));
+        backend_.set_step_token(std::nullopt);
+        MiniResidentForward forward(backend_, workspace());
+        forward.append_batch(groups_, rows, embeddings, hidden, [&] {
+            embed(pass_ids_, embeddings, rows, MiniAppendKind::prefill);
+        }, [&](MiniConstRows result) {
+            if (scored == 0U) return;
+#if defined(__HIPCC__)
+            // Every embedding row has been consumed. Reuse its arena for the compact head input.
+            for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
+                mini_gpu::copy(embeddings_.data() + i * kHiddenWidth,
+                               result.data() + co_forward_picks_[i] * kHiddenWidth,
+                               std::size_t{kHiddenWidth} * sizeof(float), mini_gpu::device_to_device, stream_.get());
+            project_head_rows(embeddings_.data(), scored, scores);
+#else
+            for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
+                project_head(result.data() + co_forward_picks_[i] * kHiddenWidth,
+                             scores.subspan(i * kLogitPitch, kOutputVocabulary), true);
+#endif
+            greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
+        }, [&] {
+            for (std::size_t i = 0; i < prompt_top.size(); ++i) prompt_top[i] = checked_token(greedy_, i);
+            for (std::size_t i = 0; i < top.size(); ++i) top[i] = checked_token(greedy_, prompt_top.size() + i);
+        });
+        last_logit_rows_ = scored;
+    }
+
     // Grouped emits-first prefill (serve::FixedKvCohort::prefill_group, serve::plan_prefill_group): whole waiting prompts
     // run their layers as ONE work, so every dense matrix and routed expert is read once for all members' rows.
     //  - A member is exactly one solo call chunk (rows <= the call chunk, no tail rule splits it) and has more than
@@ -2565,6 +2651,8 @@ private:
     std::vector<MiniResidentAppendGroup> groups_;
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
+    bool co_forward_enabled_ = false;
+    std::vector<std::size_t> co_forward_picks_;
     std::optional<mini_gpu::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     std::optional<bool> group_refuse_draft_taps_;  // resolved at HIP server load
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)

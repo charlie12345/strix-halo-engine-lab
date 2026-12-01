@@ -575,6 +575,37 @@ static_assert(profile::valid_variants(kMiniVariants, kMiniLevers));
 inline constexpr profile::Engine kMiniProfile{
     "inkling2-mini", "", kMiniLevers, false, "inkling2-mini-turbo-v1", {}, kMiniVariants, kMiniLadder,
 };
+// The mixed forward changes the arithmetic shared by resident prefill and decode. Its serving
+// row is independent of the text weight profile and needs a mixed-workload receipt.
+inline constexpr std::string_view kMiniCoForward = "serve.chunked-prefill";
+inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
+    {.name = kMiniCoForward, .env = "STRIX_INK_CO_FORWARD", .option = "",
+     .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "requires Gate v2 and timing for the served mixed prompt/decode workload",
+     .identity = {{{"0", "alternating@1"}, {"1", "chunked-prefill@1"}}}},
+}};
+inline constexpr profile::Engine kMiniCoForwardProfile{
+    "inkling2-mini-serve", "", kMiniCoForwardLevers, false, "inkling2-mini-serve-turbo-v1",
+};
+
+inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
+                                      const profile::Regime& regime = {}) {
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    profile::Inputs inputs;
+    inputs.profile = tier;
+    inputs.regime = regime;
+    // This subprofile owns scheduler admission only. The caller has already resolved weights.
+    inputs.env = [&env](const char* key) -> const char* {
+        return std::string_view(key) == kMiniCoForwardLevers.front().env ? profile::environment(env, key) : nullptr;
+    };
+    const auto resolved = profile::resolve(kMiniCoForwardProfile, inputs);
+    const auto* entry = resolved.find(kMiniCoForward);
+    if (!entry || entry->value == "0") return false;
+    if (entry->value != "1") throw std::invalid_argument("STRIX_INK_CO_FORWARD must be 0 or 1");
+    return true;
+}
+
 // An explicit SP3 qualification has its own set of sealed controls. The normal
 // profile keeps the control set of its existing FAST/TURBO receipts.
 inline constexpr profile::Lever kMiniExpertsSp3Lever{.name = kMiniExpertsSp3, .env = "STRIX_MOE_EXPERTS_SP3", .option = "",

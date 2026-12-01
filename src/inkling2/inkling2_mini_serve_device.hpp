@@ -319,6 +319,10 @@ inline MiniServeCohort make_mini_device_cohort(
                            (kServeHip && mini_dense_a4w4(selected) != 0U);
                 });
             }
+            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
+                {profile::Phase::prefill, opt.context, lanes, scope.device_class});
+            decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U &&
+                                    opt.prefill_rows_decoding == 0U && opt.prefill_gap_ms.value_or(0.0) == 0.0);
             // A forward's row budget holds a lone lane's whole window even under --slots 1 (the verify width is not the
             // slot count): the window is its own forward, the one-row lanes stay within the decoder's rows.
             const auto forward_rows = std::max<unsigned>(rows, windows ? decoder->max_slot_window() : 1U);
@@ -399,6 +403,8 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_cohort " << (!kServeHip && std::min(rows, lanes) > exec::kStepMaxRows ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
               << " prefill_chunk " << chunk_rows
+              << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")
+              << " co_forward_tokens " << cohort->forward_prompt_rows().co_forward_rows
               << " moe_decode " << mini_decode_form_name(packed_decode)
               << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
                                     std::min(rows, lanes) >= wide_grouped_moe.min_rows

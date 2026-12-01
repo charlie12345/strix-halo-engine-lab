@@ -120,7 +120,8 @@ double verify_cost(std::uint32_t rows) { return 2.0 + 0.25 * static_cast<double>
 class SpecBackend final : public CohortBackend {
 public:
     SpecBackend(std::uint32_t lanes, bool chain_on, bool hybrid)
-        : ready(lanes, true), chain_starts(lanes, 0), released(lanes, 0), drafts(lanes, 0), lanes_(lanes), ctx_(lanes), chains_(lanes),
+        : ready(lanes, true), chain_starts(lanes, 0), released(lanes, 0), drafts(lanes, 0),
+          lanes_(lanes), ctx_(lanes), offers_(lanes), chains_(lanes),
           arm_chains_(lanes), chain_on_(chain_on), tuning_{&clock, hybrid} {}
     std::uint32_t lanes() const override { return lanes_; }
     std::uint32_t rows_per_forward() const override { return physical_rows; }
@@ -137,6 +138,29 @@ public:
     void draft_chains(std::span<const CohortChainDraft> jobs) override {
         batch_sizes.push_back(jobs.size());
         CohortBackend::draft_chains(jobs);
+    }
+    bool device_drafts() const override { return native_drafts; }
+    void propose_round(std::span<const CohortProposal> lanes) override {
+        std::vector<std::uint32_t> lane_ids;
+        for (const auto& lane : lanes) {
+            lane_ids.push_back(lane.lane);
+            auto context = ctx_.at(lane.lane);
+            context.push_back(lane.pending);
+            auto& offered = offers_[lane.lane];
+            offered.clear();
+            for (std::uint32_t i = 0; i < lane.room; ++i) {
+                offered.push_back(next_id(context));
+                context.push_back(offered.back());
+            }
+        }
+        native_rounds.push_back(std::move(lane_ids));
+    }
+    void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& ids,
+                 std::vector<double>& confidence) override {
+        const auto offered = std::span(offers_.at(lane));
+        const auto rows = std::min<std::size_t>(room, offered.size());
+        ids.assign(offered.begin(), offered.begin() + static_cast<std::ptrdiff_t>(rows));
+        confidence.assign(rows, 1.0);
     }
     std::uint32_t max_positions() const override { return 4096; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -242,6 +266,8 @@ public:
 
     std::uint32_t physical_rows = 16, mixed_rows = 0;
     std::uint32_t split_rows = 0U;
+    bool native_drafts = false;
+    std::vector<std::vector<std::uint32_t>> native_rounds;
     std::vector<std::size_t> batch_sizes;
     std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
     bool fail_next_verify = false;
@@ -256,7 +282,7 @@ public:
 
 private:
     std::uint32_t lanes_;
-    std::vector<std::vector<std::uint32_t>> ctx_;
+    std::vector<std::vector<std::uint32_t>> ctx_, offers_;
     std::vector<std::unique_ptr<FakeChain>> chains_;
     std::vector<std::array<std::unique_ptr<FakeChain>, 2>> arm_chains_;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
@@ -772,6 +798,26 @@ void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split =
     }
 }
 
+void test_native_tail() {
+    SpecBackend engine(2U, false, false);
+    engine.native_drafts = true;
+    engine.ready[1] = false;  // slot 1 can propose in a native round only
+    engine.mixed_rows = 8U;
+    CohortDecoder decoder(engine, batch_config(4U));
+    const auto a = request(1U, {3U, 1U}, 3U);
+    const auto b = request(2U, {7U, 5U}, 26U);
+    decoder.submit(a);
+    decoder.submit(b);
+    decoder.run();
+    const auto result = decoder.take_finished();
+    check(result.size() == 2U, "native tail completes both requests");
+    for (const auto& done : result)
+        check(done.error.empty() && done.ids == solo(done.id == a.id ? a : b), "native tail matches serial IDs");
+    check(std::ranges::any_of(engine.native_rounds, [](const auto& lanes) {
+        return lanes.size() == 1U && lanes.front() == 1U;
+    }), "the surviving nonzero slot continues using its native drafter");
+}
+
 void test_ragged_tap_batches() {
     const std::array ranges{spec::LaneTapRange{11U, 15U}, spec::LaneTapRange{2U, 2U},
                             spec::LaneTapRange{27U, 36U}, spec::LaneTapRange{101U, 102U}};
@@ -838,6 +884,7 @@ int main() {
     test_joint_round(5U);
     test_joint_round(8U, 64U, true);
     test_ragged_tap_batches();
+    test_native_tail();
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

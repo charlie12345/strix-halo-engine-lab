@@ -1301,7 +1301,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     const auto& lane_speculation = config_.lane_speculation;
     bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
-    const bool batch_policy = lane_speculation.enabled && lane_speculation.batch_verify && live_lanes > 1U;
+    // A surviving lane may still have a native round drafter after the
+    // other requests drain, even when it has no solo drafter binding.
+    const bool batch_policy = lane_speculation.enabled && lane_speculation.batch_verify &&
+        (live_lanes > 1U || (plan.decode_lanes.size() == 1U && backend_.device_drafts() &&
+                             !backend_.lane_speculation_ready(plan.decode_lanes.front())));
     const auto joint_rows = batch_policy
         ? std::min(backend_.rows_per_round(), backend_.max_round_verify_rows()) : 0U;
     const bool batch_available = !any_ride && !plan.decode_lanes.empty() &&

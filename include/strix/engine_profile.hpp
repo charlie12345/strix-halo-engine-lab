@@ -1376,10 +1376,13 @@ struct LadderArms {
         out.append(levers[i]).append("=").append(value).append("{").append(identity).append("}");
         return true;
     }
+    // True when lever i at `value` is a dormant additive row left out of ladder keys.
+    [[nodiscard]] bool omitted(std::size_t i, std::string_view value) const noexcept {
+        return i < omitted_builtins.size() && !omitted_builtins[i].empty() && omitted_builtins[i] == value;
+    }
     [[nodiscard]] bool spell_state(std::string& out, std::size_t i, std::string_view value, bool& first,
                                    bool omit_builtin = true) const {
-        if (omit_builtin && i < omitted_builtins.size() && !omitted_builtins[i].empty() && omitted_builtins[i] == value)
-            return true;
+        if (omit_builtin && omitted(i, value)) return true;
         if (!first) out.append(",");
         first = false;
         return spell(out, i, value);

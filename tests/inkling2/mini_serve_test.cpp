@@ -1385,13 +1385,13 @@ void profile_parity() {
     std::cout << "inkling2-mini-profile-parity: ok\n";
 }
 
-// The native column the registry preset forwards for a served --profile on `backend` (models/inkling2-mini.toml
-// [presets.*]): TURBO forwards the engine's TURBO column on HIP and the FAST levers elsewhere.
+// The native column the registry preset forwards for a served --profile (models/inkling2-mini.toml [presets.*]):
+// TURBO forwards the engine's TURBO column on every backend.
 strix::profile::Name served_native_tier(std::string_view tier_name, std::string_view backend) {
+    static_cast<void>(backend);
     namespace presets = strix::model_data::inkling2_mini::presets;
     return strix::profile::parse(tier_name == "exact" ? presets::exact::levers
                                  : tier_name == "fast" ? presets::fast::levers
-                                 : backend == "hip"    ? presets::turbo::hip::levers
                                                        : presets::turbo::levers);
 }
 

@@ -180,7 +180,7 @@ void test_row() {
 
 void test_prompt_fp8_resolution() {
     using A = strix::moe_core::grouped_w4a4::Activations;
-    const auto& lever = mini::kMiniLevers.back();
+    const auto& lever = *std::ranges::find(mini::kMiniLevers, mini::kMiniPromptFp8, &profile::Lever::name);
     require(lever.name == mini::kMiniPromptFp8 && lever.builtin == "0" &&
                 std::ranges::none_of(lever.ready, [](bool ready) { return ready; }),
             "FP8 prompt candidate defaults off until a gate and receipt qualify it");

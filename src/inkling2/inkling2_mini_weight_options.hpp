@@ -20,8 +20,10 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <optional>
 #include <ostream>
@@ -789,6 +791,23 @@ inline bool mini_residual_bank_batch_switch() {
     return strix::env_flag_default_on("STRIX_RESIDUAL_BANK_BATCH");
 }
 
+// A Resolution keeps a pointer to the Engine it resolved against, so the SP3 variant of `engine` (its table plus the
+// SP3 qualification row) must outlive the call: one stable object per distinct engine, never a local copy.
+inline const profile::Engine& mini_sp3_engine(const profile::Engine& engine) {
+    static std::mutex lock;
+    static std::deque<profile::Engine> pool;
+    const std::lock_guard guard(lock);
+    for (const auto& known : pool)
+        if (known.tag == engine.tag && known.allow_env == engine.allow_env && known.quality_rows == engine.quality_rows &&
+            known.turbo_version == engine.turbo_version && known.variants.data() == engine.variants.data() &&
+            known.variants.size() == engine.variants.size() && known.ladder.data() == engine.ladder.data() &&
+            known.ladder.size() == engine.ladder.size())
+            return known;
+    auto& added = pool.emplace_back(engine);
+    added.table = kMiniSp3Levers;
+    return added;
+}
+
 inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& options, profile::Inputs inputs,
                                                        const profile::Engine& engine = kMiniProfile) {
     if (options.qualify && weight::is_strixpack_storage(options.qualify->target)) {
@@ -800,9 +819,7 @@ inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& 
     const auto* cli = profile::last_setting(inputs.cli, kMiniExpertsSp3);
     const char* env = profile::environment(inputs.env, kMiniExpertsSp3Lever.env);
     const bool sp3 = cli ? *cli != "0" : env && std::string_view(env) != "0";
-    auto selected = engine;
-    if (sp3) selected.table = kMiniSp3Levers;
-    auto resolved = profile::resolve(selected, inputs);
+    auto resolved = profile::resolve(sp3 ? mini_sp3_engine(engine) : engine, inputs);
     for (auto& entry : resolved.entries) {
         if (entry.lever && entry.lever->name == kMiniCudaSp4 && entry.value != "0" &&
             mini_lowbit_head_explicit(entry)) {

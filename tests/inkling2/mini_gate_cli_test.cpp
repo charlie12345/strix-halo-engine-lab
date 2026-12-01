@@ -431,14 +431,14 @@ void test_options() {
     expect_invalid([] { (void)parse({"1", "--profile", "fast", "--controller-planes", "2"}); });
     require(parse({"1", "--profile", "fast", "--qualify-q8"}).weights.qualify_q8, "expected Q8 qualification arm");
     require(parse({"1", "--profile", "fast", "--no-weight-q8"}).weights.disable_q8, "expected Q8 off switch");
-    expect_invalid([] { (void)parse({"1", "--qualify-q8"}); });
+    require(parse({"1", "--qualify-q8"}).weights.qualify_q8, "the FAST default nests the Q8 qualification arm");
     require(parse({"1", "--profile", "turbo", "--qualify-q8"}).weights.qualify_q8, "TURBO nests the Q8 qualification arm");
     expect_invalid([] { (void)parse({"1", "--profile", "exact", "--qualify-q8"}); });
     expect_invalid([] { (void)parse({"1", "--profile", "fast", "--no-weight-q8", "--qualify-q8"}); });
     expect_invalid([] { (void)parse({"--tokenize", "input.txt", "--profile", "fast", "--qualify-q8"}); });
     require(parse({"1", "--profile", "turbo", "--qualify-weights", "weights.attention_head.q4_g64@1"}).weights.qualify ==
                 &strix::weight::kAttentionHeadQ4Policy, "expected low-bit TURBO qualification arm");
-    expect_invalid([] { (void)parse({"1", "--qualify-weights", "weights.attention_head.q4_g64@1"}); });
+    expect_invalid([] { (void)parse({"1", "--profile", "exact", "--qualify-weights", "weights.attention_head.q4_g64@1"}); });
     expect_invalid([] { (void)parse({"1", "--profile", "fast", "--qualify-weights", "weights.unknown@1"}); });
     require(parse({"1", "2", "3", "--verify-rows", "2", "--logits", "probe.bin"}).forced_verify_rows == 2U,
             "CUDA forced verify must use the native CLI parser");

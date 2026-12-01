@@ -61,7 +61,8 @@ public:
         const MiniTextWeights& weights, weight::RoleStorage storage = {}, weight::RowPitchRule rule = {},
         bool narrow_experts = false, const weight::LowbitPack* pack = nullptr, bool keep_bf16 = false,
         weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
-        bool sp3_experts = false, unsigned cold_layers = 0U);
+        bool sp3_experts = false, unsigned cold_layers = 0U,
+        std::span<const std::string> replaced = {});
     [[nodiscard]] unsigned prepacked() const noexcept { return prepacked_; }
     [[nodiscard]] const weight::ResidentSlicePlan& slices() const { return slices_; }
     [[nodiscard]] std::size_t bytes() const { return slices_.bytes(); }

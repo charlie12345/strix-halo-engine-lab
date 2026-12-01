@@ -58,13 +58,16 @@ public:
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
                      MiniIntegerSelection integer = {}, profile::Name tier = profile::Name::standard,
                      unsigned dense_a4w4 = 0U, kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U,
-                     bool sp3_experts = false, bool route_prune = false, bool kv_paged = false)
+                     bool sp3_experts = false, bool route_prune = false, bool kv_paged = false,
+                     MiniTensorWeights tensor_formats = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
-                   kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged),
+                   kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
+        if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
+            throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune, dense_a4w4);
@@ -102,7 +105,7 @@ public:
         const char* row_route = strix::envcfg::text("STRIX_INKLING_PLAIN_ROW_ROUTE");
         if (row_route && std::string_view(row_route) == "resident") plain_program = false;
         // The fold the backend runs (levers), not the request: CUDA declines the default-on fold, so the program stays.
-        if (plain_program && !integer.active() && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
+        if (plain_program && !tensor_formats.target() && !integer.active() && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
             plain_.emplace(decoder_, true, mini_latency_forms(kMiniDefaultForms));
             // The decode split's band row was timed without speculation. With a drafter the split moves the trajectory
             // and the drafter's acceptance with it and measured no gain (ink_rtx s4, block drafter, 5 prompts: geometric
@@ -334,11 +337,15 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     MiniDecoderLevers levers;
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
+        const auto tensor_formats = mini_tensor_weights(options.weights.tier, kMiniHipSchedule, device, extent);
+        if (tensor_formats.attention() && (mini_integer_selection(options.tier).active() ||
+                                           mini_dense_a4w4(options.tier) != 0U))
+            throw std::invalid_argument("choose one attention projection format");
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
             options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
-            options.kv_host_tail_rows, mini_experts_sp3(options.tier), 0U, 0U, options.kv_paged);
+            options.kv_host_tail_rows, mini_experts_sp3(options.tier), 0U, 0U, options.kv_paged, tensor_formats);
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
@@ -628,7 +635,19 @@ int main(int argc, char** argv) {
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
-        const auto route = cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active());
+        const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
+        const bool may_bind_target = tensor_formats.target() ||
+            ((options.tier.profile == profile::Name::fast || options.tier.profile == profile::Name::turbo) &&
+             std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
+                 return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention) &&
+                        band.device == early.scope.device_class;
+             }));
+        if (may_bind_target && (program_options.requested || program_options.latency_forms_set ||
+                               !program_options.epilogue_fusion))
+            throw std::invalid_argument("tensor weight measurements require the CUDA resident route");
+        const auto route = may_bind_target
+            ? cli::CudaStepRoute{false, options.generation.speculation, {}, false}
+            : cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active());
         const bool step_program = route.program;
         plain_program = route.plain_program;
         options.generation.speculation = route.speculation;
@@ -750,7 +769,8 @@ int main(int argc, char** argv) {
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
                     integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
-                    options.kv_host_tail_rows, sp3, route_prune, options.kv_paged);
+                    options.kv_host_tail_rows, sp3, route_prune, options.kv_paged,
+                    mini_tensor_weights(options.weights.tier, cli::kMiniHipSchedule, loaded->scope.device_class, extent));
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

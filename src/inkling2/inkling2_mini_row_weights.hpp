@@ -1,59 +1,137 @@
 #pragma once
 
+#include "core/lowprec_resident_projection.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_checkpoint.hpp"
-#include "strix/lowprec/row_weight.hpp"
+#include "inkling2_mini_resident_weights.hpp"
+#include "inkling2_mini_weight_options.hpp"
 
 #include <array>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
-#include <string>
-#include <vector>
+#include <iostream>
 
 namespace strix::inkling2 {
 
-struct MiniRowWeightTensor {
-    std::string name;
-    lowprec::Operand operand;
-    std::size_t rows;
-    std::size_t columns;
-};
+namespace tensor_projection = lowprec::resident_projection;
 
-// Target manifest. Relative projections, taps, sink, the output gate, and
-// the target embedding keep their source image. Both visits use one image
-// for each physical attention layer.
-inline std::vector<MiniRowWeightTensor> mini_row_weight_tensors(bool head, bool attention) {
-    std::vector<MiniRowWeightTensor> result;
-    if (head)
-        result.push_back({"unembed.weight", lowprec::int8_row_weight, kOutputVocabulary, kHiddenWidth});
-    if (!attention) return result;
-    constexpr std::array roles{MiniAttentionProjection::query, MiniAttentionProjection::key,
-        MiniAttentionProjection::value, MiniAttentionProjection::output};
-    for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
+// The model's qkvr is stored as six separate tensors. Both logical visits
+// share each physical layer's image.
+[[nodiscard]] inline lowprec::TensorWeight mini_projection_format(MiniTensorWeights formats,
+    MiniAttentionProjection role) {
+    using Role = MiniAttentionProjection;
+    if (role == Role::query || role == Role::key || role == Role::value || role == Role::relative ||
+        role == Role::sink || role == Role::output_gate) return formats.qkvr;
+    return role == Role::output ? formats.wo : lowprec::TensorWeight::bf16;
+}
+
+[[nodiscard]] inline std::vector<std::string> mini_replaced_tensor_weights(MiniTensorWeights formats) {
+    std::vector<std::string> names;
+    if (formats.head != lowprec::TensorWeight::bf16) names.emplace_back("unembed.weight");
+    if (!formats.attention()) return names;
+    for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
         const auto prefix = "layers." + std::to_string(layer) + ".";
-        for (const auto role : roles) {
-            const auto spec = mini_attention_projection_spec(role);
-            result.push_back({prefix + std::string(spec.tensor_suffix), lowprec::e4m3_row_weight,
-                              spec.output_width, spec.input_width});
+        for (unsigned i = 0U; i < attn_core::ResidentPreparedGqaWeights::role_count; ++i) {
+            const auto role = static_cast<MiniAttentionProjection>(i);
+            if (mini_projection_format(formats, role) != lowprec::TensorWeight::bf16)
+                names.push_back(prefix + std::string(mini_attention_projection_spec(role).tensor_suffix));
         }
     }
-    return result;
+    return names;
 }
 
-// Returns the live source row prefix for the head and the complete source
-// matrix for attention. The owner publishes the new view only after staging
-// succeeds and accounts for both images while the reference remains live.
-inline weight::Status mini_row_weight_source(const MiniTextWeights& checkpoint, const MiniRowWeightTensor& tensor,
-                                              weight::Slice& source) {
-    const auto* raw = checkpoint.find(std::string(kMiniTextTensorPrefix) + tensor.name);
-    if (!raw || raw->wire_dtype != "BF16" || raw->shape.rank != 2U ||
-        raw->shape.dims[0] < tensor.rows || raw->shape.dims[1] != tensor.columns)
-        return {weight::Error::unsupported_shape, "invalid target row-weight source"};
-    const auto storage = lowprec::row_weight_storage(tensor.operand, tensor.rows, tensor.columns);
-    if (storage.bytes() == 0U || storage.codes > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t))
-        return {weight::Error::unsupported_shape, "target row-weight source extent overflow"};
-    return weight::subslice(raw->payload, {0U, storage.codes * sizeof(std::uint16_t)}, source);
-}
+class MiniTargetTensorWeights {
+    using Image = tensor_projection::Image;
+
+public:
+    using Layer = std::array<std::unique_ptr<Image>, attn_core::ResidentPreparedGqaWeights::role_count>;
+
+    MiniTargetTensorWeights(const std::string& checkpoint, MiniTensorWeights formats,
+        unsigned max_rows, tensor_projection::gpu::Stream stream) {
+        MiniTextWeights source;
+        if (const auto status = source.open(checkpoint); !status) throw std::runtime_error(status.detail);
+        const auto device = tensor_projection::Device::current();
+        tensor_projection::WorkspaceShape scratch;
+        std::size_t packed_bytes = 0U, source_bytes = 0U;
+        const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k) {
+            const auto* tensor = source.find(std::string(kMiniTextTensorPrefix) + std::string(name));
+            if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
+                tensor->shape.dims[1] != k || tensor->shape.dims[0] < n)
+                throw std::invalid_argument("invalid BF16 source for tensor format " + std::string(name));
+            weight::Slice rows;
+            if (const auto status = weight::subslice(tensor->payload, {0U, std::uint64_t{n} * k * sizeof(std::uint16_t)},
+                                                     rows); !status)
+                throw std::runtime_error(status.detail);
+            auto image = Image::load(format, device, rows, n, k, stream);
+            image->include_workspace(scratch, max_rows);
+            packed_bytes += image->bytes();
+            source_bytes += tensor->payload.range.bytes;
+            return image;
+        };
+        if (formats.head != lowprec::TensorWeight::bf16)
+            head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth);
+        if (formats.attention()) {
+            for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
+                const auto prefix = "layers." + std::to_string(layer) + ".";
+                auto& bindings = layers[layer];
+                for (std::size_t i = 0U; i < bindings.size(); ++i) {
+                    const auto role = static_cast<MiniAttentionProjection>(i);
+                    const auto format = mini_projection_format(formats, role);
+                    if (format == lowprec::TensorWeight::bf16) continue;
+                    const auto spec = mini_attention_projection_spec(role);
+                    bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
+                                       spec.output_width, spec.input_width);
+                }
+            }
+        }
+        workspace = std::make_unique<tensor_projection::Workspace>(scratch);
+        std::cerr << "strix-tensor-formats/v1 head " << tensor_projection::storage_id(formats.head).name
+                  << " qkvr " << tensor_projection::storage_id(formats.qkvr).name
+                  << " wo " << tensor_projection::storage_id(formats.wo).name << " packed_bytes " << packed_bytes
+                  << " source_bytes " << source_bytes
+                  << " workspace_bytes " << scratch.activations * sizeof(std::uint16_t) + scratch.partials * sizeof(float)
+                  << '\n';
+    }
+
+    [[nodiscard]] static const Image* find(const Layer& layer, const weight::ResidentMatrixView& view) {
+        for (const auto& member : layer)
+            if (member && member->matrix().bytes.data() == view.bytes.data()) return member.get();
+        return nullptr;
+    }
+
+    [[nodiscard]] attn_core::ResidentPreparedGqaWeights attention(
+        const MiniResidentWeights& weights, LayerVisit visit, const float* lag) const {
+        attn_core::ResidentPreparedGqaWeights bound{};
+        const auto prefix = "layers." + std::to_string(visit.physical_layer) + ".";
+        const bool full = is_full_attention(visit.physical_layer);
+        for (std::size_t i = 0U; i < bound.matrix.size(); ++i) {
+            const auto role = static_cast<MiniAttentionProjection>(i);
+            if (!full && (role == MiniAttentionProjection::key_taps || role == MiniAttentionProjection::value_taps))
+                continue;
+            const auto& image = layers[visit.physical_layer][i];
+            if (image) {
+                bound.matrix[i] = image->matrix();
+                continue;
+            }
+            const auto name = prefix + std::string(mini_attention_projection_spec(role).tensor_suffix);
+            if (role == MiniAttentionProjection::output) {
+                const auto view = weights.bf16_rows(name);
+                const auto bytes = static_cast<std::size_t>(view.rows * view.row_bytes);
+                bound.matrix[i] = weight::ResidentMatrixView{
+                    {reinterpret_cast<const std::uint8_t*>(view.data), bytes}, weight::kBf16WeightStorage,
+                    view.rows, view.columns, view.row_bytes};
+            } else {
+                bound.matrix[i] = weights.bf16(name).data();
+            }
+        }
+        bound.query_gain = weights.bf16(prefix + "attn.q_l2_clip.scale").data();
+        bound.relative_gain = weights.bf16(prefix + "attn.rel_l2_clip.scale").data();
+        bound.key_convolution = lag;
+        bound.value_convolution = lag + kKvWidth * kConvTaps;
+        return bound;
+    }
+
+    std::array<Layer, kPhysicalLayers> layers;
+    std::unique_ptr<Image> head;
+    std::unique_ptr<tensor_projection::Workspace> workspace;
+};
 
 } // namespace strix::inkling2

@@ -77,7 +77,8 @@ struct MiniPinnedLogitsDeleter {
 [[nodiscard]] inline MiniResidentWeights upload_mini_resident_weights(const MiniResidentWeightPlan& plan,
                                                                       std::span<std::uint8_t> storage,
                                                                       [[maybe_unused]] mini_gpu::Stream stream,
-                                                                      std::span<const std::uint8_t> cold = {}) {
+                                                                      std::span<const std::uint8_t> cold = {},
+                                                                      [[maybe_unused]] bool packed_attention = false) {
 #if defined(__HIPCC__)
     core::HipWeightUploader uploader;
 #else
@@ -88,7 +89,7 @@ struct MiniPinnedLogitsDeleter {
     loader.load_resident(plan.slices(), storage);
 #if !defined(__HIPCC__)
     core::Bf16StagedScan scan;
-    weights.certify_attention(scan, [&](std::span<const std::uint16_t> staged, std::span<std::uint16_t> host) {
+    if (!packed_attention) weights.certify_attention(scan, [&](std::span<const std::uint16_t> staged, std::span<std::uint16_t> host) {
         mini_gpu::copy(host.data(), staged.data(), staged.size_bytes(), mini_gpu::device_to_host, stream);
         mini_gpu::synchronize(stream);
     });
@@ -145,7 +146,8 @@ public:
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
                         bool wide_verify = false, bool explicit_packed_cohort = false,
                         kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false,
-                        unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U, bool paged_kv = false)
+                        unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U, bool paged_kv = false,
+                        MiniTensorWeights tensor_formats = {})
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -159,7 +161,7 @@ public:
                               decode_rows_, mixed_verify_rows_})),
           layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows, paged_kv),
                   kv_host_tail_rows, paged_kv ? kHeadWidth : 0U),
-          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers)),
+          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers, tensor_formats)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
           cold_storage_(weight_plan_.cold_bytes()),
           activations_(mini_resident_activation_elements(max_rows_)),
@@ -172,7 +174,10 @@ public:
 #if !defined(__HIPCC__)
           token_ids_(max_rows_),
 #endif
-          weights_(upload_weights(controller_one_plane, lowbit)),
+          weights_(upload_weights(controller_one_plane, lowbit, tensor_formats.attention())),
+          tensor_formats_(tensor_formats),
+          tensor_weights_(tensor_formats.target() ? std::make_unique<MiniTargetTensorWeights>(
+              checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows, stream_.get()) : nullptr),
           backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && !eager_kv() && cold_layers == 0U,
                    admits_served_route(served_route) || explicit_packed_cohort, lowbit.arithmetic, verify_limit_,
                    cold_layers ? std::function<void(unsigned)>{[this](unsigned layer) { load_cold_experts(layer); }}
@@ -181,10 +186,12 @@ public:
           explicit_packed_cohort_(explicit_packed_cohort),
           calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only),
           greedy_(std::max(decode_rows_, mixed_verify_rows_), kOutputVocabulary) {
+        if (tensor_formats.attention()) backend_.bind_tensor_weights(*tensor_weights_);
 #if defined(__HIPCC__)
         // EXACT screened greedy head (core/hip_screened_head.hpp) over the BF16 head: same token and status as the
         // full head. A compact head keeps its own full head.
-        if ((!weights_.compact_head_bound() || weights_.bf16_bound()) && core::hip_screened_head::enabled())
+        if (!has_tensor_head() && (!weights_.compact_head_bound() || weights_.bf16_bound()) &&
+            core::hip_screened_head::enabled())
             emplace_screen(1U);
         head_ = {screen_.has_value(), MiniHeadReason::hip_binding};
 #endif
@@ -240,7 +247,7 @@ public:
         backend_.invalidate_width_graphs();
         screened_graph_ = false;
         screen_.reset();
-        head_ = mini_select_head(selected, [&] { return build_screen(); });
+        head_ = mini_select_head(selected && !has_tensor_head(), [&] { return build_screen(); });
 #endif
         std::cerr << "inkling2 head " << mini_head_field(head_);
         if (head_.screened && screen_) std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
@@ -983,9 +990,10 @@ public:
                     return;
                 }
 #endif
-                for (unsigned row = 0; row < rows; ++row)
-                    project_head(output.data() + std::size_t{row} * kHiddenWidth,
-                                 logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
+                if (!project_tensor_head(output.data(), rows, logits, static_cast<unsigned>(kLogitPitch), true))
+                    for (unsigned row = 0; row < rows; ++row)
+                        project_head(output.data() + std::size_t{row} * kHiddenWidth,
+                                     logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
                 greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
             }, [&] {
                 for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
@@ -1806,7 +1814,12 @@ private:
 
     [[nodiscard]] static MiniResidentWeightPlan read_plan(const std::string& path, weight::RoleStorage storage,
                                                           const MiniLowBitRows& lowbit, bool narrow_experts,
-                                                          bool sp3_experts, unsigned cold_layers) {
+                                                          bool sp3_experts, unsigned cold_layers,
+                                                          MiniTensorWeights tensor_formats) {
+        if ((tensor_formats.attention() && (storage.attention != weight::kBf16WeightStorage ||
+                                            storage.gate != weight::kBf16WeightStorage)) ||
+            (tensor_formats.head != lowprec::TensorWeight::bf16 && storage.head != weight::kBf16WeightStorage))
+            throw std::invalid_argument("tensor formats require BF16 source storage for the selected roles");
 #if !defined(__HIPCC__)
         if (sp3_experts) throw std::invalid_argument("Inkling 2 Mini: SP3 expert decode requires HIP");
 #endif
@@ -1816,7 +1829,8 @@ private:
         const auto* pack = lowbit.admitted.get();
         auto plan = MiniResidentWeightPlan::make(source, storage, MiniResidentBackend::resident_row_pitch_rule(),
                                                  narrow_experts, pack, lowbit.decode_only,
-                                                 weight::microscaled::Nvfp4ScaleSearch::mse_radius2, sp3_experts, cold_layers);
+                                                 weight::microscaled::Nvfp4ScaleSearch::mse_radius2, sp3_experts, cold_layers,
+                                                 mini_replaced_tensor_weights(tensor_formats));
         if (pack) {
             std::cerr << "strix-lowbit-pack/v2 calibrated identity " << hex_prefix(pack->identity(), 32U)
                       << " matrices " << plan.prepacked() << '/' << pack->entries().size();
@@ -1851,8 +1865,9 @@ private:
 #endif
     }
 
-    [[nodiscard]] MiniResidentWeights upload_weights(bool controller_one_plane, [[maybe_unused]] const MiniLowBitRows& lowbit) {
-        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream_.get(), cold_storage_.span());
+    [[nodiscard]] MiniResidentWeights upload_weights(bool controller_one_plane, [[maybe_unused]] const MiniLowBitRows& lowbit,
+                                                     bool packed_attention) {
+        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream_.get(), cold_storage_.span(), packed_attention);
 #if defined(__HIPCC__)
         static_cast<void>(controller_one_plane);
         const bool ladder_candidate = lowbit.timing && std::ranges::any_of(kMiniProfile.ladder, [](const auto& row) {
@@ -1950,6 +1965,19 @@ private:
             throw std::out_of_range("token id exceeds the Mini vocabulary");
     }
 
+    [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
+
+    bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
+                             unsigned pitch, bool softcap) {
+        if (!has_tensor_head()) return false;
+        if (output.size() < ::strix::head::logit_rows_elements(rows, kOutputVocabulary, pitch))
+            throw std::invalid_argument("invalid tensor head output extent");
+        backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
+            softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
+            *tensor_weights_->workspace, stream_.get(), kLogitSoftcap));
+        return true;
+    }
+
 #if defined(__HIPCC__)
     // Softcapped score rows of `rows` consecutive cohort lanes (decode_slots_served, served route lever only) at the
     // decoder's one row pitch: row r lands at logit_row_offset(r, kLogitPitch) for any row count. A BF16 head with more
@@ -1961,6 +1989,7 @@ private:
     void project_head_rows(const float* input, unsigned rows, std::span<float> scores) {
         if (rows == 0U || scores.size() / kLogitPitch < rows)
             throw std::invalid_argument("Inkling 2 Mini: head rows exceed the score rows");
+        if (project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
         static_assert(kLogitPitch <= kVocabulary);
         if (weights_.compact_head_bound() && backend_.lowbit_chunk() && rows > 1U) {
             backend_.check(core::enqueue_resident_q8_softcap_head_rows(
@@ -1988,6 +2017,7 @@ private:
         const auto stream = stream_.get();
         if (rows == 0U || (softcap && rows != 1U) || row_scores.size() / kOutputVocabulary < rows)
             throw std::invalid_argument("invalid head projection rows");
+        if (project_tensor_head(input, rows, row_scores, kOutputVocabulary, softcap)) return;
         if (weights_.compact_head_bound() && backend_.lowbit_chunk()) {
             const auto& head = weights_.compact_head();
             if (softcap)
@@ -2139,6 +2169,9 @@ private:
                         return;
                     }
 #endif
+                    if (multi_pick && !rows_head)
+                        rows_head = project_tensor_head(tail.data(), static_cast<unsigned>(head_rows), scores,
+                                                       static_cast<unsigned>(kLogitPitch), true);
                     for (std::size_t row = 0; row < head_rows; ++row) {
                         const auto* input = tail.data() + row * kHiddenWidth;
                         if (screened) {
@@ -2438,6 +2471,8 @@ private:
     // One immutable target image for consumers of the raw proposal head.
     std::unique_ptr<lowprec::hip_backend::w6::ResidentImage> selector_w6_head_;
 #endif
+    MiniTensorWeights tensor_formats_{};
+    std::unique_ptr<MiniTargetTensorWeights> tensor_weights_;
     MiniResidentBackend backend_;
     std::optional<MiniLowBitTiming> lowbit_timing_;
     std::vector<std::unique_ptr<Slot>> slots_;
@@ -2604,9 +2639,10 @@ private:
 #if defined(__HIPCC__)
             project_head_rows(hidden.data(), rows, logits_.span().first(std::size_t{rows} * kLogitPitch));
 #else
-            for (unsigned r = 0; r < rows; ++r)
-                project_head(hidden.data() + std::size_t{r} * kHiddenWidth,
-                             logits.subspan(::strix::head::logit_row_offset(r, kLogitPitch), kOutputVocabulary), true);
+            if (!project_tensor_head(hidden.data(), rows, logits, static_cast<unsigned>(kLogitPitch), true))
+                for (unsigned r = 0; r < rows; ++r)
+                    project_head(hidden.data() + std::size_t{r} * kHiddenWidth,
+                                 logits.subspan(::strix::head::logit_row_offset(r, kLogitPitch), kOutputVocabulary), true);
 #endif
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
         }, [&] {

@@ -15,6 +15,7 @@ class MiniDFlashTarget {
 public:
     explicit MiniDFlashTarget(MiniResidentDecoder& target) : target_(&target) {}
 
+    [[nodiscard]] lowprec::TensorWeight draft_tensor_format() const { return target_->tensor_formats_.drafter; }
     [[nodiscard]] mini_gpu::Stream stream() const { return target_->stream_.get(); }
     [[nodiscard]] unsigned max_rows() const { return target_->max_rows_; }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections) {
@@ -28,6 +29,10 @@ public:
     }
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor prepare_selector_w6() {
+        if (target_->has_tensor_head()) {
+            const auto view = target_->tensor_weights_->head->w6_weights();
+            if (view.base) return view;
+        }
         auto& packed = target_->selector_w6_head_;
         if (!packed) {
             using Image = lowprec::hip_backend::w6::ResidentImage;

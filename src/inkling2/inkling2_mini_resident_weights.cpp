@@ -60,7 +60,8 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
                                                     weight::RowPitchRule rule, bool narrow_experts,
                                                     const weight::LowbitPack* pack, bool keep_bf16,
                                                     weight::microscaled::Nvfp4ScaleSearch narrow_policy, bool sp3_experts,
-                                                    unsigned cold_layers) {
+                                                    unsigned cold_layers,
+                                                    std::span<const std::string> replaced) {
     if (narrow_experts && sp3_experts)
         throw std::invalid_argument("Inkling 2 Mini: select one expert repack");
     const auto stored = [](weight::FormatId format) {
@@ -108,6 +109,7 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
     for (const auto& spec : schema) {
         if (!spec.resident || narrowed_tensors.contains(spec.name)) continue;
         const auto name = std::string_view(spec.name).substr(kMiniTextTensorPrefix.size());
+        if (std::ranges::find(replaced, name) != replaced.end()) continue;
         if (const auto it = cold_tensors.find(spec.name); it != cold_tensors.end()) {
             cold[it->second].push_back({name, weights.find(spec.name)});
             continue;

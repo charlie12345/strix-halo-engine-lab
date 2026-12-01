@@ -155,13 +155,16 @@ inline MiniServeCohort make_mini_device_cohort(
             const auto spec_limit = mini_serve_speculation_limit(opt, packed_decode, slot_cap);
             const auto mixed_verify_rows = wants_windows && spec_limit > 1U
                 ? std::min(MiniResidentDecoder::kMixedVerifyPassLimit, spec_limit * kMiniMaxVerifyRows) : 0U;
+            const auto tensor_formats = mini_tensor_weights(opt.weight_options.tier, kServeHip, scope.device_class, extent);
+            if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
+                throw std::invalid_argument("choose one attention projection format");
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
                 packed_decode, MiniResidentBackend::resolve_step_graphs(),
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
-                cold_layers, mixed_verify_rows, opt.kv_paged);
+                cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats);
             decoder->set_integer_projection(integer, opt.tier);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {

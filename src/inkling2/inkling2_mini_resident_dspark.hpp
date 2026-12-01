@@ -272,6 +272,16 @@ private:
             transform(std::size_t{kOutputVocabulary} * (rank + 1U),
                 Fold{head, weight, bias, folded_.data(), bias_.data(), kHiddenWidth, rank});
         };
+        if (target_.has_tensor_head()) {
+#if defined(__HIPCC__)
+            const auto view = target_.tensor_weights_->head->w6_weights();
+            if (!view.base) throw std::invalid_argument("DSpark tensor head fold requires Q6P32");
+            run(lowprec::hip_backend::w6::ScalarMatrix{view});
+#else
+            run(target_.tensor_weights_->head->scalar_weights());
+#endif
+            return;
+        }
         if (target_.weights_.compact_head_bound() && !target_.weights_.bf16_bound()) {
             const auto& head = target_.weights_.compact_head();
             const auto stride = static_cast<std::size_t>(head.row_bytes);

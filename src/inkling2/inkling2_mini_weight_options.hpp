@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/lowprec/tensor_projection.hpp"
+
 #include "inkling2_mini_integer_policy.hpp"
 #include "core/resident_row_plan.hpp"
 #include "core/sp4_mma1_rows.hpp"
@@ -34,6 +36,46 @@
 #include <vector>
 
 namespace strix::inkling2 {
+
+struct MiniTensorWeights {
+    lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
+
+    [[nodiscard]] bool attention() const noexcept {
+        return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
+    }
+    [[nodiscard]] bool target() const noexcept { return head != lowprec::TensorWeight::bf16 || attention(); }
+};
+
+inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip) {
+    namespace formats = model_data::inkling2_mini::weights::tensor_formats;
+    using lowprec::tensor_weight;
+    const bool lossy = tier.profile == profile::Name::fast || tier.profile == profile::Name::turbo;
+    const auto selected = [&](std::string_view name) {
+        const auto* entry = tier.find(name);
+        if (!entry || entry->value == "0" || entry->value == "off") return false;
+        if (entry->value != "1" || !lossy)
+            throw std::invalid_argument(std::string(name) + " requires value 1 under FAST or TURBO");
+        return true;
+    };
+    MiniTensorWeights out;
+    if (selected(kMiniTensorHead))
+        out.head = tensor_weight(hip ? formats::hip::head : formats::cuda::head);
+    if (selected(kMiniTensorAttention)) {
+        out.qkvr = tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr);
+        out.wo = tensor_weight(hip ? formats::hip::wo : formats::cuda::wo);
+    }
+    if (selected(kMiniTensorDraft))
+        out.drafter = tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter);
+    return out;
+}
+
+// Tensor images belong to an instance. Resolve them against its device and
+// admitted extent before allocating or capturing any forward.
+inline MiniTensorWeights mini_tensor_weights(profile::Inputs inputs, bool hip, std::string_view device,
+    weight::WeightLoadExtent extent) {
+    inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device};
+    return mini_tensor_weights(profile::resolve(kMiniProfile, inputs), hip);
+}
 
 struct MiniWeightOptions {
     profile::Inputs tier;

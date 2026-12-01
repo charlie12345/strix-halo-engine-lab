@@ -143,9 +143,9 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 29U,
+    require(mini::kMiniProfile.table.size() == 29U + 3U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows and the dense A4W4 row");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows, the dense A4W4 row and three tensor format rows");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -1270,10 +1270,39 @@ void test_served_route() {
     }
 }
 
+void test_tensor_formats() {
+    using strix::lowprec::TensorWeight;
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        const auto defaults = profile::resolve(mini::kMiniProfile, inputs(name));
+        const auto inactive = mini::mini_tensor_weights(defaults, false);
+        require(!inactive.target() && inactive.drafter == TensorWeight::bf16, "formats await scoped qualification");
+        auto request = inputs(name);
+        request.env = [](const char* key) -> const char* {
+            return std::string_view(key).starts_with("STRIX_INK_TENSOR_") ? "1" : nullptr;
+        };
+        const auto candidate = profile::resolve(mini::kMiniProfile, request);
+        if (name == profile::Name::standard) {
+            bool refused = false;
+            try { (void)mini::mini_tensor_weights(candidate, false); }
+            catch (const std::invalid_argument&) { refused = true; }
+            require(refused, "EXACT refuses packed projection weights");
+            continue;
+        }
+        const auto cuda = mini::mini_tensor_weights(candidate, false);
+        const auto hip = mini::mini_tensor_weights(candidate, true);
+        require(cuda.head == TensorWeight::int8_row && cuda.drafter == TensorWeight::int8_row &&
+                cuda.qkvr == TensorWeight::e4m3_row && cuda.wo == TensorWeight::e4m3_row &&
+                hip.head == TensorWeight::w6_group32 && hip.drafter == TensorWeight::w6_group32 &&
+                hip.qkvr == TensorWeight::w8_group32 && hip.wo == TensorWeight::w6_group32,
+                "FAST and TURBO use the backend's TOML formats");
+    }
+}
+
 int main() {
     try {
         test_row();
         test_wide_grouped_decode();
+        test_tensor_formats();
         test_prompt_fp8_resolution();
         test_exact_decode_launch_switches();
         test_vision_recipe_row();

@@ -321,7 +321,29 @@ inline constexpr std::string_view kMiniDenseA4w4 = "inkling2-mini-dense-a4w4@1";
 inline constexpr unsigned kMiniDenseQuery = 1U, kMiniDenseRelative = 2U, kMiniDenseGate = 4U, kMiniDenseKey = 8U,
                           kMiniDenseValue = 16U, kMiniDenseOutput = 32U, kMiniDenseAll = 63U;
 inline constexpr std::string_view kMiniWideGroupedMoe = "inkling2-mini-wide-grouped-moe@1";
-inline constexpr std::array<profile::Lever, 29> kMiniLevers{{
+inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@1";
+inline constexpr std::string_view kMiniTensorAttention = "inkling2-mini-tensor-attention@1";
+inline constexpr std::string_view kMiniTensorDraft = "inkling2-mini-tensor-draft@1";
+
+// Each promoted band carries its own Gate v2 and complete-workload receipt.
+inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
+
+constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::string_view env) {
+    const auto qualified = [&](profile::Name tier) {
+        return std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
+            return band.lever == name && band.tier == tier;
+        });
+    };
+    return {.name = name, .env = env, .option = "", .value = {"", "1", "", "1"}, .builtin = "0",
+            .kind = profile::Kind::bit_changing,
+            .ready = {false, qualified(profile::Name::fast), false, qualified(profile::Name::turbo)},
+            .runnable = {false, true, false, true}, .target = "1", .off = "0",
+            .source = "Requires gate v2 and a same-device workload timing per backend",
+            .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "tensor-projection-v1"}}},
+            .omit_builtin_ladder = true};
+}
+
+inline constexpr std::array<profile::Lever, 32> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -472,6 +494,9 @@ inline constexpr std::array<profile::Lever, 29> kMiniLevers{{
      .source = "explicit HIP prefill measurement; awaits versioned quality and timing evidence",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"all", "v1"}}},
      .omit_builtin_ladder = true},
+    mini_tensor_format_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD"),
+    mini_tensor_format_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION"),
+    mini_tensor_format_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT"),
 }};
 
 // The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real
@@ -523,8 +548,10 @@ inline constexpr auto kMiniLadder = [] {
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
     }};
-    std::array<profile::LadderRow, rows.size() + kMiniCudaSp4Bands.size()> ladder{};
-    std::ranges::copy(kMiniCudaSp4Bands, std::ranges::copy(rows, ladder.begin()).out);
+    std::array<profile::LadderRow, rows.size() + kMiniCudaSp4Bands.size() + kMiniTensorFormatBands.size()> ladder{};
+    const auto first = std::ranges::copy(rows, ladder.begin()).out;
+    const auto next = std::ranges::copy(kMiniCudaSp4Bands, first).out;
+    std::ranges::copy(kMiniTensorFormatBands, next);
     return ladder;
 }();
 

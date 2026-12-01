@@ -53,6 +53,19 @@ dense = "bf16"
 # SP3 is a local routed-expert repack for HIP qualification.
 experts = ["nvfp4", "mxfp8", "strix.sp3"]
 
+# Independent candidates, selected by the profile's evidence row per operation.
+[weights.tensor_formats.cuda]
+head = "int8-row"
+qkvr = "e4m3-row"
+wo = "e4m3-row"
+drafter = "int8-row"
+
+[weights.tensor_formats.hip]
+head = "w6-group32"
+qkvr = "w8-group32"
+wo = "w6-group32"
+drafter = "w6-group32"
+
 [kv]
 # The CUDA FP8 arm is explicit in TURBO until gate v2 and a complete workload timing qualify its default.
 cuda_fp8_turbo_default = false

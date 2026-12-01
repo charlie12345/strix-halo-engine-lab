@@ -5,6 +5,7 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "inkling2_mini_row_weights.hpp"
 #include "inkling2_mini_calibration.hpp"
 #include "inkling2_mini_integer_device.hpp"
 #include "inkling2_mini_controller_device.hpp"
@@ -102,6 +103,8 @@ struct MiniResidentGqaBackend : Base {
     std::uint64_t* null_applications{};
     core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic;
     MiniIntegerDenseBinding integer_dense{};
+    const MiniTargetTensorWeights::Layer* tensor_layer{};
+    tensor_projection::Workspace* tensor_workspace{};
 
     Status linear(const float* input, unsigned width, unsigned rows,
                   std::span<const MiniAttentionLinear> views) const {
@@ -118,6 +121,14 @@ struct MiniResidentGqaBackend : Base {
 
     Status linear(const float* input, unsigned width, unsigned rows,
                   std::span<const core::ResidentRowProjection> views) const {
+        if (tensor_layer)
+            return tensor_projection::dispatch<MiniProjectionWeights::role_count>(input, width, rows, views,
+                [layer = tensor_layer](const weight::ResidentMatrixView& matrix) {
+                    return MiniTargetTensorWeights::find(*layer, matrix);
+                }, *tensor_workspace, this->stream,
+                [this, input, width, rows](std::span<const MiniAttentionLinear> group) {
+                    return Base::linear(input, width, rows, group);
+                });
         return core::dispatch_resident_rows<MiniProjectionWeights::role_count>(input, width, rows, views, success, invalid,
             [&](std::span<const MiniAttentionLinear> group) {
                 return Base::linear(input, width, rows, group);
@@ -142,20 +153,20 @@ struct MiniResidentGqaBackend : Base {
 #if defined(__HIPCC__)
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<MiniAttentionLinear>> members) const {
-        if (integer_dense) return std::nullopt;
+        if (integer_dense || tensor_layer) return std::nullopt;
         return Base::try_grouped_linear(width, members);
     }
 
     auto output_image_plan(unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views,
                            const float* input, const float* logits) const
         requires requires(const Base& base) { base.output_image_plan(width, rows, views, input, logits); } {
-        return Base::output_image_plan(width, rows, integer_dense ? std::span<const MiniAttentionLinear>{} : views,
+        return Base::output_image_plan(width, rows, (integer_dense || tensor_layer) ? std::span<const MiniAttentionLinear>{} : views,
                                        input, logits);
     }
 
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<core::ResidentRowProjection>> members) const {
-        if (integer_dense || !Base::grouped_linear_enabled()) return std::nullopt;
+        if (integer_dense || tensor_layer || !Base::grouped_linear_enabled()) return std::nullopt;
         std::array<core::InputRowProjection<MiniAttentionLinear>, core::dense_linear::kWideTightGroupMax> bf16{};
         if (members.size() > bf16.size()) return std::nullopt;
         for (std::size_t i = 0; i < members.size(); ++i) {
@@ -171,7 +182,7 @@ struct MiniResidentGqaBackend : Base {
 
     // The grouped glue computes the logits in the forward order only: the null-order count keeps the separate stages.
     bool decode_glue_admitted() const requires requires(const Base& base) { base.decode_glue_admitted(); } {
-        return !null_applications && !integer_dense && Base::decode_glue_admitted();
+        return !null_applications && !integer_dense && !tensor_layer && Base::decode_glue_admitted();
     }
 
     Status relative_logits(const float* input, const std::uint16_t* weights, float* output, unsigned rows,
@@ -319,6 +330,7 @@ public:
         }
     }
 
+    void bind_tensor_weights(const MiniTargetTensorWeights& images) { tensor_weights_ = &images; }
     [[nodiscard]] mini_gpu::Stream stream() const { return stream_; }
 #if !defined(__HIPCC__)
     // The attention linears' backend (what attention() prepares with): the operand class the staged attention weights'
@@ -490,7 +502,7 @@ public:
             std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> image;
             if (!moe_nvfp4_ || moe_nvfp4_->span().size() < bytes)
                 image = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
-            if (mx && !prompt_fp8_) build_prompt_fp8();
+            if (mx && !prompt_fp8_ && !tensor_weights_) build_prompt_fp8();
             if (image) moe_nvfp4_ = std::move(image);
             moe_w4a4_layer_ = admitted;
         }
@@ -1152,6 +1164,8 @@ private:
         const std::span<const MiniResidentAttentionGroup> visits =
             single ? std::span<const MiniResidentAttentionGroup>(single, 1U) : groups;
         const auto integer_dense = integer_ ? integer_->dense(integer_kind_, visit.physical_layer) : MiniIntegerDenseBinding{};
+        const auto* tensor_layer = tensor_weights_ ? &tensor_weights_->layers[visit.physical_layer] : nullptr;
+        auto* tensor_workspace = tensor_weights_ ? tensor_weights_->workspace.get() : nullptr;
         const auto image_of = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             return attn_core::PreparedGqaAttentionRows{
                 prep.query + base * kQueryWidth, prep.key + base * kKvWidth, prep.value + base * kKvWidth,
@@ -1215,7 +1229,8 @@ private:
         };
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
             {{{{stream_}, prepared_round_fold_}, operand_image}, chunk_a4w4_ ? &a4w4_ : nullptr},
-            gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense};
+            gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
+            tensor_layer, tensor_workspace};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -1311,12 +1326,12 @@ private:
             native.e4m3 = &*fp8_plan;
         }
         const detail::MiniResidentGqaBackend<> adapter{native, gate_order_null_ ? &null_applications_ : nullptr,
-                                                       kMiniLowBitArithmetic, integer_dense};
+                                                       kMiniLowBitArithmetic, integer_dense, tensor_layer, tensor_workspace};
         // One-row decode over native BF16 weights with a rows profile issues the
         // projection groups as one grouped rows call at the first round (the
         // incumbent CUDA prepare); resident Q8_0 weights keep the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !lowbit_chunk_ && !integer_dense) {
+            if (rows_profile_ && rows == 1U && !lowbit_chunk_ && !integer_dense && !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     {native, rows, *rows_profile_,
                      rows_split_scratch_ ? rows_split_scratch_->span() : std::span<float>{}}, adapter.null_applications};
@@ -1449,7 +1464,7 @@ private:
                                            work.relative_features, bias_weights)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
                     projected{{{{{{stream_}, prepared_round_fold_}, operand_image}}, chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
-                              lowbit_arithmetic_, integer_dense};
+                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace};
                 check(prepare(projected));
                 check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
                                                                  work.relative_features, bias_weights, failure, stream_));
@@ -1475,7 +1490,7 @@ private:
                     visit, image_of(*single, 0U), single->state.kv, work.relative_features, bias_weights, failure, stream_,
                     [&] {
                         const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectedBackend> projected{
-                            {native}, nullptr, kMiniLowBitArithmetic, integer_dense};
+                            {native}, nullptr, kMiniLowBitArithmetic, integer_dense, tensor_layer, tensor_workspace};
                         return prepare(projected);
                     },
                     [&] {
@@ -1514,7 +1529,7 @@ private:
             // attention_tail(): the output stage, its round, the post convolution and the residual add as one launch
             // where enqueue_prepared_gqa_output_tail admits the call; otherwise the incumbent stage below.
             std::optional<hipError_t> tailed;
-            if (attention_tail_ && single && rows == 1U)
+            if (attention_tail_ && single && rows == 1U && !tensor_layer)
                 tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
                     gated, output.data(), weights.output_row_bytes, *attention_tail_);
@@ -1532,7 +1547,9 @@ private:
                 capture_calibration(gated, rows, std::span(&target, 1U));
             }
         };
-        if (weights_.compact() && lowbit_chunk_ && !integer_dense) {
+        if (tensor_layer) {
+            enqueue(tensor_weights_->attention(weights_, visit, lag));
+        } else if (weights_.compact() && lowbit_chunk_ && !integer_dense) {
             auto weights = weights_.compact_attention(visit.physical_layer);
             weights.key_convolution = lag;
             weights.value_convolution = lag + kKvWidth * kConvTaps;
@@ -1777,7 +1794,7 @@ private:
 
 #if !defined(__HIPCC__)
     [[nodiscard]] bool prompt_fp8_chunk() const noexcept {
-        return chunk_rows_ > 1U && chunk_w4a4_ && moe_core::grouped_w4a4::uses_mxfp8(moe_w4a4_class_);
+        return prompt_fp8_ && chunk_rows_ > 1U && chunk_w4a4_ && moe_core::grouped_w4a4::uses_mxfp8(moe_w4a4_class_);
     }
 
     struct PromptFp8Weights {
@@ -2236,6 +2253,7 @@ private:
     const std::uint32_t* window_position_{};       // device position of the window's first row
     bool window_replayed_{};
     std::uint64_t window_runs_{};
+    const MiniTargetTensorWeights* tensor_weights_{};
     const MiniResidentWeights& weights_;
     mini_gpu::Stream stream_;
     unsigned max_rows_;

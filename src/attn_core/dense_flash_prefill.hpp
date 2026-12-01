@@ -80,11 +80,13 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "cohort_decode_tiles.hpp"
 #include "dense_flash_budget.hpp"
 #include "dense_flash_keysplit.hpp"
 #include "flash_core.hpp"
 #include "relative_bias.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/attn/long_context_plan.hpp"
 
 namespace strix::attn_core::dense {
 
@@ -130,6 +132,12 @@ template <class P> concept DenseSink = requires(const typename P::Args& a, float
 template <class P> concept DenseRebasedSink = DenseSink<P> && requires { P::kRebaseSink; } && P::kRebaseSink;
 template <class P> concept DenseValueRows = requires { P::kValueRows; } && P::kValueRows;
 template <class P> concept DenseRopeKey = requires { P::kRope; };
+template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
+template <class P> concept DenseFarNear = requires { P::kFarNearPrefill; } && P::kFarNearPrefill;
+
+template <class P> constexpr unsigned positions_per_block() {
+    return DenseCanonicalDecode<P> ? 1U : P::Shape::positions;
+}
 // Test-only capture of the lane-score rescale (hip_dense_flash_bench): a policy that declares kRescaleProbe = true and
 // __device__ static void probe(const Args&, unsigned key_tile, unsigned frag, bool rescale, float alpha, const Acc& in,
 // const Acc& post, const Acc& incumbent) receives, per key tile and fragment, the incoming accumulator, the wave's
@@ -164,8 +172,9 @@ struct SinkRebase {
 };
 
 // block_x is the work-group's row-block index: blockIdx.x for flash_prefill; a lanes grid (prepared_bf16_attention.hpp)
-// binds one single-block lane per blockIdx.x and passes 0. The split is always blockIdx.z.
-template <class P, bool LongestFirst = false>
+// binds one single-block lane per blockIdx.x and passes 0. Far and near use one z slot each and
+// select their record at compile time. Other policies use blockIdx.z.
+template <class P, bool LongestFirst = false, bool FarOnly = false>
 __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles,
                                            unsigned block_x) {
     using S = typename P::Shape;
@@ -182,6 +191,8 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     constexpr bool VRows = DenseValueRows<P>;
     // One head-dim slice per row tile: the QK scores stay in registers (no partial-sum LDS pass, one barrier less).
     constexpr bool kLaneScores = !Two && S::split == 1U;
+    constexpr bool cohort = requires { P::kCohortDecode; };
+    static_assert(!cohort || (kLaneScores && VRows), "cohort decode uses one wave per query and row-major V");
     [[maybe_unused]] constexpr unsigned KR = rope_of<P>(), KN = D - KR;  // key columns from key() / from rope_key()
     static_assert(!Two || (!VRows && KR == 0U), "row-major V and the shared rope key are one-term traits");
     static_assert(KR % 8U == 0U && KR < D, "the rope key is whole 16-byte pieces");
@@ -196,14 +207,15 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         if (!tid) atomicOr(P::failure(a), 2U);
         return;
     }
-    const unsigned rows = P::rows(a), blocks = (rows + S::positions - 1U) / S::positions;
+    constexpr unsigned positions = positions_per_block<P>();
+    const unsigned rows = P::rows(a), blocks = (rows + positions - 1U) / positions;
     const unsigned p0 = P::position(a), window = P::window(a);
     CausalPrefillTile tile_pos{blocks - 1U - block_x, blockIdx.y};
     if constexpr (LongestFirst && !requires { P::key_range(a); }) {
         if (window == 0U) tile_pos = longest_first_tile(blockIdx.y * blocks + block_x, blocks, gridDim.y);
     }
-    const unsigned kvh = tile_pos.head, row_base = tile_pos.row_block * S::positions;
-    const unsigned block_rows = min(S::positions, rows - row_base);
+    const unsigned kvh = tile_pos.head, row_base = tile_pos.row_block * positions;
+    const unsigned block_rows = min(positions, rows - row_base);
     const unsigned pos_first = p0 + row_base, pos_last = pos_first + block_rows - 1U;
     const auto key_range = [&] {
         if constexpr (requires { P::key_range(a); }) return P::key_range(a);
@@ -216,17 +228,53 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     const unsigned tiles_total = (key_last >> 4) - (key_begin >> 4) + 1U, share = (tiles_total + splits - 1U) / splits;
     unsigned kt_begin = key_begin + 16U * min(tiles_total, blockIdx.z * share);
     unsigned kt_end = key_begin + 16U * min(tiles_total, (blockIdx.z + 1U) * share); // exclusive
-    if (seg_tiles) { // chunkinv-attn-state-v1: segment z = absolute key tiles [z * seg_tiles, (z + 1) * seg_tiles)
+    if constexpr (requires { P::key_split_plan(a); }) {
+        if (splits > 1U) {
+            const auto plan = P::key_split_plan(a);
+            kt_begin = plan.chunk_begin(blockIdx.z) & ~15U;
+            kt_end = (plan.chunk_end(blockIdx.z) + 15U) & ~15U;
+        }
+    }
+    bool write_partial = splits > 1U;
+    const unsigned split_index = DenseFarNear<P> ? (FarOnly ? 0U : 1U) : blockIdx.z;
+    if constexpr (DenseCanonicalDecode<P>) {
+        static_assert(!fixed_keys && !DenseFarNear<P>);
+        const auto plan = attn_split::decode_split_plan(pos_first, window, attn_split::kLongContextDecodeShape);
+        if (blockIdx.z >= plan.splits) return;
+        const auto span = attn_split::decode_tile_span(plan, blockIdx.z);
+        kt_begin = span.begin;
+        kt_end = span.end;
+        write_partial = plan.splits > 1U;
+    } else if constexpr (DenseFarNear<P>) {
+        static_assert(!fixed_keys && (DenseScoreBias<P> || DenseProjectedBias<P>));
+        const auto span = attn_split::far_near_tiles(pos_first, pos_last, P::bias_extent(a)).span(split_index);
+        kt_begin = span.begin;
+        kt_end = span.end;
+    } else if (seg_tiles) { // chunkinv-attn-state-v1: segment z = absolute key tiles [z * seg_tiles, (z + 1) * seg_tiles)
         const unsigned lo = 16U * blockIdx.z * seg_tiles, hi = lo + 16U * seg_tiles, end = 16U * ((key_last >> 4) + 1U);
         kt_begin = max(key_begin, lo);
         kt_end = max(kt_begin, min(end, hi));
     }
-    // This wave's 16 rows: one query head, 16 consecutive positions.
-    const unsigned head = kvh * S::group + tile % S::group, sub = tile / S::group * 16U;
-    const bool wave_live = sub < block_rows;
-    const unsigned tile_last = fixed_keys ? key_last : pos_first + min(sub + 15U, block_rows - 1U);
+    // Cohort waves keep the one-row decode fragment coordinates while sharing LDS.
+    const unsigned head = kvh * S::group + tile % S::group;
+    const unsigned sub = tile / S::group * (cohort ? 1U : 16U);
+    bool wave_live = sub < block_rows;
+    [[maybe_unused]] DecodeKeyPartition partition{};
+    [[maybe_unused]] unsigned row_split = 0U;
+    [[maybe_unused]] unsigned split_end = 0U;
+    if constexpr (cohort) {
+        kt_begin = a.first_tile * kDecodeKeyTileRows;
+        kt_end = a.end_tile * kDecodeKeyTileRows;
+        partition = decode_key_partition(pos_first + sub, window);
+        wave_live = wave_live && a.first_tile < partition.end && partition.begin < a.end_tile;
+        if (wave_live) {
+            row_split = (max(a.first_tile, partition.begin) - partition.begin) / partition.share;
+            split_end = partition.split_end(row_split) * kDecodeKeyTileRows;
+        }
+    }
+    const unsigned tile_last = fixed_keys ? key_last : pos_first + min(sub + (cohort ? 0U : 15U), block_rows - 1U);
     const unsigned tile_lo = fixed_keys ? fixed.begin : window_lo(pos_first + sub, window);
-    const unsigned my_row = row_base + sub + rr, my_pos = p0 + my_row;
+    const unsigned my_row = row_base + sub + (cohort ? 0U : rr), my_pos = p0 + my_row;
     const unsigned my_lo = [&] {
         if constexpr (requires { P::row_key_range(a, my_row); })
             return P::row_key_range(a, my_row < rows ? my_row : rows - 1U).begin;
@@ -234,7 +282,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             return fixed_keys ? fixed.begin : window_lo(my_pos, window);
     }();
     const unsigned my_last = fixed_keys ? key_last : my_pos;
-    const bool live = wave_live && sub + rr < block_rows;
+    const bool live = wave_live && (cohort ? rr == 0U : sub + rr < block_rows);
     const unsigned d0 = piece * S::slice;
     bool bad_half = false;
     Frag qf[F];
@@ -252,20 +300,41 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     }
     U4 kreg[S::per_thread], vreg[S::per_thread];
     [[maybe_unused]] U4 klreg[Two ? S::per_thread : 1], vlreg[Two ? S::per_thread : 1];
+    [[maybe_unused]] const unsigned read_begin = window_lo(pos_first, window);
     const auto fetch = [&](unsigned kt) {
+        constexpr bool paged = requires { P::read_kv_tile(a, kt, kvh, pos_last + 1U); };
+        static_assert(!paged || (VRows && !Two && KR == 0U));
+        [[maybe_unused]] const auto page = [&] {
+            if constexpr (paged) return P::read_kv_tile(a, kt, kvh, pos_last + 1U);
+            else return 0U;
+        }();
 #pragma unroll
         for (unsigned i = 0; i < S::per_thread; ++i) {
             const unsigned idx = tid + i * T;
             if (S::pieces % T == 0 || idx < S::pieces) {
                 const unsigned key = idx / (D / 8U), c = idx % (D / 8U);
-                if constexpr (KR != 0U) {  // MLA: the head's own columns, then the rope key every head shares
+                if constexpr (paged) {
+                    kreg[i] = *reinterpret_cast<const U4*>(page.key(key) + 8U * c);
+                } else if constexpr (KR != 0U) {  // MLA: the head's own columns, then the rope key every head shares
                     const std::uint16_t* kp = 8U * c < KN ? P::key(a, kt + key, kvh) + 8U * c : P::rope_key(a, kt + key) + (8U * c - KN);
                     kreg[i] = *reinterpret_cast<const U4*>(kp);
                 } else {
-                    kreg[i] = *reinterpret_cast<const U4*>(P::key(a, kt + key, kvh) + 8U * c);
+                    const auto* k = P::key(a, kt + key, kvh);
+                    if constexpr (DenseCanonicalDecode<P>) {
+                        if (kt + key < read_begin || kt + key > pos_last) k = P::padding(a);
+                    }
+                    kreg[i] = *reinterpret_cast<const U4*>(k + 8U * c);
                 }
                 if constexpr (VRows) {  // piece = 8 columns of one key row; consecutive threads = consecutive keys
-                    vreg[i] = *reinterpret_cast<const U4*>(P::value(a, kt + idx % 16U, kvh) + 8U * (idx / 16U));
+                    const unsigned row = idx % 16U;
+                    const auto* v = [&] {
+                        if constexpr (paged) return page.value(row);
+                        else if constexpr (DenseCanonicalDecode<P>) {
+                            const auto pos = kt + row;
+                            return pos < read_begin || pos > pos_last ? P::padding(a) : P::value(a, pos, kvh);
+                        } else return P::value(a, kt + row, kvh);
+                    }();
+                    vreg[i] = *reinterpret_cast<const U4*>(v + 8U * (idx / 16U));
                 } else {
                     const unsigned d = idx >> 1, h = idx & 1U;
                     vreg[i] = *reinterpret_cast<const U4*>(P::value_t(a, kvh, d) + kt + 8U * h);
@@ -309,8 +378,10 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
 #pragma unroll
     for (unsigned f = 0; f < F; ++f) acc[f] = tile::acc_zero();
     // Projected bias: the weights transposed to [d][k] in LDS once per work-group, this lane's row features in registers.
-    constexpr bool Proj = DenseProjectedBias<P>;
-    constexpr unsigned BW = projected_width<P>(), BE = projected_extent<P>();
+    constexpr bool Proj = !FarOnly && DenseProjectedBias<P>;
+    constexpr bool ImageBias = !FarOnly && DenseScoreBias<P>;
+    constexpr unsigned BW = Proj ? projected_width<P>() : 8U;
+    constexpr unsigned BE = Proj ? projected_extent<P>() : 0U;
     static_assert(!(Proj && DenseScoreBias<P>), "score_bias or the projected bias, not both");
     static_assert(BW % 8U == 0U, "projected bias rows are whole 16-byte pieces");
     static_assert(S::lds_bytes + (Proj ? BW * BE * 2U + 4U : 0U) +
@@ -362,7 +433,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         }
         __syncthreads();
         // The producer flagged a non-finite logit at any distance, masked or not: one lane per (row, head) does too.
-        if (pr.extent && blockIdx.z == 0U && live && piece == 0U && hw == 0U &&
+        if (pr.extent && (DenseFarNear<P> || blockIdx.z == 0U) && live && piece == 0U && hw == 0U &&
             !relative_bias_bounded<BW>(bx, ::strix::weight::scalar_float::u2f(wl_top << 16U))) {
             for (unsigned d = 0; d < pr.extent; ++d) {
                 if (!::strix::attn::cache_rows::finite(projected_bias(d))) {
@@ -377,7 +448,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     // same mask, same expression: the softmax bits are unchanged.
     [[maybe_unused]] float bias[8];
     const auto fetch_bias = [&](unsigned kt) __attribute__((always_inline)) {
-        if constexpr (DenseScoreBias<P>) {
+        if constexpr (ImageBias) {
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i) {
                 const unsigned key = kt + 8U * hw + i;
@@ -481,7 +552,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 const unsigned key = kt + 8U * hw + i;
                 const bool v = live && key >= my_lo && key <= my_last;
                 sc[i] = v ? sc[i] * P::kScaleLog2 : neg_inf;
-                if constexpr (DenseScoreBias<P> || Proj) {
+                if constexpr (ImageBias || Proj) {
                     if (v) sc[i] += bias[i] * 1.4426950408889634F;
                 }
                 m = sc[i] > m ? sc[i] : m;
@@ -570,7 +641,17 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                         for (unsigned e = 0; e < 8; ++e) incumbent[e] *= scale[e];
                         P::probe(a, kt >> 4U, f, rescale, alpha, incoming, c, incumbent);
                     }
-                    acc[f] = tile::mma<O>(pa, tile::frag_slot32(vs, d0 + 16U * f + rr), c);
+                    Frag value = tile::frag_slot32(vs, d0 + 16U * f + rr);
+                    if constexpr (cohort) {
+                        // Decode originally reads +0 BF16 for keys beyond this query's
+                        // range. Keep that operand, including in the last WMMA pair.
+                        if (kt < tile_lo || kt + 15U > tile_last) {
+#pragma unroll
+                            for (unsigned i = 0; i < 16U; ++i)
+                                if (kt + i < tile_lo || kt + i > tile_last) value[i] = 0U;
+                        }
+                    }
+                    acc[f] = tile::mma<O>(pa, value, c);
                 }
             } else {
                 float scale[8];
@@ -593,14 +674,43 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 }
             }
         }
+        if constexpr (cohort) {
+            if (active && partition.splits > 1U && kt + 16U == split_end) {
+                const unsigned heads = gridDim.y * S::group;
+                float* row_ws = ws + std::size_t(my_row) * a.row_workspace;
+                if (hw == 0U) {
+                    float* o = row_ws + (std::size_t(row_split) * heads + head) * D + rr;
+#pragma unroll
+                    for (unsigned f = 0; f < F; ++f) o[16U * f] = acc[f][0];
+                    if (rr == 0U) {
+                        float* st = row_ws + std::size_t(partition.splits) * heads * D +
+                                    (std::size_t(row_split) * heads + head) * 2U;
+                        st[0] = maximum;
+                        st[1] = denominator;
+                    }
+                }
+                ++row_split;
+                split_end = partition.split_end(row_split) * kDecodeKeyTileRows;
+                maximum = neg_inf;
+                denominator = 0.0F;
+#pragma unroll
+                for (unsigned f = 0; f < F; ++f) acc[f] = tile::acc_zero();
+            }
+        }
         if (kt + 16U < kt_end) fetch_bias(kt + 16U);
         __syncthreads();
     }
+    if constexpr (cohort) {
+        if (partition.splits > 1U) {
+            if (bad_half) atomicOr(P::failure(a), 4U);
+            return;
+        }
+    }
     bool bad_value = false;
     const unsigned heads = gridDim.y * S::group;
-    if (splits > 1U) {
+    if (!cohort && write_partial) {
         if (wave_live) {
-            float* acc_ws = ws + ((std::size_t(blockIdx.z) * rows + row_base + sub) * heads + head) * D + d0;
+            float* acc_ws = ws + ((std::size_t(split_index) * rows + row_base + sub) * heads + head) * D + d0;
 #pragma unroll
             for (unsigned e = 0; e < 8; ++e) {
                 if (sub + 2U * e + hw >= block_rows) continue;
@@ -609,7 +719,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 for (unsigned f = 0; f < F; ++f) o[16U * f + rr] = acc[f][e];
             }
             if (live && piece == 0U && hw == 0U) {
-                float* st = ws + std::size_t(splits) * rows * heads * D + ((std::size_t(blockIdx.z) * rows + my_row) * heads + head) * 2U;
+                float* st = ws + std::size_t(splits) * rows * heads * D + ((std::size_t(split_index) * rows + my_row) * heads + head) * 2U;
                 st[0] = maximum; st[1] = denominator;
             }
         }
@@ -619,10 +729,10 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     if (wave_live) {
 #pragma unroll
         for (unsigned e = 0; e < 8; ++e) {
-            const unsigned r = sub + 2U * e + hw;
+            const unsigned r = sub + (cohort ? 0U : 2U * e + hw);
             float total = __shfl(denominator, int(2U * e + hw), 32);
             [[maybe_unused]] const float row_max = DenseSink<P> ? __shfl(maximum, int(2U * e + hw), 32) : 0.0F;
-            if (r < block_rows) {
+            if (r < block_rows && (!cohort || (e == 0U && hw == 0U))) {
                 [[maybe_unused]] SinkRebase rebase;
                 if constexpr (DenseRebasedSink<P>)
                     rebase.add(P::sink(a, row_base + r, head) * 1.4426950408889634F - row_max, total);
@@ -649,32 +759,42 @@ template <class P> constexpr unsigned waves_per_eu() {
     if constexpr (requires { P::kWavesPerEu; }) return P::kWavesPerEu;
     else return occupancy_target(P::Shape::frags, P::Shape::per_thread, terms_of<P>::value, P::Shape::waves);
 }
-template <class P, bool LongestFirst = false>
+template <class P, bool LongestFirst = false, bool FarOnly = false>
 __global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<P>()))) void flash_prefill(
     typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles) {
     if constexpr (requires { P::bind_device_step(a); }) {
         splits = P::bind_device_step(a);
         if (blockIdx.z >= splits) return;
     }
-    flash_body<P, LongestFirst>(a, ws, splits, seg_tiles, blockIdx.x);
+    flash_body<P, LongestFirst, FarOnly>(a, ws, splits, seg_tiles, blockIdx.x);
 }
 
 // Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending.
 template <class P>
 __device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
-                                             unsigned head, unsigned heads) {
+                                             unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
     constexpr unsigned D = P::Shape::dim;
     const unsigned rows = P::rows(a), d = threadIdx.x * 4U;
     const float* st = ws + std::size_t(splits) * rows * heads * D;
+    unsigned active_splits = nonempty_splits ? nonempty_splits : splits;
+    if constexpr (DenseCanonicalDecode<P>) {
+        const unsigned position = P::position(a) + row;
+        active_splits = attn_split::decode_split_plan(position, P::window(a), attn_split::kLongContextDecodeShape).splits;
+        if (active_splits <= 1U) return;
+    }
+    const auto partial = [&](unsigned z) {
+        const float* record = st + ((std::size_t(z) * rows + row) * heads + head) * 2U;
+        return attn_split::LseStats<float>{record[0], record[1]};
+    };
     float m = -__builtin_huge_valf();
-    for (unsigned z = 0; z < splits; ++z) { const float v = st[((std::size_t(z) * rows + row) * heads + head) * 2U]; m = v > m ? v : m; }
+    for (unsigned z = 0; z < active_splits; ++z) m = partial(z).maximum_with(m);
     float l = 0.0F, o[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    for (unsigned z = 0; z < splits; ++z) {
+    for (unsigned z = 0; z < active_splits; ++z) {
+        const auto stats = partial(z);
+        if (!stats.present()) continue;
+        const float w = __builtin_amdgcn_exp2f(stats.maximum - m);
+        stats.add_mass(w, l);
         const std::size_t at = (std::size_t(z) * rows + row) * heads + head;
-        const float mz = st[at * 2U];
-        if (!(mz > -__builtin_huge_valf())) continue; // empty split
-        const float w = __builtin_amdgcn_exp2f(mz - m);
-        l += w * st[at * 2U + 1U];
         const float4 v = *reinterpret_cast<const float4*>(ws + at * D + d);
         o[0] += w * v.x; o[1] += w * v.y; o[2] += w * v.z; o[3] += w * v.w;
     }
@@ -716,6 +836,7 @@ template <class P, bool CheckLaunch = false>
 inline std::conditional_t<CheckLaunch, hipError_t, void> launch(
     const typename P::Args& a, unsigned heads, hipStream_t stream, float* ws = nullptr, unsigned splits = 1,
     unsigned seg_tiles = 0) {
+    static_assert(!DenseFarNear<P>, "far and near use separate work-group bodies");
     using S = typename P::Shape;
     const unsigned rows = P::rows(a);
     if (!rows) {
@@ -724,7 +845,8 @@ inline std::conditional_t<CheckLaunch, hipError_t, void> launch(
     }
     if (!ws) splits = 1;
     if (splits == 1U) seg_tiles = 0; // one segment: the direct path is bitwise the one-segment combine
-    const dim3 grid((rows + S::positions - 1U) / S::positions, heads / S::group, splits);
+    constexpr unsigned positions = positions_per_block<P>();
+    const dim3 grid((rows + positions - 1U) / positions, heads / S::group, splits);
     if constexpr (!requires(typename P::Args args) { P::bind_device_step(args); } &&
                   !requires(typename P::Args args) { P::key_range(args); }) {
         if (grid.x > 1U && grid.y > 1U && splits == 1U && longest_first_prefill()) {

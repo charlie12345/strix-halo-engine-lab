@@ -5,6 +5,7 @@
 #include "strix/profiles/gemma4.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "gemma4/eagle/session.hpp"
+#include "gemma4/prefill/low_bit.hpp"
 #include "gemma4/eagle/mtp/session.hpp"
 
 namespace strix::gemma4::engine {
@@ -27,6 +28,7 @@ struct Options {
     std::uint32_t deploy_node = 0;
     std::uint16_t port = 8080;
     Request request;
+    session::kv_precision::Resolution kv;
     profile::Resolution profile; // --profile exact|fast|turbo|quality, resolved and exported by parse_options
     profile::Inputs profile_inputs; // the explicit settings that resolution used (no decode regime): per-request re-resolution
     // Server only (prepare_serve): the decode attention (g4-dattn-f2) is resolved per request with the CLI's regime
@@ -34,6 +36,7 @@ struct Options {
     DecodeAttentionBands decode_bands;
     bool inspect = false, help = false;
 };
+void bind_main_device(int& argc, char** argv);
 Options parse_options(int argc, char** argv);
 // The decode regime of one decode run on this device (prompt length and the ladder execution word): the single place
 // the one-prompt CLI and the server spell it. No regime off gfx1151 or without a device backend.
@@ -90,7 +93,8 @@ enum class NativeInputContinuation { off, exact_g4_v1 };
 // `bands` (server, TURBO): per-request decode attention; the shadow mirror and scratch are then allocated for the
 // largest context and every stream binds its own form (empty: the process form, STRIX_G4_DECODE_ATTN).
 std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect = false,
-    NativeInputContinuation continuation = NativeInputContinuation::off, DecodeAttentionBands bands = {});
+    NativeInputContinuation continuation = NativeInputContinuation::off, DecodeAttentionBands bands = {},
+    prefill::LowBit low_bit = prefill::LowBit::off);
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend = nullptr, bool prepare = true, LinearView head = {});
 #endif

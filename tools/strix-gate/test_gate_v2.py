@@ -800,17 +800,23 @@ class HeadFormat(unittest.TestCase):
                     target.write_bytes(original)
 
     def test_turbo_tier_relaxes_only_its_bars(self):
-        # flip ratio 32 / 20 = 1.6: above the FAST 1.5, inside the TURBO 2.0; every other rule is unchanged
+        # A flip ratio of 2.4 failed the old TURBO bar.
         with tempfile.TemporaryDirectory() as d:
-            d = self.kit(d, [f"w{i:02d}" for i in range(13)], null_ids=20, cand_ids=32)
+            d = self.kit(d, [f"w{i:02d}" for i in range(13)], null_ids=20, cand_ids=48)
             rc, out = self.gate(d, "--tier", "turbo")
             self.assertEqual(rc, 0, out)
-            self.assertIn("TIER turbo: KL <= 0.05, top-1 >= 0.9, dNLL <= 0.03, route flip ratio <= 2", out)
-            self.assertIn("= 1.60 (<= 2)", out)
-            self.assertIn("max(0.05, 1.5 x null", out)
+            self.assertIn("TIER turbo: KL <= 0.12, top-1 >= 0.85, dNLL <= 0.06, route flip ratio <= 3", out)
+            self.assertIn("hard window limits KL <= 0.5, top-1 >= 0.70", out)
+            self.assertIn("= 2.40 (<= 3)", out)
+            self.assertIn("max(0.12, 1.5 x null", out)
             doc = json.loads((d / "g.json").read_text(encoding="utf-8"))
             self.assertEqual(doc["tier"], "turbo")
-            self.assertEqual((doc["limits"]["max_kl"], doc["limits"]["min_rows"]), (0.05, 800))
+            self.assertEqual(doc["limits"], v2.TURBO_LIMITS)
+        with tempfile.TemporaryDirectory() as d:
+            d = self.kit(d, [f"w{i:02d}" for i in range(13)], null_ids=20, cand_ids=64)
+            rc, out = self.gate(d, "--tier", "turbo")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL flip_ratio", out)
         with tempfile.TemporaryDirectory() as d:   # turbo keeps the >= 800 row rule
             rc, out = self.gate(self.kit(d, [f"w{i:02d}" for i in range(12)]), "--tier", "turbo")
             self.assertEqual(rc, 2, out)
@@ -832,17 +838,30 @@ class HeadFormat(unittest.TestCase):
         rng = np.random.default_rng(5)
         n = 63
         nll = np.full(n, 1.0)
-        args = ("w", np.full(n, 0.03), np.arange(n) < 58, nll, nll + rows_with_mean(n, 0.002, 0.001, rng), [0.001])
-        fast = v2.window_stats(*args)                          # KL 0.03 > 0.02; disagreement 5/63 = 0.079 > 0.07
+        args = ("w", np.full(n, 0.08), np.arange(n) < 56, nll, nll + rows_with_mean(n, 0.045, 0.001, rng), [0.001])
+        fast = v2.window_stats(*args)
         turbo = v2.window_stats(*args, limits=v2.TURBO_LIMITS)
-        self.assertEqual((fast["kl_limit"], turbo["kl_limit"]), (0.02, 0.05))
-        self.assertFalse(fast["checks"]["kl"])
-        self.assertTrue(turbo["checks"]["kl"])
-        self.assertAlmostEqual(turbo["top1_pass"], 0.90)
-        self.assertEqual(turbo["states"]["top1"], "pass")
-        self.assertEqual(set(v2.TURBO_LIMITS), set(v2.LIMITS))
+        self.assertEqual((fast["kl_limit"], turbo["kl_limit"]), (0.02, 0.12))
+        self.assertEqual((fast["state"], turbo["state"]), ("fail", "pass"))
+        self.assertAlmostEqual(turbo["top1_pass"], 0.85)
+        self.assertEqual(set(v2.TURBO_LIMITS) - set(v2.LIMITS), {"catastrophic_window_kl", "catastrophic_window_top1"})
         self.assertEqual({k for k in v2.LIMITS if v2.LIMITS[k] != v2.TURBO_LIMITS[k]},
                          {"max_kl", "min_top1", "max_dnll", "max_flip_ratio"})
+
+    def test_turbo_catastrophic_window_cannot_be_cleared_by_the_null_or_class(self):
+        limits = v2.TURBO_LIMITS
+        good = v2.window_stats("good", np.zeros(800), np.ones(800), np.ones(800), np.ones(800), [0.001], limits=limits)
+        nll = np.ones(100)
+        for kl, agrees, catastrophic in ((0.5, 70, []), (0.51, 70, ["kl"]), (0.5, 69, ["top1"])):
+            with self.subTest(kl=kl, agrees=agrees):
+                w = v2.window_stats("test", np.full(100, kl), np.arange(100) < agrees, nll, nll, [0.4],
+                                    limits=limits, null_top1s=[0.7])
+                p = v2.verdict([good, w], limits=limits)
+                self.assertEqual(w.get("catastrophic", []), catastrophic)
+                self.assertEqual(p["classes"][0]["state"], "pass")
+                self.assertEqual(p["state"], "FAIL" if catastrophic else "PASS")
+                if catastrophic:
+                    self.assertIn("[catastrophic window:", v2.window_line(w, limits=limits))
 
     def test_head_gate_no_verdict(self):
         with tempfile.TemporaryDirectory() as d:

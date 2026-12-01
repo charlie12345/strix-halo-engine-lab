@@ -1,4 +1,5 @@
 #include "strix/profiles/gemma4.hpp"
+#include "gemma4/prefill/low_bit.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <cstdlib>
@@ -58,6 +59,14 @@ constexpr strix::profile::LadderRow dattn_band(std::uint64_t lo, std::uint64_t h
     row.band_evidence.gate_scope = dattn_gate_receipt;
     return row;
 }
+// An explicit measurement arm has no timed default and leaves existing ladder keys intact.
+constexpr Lever low_bit_prefill{
+    .name = prefill::low_bit_lever, .env = prefill::low_bit_switch, .builtin = "off",
+    .kind = Kind::bit_changing, .apps = engine, .off = "0",
+    .source = "HIP prefill Q8_0 x A8 or rotated IU4 x A4; FAST/TURBO measurement only",
+    .identity = {{{"off", "v1"}, {"0", "v1"}, {"q8_a8", prefill::low_bit_identity(prefill::LowBit::q8_a8)},
+                  {"iu4a4", prefill::low_bit_identity(prefill::LowBit::iu4a4)}}}};
+
 // Profile columns: default, fast, quality, turbo (an empty turbo cell reads the fast cell). One row per lever;
 // an owner merge (or a passed gate) flips its own `runnable` / `ready` column (and, if its switch name differs, `env`) on its own row.
 constexpr Lever table[] = {
@@ -418,11 +427,9 @@ Resolution resolve(Name profile, App app, const Inputs& inputs, std::span<const 
             if (lever.name == "decode_attention" && profile == Name::standard &&
                 (entry.value == "g4-dattn-f1" || entry.value == dattn_form_value)) {
                 namespace kvp = strix::session::kv_precision;
-                constexpr kvp::Caps caps{"gemma4", kvp::Precision::fp32,
-                    kvp::bit(kvp::Precision::fp16) | kvp::bit(kvp::Precision::int8)};
                 kvp::Request request;
                 kvp::set(request, entry.value == dattn_form_value ? "int8" : "fp16", lever.env);
-                (void)kvp::resolve(profile, request, caps);
+                (void)resolve_kv(profile, request, true);
             }
             if ((entry.status == Status::explicit_env || entry.status == Status::explicit_cli) && !lever.asset &&
                 entry.value != lever.builtin) {
@@ -438,7 +445,41 @@ Resolution resolve(Name profile, App app, const Inputs& inputs, std::span<const 
             }
             out.entries.push_back(std::move(entry));
     });
+    if (app == App::engine && (profile == Name::fast || profile == Name::turbo)) {
+        const auto* given = lookup(inputs.cli, low_bit_prefill.name);
+        const char* exported = environment(inputs.env, prefill::low_bit_switch);
+        if (given || exported) {
+            const std::string_view value = given ? std::string_view(*given) : std::string_view(exported);
+            const auto mode = prefill::parse_low_bit(value);
+            const auto status = mode == prefill::LowBit::off ? Status::off : given ? Status::explicit_cli : Status::explicit_env;
+            out.entries.push_back({&low_bit_prefill, mode == prefill::LowBit::off ? "off" : std::string(value), status});
+        }
+    }
     return out;
+}
+
+session::kv_precision::Resolution resolve_kv(Name tier, const session::kv_precision::Request& request, bool device) {
+    auto caps = kKvCaps;
+    if (!device) caps.supported = 0U;
+    return session::kv_precision::resolve(tier, request, caps);
+}
+
+std::string_view kv_decode_form(session::kv_precision::Precision precision) {
+    using session::kv_precision::Precision;
+    if (precision == Precision::int8) return dattn_form_value;
+    if (precision == Precision::fp16) return "g4-dattn-f1";
+    return "exact";
+}
+
+void observe_kv(session::kv_precision::Resolution& kv, const Resolution& profile) {
+    namespace kvp = session::kv_precision;
+    const auto* entry = profile.find("decode_attention");
+    if (!entry || (entry->value != "g4-dattn-f1" && entry->value != dattn_form_value)) return;
+    const auto precision = entry->value == dattn_form_value ? kvp::Precision::int8 : kvp::Precision::fp16;
+    if (kv.precision != precision) kv.source = kvp::Source::lever;
+    kv.precision = precision;
+    kv.form = kKvCaps.form(precision);
+    kv.note = "global decode mirror; native FP32 master";
 }
 
 std::vector<std::string> Resolution::notices() const {

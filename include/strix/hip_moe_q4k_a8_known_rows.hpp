@@ -89,7 +89,8 @@ struct PrefillRows {
     bool rawdots_bf16 = false;
 };
 // T CTAs: each row's clear, route checks and quantizer exactly as the window prologue.
-void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t);
+void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t,
+                              bool kquant_gate_a8 = false);
 // Prologue, GPU CSR over the T*top_k assignments (stable: rows then slots ascending per
 // expert, batches of consecutive assignments of one expert; row statuses folded into the
 // summary word), gate/up with the serial down activation quantizer and the integer down.
@@ -105,6 +106,7 @@ void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows,
 // 128-assignment batches, bit 2 compact 128-column tile, bit 3 unpadded XOR-permuted LDS rows,
 // bit 4 prologue FP16 image of the prompt rows, bit 6 short exact dequantization.
 // Form 3 selects the same schedules with STRIX_INTPREFILL_MOE_TUNE (default 0).
+// kquant_gate_a8_form selects Q4_K x A8 gate/up, Q4_K x A8 down or the FP16 Q6_K down trait.
 struct DirectBOperands { const unsigned char* gate=nullptr; const unsigned char* up=nullptr; };
 void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words,
     const unsigned char* gate, const unsigned char* up, unsigned down_type, const unsigned char* down_weights, hipStream_t,
@@ -113,7 +115,7 @@ void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned
 // code. Returns tested/admitted/mismatched counts for K-quant sub-blocks and Q5_1 blocks, then the same for the rejected
 // Q8_0 offset form (informational: it differs in the sign of zero) (synchronizes).
 // The kernels enqueue_prefill runs for this request, down type and form (receipts count GSQ rows per form).
-enum class PrefillKernelForm : unsigned { dot4, iu8_wmma, f16_wmma };
+enum class PrefillKernelForm : unsigned { dot4, iu8_wmma, f16_wmma, iu8_gate_f16_down };
 PrefillKernelForm prefill_kernel_form(const Request&, unsigned down_type, int form);
 // The MoE tune of a FP16 prefill call (STRIX_INTPREFILL_MOE_TUNE or the form, bit 1 cleared below 96 assignments per
 // expert); the GSQ FP16 kernels run it masked with gsq_f16_tune_mask (batch-major bit 1, A16 image bit 4, diagnostics).

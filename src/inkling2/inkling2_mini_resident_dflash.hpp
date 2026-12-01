@@ -4,14 +4,10 @@
 // stream, BF16 dense rows, embedding table + embedding norm, raw head rows and the committed tap plane (the DSpark tap
 // plan, visits 5 / 23 / 41 / 48, which the drafter's config.json must name in the same order). The model adapter only.
 
-#include "inkling2_mini_dspark_taps.hpp"
 #include "inkling2_mini_resident_decoder.hpp"
-#include "spec/dflash_resident.hpp"
+#include "spec/dflash/dflash_resident.hpp"
 
-#include <algorithm>
-#include <filesystem>
 #include <span>
-#include <stdexcept>
 
 namespace strix::inkling2 {
 
@@ -30,23 +26,39 @@ public:
     void head(const float* rows, unsigned count, float* logits) {
         target_->project_head(rows, std::span(logits, std::size_t{count} * kOutputVocabulary), false, count);
     }
+#if defined(__HIPCC__)
+    [[nodiscard]] q6p::Tensor prepare_selector_w6() {
+        auto& packed = target_->selector_w6_head_;
+        if (!packed) {
+            using Image = lowprec::hip_backend::w6::ResidentImage;
+            const auto& weights = target_->weights_;
+            if (!weights.compact_head_bound() || weights.bf16_bound()) {
+                packed = Image::from_device_bf16(weights.bf16("unembed.weight"), kOutputVocabulary, kHiddenWidth, stream());
+            } else {
+                const auto& head = weights.compact_head();
+                if (head.storage == weight::kQ8WeightStorage && head.rows >= kOutputVocabulary &&
+                    head.columns == kHiddenWidth && head.row_bytes == weight::Q8Storage::row_bytes(kHiddenWidth))
+                    packed = Image::from_device_q8(head.bytes, kOutputVocabulary, kHiddenWidth, stream());
+            }
+        }
+        return packed ? packed->view() : q6p::Tensor{};
+    }
+#endif
     [[nodiscard]] static unsigned vocab_out() { return kOutputVocabulary; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return target_->committed_taps(); }
 
-    // The drafter directory against this target, read before any device resource is reserved for it: empty when the
-    // drafter binds (hidden width, embedding vocabulary, tap visits in the tap plane's order), else the reason.
-    [[nodiscard]] static std::string problem(const std::filesystem::path& dir) {
-        try {
-            std::error_code error;
-            const auto c = std::filesystem::is_regular_file(dir, error)
-                ? spec::dflash::open_asset(dir).config : spec::dflash::load_config(dir);
-            if (c.hidden != kHiddenWidth) return "hidden width differs from the target";
-            if (c.mask_token >= kVocabulary || c.vocab < kOutputVocabulary) return "vocabulary differs from the target";
-            if (!std::ranges::equal(c.target_layers, MiniDSparkTapPlan::visits)) return "tap visits differ from the tap plan";
-            return {};
-        } catch (const std::exception& error) {
-            return error.what();
-        }
+    // Both small-row dense bindings keep a rounded projection's arithmetic
+    // per live row. Cap the graph's padding at the backend's short-row limit.
+    [[nodiscard]] static constexpr unsigned graph_context_rows() {
+#if defined(__HIPCC__)
+        return core::gemv_rows::max_rows;
+#else
+        return cuda_core::kMaxRows;
+#endif
+    }
+    [[nodiscard]] std::uint64_t graph_identity() const {
+        return (static_cast<std::uint64_t>(target_->backend_.lowbit_arithmetic()) << 1U) |
+               static_cast<std::uint64_t>(target_->backend_.lowbit_chunk());
     }
 
 private:

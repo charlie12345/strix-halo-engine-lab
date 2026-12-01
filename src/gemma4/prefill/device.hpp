@@ -1,4 +1,6 @@
 #pragma once
+
+#include "low_bit.hpp"
 #include "prefill.hpp"
 #include "attention.hpp"
 #include "gemma4/kernels/device.hpp"
@@ -148,6 +150,7 @@ struct Stats {
     };
     std::map<std::string, Kernel> kernels;
     std::size_t prepared_bytes = 0;
+    unsigned low_bit_matrices = 0;
     bool tiled = false, prepared = false;
     unsigned direct = 0;
     AttentionMode attention = AttentionMode::canonical;
@@ -169,7 +172,7 @@ class DevicePrefill {
     // Linears::exact prepares no FP16 panels. With WMMA attention it is only a
     // diagnostic arm (exact linears + g4-wmma-attn-v1), never an identity.
     DevicePrefill(HostWeights weights, RopeTables tables, Residency residency = Residency::host, bool profile = false,
-                  AttentionMode attention = attention_mode(), Linears linears = Linears::wmma);
+                  AttentionMode attention = attention_mode(), Linears linears = Linears::wmma, LowBit low_bit = LowBit::off);
     ~DevicePrefill();
     DevicePrefill(const DevicePrefill&) = delete;
     DevicePrefill& operator=(const DevicePrefill&) = delete;

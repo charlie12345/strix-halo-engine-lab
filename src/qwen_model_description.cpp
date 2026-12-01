@@ -1,4 +1,5 @@
 #include "strix/qwen_model_description.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
 
 #include <cmath>
 #include <limits>
@@ -188,6 +189,25 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
     check.fixed(file, "formats.dense_projection", Value{std::string("q8_0")});
     check.fixed(file, "formats.normalization", Value{std::string("f32")});
     check.fixed(file, "formats.index_projection", Value{std::string("bf16")});
+    // Residency thresholds and grouped-prefill bands are model data; the generated header is the
+    // compiled copy the CUDA hybrid and the qualification registry consume, so the file must equal it.
+    {
+        namespace data = model_data::qwen3_8_flash_next;
+        check.fixed(file, "residency.drop_draft_below_mib", Value{data::residency::drop_draft_below_mib});
+        check.fixed(file, "residency.veto_slot_loss_permille", Value{data::residency::veto_slot_loss_permille});
+        Value::Array bands;
+        namespace rows = data::moe::prefill_operands;
+        for (std::size_t i = 0; i < rows::count; ++i) {
+            Value::Table row;
+            row.emplace("id", Value{std::string(rows::id[i])});
+            row.emplace("device", Value{std::string(rows::device[i])});
+            row.emplace("operand", Value{std::string(rows::operand[i])});
+            row.emplace("first", Value{rows::first[i]});
+            row.emplace("last", Value{rows::last[i]});
+            bands.push_back(Value{std::move(row)});
+        }
+        check.fixed(file, "moe.prefill_operands", Value{std::move(bands)});
+    }
     check.unknown(file.fields);
     if (check.errors.empty()) {
         const auto error = out.validate();

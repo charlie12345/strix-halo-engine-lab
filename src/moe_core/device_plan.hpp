@@ -386,7 +386,8 @@ __global__ __launch_bounds__(P::kThreads) void csr_scatter_kernel(typename P::Vi
         unsigned active=STRIX_DEVICE_PLAN_BALLOT(valid),peers=0U;
 #if defined(__HIPCC__)
         while(active) {
-            const unsigned leader_e=static_cast<unsigned>(__shfl(static_cast<int>(e),__ffs(active)-1,32));
+            const int leader = static_cast<int>(__ffs(active)) - 1;
+            const unsigned leader_e = static_cast<unsigned>(__shfl(static_cast<int>(e), leader, 32));
             const unsigned same=STRIX_DEVICE_PLAN_BALLOT(valid&&e==leader_e)&active;
             if(valid&&e==leader_e)peers=same;
             active&=~same;

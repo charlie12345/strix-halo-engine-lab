@@ -241,7 +241,8 @@ __device__ __forceinline__ void dot_masked_inputs(const packed::PackedMatrix& ma
     }
 }
 
-template <packed::MatrixFormat Format, unsigned Columns, unsigned Outputs>
+// Small windows fit in the dot's input registers, so they can compile out packed shared staging.
+template <packed::MatrixFormat Format, unsigned Columns, unsigned Outputs, bool CanStage = true>
 struct UnionWeightTile {
     packed::PackedMatrix matrix;
     unsigned col, stride, live, width;
@@ -250,7 +251,7 @@ struct UnionWeightTile {
     __device__ __forceinline__ UnionWeightTile(const packed::PackedMatrix& source, unsigned first, unsigned half_stride,
                                               unsigned live_columns, unsigned k, unsigned lane, bool stage,
                                               unsigned* scratch, unsigned warp_words)
-        : matrix(source), col(first), stride(half_stride), live(live_columns), width(k), staged(stage),
+        : matrix(source), col(first), stride(half_stride), live(live_columns), width(k), staged(CanStage && stage),
           allow_aligned(reinterpret_cast<std::uintptr_t>(source.codes) % sizeof(unsigned) == 0U) {
         if (staged) {
             matrix = stage_union_weights<Format, Columns, Outputs>(source, col, stride, live, width, lane,
@@ -263,7 +264,7 @@ struct UnionWeightTile {
     template <unsigned Inputs, class Input>
     __device__ __forceinline__ void dot(const Input* const (&inputs)[Inputs], unsigned count, unsigned lane,
                                        float (&out)[Inputs][Outputs]) const {
-        dot_masked_inputs<Format, Columns, Inputs, Outputs, true>(matrix, col, stride, live, inputs,
+        dot_masked_inputs<Format, Columns, Inputs, Outputs, CanStage>(matrix, col, stride, live, inputs,
                                                                  (1U << count) - 1U, width, lane, out, staged,
                                                                  allow_aligned);
     }

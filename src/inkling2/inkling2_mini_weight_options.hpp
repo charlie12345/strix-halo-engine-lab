@@ -1,6 +1,8 @@
 #pragma once
 
+#include "inkling2_mini_integer_policy.hpp"
 #include "core/resident_row_plan.hpp"
+#include "core/sp4_mma1_rows.hpp"
 #include "inkling2_mini_resident_route.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/env_flags.hpp"
@@ -18,8 +20,10 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <optional>
 #include <ostream>
@@ -60,6 +64,25 @@ inline const weight::WeightLoadPolicy& mini_weight_load_policy(const MiniWeightO
 // The PR's calibrated and qualification routes used the shared FP16 tile arithmetic.
 inline constexpr auto kMiniLowBitArithmetic = core::LowBitArithmetic::f16_group_scale;
 inline constexpr auto& kMiniLowBitConsumers = core::kResidentLowBitTileArithmeticHip;
+static_assert(kMiniCudaSp4Identity == core::kSp4Mma1Identity);
+
+inline bool mini_cuda_sp4_qualification(const MiniWeightOptions& options) noexcept {
+    return options.qualify_decode_only && options.qualify != nullptr &&
+           weight::same_id(options.qualify->id, weight::kAttentionHeadSP4TPolicy.id);
+}
+
+
+// A fixed decode image belongs to the whole instance. The legacy width-banded image keeps its existing policy.
+inline constexpr bool mini_compact_weight_pass(bool compact, bool bf16, bool request_enabled, bool fixed_decode,
+                                               MiniAppendKind kind, unsigned rows, unsigned cohort_rows = 0U) {
+    if (fixed_decode) return kind != MiniAppendKind::prefill;
+    if (!compact || !request_enabled) return false;
+    if (!bf16) return true;
+    if (cohort_rows != 0U)
+        return mini_lowbit_receipt_width(cohort_rows) && mini_lowbit_receipt_width(rows);
+    return kind == MiniAppendKind::verify ||
+           (kind == MiniAppendKind::decode && mini_lowbit_receipt_width(rows));
+}
 
 inline bool mini_lowbit_storage(weight::FormatId f) {
     return f == weight::kQ4G64WeightStorage || f == weight::kQ6G64WeightStorage || f == weight::kSP4TWeightStorage;
@@ -310,6 +333,14 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
 inline moe_core::grouped_w4a4::Activations mini_moe_w4a4_class(const profile::Resolution& tier) {
     using A = moe_core::grouped_w4a4::Activations;
     const auto* entry = tier.find(kMiniMoeW4a4);
+    if (const auto* fp8 = tier.find(kMiniPromptFp8); fp8 && fp8->value != "0") {
+        if (fp8->value != "1") throw std::invalid_argument("STRIX_INK_PREFILL_FP8 must be 0 or 1");
+        if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires FAST or TURBO");
+        if (!entry || entry->value == "0") return A::mxfp8;
+        if (entry->value == "r2") return A::mxfp8_r2;
+        throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires STRIX_INK_MOE_W4A4=0 or r2");
+    }
     if (entry == nullptr || entry->value == "0") return A::bf16;
     if (entry->value == "1") return A::nvfp4;
     if (entry->value == "mse") return A::nvfp4_mse;
@@ -344,7 +375,22 @@ inline bool mini_experts_nvfp4(const profile::Resolution& tier) {
     throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0 or 1");
 }
 
+inline bool mini_experts_sp3(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniExpertsSp3);
+    if (entry == nullptr || entry->value == "0") return false;
+    if (entry->value == "1") return true;
+    throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3 must be 0 or 1");
+}
+
 inline void require_mini_expert_consumer(const profile::Resolution& tier, bool supports_narrow_experts) {
+    if (mini_experts_sp3(tier)) {
+        if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires --profile fast or turbo");
+        if (!supports_narrow_experts)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires native HIP model execution");
+        if (mini_experts_nvfp4(tier))
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires STRIX_MOE_EXPERTS_NVFP4=0");
+    }
     if (!mini_experts_nvfp4(tier)) return;
     if (tier.profile == profile::Name::standard)
         throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=1 is forbidden under --profile exact");
@@ -596,7 +642,30 @@ struct MiniDecoderLevers {
     bool prepared_round_fold = false;  // the prepared-attention round fold runs
     MiniHead head{};                   // the greedy head the decoder runs (screened-head lever) and why
     unsigned verify_rows = 0U;         // verify rows level admitted (mini_verify_rows: 0 off, 1 rows, 2 rows + lanes pick)
+    bool dense_a4w4 = false;           // the A4W4 dense projections run (mini_dense_a4w4 roles; HIP builds the images)
 };
+
+// The lever value as role bits: "0" / absent = none, "all", or a set of the letters q r g k v o (each at most once).
+inline unsigned mini_dense_a4w4_roles(std::string_view value) {
+    if (value.empty() || value == "0") return 0U;
+    if (value == "all") return kMiniDenseAll;
+    constexpr std::string_view letters = "qrgkvo";
+    unsigned roles = 0U;
+    for (const char c : value) {
+        const auto at = letters.find(c);
+        if (at == std::string_view::npos || (roles & (1U << at)) != 0U)
+            throw std::invalid_argument("STRIX_INK_DENSE_A4W4 must be 0, all, or distinct letters of qrgkvo");
+        roles |= 1U << at;
+    }
+    return roles;
+}
+inline unsigned mini_dense_a4w4(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniDenseA4w4);
+    const unsigned roles = entry == nullptr ? 0U : mini_dense_a4w4_roles(entry->value);
+    if (roles != 0U && tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_INK_DENSE_A4W4 requires FAST or TURBO");
+    return roles;
+}
 
 // The one place a resident decoder takes its resolved profile levers; the serial CLI, the gate and the server all call
 // it, so a lever cannot reach one entry point and not the others. Returns what the backend admitted (a lever the target
@@ -604,10 +673,13 @@ struct MiniDecoderLevers {
 template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a4::Activations moe_w4a4,
                                          bool combine_image, bool prepared_round_fold, bool attn_projected_bias,
-                                         bool screened_head, unsigned verify_rows) {
+                                         bool screened_head, unsigned verify_rows, bool route_prune,
+                                         unsigned dense_a4w4 = 0U) {
+    decoder.set_route_prune(route_prune);
     decoder.set_moe_w4a4(moe_w4a4);
     decoder.set_attention_projected_bias(attn_projected_bias);
     MiniDecoderLevers levers;
+    levers.dense_a4w4 = decoder.set_dense_a4w4(dense_a4w4);
     levers.prepared_round_fold = decoder.set_prepared_round_fold(prepared_round_fold);
     levers.down_image = decoder.set_combine_image(combine_image);
     levers.verify_rows = decoder.set_verify_rows(verify_rows);
@@ -623,7 +695,8 @@ template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolution& tier) {
     return configure_mini_decoder(decoder, mini_moe_w4a4_class(tier), mini_combine_image(tier),
                                   mini_prepared_round_fold(tier), mini_attn_projected_bias(tier),
-                                  mini_screened_head(tier), mini_verify_rows(tier));
+                                  mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier),
+                                  mini_dense_a4w4(tier));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only
@@ -634,6 +707,8 @@ inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(moe_core::grouped
                                                                 std::string_view backend) {
     using A = moe_core::grouped_w4a4::Activations;
     if (activations == A::bf16) return activations;
+    if (moe_core::grouped_w4a4::uses_mxfp8(activations) && backend != "cuda")
+        throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires CUDA sm120");
     const bool rotated = activations == A::iu4_rot;
     if (rotated ? backend != "hip" : backend != "cuda")
         throw std::invalid_argument(std::string("STRIX_INK_MOE_W4A4 selects ") +
@@ -661,6 +736,8 @@ inline constexpr std::string_view kMiniBuildBackend = "cuda";
     return hip ? strix::spec::kFixedReprobeInterval : model_data::inkling2_mini::drafter::policy::probe_loss::cuda;
 }
 inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "hip");
+// models/inkling2-mini.toml [drafter.policy] probe_drafts (spec::ArmSelectorConfig::probe_drafts), every backend.
+inline constexpr bool kMiniProbeDrafts = model_data::inkling2_mini::drafter::policy::probe_drafts;
 
 // The backend's measured live-lane limit (models/inkling2-mini.toml [drafter.policy.lane_max_live]), capped by the cohort.
 [[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {
@@ -716,14 +793,44 @@ inline bool mini_residual_bank_batch_switch() {
     return strix::env_flag_default_on("STRIX_RESIDUAL_BANK_BATCH");
 }
 
-inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& options, profile::Inputs inputs) {
+// A Resolution keeps a pointer to the Engine it resolved against, so the SP3 variant of `engine` (its table plus the
+// SP3 qualification row) must outlive the call: one stable object per distinct engine, never a local copy.
+inline const profile::Engine& mini_sp3_engine(const profile::Engine& engine) {
+    static std::mutex lock;
+    static std::deque<profile::Engine> pool;
+    const std::lock_guard guard(lock);
+    for (const auto& known : pool)
+        if (known.tag == engine.tag && known.allow_env == engine.allow_env && known.quality_rows == engine.quality_rows &&
+            known.turbo_version == engine.turbo_version && known.variants.data() == engine.variants.data() &&
+            known.variants.size() == engine.variants.size() && known.ladder.data() == engine.ladder.data() &&
+            known.ladder.size() == engine.ladder.size())
+            return known;
+    auto& added = pool.emplace_back(engine);
+    added.table = kMiniSp3Levers;
+    return added;
+}
+
+inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& options, profile::Inputs inputs,
+                                                       const profile::Engine& engine = kMiniProfile) {
     if (options.qualify && weight::is_strixpack_storage(options.qualify->target)) {
         const auto entry = std::ranges::find_if(kMiniProfile.table, [&](const profile::Lever& lever) {
             return weight::id_has_key(options.qualify->id, lever.name);
         });
         if (entry != kMiniProfile.table.end()) inputs.cli.emplace_back(entry->name, entry->target);
     }
-    return profile::resolve(kMiniProfile, inputs);
+    const auto* cli = profile::last_setting(inputs.cli, kMiniExpertsSp3);
+    const char* env = profile::environment(inputs.env, kMiniExpertsSp3Lever.env);
+    const bool sp3 = cli ? *cli != "0" : env && std::string_view(env) != "0";
+    auto resolved = profile::resolve(sp3 ? mini_sp3_engine(engine) : engine, inputs);
+    for (auto& entry : resolved.entries) {
+        if (entry.lever && entry.lever->name == kMiniCudaSp4 && entry.value != "0" &&
+            mini_lowbit_head_explicit(entry)) {
+            entry.value = "0";
+            entry.status = profile::Status::off;
+            entry.reason = "use --qualify-decode-weights for the CUDA SP4 qualification arm";
+        }
+    }
+    return resolved;
 }
 
 inline std::optional<weight::StrixPackLoad> admit_mini_strixpack_receipt(profile::Resolution& tier) {
@@ -751,12 +858,16 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
         ((tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo) || options.disable_q8 ||
          !native_execution))
         throw std::invalid_argument("--qualify-weights requires --profile fast or turbo and native model execution");
+    if (mini_integer_selection(tier).active() && !native_execution)
+        throw std::invalid_argument("Inkling 2 Mini integer projection measurement requires native execution");
     static_cast<void>(mini_moe_w4a4(tier));  // refuse a malformed or unrunnable explicit switch early
     static_cast<void>(mini_prepared_round_fold(tier));
     static_cast<void>(mini_combine_image(tier));
     static_cast<void>(mini_attn_projected_bias(tier));
     static_cast<void>(mini_screened_head(tier));
     static_cast<void>(mini_verify_rows(tier));
+    if (mini_route_prune(tier) && !native_execution)
+        throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE=1 requires native Inkling execution");
     mini_defer_vision_recipe(tier);  // image input only: re-admitted and checked by the image opener
     require_mini_expert_consumer(tier, native_execution);
     static_cast<void>(mini_controller_one_plane(tier));
@@ -765,6 +876,7 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
         throw std::invalid_argument("the low-bit arithmetic candidate requires native HIP execution");
     static_cast<void>(mini_lowbit_head(tier));
     spec::require_block_draft_execution(spec::block_draft_selection(tier));
+    static_cast<void>(mini_dense_a4w4(tier));
     return tier;
 }
 
@@ -848,6 +960,17 @@ inline moe_core::grouped_w4a4::Activations mini_prompt_moe(const MiniWeightOptio
     inputs.regime.promotion_execution = promoted;
     auto selected = resolve_mini_weight_profile(options, inputs);
     admit_mini_strixpack_receipt(selected);
+    if (mini_integer_selection(selected).prefill_moe != MiniIntegerMode::off) {
+        const auto legacy = std::ranges::find_if(selected.entries, [](const profile::Entry& entry) {
+            return entry.lever->name == kMiniMoeW4a4;
+        });
+        if (legacy != selected.entries.end() && legacy->value != legacy->lever->off) {
+            legacy->value = legacy->lever->off;
+            legacy->status = profile::Status::off;
+            legacy->reason = "the explicit integer prefill measurement owns the expert projections";
+            legacy->ladder.clear();
+        }
+    }
     if (!promoted.empty()) mini_print_promotion_receipt(selected, profile::Phase::prefill);
     if (print)
         for (const auto& entry : selected.entries)
@@ -899,21 +1022,50 @@ inline std::string mini_decode_execution(const MiniPromptExecution& run, weight:
 // the tier below (builtin "0"), the route line saying why. An explicit setting was applied at parsing
 // (apply_mini_lowbit_head) and stands. Returns the regime's entry (mini_record_decode_entry stamps it into the receipt).
 inline profile::Resolution mini_resolve_decode_weights(const MiniWeightOptions& options, std::string_view device,
-                                                       weight::WeightLoadExtent extent, const MiniPromptExecution& run) {
+                                                       weight::WeightLoadExtent extent, const MiniPromptExecution& run,
+                                                       const profile::Engine& engine = kMiniProfile) {
     auto inputs = options.tier;
     const auto execution = mini_decode_execution(run, extent);
+    const auto promoted = mini_promotion_execution(run, mini_decode_workload(run, extent));
     inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, execution};
-    return resolve_mini_weight_profile(options, inputs);
+    inputs.regime.promotion_execution = promoted;
+    return resolve_mini_weight_profile(options, inputs, engine);
 }
 
 inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::string_view device,
                                               weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                              bool hip) {
-    const auto decoded = mini_resolve_decode_weights(options, device, extent, run);
-    const auto* entry = decoded.find(kMiniLowBitHead);
-    if (entry == nullptr) return {};
-    if (!mini_lowbit_head_explicit(*entry)) apply_mini_lowbit_head(options, decoded, hip);
-    return *entry;
+                                              bool hip, const profile::Engine& engine = kMiniProfile) {
+    const auto decoded = mini_resolve_decode_weights(options, device, extent, run, engine);
+    if (hip || run.backend != "cuda") {
+        const auto* entry = decoded.find(kMiniLowBitHead);
+        if (!entry) return {};
+        if (!mini_lowbit_head_explicit(*entry)) apply_mini_lowbit_head(options, decoded, hip);
+        return *entry;
+    }
+    const auto* entry = decoded.find(kMiniCudaSp4);
+    if (!entry) return {};
+
+    auto selected = *entry;
+    if (run.backend != "cuda" || (decoded.profile != profile::Name::fast && decoded.profile != profile::Name::turbo))
+        return selected;
+    if (mini_cuda_sp4_qualification(options) && options.require_decode_pack) {
+        selected.value = "mma1";
+        selected.status = profile::Status::unqualified;
+        selected.reason = "explicit decode qualification";
+        return selected;
+    }
+    if (selected.value != "mma1") return selected;
+    if (!mini_lowbit_head_explicit(selected) && selected.status == profile::Status::set && !selected.ladder.empty() &&
+        !options.qualify && !options.qualify_q8 && !options.lowbit_turbo && !options.disable_q8) {
+        options.qualify = &weight::kAttentionHeadSP4TPolicy;
+        options.qualify_decode_only = true;
+        options.governed_sp4 = true;
+    } else {
+        selected.value = "0";
+        selected.status = profile::Status::off;
+        selected.reason = "requires a matching CUDA receipt or explicit decode qualification";
+    }
+    return selected;
 }
 
 // Both entry points price the request's prompt plus its generation budget, as one logical lane.
@@ -987,6 +1139,19 @@ inline void mini_record_decode_entry(profile::Resolution& receipt, profile::Entr
     }
 }
 
+// Resolve the prompt's MoE arithmetic class and the explicit A4W4 projection selection together.
+// `run`: as mini_prompt_moe. Returns the MoE class it bound.
+template <class Decoder>
+moe_core::grouped_w4a4::Activations mini_prompt_select(Decoder& decoder, const MiniWeightOptions& options,
+                                                       std::string_view device, std::uint64_t tokens, bool print = true,
+                                                       const MiniPromptExecution& run = {}) {
+    profile::Resolution selected;
+    const auto moe = mini_prompt_moe(options, device, tokens, print, &selected, run);
+    decoder.set_moe_w4a4(moe);
+    static_cast<void>(decoder.set_dense_a4w4(mini_dense_a4w4(selected)));
+    return moe;
+}
+
 inline const char* mini_profile_name(profile::Name tier) {
     return tier == profile::Name::standard ? "exact" : profile::name(tier);
 }
@@ -1020,7 +1185,14 @@ inline weight::WeightLoadPlan resolve_mini_resident_weight_load(profile::Name ti
     constexpr std::array consumers{weight::kBf16WeightStorage, weight::kQ8WeightStorage,
                                    weight::kQ4G64WeightStorage, weight::kQ6G64WeightStorage,
                                    weight::kSP4TWeightStorage};
-    const std::span<const weight::FormatId> formats(consumers.data(), scope.backend == weight::Backend::hip ? 5U : 2U);
+    constexpr std::array cuda_consumers{weight::kBf16WeightStorage, weight::kQ8WeightStorage,
+                                        weight::kSP4TWeightStorage};
+    const bool cuda_sp4 = mini_cuda_sp4_qualification(options) &&
+        (options.governed_sp4 || options.require_decode_pack) &&
+        (tier == profile::Name::fast || tier == profile::Name::turbo);
+    const auto formats = scope.backend == weight::Backend::hip
+        ? std::span<const weight::FormatId>(consumers)
+        : std::span<const weight::FormatId>(cuda_consumers).first(cuda_sp4 ? 3U : 2U);
     const auto& policy = mini_weight_load_policy(options);
     const bool qualify = options.qualify_q8 || options.qualify != nullptr;
     if (mini_may_load_lowbit_row(tier, options, scope.backend, extent)) {
@@ -1076,6 +1248,7 @@ inline weight::WeightLoadPlan mini_plain_weight_fallback(profile::Name tier, con
     incumbent.qualify = nullptr;
     incumbent.qualify_q8 = false;
     incumbent.qualify_decode_only = false;
+    incumbent.governed_sp4 = false;
     incumbent.require_decode_pack = false;
     incumbent.governed_sp4 = false;
     incumbent.lowbit_turbo = false;

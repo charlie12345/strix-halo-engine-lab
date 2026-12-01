@@ -1,5 +1,6 @@
 #include "strix/serve/cohort_passes.hpp"
 
+#include <array>
 #include <cstdio>
 
 namespace {
@@ -57,10 +58,68 @@ void coverage() {
     }
 }
 
+void chunk_coverage() {
+    using strix::serve::plan_cohort_chunk_passes;
+    // An eight-lane chunk can share its narrower operators. Two such chunks
+    // share one wide operator, with the last two lanes in another pass.
+    const std::size_t chunks[] = {8, 8, 2};
+    const std::size_t passes[] = {2, 1};
+    const auto plan = plan_cohort_chunk_passes(chunks, passes, 18);
+    check(plan.size() == 2U, "two physical passes", 18, 16);
+    if (plan.size() == 2U) {
+        check(plan[0].first_member == 0U && plan[0].members == 16U && plan[0].first_chunk == 0U && plan[0].chunks == 2U,
+              "two chunks share one forward", 18, 16);
+        check(plan[1].first_member == 16U && plan[1].members == 2U && plan[1].first_chunk == 2U && plan[1].chunks == 1U,
+              "tail pass starts at the next member", 18, 16);
+    }
+    const auto one = plan_cohort_chunk_passes(chunks, {}, 18);
+    check(one.size() == 1U && one.front().members == 18U && one.front().chunks == 3U,
+          "implicit single forward", 18, 0);
+    const auto rejects = [](std::span<const std::size_t> sizes, std::span<const std::size_t> caps, std::size_t members) {
+        try { static_cast<void>(plan_cohort_chunk_passes(sizes, caps, members)); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(rejects(chunks, std::array<std::size_t, 1>{2}, 18), "missing chunks", 18, 16);
+    check(rejects(chunks, std::array<std::size_t, 1>{4}, 18), "extra chunks", 18, 16);
+    check(rejects(chunks, std::array<std::size_t, 2>{0, 3}, 18), "empty pass", 18, 16);
+    check(rejects(std::array<std::size_t, 2>{18, 0}, {}, 18), "empty chunk", 18, 16);
+    check(rejects(chunks, passes, 17), "extra members", 17, 16);
+    check(rejects(chunks, passes, 19), "missing members", 19, 16);
+}
+
+void active_row_coverage() {
+    using strix::serve::CohortRowPrefix;
+    using strix::serve::plan_cohort_row_order;
+    std::array<CohortRowPrefix, 16> windows{};
+    for (std::size_t member = 0; member < windows.size(); ++member)
+        windows[member] = {2, 1U + (member % 2U)};
+    const auto plan = plan_cohort_row_order(windows);
+    check(plan.rows.size() == 32U && plan.active == 24U, "active union excludes eight padded routes", 16, 16);
+    std::array<std::array<unsigned, 2>, 16> seen{};
+    for (std::size_t i = 0; i < plan.rows.size(); ++i) {
+        const auto [member, row] = plan.rows[i];
+        ++seen.at(member).at(row);
+        check((i < plan.active) == (row < windows[member].active), "active rows before padding", 16, 16);
+        if (i != 0U && i != plan.active) {
+            const auto prev = plan.rows[i - 1U];
+            check(prev.member < member || (prev.member == member && prev.row < row), "keep order within each prefix", 16, 16);
+        }
+    }
+    for (const auto& rows : seen)
+        check(rows[0] == 1U && rows[1] == 1U, "every destination included once", 16, 16);
+    bool rejected = false;
+    try { static_cast<void>(plan_cohort_row_order(std::array{CohortRowPrefix{2, 3}})); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "reject invalid prefix", 16, 16);
+}
+
 }  // namespace
 
 int main() {
     coverage();
+    chunk_coverage();
+    active_row_coverage();
     if (failures) {
         std::fprintf(stderr, "cohort passes tests: %d failures\n", failures);
         return 1;

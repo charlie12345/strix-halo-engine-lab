@@ -255,6 +255,9 @@ public:
     // Engine's tabled verify wall at `rows`: the shape of the cost curve; measured walls set its scale and replace
     // the seed where measured. context: the bin to seed; the default seeds every bin.
     void seed_cost(std::uint32_t rows, double ms, std::uint64_t context = ~0ULL);
+    // Relative verify prices by physical rows - 1. A measured or persisted price
+    // in the same context band anchors the shape. Exact-width prices take precedence.
+    void seed_verify_shape(std::vector<double> shape);
     void seed_model_survival(std::span<const double> conditional_by_depth, double weight = 8.0);
     // The step's lookup proposal (if any) is kept and scored against the tokens emitted from now on, whatever runs,
     // one pending proposal per copy run (overlapping cursor proposals are not counted twice).
@@ -263,6 +266,11 @@ public:
     void observe(const Outcome& outcome, std::span<const std::uint32_t> emitted);
     // The stream restarted elsewhere (new request / non-contiguous position): drop unresolved proposals.
     void reset_pending() { pending_.clear(); }
+    // An ArmSelector probe episode of this arm (ArmSelectorConfig::probe_drafts): while on, decide() does not answer
+    // serial when a drafting window is legal (neither the unmeasured plain row nor a retreat bar): the episode measures
+    // the arm drafting, not its arbiter's abstention (a serial pass is the target's plain rate, the same for every arm).
+    void set_probe(bool on) noexcept { probing_ = on; }
+    [[nodiscard]] bool probing() const noexcept { return probing_; }
     // ChanceWindow returns the configured cost. Adaptive interpolates between measured windows, never below a smaller
     // measured window. Adaptive seeded costs (learn_costs = false) add a fitted or fixed context cost.
     [[nodiscard]] double verify_ms(std::uint32_t rows, std::uint64_t context = 0) const;
@@ -292,6 +300,7 @@ private:
     struct Pending { std::vector<std::uint32_t> tokens; std::uint32_t bucket = 0, matched = 0; std::uint64_t run = 0; };
     // [rows]; seed_lo / seed_hi: the context range the seed table was given for (positions; bin 0 when seeded everywhere)
     struct Costs { std::vector<double> ms, weight, seed; std::uint64_t seed_lo = 0, seed_hi = 2048; };
+    std::vector<double> verify_shape_;
     [[nodiscard]] double known_ms(const Costs& c, std::uint32_t rows) const;  // measured, scaled seed, or -1
     [[nodiscard]] double table_ms(std::uint32_t rows, std::uint64_t context) const;  // verify_ms without the context term
     [[nodiscard]] bool fitting() const { return !config_.learn_costs && config_.cost_fit && !(config_.row_kv_ms_per_kpos > 0.0); }
@@ -340,6 +349,7 @@ private:
     std::uint32_t model_misses_ = 0, lookup_misses_ = 0;
     bool last_black_box_ = false;  // the last model decision used the drafter's measured rate (no retreat for it)
     bool lookup_barred_ = false;
+    bool probing_ = false;  // set_probe
     // ArbiterConfig::priced_exploration: priced ms of the observed passes, spent probe excess, and the last decision's
     // priced ms and probe excess (consumed by observe()).
     double run_ms_ = 0.0, probe_spent_ms_ = 0.0, decided_ms_ = 0.0, decided_excess_ms_ = 0.0;

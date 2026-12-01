@@ -1,4 +1,6 @@
 #include "strix/mtp_depth_window_controller.hpp"
+#include "strix/serial_request.hpp"
+#include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -42,6 +44,58 @@ struct Env {
 }
 int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
+    {
+        using strix::spec::flash_mtp_decode_policy;
+        const auto solo = flash_mtp_decode_policy("gfx1151:xnack-", 1U, true, true);
+        const auto shared = flash_mtp_decode_policy("gfx1150", 4U, true, true);
+        expect(solo.confidence_cut == .8F && !solo.group_by_depth && solo.require_width_identity,
+            "solo gfx115x resolves the declared 0.8 cut and its identity requirement");
+        expect(!shared.confidence_cut && shared.group_by_depth && shared.proposal_vocabulary_rows == 32768U,
+            "shared gfx115x groups by depth with a capped proposal vocabulary");
+        expect(!flash_mtp_decode_policy("gfx11510", 1U, true, true).confidence_cut &&
+            !flash_mtp_decode_policy("gfx1201", 4U, true, true).group_by_depth &&
+            !flash_mtp_decode_policy("gfx1151", 4U, false, true).group_by_depth &&
+            !flash_mtp_decode_policy("gfx1151", 4U, true, false).group_by_depth,
+            "wrong devices, sampled lanes and the off switch keep the baseline policy");
+
+        C c({2,4,8}, solo.confidence_cut.value());
+        const std::array probabilities{.82F,.97F,.99F,.95F,.99F,.99F,.99F};
+        c.calibrate(probabilities, 3U, 7U);
+        for (int n = 0; n < 8; ++n) c.calibrate(probabilities, 0U, 7U);
+        expect(c.depth_acceptance(0).tested == 9 && c.depth_acceptance(0).accepted == 1,
+            "eight position-zero rejections count as eight tests and zero accepts");
+        expect(c.depth_acceptance(1).tested == 1 && c.depth_acceptance(1).accepted == 1 &&
+            c.depth_acceptance(3).tested == 1 && c.depth_acceptance(3).accepted == 0 &&
+            c.depth_acceptance(4).tested == 0,
+            "later proposals after a position-zero rejection receive no labels");
+        const std::array below_cut{.79F,.98F,.98F};
+        const std::array at_cut{.80F,.98F,.98F};
+        expect(c.choose(below_cut, below_cut.size(), all) == 0U &&
+            c.choose(at_cut, at_cut.size(), all) == 1U,
+            "the declared confidence cut limits the fitting owner without relabeling proposals");
+
+        const std::array<std::uint32_t,6> ranked{4U,1U,4U,9U,3U,2U};
+        const auto ids = strix::spec::mtp_proposal_vocabulary(ranked, 5U, 3U);
+        expect(ids == std::vector<std::uint32_t>({4U,1U,3U}), "shortlist preserves rank and valid original IDs");
+        const std::array logits{.1F,.5F,9.0F,.3F,.4F};
+        const auto target_before = strix::select_greedy_token(logits, logits.size());
+        std::vector<float> compact;
+        for (const auto id : ids) compact.push_back(logits[id]);
+        if (ids.size() == 3U) {
+            const auto proposal = ids[strix::select_greedy_token(compact, compact.size())];
+            expect(proposal == 1U && target_before == 2U &&
+                strix::select_greedy_token(logits, logits.size()) == target_before,
+                "the full-vocabulary target rejects a different pick from the short head");
+        }
+
+        using strix::spec::mtp_verify_width_admitted;
+        const strix::spec::MtpVerifyWidthProof r4_only{"width4-plan-a", {}};
+        expect(mtp_verify_width_admitted(2U, {}, r4_only) &&
+            mtp_verify_width_admitted(4U, "width4-plan-a", r4_only) &&
+            !mtp_verify_width_admitted(4U, "width4-plan-b", r4_only) &&
+            !mtp_verify_width_admitted(8U, "width4-plan-a", r4_only),
+            "width identity cannot be reused across plans or physical widths");
+    }
     {
         C c({2,4,8},.7F);
         const std::array p{.9F,.8F,.7F};

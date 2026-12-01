@@ -117,8 +117,8 @@ __device__ __forceinline__ Operands decode_form(const Raw<Format>& raw, const un
 // each (row, expert) is formed by exactly the decode chain and tree.
 constexpr unsigned prouter_rows = 16U, prouter_experts = 16U, prouter_chunk = 256U, prouter_threads = 128U, prouter_group = 4U;
 __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(RouterView view) {
-    __shared__ alignas(16) float xs[prouter_rows][prouter_chunk];
-    __shared__ alignas(16) float ws[prouter_experts][prouter_chunk];
+    alignas(16) __shared__ float xs[prouter_rows][prouter_chunk];
+    alignas(16) __shared__ float ws[prouter_experts][prouter_chunk];
     __shared__ float logits[prouter_rows][prouter_experts];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     const unsigned row0 = blockIdx.x * prouter_rows, expert0 = blockIdx.y * prouter_experts;
@@ -202,8 +202,8 @@ __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(
 constexpr unsigned prouter2_rows = 32U, prouter2_experts = 32U, prouter2_chunk = 128U, prouter2_threads = 256U;
 constexpr unsigned prouter2_quads = prouter2_rows * prouter2_chunk / 4U / prouter2_threads; // 16-byte loads per thread per array
 __global__ __launch_bounds__(prouter2_threads) void prefill_router_scores_v2_kernel(RouterView view) {
-    __shared__ alignas(16) float xs[prouter2_rows][prouter2_chunk];
-    __shared__ alignas(16) float ws[prouter2_experts][prouter2_chunk];
+    alignas(16) __shared__ float xs[prouter2_rows][prouter2_chunk];
+    alignas(16) __shared__ float ws[prouter2_experts][prouter2_chunk];
     __shared__ float logits[prouter2_rows][prouter2_experts];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     const unsigned row0 = blockIdx.y * prouter2_rows, expert0 = blockIdx.x * prouter2_experts;
@@ -713,7 +713,7 @@ bool ds41_f16_moe_weights_fit(WeightFormat format, const void* data, std::uint64
     const auto* p = static_cast<const unsigned char*>(data);
     const auto read_half = [](const unsigned char* src) {
         unsigned short bits; std::memcpy(&bits, src, 2);
-        return __half2float(__ushort_as_half(bits));
+        return __half2float(__builtin_bit_cast(__half, bits));
     };
     // Conservative metadata bounds (no scan of individual weight codes required).
     for (std::uint64_t at = 0; at < bytes; at += size) {

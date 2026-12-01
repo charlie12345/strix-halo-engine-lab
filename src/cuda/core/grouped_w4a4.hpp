@@ -23,4 +23,9 @@ cudaError_t launch(const moe_core::grouped_w4a4::Args& args, cudaStream_t stream
 bool native_mxfp8_supported();
 cudaError_t launch_mxfp8(const ::strix::moe_core::grouped_microscaled::Args&, cudaStream_t);
 
+// MXFP8 weights and activations. A supplied activated plane selects the
+// fused gate-up epilogue. Weights remain in their checkpoint byte layout.
+cudaError_t quantize_mxfp8(const moe_core::grouped_w4a4::QuantizeArgs<float>& args, cudaStream_t stream);
+cudaError_t launch_mxfp8_image(const moe_core::grouped_w4a4::Args& args, cudaStream_t stream);
+
 }  // namespace strix::cuda::core::grouped_w4a4

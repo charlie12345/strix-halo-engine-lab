@@ -41,6 +41,11 @@ using GlobalU32 = const std::uint32_t __attribute__((address_space(1)));
 using LocalU32 = const std::uint32_t __attribute__((address_space(3)));
 
 // ---------------------------------------------------------------- codebooks
+__host__ __device__ __forceinline__ float half_bits_to_float(std::uint16_t bits) {
+    // Some HIP headers declare __ushort_as_half as device-only.
+    return __half2float(__builtin_bit_cast(__half, bits));
+}
+
 __host__ __device__ __forceinline__ unsigned byte_sum(std::uint32_t product) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return STRIX_HIP_UDOT4(product, 0x01010101U, 0, false);
@@ -76,8 +81,8 @@ struct Mul1 : Mul1Constants {
     // FP32 reference form; returns the FP16 value widened to float.
     static __host__ __device__ __forceinline__ float value(std::uint32_t state) {
         const unsigned sum = byte_sum(state * kMultiplier);
-        return __half2float(__float2half_rn(fmaf(static_cast<float>(1024 + sum), __half2float(__ushort_as_half(kScale)),
-                                                 __half2float(__ushort_as_half(kBias)))));
+        return __half2float(__float2half_rn(fmaf(static_cast<float>(1024 + sum), half_bits_to_float(kScale),
+                                                 half_bits_to_float(kBias))));
     }
     // Same value; the FP32 addend is formed by bit insertion instead of an integer conversion.
     static __device__ __forceinline__ float value_v2(std::uint32_t state) {
@@ -159,8 +164,8 @@ __host__ __device__ __forceinline__ float codebook_value(std::uint32_t state, in
     if (cb == 2) return Mul1::value(state);
     const std::uint32_t mixed = cb == 1 ? state * 0xcbac1fedU : state * 89226354U + 64248484U;
     const std::uint32_t halves = (mixed & 0x8fff8fffU) ^ 0x3b603b60U;
-    return __half2float(__float2half_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(halves & 65535U))) +
-                                        __half2float(__ushort_as_half(static_cast<unsigned short>(halves >> 16)))));
+    return __half2float(__float2half_rn(half_bits_to_float(static_cast<std::uint16_t>(halves)) +
+                                        half_bits_to_float(static_cast<std::uint16_t>(halves >> 16))));
 }
 
 // Reference coefficient (host and device): FP16 bits of weight (input k, output n) of an I x O matrix.

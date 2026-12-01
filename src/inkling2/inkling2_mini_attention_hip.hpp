@@ -1,7 +1,8 @@
 #pragma once
 
 #include "attn_core/dense_flash_keysplit.hpp"
-#include "attn_core/prepared_bf16_attention.hpp"
+#include "attn_core/prepared_bf16_cohort.hpp"
+#include "strix/session/resident_kv_pages.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_state.hpp"
 
@@ -84,6 +85,24 @@ inline hipError_t enqueue_mini_hip_attention(
     return attn_core::dense::append_prepared_bf16<detail::MiniHipAttentionPolicy, ProducersCheckBiasAndSinks>(
         kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, workspace, splits,
         device_position);
+}
+
+// Bind a staged resident BF16 visit. The caller pins the table and owns
+// copy-on-write, append retirement and the directory upload.
+[[nodiscard]] inline bool bind_mini_paged_hip_attention(
+    const session::ResidentKvSlabLayout& slab, void* allocation, const std::uint32_t* device_pages,
+    std::uint64_t first_page, std::size_t page_count, MiniVisitKvCache& cache,
+    lowprec::KvQRowSelection& selection) {
+    if (!allocation || !device_pages || !page_count || slab.plane.form != kv::Form::bf16 ||
+        slab.plane.shape.kv_heads != kKvHeads || slab.plane.shape.head_dim != kHeadWidth ||
+        slab.page_rows == 0U || slab.plane.rows == 0U) return false;
+    lowprec::KvQReadArgs read{};
+    slab.bind_read(read, allocation, device_pages, first_page, page_count);
+    cache = {static_cast<std::uint16_t*>(allocation),
+             reinterpret_cast<std::uint16_t*>(static_cast<std::uint8_t*>(allocation) + slab.value_offset),
+             kMaxContext, false};
+    selection = read.selection;
+    return true;
 }
 
 // Prefill rows with the bias projected from the clipped features [row][head][16] and the BF16 weights [16][extent]

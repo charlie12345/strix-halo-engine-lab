@@ -109,7 +109,9 @@ private:
 
 class Head {
 public:
-    Head(Weights& w, unsigned max_rows)
+    // screen = false: no screened head (tokens() always declines), e.g. a vocabulary share of the pair TP pass, whose
+    // pick needs the maximum value as well as the id.
+    Head(Weights& w, unsigned max_rows, bool screen = true)
         : max_rows_(max_rows), fn_(fn_rows(w, "model.mhc_contract.hc_head_fn", kStreams)),
           base_(w.vector("model.mhc_contract.hc_head_base", kStreams)),
           scale_(w.vector("model.mhc_contract.hc_head_scale", 1)), gain_(gain_bits(w, "model.norm.weight")),
@@ -121,7 +123,7 @@ public:
         partial_ = static_cast<float*>(w.allocate(sizeof(float) * hcc::mix_partial_floats<kHeadSpec>(max_rows, kHidden)));
         row_ = static_cast<float*>(w.allocate(sizeof(float) * std::size_t{max_rows} * kHidden));
         logits_ = static_cast<float*>(w.allocate(sizeof(float) * std::size_t{max_rows} * vocab_));
-        build_screen(max_rows);
+        if (screen) build_screen(max_rows);
     }
     [[nodiscard]] unsigned vocab() const { return vocab_; }
     // streams [rows][4][4096] -> logits [rows][vocab] after MultiMax (device, logits()).

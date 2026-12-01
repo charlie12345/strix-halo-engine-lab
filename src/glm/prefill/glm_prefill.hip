@@ -617,8 +617,8 @@ __global__ __launch_bounds__(128) void idx_score_rows_kernel(const float* pooled
 constexpr unsigned kIs2Pools = 64, kIs2Rows = 4, kIs2K = 32, kIs2RH = kIs2Rows * kIdxHeads;  // 128 (row, head) pairs
 __global__ __launch_bounds__(256) void idx_score_rows_v2_kernel(const float* pooled, unsigned t0, unsigned C, const float* qI,
                                                                 const float* wh, std::uint32_t* keys, unsigned cap, unsigned pool_begin, unsigned pool_base = 0) {
-    __shared__ alignas(16) float ks[kIs2K][kIs2Pools];  // 8 KB
-    __shared__ alignas(16) float qs[kIs2K][kIs2RH];     // 16 KB
+    alignas(16) __shared__ float ks[kIs2K][kIs2Pools];  // 8 KB
+    alignas(16) __shared__ float qs[kIs2K][kIs2RH];     // 16 KB
     __shared__ float dots[kIs2RH][kIs2Pools + 1];        // 33 KB (+1 column against bank conflicts)
     __shared__ float ws[kIs2RH];
     const unsigned p0 = pool_begin + blockIdx.x * kIs2Pools, r0 = blockIdx.y * kIs2Rows;
@@ -692,7 +692,7 @@ __global__ __launch_bounds__(256) void idx_score_rows_v2_kernel(const float* poo
 constexpr unsigned kIs3Rows = 8, kIs3Pools = 64, kIs3Pad = kIdxDim + 4, kIs3L = 16;
 __global__ __launch_bounds__(32 * kIs3Rows) void idx_score_rows_v3_kernel(const float* pooled, unsigned t0, unsigned C, const float* qI,
                                                                          const float* wh, std::uint32_t* keys, unsigned cap, unsigned pool_begin, unsigned pool_base = 0) {
-    __shared__ alignas(16) float ks[kIs3Pools][kIs3Pad];  // 33 KB
+    alignas(16) __shared__ float ks[kIs3Pools][kIs3Pad];  // 33 KB
     const unsigned p0 = pool_begin + blockIdx.x * kIs3Pools, r0 = blockIdx.y * kIs3Rows, tid = threadIdx.x, lane = tid % 32;
     const unsigned rlast = (r0 + kIs3Rows < C ? r0 + kIs3Rows : C) - 1;
     const unsigned Pmax = (t0 + rlast + 1) / kKpool;  // pools of the tile's last row
@@ -1316,8 +1316,8 @@ constexpr unsigned kG2R = 128, kG2C = 64, kG2K = 32, kG2PadR = kG2R + 4, kG2PadC
 template <bool kOut>
 __global__ __launch_bounds__(256) void mla_gemm_rows_v2_kernel(const float* A, const std::uint16_t* kv_b, unsigned heads, unsigned C, float* Y) {
     constexpr unsigned K = kOut ? kKvLora : kMlaDim, NC = kOut ? kMlaDim : kKvLora;
-    __shared__ alignas(16) float as[kG2K][kG2PadR];  // 16.5 KB
-    __shared__ alignas(16) float ws[kG2K][kG2PadC];  // 8.5 KB
+    alignas(16) __shared__ float as[kG2K][kG2PadR];  // 16.5 KB
+    alignas(16) __shared__ float ws[kG2K][kG2PadC];  // 8.5 KB
     const unsigned r0 = blockIdx.x * kG2R, c0 = blockIdx.y * kG2C, h = blockIdx.z, tid = threadIdx.x, tr = tid / 16, tc = tid % 16;
     float4 ar[4];
     uint4 wr;
@@ -1424,8 +1424,8 @@ __global__ __launch_bounds__(256) void mla_gemm_rows_v3_kernel(const float* A, c
                                                                bool heads_mid) {
     static_assert(!(kOut && kQ16), "the out GEMM keeps its FP32 output");
     constexpr unsigned K = kOut ? kKvLora : kMlaDim, NC = kOut ? kMlaDim : kKvLora;
-    __shared__ alignas(16) float as[kG3K][kG3Pad];
-    __shared__ alignas(16) float ws[kG3K][kG3Pad];
+    alignas(16) __shared__ float as[kG3K][kG3Pad];
+    alignas(16) __shared__ float ws[kG3K][kG3Pad];
     const unsigned r0 = (heads_mid ? blockIdx.z : blockIdx.y) * kG3R, c0 = blockIdx.x * kG3C, h = heads_mid ? blockIdx.y : blockIdx.z;
     const unsigned tid = threadIdx.x, tr = tid / 16, tc = tid % 16;
     float4 ar[2];
@@ -1564,7 +1564,7 @@ __global__ __launch_bounds__(256) void mla_scores_v3_kernel(DsaSlot sl, const st
                                                             const float* qt, float* e_all) {
     constexpr unsigned HPT = H / 8;  // heads per thread: 4 (TP2) or 8
     __shared__ float lt[kS3K][kS3Tok];
-    __shared__ alignas(16) float qs[kS3K][H];
+    alignas(16) __shared__ float qs[kS3K][H];
     const unsigned r = blockIdx.y, t0 = blockIdx.x * kS3Tok, n = n_all[r];
     if (t0 >= n) return;  // uniform per block
     const unsigned tid = threadIdx.x, tp = tid % 32, hg = tid / 32;
@@ -1630,7 +1630,7 @@ __global__ __launch_bounds__(256) void mla_scores_v4_kernel(DsaSlot sl, const st
                                                             const float* qt, float* e_all) {
     constexpr unsigned HPT = H / 8;  // heads per thread: 4 (TP2) or 8
     __shared__ float lt[2][kS4K][kS3Tok];
-    __shared__ alignas(16) float qs[2][kS4K][H];
+    alignas(16) __shared__ float qs[2][kS4K][H];
     const unsigned r = blockIdx.y, t0 = blockIdx.x * kS3Tok, n = n_all[r];
     if (t0 >= n) return;  // uniform per block
     const unsigned tid = threadIdx.x, tp = tid % 32, hg = tid / 32;
@@ -1716,7 +1716,7 @@ constexpr unsigned kOb4Heads = 8, kOb4Dims = 64, kOb4Steps = 8, kOb4M = 9, kOb4S
 static_assert((kMaxTokens + 255) / 256 <= kOb4M, "o-bar v4: 9 rounds of 256 cover the list");
 __global__ __launch_bounds__(256) void mla_obar_v4_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all, unsigned heads,
                                                           const float* e_all, float* ob) {
-    __shared__ alignas(16) std::uint16_t lt[kOb4Slots][kOb4Dims];  // 36 KB
+    alignas(16) __shared__ std::uint16_t lt[kOb4Slots][kOb4Dims];  // 36 KB
     __shared__ float ps[kOb4Heads][kOb4Slots];                      // 9 KB
     __shared__ float roots[4][kOb4Heads][kOb4Dims];                 // 8 KB: subtree roots of sub-groups 0..3
     const unsigned hb = blockIdx.x * kOb4Heads, d0 = blockIdx.y * kOb4Dims, r = blockIdx.z, n = n_all[r];
@@ -1806,8 +1806,8 @@ constexpr unsigned kOb5Dims = 64, kOb5Steps = 8, kOb5Slots = kOb5Steps * kObRoun
 constexpr unsigned kOb5PVec = 32 * kOb5Slots / 4, kOb5LVec = kOb5Slots * kOb5Dims / 8;  // 576 float4, 576 uint4
 __global__ __launch_bounds__(256) void mla_obar_v5_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all,
                                                           const float* e_all, float* ob) {
-    __shared__ alignas(16) std::uint16_t lt[2][kOb5Slots][kOb5Dims];  // 18 KB
-    __shared__ alignas(16) float ps[2][kOb5Slots][32];                 // 18 KB
+    alignas(16) __shared__ std::uint16_t lt[2][kOb5Slots][kOb5Dims];  // 18 KB
+    alignas(16) __shared__ float ps[2][kOb5Slots][32];                 // 18 KB
     const unsigned d0 = blockIdx.x * kOb5Dims, r = blockIdx.y, n = n_all[r];
     const unsigned tid = threadIdx.x, dq = tid % 16, hp = tid / 16;  // dims d0 + 4 dq .. + 3, heads 2 hp, 2 hp + 1
     const std::uint32_t* tok = tokens_all + static_cast<std::size_t>(r) * kMaxTokens;
@@ -1917,7 +1917,7 @@ constexpr unsigned kOb6Heads = 16, kOb6Dims = 16, kOb6Steps = 4, kOb6M = kObRoun
 constexpr unsigned kOb6Slots = 4 * kOb6Steps * kOb6M;  // 144
 __global__ __launch_bounds__(256) void mla_obar_v6_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all, unsigned heads,
                                                           const float* e_all, float* ob) {
-    __shared__ alignas(16) std::uint16_t lt[2][kOb6Slots][kOb6Dims];
+    alignas(16) __shared__ std::uint16_t lt[2][kOb6Slots][kOb6Dims];
     __shared__ float ps[2][kOb6Heads][kOb6Slots];
     __shared__ float roots[4][kOb6Heads][kOb6Dims];
     const unsigned hb = blockIdx.x * kOb6Heads, d0 = blockIdx.y * kOb6Dims, r = blockIdx.z, n = n_all[r];
@@ -2081,8 +2081,8 @@ template <unsigned C, dev::WType WT>
 __global__ __launch_bounds__(C * 4) void dense_rows_v2_kernel(const float* x, const void* w, unsigned in, unsigned o0,
                                                            unsigned n, float* y, unsigned rows) {
     constexpr unsigned R = 128, K = 32, NT = C * 4;
-    __shared__ alignas(16) float as[K][R + 4];
-    __shared__ alignas(16) float ws[K][C + 4];
+    alignas(16) __shared__ float as[K][R + 4];
+    alignas(16) __shared__ float ws[K][C + 4];
     const unsigned tid = threadIdx.x, tr = tid / (C / 4), tc = tid % (C / 4);
     const unsigned r0 = blockIdx.x * R, c0 = blockIdx.y * C;
     float acc[8][4];
@@ -2185,8 +2185,8 @@ template <unsigned RT, unsigned C, dev::WType WT, unsigned NP = 1>
 __global__ __launch_bounds__(C * 4) void dense_rows_v3_kernel(const float* x, unsigned in, unsigned rows, DenseGroupArgs g) {
     constexpr unsigned K = 32, NT = C * 4, RI = RT / 16;
     static_assert(RI == 2 || RI == 4 || RI == 8, "dense v3 row tile");
-    __shared__ alignas(16) float as[K][RT + 4];
-    __shared__ alignas(16) float ws[K][C + 4];
+    alignas(16) __shared__ float as[K][RT + 4];
+    alignas(16) __shared__ float ws[K][C + 4];
     unsigned first_p = 0;
     if constexpr (NP == 1)
         while (first_p + 1 < g.count && blockIdx.y >= g.first[first_p + 1]) ++first_p;

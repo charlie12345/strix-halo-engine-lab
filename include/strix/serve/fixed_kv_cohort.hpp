@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
@@ -11,6 +12,8 @@
 #include <concepts>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -31,7 +34,11 @@ namespace strix::serve {
 // single-session prefill does: a served lane then runs the same prefill rows
 // as that session. The call's final scores are its row 0 (read_slot_logits),
 // copied out only when a sampled lane asks, like a one-lane decode window.
-// A decoder that also offers prefill_group_first(slots, prompts, firsts), prefill_group_capacity() and
+// A decoder with shared scratch may bind its row capacity, per-call row
+// requirement and completion fence (kPrefillArena). Successful prefill calls
+// complete synchronously. A failed call fences the arena and its member slots.
+// A decoder that also offers prefill_group_first(slots, prompts, firsts) or
+// prefill_group_first(members, firsts), prefill_group_capacity() and
 // prefill_route_class(rows) runs waiting whole prompts as ONE grouped work on the emits-first route (the scheduler's
 // plan_prefill_group): each member's state and first id equal its prefill_slot_first run, and its final scores are the
 // group's row of its position among the members (read_slot_logits(row)).
@@ -121,11 +128,11 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
     return round_rows <= rows || envcfg::flag("STRIX_SERVE_SPLIT_SPEC", enabled_by_default);
 }
 
-// Drafted rounds over the mixed pass (a decoder with stage_slot_rows: the draft rows of every lane verified in packed
-// passes) for engines that otherwise keep plain rounds. Run-time
-// switch (scheduling only). Default OFF: measured on Inkling CUDA (11-29), the copy drafts of a mixed round never
-// bought rows at C8 and the per-lane context drafters cost C32 -9 % / C64 -18 %; STRIX_SERVE_MIXED_ROUNDS=1 opts in.
-[[nodiscard]] inline bool mixed_rounds_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", false); }
+// Drafted rounds over a shared verify pass. The model policy supplies the
+// startup default and bounds the live lanes that may use the mixed verifier.
+[[nodiscard]] inline bool mixed_rounds_enabled(bool enabled_by_default = false) {
+    return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", enabled_by_default);
+}
 // The mixed cohort program (one replayed step program per width for the packed mixed pass) and the mixed-row pricing of
 // the shared row planner are opt-in as well: STRIX_INKLING_MIXED_PROGRAM=1 / STRIX_SERVE_MIXED_ROW_COST=1. Off, the
 // eager packed pass and the plain-round pricing run unchanged.
@@ -147,6 +154,11 @@ public:
         if (!decoder_ || context_ == 0U || lanes_ == 0U || rows_ == 0U || lanes_ > round_rows_ || round_rows_ < rows_)
             throw std::invalid_argument("invalid fixed KV cohort geometry");
         if constexpr (kSelectsRoute) emits_first_ = decoder_->prefill_emits_first();
+        if constexpr (kPrefillArena) {
+            auto* resident = decoder_.get();
+            prefill_arena_ = std::make_unique<session::PrefillArena>(resident->prefill_scratch_capacity(), lanes_,
+                [resident] { return resident->prefill_scratch_ready(); });
+        }
         window_.reserve(lanes_);
         decoder_->allocate_slots(lanes_);
     }
@@ -159,12 +171,17 @@ public:
 
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
 
-    void bind_request_weights(RequestWeightPolicy policy) { request_weight_policy_ = std::move(policy); }
+    void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false) {
+        request_weight_policy_ = std::move(policy);
+        live_decode_weights_ = live_decode;
+    }
+    [[nodiscard]] bool live_decode_weight_routes() const override { return live_decode_weights_; }
     const char* request_weight_route(std::uint32_t lane, std::uint64_t positions) override {
         return request_weight_route_scoped(lane, {0U, positions});
     }
     const char* request_weight_route_scoped(std::uint32_t, const CohortPrefillScope& scope) override {
         if (!request_weight_policy_) return nullptr;
+        require_prefill_idle();
         discard_staged();
         return request_weight_policy_(*decoder_, scope);
     }
@@ -180,6 +197,7 @@ public:
 
     void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                          const CohortPrefillScope& scope) override {
+        auto lease = lease_prefill(lane, tokens.size());
         discard_staged();  // before any backend work: a staged window's rollback state must not be overwritten
         // A new sequence on the slot starts its generation record afresh: generations order the windows of ONE
         // sequence, and a scheduler (a new decoder over the same backend) may number its sequences from 1 again.
@@ -189,17 +207,20 @@ public:
         if constexpr (kEmitsFirst) {
             if (emits_first_) {
                 // The window is now this lane's prefill at row 0.
+                bool publishes_scores = true;
                 if constexpr (requires { decoder_->prefill_slot_piece(lane, tokens, first, scope.final); }) {
                     prefill_top_ = decoder_->prefill_slot_piece(lane, tokens, first, scope.final);
-                    if (!scope.final) return;
+                    publishes_scores = scope.final;
                 } else {
                     prefill_top_ = decoder_->prefill_slot_first(lane, tokens, first);
                 }
-                prefill_lane_ = lane;
+                if (lease) lease->complete();
+                if (publishes_scores) prefill_lane_ = lane;
                 return;
             }
         }
         if constexpr (kPlainPrefill) decoder_->prefill_slot(lane, tokens, first);
+        if (lease) lease->complete();
     }
 
     // Grouped whole prompts: emits-first decoders through prefill_group_first (capacity capped at the lanes), plain-route
@@ -235,6 +256,7 @@ public:
     void prefill_group(std::span<const CohortPrompt> members) override {
         if constexpr (kGroups) {
             if (emits_first_) {
+                auto lease = lease_prefill_group(members);
                 discard_staged();
                 withdraw();
                 group_slots_.clear();
@@ -244,20 +266,25 @@ public:
                     if (prefill_policy_) prefill_policy_(*decoder_, {member.tokens.size(), member.positions}, true);
                     if (member.lane < generations_.size()) generations_[member.lane] = {};
                     group_slots_.push_back(member.lane);
-                    group_prompts_.push_back(member.tokens);
+                    if constexpr (!kScopedGroups) group_prompts_.push_back(member.tokens);
                 }
                 group_tops_.assign(members.size(), 0U);
-                decoder_->prefill_group_first(group_slots_, group_prompts_, group_tops_);
+                if constexpr (kScopedGroups) decoder_->prefill_group_first(members, group_tops_);
+                else decoder_->prefill_group_first(group_slots_, group_prompts_, group_tops_);
+                if (lease) lease->complete();
                 group_lanes_ = group_slots_;  // the member order is the decoder's score row order
                 return;
             }
         }
         if constexpr (kSlotGroups) {
             if (emits_first_) throw std::logic_error("fixed KV cohort: no grouped prompt pass on the emits-first route");
-            before_work();
+            auto lease = lease_prefill_group(members);
+            discard_staged();
+            withdraw();
             for (const auto& member : members)
                 if (member.first && member.lane < generations_.size()) generations_[member.lane] = {};
             decoder_->prefill_slots(members);
+            if (lease) lease->complete();
         } else {
             CohortBackend::prefill_group(members);
         }
@@ -289,6 +316,7 @@ public:
 
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
+        require_prefill_idle();
         discard_staged();
         withdraw();
         if (tokens.size() != top.size() || tokens.size() > round_rows_)
@@ -428,6 +456,7 @@ public:
 private:
     void finish_verify(std::span<const std::uint32_t> keep, bool allow_abort) {
         if (!verify_pending_) throw std::logic_error("fixed KV cohort: commit without a pending verify window");
+        require_prefill_idle();
         if (keep.size() != groups_.size())
             throw std::logic_error("fixed KV cohort: commit needs one kept count per verify group");
         for (std::size_t g = 0; g < groups_.size(); ++g) {
@@ -474,11 +503,15 @@ public:
     void bind_lanes(std::unique_ptr<FixedKvLaneBinding> binding) { lanes_binding_ = std::move(binding); }
     [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {
-        return lanes_binding_ ? lanes_binding_->chain_drafter(lane, anchor, position) : nullptr;
+        if (!lanes_binding_) return nullptr;
+        require_prefill_idle();
+        return lanes_binding_->chain_drafter(lane, anchor, position);
     }
     [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
                                                               std::uint64_t position) override {
-        return lanes_binding_ ? lanes_binding_->chain_arms(lane, anchor, position) : std::vector<spec::ChainArm>{};
+        if (!lanes_binding_) return {};
+        require_prefill_idle();
+        return lanes_binding_->chain_arms(lane, anchor, position);
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override {
         if (lanes_binding_) lanes_binding_->tune(config);
@@ -493,6 +526,8 @@ public:
     // The lane is free: its pending results (first id, score row) are withdrawn; a released row of a pending window
     // keeps its place for commit. A subsequent first prefill resets the reused slot's frontier and history.
     void release(std::uint32_t lane) override {
+        if (prefill_arena_ && !prefill_arena_->can_retire(lane))
+            throw std::runtime_error("fixed KV cohort: retiring lane still has prefill work in flight");
         generations_.at(lane).live = false;
         if (lane == prefill_lane_) prefill_lane_ = kNoLane;
         std::ranges::replace(group_lanes_, lane, kNoLane);
@@ -535,9 +570,16 @@ public:
             return !staged_ && decoder_->propose_slot_local(lane, room);
         else return false;
     }
+    [[nodiscard]] bool proposal_round_is_local(std::span<const CohortProposal> lanes) const override {
+        if constexpr (kRoundProposes && requires(const Decoder& d) {
+                          { d.proposal_round_is_local(lanes) } -> std::convertible_to<bool>;
+                      })
+            return !staged_ && decoder_->proposal_round_is_local(lanes);
+        else return false;
+    }
     void propose_round(std::span<const CohortProposal> lanes) override {
         if constexpr (kRoundProposes) {
-            if (!proposes_in_round()) return;
+            if (!proposes_in_round() || proposal_round_is_local(lanes)) return;
             before_work();
             decoder_->propose_slots(lanes);
         } else if constexpr (!kProposes) {
@@ -560,6 +602,27 @@ public:
             return 0;
         }
     }
+    [[nodiscard]] std::uint64_t lane_checkpoint_bytes(std::uint32_t lane, std::uint64_t rows) override {
+        if constexpr (kLaneCheckpoint) return decoder_->slot_checkpoint_bytes(lane, rows);
+        return 0U;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> capture_lane_checkpoint(std::uint32_t lane, std::uint64_t rows) override {
+        if constexpr (kLaneCheckpoint) return decoder_->capture_slot_checkpoint(lane, rows);
+        return {};
+    }
+
+    bool restore_lane_checkpoint(std::uint32_t lane, std::uint64_t rows,
+                                 std::span<const std::uint8_t> image) override {
+        if constexpr (kLaneCheckpoint) {
+            before_work();
+            if (!decoder_->restore_slot_checkpoint(lane, rows, image)) return false;
+            generations_.at(lane) = {};
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
         if constexpr (kRetains) {
             before_work();
@@ -591,6 +654,7 @@ public:
             // The home captures at the prompt boundary right after the prefill pass, before the decoder reads that
             // pass's first id: a capture resolves a staged window but keeps the readable score rows (a decoder's
             // capture_slot_state is a read of the slot's state and must not disturb them).
+            require_prefill_idle();
             discard_staged();
             return decoder_->capture_slot_state(lane, rows, purpose);
         } else {
@@ -637,6 +701,7 @@ public:
     }
     std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
         if constexpr (kSamples) {
+            require_prefill_idle();
             return decoder_->sample_slot_row(final_row(lane), sampler, position);
         } else {
             return CohortBackend::sample_final(lane, sampler, position);
@@ -648,6 +713,7 @@ public:
     }
     void sample_round(std::span<CohortSample> lanes) override {
         if constexpr (kRoundSamples) {
+            require_prefill_idle();
             round_samples_.assign(lanes.begin(), lanes.end());
             for (auto& s : round_samples_) {
                 if (s.generation != 0U && (!generations_.at(s.lane).live ||
@@ -707,6 +773,14 @@ private:
         { decoder.max_mixed_rows() } -> std::convertible_to<std::uint32_t>;
         { decoder.max_slot_window() } -> std::convertible_to<std::uint32_t>;
     };
+    // A mixed pass may keep its full packed score rows for one-row consumers.
+    // This also leaves the plain decode and the dedicated lone window in place.
+    static constexpr bool kMixedScoreReads = kMixed && kReadsLogits &&
+        requires(Decoder& decoder, const Decoder& view, std::span<const SlotRows> lanes,
+                 std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+            { view.mixed_slot_scores_supported() } -> std::convertible_to<bool>;
+            decoder.stage_slot_rows(lanes, tokens, top, bool{});
+        };
     // Backends with readable final rows in their staged pass can commit every
     // lane together, including one-row sampled and plain lanes.
     static constexpr bool kStageWholeRound = kMixed && requires(const Decoder& decoder) {
@@ -720,18 +794,28 @@ private:
         { decoder.prefill_call_chunk_rows(std::uint64_t{}) } -> std::convertible_to<std::uint64_t>;
     };
 
-    static constexpr bool kGroups = requires(Decoder& decoder, const Decoder& view, std::span<const std::uint32_t> slots,
-                                             std::span<const std::span<const std::uint32_t>> prompts,
-                                             std::span<std::uint32_t> firsts) {
-        decoder.prefill_group_first(slots, prompts, firsts);
+    static constexpr bool kScopedGroups = requires(Decoder& decoder, std::span<const CohortPrompt> members,
+                                                   std::span<std::uint32_t> firsts) {
+        decoder.prefill_group_first(members, firsts);
+    };
+    static constexpr bool kGroups = requires(const Decoder& view) {
         { view.prefill_group_capacity() } -> std::convertible_to<PrefillGroupCapacity>;
         { view.prefill_route_class(std::uint64_t{}) } -> std::convertible_to<std::uint32_t>;
-    };
+    } && (kScopedGroups || requires(Decoder& decoder, std::span<const std::uint32_t> slots,
+                                    std::span<const std::span<const std::uint32_t>> prompts,
+                                    std::span<std::uint32_t> firsts) {
+        decoder.prefill_group_first(slots, prompts, firsts);
+    });
     static constexpr bool kEmitsFirst = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         { decoder.prefill_slot_first(std::uint32_t{}, tokens, bool{}) } -> std::convertible_to<std::uint32_t>;
     };
     static constexpr bool kPlainPrefill = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         decoder.prefill_slot(std::uint32_t{}, tokens, bool{});
+    };
+    static constexpr bool kPrefillArena = requires(Decoder& decoder, std::size_t tokens) {
+        { decoder.prefill_scratch_capacity() } -> std::convertible_to<std::size_t>;
+        { decoder.prefill_scratch_rows(tokens) } -> std::convertible_to<std::size_t>;
+        { decoder.prefill_scratch_ready() } -> std::convertible_to<bool>;
     };
     static_assert(kEmitsFirst || kPlainPrefill, "fixed KV cohort: the decoder offers no prefill call");
     // Both calls offered and declared: the decoder's run-time identity picks one (prefill_emits_first()); undeclared,
@@ -743,6 +827,11 @@ private:
     static constexpr bool kProposes = requires(Decoder& decoder, std::vector<std::uint32_t>& tokens,
                                                std::vector<double>& probability) {
         decoder.propose_slot(std::uint32_t{}, std::uint32_t{}, tokens, probability);
+    };
+    static constexpr bool kLaneCheckpoint = requires(Decoder& decoder, std::span<const std::uint8_t> image) {
+        { decoder.slot_checkpoint_bytes(std::uint32_t{}, std::uint64_t{}) } -> std::same_as<std::uint64_t>;
+        { decoder.capture_slot_checkpoint(std::uint32_t{}, std::uint64_t{}) } -> std::same_as<std::vector<std::uint8_t>>;
+        { decoder.restore_slot_checkpoint(std::uint32_t{}, std::uint64_t{}, image) } -> std::same_as<bool>;
     };
     static constexpr bool kRetains = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         { decoder.restore_slot(std::uint32_t{}, tokens) } -> std::convertible_to<std::uint64_t>;
@@ -788,9 +877,37 @@ private:
     };
     static constexpr std::uint32_t kNoLane = ~std::uint32_t{0};
 
+    template <std::ranges::forward_range Lanes>
+    [[nodiscard]] std::optional<session::PrefillArena::Lease> lease_prefill_rows(Lanes&& lanes, std::size_t rows) {
+        auto lease = prefill_arena_->try_acquire(lanes, rows);
+        if (!lease) throw std::runtime_error("fixed KV cohort: prefill scratch reservation refused");
+        return lease;
+    }
+
+    [[nodiscard]] std::optional<session::PrefillArena::Lease> lease_prefill(std::uint32_t lane, std::size_t tokens) {
+        if constexpr (kPrefillArena)
+            return lease_prefill_rows(std::span{&lane, 1U}, decoder_->prefill_scratch_rows(tokens));
+        else return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<session::PrefillArena::Lease> lease_prefill_group(std::span<const CohortPrompt> members) {
+        if constexpr (kPrefillArena) {
+            // The decoder may split the group over several physical passes.
+            // Reserve one full arena and pin every member through the last pass.
+            return lease_prefill_rows(members | std::views::transform(&CohortPrompt::lane),
+                                      decoder_->prefill_scratch_capacity());
+        } else return std::nullopt;
+    }
+
+    void require_prefill_idle() {
+        if (prefill_arena_ && !prefill_arena_->available())
+            throw std::runtime_error("fixed KV cohort: prefill scratch still in flight");
+    }
+
     // Before an optional hook that may touch device state: a staged window is resolved (discarded) and the score rows
     // of the last call stop being readable, as before a prefill.
     void before_work() {
+        require_prefill_idle();
         discard_staged();
         withdraw();
     }
@@ -805,6 +922,11 @@ private:
                 for (std::size_t group = 0; group < windows_.size(); ++group)
                     if (windows_[group].lane == lane) return static_cast<std::uint32_t>(group);
             } else {
+                if constexpr (kMixedScoreReads) {
+                    if (mixed_scores_ready_)
+                        for (const auto& w : windows_)
+                            if (w.lane == lane && w.rows == 1U) return w.offset;
+                }
                 for (std::size_t row = 0; row < window_.size(); ++row)
                     if (window_[row] == lane) return static_cast<std::uint32_t>(row);
             }
@@ -868,25 +990,30 @@ private:
         }
     }
 
-    // The mixed pass (kMixed, at least one window): every window and every one-row lane without a score consumer staged
-    // in ONE decoder pass; the one-row lanes that read scores run after it (decode_slots), their rows readable.
+    // The mixed pass stages all windows and any one-row lanes the decoder can serve.
+    // Score consumers use their packed row when it is readable, else a companion decode pass.
     void verify_mixed(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
         mixed_lanes_.clear();
         window_tokens_.clear();
+        bool packed_scores = false;
+        if constexpr (kMixedScoreReads) packed_scores = decoder_->mixed_slot_scores_supported();
+        const bool stage_scores = whole_round_staged() || packed_scores;
+        bool reads_scores = false;
         std::size_t offset = 0, staged_rows = 0;
         for (const auto& group : groups) {
             if (group.rows == 0U || group.rows > max_window(group.lane))
                 throw std::logic_error("fixed KV cohort: a verify window of 1..max_slot_window() rows");
             if (offset + group.rows > tokens.size())
                 throw std::invalid_argument("fixed KV cohort: verify tokens do not match the groups");
-            if (!whole_round_staged() && group.rows == 1U && group.reads_scores) {
+            if (!stage_scores && group.rows == 1U && group.reads_scores) {
                 window_.push_back(group.lane);
                 window_rows_.push_back(offset);
                 groups_.push_back(kOneRow);
             } else {
-                if (group.reads_scores && (!whole_round_staged() || group.rows != 1U))
+                if (group.reads_scores && (!stage_scores || group.rows != 1U))
                     throw std::logic_error("fixed KV cohort: a verify window is greedy-only (no readable scores)");
+                reads_scores = reads_scores || group.reads_scores;
                 groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows});
                 mixed_lanes_.push_back({group.lane, group.rows});
@@ -902,12 +1029,17 @@ private:
             throw std::logic_error("fixed KV cohort: a mixed verify of more than max_mixed_rows() rows");
         try {
             mixed_top_.assign(staged_rows, 0U);
-            decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
-                                      std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_));
+            if constexpr (kMixedScoreReads)
+                decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
+                    std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_), reads_scores);
+            else
+                decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
+                    std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_));
             if constexpr (requires { { decoder_->mixed_slot_work() } -> std::same_as<CohortVerifyWork>; })
                 verify_work_ = decoder_->mixed_slot_work();
             mixed_staged_ = true;  // resolved by commit(), else discarded before the next backend work
             staged_ = true;
+            mixed_scores_ready_ = packed_scores && reads_scores;
             std::size_t at = 0;
             for (const auto& w : windows_) {
                 std::copy_n(mixed_top_.begin() + static_cast<std::ptrdiff_t>(at), w.rows,
@@ -934,6 +1066,7 @@ private:
 
     void withdraw() noexcept {
         verify_work_ = {};
+        mixed_scores_ready_ = false;
         window_.clear();
         window_rows_.clear();
         windows_.clear();
@@ -951,16 +1084,19 @@ private:
     }
 
     std::span<const float> read_row(std::uint32_t row) {
+        require_prefill_idle();
         logits_.resize(decoder_->logit_width());
         decoder_->read_slot_logits(row, logits_);
         return logits_;
     }
 
     std::unique_ptr<Decoder> decoder_;
+    std::unique_ptr<session::PrefillArena> prefill_arena_;  // fence borrows decoder_
     std::unique_ptr<FixedKvLaneBinding> lanes_binding_;  // after decoder_: destroyed first
     std::uint32_t context_, rows_, lanes_, round_rows_;
     PrefillPolicy prefill_policy_;
     RequestWeightPolicy request_weight_policy_;
+    bool live_decode_weights_ = false;
     struct SlotGeneration {
         std::uint64_t latest = 0;
         bool live = false;
@@ -987,6 +1123,7 @@ private:
     std::vector<SlotRows> mixed_lanes_;
     std::vector<std::uint32_t> mixed_top_, mixed_keep_;
     bool mixed_staged_ = false;
+    bool mixed_scores_ready_ = false;
     std::vector<std::uint32_t> pending_releases_;  // kReleases: lanes released while a window was staged
     std::vector<CohortSample> round_samples_;      // kRoundSamples: the round's entries with score rows for lanes
     std::vector<float> logits_;

@@ -27,7 +27,7 @@ if(STRIX_EXEC_CUDA)
     if(BUILD_TESTING)
         # Built with the package. Run explicitly on a qualified CUDA node.
         add_executable(strix-exec-no-recapture tests/exec_no_recapture.cu)
-        target_link_libraries(strix-exec-no-recapture PRIVATE strix_exec_cuda)
+        target_link_libraries(strix-exec-no-recapture PRIVATE strix_exec_cuda strix_draft_runner)
         target_include_directories(strix-exec-no-recapture PRIVATE src)
         set_target_properties(strix-exec-no-recapture PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON
             CUDA_ARCHITECTURES "${STRIX_EXEC_CUDA_ARCHITECTURES}")

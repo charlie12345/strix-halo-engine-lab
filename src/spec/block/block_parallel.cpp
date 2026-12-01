@@ -107,7 +107,10 @@ ParallelBlockDrafter::ParallelBlockDrafter(const BlockPolicy& policy, BlockForwa
 void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
     if (!row_prior_on_) return;
     if (!row_verify_ms_) {
-        bind_row_prior([this](std::uint32_t rows) { return price_ ? price_->verify_ms(rows, price_context_) : 0.0; }, {});
+        RowPriorConfig config;
+        config.plain_skip = envcfg::flag("STRIX_SPEC_PLAIN_SKIP", false);
+        bind_row_prior([this](std::uint32_t rows) { return price_ ? price_->verify_ms(rows, price_context_) : 0.0; },
+                       config);
         priced_binding_ = true;
     }
     if (!priced_binding_) return;  // an explicit binding keeps its own prices
@@ -117,6 +120,7 @@ void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t co
 }
 
 void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos) {
+    plain_skip_ = {};
     anchor_ = anchor;
     anchor_pos_ = anchor_pos;
 }
@@ -149,6 +153,7 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
     pending_conf_.clear();
     if (row_verify_ms_ && priced && n == 0U && !confidence_.empty()) {
         const std::uint32_t keep = trim(k);
+        if (row_cfg_.plain_skip) plain_skip_.observe(keep == 0U);
         if (keep < k) {
             out.resize(keep);
             ++trimmed_;
@@ -165,6 +170,7 @@ void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t row
             "block_parallel: row prior needs a verify cost, bins > 0, half_life > 0, draft_ms >= 0, finite prior_weight >= 0");
     row_verify_ms_ = std::move(verify_ms);
     row_cfg_ = config;
+    plain_skip_ = {};
     bins_.assign(config.bins, {0.0, 0.0});
 }
 
@@ -279,6 +285,15 @@ std::vector<double> moe_verify_seed_ms(const MoeVerifyBytes& m, double plain_ms,
     std::vector<double> ms(max_rows);
     for (std::uint32_t r = 1; r <= max_rows; ++r) ms[r - 1U] = fixed_ms + verify_gb(m, r) / gbps * 1000.0;
     return ms;
+}
+
+std::vector<double> moe_verify_seed_shape(const MoeVerifyBytes& m, std::uint32_t max_rows) {
+    const double plain_gb = verify_gb(m, 1U);
+    if (!(plain_gb > 0.0) || !std::isfinite(plain_gb) || max_rows == 0U)
+        throw std::invalid_argument("block_parallel: verify shape needs positive bytes and max_rows > 0");
+    std::vector<double> shape(max_rows);
+    for (std::uint32_t i = 0; i < max_rows; ++i) shape[i] = verify_gb(m, i + 1U) / plain_gb;
+    return shape;
 }
 
 MoeVerifyBytes hy4_verify_bytes() {

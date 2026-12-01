@@ -1,5 +1,5 @@
 #include "strix/session/speculation_default.hpp"
-
+#include "strix/weight/prefill_allocation.hpp"
 #include "../src/core/dense_linear.hpp"
 // strix-cuda-qwen35-decode: qwen35 (bf16 / q8_0) on one CUDA device through strix::qwen35::CudaEngine. Exact greedy decode,
 // C1 timing, real GGUF or on-device synthetic full-size weights (--synthetic-full bf16|q8_0, no disk).
@@ -330,6 +330,7 @@ int main(int argc, char** argv) {
         }
         const auto resolved = qp::resolve(profile, regime, lever_cli);
         qp::apply(opt, *resolved);
+        opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.value_or(strix::profile::Name::standard));
         qp::observe_kv(kv, *resolved);
         opt.decode_nvfp4 = qp::kv_nvfp4(kv);  // --kv nvfp4: NVFP4 K/V shadow read by decode attention (FAST class kq4)
         opt.decode_int4 = qp::kv_int4(kv);    // --kv int4: Int4G16 trait of that shadow (TURBO class ki4)

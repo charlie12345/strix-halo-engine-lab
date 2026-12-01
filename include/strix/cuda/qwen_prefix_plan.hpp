@@ -18,7 +18,9 @@ inline std::uint64_t lookup_limit(std::uint64_t tokens) { return session::mark_l
 // The shared mark plan (strix::session::plan_marks): the stride grid, the root mark (the repeated system + tools prefix,
 // 0: none) and the last block boundary a restore of this prompt may use.
 inline std::vector<std::uint64_t> capture_points(std::uint64_t tokens, std::uint32_t block,
-                                                std::uint64_t restored, std::uint64_t stride, std::uint64_t root = 0) {
+    std::uint64_t restored, std::uint64_t stride, std::uint64_t root = 0,
+    std::optional<std::uint64_t> max_intermediate = {},
+    std::span<const std::uint32_t> message_starts = {}) {
     validate_block(block);
     if (stride && stride % block) throw std::invalid_argument("--prefix-cache-stride must be 0 or a multiple of --prefix-cache-block");
     session::MarkPlanRequest request;
@@ -28,6 +30,8 @@ inline std::vector<std::uint64_t> capture_points(std::uint64_t tokens, std::uint
     request.stride = stride;
     request.root = root;
     request.tail = 2;
+    request.max_intermediate = max_intermediate;
+    request.message_starts = message_starts;
     return session::plan_marks(request);
 }
 

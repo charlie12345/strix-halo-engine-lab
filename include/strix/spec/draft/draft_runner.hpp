@@ -37,7 +37,22 @@ public:
         std::function<float(const Program&, std::span<const std::byte>, std::uint32_t)> confidence{};
     };
 
+    // One serialized, device-resident draft lane. The adapter resolves the
+    // full key in its shared executor and waits for the requested row picks.
+    // The descriptor and reply spans are borrowed for the duration of submit.
+    // The reply and optional confidence are indexed by physical row. Only
+    // rows marked step_sample require a pick and, when declared, confidence.
+    // Draft state is scratch or derived from published target state by the
+    // adapter. Proposing, rejecting and re-anchoring publish no device state.
+    struct DeviceBinding {
+        ProgramKey key;
+        std::function<void(const ProgramKey&, const StepBlock&, std::span<RowOut>,
+                           std::span<float>)> submit;
+        std::uint32_t slot = 0;
+    };
+
     DraftRunner(spec::DraftDecl decl, CpuBinding binding);
+    DraftRunner(spec::DraftDecl decl, DeviceBinding binding);
     // Weightless context lookup uses the shared n-gram index over the prompt
     // and subsequent verified tokens.
     explicit DraftRunner(spec::DraftDecl decl, const spec::ProposerConfig& config = {});
@@ -60,12 +75,15 @@ public:
 private:
     void chain_draft(std::span<const std::uint32_t> prefix, std::uint32_t k,
                      std::vector<std::uint32_t>& out);
-    [[nodiscard]] const Program& run(Phase phase, std::span<const StepRow> rows,
-                                     std::span<RowOut> picks);
+    void configure_graph(const ProgramKey& key);
+    [[nodiscard]] const Program* run(Phase phase, std::span<const StepRow> rows,
+                                     std::span<RowOut> picks, std::span<float> confidence = {});
     void append(const Program& program);
 
     spec::DraftDecl decl_;
     std::optional<CpuBinding> cpu_;
+    std::optional<DeviceBinding> device_;
+    std::uint32_t slot_ = 0;
     spec::BlockPolicy block_{};
     std::optional<spec::ContextProposer> lookup_;
     std::optional<std::uint32_t> anchor_;

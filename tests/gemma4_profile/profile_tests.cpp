@@ -1,5 +1,6 @@
 #include "strix/profiles/gemma4.hpp"
 #include "gemma4/prefill/check_profile.hpp"
+#include "gemma4/prefill/low_bit.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -54,6 +55,77 @@ constexpr pr::Lever synthetic[] = {
      .required = {false, false, false}, .ready = {true, false, true}, .kind = pr::Kind::exact, .apps = 1, .asset = true,
      .off = "0", .source = "drafter", .identity = {{{"off", "v1"}, {"on", "v1"}, {"0", "v1"}}}},
 };
+
+void low_bit_prefill() {
+    using pf::LowBit;
+    using strix::gemma4::LinearView;
+    using strix::gemma4::WeightFormat;
+    namespace lp = strix::lowprec;
+    const auto exact = pr::resolve(pr::Name::standard, pr::App::engine, in());
+    for (const auto* opt : {"q8_a8", "iu4a4"}) {
+        const auto env = lookup({{pf::low_bit_switch, opt}});
+        const auto on_in_exact = pr::resolve(pr::Name::standard, pr::App::engine, in({}, {}, env));
+        check(on_in_exact.json() == exact.json() && !on_in_exact.find(pf::low_bit_lever),
+              "EXACT ignores the experimental switch and keeps its receipt byte-identical");
+
+        for (const auto tier : {pr::Name::fast, pr::Name::turbo}) {
+            check(!pr::resolve(tier, pr::App::engine, in()).find(pf::low_bit_lever),
+                  "FAST and TURBO require explicit opt-in");
+            const auto chosen = pr::resolve(tier, pr::App::engine, in({}, {}, env));
+            check(chosen.active(pf::low_bit_lever) && chosen.qualification().find(pf::low_bit_lever) != std::string::npos,
+                  "explicit arm is reported as unqualified");
+            const auto selected = pf::parse_low_bit(value(chosen, pf::low_bit_lever));
+            const std::uint8_t storage = 0;
+            const LinearView q{&storage, 2048, 2560, (2560U / 32U) * 34U, WeightFormat::q8_0};
+            check(pf::low_bit_linear(selected, q, 16) == pf::parse_low_bit(opt),
+                  "profile opt-in dispatches to its shared GPU projection");
+            check(pf::low_bit_linear(selected, q, 15) == LowBit::off, "small prompt tail keeps its incumbent linear");
+            check(pf::low_bit_device(selected, lp::capabilities(lp::Device::gfx1151), true),
+                  "gfx1151 admits each native projection");
+            check(!pf::low_bit_device(selected, lp::capabilities(lp::Device::gfx1151), false) &&
+                  !pf::low_bit_device(selected, lp::capabilities(lp::Device::sm_120), true),
+                  "the HIP binding requires the supported WMMA layout");
+        }
+    }
+    for (const auto* off : {"off", "0"}) {
+        const auto resolved = pr::resolve(pr::Name::fast, pr::App::engine, in({}, {}, lookup({{pf::low_bit_switch, off}})));
+        check(status(resolved, pf::low_bit_lever) == pr::Status::off, "explicit OFF restores incumbent FAST");
+    }
+    refuses([] { (void)pr::resolve(pr::Name::fast, pr::App::engine, in({}, {}, lookup({{pf::low_bit_switch, "invalid"}}))); },
+            pf::low_bit_switch, "unknown low-bit arm is refused");
+
+    // Bolt and Gemma 4 E4B use the same attention, FFN and PLE projection sizes.
+    const std::uint8_t storage = 0;
+    const strix::gemma4::ModelConfig cfg;
+    struct Shape { unsigned k, n; };
+    const Shape shapes[] = {
+        {cfg.hidden, cfg.heads * 256U}, {cfg.hidden, cfg.heads * 512U},
+        {cfg.hidden, cfg.kv_heads * 256U}, {cfg.hidden, cfg.kv_heads * 512U},
+        {cfg.heads * 256U, cfg.hidden}, {cfg.heads * 512U, cfg.hidden},
+        {cfg.hidden, cfg.inter}, {cfg.inter, cfg.hidden},
+        {cfg.hidden, cfg.ple_dim}, {cfg.ple_dim, cfg.hidden},
+        {cfg.hidden, cfg.layers * cfg.ple_dim},
+    };
+    for (const auto [k, n] : shapes) {
+        const LinearView q8{&storage, n, k, (k / 32U) * 34U, WeightFormat::q8_0};
+        const LinearView bf16{&storage, n, k, k * sizeof(std::uint16_t), WeightFormat::bf16};
+        check(pf::low_bit_linear(LowBit::q8_a8, q8, 512) == LowBit::q8_a8,
+              "Q8_0 geometry uses shared A8 with caller-owned scratch, including the FFN down projection");
+        check(pf::low_bit_linear(LowBit::iu4a4, bf16, 512) == LowBit::iu4a4,
+              "rotated A4 covers every E4B attention, FFN and PLE matrix including the FFN down projection");
+        check(pf::low_bit_linear(LowBit::off, bf16, 512) == LowBit::off, "EXACT takes the incumbent BF16 linear");
+    }
+    const LinearView padded{&storage, 4096, 2560, (2560U / 32U) * 34U + 4U, WeightFormat::q8_0};
+    const LinearView odd_q8{&storage, 4096, 2592, (2592U / 32U) * 34U, WeightFormat::q8_0};
+    const LinearView narrow{&storage, 15, 2560, 2560U * 2U, WeightFormat::bf16};
+    const LinearView exl3{&storage, 4096, 2560, 0, WeightFormat::exl3_mul1};
+    check(pf::low_bit_linear(LowBit::q8_a8, padded, 16) == LowBit::off, "the Q8_0 body refuses a padded weight row");
+    check(pf::low_bit_linear(LowBit::q8_a8, odd_q8, 16) == LowBit::off, "the shared A8 body requires pairs of Q8_0 blocks");
+    check(!strix::q8_rows::dense_a8_width(cfg.inter) && strix::q8_rows::dense_a8_prefill_width(cfg.inter),
+          "wide explicit scratch leaves the legacy pool bound unchanged");
+    check(pf::low_bit_linear(LowBit::iu4a4, narrow, 16) == LowBit::off, "the IU4 body refuses a partial output tile");
+    check(pf::low_bit_linear(LowBit::iu4a4, exl3, 16) == LowBit::off, "EXL3 keeps its transform-aware route");
+}
 
 void synthetic_table() {
     // DEFAULT: ready lever equal to builtin stays builtin, pending lever recorded with the builtin value.
@@ -667,6 +739,7 @@ int main(int argc, char** argv) {
             synthetic_table();
             drafter_convention();
             product_table();
+            low_bit_prefill();
             no_pending_executes();
             parsing_and_apply();
         }

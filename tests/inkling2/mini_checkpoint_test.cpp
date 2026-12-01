@@ -224,6 +224,43 @@ bool check_weight_reads(HeaderSource& source, const wei::TensorIndex& index) {
         previous_device_end = range.destination_offset + range.bytes;
     }
     if (resident.bytes() != previous_device_end) return false;
+    const auto sp3 = mini::MiniResidentWeightPlan::make(text, {}, {}, false, nullptr, false,
+        wei::microscaled::Nvfp4ScaleSearch::mse_radius2, true);
+    std::size_t next_site = 0;
+    for (unsigned layer = 0; layer < mini::kPhysicalLayers; ++layer) {
+        for (const auto projection : {mini::MiniExpertProjection::gate_up, mini::MiniExpertProjection::down}) {
+            const auto& slab = sp3.expert_slab(layer, projection);
+            const auto size = slab.experts * (16U + slab.rows * (slab.columns / 128U) * 52U);
+            if (sp3.narrow_range(layer, projection).codes != next_site) return false;
+            for (const auto& range : sp3.ranges()) {
+                const auto offset = range.source.range.offset;
+                if (offset == slab.codes.range.offset || offset == slab.block_scales.range.offset) return false;
+            }
+            constexpr auto alignment = mini::MiniResidentWeightPlan::kAlignment;
+            next_site += (size + alignment - 1U) / alignment * alignment;
+        }
+    }
+    if (!sp3.sp3_experts() || sp3.narrow_bytes() != next_site || source.payload_reads() != 0 ||
+        sp3.bytes() + sp3.narrow_bytes() >= resident.bytes()) return false;
+
+    const auto cold = mini::MiniResidentWeightPlan::make(text, {}, {}, false, nullptr, false, wei::microscaled::Nvfp4ScaleSearch::mse_radius2, false, 2U);
+    const auto first_cold = mini::kPhysicalLayers - 2U;
+    if (cold.bytes() + cold.cold_bytes() >= resident.bytes() ||
+        cold.ranges().size() + 8U != resident.ranges().size() || cold.cold_layer(first_cold - 1U) ||
+        source.payload_reads() != 0) return false;
+    for (unsigned layer = first_cold; layer < mini::kPhysicalLayers; ++layer) {
+        const auto& plan = cold.cold_layer(layer);
+        if (!plan || plan->ranges().size() != 4U || plan->bytes() > cold.cold_bytes()) return false;
+        for (const auto& staged : plan->ranges()) {
+            const auto same_source = [&](const auto& range) {
+                return range.source.source == staged.source.source &&
+                    range.source.range.offset == staged.source.range.offset &&
+                    range.bytes == staged.bytes;
+            };
+            if (!std::ranges::any_of(resident.ranges(), same_source) ||
+                std::ranges::any_of(cold.ranges(), same_source)) return false;
+        }
+    }
     const auto explicit_exact = mini::MiniResidentWeightPlan::make(text, wei::kBf16WeightStorage);
     const auto compact = mini::MiniResidentWeightPlan::make(text, wei::kQ8WeightStorage);
     if (source.payload_reads() != 0 || explicit_exact.bytes() != resident.bytes() ||

@@ -36,10 +36,11 @@ that the reference's own chaos is not charged to the lever:
       r4-freeze freezes the original windows of a preregistered plan; r4-substitute writes a new version with one
       independently approved change. The complete live set must match that version. See the README for intake,
       reference evidence and retrospective diagnostics.
-  qual --tier turbo: the same rules with the TURBO limits (TURBO_LIMITS: KL <= 0.05, top-1 >= 0.90, dNLL <= 0.03,
-      route flip ratio <= 2.0; the per-window disagreement floor follows as 1 - 0.90 = 0.10). TURBO levers trade
-      quality for speed and are explicit opt-in, never a default; a TURBO verdict never qualifies a FAST lever. The tier
-      is printed on its own TIER line and stored in the JSON ("tier", "limits"). Default --tier fast: output unchanged.
+  qual --tier turbo: the same rules with KL <= 0.12, top-1 >= 0.85, dNLL <= 0.06 and route flip ratio <= 3.0.
+      The per-window disagreement floor is 0.15. Any window with KL > 0.5 or top-1 < 0.70 fails outright.
+      Qualified TURBO levers turn on automatically under --profile turbo in regimes where they beat FAST.
+      FAST is the default profile and has its own gate. EXACT is bit-exact. The gate prints the TURBO limits on the
+      TIER line and stores them in JSON ("tier", "limits"). The default gate tier is FAST.
 Exit 0 = PASS, 1 = FAIL, 2 = no verdict (bookkeeping defect, too few rows, labels not held out, missing null),
      3 = UNRESOLVED (provisional: the lever stays opt-in for the unresolved classes), 4 = HOLD (reference check).
 """
@@ -69,8 +70,8 @@ import numpy as np
 LIMITS = {"max_kl": 0.02, "min_top1": 0.93, "max_dnll": 0.01, "null_factor": 1.5, "max_flip_ratio": 1.5, "min_rows": 800,
           "window_z": 2.0, "suspect_z": 3.0, "se_null_cap": 1.5, "ref_nll_factor": 3.0, "ref_nll_margin": 2.0,
           "floor_z": 2.0, "floor_kl_margin": 0.02, "floor_top1_margin": 0.01, "floor_dnll_margin": 0.01}
-# TURBO tier: looser acceptance bars, every other rule (nulls, replay, classes, >= 800 rows, reference check) unchanged.
-TURBO_LIMITS = dict(LIMITS, max_kl=0.05, min_top1=0.90, max_dnll=0.03, max_flip_ratio=2.0)
+TURBO_LIMITS = dict(LIMITS, max_kl=0.12, min_top1=0.85, max_dnll=0.06, max_flip_ratio=3.0,
+                    catastrophic_window_kl=0.5, catastrophic_window_top1=0.70)
 TIERS = {"fast": LIMITS, "turbo": TURBO_LIMITS}
 EXIT = {"PASS": 0, "FAIL": 1, "UNRESOLVED": 3, "HOLD": 4}
 ROUTE_MAGIC = b"STXROUT1"
@@ -169,6 +170,15 @@ def window_stats(name, kl, agree, nll_ref, nll_cand, null_kls, hit_ref=None, hit
     w = {"name": name, "class": cls or "all", "rows": int(kl.size), "dnll_rows": int(d.size),
          "ref_nll": float(nll_ref.mean())}
     w.update(_judge(kl, agree, d, null_kl, null_dis, null_d, limits))
+    catastrophic = []
+    if w["kl"] > limits.get("catastrophic_window_kl", math.inf):
+        catastrophic.append("kl")
+    if w["top1"] < limits.get("catastrophic_window_top1", 0.0):
+        catastrophic.append("top1")
+    if catastrophic:
+        w["catastrophic"] = catastrophic
+        w["states"].update(dict.fromkeys(catastrophic, "fail"))
+        w["state"] = "fail"
     if null_top1s:
         w["null_top1"] = 1.0 - null_dis
     if hit_ref is not None:
@@ -1236,6 +1246,13 @@ def off_distribution(windows, limits=LIMITS, frozen=None):
     return flagged
 
 
+def tier_line(tier, limits):
+    return (f"TIER {tier}: KL <= {limits['max_kl']:g}, top-1 >= {limits['min_top1']:g}, "
+            f"dNLL <= {limits['max_dnll']:g}, route flip ratio <= {limits['max_flip_ratio']:g}; "
+            f"hard window limits KL <= {limits['catastrophic_window_kl']:g}, "
+            f"top-1 >= {limits['catastrophic_window_top1']:.2f}")
+
+
 def window_line(w, flips=None, limits=LIMITS):
     fl = ""
     if flips:
@@ -1249,6 +1266,8 @@ def window_line(w, flips=None, limits=LIMITS):
     nd = (f"; null dNLL {w['null_dnll']:+.5f} se {w['null_dnll_se']:.5f}" if "null_dnll" in w else "; null dNLL n/a")
     cap = f" (rows se {w['dnll_se_rows']:.5f}, capped 1.5 x null)" if "dnll_se_rows" in w else ""
     flags = "".join(f" [{f}]" for f in ("reference_suspect", "off_distribution") if w.get(f))
+    if w.get("catastrophic"):
+        flags += f" [catastrophic window: {','.join(w['catastrophic'])}]"
     if w.get("cleared_by_class"):
         flags += f" [cleared by class {w['class']}]"
     return (f"window {w['name']} [{w['class']}]: rows {w['rows']} ref NLL {w['ref_nll']:.3f} KL {w['kl']:.5f} (limit "
@@ -1544,9 +1563,7 @@ def qual(a):
         raise GateError(f"unknown tier {tier}; tiers {sorted(TIERS)}")
     limits = TIERS[tier]
     if tier != "fast":
-        print(f"TIER {tier}: KL <= {limits['max_kl']:g}, top-1 >= {limits['min_top1']:g}, dNLL <= "
-              f"{limits['max_dnll']:g}, route flip ratio <= {limits['max_flip_ratio']:g} (explicit opt-in tier; never "
-              f"qualifies a FAST lever)")
+        print(tier_line(tier, limits))
     reduce_pair = _option_qual_reduce()
     head = a.format == "head"
     prompt_bound = head or a.format == "spool-tail"
@@ -2333,7 +2350,7 @@ def main(argv=None):
                    "[original reference NLLs]} (requires --classes and --manifest)")
     q.add_argument("--json")
     q.add_argument("--tier", default="fast", choices=sorted(TIERS), help="acceptance limits: fast (default, "
-                   "the FAST gate v2 bars) or turbo (TURBO_LIMITS, looser; explicit opt-in levers only)")
+                   "the FAST gate v2 bars) or turbo (TURBO limits with hard per-window limits)")
     q.add_argument("--allow-null-floor", action="store_true", help="explicitly opt in to relaxed pooled acceptance bars; default keeps absolute FAST limits")
     q.add_argument("--r4-frozen", help="frozen R4 record of the qualification set (r4-freeze): the off-distribution bar "
                    "of the ORIGINAL windows; without it the bar comes from these windows")

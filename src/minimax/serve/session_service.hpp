@@ -1,4 +1,6 @@
 #pragma once
+
+#include "strix/session/kv_precision.hpp"
 #include "strix/serve/run.hpp"
 #include <filesystem>
 #include <string>
@@ -15,6 +17,7 @@ struct ServeOptions {
     std::uint32_t max_rows = defaults::Cli{}.max_rows;
 };
 struct ServePreparation final : strix::serve::ServicePreparation {
+    strix::session::kv_precision::Resolution kv;
     ServeOptions opt;
     // The host route by default (defaults::parse_cli): GPU-direct is an explicit --transport usb4gpu.
     std::string transport_spec = "usb4-auto", bind = "127.0.0.1", model_id = "minimax-m3.1-flash";

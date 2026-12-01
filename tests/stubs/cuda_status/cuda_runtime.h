@@ -85,6 +85,19 @@ inline cudaError_t cudaFreeHost(void* pointer) {
     std::free(pointer);
     return cudaSuccess;
 }
+// Mapped pinned host memory: the host stub's device alias is the host pointer itself.
+enum : unsigned { cudaHostAllocMapped = 2U };
+template <class T>
+inline cudaError_t cudaHostAlloc(T** pointer, std::size_t bytes, unsigned) {
+    void* host = nullptr;
+    const auto status = cudaMallocHost(&host, bytes);
+    *pointer = static_cast<T*>(host);
+    return status;
+}
+inline cudaError_t cudaHostGetDevicePointer(void** device, void* host, unsigned) {
+    *device = host;
+    return cudaSuccess;
+}
 inline cudaError_t cudaGetDevice(int* device) {
     *device = 0;
     return cudaSuccess;

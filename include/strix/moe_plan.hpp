@@ -200,6 +200,20 @@ struct MoeGroupingPlan {
     std::vector<std::uint32_t> assignment_slots;
 };
 
+enum class MoeTileSchedule : std::uint8_t { legacy, byte_aware };
+
+// Costs and descriptors for an existing expert-major CSR. Byte-aware tiles
+// read W[e] once, so the minimum number of reads for expert e is
+// ceil(assignments[e] / capacities.back()). Use the widest full tiles and the
+// smallest capacity that fits each tail. Capacities are physical row heights
+// in strictly increasing order. Legacy selects the existing unpadded
+// 8/4/2/1 row classes and takes an empty capacity list.
+// Descriptors refer to contiguous CSR entries. Padding never adds a slot.
+[[nodiscard]] MoeExpertExecutionPlan plan_tiles(
+    const MoeGroupingPlan& csr, std::span<const std::uint32_t> capacities,
+    std::span<const std::uint64_t> bytes_per_expert,
+    MoeTileSchedule schedule = MoeTileSchedule::byte_aware);
+
 [[nodiscard]] MoeExpertStoragePlan build_moe_expert_storage_plan(
     const MoeExpertStorageRequest& request);
 

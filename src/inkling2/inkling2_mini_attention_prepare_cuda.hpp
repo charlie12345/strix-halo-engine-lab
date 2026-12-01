@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attn_core/prompt_fp8_projection.hpp"
 #include "core/bf16_lm_head.hpp"
 #include "cuda/core/dense/bf16_prefill_projection.cuh"
 #include "inkling2_mini_attention_prepare_device.hpp"
@@ -18,9 +19,6 @@ namespace detail {
 // The load-time binder publishes only the tensors and row bands selected
 // by the shared policy. Activations belong to this stream and producer call.
 using MiniE4m3Prefill = cuda_core::Bf16E4m3Prefill;
-inline constexpr std::array kMiniE4m3Qkv{
-    MiniAttentionProjection::query, MiniAttentionProjection::key, MiniAttentionProjection::value};
-inline constexpr std::array kMiniE4m3Output{MiniAttentionProjection::output};
 
 struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqaShape, cudaStream_t> {
     using Status = cudaError_t;
@@ -36,6 +34,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
     int* planes_report = nullptr;  // receives the planes each linear() dispatch selected (qualification only)
     const MiniE4m3Prefill* e4m3 = nullptr;
     bool wide_short_rows = false;
+    const device::Profile* rows_profile = nullptr;
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
@@ -50,7 +49,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
             return core::for_each_bf16_projection_group<cuda_core::kMaxBf16RowProjections>(projections, success,
             [&](std::span<const MiniAttentionLinear> group) {
                 return enqueue_mini_cuda_dense_rows(input, width, rows, group, stream, arithmetic, big_context, operand,
-                                                  planes_report, wide_short_rows);
+                                                  planes_report, wide_short_rows, rows_profile);
             });
         };
         if (operand != core::Bf16Operand::bf16_exact || arithmetic != cuda_core::DenseArith::mma3)
@@ -75,9 +74,10 @@ struct MiniPreparedCudaProjectedBackend : MiniPreparedCudaBackend {
 inline MiniPreparedCudaBackend mini_attention_backend(cudaStream_t stream, cuda_core::BigCtx* big_context,
                                                       const MiniAttentionCertificate& certificate,
                                                       int* planes_report = nullptr, const MiniE4m3Prefill* e4m3 = nullptr,
-                                                      bool wide_short_rows = false) {
+                                                      bool wide_short_rows = false,
+                                                      const device::Profile* rows_profile = nullptr) {
     return {{stream}, cuda_core::DenseArith::mma3, big_context, certificate.route(core::Bf16Operand::bf16_exact),
-            planes_report, e4m3, wide_short_rows};
+            planes_report, e4m3, wide_short_rows, rows_profile};
 }
 
 // The shared preparation issues all linear calls before the first round,
@@ -85,6 +85,7 @@ inline MiniPreparedCudaBackend mini_attention_backend(cudaStream_t stream, cuda_
 struct MiniPreparedCudaProjectionBatch : MiniPreparedCudaBackend {
     unsigned row_count;
     const device::Profile& profile;
+    std::span<float> split_scratch{};
     mutable std::array<MiniAttentionLinear, core::rows::kMaxJobs> projections{};
     mutable std::array<cuda_core::Bf16DenseRowGroup, core::rows::kMaxJobs> groups{};
     mutable std::size_t projection_count = 0, group_count = 0;
@@ -110,7 +111,7 @@ struct MiniPreparedCudaProjectionBatch : MiniPreparedCudaBackend {
     Status round(float* row, std::size_t elements, unsigned* failure = nullptr) const {
         if (group_count != 0) {
             const auto status = cuda_core::enqueue_bf16_dense_row_groups(
-                std::span(groups).first(group_count), row_count, profile, stream);
+                std::span(groups).first(group_count), row_count, profile, stream, !split_scratch.empty(), split_scratch);
             if (status != success) return status;
             group_count = 0;
             projection_count = 0;

@@ -10,12 +10,14 @@
 
 namespace strix::session {
 
-enum class RollbackMode { position_rings };
+enum class RollbackMode { position_rings, replay, tape };
 
 // Validate the decoded value of the TOML rollback field.
 [[nodiscard]] constexpr RollbackMode parse_rollback_mode(std::string_view value) {
     if (value == "position_rings") return RollbackMode::position_rings;
-    throw std::invalid_argument("rollback must be \"position_rings\"");
+    if (value == "replay") return RollbackMode::replay;
+    if (value == "tape") return RollbackMode::tape;
+    throw std::invalid_argument("unknown rollback mode");
 }
 
 class RingPlan {

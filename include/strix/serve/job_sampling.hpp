@@ -9,6 +9,9 @@
 #include "strix/serve/engine.hpp"
 #include "strix/token_sampling.hpp"
 
+#include <iomanip>
+#include <sstream>
+
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -55,6 +58,15 @@ template<class Options = SampledAcceptance>
     }
 }
 
+// Shared fragment for standard and extended sampling receipts. A string preserves all 64 bits in JSON.
+[[nodiscard]] inline std::string sampling_rng_field(const TokenSampler& sampler) {
+    const auto digest = sampler.rng_digest();
+    if (!digest) return {};
+    std::ostringstream out;
+    out << ",\"rng_digest\":\"" << std::hex << std::setw(16) << std::setfill('0') << *digest << '"';
+    return out.str();
+}
+
 // The shared on-wire receipt for a sampler that actually executed.
 [[nodiscard]] inline std::string job_sampling_receipt(const TokenSampler& sampler) {
     const auto& counts = sampler.stats();
@@ -63,7 +75,7 @@ template<class Options = SampledAcceptance>
     j += "\",\"policy_identity\":\"" + std::to_string(token_sampling_policy_identity(sampler.policy()));
     j += "\",\"seed\":" + std::to_string(sampler.policy().seed);
     j += ",\"drafts\":" + std::to_string(counts.drafts) + ",\"accepted\":" + std::to_string(counts.accepted);
-    j += ",\"rejected\":" + std::to_string(counts.rejected) + "}";
+    j += ",\"rejected\":" + std::to_string(counts.rejected) + sampling_rng_field(sampler) + "}";
     return j;
 }
 

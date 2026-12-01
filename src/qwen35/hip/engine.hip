@@ -7,6 +7,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/qwen35/prefill_windows.hpp"
 #include "strix/pair/handshake_hip.hpp"
 
 #include <hip/hip_runtime.h>
@@ -36,6 +37,7 @@
 #include "strix/session/slot_book.hpp"
 #include "strix/session/slot_row_map.hpp"
 #include "strix/hip_gdn_dims.hpp"
+#include "strix/session/recurrent_round.hpp"
 #include "strix/owned_layer_ordinals.hpp"
 #include "strix/pair/tp_layout.hpp"
 #include "../../attn_core/dense_decode.hpp"
@@ -51,6 +53,8 @@
 #include "../../core/recurrent_slot_store_hip.hpp"
 #include "../../core/a4_tiles.hpp"
 #include "../../core/iu4a4_dense.hpp"
+#include "strix/lowprec/capability.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "../../core/layer_set.hpp"
 #include "../../core/null_perturb.hpp"
 #include "../../core/f16_dense_iu4.hpp"
@@ -458,7 +462,8 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
         return;
     }
     static const bool pair = strix::envcfg::flag("STRIX_DENSE_GLU_PAIR", true);
-    const bool wide_glu = rows > 16U && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) &&
+    const bool any_a4 = a4_ok(g, wide) || a4_ok(u, wide) || a4_ok(d, wide);
+    const bool wide_glu = rows > 16U && !any_a4 && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) &&
                           wide_iu4_ok(d, wide, rows) && g.outputs == u.outputs && g.inputs == u.inputs && d.inputs == g.outputs;
     if (fuse && pair && wide_glu && fast4_emu() == 0 && wide_iu4_x16(g, wide, rows) && wide_iu4_x16(d, wide, rows)) {
         namespace iu = core::f16_dense_tall::iu4a16;
@@ -472,7 +477,7 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
             return;
         }
     }
-    if (fuse && rows > 16U && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) && wide_iu4_ok(d, wide, rows) &&
+    if (fuse && !any_a4 && rows > 16U && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) && wide_iu4_ok(d, wide, rows) &&
         g.outputs == u.outputs && d.inputs == g.outputs && wide_iu4_x16(d, wide, rows)) {
         const bool x16 = wide_iu4_x16(g, wide, rows);
         if (x16) x16_tiles(x, wide.xt, rows, g.inputs, s);
@@ -491,6 +496,10 @@ void glu(const Tensor& g, const Tensor& u, const float* x, float* out, unsigned 
     if (rows > 16U && a4_ok(g, wide) && a4_ok(u, wide) && g.inputs == u.inputs && g.outputs == u.outputs) {
         a4_linear(g, x, wide.g, rows, s, wide);
         a4_linear(u, x, wide.u, rows, s, wide, false);  // gate and up share one quantised x
+        STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
+    } else if (rows > 16U && (a4_ok(g, wide) || a4_ok(u, wide))) {
+        linear(g, x, wide.g, rows, s, wide, iu4);
+        linear(u, x, wide.u, rows, s, wide, iu4);
         STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
     } else if (rows > 16U && wide_ok(g, wide) && wide_ok(u, wide) && g.outputs == u.outputs) {
         wide_quant(x, g.inputs, rows, s, wide);
@@ -553,7 +562,12 @@ struct HipEngine::Impl {
     float *gdn_all = nullptr, *bak_state = nullptr;  // views; committed and target roles live in gdn_buf
     core::WindowStateBuffers<float> gdn_buf;
     std::uint16_t *conv_all = nullptr, *bak_conv = nullptr;
+    // Deferred one-lane replay retains the prepared operands in the existing replay planes.
     float *raw_qkv = nullptr, *raw_beta = nullptr, *raw_gate = nullptr, *core_r = nullptr;
+    float* checkpoints = nullptr;
+    unsigned checkpoint_rows = 0;
+    std::uint16_t* conv_samples = nullptr;
+    std::optional<session::RollbackMode> round_mode;  // empty selects incumbent raw replay
     float *x = nullptr, *xn = nullptr, *qkv = nullptr, *z = nullptr, *beta = nullptr, *gate = nullptr, *core = nullptr, *proj = nullptr,
           *q_in = nullptr, *kk = nullptr, *vv = nullptr, *qn = nullptr, *ctx = nullptr, *gu = nullptr, *logits = nullptr,
           *wide_logits = nullptr;  // all rows of a wide window (quality-gate dumps only; allocated on first use)
@@ -625,6 +639,7 @@ struct HipEngine::Impl {
     float* mtp_hin = nullptr;
     unsigned own_begin = 0, own_end = 0;  // owned layer range (HipEngineOptions::layer_begin / layer_end)
     unsigned stage_begin = 0, stage_end = 0;  // prefill stage range inside the owned one (set_stage; default = owned)
+    std::uint64_t prefill_kv_windows = 0;
     unsigned win_vt_from = 0;             // vt_from of the current window (set by its first range)
     // Wide-window attention (rows > 16, FAST): shared flash over the BF16 cache (attn_core/dense_decode_flash.hpp).
     // vt_valid = positions whose V^T copy matches the cache (any other cache write lowers it).
@@ -730,6 +745,7 @@ struct HipEngine::Impl {
                               &y.a, &y.snorm, &y.out, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm}) fn(*t);
         for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); fr(y.k8); fr(y.v8); fr(y.k8_scale); fr(y.v8_scale); }
         fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail);
+        fr(checkpoints); fr(conv_samples);
         for (auto* p : {core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
                         qn, ctx, gu, logits, wide_logits}) fr(p);
         fr(d_ids); fr(d_arg);
@@ -751,7 +767,8 @@ struct HipEngine::Impl {
 
     // STRIX_DENSE_A4W4: activation operand of one window (rows x maxin) and the rotated copy of every wide-eligible IU4
     // layer projection (requantised on the device from the resident g64 pack; the pack stays for decode / exact paths).
-    void load_a4(unsigned rows, unsigned maxin) {
+    void load_a4(unsigned rows, unsigned maxin,
+                 const std::optional<weight::PrefillAllocation>& allocation) {
         namespace ad = core::iu4a4_dense;
         alloc0(&wide.a4.codes, ad::act_code_bytes(rows, maxin));
         alloc0(&wide.a4.u, ad::act_u_bytes(rows, maxin));
@@ -759,10 +776,20 @@ struct HipEngine::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         std::size_t bytes = 0;
         unsigned count = 0;
-        const core::LayerSet on = a4w4_layers(cfg.layers);
+        const core::LayerSet on = allocation ? core::LayerSet{} : a4w4_layers(cfg.layers);
+        unsigned layers = 0;
         for (unsigned l = own_begin; l < own_end; ++l) {
-            if (!on.test(l)) continue;
-            for (Tensor* t : {&L[l].gate, &L[l].up, &L[l].down, &L[l].qkv, &L[l].z, &L[l].out, &L[l].q, &L[l].k, &L[l].v, &L[l].o}) {
+            if (!allocation && !on.test(l)) continue;
+            auto& y = L[l];
+            const struct { Tensor* tensor; std::string_view name, role; } sites[] = {
+                {&y.gate, "ffn_gate.weight", "ffn"}, {&y.up, "ffn_up.weight", "ffn"}, {&y.down, "ffn_down.weight", "ffn"},
+                {&y.qkv, "attn_qkv.weight", "gdn_in"}, {&y.z, "attn_gate.weight", "gdn_in"}, {&y.out, "ssm_out.weight", "gdn_out"},
+                {&y.q, "attn_q.weight", "attention_in"}, {&y.k, "attn_k.weight", "attention_in"}, {&y.v, "attn_v.weight", "attention_in"}, {&y.o, "attn_output.weight", "attention_out"},
+            };
+            const unsigned before = count;
+            for (const auto& [t, name, role] : sites) {
+                constexpr auto width = weight::PrefillAllocation::Width::four;
+                if (allocation && !(allocation->admits(l, {name}, width) || allocation->admits_class(l, role, width))) continue;
                 if (!t->data || t->fmt != kIu4Fmt || !ad::supported(t->inputs, t->outputs)) continue;
                 HK(hipMalloc(&t->a4, ad::weight_code_bytes(t->inputs, t->outputs)));
                 HK(hipMalloc(&t->a4_step, ad::weight_step_bytes(t->inputs, t->outputs)));
@@ -772,10 +799,11 @@ struct HipEngine::Impl {
                 bytes += ad::weight_code_bytes(t->inputs, t->outputs) + ad::weight_step_bytes(t->inputs, t->outputs);
                 ++count;
             }
+            layers += count != before ? 1U : 0U;
         }
         HK(hipDeviceSynchronize());
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "qwen35-hip: A4W4 rotated weights: %u tensors in %u layers, %.2f GiB, %.0f ms\n", count, on.count(),
+        std::fprintf(stderr, "qwen35-hip: A4W4 rotated weights: %u tensors in %u layers, %.2f GiB, %.0f ms\n", count, layers,
                      double(bytes) / double(1ULL << 30), ms);
     }
 
@@ -822,6 +850,11 @@ struct HipEngine::Impl {
         raw_beta = recurrent.replay_beta;
         raw_gate = recurrent.replay_gate;
         gdn_buf = core::WindowStateBuffers<float>(gdn_all, bak_state);
+        const auto rollback = strix::envcfg::choice("STRIX_Q35_GDN_ROLLBACK", {"legacy", "replay", "tape"}, 0);
+        if (rollback == 1) round_mode = session::RollbackMode::replay;
+        if (rollback == 2) round_mode = session::RollbackMode::tape;
+        if (round_mode)
+            alloc0(&conv_samples, n_gdn * qkv_round_stride() * sizeof(std::uint16_t));
         for (unsigned l = 0; l < cfg.layers; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
             auto& y = L[l];
@@ -914,7 +947,18 @@ struct HipEngine::Impl {
             alloc0(&wide.g, std::size_t(RS) * I * 4U);
             alloc0(&wide.u, std::size_t(RS) * I * 4U);
             alloc0(&wide.xt, core::f16_dense_tall::x16_bytes(RS, unsigned(maxin)));
-            if (a4w4_on()) load_a4(RS, unsigned(maxin));
+            const auto allocation = ::strix::qwen::prefill_lowbit::from_environment(opt.prefill_allocation);
+            if (allocation) {
+                int device = 0;
+                hipDeviceProp_t props{};
+                HK(hipGetDevice(&device));
+                HK(hipGetDeviceProperties(&props, device));
+                const auto caps = lowprec::capabilities(lowprec::device_for_gfx(props.gcnArchName));
+                if (caps.family == lowprec::InstructionFamily::rdna_wmma && caps.supports(lowprec::MatrixClass::iu4))
+                    load_a4(RS, unsigned(maxin), allocation);
+            } else if (a4w4_on()) {
+                load_a4(RS, unsigned(maxin), std::nullopt);
+            }
             // flash attention of the wide windows: geometry the shared adapter is instantiated for (Dim 256, GQA group 6)
             if (D == 256U && cfg.heads == 6U * cfg.kv_heads) {
                 vt_stride = (opt.max_positions + 15U) / 16U * 16U;
@@ -946,31 +990,122 @@ struct HipEngine::Impl {
         HK(hipStreamSynchronize(stream));
     }
 
-    // Every GDN layer's matrix = its slice of the committed buffer (after load and after each role swap).
+    std::size_t qkv_round_stride() const { return std::size_t{opt.packed_rows} * GC; }
+    std::size_t scalar_round_stride() const { return std::size_t{opt.packed_rows} * GH; }
+    std::size_t matrix_stride() const { return sb / sizeof(float); }
+    std::size_t conv_stride() const { return cb / sizeof(std::uint16_t); }
+    std::size_t checkpoint_stride() const { return checkpoint_rows * matrix_stride(); }
+
     void point_gdn_layers() {
-        for (unsigned l = 0; l < cfg.layers; ++l)
-            if (gdn_index[l] != ~0U) L[l].gdn_state = gdn_buf.committed_at(std::size_t(gdn_index[l]) * sb / 4U);
+        for (unsigned l = 0; l < cfg.layers; ++l) {
+            if (gdn_index[l] == ~0U) continue;
+            const std::size_t gi = gdn_index[l];
+            L[l].gdn_state = gdn_buf.committed_at(gi * matrix_stride());
+            L[l].conv_state = conv_all + gi * conv_stride();
+        }
     }
 
-    // Partial accept / discard: the window wrote its GDN state to the spare buffer, so the committed buffer still holds the
-    // pre-window state (no restore copy). Restore the conv history (updated in place) and replay the first k rows (k may be 0).
-    void rollback(unsigned k) {
+    void begin_gdn_window(unsigned rows) {
+        if (!n_gdn) return;
+        if (!round_mode) {
+            HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+        } else if (round_mode == session::RollbackMode::tape && rows - 1U > checkpoint_rows) {
+            if (checkpoints) {
+                HK(hipStreamSynchronize(stream));
+                HK(hipFree(checkpoints));
+                checkpoints = nullptr;
+                checkpoint_rows = 0;
+            }
+            // The last row uses the existing shadow bank. The other images are written by verify.
+            HK(hipMalloc(&checkpoints, n_gdn * sb * (rows - 1U)));
+            checkpoint_rows = rows - 1U;
+        }
+    }
+
+    struct GdnProjections { float *qkv, *beta, *gate; };
+
+    GdnProjections gdn_projections(std::size_t layer, bool defer) const {
+        if (defer && round_mode == session::RollbackMode::replay)
+            return {raw_qkv + layer * qkv_round_stride(), raw_beta + layer * scalar_round_stride(),
+                    raw_gate + layer * scalar_round_stride()};
+        return {qkv, beta, gate};
+    }
+
+    void save_gdn_projections(GdnProjections projection, std::size_t layer,
+                              unsigned qkv_elements, unsigned scalar_elements) const {
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(
+            projection.qkv, projection.beta, projection.gate, raw_qkv + layer * qkv_round_stride(),
+            raw_beta + layer * scalar_round_stride(), raw_gate + layer * scalar_round_stride(),
+            qkv_elements, scalar_elements));
+    }
+
+    void bind_gdn_window(HipGdnDimsStep& step, std::size_t layer) const {
+        step.matrix_out = gdn_buf.target_at(layer * matrix_stride());
+        if (!round_mode) {
+            const auto channels = (2U * step.key_heads + step.value_heads) * step.head_dim;
+            save_gdn_projections({step.qkv, step.beta, step.gate}, layer, step.rows * channels, step.rows * step.value_heads);
+            return;
+        }
+        step.conv_out = bak_conv + layer * conv_stride();
+        if (step.rows > 1U) {
+            step.conv_tape = conv_samples + layer * qkv_round_stride();
+            if (round_mode == session::RollbackMode::tape) {
+                step.checkpoints = checkpoints + layer * checkpoint_stride();
+                step.checkpoint_stride = matrix_stride();
+            }
+        }
+    }
+
+    void replay_legacy(unsigned keep) {
+        if (!n_gdn) return;
         HK(hipMemcpyAsync(conv_all, bak_conv, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
-        if (k == 0U) return;
+        if (keep == 0U) return;
         for (unsigned l = 0; l < cfg.layers; ++l) {
             if (gdn_index[l] == ~0U) continue;
             const std::size_t gi = gdn_index[l];
             auto& y = L[l];
             HipGdnDimsStep g{};
-            g.qkv = raw_qkv + gi * opt.packed_rows * GC; g.beta = raw_beta + gi * opt.packed_rows * GH; g.gate = raw_gate + gi * opt.packed_rows * GH;
+            g.qkv = raw_qkv + gi * qkv_round_stride();
+            g.beta = raw_beta + gi * scalar_round_stride();
+            g.gate = raw_gate + gi * scalar_round_stride();
             g.core = core_r; g.matrix = y.gdn_state; g.z = z;
             g.conv_state = y.conv_state; g.conv = y.conv.data; g.dt = y.dt.data; g.a = y.a.data; g.norm = y.snorm.data;
             g.small_type = 0; g.key_heads = cfg.gdn_key_heads; g.value_heads = GH; g.head_dim = cfg.gdn_key_dim;
-            g.kernel = cfg.gdn_conv_kernel; g.rows = k; g.qk_epsilon = 1e-6F; g.rms_epsilon = cfg.rms_eps;
+            g.kernel = cfg.gdn_conv_kernel; g.rows = keep; g.qk_epsilon = 1e-6F; g.rms_epsilon = cfg.rms_eps;
             g.norm_kind = HipGdnGatedNorm::swish;
             if (tp.on) tp_dims(y, g);
             hip_gdn_decode_step_dims(g, stream);
         }
+    }
+
+    void commit_gdn_window(unsigned keep) {
+        const auto commit = session::plan_recurrent_commit(
+            round_mode.value_or(session::RollbackMode::replay), pending, keep);
+        using Source = session::RecurrentCommitSource;
+        if (!round_mode && commit.source != Source::final) {
+            replay_legacy(keep);
+            return;
+        }
+        if (commit.source == Source::base || !n_gdn) return;
+        if (commit.source == Source::operands || commit.source == Source::checkpoint) {
+            hip_gdn_commit_partial_dims({
+                .qkv = raw_qkv, .beta = raw_beta, .gate = raw_gate,
+                .matrix = gdn_buf.committed(),
+                .checkpoint = commit.source == Source::checkpoint
+                    ? checkpoints + commit.checkpoint_row() * matrix_stride() : nullptr,
+                .matrix_out = gdn_buf.window_target(),
+                .conv = conv_all, .samples = conv_samples, .conv_out = bak_conv,
+                .qkv_layer_stride = qkv_round_stride(), .scalar_layer_stride = scalar_round_stride(),
+                .matrix_layer_stride = matrix_stride(), .checkpoint_layer_stride = checkpoint_stride(),
+                .conv_layer_stride = conv_stride(), .sample_layer_stride = qkv_round_stride(),
+                .layers = n_gdn, .key_heads = tp.on ? tp.nk : cfg.gdn_key_heads,
+                .value_heads = tp.on ? tp.gh : GH, .head_dim = cfg.gdn_key_dim,
+                .taps = cfg.gdn_conv_kernel, .keep = commit.keep,
+            }, stream);
+        }
+        gdn_buf.accept_all();
+        if (round_mode) std::swap(conv_all, bak_conv);
+        point_gdn_layers();
     }
 
     // ---------------- exact tensor-parallel decode (HipEngine::enable_tp) ----------------
@@ -1251,11 +1386,11 @@ struct HipEngine::Impl {
 
     HipRowsOut run_tp(const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer) {
         if (n < 1U || n > kMaxRows) throw std::invalid_argument("tensor-parallel windows take 1..16 rows");
-        if (pending) { rollback(0U); pending = 0; }  // an uncommitted window is discarded
+        if (pending) { commit_gdn_window(0U); pending = 0; }  // an uncommitted window is discarded
         core::require_capacity(committed, n, opt.max_positions);
         core::validate_token_ids(tokens, n, cfg.vocab);
         const unsigned pos = committed;
-        if (defer) HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+        if (defer) begin_gdn_window(n);
         HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
         STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
         const unsigned nb = (n * H + 255U) / 256U;
@@ -1274,23 +1409,21 @@ struct HipEngine::Impl {
             carry = nullptr;
             if (gdn_index[l] != ~0U) {
                 const std::size_t gi = gdn_index[l];
-                tp_cols_x(y.tqkv, xn, pre, 0U, tp.gc, qkv, tp.gc, n);
+                const auto operands = gdn_projections(gi, defer);
+                tp_cols_x(y.tqkv, xn, pre, 0U, tp.gc, operands.qkv, tp.gc, n);
                 tp_cols_x(y.tz, xn, pre, 0U, tp.gv, z, tp.gv, n);
                 linear(y.beta, xn, tp.bfull, n, stream, wide, iu4);
                 linear(y.alpha, xn, tp.afull, n, stream, wide, iu4);
-                STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.sel_vh, GH, tp.gh, n, beta));
-                STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.afull, tp.sel_vh, GH, tp.gh, n, gate));
-                if (defer)
-                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * opt.packed_rows * GC, raw_beta + gi * opt.packed_rows * GH,
-                                                               raw_gate + gi * opt.packed_rows * GH, n * tp.gc, n * tp.gh));
+                STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.sel_vh, GH, tp.gh, n, operands.beta));
+                STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.afull, tp.sel_vh, GH, tp.gh, n, operands.gate));
                 HipGdnDimsStep g{};
-                g.qkv = qkv; g.beta = beta; g.gate = gate; g.core = slot; g.matrix = y.gdn_state; g.z = z;
+                g.qkv = operands.qkv; g.beta = operands.beta; g.gate = operands.gate; g.core = slot; g.matrix = y.gdn_state; g.z = z;
                 g.conv_state = y.conv_state; g.norm = y.snorm.data;
                 g.small_type = 0; g.head_dim = cfg.gdn_key_dim;
                 g.kernel = cfg.gdn_conv_kernel; g.rows = n; g.qk_epsilon = 1e-6F; g.rms_epsilon = cfg.rms_eps;
                 g.norm_kind = HipGdnGatedNorm::swish;
                 tp_dims(y, g);
-                if (defer) g.matrix_out = gdn_buf.target_at(gi * sb / 4U);
+                if (defer) bind_gdn_window(g, gi);
                 hip_gdn_decode_step_dims(g, stream);
                 const bool xh = tp_join_x(tp.core, n, core);
                 tp_cols_x(y.out, core, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
@@ -1357,6 +1490,15 @@ struct HipEngine::Impl {
         if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) return run_tp(tokens, n, want, defer);
         return run_range(0U, cfg.layers, tokens, n, want, defer);
+    }
+
+    HipRowsOut prefill(const std::uint32_t* tokens, unsigned n, LogitRows want,
+                       std::span<const std::uint32_t> taps) {
+        if (!opt.prefill_liveness || tp.on || lp.on || stage_begin != 0U || stage_end != cfg.layers)
+            return run(tokens, n, want, false);
+        const bool final_kv = gdn_index[cfg.layers - 1U] == ~0U;
+        const auto plan = plan_prefill_window(cfg.layers, final_kv, want, mtp.ok, taps);
+        return run_range(0U, cfg.layers, tokens, n, want, false, {}, 0U, nullptr, plan.ends_at_state());
     }
 
     // Layers [first, last) of one window (run == run_range(0, layers)). first > 0: the input rows are already in x
@@ -1519,7 +1661,7 @@ struct HipEngine::Impl {
         vt_valid = 0;
         kv8_valid = 0;
         try {
-            slot_out = run_range(0, cfg.layers, tokens.data(), group.rows, LogitRows::last, false);
+            slot_out = prefill(tokens.data(), group.rows, LogitRows::last, {});
             HK(hipMemcpyAsync(top.data() + group.rows - 1U, slot_out.top, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
             HK(hipStreamSynchronize(stream));
             pick.check("Qwen slot prompt head");
@@ -2117,7 +2259,7 @@ struct HipEngine::Impl {
         if (defer || packed || first != 0U || last != cfg.layers)
             throw std::invalid_argument("looped depth: committed windows over the whole model only (no forward_rows, slots or layer ranges)");
         if (n < 1U || n > std::max(kMaxRows, opt.prefill_rows)) throw std::invalid_argument("rows must be 1..prefill_rows");
-        if (pending) { rollback(0U); pending = 0; }
+        if (pending) { commit_gdn_window(0U); pending = 0; }
         core::require_capacity(committed, n, opt.max_positions);
         core::validate_token_ids(tokens, n, cfg.vocab);
         const unsigned pos = committed;
@@ -2201,7 +2343,7 @@ struct HipEngine::Impl {
 
     HipRowsOut run_range(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
                          std::span<const SlotGroup> packed = {}, unsigned eager = 0,
-                         const ResidentDecodeRow* resident = nullptr) {
+                         const ResidentDecodeRow* resident = nullptr, bool last_kv_only = false) {
         if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
         if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty());
@@ -2216,13 +2358,13 @@ struct HipEngine::Impl {
         if (n == 0U || n > limit)
             throw std::invalid_argument("rows exceed the Qwen forward window");
         if (packed.empty()) {
-            if (pending) { rollback(0U); pending = 0; }  // an uncommitted window is discarded
+            if (pending) { commit_gdn_window(0U); pending = 0; }  // an uncommitted window is discarded
             core::require_capacity(committed, n, opt.max_positions);
             if (first == 0U && !resident) core::validate_token_ids(tokens, n, cfg.vocab);
         }
         const unsigned pos = committed;
         // GDN matrices: a deferred window reads the committed buffer and writes the spare (gdn_buf), no snapshot copy.
-        if (defer) HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+        if (defer) begin_gdn_window(n);
         if (first == 0U) {
             if (!resident) HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
             const auto* ids = resident ? reinterpret_cast<const int*>(resident->input) : d_ids;
@@ -2253,24 +2395,28 @@ struct HipEngine::Impl {
             rmsnorm_fused(x, carry, y.attn_norm, H, cfg.rms_eps, xn, n, xh_pre, stream);
             carry = nullptr;
             if (gdn_index[l] != ~0U) {
-                group_ready({{&y.qkv, qkv}, {&y.z, z}}, xn, pre, n, stream, wide, iu4);
-                linear(y.beta, xn, beta, n, stream, wide, iu4);
-                linear(y.alpha, xn, gate, n, stream, wide, iu4);
                 const std::size_t gi = gdn_index[l];
-                if (defer || eager < packed.size()) {
-                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * opt.packed_rows * GC, raw_beta + gi * opt.packed_rows * GH,
-                                                               raw_gate + gi * opt.packed_rows * GH, n * GC, n * GH));
-                }
+                const auto operands = gdn_projections(gi, defer);
+                group_ready({{&y.qkv, operands.qkv}, {&y.z, z}}, xn, pre, n, stream, wide, iu4);
+                linear(y.beta, xn, operands.beta, n, stream, wide, iu4);
+                linear(y.alpha, xn, operands.gate, n, stream, wide, iu4);
                 if (packed.empty()) {
                     auto g = gdn_step(y, n);
-                    if (defer) g.matrix_out = gdn_buf.target_at(gi * sb / sizeof(float));
+                    g.qkv = operands.qkv; g.beta = operands.beta; g.gate = operands.gate;
+                    if (defer) bind_gdn_window(g, gi);
                     hip_gdn_decode_step_dims(g, stream);
                 } else {
+                    if (eager < packed.size())
+                        save_gdn_projections(operands, gi, n * GC, n * GH);
                     gdn_slots(y, gi, packed, grouped ? 0U : eager);
                 }
                 linear(y.out, core, proj, n, stream, wide, iu4);
             } else {
-                group_ready({{&y.q, q_in}, {&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
+                const bool cache_only = last_kv_only && l + 1U == last;
+                if (cache_only)
+                    group_ready({{&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
+                else
+                    group_ready({{&y.q, q_in}, {&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
                 attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                                   1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
                 const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
@@ -2278,7 +2424,12 @@ struct HipEngine::Impl {
                 // Packed slots attend over their paged KV; the single-session cache, its shadow and the split walk are not touched.
                 const bool slots = !packed.empty();
                 const bool split = !slots && !flash && split_on();
-                if (slots)
+                if (cache_only && flash)
+                    attn_core::dense_decode_flash::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache,
+                                                                  y.v_t, vt_stride, vt_from, fws, fws_floats, stream);
+                else if (cache_only)
+                    attn_core::dense_decode::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache, stream);
+                else if (slots)
                     attention_slots(y, attn_layer++, packed);
                 else if (flash)
                     attn_core::dense_decode_flash::launch<256, 6>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache,
@@ -2310,6 +2461,7 @@ struct HipEngine::Impl {
                         acs::mirror_i8g16_bf16(y.k_cache, y.v_cache, from, rows, KW, y.k8, y.v8, y.k8_scale, y.v8_scale,
                                                kv8_fail, stream);
                 }
+                if (cache_only) break;  // cache and any shadow are current through pos + n
                 if (split) {
                     namespace sd = attn_core::split_decode;
                     sd::Kv kv;
@@ -2374,6 +2526,7 @@ struct HipEngine::Impl {
         HK(hipGetLastError());
         if (defer) pending = n;
         else if (packed.empty() && last == stage_end) committed += n;
+        if (last_kv_only) ++prefill_kv_windows;
         return out;
     }
 
@@ -2790,6 +2943,11 @@ std::vector<std::uint32_t> HipEngine::decode_pipelined(std::uint32_t seed, std::
     return execute_resident_decode({seed, p_->committed, p_->cfg.vocab, p_->opt.max_positions,
                                     budget, 0U, false}, queue).generated_tokens;
 }
+HipRowsOut HipEngine::forward_prefill(const std::uint32_t* t, std::uint32_t rows, LogitRows want,
+                                       std::span<const std::uint32_t> taps) {
+    return p_->prefill(t, rows, want, taps);
+}
+std::uint64_t HipEngine::prefill_kv_only_windows() const { return p_->prefill_kv_windows; }
 HipRowsOut HipEngine::forward_range(std::uint32_t first, std::uint32_t last, const std::uint32_t* t, std::uint32_t rows, LogitRows want) {
     return p_->run_range(first, last, t, rows, want, false);
 }
@@ -2812,12 +2970,7 @@ void HipEngine::commit(std::uint32_t k) {
     auto& p = *p_;
     if (!p.pending) throw std::logic_error("commit without a pending window");
     if (k > p.pending) throw std::invalid_argument("commit(k): k > rows");
-    if (k < p.pending) {
-        p.rollback(k);
-    } else {  // all rows accepted: the spare holds the window's final GDN state
-        p.gdn_buf.accept_all();
-        p.point_gdn_layers();
-    }
+    p.commit_gdn_window(k);
     p.committed += k;
     p.pending = 0;
 }

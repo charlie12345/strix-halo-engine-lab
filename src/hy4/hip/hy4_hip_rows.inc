@@ -66,7 +66,20 @@ struct VerifyRows {
 };
 VerifyRows vr;
 
+struct VrowsGraphKey {
+    strix::exec::WidthGraphShape shape;
+    const float* input;
+    bool expert_union;
+    bool operator==(const VrowsGraphKey&) const = default;
+};
+
+using VrowsGraphs = strix::exec::KeyedWidthGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
+// One FFN stage per local layer and one output stage, using the same verify arena.
+std::optional<VrowsGraphs> vrows_graphs;
+
 void allocate_verify() {
+    if (strix::envcfg::flag("STRIX_HY4_WIDTH_GRAPHS", false))
+        vrows_graphs.emplace(std::size_t{last - first} + 1U);
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};
     vr.expert_union = rows::expert_union_enabled();
@@ -754,7 +767,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
 }
 
 template <class Sub>
-void site_vrows(std::uint32_t l, const char* prefix, const char* norm_name, std::uint32_t R, Sub&& sub) {
+void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_name, std::uint32_t R, Sub&& sub) {
     const std::string p(prefix);
     check(hcc::enqueue_mixes<kSub>(vr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
                                    t(blk(l, (p + "_scale.weight").c_str())).f(), R, c.hidden, 1U, c.hc_eps, c.rms_eps, vr.mix, vr.partial, s),
@@ -763,7 +776,11 @@ void site_vrows(std::uint32_t l, const char* prefix, const char* norm_name, std:
     norm_rows(vr.u, t(blk(l, norm_name)).f(), c.hidden, R, vr.xn);
     sub();
     check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, c.hidden, vr.x1, s), "hc expand verify rows");
-    std::swap(vr.x0, vr.x1);
+}
+
+template <class Work>
+void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
+    if (!programs || !vrows_graphs->try_launch(*programs, stage_index, s, work)) work();
 }
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
@@ -804,17 +821,33 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
         launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, four, vr.x0, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(vr.x0, nullptr, n * R, n * R, vr.x0, s);  // the BF16 embedding module's output
     }
+    // Attention binds positions, cache slots, and position-dependent tiles.
+    // Keep those launches and Engram uploads on the stream between captured
+    // FFN stages. The TP path also contains host-driven joins.
+    VrowsGraphs::Programs* programs = nullptr;
+    if (vrows_graphs && tp.world == 1U && !strix::moe_core::route_tap_active()) {
+        using strix::exec::WidthGraphKind;
+        const auto kind = vr.ng > 1U ? WidthGraphKind::cohort : WidthGraphKind::verify;
+        // FFN and output use flat rows. Tile geometry follows the row count
+        // and expert form, independently of the current group partition.
+        programs = vrows_graphs->programs({{kind, R, vr.ng}, vr.x0, vr.expert_union});
+    }
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
         if (found != c.engram_layers.end())
             engram_vrows(l, static_cast<std::uint32_t>(found - c.engram_layers.begin()), R);
-        if (tp.world == 2U) {  // Forward::enable_tp: both ranks run this pass with their shares
-            site_vrows(l, "hc_attn", "attn_norm.weight", R, [&] { attention_vrows_tp(l, R); });
-            site_vrows(l, "hc_ffn", "ffn_norm.weight", R, [&] { ffn_vrows_tp(l, R); });
-        } else {
-            site_vrows(l, "hc_attn", "attn_norm.weight", R, [&] { attention_vrows(l, R); });
-            site_vrows(l, "hc_ffn", "ffn_norm.weight", R, [&] { ffn_vrows(l, R); });
-        }
+        enqueue_vrows_site(l, "hc_attn", "attn_norm.weight", R, [&] {
+            if (tp.world == 2U) attention_vrows_tp(l, R);
+            else attention_vrows(l, R);
+        });
+        std::swap(vr.x0, vr.x1);
+        run_vrows_stage(programs, l - first, [&] {
+            enqueue_vrows_site(l, "hc_ffn", "ffn_norm.weight", R, [&] {
+                if (tp.world == 2U) ffn_vrows_tp(l, R);
+                else ffn_vrows(l, R);
+            });
+        });
+        std::swap(vr.x0, vr.x1);
     }
     if (vr.ng > 1U)
         for (std::uint32_t i = 0; i < vr.ng; ++i) {
@@ -824,17 +857,19 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
     else
         pos = vr.p0 + R;
     if (last == c.layers) {
-        check(hcc::enqueue_mixes<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
-                                        c.hidden, 1U, c.hc_eps, c.rms_eps, vr.mixh, vr.partial, s),
-              "head mixes verify rows");
-        check(hcc::enqueue_collapse<kHead>(vr.x0, vr.mixh, R, c.hidden, vr.u, s), "head collapse verify rows");
-        norm_rows(vr.u, t("output_norm.weight").f(), c.hidden, R, vr.xn);
-        linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
-        std::array<strix::ExecutionBufferAddress, rows::kMaxVerifyRows> lg{};
-        for (std::uint32_t r = 0; r < R; ++r)
-            lg[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{r} * c.vocab), std::uint64_t{c.vocab} * 4U, 0U};
-        const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(vr.greedy_partials), vr.greedy_bytes, 0U};
-        strix::enqueue_hip_greedy_rows(std::span<const strix::ExecutionBufferAddress>(lg.data(), R), c.vocab, pa, vr.replies, s);
+        run_vrows_stage(programs, last - first, [&] {
+            check(hcc::enqueue_mixes<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
+                                            c.hidden, 1U, c.hc_eps, c.rms_eps, vr.mixh, vr.partial, s),
+                  "head mixes verify rows");
+            check(hcc::enqueue_collapse<kHead>(vr.x0, vr.mixh, R, c.hidden, vr.u, s), "head collapse verify rows");
+            norm_rows(vr.u, t("output_norm.weight").f(), c.hidden, R, vr.xn);
+            linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
+            std::array<strix::ExecutionBufferAddress, rows::kMaxVerifyRows> lg{};
+            for (std::uint32_t r = 0; r < R; ++r)
+                lg[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{r} * c.vocab), std::uint64_t{c.vocab} * 4U, 0U};
+            const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(vr.greedy_partials), vr.greedy_bytes, 0U};
+            strix::enqueue_hip_greedy_rows(std::span<const strix::ExecutionBufferAddress>(lg.data(), R), c.vocab, pa, vr.replies, s);
+        });
         if (want_logits) {
             vr.logits_host.resize(std::size_t{R} * c.vocab);
             check(hipMemcpyAsync(vr.logits_host.data(), vr.logits, vr.logits_host.size() * 4U, hipMemcpyDeviceToHost, s), "verify logits read");

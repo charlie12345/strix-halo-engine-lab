@@ -8,6 +8,7 @@
 #include "strix/glm_pair_profile_table.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
 #include "strix/model_registry.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
 #include "strix/profiles/ernie.hpp"
 #include "strix/profiles/gemma4.hpp"
@@ -18,6 +19,8 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "core/resident_row_plan.hpp"
 #include "minimax/engine/mm_defaults.hpp"
+#include "glm/load/glm_rank_defaults.hpp"
+#include "moe_core/grouped_row_iu4.hpp"
 #include "cuda/models/glm/producer/profile.hpp"
 
 #include <algorithm>
@@ -95,6 +98,34 @@ p::LadderRow measured_over(p::LadderRow row, std::string_view levers, std::strin
 // off), a TURBO row over the FAST arm where its FAST cell runs.
 constexpr std::string_view kExactArm = "fixture-w4a4@1=off";
 constexpr std::string_view kFastArm = "fixture-w4a4@1=a8";
+
+void dormant_measured_operand() {
+    constexpr p::Lever opt_in{.name = "new-operand", .env = "STRIX_FIXTURE_OPERAND", .option = "",
+                              .value = {}, .builtin = "0", .kind = p::Kind::bit_changing,
+                              .target = "", .off = "0", .source = "fixture",
+                              .identity = {{{"0", "v1"}, {"a8", "v1"}}}, .omit_builtin_ladder = true};
+    const auto receipt = measured_over({kLever, "a8", p::Name::fast, p::Phase::prefill, "dev", 1, 1024,
+                                        1, 1, 1.2, 0.01, "sealed"}, kExactArm);
+    const std::array levers{kRows.front(), opt_in};
+    const p::Engine baseline{"fixture", "", kRows, false, "v1", {}, {}, std::span(&receipt, 1U)};
+    const p::Engine extended{"fixture", "", levers, false, "v1", {}, {}, std::span(&receipt, 1U)};
+    p::Inputs inputs;
+    inputs.profile = p::Name::fast;
+    inputs.regime = {p::Phase::prefill, 512U, 1U, "dev", kExec};
+    const auto read = [&](const p::Engine& engine, const char* explicit_value) {
+        inputs.env = [explicit_value](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_FIXTURE_OPERAND" ? explicit_value : nullptr;
+        };
+        return p::resolve(engine, inputs).find(kLever)->value;
+    };
+    require(read(baseline, nullptr) == "a8" && read(extended, nullptr) == "a8" && read(extended, "0") == "a8",
+            "dormant additive rows preserve the existing receipt");
+    require(read(extended, "a8") == "off", "the active additive row changes the measured execution");
+    const auto arms = p::ladder_arms(extended.table, extended.ladder, inputs.regime,
+                                    [](const p::Lever&, unsigned) { return p::Status::set; });
+    require(arms.over(p::Name::fast, opt_in.name, "a8").find("new-operand=0{v1};candidate=") != std::string::npos,
+            "a receipt still identifies its own candidate's off value in the denominator");
+}
 
 void verdicts() {
     const p::LadderRow fast_pf = measured_over({kLever, "a8", p::Name::fast, p::Phase::prefill, "dev", 1, 8192, 1, 1, 1.20,
@@ -1699,12 +1730,15 @@ void enumerate(const p::Engine& registered, EnumerationCount& count) {
             for (std::size_t j = 0; j < rows.size(); ++j) {
                 // The value lever j is spelled with in this key, and its declared identity entry.
                 const std::string spelled = j < i ? arms.values[t][j] : j == i ? arms.values[below][j] : arms.incumbent[t][j];
-                auto renamed = arms;
-                for (auto& entry : renamed.identities[j])
-                    if (entry.value == spelled) entry.identity = keep(std::string(entry.identity) + "-other");
-                r = receipt;
-                r.over = keep(renamed.over(tier, lever.name, wanted));
-                inert(r, "lever " + std::string(rows[j].name) + " at another identity");
+                const bool omitted = j != i && arms.omitted(j, spelled);
+                if (!omitted) {
+                    auto renamed = arms;
+                    for (auto& entry : renamed.identities[j])
+                        if (entry.value == spelled) entry.identity = keep(std::string(entry.identity) + "-other");
+                    r = receipt;
+                    r.over = keep(renamed.over(tier, lever.name, wanted));
+                    inert(r, "lever " + std::string(rows[j].name) + " at another identity");
+                }
                 auto revalued = arms;
                 for (auto& entry : revalued.identities[j])
                     if (entry.value == spelled) entry.value = "zz-other";
@@ -1713,6 +1747,8 @@ void enumerate(const p::Engine& registered, EnumerationCount& count) {
                 r = receipt;
                 r.over = keep(revalued.over(tier, lever.name, wanted));
                 inert(r, "lever " + std::string(rows[j].name) + " at another value");
+                // Omitted off values do not have an identity in this key.
+                if (omitted) continue;
                 // Run side: the table declares another identity for that spelled value (a new implementation).
                 auto table = rows;
                 for (auto& entry : table[j].identity)
@@ -1877,6 +1913,18 @@ void minimax_i4_binding() {
     require(!run({{"STRIX_MMX_MODEL_FORMAT", "fast_i4"}, {"STRIX_MM_IU4_LAYERS", "none"}}).fast_i4,
             "an empty explicit mask also disables the legacy IU4 format");
     require(!run({}).fast_i4 && run({}).iu4_layers.count() == 0, "no setting: EXL3");
+    for (const auto tier : {"fast", "turbo"}) {
+        const auto armed = run({{"STRIX_MM_PRODUCT_PROFILE", tier}, {"STRIX_MM_IU4_LAYERS", "43"}});
+        require(armed.fast_i4 && armed.iu4_layers.count() == 1 && armed.iu4_layers.test(43),
+                "MiniMax FAST and TURBO select the armed MoE layer");
+    }
+    bool exact_refused = false;
+    try {
+        (void)run({{"STRIX_MM_PRODUCT_PROFILE", "exact"}, {"STRIX_MM_IU4_LAYERS", "43"}});
+    } catch (const std::invalid_argument&) {
+        exact_refused = true;
+    }
+    require(exact_refused, "MiniMax EXACT refuses an explicit IU4 layer");
 }
 
 }  // namespace
@@ -2265,6 +2313,57 @@ void residency_split() {
             "a device without rows keeps nothing resident: " + other.reason);
 }
 
+void lowbit_expert_prefill_bindings() {
+    namespace gr = strix::glm::rank_defaults;
+    namespace hy = strix::hy4::profile;
+    namespace kr = strix::moe_q4k_a8;
+    namespace gi = strix::moe_core::grouped_row_iu4;
+    namespace er = strix::ernie;
+    const auto env = [](const char* key) -> const char* {
+        const std::string_view name(key);
+        return name == "STRIX_GLM_PF_IU4" || name == "STRIX_HY4_PF_EXPERT_A8" ? "1" : nullptr;
+    };
+    require(kr::kquant_gate_a8_supported(1536, 1536, 512, 16, 2048, 12, 12, 12), "Hy4 Q4_K down admits IU8");
+    require(kr::kquant_gate_a8_supported(1536, 1536, 512, 16, 2048, 12, 12, 14), "Hy4 Q6_K down admits hybrid");
+    require(kr::kquant_down_uses_a8(12) && !kr::kquant_down_uses_a8(14), "Hy4 down format selects the bound arithmetic");
+    require(!kr::kquant_gate_a8_supported(1536, 1536, 512, 16, 15, 12, 12, 12) &&
+            !kr::kquant_gate_a8_supported(1536, 1536, 512, 16, 2050, 12, 12, 12) &&
+            !kr::kquant_gate_a8_supported(1536, 1792, 512, 16, 2048, 12, 12, 12) &&
+            !kr::kquant_gate_a8_supported(1536, 1536, 512, 16, 2048, 8, 12, 12),
+            "Hy4 declines short, unaligned, oversized and incompatible calls");
+    require(gi::supported(2048, 2048) && !gi::supported(2049, 2048) && !gi::supported(2048, 2049),
+            "ERNIE rotated IU4 covers both 2048-wide projections");
+    require(gi::workspace_bytes(2048U * 10U, 2048U) > 2048U * 10U * 1024U, "ERNIE workspace includes operand scales");
+    require(gi::select(true, true, false, 2050U, 512U) == gi::Route::iu4 &&
+            gi::select(false, true, false, 2050U, 512U) == gi::Route::bf16 &&
+            gi::select(false, false, false, 2050U, 512U) == gi::Route::sweep &&
+            gi::select(true, true, false, 2040U, 512U) == gi::Route::sweep &&
+            gi::select(true, true, true, 2050U, 512U) == gi::Route::sweep,
+            "ERNIE uses grouped IU4 only with the image and enough planned rows");
+    for (const auto tier : {p::Name::standard, p::Name::fast, p::Name::turbo}) {
+        p::Inputs in;
+        in.profile = tier;
+        in.env = env;
+        const bool candidate = tier != p::Name::standard;
+        for (const auto topology : {hy::Topology::one_node, hy::Topology::pair}) {
+            require(hy::resolve({hy::Device::gfx1151, topology, 8192U}, in)->prefill_expert_a8 == candidate,
+                    "Hy4 explicit A8 takes the matching HIP tier on both topologies");
+            require(!hy::resolve({hy::Device::unknown, topology, 8192U}, in)->prefill_expert_a8,
+                    "Hy4 refuses a device without the binding");
+        }
+        gr::Effective glm;
+        glm.product = p::resolve(gr::product_profile_engine, in);
+        require(gr::prefill_iu4(glm, in.env) == candidate, "GLM explicit prefill copy is confined to FAST/TURBO");
+        require(er::prefill_iu4_layer(tier, "39") == (candidate ? std::optional<unsigned>{39U} : std::nullopt),
+                "ERNIE explicit single-layer pilot is confined to FAST/TURBO");
+        in.env = [](const char*) -> const char* { return nullptr; };
+        glm.product = p::resolve(gr::product_profile_engine, in);
+        require(!gr::prefill_iu4(glm, in.env) && !er::prefill_iu4_layer(tier, "") &&
+                !hy::resolve({hy::Device::gfx1151, hy::Topology::one_node, 8192U}, in)->prefill_expert_a8,
+                "unreceipted bindings default to their incumbent paths");
+    }
+}
+
 int main(int argc, char** argv) try {
     if (argc < 3) return 2;
     if (argc > 3 && std::string_view(argv[3]) == "--write") {
@@ -2279,6 +2378,7 @@ int main(int argc, char** argv) try {
     lowbit_candidate(strix::weight::kLowBitRowsSelectLever, strix::core::LowBitArithmetic::f16_rows_select,
                      {p::Phase::decode, 16384U, 1, "gfx1151", kExec});
     verdicts();
+    dormant_measured_operand();
     band_chain();
     band_lower_edge();
     band_max_edge();
@@ -2290,6 +2390,7 @@ int main(int argc, char** argv) try {
     shipped_rows();
     execution_binding();
     minimax_i4_binding();
+    lowbit_expert_prefill_bindings();
     custom_adapters();
     cuda_cli_server();
     cuda_all_on_records();

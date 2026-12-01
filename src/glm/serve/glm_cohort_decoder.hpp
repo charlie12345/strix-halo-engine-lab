@@ -37,6 +37,7 @@
 #include "glm_serve_control.hpp"
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <memory>
 #include <cstdint>
@@ -74,7 +75,7 @@ struct CohortDecoderConfig {
     bool mtp = false;                 // prompts prefilled with the MTP bootstrap (drafter chain seeded)
     std::uint32_t kmax = 0;           // drafts of one window (the CLI kmax); 0 = one row per lane, plain steps only
     std::uint32_t prefill_chunk = 0;  // rows of one prefill call (the lead's chunk); 0 = the whole piece in one call
-    bool batch_catchup = false;      // settle the kept windows together before proposing
+    bool batch_mtp = false;          // run the catch-up and each proposal depth on packed slots
     bool sparse_drafts = false;       // allow ragged draft rows after every lane has its anchor
     bool eager_drafts = true;         // keep + drafts inside the stage call (one message per drafted step)
 };
@@ -333,6 +334,22 @@ public:
         return ops_.spec_state(slot).drafts.size() >= std::min(room, cfg_.kmax);
     }
 
+    [[nodiscard]] bool proposes_in_round() const { return cfg_.batch_mtp && drafts_on(); }
+
+    [[nodiscard]] bool proposal_round_is_local(std::span<const ::strix::serve::CohortProposal> lanes) const {
+        return std::ranges::all_of(lanes, [this](const auto& p) { return propose_slot_local(p.lane, p.room); });
+    }
+
+    void propose_slots(std::span<const ::strix::serve::CohortProposal> lanes) {
+        settle_keeps();
+        std::array<std::uint32_t, kMaxRows> rooms{};
+        for (const auto& p : lanes) {
+            check_slot(p.lane);
+            rooms[p.lane] = std::min(p.room, cfg_.kmax);
+        }
+        extend_drafts(rooms);
+    }
+
     void propose_slot(std::uint32_t slot, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                       std::vector<double>& probability) {
         check_slot(slot);
@@ -369,6 +386,13 @@ private:
     void predraft() {
         const std::uint32_t want = draft_depth(cfg_.kmax, static_cast<std::uint32_t>(pass_slots_.size()), cfg_.sparse_drafts);
         if (!drafts_on() || want == 0U) return;
+        if (cfg_.batch_mtp) {
+            std::array<std::uint32_t, kMaxRows> rooms{};
+            for (const auto slot : pass_slots_)
+                if (pos_[slot] + want + 1U < cfg_.capacity) rooms[slot] = want;
+            extend_drafts(rooms);
+            return;
+        }
         for (const auto slot : pass_slots_) {
             if (pos_[slot] + want + 1U >= cfg_.capacity) continue;
             if (!usable(slot)) continue;  // an unseeded or flagged chain drafts nothing (as propose_slot)
@@ -378,14 +402,30 @@ private:
             }
         }
     }
+    // Each lane advances at most one draft per pass, from its own last
+    // hidden row. Mirrors the round proposals when eager drafting can prepare
+    // them inside verify's replicated call.
+    void extend_drafts(const std::array<std::uint32_t, kMaxRows>& rooms) {
+        std::array<std::uint32_t, kMaxRows> slots{};
+        for (;;) {
+            std::size_t count = 0;
+            for (std::uint32_t slot = 0; slot < cfg_.slots; ++slot)
+                if (rooms[slot] != 0U && usable(slot) && ops_.spec_state(slot).drafts.size() < rooms[slot])
+                    slots[count++] = slot;
+            if (count == 0U) return;
+            if (count == 1U) (void)ops_.spec_draft(slots.front());
+            else ops_.spec_draft_batch(std::span(slots).first(count));
+        }
+    }
+
     void keep_now(std::uint32_t slot, std::uint32_t row0, std::uint64_t pos, std::uint32_t keep,
                   std::span<const std::uint32_t> catch_up) {
-        if (!cfg_.batch_catchup) ops_.spec_keep(slot, row0, pos, keep, catch_up);
+        if (!cfg_.batch_mtp) ops_.spec_keep(slot, row0, pos, keep, catch_up);
         else kept_.push_back({slot, row0, pos, keep, {catch_up.begin(), catch_up.end()}});
     }
     void settle_keeps() {
         if (kept_.empty()) return;
-        if (cfg_.batch_catchup) ops_.spec_keep_batch(kept_);
+        if (cfg_.batch_mtp) ops_.spec_keep_batch(kept_);
         else for (const auto& k : kept_) ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up);
         kept_.clear();
     }
@@ -457,9 +497,7 @@ private:
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
     config.prompt_share = 0.0;
-    // Grouped prompt admission (prefill_group_first): off by default until the pair receipts decide it; the app reads
-    // STRIX_SERVE_PREFILL_GROUP (PrefillGroupPolicy::from_env with this mode and short limit).
-    config.prompt_group.mode = ::strix::serve::PrefillGroupPolicy::Mode::off;
+    // The backend offers groups only for the bitwise-eligible chunked MTP bootstrap.
     config.prompt_group.short_rows = kGroupShortRows;
     // Draft depth per live lane count = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live),
     // with optional ragged windows when only a subset of lanes can draft. Every extra proposed draft is

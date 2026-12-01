@@ -23,6 +23,7 @@ struct AutoRowsPlan {
     bool mtp = false;
     bool reference = false;  // prefill_mode == "ref"
     strix::glm::pf::TierB tier = strix::glm::pf::TierB::gemv;
+    bool prefill_iu4 = false;
 };
 
 // Row probing deliberately restores the layout. Always give Engine::load both
@@ -39,7 +40,7 @@ struct PrefillLoad {
         std::uint64_t first_forward = 0;
         const auto make = [&](bool sharded) {
             return pf::make_prefill_path(64 / plan.world, 64 / plan.world, plan.capacity, opt.max_rows,
-                                         plan.tier, margin, sharded, first_forward);
+                                         plan.tier, margin, sharded, first_forward, plan.prefill_iu4);
         };
         return eng.load(std::forward<SelectRows>(select_rows), [&](const mem::LoadAdmission& admission) {
             first_forward = admission.first_forward_reserve;
@@ -47,7 +48,7 @@ struct PrefillLoad {
             // see the agreed rows and actual communication pools.
             if (!plan.reference && (!opt.auto_rows || admission.recheck)) {
                 const auto b = pf::prefill_budget(64 / plan.world, 64 / plan.world, plan.capacity,
-                                                  opt.max_rows, plan.mtp, plan.tier, admission.kv_shard);
+                                                  opt.max_rows, plan.mtp, plan.tier, admission.kv_shard, plan.prefill_iu4);
                 admitted_path = b.path;
                 const auto comm_bytes = plan.world > 1 && !admission.recheck
                     ? std::uint64_t{opt.max_rows} * (3 * 4096 * 4 + 16) + 16384 : 0;
@@ -79,7 +80,7 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
     namespace pf = strix::glm::pf;
     namespace mem = strix::glm::engine::mem;
     const unsigned heads = 64 / p.world;
-    auto b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard);
+    auto b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard, p.prefill_iu4);
     const auto comm_bytes = p.world > 1 && !admission.recheck ? std::uint64_t{kAutoMaxRows} * (3 * 4096 * 4 + 16) + 16384 : 0;
     select_max_rows(e, [&] {
         if (p.reference) {
@@ -96,7 +97,7 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
             for (const auto layout : pf::capacity_candidates(pf::capacity_policy(), admission.kv_shard)) {
                 try {
                     pf::capacity_layout() = layout;
-                    b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard);
+                    b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard, p.prefill_iu4);
                     pf::capacity_layout() = saved;
                     pf::admit_prefill_load(admission, b.path, b.workspace, prefill_margin, 3 * comm_bytes);
                     fits = 1;

@@ -3,6 +3,7 @@
 #include <string>
 #include "strix/qwen35/mtp/hip_mtp_target_hidden.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/qwen35/mtp/hip_mtp_target_window.hpp"
 #include "strix/qwen35/mtp/hip_mtp_target_checkpoint.hpp"
 #include "strix/hip_known_prefix_window.hpp"
@@ -23,6 +24,8 @@ struct HipMtpWindowVerificationPolicy {
     std::shared_ptr<const std::string> cost_table_configuration;
     // The run's historical baseline (--baseline): no default cost-table directory (cost_table_directory_resolve).
     bool cost_table_baseline=false;
+    bool require_width_identity=false;
+    spec::MtpVerifyWidthProof width_proof, width_identities;
 };
 struct HipMtpVerifiedTargetRows {
     std::vector<HipMtpTargetHiddenTicket> committed_rows;
@@ -32,6 +35,7 @@ struct HipMtpVerifiedTargetRows {
     // Candidate inputs actually evaluated (window payload excluding padding, or serial comparisons).
     std::uint32_t verified_candidates=0,accepted_candidates=0;
     bool attempted_window=false,accepted_window=false,restored_checkpoint=false;
+    bool discarded_slot=false; // zero inputs committed in a packed slot window
     std::uint32_t r2_dispatches=0,projection_launches_saved=0;
     // Own window attempts and serial dispatches, including replay and selection failure.
     // Shared cohort execution is counted once by the caller, not per member.
@@ -65,6 +69,11 @@ struct HipMtpCohortVerifyRequest {
     // The transaction decides at most this many rows (0 = budget): a caller that keeps every decided row of a window
     // narrower than its prefix owner (the serve cohort's planned rows) bounds the sealed receipt to them.
     std::uint32_t selection_rows=0;
+    // Greedy verify may expose only this prefix. The round-wide MoE can
+    // skip the other rows' routed experts. Zero uses the full owner.
+    std::uint32_t active_rows=0;
+    // Nonzero for a packed first-max group. The owner may have more physical rows.
+    std::uint32_t slot_rows=0;
 };
 // One actual closed known-row window per cycle, with retained capture pools per owner.
 // Several prefix owners (distinct 2/4/8 rows over one session) share one deferred
@@ -95,6 +104,8 @@ public:
     [[nodiscard]] std::vector<std::shared_ptr<HipKnownPrefixWindow>> window_owners() const;
     [[nodiscard]] std::vector<HipMtpWindowOwnerStats> owner_stats() const;
     [[nodiscard]] std::uint32_t logical_rows() const noexcept;
+    [[nodiscard]] std::uint32_t max_admitted_rows() const noexcept;
+    [[nodiscard]] std::string_view verify_width_identity(std::uint32_t rows) const noexcept;
     [[nodiscard]] bool failed() const noexcept;
     [[nodiscard]] std::uint64_t retained_payload_bytes() const noexcept;
     [[nodiscard]] HipMtpVerifiedTargetRows verify(SerialSessionContext&,DirectLaunchDispatcher&,
@@ -136,6 +147,8 @@ public:
     // history (the session then verifies alone). cohort_fits: whether the owner of `rows` fits.
     [[nodiscard]] std::uint32_t cohort_rows(const SerialSessionContext&,std::span<const std::uint32_t> candidates,
         std::span<const float> probabilities,std::uint32_t output_budget) const;
+    [[nodiscard]] bool cohort_slot_fits(const SerialSessionContext& session, std::uint32_t rows,
+                                       std::uint32_t budget) const;
     [[nodiscard]] bool cohort_fits(const SerialSessionContext&,std::uint32_t rows,std::size_t candidates,
         std::uint32_t output_budget) const;
     [[nodiscard]] std::shared_ptr<HipKnownPrefixWindow> owner_with_rows(std::uint32_t rows) const;
@@ -156,12 +169,14 @@ public:
     // request by its rule, then commit_cohort. forward_cohort runs the chunks' windows (a chunk of one request with a
     // null primary runs that request's own window, so a single request is admitted) and leaves every request's rows
     // pending with its verifier busy; selected(pass, a) is request a's target selection per decided row.
+    // When chunks_per_pass is supplied, each consecutive group of chunks is one physical forward.
     // commit_cohort keeps rows [0, keep[a]) of request a and rewinds the rest exactly as verify_cohort commits its
     // accepted prefix, then returns the rows in request order. The requests' spans must outlive the pass; a pass
     // released before its commit fails its verifiers, as an exception inside verify_cohort does.
     class CohortPass;
     [[nodiscard]] static std::shared_ptr<CohortPass> forward_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
-        std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks);
+        std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks,
+        std::span<const std::size_t> chunks_per_pass = {});
     [[nodiscard]] static std::span<const std::uint32_t> selected(const CohortPass& pass,std::size_t request);
     // A selection transaction's refusal in request a of a pending pass (its selected rows stop before the refused row).
     [[nodiscard]] static std::optional<std::string> selection_failure(const CohortPass& pass,std::size_t request);

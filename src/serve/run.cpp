@@ -2,7 +2,9 @@
 #include "strix/profile/all_on.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/serve/run.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/serve_config.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <charconv>
 #include <filesystem>
@@ -51,8 +53,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             {"profile", "--profile", Kind::value}, {"backend", "--backend", Kind::value}, {"asset", "--asset", Kind::path},
             {"device_count", "--device-count", Kind::value}, {"concurrency", "--concurrency", Kind::value},
             {"placement", "--placement", Kind::value},
+            {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", Kind::value},
             {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
-            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value}};
+            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value},
+            session::kv_precision::kServeConfigOption};
         auto file = config_file::expand(argc, argv, shell_options);
         if (file.print) { out << file.effective; return 0; }
         std::vector<char*> expanded;
@@ -75,6 +79,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --device-count N --concurrency N --placement single|replica|layers|tensor|speculation\n"
+                    "  --prefix-cache-intermediate-limit N\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
                     "Use -- before family arguments that overlap shell options.\n"
@@ -105,6 +110,11 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 if (request.native_profile) throw std::invalid_argument("duplicate --native-profile");
                 request.native_profile = true;
             } else if (arg == "--asset") request.asset = value(i);
+            else if (arg == kPrefixIntermediateOption) {
+                if (request.prefix_intermediate_limit)
+                    throw std::invalid_argument("duplicate --prefix-cache-intermediate-limit");
+                request.prefix_intermediate_limit = parse_prefix_intermediate_limit(value(i));
+            }
             else if (arg == "--backend") {
                 request.backend = value(i);
                 if (request.backend == "intel")
@@ -273,6 +283,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             }
         }
         selection.sampler_options = validate_sampling_startup_environment(factory->sampling_default);
+        const PrefixIntermediateScope prefix_scope(request.prefix_intermediate_limit);
         factory->validate(selection);
         if(factory->early_exit) if(auto result=factory->early_exit(selection,out)) return *result;
         if (family_inspect) { factory->inspect(selection, out); return 0; }

@@ -18,12 +18,230 @@ estado independiente y precisión KV resuelta según el perfil.
 Qwen3.8-27B y Hy4-flash pueden repartir el prefill por capas en el par y mantener la decodificación con
 paralelismo tensorial. El contrato de baja precisión conecta los formatos y las capacidades del dispositivo
 con los kernels. EXACT conserva los bits de la referencia declarada. FAST activa las mejoras que superan la
-validación v2. TURBO se solicita explícitamente y añade mejoras medidas.
+validación v2. FAST es el perfil predeterminado en producción. `--profile turbo` selecciona TURBO y añade sus mejoras
+medidas. Cada perfil activa automáticamente las mejoras que cumplen sus condiciones de ejecución.
+Los controles individuales solo sirven para desactivarlas.
 [Prefill en par](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
 [Baja precisión](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
 [Perfiles y validación v2](docs/methodology.es.md#perfiles-y-validación-v2).
 
 ## Resultados
+
+Strix Halo es un Ryzen AI Max+ 395 con Radeon 8060S y 128 GB por nodo, con el límite de potencia de
+fábrica. Un par usa dos nodos por USB4. Se indica el build de cada medición. Consulta la
+[metodología](docs/methodology.es.md) y el [registro de rendimiento](docs/records/best_on_record.md).
+
+### Strix Halo (HIP)
+
+#### Decodificación HTTP con una petición
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par USB4 | Código | DSpark | 1,796 / 6,348 / 21,249 | 60.2 / 54.4 / 59.1 | 24.6 / 24.6 / 24.6 |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par USB4 | Prosa | DSpark | 1,745 / 6,260 / 24,151 | 50.7 / 52.6 / 54.2 | 24.7 / 24.4 / 24.5 |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par USB4 | Chat | DSpark | 1,716 / 6,601 / 24,778 | 31.8 / 31.7† / 35.4 | 24.7 / 24.7† / 24.7 |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par USB4 | Código | MTP | 1,695 / 6,062 / 19,829 | 42.6 / 38.5 / 39.3 | 25.9 / 25.5 / 25.2 |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par USB4 | Prosa | MTP | 1,813 / 6,377 / 24,390 | 45.7 / 41.2 / 42.9 | 25.8 / 25.5 / 25.1 |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par USB4 | Chat | MTP | 1,781 / 6,717 / 25,017 | 39.5 / 36.5 / 32.8 | 25.9 / 25.5 / 25.2 |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par USB4 | Código | DSpark | 1,879 / 6,281 / 20,385 | 28.1 / 29.3 / 24.1 | 26.9 / 29.0 / — |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par USB4 | Prosa | DSpark | 1,877 / 6,294 / 23,731 | 39.0 / 27.2 / 26.1 | 28.0 / 27.2 / — |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par USB4 | Chat | DSpark | 1,852 / 6,635 / 24,360 | 27.7 / 23.2 / 22.3 | 25.6 / 23.3 / — |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | 1 nodo | Código | MTP | 1,879 / 6,486 / 21,153 | 34.8 / 55.8 / 45.9 | — / — / — |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | 1 nodo | Prosa | MTP | 1,951 / 6,631 / 25,155 | 42.2 / 51.6 / 39.6 | — / — / — |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | 1 nodo | Chat | MTP | 1,921 / 7,000 / 25,835 | 37.8 / 37.0 / 37.3 | — / — / — |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | 1 nodo | Código | Auto | 2,074 / 7,974 / 27,121 | 38.5 / 39.7 / 37.0 | 36.9 / 35.5 / 32.2 |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | 1 nodo | Prosa | Auto | 2,030 / 7,180 / 27,498 | 43.1 / 42.8 / 40.5 | 36.9 / 35.6 / 32.1 |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | 1 nodo | Chat | Auto | 1,990 / 7,575 / 28,229 | 35.9 / 34.4 / 34.0 | 36.9 / 35.6 / 32.0 |
+| [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | 1 nodo | Código | MTP | 1,998 / 7,036 / 23,454 | — / — / 65.4 | — / — / 35.5 |
+| [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | 1 nodo | Prosa | MTP | 1,872 / 6,534 / 24,856 | 132.4 / 119.3 / 99.9 | 72.7 / 65.0 / 63.2 |
+| [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | 1 nodo | Chat | MTP | 1,849 / 6,902 / 25,535 | 71.9† / 63.4 / 44.2† | 48.9† / 42.2 / 30.9† |
+
+† DeepSeek chat de 6,601 tokens: 245 tokens de salida. Nemotron chat de 1,849 / 25,535 tokens: 228 / 245
+tokens de salida. El código de 1,998 / 7,036 tokens terminó tras 120 / 12 tokens de salida. El brazo
+plano usó `--draft off`.
+
+#### Decodificación por CLI
+
+Medido en `697e0a9296`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 256
+tokens de salida. Hy4 usa BASE como referencia. Prompts de prosa.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | 1 nodo | MTP | 2,048 / 8,192 / 32,500 | 40.6 / 48.0 / — | 23.3 / 23.8 / 23.6 |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | 1 nodo | MTP | 2,048 / 8,192 / 32,500 | 51.2 / 39.0 / 39.0 | 14.2 / 13.9 / 13.1 |
+| [Hy4-flash](docs/models/hy4-flash/README.es.md) | 1 nodo | Draft | 2,048 / 8,192 / 32,500 | 24.9 / 25.3 / 26.8 | 17.0 / 17.0 / 16.9 |
+
+Medido en `42fd3c3f7e`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 128
+tokens de salida. Hy4 usa BASE como referencia.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | 1 nodo | MTP | 2,048 / 8,192 | 36.6 / 38.0 | 14.2 / 13.9 |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | Par USB4 | MTP | 2,048 / 8,192 | 43.8 / 42.1 | — |
+| [Hy4-flash](docs/models/hy4-flash/README.es.md) | 1 nodo | Draft | 2,048 / 8,192 | 23.9 / 24.1 | 17.0 / 17.0 |
+| [Hy4-flash](docs/models/hy4-flash/README.es.md) | Par USB4 | Draft | 2,048 / 8,192 | 31.1 / 28.6 | — |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par USB4 | MTP | 2,048 / 8,192 | 40.0 / 34.6 | — |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par USB4 | DSpark | 2,048 / 8,192 | 52.0 / 44.4 | — |
+
+Escalado del par frente a un nodo con el draft por defecto, en el orden de los prompts. Qwen3.8-27B 1.20× / 1.11×. Hy4-flash 1.30× / 1.19×.
+
+#### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 322.5 / 1,202.2 (variable) · 1,895.5 / 1,897.1 · 1,566.6 |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 707.2 / 646.5 / 557.7 |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 908.0 / 1,057.4 / 968.5 |
+| [Hy4-flash](docs/models/hy4-flash/README.es.md) | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 822.3 / 782.3 / 735.5 |
+| [Hy4-flash](docs/models/hy4-flash/README.es.md) | Par USB4 | CLI (capas) | FAST | 2,048 / 8,192 / 32,500 | 818.0 / 1,354.1 / 1,326.3 |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 785.7 / 1,681.7 / 1,522.3 |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 721.1 / 913.3 / 634.0 |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 319.0 / 720.1 / 720.7 |
+| [ERNIE 5.5 Flash Preview](docs/models/ernie-5.5-flash-preview/device-pair.md) | Par USB4 | CLI (capas) | FAST | 2,048 / 8,192 / 32,500 | 368.4 / 566.4 / 594.8 |
+| [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 3,969.6 / 3,888.9 / 3,487.1 |
+| [Ruta Gemma 4](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | 1 nodo | CLI | FAST | 2,048 / 8,192 | 5,068.3 / 4,950.7 |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | 1 nodo | HTTP | FAST | 2,280 / 9,116 / 35,170 | 1,859.6 / 2,251.9 / 1,920.9 |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | 1 nodo | HTTP | TURBO | 2,280 / 9,116 / 35,170 | 2,131.9 / 2,441.8 / 2,076.9 |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | 1 nodo | HTTP | FAST | 2,136 | 929.0 |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par USB4 | HTTP | FAST | 1,971 | 695.7 |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par USB4 | HTTP | FAST | 2,037 | 698.0 |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par USB4 | HTTP | FAST | 1,923 | 307.1 |
+| [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | 1 nodo | HTTP | FAST | 2,118 | 3,634.9 |
+
+Escalado del par frente a un nodo, en el orden de los tamaños de prompt de la tabla. Qwen3.8-27B 1.28× / 1.64× / 1.74×. Hy4-flash 0.99× / 1.73× / 1.80×.
+
+ERNIE usó prompts sintéticos de tokens repetidos.
+
+La fila CLI de Qwen Flash muestra las repeticiones por longitud de prompt. A 2,048 tokens, la tasa varió
+según el estado de la caché de páginas. Para el par se requiere una medición con el despliegue admitido.
+
+#### Resultados HIP adicionales
+
+Mediciones del 2026-11-30 con HIP en los nodos Strix Halo y con los límites de potencia de fábrica indicados arriba.
+[Cargas y detalles de validación](docs/performance.md#hip-results-from-2026-11-30).
+
+| Modelo o ruta | Resultado | Revisión |
+| --- | --- | --- |
+| Nemotron 3.5 Bolt E4B (motor Gemma 4), prefill FAST | 1,33× / 1,64× / 1,70× en par frente a un nodo con 2.048 / 8.192 / 32.500 tokens. Coincidieron todos los IDs de salida. | `32002058e6` |
+| Inkling 2 Mini, prefill EXACT | 1,53× / 1,54× en par frente a un nodo con 9.116 / 35.170 tokens y el mismo tamaño de bloque. Coincidieron los IDs y los logits. | `50bac8809f` |
+| GLM-5.3 Flash, verificación KDA en par | +3,3 % de rendimiento de decode MTP, de 40,24 a 41,59 tok/s con 2.048 tokens de entrada en FAST. KDA conserva el orden de reducción EXACT. | `a069b7a8ec` |
+| ERNIE 5.5 Flash Preview, decode EXACT en par | De 72,1 a 65,4 ms/token a 2K con `--tp` explícito y sin borrador. El prefill a 2K tardó 29,8 s con reparto por capas y 46,3 s con `--tp`. | `d05c49dba7` |
+| KV paginada de contexto largo, HIP | Identidad PASS para lecturas paginadas y anchos de partición del decode hasta la posición 131.071. | `c53a627c10` |
+| Qwen3.8-27B, prefill solo K/V | Identidad PASS en las rutas ancha, estrecha, flash attention y MTP probadas. | `2995761a3b` |
+| USB4 GPU-direct, ruta por tamaño | `usb4gpu` selecciona el host hasta 64 KiB, dos anillos de GPU hasta 1 MiB, el host hasta su capacidad y después ambas rutas. Se aplica si el host ofrece más de 1 MiB. | `ce629ec233` (valor predeterminado), `42fd3c3f7e` (A/B) |
+
+#### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | 1 nodo | `--http-batch 8` | 31.8 | 45.7 | 62.1 | 75.7 | 59.9 |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | 1 nodo | Plazas automáticas, contexto de 8,192 | 29.4 | 31.5 | 38.0 | 44.3 | 50.6 |
+| [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.es.md) | 1 nodo | Ruta por cohortes | 130.3 | 122.9 | 186.7 | 214.9 | 219.3 |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par USB4 | 8 plazas, contexto de 8,192 | 37.5 | 44.7 | 48.9 | 67.0 | 67.4 |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par USB4 | Ruta por cohortes | 27.9 | 33.3 | 36.8 | 40.5 | 40.5 |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par USB4 | 8 plazas | 20.4 | 29.4 | 41.8 | 57.6 | 58.3 |
+| [ERNIE 5.5 Flash Preview](docs/models/ernie-5.5-flash-preview/device-pair.md) | Par USB4 | 1 plaza, serializado | — | — | — | 16.7 | — |
+
+### RTX PRO 6000 (CUDA)
+
+#### Decodificación HTTP con una petición
+
+Medido en `697e0a9296`, 2026-11-30. RTX PRO 6000, límite de potencia de 522 W. FAST con sus ajustes por
+defecto, HTTP C1, una plaza, contexto máximo de 34,816 tokens y 256 tokens voraces por petición tras el
+calentamiento. El decode excluye TTFT. Inkling usó el ejecutable compilado en `4598ff4edc`, con el mismo código
+CUDA que `697e0a9296`. Qwen Flash usó el paquete de pesos GSQ-RCO-IQ3_S.
+
+| Modelo | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | Código | Auto | 2,074 / 7,974 / 27,121 | 87.6 / 88.7 / 61.0 | 88.4 / 78.3 / 56.9 |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | Prosa | Auto | 2,030 / 7,180 / 27,498 | 96.4 / 85.2 / 60.1 | 88.5 / 79.4 / 56.6 |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | Chat | Auto | 1,990 / 7,575 / 28,229 | 90.7 / 80.7 / 58.9 | 88.6 / 78.8 / 55.8 |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | Código | MTP | 1,879 / 6,486 / 21,153 | 134.1 / 127.9 / 130.2 | 90.9 / 93.5 / 94.7 |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | Prosa | MTP | 1,951 / 6,631 / 25,155 | 147.4 / 155.1 / 142.9 | 99.4 / 104.0 / 85.4 |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | Chat | MTP | 1,921 / 7,000 / 25,835 | 138.9 / 128.7 / 121.4 | 92.0 / 88.3 / 80.3 |
+
+#### Decodificación por CLI de Qwen3.8-27B
+
+Medido en `4598ff4edc`, 2026-11-30. Qwen3.8-27B, CLI en una RTX PRO 6000, límite de 522 W. FAST con sus
+ajustes por defecto, una petición, prompts de 129 tokens y 256 tokens voraces de salida. Las dos
+repeticiones MTP conservaron la salida serial.
+
+| Contenido | Serial (tok/s) | MTP por defecto (tok/s) |
+| --- | ---: | ---: |
+| Código | 84.9 | 269.3 / 276.0 |
+| Prosa | 85.9 | 159.4 / 160.9 |
+| Razonamiento | 85.9 | 238.1 / 241.5 |
+
+Medido en `bfc66c472d`, 2026-11-30. Qwen3.8-27B, CLI C1 en una RTX PRO 6000 a 522 W, 256 tokens de
+salida. Las celdas con dos valores son repeticiones. Los modos se indican por columna.
+
+| Perfil | Contenido | MTP + wide (tok/s) | Serial (tok/s) | MTP (tok/s) |
+| --- | --- | ---: | ---: | ---: |
+| FAST | Código | 287.25 / 288.62 | — | — |
+| FAST | Prosa | 171.07 / 171.48 | — | — |
+| FAST | Razonamiento | 267.44 / 267.81 | — | — |
+| FAST | JSON | 590.77 / 595.22 | 84.36 | 399.02 / 397.74 |
+| FAST | Edición | 838.57 / 834.97 | 85.76 | 733.10 / 729.17 |
+| EXACT | Código | — | 84.07 | 276.10 / 273.92 |
+| EXACT | Prosa | — | 86.79 | 159.76 / 162.83 |
+
+#### Decodificación por CLI de Inkling 2 Mini
+
+Medido en `bfc66c472d`, 2026-11-30. Inkling 2 Mini por CLI en una RTX PRO 6000 a 522 W.
+EXACT, una petición y 256 tokens voraces de salida. Las dos repeticiones usaron `STRIX_MOE_TAIL=1`.
+
+| Contenido | Prompt (tokens) | Draft activo (tok/s) | Draft desactivado (tok/s) |
+| --- | ---: | ---: | ---: |
+| Código | 656 | 178.6 / 178.5 | 102.6 / 102.4 |
+| Prosa | 42 | 117.1 / 117.5 | 122.3 / 122.0 |
+
+#### Prefill en RTX
+
+Medido en `bfc66c472d`, 2026-11-30. Qwen3.8-27B en una RTX PRO 6000 a 522 W. CLI FAST4 con la ruta de
+prefill `large`. Última repetición en caliente.
+
+| Prompt (tokens) | Prefill (tok/s) | Tiempo (s) |
+| --- | ---: | ---: |
+| 2,048 | 13,505.6 | 0.152 |
+| 8,192 | 13,747.0 | 0.596 |
+| 32,768 | 11,897.9 | 2.754 |
+
+Medido en `bfc66c472d`, 2026-11-30. Qwen3.8-Flash-Next en una RTX PRO 6000 a 522 W. HTTP FAST en caliente
+con cuatro plazas y el paquete GSQ-RCO-IQ3_S.
+
+| Prompt (tokens) | Prefill (ms) | Prefill (tok/s) | TTFT del cliente (s) |
+| --- | ---: | ---: | ---: |
+| 2,048 | 457.3 | 4,478 | 0.490 |
+| 8,192 | 1,427.8 | 5,738 | 1.458 |
+| 32,768 | 5,603.8 | 5,847 | 5.663 |
+
+#### Cohortes HTTP de Qwen Flash
+
+Medido en `bfc66c472d`, 2026-11-30. Qwen3.8-Flash-Next, una RTX PRO 6000 a 522 W, HTTP con cuatro plazas,
+contexto máximo de 34,816 tokens y hasta 128 tokens de salida. Prosa en caliente con la ruta por defecto
+de cada perfil. C1 es la media de decode con prompts de 1,024 tokens y C8 es la tasa agregada desde el
+primer token del último cliente.
+
+| Perfil | C1 (tok/s) | C8 (tok/s) |
+| --- | ---: | ---: |
+| EXACT | 76.8 | 294.6 |
+| FAST | 132.2 | 610.0 |
+| TURBO | 138.4 | 611.2 |
+
+<details>
+<summary>Evaluación histórica de perfiles en Strix Halo</summary>
 
 Mediciones del 2026-11-25 sobre `main` en la revisión `ca2de6ae8`, en AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S,
 128 GB por nodo), con un build HIP Release por nodo (GCC 15.2, HIP clang 24.0, ROCm 10.1, Linux 7.4 con el `amdgpu` del
@@ -63,61 +281,7 @@ su perfil (estado de calificación o las identidades FAST que aplica). Consulte 
 | Hy4-flash | par (TP) | CLI | plain | FAST / `exact` | 1,024 | 22.64 / 22.42 | — | `ca2de6ae8` |
 | Inkling 2 Mini | 1 nodo | HTTP servido | plain | EXACT | 2,280 / 9,116 / 35,170; decode tras 396 | 23.6 / 23.6 (tras 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
 
-Esta tabla es un recibo histórico de la revisión y los activos indicados. Consulta
-el [registro de rendimiento](docs/records/best_on_record.md) para ver mediciones por régimen.
-
-**Hy4-flash, un nodo con MTP por defecto.** A 8K en la revisión `68e8f8a1c`, la decodificación CLI midió
-22,44 tok/s en EXACT (BASE), 22,55 en FAST y 22,43 en TURBO. Las filas anteriores con decodificación
-plana se conservan en las [medidas de Hy4-flash](docs/models/hy4-flash/README.es.md#resultados-históricos-en-un-nodo).
-
-### RTX PRO 6000 (CUDA)
-
-Mediciones del 2026-11-21 sobre `main` en `f42edd05e`, en una máquina con una RTX PRO 6000 y un límite de potencia de 528 W.
-
-**Qwen 27B denso · decode por CLI.** Tasas en caliente en tok/s para 256 tokens de salida. Las longitudes de los prompts
-quedaron sin registrar. En FAST, el digest de salida coincidió entre los tres modos para cada clase de contenido.
-
-| Perfil | Contenido | Serial | MTP | MTP + wide |
-|---|---|---:|---:|---:|
-| FAST (`fast`, FAST4) | código | 85.90 | 283.3 | 292.2 |
-| FAST (`fast`, FAST4) | prosa | 87.15 | 162.3 | 172.8 |
-| FAST (`fast`, FAST4) | razonamiento | 86.52 | 244.0 | 271.1 |
-| FAST (`fast`, FAST4) | JSON | 85.12 | 403.1 | 602.5 |
-| FAST (`fast`, FAST4) | edición | 86.13 | 738.9 | 848.6 |
-| EXACT (`exact`) | código | 84.46 | 280.9 | — |
-| EXACT (`exact`) | prosa | 87.01 | 161.4 | — |
-
-**Qwen 27B denso · prefill por CLI.** FAST4, ruta `large` admitida, bloques de 2,048 tokens y dos plazas.
-Tasas y tiempos en caliente. La clase del prompt quedó sin registrar.
-
-| Prompt (tokens) | Prefill (tok/s) | Tiempo (s) |
-|---|---:|---:|
-| 2K (2,048) | 13,372 | 0.153 |
-| 8K (8,192) | 13,642 | 0.600 |
-| 32K (32,768) | 11,954 | 2.741 |
-| 128K (130,326) | 7,910 | 16.48 |
-
-**Qwen3.8-Flash-Next · decode por HTTP.** Tasas en caliente en tok/s con cuatro plazas en el servidor y 128 tokens
-de salida por petición. Las longitudes de los prompts quedaron sin registrar. C1 es la tasa por petición con un cliente.
-C8 es la tasa agregada desde que el último cliente recibe su primera señal, con ocho clientes concurrentes. Las barras
-muestran los dos valores registrados. El digest de salida para prosa en FAST coincidió entre plano, MTP y MTP + wide.
-
-| Perfil | Contenido | Modo | C1 (tok/s) | C8 (tok/s) |
-|---|---|---|---:|---:|
-| FAST | prosa | plano | 96.5 / 96.4 | 506 / 504 |
-| FAST | prosa | MTP (sidecar) | 120.5 / 120.4 | 621 / 565 |
-| FAST | prosa | MTP + wide | 125.6 / 125.8 | 609 / 626 |
-| FAST | edición | MTP + wide | 426.9 / 426.2 | 1,086 / 1,131 |
-| FAST | JSON | MTP + wide | 294.9 / 294.2 | 921 / 1,055 |
-| EXACT (`--profile default`) | prosa | MTP + wide | 71.7 / 73.1 | 301.7 / 292.5 |
-
-**Qwen3.8-Flash-Next · prefill por HTTP.** FAST, en caliente. El modo de decode y la clase del prompt quedaron sin registrar en estas pruebas.
-
-| Prompt (tokens) | TTFT (ms) | Prefill (tok/s) | TTFT del cliente (s) |
-|---|---:|---:|---:|
-| 2K (2,048) | 449 | 4,557 | 0.489 |
-| 8K (8,192) | 1,359 | 6,030 | 1.392 |
-| 32K (32,768) | 5,358 | 6,116 | 5.394 |
+</details>
 
 <a id="hardware"></a>
 

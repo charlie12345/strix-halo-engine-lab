@@ -58,6 +58,8 @@ struct MtpBatchRequest {
     serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
     std::vector<std::uint32_t> prompt, stop_tokens;
     std::uint32_t stable_prefix=0;
+    std::optional<std::uint64_t> prefix_intermediate_limit;
+    std::vector<std::uint32_t> message_starts;
     std::uint64_t max_tokens=0;
     std::shared_ptr<TokenSampler> sampler;
     std::optional<bool> ngram_draft,tool_draft,ngram_peers;

@@ -6,10 +6,11 @@
 // through core::pointwise::elements, the host test (tests/spec_dflash_rows_tests.cpp) runs the same bodies on the CPU
 // against the host reference's order.
 
+#include "dflash_math.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/exec/draft_graph.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/token_sampling_device.hpp"
-#include "strix/weight/formats/scalar_float.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -24,18 +25,100 @@
 
 namespace strix::spec::dflash::row_ops {
 
-using weight::scalar_float::bf16_round;
-
 inline constexpr unsigned kMaxTopK = resident_draft_max_support;
 inline constexpr unsigned kTopChunks = 1024U;  // first top-k stage: interleaved chunks per row (coalesced reads)
 
-STRIX_DFLASH_HD inline float decode_bf16(std::uint16_t v) {
-    return attn::cache_rows::decode(v);
+STRIX_DFLASH_HD inline bool finite(float value) {
+    return value - value == 0.0F;
 }
+
+STRIX_DFLASH_HD inline void reject(unsigned* failure) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    atomicOr(failure, 1U);
+#else
+    *failure |= 1U;
+#endif
+}
+
+struct WidenGraphTaps {
+    const exec::DraftGraphInput* input;
+    float* output;
+    unsigned width;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = i / width;
+        output[i] = row < input->tap_rows
+            ? row_ops::decode_bf16(input->taps[std::size_t{input->tap_begin} * width + i]) : 0.0F;
+    }
+};
+
+// Context padding never writes the ring, even across a wrap. A null count
+// means every row of the query block is live.
+struct StoreIndirectKv {
+    const float* keys;
+    const float* values;
+    std::uint16_t* key_cache;
+    std::uint16_t* value_cache;
+    const std::uint32_t* first;
+    const unsigned* live_rows;
+    unsigned width;
+    unsigned slots;
+    unsigned* failure;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = i / width;
+        if (live_rows && row >= *live_rows) return;
+        namespace cache = attn::cache_rows;
+        const auto dst = cache::row_offset({width, slots}, std::uint64_t{*first} + row) + i % width;
+        const auto k = cache::encode(keys[i]);
+        const auto v = cache::encode(values[i]);
+        key_cache[dst] = k;
+        value_cache[dst] = v;
+        if (failure && (!cache::finite(keys[i]) || !cache::finite(values[i]) ||
+                        !cache::finite(k) || !cache::finite(v))) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+            atomicOr(failure, 1U);
+#else
+            *failure |= 1U;
+#endif
+        }
+    }
+};
+
+template <class Row, class Input>
+struct AtResidentAnchor {
+    Row row;
+    const Input* input;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        auto body = row;
+        body.anchor = input->anchor;
+        body(i);
+    }
+};
 
 // Canonical order of the top-k: larger value first, then the lower id (-0 == +0; NaN never enters).
 STRIX_DFLASH_HD inline bool better(float a, std::uint32_t ia, float b, std::uint32_t ib) {
     return a > b || (a == b && ia < ib);
+}
+
+// A descending radix key for the same finite-value order. Signed zeros
+// are canonical, and lower IDs sort first inside an equal value bucket.
+// Zero is reserved for padding and non-finite candidates.
+STRIX_DFLASH_HD inline std::uint64_t rank_key(float value, std::uint32_t id) {
+    std::uint32_t bits = weight::scalar_float::f2u(value);
+    const auto magnitude = bits & 0x7fffffffU;
+    if (magnitude >= 0x7f800000U) return 0U;
+    if (magnitude == 0U) bits = 0U;
+    const auto ordered = (bits & 0x80000000U) != 0U ? ~bits : bits ^ 0x80000000U;
+    return (std::uint64_t{ordered} << 32U) | ~id;
+}
+
+STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
+    return ~static_cast<std::uint32_t>(key);
+}
+
+STRIX_DFLASH_HD inline float rank_value(std::uint64_t key) {
+    if (key == 0U) return -std::numeric_limits<float>::infinity();
+    const auto ordered = static_cast<std::uint32_t>(key >> 32U);
+    return weight::scalar_float::u2f((ordered & 0x80000000U) != 0U ? ordered ^ 0x80000000U : ~ordered);
 }
 
 template <unsigned K>
@@ -74,18 +157,12 @@ struct TopChunks {
         list.clear();
         const float* in = logits + std::size_t{row} * vocab;
         bool bad = false;
-        for (unsigned j = chunk; j < vocab; j += kTopChunks) {
+        for (std::size_t j = chunk; j < vocab; j += kTopChunks) {
             const float v = in[j];
-            if (!(v - v == 0.0F)) { bad = true; continue; }
-            list.offer(v == 0.0F ? 0.0F : v, j, k);
+            if (!finite(v)) { bad = true; continue; }
+            list.offer(v, static_cast<std::uint32_t>(j), k);
         }
-        if (bad) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-            atomicOr(failure, 1U);
-#else
-            *failure |= 1U;
-#endif
-        }
+        if (bad) reject(failure);
         const auto base = (std::size_t{row} * kTopChunks + chunk) * k;
         for (unsigned j = 0; j < k; ++j) {
             values[base + j] = list.value[j];
@@ -113,28 +190,6 @@ struct MergeTop {
             out_values[base + j] = list.value[j];
             out_ids[base + j] = list.id[j];
         }
-    }
-};
-
-// Grouped two-tap convolution over the block rows: out_r[c] = sum_{t <= r, t < taps}
-// (base[side][t][c] + delta_r[(side * taps + t) * groups + c / group]) * in_{r - t}[c].
-struct GroupedConv {
-    const float* input;          // [rows][width]
-    const std::uint16_t* base;   // [2][taps][width] BF16
-    const float* delta;          // [rows][2 * taps * groups]
-    float* output;               // [rows][width], distinct from input
-    unsigned width, taps, group, side;
-    STRIX_DFLASH_HD void operator()(std::size_t i) const {
-        const auto r = static_cast<unsigned>(i / width), c = static_cast<unsigned>(i % width);
-        const auto groups = width / group;
-        const auto stride = 2U * taps * groups;
-        float acc = 0.0F;
-        for (unsigned t = 0; t < taps && t <= r; ++t) {
-            const float coef = decode_bf16(base[(std::size_t{side} * taps + t) * width + c]) +
-                               delta[std::size_t{r} * stride + (side * taps + t) * groups + c / group];
-            acc = acc + coef * input[std::size_t{r - t} * width + c];
-        }
-        output[i] = bf16_round(acc);
     }
 };
 
@@ -169,6 +224,7 @@ struct EdgeScores {
     float softcap;
     bool cap_before;
     float* scores;                    // [k][K][K]
+    unsigned* failure;
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
         const auto c = static_cast<unsigned>(i % K), p = static_cast<unsigned>((i / K) % K), j = static_cast<unsigned>(i / (K * K));
         if (j == 0U && p != 0U) {
@@ -177,14 +233,23 @@ struct EdgeScores {
         }
         const std::uint32_t prev = j == 0U ? (anchor < vocab ? anchor : vocab - 1U) : cand[std::size_t{j - 1U} * K + p];
         const std::uint32_t next = cand[std::size_t{j} * K + c];
+        // A non-finite head row may leave holes in its top-k. Never use the
+        // sentinel id (or an invalid predecessor) to address the codebooks.
+        if (prev >= vocab || next >= vocab) {
+            reject(failure);
+            scores[i] = -std::numeric_limits<float>::infinity();
+            return;
+        }
         const std::uint16_t* a = pred + std::size_t{prev} * rank;
         const std::uint16_t* b = succ + std::size_t{next} * rank;
         const float* h = hidden + std::size_t{j} * rank;
-        float dot = 0.0F;
-        for (unsigned q = 0; q < rank; ++q) dot = dot + (decode_bf16(a[q]) * h[q]) * decode_bf16(b[q]);
+        const float dot = ordered_dot(rank, [&](unsigned q) {
+            return (decode_bf16(a[q]) * h[q]) * decode_bf16(b[q]);
+        });
         float u = unary[std::size_t{j} * K + c];
         if (softcap > 0.0F && cap_before) u = softcap * std::tanh(u / softcap);
         float e = u + dot;
+        if (!finite(e)) reject(failure);
         if (softcap > 0.0F && !cap_before) e = softcap * std::tanh(e / softcap);
         scores[i] = e;
     }

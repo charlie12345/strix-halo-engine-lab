@@ -88,11 +88,15 @@ inline std::optional<hipError_t> try_enqueue_bf16_row_tail(const float* input, u
 template <Bf16RowsSchedule Schedule = Bf16RowsSchedule::legacy>
 inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, unsigned rows,
                                     std::span<const Bf16RowProjection> projections, unsigned max_outputs,
-                                    hipStream_t stream, RoundStore* store_used = nullptr) {
+                                    hipStream_t stream, RoundStore* store_used = nullptr,
+                                    Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic) {
     if (store_used) *store_used = RoundStore::incumbent;
     if (!bf16_rows_input_aligned(input)) return hipErrorInvalidValue;
-    const auto path = bf16_rows_path(input_width, rows, projections, max_outputs);
+    const auto path = bf16_rows_path(input_width, rows, projections, max_outputs, purpose);
     if (path == Bf16RowsPath::refused) return hipErrorInvalidValue;
+    const bool wide_verify = purpose == Bf16RowsPurpose::verify && rows > gemv_rows::max_rows;
+    if (wide_verify && !image_routes_order_free(input, input_width, rows, projections, true))
+        return hipErrorInvalidValue;
 
     const bool round_bf16 = projections.front().round_bf16;
     const auto natural_row_bytes = std::size_t{input_width} * sizeof(std::uint16_t);
@@ -111,6 +115,16 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
             views[p] = {reinterpret_cast<const std::uint8_t*>(projections[p].weights), input_width,
                         projections[p].outputs, effective_pitch(projections[p])};
             outputs[p] = projections[p].output;
+        }
+        if (wide_verify) {
+            namespace arch = ::strix::hip::arch;
+            const auto& device = arch::detail::current_device_caps();
+            const auto units = arch::compute_units_from(device.arch, device.compute_units);
+            return round_bf16
+                ? dense_linear::enqueue_bf16_verify_rows_group<true>(
+                    views, outputs, group.count, input, rows, units, stream)
+                : dense_linear::enqueue_bf16_verify_rows_group<false>(
+                    views, outputs, group.count, input, rows, units, stream);
         }
         if (env_flag_default_off("STRIX_DENSE_FMA_ROWS_SPLIT") &&
             bf16_fma_rows_split(input, input_width, rows, projections) && bf16_rows_gfx1151())

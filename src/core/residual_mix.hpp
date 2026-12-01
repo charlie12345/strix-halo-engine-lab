@@ -714,11 +714,11 @@ inline Error launch_bank_batch_schedule(const BankBatchArgs& args, unsigned jobs
 }
 #endif
 
-template <class Transform>
+template <bool Pdl, class Transform>
 inline Error launch_pointwise(std::size_t elements, Transform transform, Stream stream, bool pointers_valid) {
     if (elements == 0U) return success;
     if (!pointers_valid) return invalid_value;
-    return pointwise::elements(elements, transform, stream);
+    return pointwise::elements<Pdl>(elements, transform, stream);
 }
 
 }  // namespace detail
@@ -782,20 +782,23 @@ inline Error launch_bank_batch(const BankBatchArgs& args, Stream stream) {
 #endif
 
 // Pointwise operations support exact in-place aliasing with any input.
+template <bool Pdl = false>
 inline Error launch_add(AddArgs args, Stream stream) {
     const bool valid = args.lhs && args.rhs && args.output;
     if (args.round_bf16)
-        return detail::launch_pointwise(args.elements, detail::AddRound{args.lhs, args.rhs, args.output}, stream, valid);
-    return detail::launch_pointwise(args.elements, pointwise::Add{args.lhs, args.rhs, args.output}, stream, valid);
+        return detail::launch_pointwise<Pdl>(args.elements, detail::AddRound{args.lhs, args.rhs, args.output}, stream, valid);
+    return detail::launch_pointwise<Pdl>(args.elements, pointwise::Add{args.lhs, args.rhs, args.output}, stream, valid);
 }
 
+template <bool Pdl = false>
 inline Error launch_round(RoundArgs args, Stream stream) {
-    return detail::launch_pointwise(args.elements, detail::Round{args.input, args.output}, stream,
+    return detail::launch_pointwise<Pdl>(args.elements, detail::Round{args.input, args.output}, stream,
                                     args.input && args.output);
 }
 
+template <bool Pdl = false>
 inline Error launch_controller(ControllerArgs args, Stream stream) {
-    return detail::launch_pointwise(args.elements, detail::Controller{args}, stream,
+    return detail::launch_pointwise<Pdl>(args.elements, detail::Controller{args}, stream,
                                     args.current && args.message && args.forget && args.gain && args.output);
 }
 

@@ -1,6 +1,7 @@
 #include "strix/cli/cli.hpp"
 #include "strix/build_info.hpp"
 #include "strix/profile/all_on.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 #include "strix/profile/loop.hpp"
 #include "detail.hpp"
 
@@ -20,7 +21,7 @@ constexpr std::string_view usage =
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement single|replica|layers|tensor|speculation]\n"
     "             [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
-    "             (serve also takes --host H and --port P)\n"
+    "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
     "       strix update | rollback\n";
 
 struct Route {
@@ -217,6 +218,8 @@ Request parse(const std::vector<std::string>& args) {
             if (r.backend != "hip" && r.backend != "cuda") invalid("--backend requires hip or cuda");
         }
         else if (r.verb == Verb::serve && (arg == "--host" || arg == "--bind") && r.host.empty()) r.host = value();
+        else if (r.verb == Verb::serve && arg == serve::kPrefixIntermediateOption && !r.prefix_intermediate_limit)
+            r.prefix_intermediate_limit = serve::parse_prefix_intermediate_limit(value());
         else if (r.verb == Verb::serve && arg == "--port" && r.port.empty()) {
             r.port = value();
             (void)number(r.port, "--port", 1, 65535);
@@ -398,6 +401,8 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (command.preset && req.print_effective_config)
         out << command.preset->config.dump() << '\n' << std::flush;
     if (req.dry_run) {
+        if (req.prefix_intermediate_limit)
+            out << "# " << serve::kPrefixIntermediateEnv << '=' << *req.prefix_intermediate_limit << '\n';
         // Inspection reports the placement and its executor; a command that cannot implement it is the worker command.
         if (command.placement) {
             const auto form = command.placement->form;
@@ -416,6 +421,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         profile::multi_device::admit(*command.placement, profile::multi_device::Executor::engine);
     std::optional<profile::PresetScope> scope;
     if (command.native_resolution || command.preset) scope.emplace(!command.native_resolution);
+    const serve::PrefixIntermediateScope prefix_scope(req.prefix_intermediate_limit);
     return execute(command);
 }
 

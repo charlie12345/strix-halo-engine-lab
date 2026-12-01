@@ -4,12 +4,15 @@
 // last row: prefill_emits_first); every forward stays within rows_per_forward and the backend's prompt limits; while a
 // lane decodes, a short prompt takes no pass of its own (its rows ride in decode forwards, after every decoding lane's
 // certain row); a prompt above the limit keeps the prompt passes for all its rows; a riding prompt rides to its end.
+#include "strix/recur/slot_commit.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
+#include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv_block_pool.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -280,6 +283,116 @@ void packed_binding() {
     backend.commit(keep);
 }
 
+struct RetainedGdnFixture {
+    using Control = strix::GdnWindowControl;
+    struct Lane {
+        float state = 0.0F;
+        Control control;
+        std::array<std::vector<float>, 2> operands;
+    };
+    std::array<Lane, 3> lanes;
+    std::vector<strix::session::SlotRows> pending;
+
+    static float serial_row(float state, float operand) { return state * 0.625F + operand; }
+    static float committed(const Lane& lane) {
+        auto state = lane.state;
+        for (std::uint32_t r = 0; r < lane.control.pending_rows; ++r)
+            state = serial_row(state, lane.operands[lane.control.pending_slot][r]);
+        return state;
+    }
+    static std::uint32_t pick(float state) { return std::bit_cast<std::uint32_t>(state) % kVocab; }
+
+    std::uint32_t vocab() const { return kVocab; }
+    void configure_slots(std::uint32_t n) { check(n == lanes.size(), "GDN fixture slot count"); }
+    void reset_slot(std::uint32_t slot) { lanes.at(slot) = {}; }
+    void release_slot(std::uint32_t slot) { reset_slot(slot); }
+    bool aborts_slot_windows() const { return true; }
+
+    void forward_slots(std::span<const strix::session::SlotRows> groups, std::span<const std::uint32_t> tokens,
+                       std::uint32_t eager, std::span<std::uint32_t> top) {
+        check(eager == 0U && pending.empty(), "GDN fixture stages one decode window");
+        pending.assign(groups.begin(), groups.end());
+        std::size_t offset = 0;
+        for (const auto& group : groups) {
+            auto& lane = lanes[group.slot];
+            lane.state = committed(lane);
+            lane.control.pending_rows = 0U;
+            auto& operands = lane.operands[lane.control.pending_slot ^ 1U];
+            operands.clear();
+            float state = lane.state;
+            for (const auto id : tokens.subspan(offset, group.rows)) {
+                operands.push_back(static_cast<float>(id));
+                state = serial_row(state, operands.back());
+                top[offset++] = pick(state);
+            }
+        }
+    }
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        check_slot_keeps("GDN fixture", pending, keep);
+        for (std::size_t g = 0; g < keep.size(); ++g) {
+            auto& lane = lanes[pending[g].slot];
+            lane.control = strix::recur::commit_gdn_slot_prefix(lane.control, keep[g]);
+        }
+        pending.clear();
+    }
+};
+
+void packed_recurrent_rollback() {
+    RetainedGdnFixture fixture;
+    PackedSlotCohort backend(fixture, 3, 8, 16);
+    check(!backend.supports_final_logits() && backend.aborts_verify_lanes(),
+          "packed picks-only engine supports lane rollback");
+    // Seed independent prefixes, leaving retained operands for the next forward to consume.
+    const std::array<CohortGroup, 3> seed_groups{{{0, 1}, {1, 1}, {2, 1}}};
+    const std::array<std::uint32_t, 3> seed{3, 5, 11};
+    std::array<std::uint32_t, 3> seed_top{};
+    backend.verify(seed_groups, seed, seed_top);
+    backend.commit(std::array<std::uint32_t, 3>{1, 1, 1});
+    std::array<float, 3> serial{3.0F, 5.0F, 11.0F};
+
+    // Stage in a different lane order and accept partial, zero, and full windows.
+    const std::array<CohortGroup, 3> groups{{{2, 3}, {0, 1}, {1, 2}}};
+    const std::array<std::uint32_t, 6> ids{7, 17, 29, 23, 13, 19};
+    std::array<std::uint32_t, 6> top{};
+    backend.verify(groups, ids, top);
+    const std::array<std::uint32_t, 3> keep{2, 0, 2};
+    std::size_t offset = 0;
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        auto& expected = serial[groups[g].lane];
+        auto staged = expected;
+        for (std::uint32_t r = 0; r < groups[g].rows; ++r) {
+            staged = RetainedGdnFixture::serial_row(staged, static_cast<float>(ids[offset]));
+            check(top[offset++] == RetainedGdnFixture::pick(staged), "packed GDN pick matches the serial row");
+            if (r < keep[g]) expected = staged;
+        }
+    }
+    try {
+        backend.commit(std::array<std::uint32_t, 3>{2, 0, 3});
+        check(false, "late invalid keep is rejected");
+    } catch (const std::invalid_argument&) {
+        for (const auto& lane : fixture.lanes)
+            check(lane.control.pending_rows == 0U && lane.control.pending_slot == 1U,
+                  "invalid commit does not publish another lane's operands");
+    }
+    backend.commit(keep);
+    for (std::size_t l = 0; l < serial.size(); ++l)
+        check(std::bit_cast<std::uint32_t>(RetainedGdnFixture::committed(fixture.lanes[l])) ==
+              std::bit_cast<std::uint32_t>(serial[l]), "GDN committed state bits match the serial prefix");
+    check(fixture.lanes[0].control.pending_slot == 1U && fixture.lanes[0].control.pending_rows == 0U,
+          "zero keep never publishes the tentative operand bank");
+
+    const std::array<std::uint32_t, 3> next{21, 15, 9};
+    backend.verify(seed_groups, next, seed_top);
+    for (std::size_t l = 0; l < serial.size(); ++l) {
+        const auto state = RetainedGdnFixture::serial_row(serial[l], static_cast<float>(next[l]));
+        check(seed_top[l] == RetainedGdnFixture::pick(state), "next packed GDN round matches serial continuation");
+    }
+    backend.discard_verify();
+    for (std::size_t l = 0; l < serial.size(); ++l)
+        check(std::bit_cast<std::uint32_t>(RetainedGdnFixture::committed(fixture.lanes[l])) ==
+              std::bit_cast<std::uint32_t>(serial[l]), "discard_verify restores every tentative suffix");
+}
+
 void reuse_kv_block() {
     strix::session::KvBlockPool<int> pool;
     pool.set_capacity(2);
@@ -310,6 +423,7 @@ int main() {
     lone_request(true);
     tight_forward();
     packed_binding();
+    packed_recurrent_rollback();
     reuse_kv_block();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

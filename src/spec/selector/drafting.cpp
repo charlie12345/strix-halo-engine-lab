@@ -158,12 +158,35 @@ void Arbiter::seed_cost(std::uint32_t rows, double ms, std::uint64_t context) {
     }
 }
 
+void Arbiter::seed_verify_shape(std::vector<double> shape) {
+    if (shape.size() > max_proposal + 1U || !std::ranges::is_sorted(shape) ||
+        std::ranges::any_of(shape, [](double value) { return !(value > 0.0) || !std::isfinite(value); }))
+        throw std::invalid_argument("verify shape needs positive, finite, nondecreasing prices");
+    verify_shape_ = std::move(shape);
+}
+
 // Seeds give the shape of the cost curve, measurements its scale: an unmeasured seeded window costs its seed times
 // measured/seed at the nearest window that has both (1 when none), so a seed table in another unit or from another
 // context still prices rows correctly once one window is measured.
 double Arbiter::known_ms(const Costs& c, std::uint32_t rows) const {
     if (c.weight[rows] > 0.0) return c.ms[rows];
-    if (!(c.seed[rows] > 0.0)) return -1.0;
+    if (!(c.seed[rows] > 0.0)) {
+        if (rows > verify_shape_.size()) return -1.0;
+        std::size_t anchor = 0;
+        double wall = 0.0;
+        const std::size_t end = std::min(c.ms.size(), verify_shape_.size() + 1U);
+        const auto distance = [rows](std::size_t width) {
+            return width > rows ? width - rows : rows - width;
+        };
+        for (std::size_t r = 1; r < end; ++r) {
+            const double price = c.weight[r] > 0.0 ? c.ms[r] : c.seed[r];
+            if (price > 0.0 && std::isfinite(price) && (anchor == 0U || distance(r) < distance(anchor))) {
+                anchor = r;
+                wall = price;
+            }
+        }
+        return anchor == 0U ? -1.0 : wall * (verify_shape_[rows - 1U] / verify_shape_[anchor - 1U]);
+    }
     double scale = 1.0;
     for (std::uint32_t d = 1; d < c.ms.size(); ++d) {
         const std::uint32_t lo = rows > d ? rows - d : 0, hi = rows + d;
@@ -581,7 +604,7 @@ Decision Arbiter::decide(const StepInput& step) {
     // unseeded table prices it as the first measured window above it (a verify wall), so a losing drafter keeps
     // winning. One serial pass per context bin measures it. Engines that seed the plain row decide as before.
     if (const auto& plain = cost_[context_bin(input.context)];
-        config_.learn_costs && !(plain.weight[1] > 0.0) && !(plain.seed[1] > 0.0))
+        config_.learn_costs && !probing_ && !(plain.weight[1] > 0.0) && !(plain.seed[1] > 0.0))
         return Decision{Source::serial, 0, 1, false, 1.0, verify_ms(1, input.context), false};
     struct Arm { Decision d; double score = -1.0; };
     std::array<Arm, source_count> best{};
@@ -663,6 +686,10 @@ Decision Arbiter::decide(const StepInput& step) {
         best[pick].score < best[current].score * config_.switch_in)
         pick = current;
     if (pick == std::size_t(Source::model) && passes_ < model_barred_until_) pick = 0;
+    // A probe episode (set_probe) measures the arm drafting: its best legal drafting window instead of serial.
+    if (probing_ && pick == 0)
+        for (std::size_t s = 1; s < source_count; ++s)
+            if (best[s].score > 0.0 && (pick == 0 || best[s].score > best[pick].score)) pick = s;
     Decision d = best[pick].d;
     // ArbiterConfig::priced_exploration. Climb: the shallowest legal window above `base` that holds a depth below
     // frontier_evidence and could reach switch_in x the pick with every unmeasured deeper draft accepted (the tail

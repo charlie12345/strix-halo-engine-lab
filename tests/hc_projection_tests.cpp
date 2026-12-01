@@ -67,11 +67,8 @@ float lanes8_emulated(const float* src) {
             for (unsigned k = 0; k < h; ++k) p[k] = p[k] + p[k + h];
         acc[lane] = p[0];
     }
-    for (unsigned h = 4; h > 0; h >>= 1U) {
-        float next[8];
-        for (unsigned lane = 0; lane < 8; ++lane) next[lane] = lane < h ? acc[lane] + acc[lane + h] : acc[lane];
-        for (unsigned lane = 0; lane < 8; ++lane) acc[lane] = next[lane];
-    }
+    for (unsigned h = 4; h > 0; h >>= 1U)
+        for (unsigned lane = 0; lane < h; ++lane) acc[lane] = acc[lane] + acc[lane + h];
     return acc[0];
 }
 

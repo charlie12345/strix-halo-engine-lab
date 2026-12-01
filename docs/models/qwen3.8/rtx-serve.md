@@ -126,6 +126,38 @@ host RAM, LRU-evicted; row segments are shared between checkpoints of the same p
 - **Cost to other slots:** a restore copies the saved rows on the decode stream, so the other sessions' decode
   pauses for the copy; the pause grows with the number of restored tokens.
 
+## Performance measurements
+
+Measured on `697e0a9296`, 2026-11-30. RTX PRO 6000, 522 W power limit. FAST with default settings, HTTP
+C1, one slot, 34,816-token context limit, and 256 greedy tokens per request after warm-up. Decode
+excludes TTFT. Qwen Flash used the GSQ-RCO-IQ3_S weight pack.
+
+| Model | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | Code | MTP | 1,879 / 6,486 / 21,153 | 134.1 / 127.9 / 130.2 | 90.9 / 93.5 / 94.7 |
+| Qwen3.8-Flash-Next | Prose | MTP | 1,951 / 6,631 / 25,155 | 147.4 / 155.1 / 142.9 | 99.4 / 104.0 / 85.4 |
+| Qwen3.8-Flash-Next | Chat | MTP | 1,921 / 7,000 / 25,835 | 138.9 / 128.7 / 121.4 | 92.0 / 88.3 / 80.3 |
+
+Measured on `bfc66c472d`, 2026-11-30. Qwen3.8-Flash-Next on one RTX PRO 6000 at 522 W. Warm FAST HTTP
+with four server slots and the GSQ-RCO-IQ3_S weight pack.
+
+| Prompt (tokens) | Prefill (ms) | Prefill (tok/s) | Client TTFT (s) |
+| --- | ---: | ---: | ---: |
+| 2,048 | 457.3 | 4,478 | 0.490 |
+| 8,192 | 1,427.8 | 5,738 | 1.458 |
+| 32,768 | 5,603.8 | 5,847 | 5.663 |
+
+Measured on `bfc66c472d`, 2026-11-30. Qwen3.8-Flash-Next, one RTX PRO 6000 at 522 W, HTTP with four
+slots, a 34,816-token context limit and up to 128 output tokens. Warm prose in each profile’s default
+route. C1 is the mean decode rate for 1,024-token prompts and C8 is the aggregate rate after the last
+client receives its first token.
+
+| Profile | C1 (tok/s) | C8 (tok/s) |
+| --- | ---: | ---: |
+| EXACT | 76.8 | 294.6 |
+| FAST | 132.2 | 610.0 |
+| TURBO | 138.4 | 611.2 |
+
 ## Tests
 
 `qwen_decode_e2e` (decode gate, rollback arms, draft invariance), `qwen_cohort_e2e` and `qwen_cohort_plan_test`

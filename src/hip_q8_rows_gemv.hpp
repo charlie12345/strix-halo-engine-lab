@@ -43,6 +43,7 @@
 #include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
 #include "core/gemv_rows.hpp"
+#include "core/lowprec_hip/q8_a8_geometry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1177,7 +1178,7 @@ __global__ __launch_bounds__(32U * W) void project_wide_rows_lane_kernel(Site si
 // most kDenseA8Rows rows use the pitch-64 slots; prompt sites of up to kDenseA8WideRows rows (one
 // launch per 256 prompt rows: each weight byte streams once per 256 rows, not per 64) use the
 // pitch-256 slots. The site's coefficient/fma/add are not used; its store receives y.
-constexpr std::uint32_t kDenseA8Rows = 64U, kDenseA8WideRows = 256U, kDenseA8MaxWidth = 8192U, kDenseA8Families = 4U;
+constexpr std::uint32_t kDenseA8Families = 4U;
 constexpr std::uint64_t kDenseA8CodeBytes = std::uint64_t{kDenseA8Rows} * kDenseA8MaxWidth;
 constexpr std::uint64_t kDenseA8SlotBytes = kDenseA8CodeBytes + std::uint64_t{kDenseA8MaxWidth / 32U} * kDenseA8Rows * 4U;
 constexpr std::uint64_t kDenseA8WideCodeBytes = std::uint64_t{kDenseA8WideRows} * kDenseA8MaxWidth;
@@ -1185,7 +1186,6 @@ constexpr std::uint64_t kDenseA8WideSlotBytes = kDenseA8WideCodeBytes + std::uin
 template <unsigned Rows> constexpr std::uint32_t dense_a8_pitch() { return Rows <= kDenseA8Rows ? kDenseA8Rows : kDenseA8WideRows; }
 constexpr std::uint32_t kDenseA8CanonicalNan = 0x7fc00000U;
 // Widths the dense A8 forms accept: whole 64-feature block pairs (dword-aligned Q8 rows).
-constexpr bool dense_a8_width(std::uint64_t width) { return width && width % 64U == 0U && width <= kDenseA8MaxWidth; }
 
 struct DenseA8Slot { std::int8_t* codes; float* deltas; };
 inline unsigned char* dense_a8_pool() {

@@ -78,8 +78,7 @@ struct PreparedBf16Policy {
     __device__ static unsigned position(const Args& a) { return a.first_position; }
     __device__ static unsigned window(const Args& a) { return a.window; }
     __host__ __device__ static mask::Range key_range(const Args& a) requires(Bidirectional) {
-        if constexpr (RowWindow) return mask::block_row_range(a.first_position, a.rows, 0U, a.window);
-        else return mask::block_range(a.first_position, a.rows, a.window);
+        return mask::block_tile_range(a.first_position, a.rows, a.window, RowWindow);
     }
     __device__ static mask::Range row_key_range(const Args& a, unsigned row) requires(RowWindow) {
         return mask::block_row_range(a.first_position, a.rows, row, a.window);
@@ -160,6 +159,27 @@ struct PreparedBf16StepPolicy : Policy {
     __device__ static unsigned bind_device_step(Args& args) {
         args.first_position = *args.device_position;
         return small_row_key_splits(args.first_position, args.rows, args.window);
+    }
+};
+
+// Position-indirect binding for bidirectional blocks. Enable Split only
+// for a qualified numerical route. Both kernels derive the same live splits.
+template <class Policy, bool RowWindow, bool Split>
+struct PreparedBf16BlockPolicy : Policy {
+    struct Args : PreparedBf16Args {
+        const std::uint32_t* position;
+    };
+    static_assert(kKeySplitTargetKeys % 16U == 0U);
+
+    __device__ static auto key_split_plan(const Args& args) requires(Split) {
+        return block_key_split_plan(args.first_position, args.rows, args.window, RowWindow);
+    }
+
+    __device__ static unsigned bind_device_step(Args& args) {
+        if (args.position) args.first_position = *args.position;
+        if (!Policy::valid(args)) return 0U;
+        if constexpr (Split) return key_split_plan(args).splits;
+        else return 1U;
     }
 };
 

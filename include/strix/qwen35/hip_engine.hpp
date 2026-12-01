@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "strix/env_flags.hpp"
 #include "strix/pair/gather_fn.hpp"
 #include "strix/qwen35/config.hpp"
 #include "strix/qwen35/engine_types.hpp"
@@ -67,6 +68,7 @@ struct HipEngineOptions {
     // cache instead of re-streaming it per 8 rows; Q8_0 / BF16 keep 16-row sweeps; exact decode attention, GDN dims rows =
     // window). Every row is bitwise the 16-row result by construction (and by the tickets above).
     bool wide_exact = true;
+    bool prefill_allocation = false;  // FAST/TURBO CLI opt-in to the packbits projection allowlist
     // Owned layer range [layer_begin, layer_end) of a multi-rank layer split (layer_end 0 = every layer: one rank, today's
     // engine). Only the owned layers' weights, KV cache and recurrent state are loaded; the embedding is loaded when the
     // range starts at layer 0, the final norm and head when it ends at the last layer.
@@ -78,6 +80,8 @@ struct HipEngineOptions {
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;
     std::uint32_t packed_rows = 16;  // opt in to 32 rows of shared cohort attention and dense projections
+    // Prompt-only schedule, shared by the decode, speculative and serving engines.
+    bool prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", true);
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were
@@ -148,6 +152,13 @@ public:
     // by device-fed picks and leaves the final output pending.
     [[nodiscard]] bool supports_pipelined_decode() const noexcept;
     [[nodiscard]] std::vector<std::uint32_t> decode_pipelined(std::uint32_t seed, std::uint32_t budget);
+
+    // Prompt-only commit. Consumers name their per-layer taps. Loaded MTP
+    // automatically keeps all final hidden rows live. An unread window may
+    // leave the residual scratch at the last layer's input.
+    HipRowsOut forward_prefill(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want,
+                               std::span<const std::uint32_t> taps = {});
+    [[nodiscard]] std::uint64_t prefill_kv_only_windows() const;
 
     // Multi-rank layer split (one rank runs a contiguous range; only the residual rows cross a cut: KV cache, GDN matrix and
     // conv state stay with the rank that owns the layer). forward_range(first, last, ...) is forward_commit restricted to

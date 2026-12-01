@@ -12,6 +12,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/fnv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <span>
 #include <string>
@@ -73,6 +75,26 @@ struct CycleReceipt {
     bool prompt_unit_ran = false;
     // Optional monotonic clock stamps of the cycle (0 when the engine does not record them).
     std::int64_t begin_ns = 0, end_ns = 0;
+    // Completed decode lanes in scheduler order. Optional RNG digest folds the cumulative target
+    // draw traces of sampled lanes with their slots. Both are schedule witnesses.
+    std::optional<std::uint64_t> slot_digest, rng_digest;
+
+    // A slot observation is (slot, committed frontier, emitted length, emitted IDs), in scheduler order.
+    // RNG coverage follows the same order using (slot, cumulative target draw digest).
+    void record_slot(std::uint32_t slot, std::uint64_t position, std::span<const std::uint32_t> ids,
+                     std::optional<std::uint64_t> rng = {}) noexcept {
+        auto hash = host_fnv::word(slot_digest.value_or(host_fnv::offset64), slot);
+        hash = host_fnv::word(host_fnv::word(hash, position), ids.size());
+        for (const auto id : ids) hash = host_fnv::word(hash, id);
+        slot_digest = hash;
+        if (rng)
+            rng_digest = host_fnv::word(host_fnv::word(rng_digest.value_or(host_fnv::offset64), slot), *rng);
+    }
+
+    [[nodiscard]] std::optional<double> tokens_per_pass() const noexcept {
+        if (forwards == 0) return std::nullopt;
+        return static_cast<double>(emitted) / static_cast<double>(forwards);
+    }
 
     [[nodiscard]] bool consistent() const noexcept {
         return static_cast<std::uint64_t>(useful_rows) + padding_rows == physical_rows && std::isfinite(total_ms) &&
@@ -133,6 +155,9 @@ struct VerifyWallByRows {
       << " begin_ns=" << r.begin_ns << " end_ns=" << r.end_ns << " admitted=" << r.admitted << " forwards="
       << r.forwards << " solo=";
     for (std::size_t i = 0; i < kCycleSoloReasons; ++i) o << (i ? "/" : "") << r.solo[i];
+    if (const auto rate = r.tokens_per_pass()) o << " tokens_per_pass=" << *rate;
+    if (r.slot_digest) o << " slot_digest=" << std::hex << std::setw(16) << std::setfill('0') << *r.slot_digest;
+    if (r.rng_digest) o << " rng_digest=" << std::hex << std::setw(16) << std::setfill('0') << *r.rng_digest;
     return o.str();
 }
 
@@ -156,6 +181,7 @@ public:
     // Cycles with this many lanes in which no prompt unit ran.
     struct LaneBucket {
         std::uint64_t cycles = 0, physical_rows = 0, useful_rows = 0, emitted = 0;
+        std::uint64_t passes = 0, pass_cycles = 0, pass_emitted = 0;
         double total_ms = 0.0;
     };
     // Raw sums of the fit, so two snapshots can be subtracted and refitted (a load test's own window).
@@ -195,6 +221,11 @@ public:
             b.physical_rows += r.physical_rows;
             b.useful_rows += r.useful_rows;
             b.emitted += r.emitted;
+            if (r.forwards != 0) {
+                b.passes += r.forwards;
+                ++b.pass_cycles;
+                b.pass_emitted += r.emitted;
+            }
             b.total_ms += r.total_ms;
         }
         if (r.lanes != 0) {
@@ -307,7 +338,8 @@ public:
             if (b.cycles == 0) continue;
             o << (first ? "" : ",") << "{\"lanes\":" << lanes << ",\"cycles\":" << b.cycles << ",\"physical_rows\":"
               << b.physical_rows << ",\"useful_rows\":" << b.useful_rows << ",\"emitted\":" << b.emitted
-              << ",\"total_ms\":" << b.total_ms << '}';
+              << ",\"passes\":" << b.passes << ",\"pass_cycles\":" << b.pass_cycles
+              << ",\"pass_emitted\":" << b.pass_emitted << ",\"total_ms\":" << b.total_ms << '}';
             first = false;
         }
         o << "],\"recent\":[";
@@ -322,6 +354,11 @@ public:
               << ",\"begin_ns\":" << r.begin_ns << ",\"end_ns\":" << r.end_ns << ",\"admitted\":" << r.admitted
               << ",\"forwards\":" << r.forwards << ",\"solo\":";
             write_array(o, r.solo);
+            if (const auto rate = r.tokens_per_pass()) o << ",\"tokens_per_pass\":" << *rate;
+            if (r.slot_digest) o << ",\"slot_digest\":\"" << std::hex << std::setw(16) << std::setfill('0')
+                                 << *r.slot_digest << std::dec << '"';
+            if (r.rng_digest) o << ",\"rng_digest\":\"" << std::hex << std::setw(16) << std::setfill('0')
+                                << *r.rng_digest << std::dec << '"';
             o << '}';
             first = false;
         }

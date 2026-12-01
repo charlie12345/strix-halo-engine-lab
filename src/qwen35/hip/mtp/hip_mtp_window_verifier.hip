@@ -1,3 +1,4 @@
+#include "strix/serve/slot_windows.hpp"
 #include "../../../device/hip_cost_identity.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/host_phase_timing.hpp"
@@ -10,6 +11,7 @@
 #include "strix/qwen35/mtp/hip_mtp_native_validation.hpp"
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/session_state_memory.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/spec/greedy_prefix.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_token_sampling.hpp"
@@ -26,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -142,6 +145,9 @@ struct HipMtpWindowVerifier::Impl {
     std::unique_ptr<HipMtpTargetCheckpoint> checkpoint;
     std::uint64_t retained=0,maximum_history_intervals=0;
     bool busy=false,failed=false,bounded=false,prefix=false;
+    bool packed_slot_owners=false;
+    bool require_width_identity=false;
+    spec::MtpVerifyWidthProof width_proof, width_identities;
     // Min-p controller (D-022): owner cost per cycle (draft included), serial cost per emitted token,
     // per-bin acceptance; host logic in MtpMinPWindowController.
     float min_probability=0.0F;
@@ -221,13 +227,17 @@ struct HipMtpWindowVerifier::Impl {
             throw std::runtime_error("MTP window owner switch could not complete the previous commit");
     }
     // Commits the accepted prefix of a verified window and rolls the session back past the dropped rows.
-    // Prefix owners require one consumed input at row-zero failure, so at least one row is committed.
+    // Legacy selection refusal consumes its row zero. Packed slot windows can also
+    // discard the whole tentative suffix and keep the exact previous frontier.
     std::uint32_t commit_window_prefix(Owner* owner,SerialSessionContext& session,const SerialSessionContext& previous,
-                                       std::uint32_t rows,std::uint32_t n_keep) {
-        const auto committed=std::max(1U,n_keep);
+                                       std::uint32_t rows,std::uint32_t n_keep,bool allow_empty=false) {
+        const auto committed=allow_empty?n_keep:std::max(1U,n_keep);
         owner->window->commit_prefix(committed);last=owner;
         if(resources.qsa_committed_pool) resources.qsa_committed_pool->commit(false,previous.next_position+committed);
-        if(committed<rows) {
+        if(committed==0U) {
+            session=previous;
+            write_position_word(resources,session.next_position-1U);
+        } else if(committed<rows) {
             const auto dropped=rows-committed;
             session.next_position-=dropped;session.committed_tokens-=dropped;
             const auto& tail=session.arithmetic_lineage.intervals.back();
@@ -295,7 +305,9 @@ struct HipMtpWindowVerifier::Impl {
          HipMtpWindowVerificationPolicy policy,AllocationGenerationSource& generations)
         :target(std::move(t)),resources(r),resource_owner(std::move(owner)),
          maximum_history_intervals(policy.capture.maximum_history_intervals),bounded(policy.bounded_window_rollback),
-         min_probability(policy.min_probability),timing_independent(policy.timing_independent_schedule) {
+         require_width_identity(policy.require_width_identity),width_proof(std::move(policy.width_proof)),
+         width_identities(std::move(policy.width_identities)),min_probability(policy.min_probability),
+         timing_independent(policy.timing_independent_schedule) {
         require(target && resource_owner && resources.session_state_layout && !w.empty() &&
             resources.session_state_memory==&target->memory_owner()->state() &&
             resources.scratch==&target->memory_owner()->scratch() &&
@@ -318,6 +330,9 @@ struct HipMtpWindowVerifier::Impl {
         }
         window=owners.back().window;
         prefix=window->defers_state();
+        packed_slot_owners=std::ranges::all_of(owners,[](const auto& owner) {
+            return owner.window->supports_empty_slot_commit() && owner.window->policy_selection_admitted();
+        });
         {
             // STRIX_MTP_WINDOW_COST=legacy: EMA cost estimates without re-probes (the D-022 behaviour before D-042).
             const char* cost=std::getenv("STRIX_MTP_WINDOW_COST");
@@ -537,7 +552,16 @@ struct HipMtpWindowVerifier::Impl {
     // A cohort cycle is not a sample of any owner's cost; the next cycle measures from here.
     void skip_sample() {last_end=std::chrono::steady_clock::now();}
     Owner* owner_of(std::uint32_t rows) {for(auto& o:owners) if(o.rows==rows) return &o;return nullptr;}
+    std::string_view width_identity(std::uint32_t rows) const noexcept {
+        if(rows==4U) return width_identities[0];
+        if(rows==8U) return width_identities[1];
+        return {};
+    }
+    bool width_admitted(std::uint32_t rows) const noexcept {
+        return !require_width_identity || spec::mtp_verify_width_admitted(rows,width_identity(rows),width_proof);
+    }
     bool fits(const SerialSessionContext& session,const Owner& o,std::size_t candidates,std::uint32_t budget) const {
+        if(!width_admitted(o.rows)) return false;
         const auto capacity=std::min(resources.session_state_layout->context_tokens,target->model().effective_max_positions());
         if(session.next_position>=capacity) return false;
         const bool pad=prefix && min_probability>0.0F;
@@ -589,6 +613,14 @@ std::vector<HipMtpWindowOwnerStats> HipMtpWindowVerifier::owner_stats() const {
 }
 bool HipMtpWindowVerifier::robust_cost_model() const noexcept {return impl_->depth || impl_->minp->model()==MtpWindowCostEstimate::Model::robust;}
 std::uint32_t HipMtpWindowVerifier::logical_rows() const noexcept {return impl_->window->logical_rows();}
+std::uint32_t HipMtpWindowVerifier::max_admitted_rows() const noexcept {
+    for(auto o=impl_->owners.rbegin();o!=impl_->owners.rend();++o)
+        if(impl_->width_admitted(o->rows)) return o->rows;
+    return 1U;
+}
+std::string_view HipMtpWindowVerifier::verify_width_identity(std::uint32_t rows) const noexcept {
+    return impl_->width_identity(rows);
+}
 void HipMtpWindowVerifier::prepare_admission(const SerialSessionContext& session) {
     // STRIX_WINDOW_SETUP_PREFLIGHT=0 leaves each owner's admission to its first window.
     static const bool enabled=strix::envcfg::flag("STRIX_WINDOW_SETUP_PREFLIGHT", true);
@@ -596,7 +628,7 @@ void HipMtpWindowVerifier::prepare_admission(const SerialSessionContext& session
     if(!enabled || i.busy || failed()) return;
     const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
     for(auto& o:i.owners) {
-        if(session.next_position+o.rows>capacity) continue;
+        if(!i.width_admitted(o.rows) || session.next_position+o.rows>capacity) continue;
         const std::vector<std::uint32_t> tokens(o.rows,0U);
         o.window->preflight_admission(session,tokens);
     }
@@ -621,9 +653,15 @@ bool HipMtpWindowVerifier::cohort_fits(const SerialSessionContext& session,std::
     const auto* owner=i.owner_of(rows);
     return i.prefix && !i.busy && !failed() && owner && i.fits(session,*owner,candidates,budget);
 }
+bool HipMtpWindowVerifier::cohort_slot_fits(const SerialSessionContext& session,std::uint32_t rows,
+    std::uint32_t budget) const {
+    const auto& i=*impl_;
+    return i.packed_slot_owners && !i.target->token_sampler() && rows!=0U &&
+        cohort_fits(session,rows,rows-1U,budget);
+}
 std::shared_ptr<HipKnownPrefixWindow> HipMtpWindowVerifier::owner_with_rows(std::uint32_t rows) const {
     auto* owner=impl_->owner_of(rows);
-    return owner?owner->window:nullptr;
+    return owner && impl_->width_admitted(rows)?owner->window:nullptr;
 }
 std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::verify_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
     HipKnownPrefixWindow& primary) {
@@ -693,8 +731,11 @@ std::optional<std::string> HipMtpWindowVerifier::selection_failure(const CohortP
 }
 std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_cohort(
     std::span<const HipMtpCohortVerifyRequest> requests,std::span<HipKnownPrefixWindow* const> primaries,
-    std::span<const std::size_t> chunks) {
+    std::span<const std::size_t> chunks,std::span<const std::size_t> chunks_per_pass) {
     require(!requests.empty(),"MTP cohort verification requires a session");
+    require(primaries.size()==chunks.size(),"MTP cohort verification needs one primary entry per chunk");
+    const auto passes=chunks_per_pass.empty()?std::vector<serve::CohortChunkPass>{}
+        :serve::plan_cohort_chunk_passes(chunks,chunks_per_pass,requests.size());
     auto pass=std::make_shared<CohortPass>(requests);
     auto& prepared=pass->prepared;
     std::vector<HipKnownPrefixCohortMember> members(requests.size());
@@ -715,6 +756,8 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         for(auto token:q.eos)require(token<vocabulary,"MTP target EOS outside vocabulary");
         require(q.candidates.size()<i.window->logical_rows(),"MTP verifier admits only one closed window per cycle");
         const auto sampler=i.target->token_sampler();
+        require(q.active_rows<=q.rows && (!q.active_rows || (!sampler && !q.transaction)),
+            "MTP cohort active row prefix is greedy-only and must fit the owner");
         require(sampler?q.drafts.size()==q.candidates.size():q.drafts.empty(),"MTP sampled verification needs one draft distribution per candidate");
         for(std::size_t k=0;k<q.drafts.size();++k)
             require(q.drafts[k].token==q.candidates[k] && q.drafts[k].position==session.next_position+1U+k,
@@ -725,8 +768,11 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         // An empty joint draft uses R2 as one real target row plus padding.
         // Nothing after row zero is accepted; the normal prefix commit restores
         // the complete request state exactly as for any rejected draft.
-        require(owner && (q.candidates.empty()?i.fits(session,*owner,1U,q.budget):
-            i.fits(session,*owner,q.candidates.size(),q.budget)),"MTP cohort session owner does not fit");
+        const bool fits=q.slot_rows!=0U
+            ? !q.transaction && q.slot_rows==q.candidates.size()+1U && q.slot_rows<=q.rows &&
+                q.verifier->cohort_slot_fits(session,q.rows,q.budget)
+            : owner && i.fits(session,*owner,std::max<std::size_t>(1U,q.candidates.size()),q.budget);
+        require(fits,"MTP cohort session owner does not fit");
         auto& p=prepared[a];p.impl=&i;p.owner=owner;
         for(const auto& pool:owner->captures)if(pool->ready_for_reuse()){p.capture=pool;break;}
         require(!!p.capture,"MTP window capture pools are retained by previous batch readers");
@@ -734,7 +780,7 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         p.inputs.reserve(q.rows);p.inputs.push_back(pending);
         for(std::uint32_t r=1;r<q.rows;++r) p.inputs.push_back(q.candidates.empty()?pending:
             q.candidates[std::min<std::size_t>(r-1U,q.candidates.size()-1U)]);
-        members[a]={owner->window.get(),q.session,p.inputs,p.capture};
+        members[a]={owner->window.get(),q.session,p.inputs,p.capture,q.active_rows};
         if(q.transaction) {
             require(!sampler && q.verifier->policy_selection_admitted(),"MTP cohort policy route is not serial equivalent");
             q.transaction->reset();q.transaction->expect(q.candidates);
@@ -749,13 +795,25 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
     pass->pending=true;
     try {
         host_phase_mark("4 cohort verify prologue");
-        pass->natives=HipKnownPrefixWindow::execute_mtp_cohort_chunks(primaries,chunks,members);
+        if(passes.empty()) {
+            pass->natives=HipKnownPrefixWindow::execute_mtp_cohort_chunks(primaries,chunks,members);
+            pass->attempted=true;
+        } else {
+            pass->natives.reserve(members.size());
+            for(const auto& p:passes) {
+                auto native=HipKnownPrefixWindow::execute_mtp_cohort_chunks(
+                    primaries.subspan(p.first_chunk,p.chunks),chunks.subspan(p.first_chunk,p.chunks),
+                    std::span(members).subspan(p.first_member,p.members));
+                pass->attempted=true; // a later failed pass must retire the already executed lanes too
+                std::move(native.begin(),native.end(),std::back_inserter(pass->natives));
+            }
+        }
         host_phase_mark("7 cohort window launch+wait");
-        pass->attempted=true;
         pass->provisional.resize(requests.size());pass->selected.resize(requests.size());
         for(std::size_t a=0;a<requests.size();++a) {
             auto& i=*prepared[a].impl;
-            const auto rows=requests[a].rows;
+            const auto& q=requests[a];
+            const auto rows=q.active_rows?q.active_rows:(q.slot_rows?q.slot_rows:q.rows);
             auto provisional=std::make_shared<const HipMtpTargetWindowBatch>(std::move(pass->natives[a].batch));
             auto& selected=pass->selected[a];selected.reserve(rows);
             for(std::uint32_t row=0;row<(provisional->selection_prefix()?provisional->selection_prefix()->decided_rows:rows);++row)selected.push_back(provisional->predicted_token(row));
@@ -776,29 +834,38 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
     auto& natives=pass->natives;
     try {
         std::vector<HipMtpVerifiedTargetRows> out(requests.size());
+        serve::check_slot_keeps("MTP cohort commit",requests.size(),keep,[&](std::size_t a) {
+            const auto& q=requests[a];
+            const auto capacity=pass->selected[a].size();
+            require((q.transaction || q.slot_rows!=0U || keep[a]>=1U) && (!q.transaction || keep[a]==capacity),
+                "MTP cohort commit must keep the decided selection");
+            return capacity;
+        });
         for(std::size_t a=0;a<requests.size();++a) {
+            const auto n_keep=keep[a];
             const auto& q=requests[a];auto& p=prepared[a];auto& i=*p.impl;auto& session=*q.session;
             const auto rows=q.rows;
             auto& result=out[a];result.chosen_rows=rows;result.attempted_window=true;
-            result.verified_candidates=static_cast<std::uint32_t>(std::min<std::size_t>(q.candidates.size(),rows-1U));
+            const auto active=q.active_rows?q.active_rows:(q.slot_rows?q.slot_rows:rows);
+            result.verified_candidates=static_cast<std::uint32_t>(std::min<std::size_t>(q.candidates.size(),active-1U));
             result.r2_dispatches=natives[a].execution.r2_dispatches;
             result.projection_launches_saved=natives[a].execution.projection_launches_saved;
             auto provisional=std::move(pass->provisional[a]);
             const auto& selected=pass->selected[a];
-            const auto n_keep=keep[a];
-            require(n_keep<=selected.size() && (q.transaction || n_keep>=1U),"MTP cohort commit keeps a row the window did not decide");
+            result.discarded_slot=q.slot_rows!=0U && n_keep==0U;
             const auto k = q.transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->accepted_draft_inputs)
-                : n_keep - 1U;
-            log_verification_rows(q.initial->source_position(),rows,rows,q.candidates,selected,q.probabilities,k,q.eos,q.budget);
+                : n_keep - static_cast<std::uint32_t>(n_keep != 0U);
+            log_verification_rows(q.initial->source_position(),rows,active,q.candidates,selected,q.probabilities,k,q.eos,q.budget);
             // Never promote a ticket or emit an ID for an undecided row-zero failure (n_keep 0).
             if(q.transaction)result.selection_failure=provisional->selection_prefix()->selection_failure;
-            i.commit_window_prefix(p.owner,session,p.previous,rows,n_keep);
+            i.commit_window_prefix(p.owner,session,p.previous,rows,n_keep,q.slot_rows!=0U);
             if(n_keep)result.committed_rows=i.target->accept_verified_prefix(provisional,*q.initial,session,n_keep);
             result.emitted_tokens.assign(selected.begin(),selected.begin()+n_keep);
             result.accepted_candidates=k;result.accepted_window=n_keep==rows;
             if(q.transaction) {result.selection_receipt=q.transaction->seal();
                 require(result.selection_receipt->size()==n_keep && result.committed_rows.size()==n_keep,"MTP cohort receipt lengths differ");}
-            if(!q.transaction && q.probabilities.size()==q.candidates.size())i.minp->calibrate(q.probabilities,k,rows-1U);
+            if(!q.transaction && !result.discarded_slot && q.probabilities.size()==q.candidates.size())
+                i.minp->calibrate(q.probabilities,k,active-1U);
             i.skip_sample();
             // A cohort session's cycle times include the other members: never persisted.
             if(i.costs) i.costs->exclude();
@@ -1084,16 +1151,16 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     Impl::Option* option=nullptr;Impl::Owner* owner=nullptr;
     if(survival) {
         option=i.survival_choose(probabilities,runner_ups,candidates.size(),[&](const Impl::Option& o){
-            return budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
+            return i.width_admitted(o.owner->rows) && budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
         owner=option?option->owner:nullptr;
     } else {
         i.prepare_costs(session);
         owner=i.choose(probabilities,candidates.size(),[&](const Impl::Owner& o){
-            return budget>=o.rows && room>=o.rows && history && (pad?!candidates.empty():candidates.size()+1>=o.rows);});
+            return i.width_admitted(o.rows) && budget>=o.rows && room>=o.rows && history && (pad?!candidates.empty():candidates.size()+1>=o.rows);});
     }
     if(diagnostic) {
         owner=diagnostic_rows>1U?i.owner_of(diagnostic_rows):nullptr;
-        require(diagnostic_rows==1U || owner,"MTP diagnostic owner is not admitted");
+        require(diagnostic_rows==1U || (owner && i.width_admitted(owner->rows)),"MTP diagnostic owner is not admitted");
         if(owner && (budget<owner->rows || room<owner->rows || !history || candidates.empty())) owner=nullptr;
         option=nullptr;
     }

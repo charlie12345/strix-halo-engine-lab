@@ -32,9 +32,8 @@ struct Chunk {
 };
 [[nodiscard]] std::vector<Chunk> plan(std::uint64_t frontier, std::size_t rows,
                                       std::uint32_t admitted_context = max_positions);
-// Host/runtime levers of the exact prefill chunk. Each one leaves every output
-// byte unchanged; a set bit in ChunkResult::levers says the lever ran for that
-// chunk (receipt engagement counter). Existing levers are default on; STRIX_G4_PREFILL_<NAME>=0
+// Host/runtime levers of the prefill chunk. A set bit in ChunkResult::levers
+// says the lever ran for that chunk. For exact levers, STRIX_G4_PREFILL_<NAME>=0
 // turns them off. CHUNK1024 is opt-in (STRIX_G4_PREFILL_CHUNK1024=1), preserving 512-row default.
 // The switches are read per chunk so one process can A/B them.
 enum Lever : std::uint32_t {
@@ -47,6 +46,8 @@ enum Lever : std::uint32_t {
     lever_shared_q6 = 1U << 6U, // SHARED_Q6: wide Q6_K many-row linears decode each weight once per workgroup (LDS)
     lever_last_kv = 1U << 7U, // LAST_KV: rows stop at the last K/V-owning (or tapped) layer (strix/prefill_row_liveness.hpp)
     lever_chunk_1024 = 1U << 8U, // CHUNK1024: engine prompt passes of up to max_chunk_rows on WMMA linears (attention in pieces)
+    lever_q8_a8 = 1U << 9U, // FAST/TURBO candidate: at least one shared Q8_0 x A8 projection ran
+    lever_iu4a4 = 1U << 10U, // FAST/TURBO candidate: at least one shared rotated IU4 x A4 projection ran
 };
 struct LeverName {
     Lever bit;
@@ -63,6 +64,8 @@ inline constexpr LeverName lever_names[] = {
     {lever_shared_q6, "shared_q6", "STRIX_G4_PREFILL_SHARED_Q6"},
     {lever_last_kv, "last_kv", "STRIX_G4_PREFILL_LAST_KV"},
     {lever_chunk_1024, "chunk_1024", "STRIX_G4_PREFILL_CHUNK1024"},
+    {lever_q8_a8, "q8_a8", "STRIX_G4_PREFILL_LOW_BIT"},
+    {lever_iu4a4, "iu4a4", "STRIX_G4_PREFILL_LOW_BIT"},
 };
 // Attention pieces of a pass segment of rows at absolute position start: split where the position crosses a multiple of
 // chunk_rows, so every piece has the rows, end position and stride that a chunk_rows pass gives it (same bytes).

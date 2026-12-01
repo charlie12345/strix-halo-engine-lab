@@ -42,6 +42,7 @@
 #include "strix/spec/block/block_drafter.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +53,38 @@
 #include <vector>
 
 namespace strix::spec {
+
+// Per stream, remember actual decisions to verify only the anchor after a priced offer.
+// A deferred offer does not count as a new decision. A bought draft ends the streak.
+class PlainDraftSkip {
+public:
+    void observe(bool plain) noexcept {
+        streak_ = plain ? std::min(streak_ + 1U, 3U) : 0U;
+        remaining_ = streak_;
+    }
+    [[nodiscard]] bool defer() noexcept {
+        if (remaining_ == 0U) return false;
+        --remaining_;
+        return true;
+    }
+
+private:
+    std::uint32_t streak_ = 0;
+    std::uint32_t remaining_ = 0;
+};
+
+// Compare admissible prefixes in increasing depth. At equal rates the incumbent
+// wins, so callers can retain the shallowest total and their lane tie order.
+struct PricedDepth {
+    std::size_t depth = 0;
+    double tokens = 0.0;
+    double ms = 0.0;
+
+    void consider(std::size_t candidate, double expected, double price) noexcept {
+        if (ms == 0.0 || expected * ms > tokens * price)
+            *this = {candidate, expected, price};
+    }
+};
 
 struct ArmSelectorConfig {
     double decay = 0.94;             // per own pass: tokens / ms / passes of an arm (memory ~16 passes)
@@ -74,6 +107,11 @@ struct ArmSelectorConfig {
     // Discard an arm's first measurements when estimating its warm rate. They still
     // count as work and debit the probe budget. 0 preserves the recorded policy.
     std::uint32_t warmup_passes = 0;
+    // A probe episode measures the probed arm drafting (Arbiter::set_probe on its drafter for the episode): its arbiter
+    // does not answer serial while a drafting window is legal, so a cold or barred arbiter cannot turn the episode into
+    // plain passes (the plain rate is the same for every arm) that also count as dry passes toward exit / retirement.
+    // false preserves the recorded policy (the model TOML's [drafter.policy] probe_drafts row turns it on).
+    bool probe_drafts = false;
 };
 
 struct ArmStats {
@@ -187,6 +225,7 @@ private:
         std::vector<Prices> prices;
     };
     void start_probe(std::size_t arm);
+    void set_probing(std::size_t arm);  // probing_ = arm (kNone: no episode), with ArmSelectorConfig::probe_drafts
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;

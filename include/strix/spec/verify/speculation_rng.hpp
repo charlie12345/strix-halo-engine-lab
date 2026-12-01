@@ -9,6 +9,7 @@ enum class SpeculationRandomDrawClass : std::uint8_t {
     draft_acceptance = 1,
     residual_fallback = 2,
     draft_proposal = 3,
+    keyed_token_race = 4,
 };
 
 struct SpeculationRngIdentity {

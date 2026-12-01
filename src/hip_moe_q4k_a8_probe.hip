@@ -557,8 +557,10 @@ void enqueue_prologue(const Request& request,const PrologueRows& rows,unsigned c
     else STRIX_HIP_LAUNCH(Wave32, window_prologue<false><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap));
     hip_check(hipGetLastError(),"A8 window prologue enqueue");
 }
-void enqueue_prefill_prologue(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,hipStream_t stream) {
-    if(count<16U||count%8U||count>q51_known_rows::prefill_max_rows||request.shape.top_k>10U||request.shape.experts>512U)
+void enqueue_prefill_prologue(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,hipStream_t stream,
+    bool kquant_gate_a8) {
+    const unsigned top_k_max=kquant_gate_a8?c1_max_top_k:max_top_k;
+    if(count<16U||count%8U||count>q51_known_rows::prefill_max_rows||request.shape.top_k>top_k_max||request.shape.experts>max_experts)
         throw std::invalid_argument("A8 prefill prologue geometry is invalid");
     hip_check(hipPeekAtLastError(),"A8 prefill prologue stale error");
     if(request.input==InputKind::bf16)STRIX_HIP_LAUNCH(Wave32, prefill_prologue<true><<<count,1024,0,stream>>>(rows,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words));

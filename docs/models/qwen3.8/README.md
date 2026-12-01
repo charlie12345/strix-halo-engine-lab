@@ -73,7 +73,7 @@ prefix cache are in [docs/engine/serving/serving.md](../../engine/serving/servin
 
 ```bash
 strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf --bind 127.0.0.1 --port 8080 -- \
-  --prompt-ids calibration.ids --generate 64 --http-batch 8
+  --prompt-ids calibration.ids --generate 64
 ```
 
 - `calibration.ids`: at least 17 token IDs (16 calibration rows and one more) of representative text, for example
@@ -83,8 +83,12 @@ strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf --bind 
 - The drafter is found as for the CLI (bundle JSON beside the model, else a registered sidecar under the model
   directory). On the first start the server generates the calibration golden before it listens (about two minutes
   on one node) and caches it; later starts reuse it.
-- `--http-batch 8` asks for 8 slots. The server builds as many as memory allows and prints the count (`http slots 4
-  (cap 8: limited by MemAvailable budget)` with this 111 GB pack on a 128 GB node).
+- The server selects the slot count from available memory and prints it on startup. This admits 16 or more requests
+  when the model, context and device fit that many slots. Use `--http-batch N` for a specific upper bound.
+- `STRIX_SERVE_WIDE_VERIFY=1` selects the HIP cohort candidate for rounds of five or more decoding requests.
+  Greedy pending rows can join the same target pass as MTP windows. The routed experts in a pass share one union
+  when the model's A8 decode route admits it, with up to 32 physical rows and 16 windows. Padding outside the
+  selected greedy prefixes does not enter that union. `STRIX_SERVE_WIDE_VERIFY=0` selects the qualified schedule.
 - No `--known-prefix-*` flags: the server resolves its tiled prefill (T8192, smaller tiles under memory pressure).
 - The served context is the qualified 8192 tokens unless you pass one: a longer prompt answers HTTP 400 ("does not fit the
   context of 8192 tokens"). Add `--context 36864` (or `--context=36864`) after the `--` for 8K..32K prompts; an explicit
@@ -211,6 +215,55 @@ See [YaRN MTP and bundles](../../engine/speculative/mtp-native-cli.md#explicit-y
 <a id="how-fast"></a>
 
 ## Measured results
+
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 node | Code | MTP | 1,879 / 6,486 / 21,153 | 34.8 / 55.8 / 45.9 | — / — / — |
+| Qwen3.8-Flash-Next | 1 node | Prose | MTP | 1,951 / 6,631 / 25,155 | 42.2 / 51.6 / 39.6 | — / — / — |
+| Qwen3.8-Flash-Next | 1 node | Chat | MTP | 1,921 / 7,000 / 25,835 | 37.8 / 37.0 / 37.3 | — / — / — |
+
+Measured on `697e0a9296`, 2026-11-30. CLI in FAST with default settings, one request and up to 256 output
+tokens. Prose prompts.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 node | MTP | 2,048 / 8,192 / 32,500 | 40.6 / 48.0 / — | 23.3 / 23.8 / 23.6 |
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Qwen3.8-Flash-Next | 1 node | CLI | FAST | 2,048 / 8,192 / 32,500 | 322.5 / 1,202.2 (varies) · 1,895.5 / 1,897.1 · 1,566.6 |
+| Qwen3.8-Flash-Next | 1 node | HTTP | FAST | 2,136 | 929.0 |
+
+The Qwen Flash CLI row lists repeat values within each prompt length. At 2,048 tokens the rate varied
+with page-cache residency. Pair prefill requires a measurement on the admitted deployment.
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 node | `--http-batch 8` | 31.8 | 45.7 | 62.1 | 75.7 | 59.9 |
+
+[CUDA measurements](rtx-serve.md#performance-measurements) cover one RTX PRO 6000.
+
+### Earlier measurements
 
 Sources: [prefill/default measurements](../../performance.md#qwen-prefill-and-defaults) and [decode/serving results](../../performance.md).
 

@@ -6,11 +6,36 @@
 #include <strix/lever.hpp>
 
 #include <array>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
+
+namespace strix::model_description { struct Value; }
+
 namespace strix::weight {
+
+// A model's declared source formats. A precise role (e.g. attention_q) overrides
+// its family entry (attention, dense or experts). Values are names or ordered
+// lists of alternatives. Runtime load-policy and quality admission are independent.
+class RoleFormats {
+public:
+    [[nodiscard]] std::span<const std::string> find(std::string_view key) const;
+    [[nodiscard]] std::span<const std::string> for_role(Role role) const;
+    [[nodiscard]] std::string to_toml() const;
+    friend bool operator==(const RoleFormats&, const RoleFormats&) = default;
+
+private:
+    friend RoleFormats role_formats(const model_description::Value&);
+    std::map<std::string, std::vector<std::string>, std::less<>> formats_;
+};
+
+[[nodiscard]] bool is_weight_format_name(std::string_view name);
+// Parses the value of [weights.role] and rejects unknown roles and formats.
+[[nodiscard]] RoleFormats role_formats(const model_description::Value& table);
+
 inline constexpr lever::Decl measured_decisions{
     "weight-measured-decisions", "STRIX_WEIGHT_MEASURED_DECISIONS", lever::Exactness::bitwise,
     true, {}, {}, "per-device/compiler/regime byte-equal faster decision receipts"};

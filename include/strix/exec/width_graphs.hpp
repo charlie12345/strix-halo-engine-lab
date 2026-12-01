@@ -13,6 +13,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/exec/graph_runner.hpp"
+#include "strix/exec/keyed_width_graphs.hpp"
 
 #include <array>
 #include <bit>
@@ -29,21 +30,15 @@
 
 namespace strix::exec {
 
-template <class Binding, bool Table = false>
-class BoundWidthStepGraphs {
+template <bool Table>
+class WidthStepStorage {
 public:
-    using Policy = std::conditional_t<Table, BasicWidthReplayPolicy<kCohortTableMaxRows>, WidthReplayPolicy>;
     using DeviceRow = std::conditional_t<Table, CohortTableRow, StepBlock>;
     using Input = std::conditional_t<Table, CohortTableSubmission, StepBlock>;
     using Stream = device::native::Stream;
 
-    explicit BoundWidthStepGraphs(GraphRows layout = GraphRows::cohort) requires (!Table) : runner_(layout) {}
-    explicit BoundWidthStepGraphs(const StreamGraphPrograms& programs) requires (!Table) : runner_(programs) {}
-    explicit BoundWidthStepGraphs(std::uint32_t capacity) requires Table : capacity_(capacity) {
-        if (capacity == 0U || capacity > Policy::kWidths) throw std::invalid_argument("invalid graph table capacity");
-    }
-    ~BoundWidthStepGraphs() {
-        invalidate();
+    explicit WidthStepStorage(std::uint32_t capacity = 1U) : capacity_(capacity) {}
+    ~WidthStepStorage() {
         if (device_) (void)STRIX_WIDTH_RT(Free)(device_);
 #if defined(__HIPCC__)
         if (staging_) (void)hipHostFree(staging_);
@@ -51,12 +46,13 @@ public:
         if (staging_) (void)cudaFreeHost(staging_);
 #endif
     }
-    BoundWidthStepGraphs(const BoundWidthStepGraphs&) = delete;
-    BoundWidthStepGraphs& operator=(const BoundWidthStepGraphs&) = delete;
+
+    WidthStepStorage(const WidthStepStorage&) = delete;
+    WidthStepStorage& operator=(const WidthStepStorage&) = delete;
 
     // The device step block every captured kernel reads. Stable for the lifetime of this object.
     [[nodiscard]] DeviceRow* block() {
-        const auto bytes = std::size_t{capacity_} * sizeof(DeviceRow);
+        const auto bytes = width_graph_descriptor_bytes<DeviceRow>(capacity_);
         if (!device_) {
             void* address{};
             device::native::check(STRIX_WIDTH_RT(Malloc)(&address, bytes), "allocate device step block");
@@ -90,6 +86,29 @@ public:
               "upload step block");
     }
 
+protected:
+    std::uint32_t capacity_;
+
+private:
+    DeviceRow* device_{};
+    DeviceRow* staging_{};
+};
+
+template <class Binding, bool Table = false>
+class BoundWidthStepGraphs : public WidthStepStorage<Table> {
+public:
+    using Policy = std::conditional_t<Table, BasicWidthReplayPolicy<kCohortTableMaxRows>, WidthReplayPolicy>;
+    using typename WidthStepStorage<Table>::DeviceRow;
+    using typename WidthStepStorage<Table>::Input;
+    using typename WidthStepStorage<Table>::Stream;
+
+    explicit BoundWidthStepGraphs(GraphRows layout = GraphRows::cohort) requires (!Table) : runner_(layout) {}
+    explicit BoundWidthStepGraphs(const StreamGraphPrograms& programs) requires (!Table) : runner_(programs) {}
+    explicit BoundWidthStepGraphs(std::uint32_t capacity) requires Table : WidthStepStorage<Table>(capacity) {
+        if (capacity == 0U || capacity > Policy::kWidths) throw std::invalid_argument("invalid graph table capacity");
+    }
+    ~BoundWidthStepGraphs() { invalidate(); }
+
     // Replay (or capture once, then replay) the program of width input.h.rows. False: nothing ran
     // (graphs off, unstable layout, or this width declined) and the caller runs the step eagerly. A
     // graph launch error has uncertain submission state and propagates. The serial owner drains the
@@ -98,7 +117,7 @@ public:
     bool try_launch(Stream stream, bool enabled, bool stable_layout, const Input& input,
                     Work&& work, const Binding& binding = {}) {
         if constexpr (Table) {
-            if (input.header.width > capacity_) return false;
+            if (input.header.width > this->capacity_) return false;
             if (!runner_.run_table(*this, stream, enabled, stable_layout, input, binding, work)) return false;
             submissions_.submitted(nodes_for_key(binding.width), input.header.active_rows);
         } else {
@@ -149,7 +168,7 @@ private:
     template <class Work>
     bool capture(Stream stream, std::uint32_t at, Work& work) {
         try {
-            (void)block();
+            (void)this->block();
         } catch (...) {
             return false;
         }
@@ -161,20 +180,7 @@ private:
     template <class Work>
     bool record(Stream stream, std::uint32_t at, Work& work) {
         discard(at);
-        const auto graph = device::native::record_step_graph(stream, capturing_, work);
-        if (!graph) return false;
-        std::size_t count = 0;
-        if (!device::native::inspect_raw_step_graph(graph, count)) {
-            (void)STRIX_WIDTH_RT(GraphDestroy)(graph);
-            return false;
-        }
-        const auto status = device::native::instantiate_step_graph(&exec_[at], graph);
-        (void)STRIX_WIDTH_RT(GraphDestroy)(graph);
-        if (status != STRIX_WIDTH_RT(Success)) {
-            exec_[at] = nullptr;
-            return false;
-        }
-        nodes_[at] = count;
+        if (!record_width_graph(stream, capturing_, work, exec_[at], nodes_[at])) return false;
         ++instantiations_;
         return true;
     }
@@ -187,11 +193,58 @@ private:
     StepGraphRunner<Binding, Policy> runner_;
     std::array<STRIX_WIDTH_RT(GraphExec_t), Policy::kWidths> exec_{};
     std::array<std::size_t, Policy::kWidths> nodes_{};
-    DeviceRow* device_{};
-    DeviceRow* staging_{};
-    std::uint32_t capacity_ = 1U;
     bool capturing_{};
     unsigned instantiations_{};
+    StepGraphSubmissions submissions_;
+};
+
+// Same fixed-size descriptor for every width and key. Only executable handles
+// are retained per key. The serial caller retires submissions before reusing it.
+template <class Binding, std::size_t Capacity>
+class KeyedWidthStepGraphs : public WidthStepStorage<false> {
+public:
+    explicit KeyedWidthStepGraphs(GraphRows layout = GraphRows::cohort) : layout_(layout) {}
+
+    template <class Work>
+    bool try_launch(Stream stream, bool enabled, bool stable, const StepBlock& input,
+                    Work&& work, const Binding& binding) {
+        if (!enabled || !stable) return false;
+        validate_graph_rows(input, layout_);
+        try {
+            (void)block();
+        } catch (...) {
+            return false;
+        }
+        const auto kind = layout_ == GraphRows::inclusive_window ? WidthGraphKind::verify :
+            layout_ == GraphRows::single ? WidthGraphKind::decode : WidthGraphKind::cohort;
+        const WidthGraphShape shape{kind, input.h.rows, kind == WidthGraphKind::cohort ? input.h.rows : 1U};
+        auto* programs = graphs_.programs({shape, binding});
+        if (!programs || !graphs_.try_launch(*programs, 0U, stream, work, [&] {
+                upload(stream, input);
+                return true;
+            })) return false;
+        submissions_.submitted(nodes(input.h.rows), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
+        return true;
+    }
+
+    [[nodiscard]] bool capturing() const noexcept { return graphs_.capturing(); }
+    [[nodiscard]] unsigned instantiations() const noexcept { return graphs_.instantiations(); }
+    [[nodiscard]] const StepGraphSubmissions& submissions() const noexcept { return submissions_; }
+    [[nodiscard]] std::size_t nodes(std::uint32_t width) const noexcept {
+        return graphs_.nodes([width](const Key& key) { return key.shape.rows == width; });
+    }
+    void invalidate() noexcept { graphs_.clear(); }
+    void reset() noexcept { invalidate(); }
+
+private:
+    struct Key {
+        WidthGraphShape shape;
+        Binding binding;
+        bool operator==(const Key&) const = default;
+    };
+
+    GraphRows layout_;
+    KeyedWidthGraphs<Key, Capacity> graphs_;
     StepGraphSubmissions submissions_;
 };
 

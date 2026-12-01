@@ -104,10 +104,11 @@ struct StateView {
 
 // Matches S1 Txn::candidate for snapshots and pure replay. A zero-length
 // accept keeps published; row is the zero-based LAST accepted row otherwise.
+[[nodiscard]]
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-[[nodiscard]] constexpr std::uint32_t image_slot(Write write, StateView view, std::uint32_t row) noexcept {
+constexpr std::uint32_t image_slot(Write write, StateView view, std::uint32_t row) noexcept {
     if (write == Write::in_place) return view.published;
     const auto advance = write == Write::ring_slot ? row + 1 : 1 + row % 2;
     const auto until_wrap = view.slots - view.published;

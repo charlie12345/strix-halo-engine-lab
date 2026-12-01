@@ -10,12 +10,14 @@
 #include <cuda_profiler_api.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,15 +37,20 @@ static std::vector<std::uint32_t> tokens_of(const std::string& path) {
 }
 
 static int bench_main(int argc, char** argv) {
-    if (argc < 7) { std::fprintf(stderr, "usage: qwen_decode_bench tables rope max_positions tokens N G [--greedy-only|--prefill-only]\n"); return 1; }
+    if (argc < 7) { std::fprintf(stderr, "usage: qwen_decode_bench tables rope max_positions tokens N G [--greedy-only|--prefill-only] [--last-logits-digest]\n"); return 1; }
     // the scope options and the residency flags share the tail after the six positionals; scope options are taken out
     // here, everything else goes to the residency consumer (which refuses anything it does not know)
-    bool prefill_only = false, greedy_only = false;
+    bool prefill_only = false, greedy_only = false, last_logits_digest = false;
     std::vector<std::string> bench_args(argv, argv + argc);
     for (auto it = bench_args.begin() + 7; it != bench_args.end();) {
         if (*it == "--prefill-only") { prefill_only = true; it = bench_args.erase(it); }
         else if (*it == "--greedy-only") { greedy_only = true; it = bench_args.erase(it); }
+        else if (*it == "--last-logits-digest") { last_logits_digest = true; it = bench_args.erase(it); }
         else ++it;
+    }
+    if (last_logits_digest && !greedy_only) {
+        std::fprintf(stderr, "--last-logits-digest requires --greedy-only\n");
+        return 1;
     }
     if (prefill_only && greedy_only) { std::fprintf(stderr, "--prefill-only and --greedy-only are exclusive\n"); return 1; }
     qp::Config c;
@@ -95,7 +102,7 @@ static int bench_main(int argc, char** argv) {
     for (const auto& file : files) {
     const auto prompt = tokens_of(file);
     const std::uint64_t n = n_arg == 0 ? prompt.size() : n_arg;
-    if (n < 2 || n > prompt.size() || !strix::cuda::decode_test::benchmark_rows_sufficient(g, tmax)) {
+    if (n < 2 || n > prompt.size() || (last_logits_digest && g < 2) || !strix::cuda::decode_test::benchmark_rows_sufficient(g, tmax)) {
         std::fprintf(stderr, "bad N/G: require valid N and G >= TMAX (%u)\n", tmax); return 1;
     }
     std::printf("prompt %s n=%llu g=%u\n", file.c_str(), static_cast<unsigned long long>(n), g);
@@ -109,10 +116,20 @@ static int bench_main(int argc, char** argv) {
     }
     if (prof_t.empty()) cudaProfilerStart();  // nsys --capture-range=cudaProfilerApi: decode only, not the upload
     std::vector<double> ms;
+    std::uint64_t logits_hash = 1469598103934665603ULL;
     for (std::uint32_t i = 0; i < g; ++i) {
         const auto t0 = Clock::now();
-        const auto r = p.step(&seq[n - 1 + i], 1, n - 1 + i);
-        ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        const bool digest_row = last_logits_digest && i == g - 1;
+        const auto r = p.step(&seq[n - 1 + i], 1, n - 1 + i, digest_row);
+        if (digest_row) {
+            if (r.logits.empty()) throw std::runtime_error("Qwen last logits were not returned");
+            for (const auto logit : r.logits) {
+                logits_hash ^= std::bit_cast<std::uint32_t>(logit);
+                logits_hash *= 1099511628211ULL;
+            }
+        } else {
+            ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
         seq.push_back(r.argmax[0]);
     }
     const auto med = [](const std::vector<double>& v) { const std::size_t k = v.size(); return k % 2 ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]); };
@@ -121,10 +138,13 @@ static int bench_main(int argc, char** argv) {
         for (std::size_t i = n; i < seq.size(); ++i) { h ^= seq[i]; h *= 1099511628211ULL; }
         std::printf("tokens fnv %016llx (%zu)\n", static_cast<unsigned long long>(h), seq.size() - n);
     }
+    if (last_logits_digest)
+        std::printf("last logits fnv %016llx\n", static_cast<unsigned long long>(logits_hash));
     std::sort(ms.begin(), ms.end());
     std::printf("serial T=1: median %.2f ms (%.1f tok/s), min %.2f\n", med(ms), 1000.0 / med(ms), ms[0]);
     if (greedy_only) {
         cudaProfilerStop();
+        std::printf("receipt %s\n", p.residency_receipt_json().c_str());
         std::printf("profile scope: greedy C1 only, %u emitted tokens\n", g);
         return 0;
     }
@@ -144,7 +164,7 @@ static int bench_main(int argc, char** argv) {
         std::sort(w.begin(), w.end());
         std::printf("window T=%u: median %.2f ms\n", t, med(w));
     }
-    if (!c.mtp_sidecar_gguf.empty()) {
+    if (p.has_mtp()) {
         const float min_p = std::getenv("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(std::getenv("STRIX_QWEN_MIN_P"))) : 0.7F;
         std::vector<std::uint32_t> pre(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(n));
         p.run(pre, n - 1, drop);

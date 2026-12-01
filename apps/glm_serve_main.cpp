@@ -28,14 +28,17 @@
 //           first C together (C = 2, 4, 8): EXACT/FAIL per level with aggregate and per-stream tok/s; exit 0 EXACT, 3 FAIL
 //   --prefix-cache-gib G: per-rank host LRU GiB (default 4, 0 = off); both ranks must agree.
 //     Exact trunk restore and emitted tokens; MTP rows retain the existing chunk scheduling rule.
-//     MTP snapshots use prompt + first greedy token as key, restoring at the prompt frontier.
+//     MTP snapshots are keyed by prompt tokens and restore at the prompt frontier.
 //   --selftest-prefix: with --selftest N and cache ON, compare two-turn streams against cleared-cache replays
-//           (--selftest-prefix-long L: first turns of ~L tokens, with warm vs cold timing lines).
+//           (--selftest-prefix-long L: first turns of ~L tokens, with warm vs cold timing lines), tokens and both ranks'
+//           state digests after each prefill (trunk bitwise; the MTP layer reported, not gated).
 //   --mtp-cycles N (verify cycles per control round on the C1 MTP path, default 1), --mtp-k K / --mtp-adaptive 0|1 /
 //   --mtp-spec 0|1 as strix-glm5-rank; STRIX_GLM_SERVE_MTP=0 disables the C1 MTP path (plain decode at every C).
 //   Batched self-speculation (G2, with MTP on): every decoding slot's window (anchor + adaptive drafts) in ONE multi-slot
 //   verify of <= 8 rows when more than one request decodes; STRIX_GLM_SERVE_G2=0 = batched plain steps (the OFF switch).
 //   Needs an attention seam with multi-slot verify (Engine::verify_multi_supported; off otherwise, said at startup).
+//   --cohort: shared greedy cohort. STRIX_GLM_SERVE_G2_BATCH_CATCHUP=1 packs its MTP catch-up and proposals per
+//   depth, and STRIX_SERVE_PREFILL_GROUP=auto enables compatible prompt groups. Both qualify separately for defaults.
 // RTX prefill import (route off unless --rtx-prefill is set on rank 0):
 //   every rank: --import-listen IPV4:PORT (this rank's receiver, the address the RTX producer connects to)
 //               --import-key FILE (32 raw bytes, the producer's key) --import-model-sha HEX (the producer's model_sha256:
@@ -100,6 +103,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <iostream>
 #include <chrono>
@@ -189,36 +193,6 @@ int http_post(const std::string& host_port, const std::string& path, const std::
     return std::atoi(resp.c_str() + 9);
 }
 
-// Import gate (I0): the components of Engine::state_bytes_upto(slot, frontier) in its order (per layer: KDA S / conv,
-// or DSA latent / index key / index gate / closed pools; layer 45 = MTP), sized for `world` ranks. Empty when the sizes
-// do not add up to `total` (the gate then digests the whole state as one component).
-struct StateComponent {
-    std::string name;
-    std::size_t bytes = 0;
-    bool mtp = false;
-};
-std::vector<StateComponent> state_components(std::size_t total, unsigned world, std::uint64_t frontier) {
-    const std::size_t heads = 64U / world, s = heads * 128U * 128U * 4U, conv = 3U * heads * 128U * 3U * 4U;
-    const std::size_t latent = frontier * 512U * 2U, idx = frontier * 128U * 2U, pooled = (frontier / 4U) * 128U * 4U;
-    std::vector<StateComponent> out;
-    std::size_t sum = 0;
-    for (unsigned l = 0; l < 46; ++l) {
-        if (l == 45 && sum == total) break;  // no MTP layer in this engine
-        const std::string ln = "L" + std::to_string(l) + (l == 45 ? "(mtp) " : " ");
-        if (l < 45 && l % 4 != 3) {
-            out.push_back({ln + "kda_S", s, false});
-            out.push_back({ln + "kda_conv", conv, false});
-        } else {
-            out.push_back({ln + "dsa_latent", latent, l == 45});
-            out.push_back({ln + "dsa_index_key", idx, l == 45});
-            out.push_back({ln + "dsa_index_gate", idx, l == 45});
-            out.push_back({ln + "dsa_pools", pooled, l == 45});
-        }
-        for (std::size_t k = out.size() - (l < 45 && l % 4 != 3 ? 2U : 4U); k < out.size(); ++k) sum += out[k].bytes;
-    }
-    if (sum != total) return {};
-    return out;
-}
 // FNV-1a over 64-bit words (the tail bytes as one more word), seeded with the size.
 std::uint64_t fnv64_words(const std::uint8_t* p, std::size_t n) {
     std::uint64_t h = 14695981039346656037ULL ^ n;
@@ -358,16 +332,17 @@ struct EngineOps {
         }
         hp_row.at(slot) = 0;  // the seed's drafter call had one row
     }
-    // One more draft of the slot's chain: the MTP extension step of decode_greedy (h' of its last draft, that draft).
-    std::uint32_t spec_draft(std::uint32_t slot) {
-        plain_call();
-        gs::SlotSpec& st = spec.at(slot);
+    // One more draft: the previous draft's hidden row and token, at
+    // this slot's own MTP position. Inputs remain resident until the pass ends.
+    ge::Engine::MtpWindow draft_window(std::uint32_t slot) const {
+        const auto& st = spec.at(slot);
         if (!st.seeded || st.disabled || st.drafts.empty()) throw std::logic_error("spec_draft: no drafter chain for the slot");
-        const std::uint32_t token = st.drafts.back();
-        auto c = control.next(3);
-        const auto m = eng.mtp(slot, eng.mtp_hidden(slot) + static_cast<std::size_t>(hp_row.at(slot)) * 4096, {&token, 1},
-                               st.p + st.drafts.size() - 1, c);
-        control.consume(c);
+        return {slot, eng.mtp_hidden(slot) + std::size_t{hp_row.at(slot)} * 4096,
+                {&st.drafts.back(), 1}, st.p + st.drafts.size() - 1};
+    }
+
+    std::uint32_t finish_draft(std::uint32_t slot, const ge::Engine::MtpOut& m) {
+        auto& st = spec.at(slot);
         if (m.flagged) {
             st.disabled = true;
             return 0;
@@ -376,6 +351,48 @@ struct EngineOps {
         st.conf.push_back(m.confidence);
         hp_row[slot] = 0;
         return st.drafts.back();
+    }
+
+    std::uint32_t spec_draft(std::uint32_t slot) {
+        plain_call();
+        const auto w = draft_window(slot);
+        auto c = control.next(3);
+        const auto m = eng.mtp(w.slot, w.hidden, w.tokens, w.pos, c);
+        control.consume(c);
+        return finish_draft(slot, m);
+    }
+
+    struct PackedMtpStats {
+        std::uint64_t catchups = 0, proposals = 0, rows = 0;
+        std::size_t max_slots = 0;
+    } packed_mtp_stats{};
+
+    std::vector<ge::Engine::MtpOut> packed_mtp(std::span<const ge::Engine::MtpWindow> windows, unsigned kind) {
+        std::array<ge::Exchange::MergeCtl, gs::kMaxRows> controls{};
+        auto active = std::span(controls).first(windows.size());
+        for (auto& c : active) c = control.next(kind);
+        auto out = eng.mtp_batch(windows, active);
+        for (const auto& c : active) control.consume(c);
+        if (kind == 2U) ++packed_mtp_stats.catchups;
+        else ++packed_mtp_stats.proposals;
+        for (const auto& w : windows) packed_mtp_stats.rows += w.tokens.size();
+        packed_mtp_stats.max_slots = std::max(packed_mtp_stats.max_slots, windows.size());
+        return out;
+    }
+
+    void report_packed_mtp() const {
+        std::printf("rank %u: packed-mtp catchup-passes=%llu proposal-passes=%llu rows=%llu max-slots=%zu\n",
+                    control.rank, static_cast<unsigned long long>(packed_mtp_stats.catchups),
+                    static_cast<unsigned long long>(packed_mtp_stats.proposals),
+                    static_cast<unsigned long long>(packed_mtp_stats.rows), packed_mtp_stats.max_slots);
+    }
+
+    void spec_draft_batch(std::span<const std::uint32_t> slots) {
+        plain_call();
+        std::array<ge::Engine::MtpWindow, gs::kMaxRows> windows{};
+        for (std::size_t i = 0; i < slots.size(); ++i) windows.at(i) = draft_window(slots[i]);
+        const auto out = packed_mtp(std::span(windows).first(slots.size()), 3);
+        for (std::size_t i = 0; i < slots.size(); ++i) (void)finish_draft(slots[i], out[i]);
     }
     void catchup_seed(const ge::Engine::MtpWindow& w, const ge::Engine::MtpOut& m) {
         auto& st = spec.at(w.slot);
@@ -468,19 +485,15 @@ struct EngineOps {
             return;
         }
         plain_call();
-        std::vector<ge::Engine::MtpWindow> windows;
-        std::vector<ge::Exchange::MergeCtl> controls;
+        std::array<ge::Engine::MtpWindow, gs::kMaxRows> windows{};
+        std::size_t count = 0;
         for (const auto& k : keeps) {
             keep_target(k.slot, k.keep, k.pos, !k.catch_up.empty());
             if (k.catch_up.empty()) continue;
-            windows.push_back(catchup_window(k.slot, k.row0, k.pos, k.catch_up));
-            controls.push_back(control.next(2));
+            windows.at(count++) = catchup_window(k.slot, k.row0, k.pos, k.catch_up);
         }
-        const auto result = eng.mtp_batch(windows, controls);
-        for (std::size_t i = 0; i < windows.size(); ++i) {
-            control.consume(controls[i]);
-            catchup_seed(windows[i], result[i]);
-        }
+        const auto result = packed_mtp(std::span(windows).first(count), 2);
+        for (std::size_t i = 0; i < count; ++i) catchup_seed(windows[i], result[i]);
     }
     bool turbo_prefill_pair = false;
     strix::dist::Communicator* idle_communicator = nullptr;
@@ -689,12 +702,14 @@ struct EngineOps {
     std::function<std::span<const std::uint8_t>(std::uint32_t id)> staged{};
     std::unique_ptr<gs::ImportStager> stager{};  // --import-listen: this rank's RTX hand-offs (off: imports refused)
     std::uint32_t import_last = 0;
-    unsigned world = 2;                                   // state component sizes (import gate)
+    unsigned world = 2;                                   // state component sizes (import and prefix gates)
+    bool digest_mtp_loaded = false;
     double last_restore_ms = 0, last_token_ms = 0;        // this rank's last import_state: restore / last-token prefill
     // Import gate (I0): per component of state_bytes_upto(slot, frontier): fnv64 lo/hi, size lo/hi. Reads only.
     std::vector<std::uint32_t> state_digest(std::uint32_t slot, std::uint64_t frontier) {
         const auto b = eng.state_bytes_upto(slot, frontier);
-        auto comps = state_components(b.size(), world, frontier);
+        const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{control.rank} : std::nullopt;
+        auto comps = gs::state_digest_components(b.size(), world, frontier, shard, digest_mtp_loaded);
         if (comps.empty()) comps.push_back({"all", b.size(), false});
         std::vector<std::uint32_t> out;
         std::size_t o = 0;
@@ -1340,6 +1355,8 @@ int main(int argc, char** argv) {
                         opt.slots, static_cast<unsigned long long>(opt.capacity), serial ? "serial" : "on", short_first ? "on" : "off", prefill_chunk,
                         prefill_chunk_mtp ? 1 : 0,
                         mtp_on ? "on" : "off", eff.kmax, eff.adaptive ? 1 : 0, mtp_cycles);
+            std::printf("serve route=%s packed-mtp=%s (STRIX_GLM_SERVE_G2_BATCH_CATCHUP, requires G2)\n",
+                        cohort_route ? "cohort" : "lead", batch_mtp_catchup && serve_g2 && mtp_on ? "requested" : "off");
             // Sampled requests through MTP at C1 (resolved row serve_sampled_mtp; opt-in until its pair gates pass).
             std::printf("serve sampled-mtp=%s (STRIX_GLM_SERVE_SAMPLED_MTP, identity %s) sampled-accept=%s\n",
                         eff.sampled_mtp.on() ? (mtp_on ? eff.sampled_mtp.name() : "off (MTP off)") : "off",
@@ -1409,16 +1426,19 @@ int main(int argc, char** argv) {
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
         }
         opt.host_budget = prefix_cache_bytes;  // the prefix snapshots are this process's RSS: not a watchdog breach
+        opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        if (opt.prefill_iu4 && prefill_mode != "gemv")
+            throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         ge::Engine eng(opt, comm.get());
         const auto pf_tier = prefill_mode == "gemv" ? strix::glm::pf::TierB::gemv : strix::glm::pf::TierB::wmma;
-        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier}};
+        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4}};
         sv::PrefillAdmission prefill_admission;
         const auto lr = prefill_load.load(eng, opt, [&](const ge::mem::LoadAdmission& admission) {
             prefill_load.margin = std::max(strix::glm::pf::admission_margin_bytes(), admission.margins.ram);
             if (!opt.auto_rows) return opt.max_rows;
             // The CLI's margins: the 8 GiB OS/peer/runtime headroom at both checks.
             prefill_load.margin = std::max({strix::glm::pf::admission_margin_bytes(), admission.margins.ram, rd::kMaxRowsSafetyBytes});
-            const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier};
+            const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4};
             opt.max_rows = rd::admit_auto_rows(eff, admission, plan, prefill_load.margin, [&](std::uint32_t fits) {
                 const sv::PrefillRowVote local{fits, admission.snapshot.mem_available};
                 auto peer = local;
@@ -1497,7 +1517,9 @@ int main(int argc, char** argv) {
         const bool g2_on = mtp_on && serve_g2 && eng.verify_multi_supported();
         if (mtp_on && serve_g2 && !g2_on)
             std::printf("rank %u: batched self-speculation off (the attention seam verifies one slot per call)\n", opt.rank);
-        hello.g2 = g2_on ? (1U | (batch_mtp_catchup ? 2U : 0U) | (sparse_g2 ? 4U : 0U)) : 0U;
+        // Bit 3 identifies the packed MTP result frame. Older peers
+        // advertising batched catch-up alone must fail the startup hello.
+        hello.g2 = g2_on ? (1U | (batch_mtp_catchup ? (2U | 8U) : 0U) | (sparse_g2 ? 4U : 0U)) : 0U;
         if (g2_on && (sparse_g2 || batch_mtp_catchup))
             std::printf("glm g2: sparse=%u batched-catch-up=%u\n", sparse_g2 ? 1U : 0U, batch_mtp_catchup ? 1U : 0U);
         if (!vision_file.empty()) {
@@ -1517,6 +1539,7 @@ int main(int argc, char** argv) {
         ops.spec.assign(opt.slots, {});
         ops.hp_row.assign(opt.slots, 0);
         ops.world = opt.world;
+        ops.digest_mtp_loaded = opt.mtp;
         ops.idle_communicator = comm.get();
         const bool turbo_candidate = turbo_prefill_device && rd::measured_prefill_layout(eng.prefill_pipeline()) &&
             !deployment.plan && !serial && rtx_prefill.empty() && import_listen.empty();
@@ -1659,7 +1682,7 @@ int main(int argc, char** argv) {
             cc.mtp = g2_on;  // drafts need the multi-slot verify (Engine::verify_multi)
             cc.kmax = g2_on ? eff.kmax : 0U;
             cc.sparse_drafts = sparse_g2;
-            cc.batch_catchup = batch_mtp_catchup;
+            cc.batch_mtp = batch_mtp_catchup;
             cc.prefill_chunk = prefill_chunk;
             auto local = gs::make_glm_cohort(ops, cc);
             (void)ch.hello(hello, false, &ops.turbo_prefill_pair);
@@ -1670,11 +1693,13 @@ int main(int argc, char** argv) {
             replica.collective_reads = true;  // propose runs drafter forwards on both ranks
             const bool gpu_direct = comm && comm->device_exchange();
             if (gpu_direct) replica.on_keepalive = [&ops] { ops.quiesce_idle(); };
-            std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d\n", opt.rank, cc.slots,
-                        cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0);
+            std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s\n",
+                        opt.rank, cc.slots, cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0,
+                        g2_on && cc.batch_mtp ? "on" : "off");
             if (opt.rank != 0) {
                 if (!comm) throw std::logic_error("--cohort: rank 1 without a link");
                 const auto rounds = sv::follow_cohort(*local, comm->transport(), replica);
+                ops.report_packed_mtp();
                 std::printf("rank %u: STOPPED after %llu cohort messages\n", opt.rank, static_cast<unsigned long long>(rounds));
                 return 0;
             }
@@ -1697,8 +1722,7 @@ int main(int argc, char** argv) {
                 };
             }
             auto scheduling = gs::glm_cohort_scheduling(cc);
-            // Grouped prompt admission (one pass for short prompts ready together): GLM family default off until its
-            // pair receipts decide it; STRIX_SERVE_PREFILL_GROUP=auto turns it on (members / rows: the shared knobs).
+            // The shared policy groups short prompts whenever the loaded bootstrap offers the same bits as solo.
             scheduling.prompt_group = sv::PrefillGroupPolicy::from_env(
                 [](const char* k) -> std::string {
                     const char* v = strix::envcfg::text(k);
@@ -1765,6 +1789,7 @@ int main(int argc, char** argv) {
             if (pair) pair->close();
             http.stop();
             http_thread.join();
+            ops.report_packed_mtp();
             std::printf("rank 0: STOPPED (cohort route)\n");
             return 0;
         }
@@ -1843,7 +1868,9 @@ int main(int argc, char** argv) {
         lc.quiesce_idle_transport = comm && comm->device_exchange();
         struct RtxState { std::mutex m; std::set<std::uint32_t> ids; std::string last_reply; };
         auto rtx_state = std::make_shared<RtxState>();  // failed RTX requests; the producer's last receipt (gate)
-        lc.state_digest = import_gate_on;
+        // --selftest-prefix on the pair also digests every request's state after its prefill: warm (restored) vs
+        // cleared-cache, per rank (Lead::digest_state splits the words per rank, so one node has no digest check).
+        lc.state_digest = import_gate_on || (selftest_prefix && opt.world == 2);
         if (!rtx_prefill.empty()) {
             if (import_listen.empty() || import_peer.empty())
                 throw std::invalid_argument("--rtx-prefill needs --import-listen (this rank) and --import-peer (rank 1's endpoint)");
@@ -2017,7 +2044,8 @@ int main(int argc, char** argv) {
                                 std::size_t total = 0;
                                 for (std::size_t i = 2; i + 1 < arm[1].d0.size(); i += 4)
                                     total += static_cast<std::size_t>(arm[1].d0[i]) | (static_cast<std::size_t>(arm[1].d0[i + 1]) << 32);
-                                auto c = state_components(total, opt.world, arm[1].frontier);
+                                const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{0} : std::nullopt;
+                                auto c = gs::state_digest_components(total, opt.world, arm[1].frontier, shard, opt.mtp);
                                 if (c.empty()) c.push_back({"all", total, false});
                                 return c;
                             }();
@@ -2102,9 +2130,27 @@ int main(int argc, char** argv) {
                         // --selftest-prefix-long L: multi-chunk first turns (L tokens each) so the timing lines measure a real restore.
                         const auto prefix_prompts =
                             selftest_prefix_long > 0 ? selftest_long_prompts(*tokenizer, std::min(selftest, opt.slots), selftest_prefix_long) : prompts;
+                        // Per request: both ranks' component digests (Ops::state_digest), MTP layer marked from the
+                        // rank-0 layout. Both ranks have the same component order, even with DSA sharding.
+                        const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{0} : std::nullopt;
+                        const auto take = [&lead, world = opt.world, shard, mtp_loaded = opt.mtp] {
+                            std::vector<gs::SelftestDigest> d;
+                            for (auto& g : lead.take_digests()) {
+                                std::size_t total = 0;
+                                for (std::size_t w = 2; w + 1 < g.rank0.size(); w += 4)
+                                    total += static_cast<std::size_t>(g.rank0[w] | (std::uint64_t{g.rank0[w + 1]} << 32));
+                                std::vector<bool> mtp;
+                                for (const auto& c : gs::state_digest_components(total, world, g.frontier, shard, mtp_loaded))
+                                    mtp.push_back(c.mtp);
+                                if (mtp.size() != g.rank0.size() / 4) mtp.clear();
+                                d.push_back({g.key, g.frontier, std::move(g.rank0), std::move(g.rank1), std::move(mtp)});
+                            }
+                            return d;
+                        };
                         result.exact = gs::run_prefix_selftest(queue, prefix_prompts, selftest_tokens, gs::default_stop_ids(), tokenizer->encode("\nPlease continue briefly.", false),
                             [&lead] { lead.clear_prefix_cache(); }, [&lead] { return lead.stats().prefix_hits; },
-                            [](const std::string& line) { std::printf("%s\n", line.c_str()); }, lc.prefix_reply_store && !lc.mtp);
+                            [](const std::string& line) { std::printf("%s\n", line.c_str()); }, lc.prefix_reply_store && !lc.mtp,
+                            lc.state_digest ? std::function<std::vector<gs::SelftestDigest>()>(take) : nullptr);
                     } else result = gs::run_selftest(queue, prompts, selftest_tokens, gs::default_stop_ids(), serial ? 1U : opt.slots,
                                               [](const std::string& line) { std::printf("%s\n", line.c_str()); }, hooks);
                 } catch (const std::exception& e) {

@@ -34,7 +34,17 @@ struct PairPayload {
 struct CheckpointReadPolicy {
     bool table_mxfp4 = false;
     bool drafter = false;
+
+    [[nodiscard]] bool has_consumer(const Tensor& tensor) const noexcept {
+        return tensor.module != Module::unclassified && (!tensor.drafter || drafter);
+    }
 };
+
+inline constexpr unsigned kTpDrafterRank = 0U;
+
+[[nodiscard]] constexpr CheckpointReadPolicy tp_checkpoint_read_policy(unsigned rank, bool speculate) noexcept {
+    return {.drafter = speculate && rank == kTpDrafterRank};
+}
 
 class CheckpointWeights {
 public:

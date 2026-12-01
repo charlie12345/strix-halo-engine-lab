@@ -3,10 +3,11 @@
 // of 1, 3, 16 and 20 lanes (two launches) at mixed positions (one split .. 16 splits, full cache and sliding ring).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
-#include "attn_core/prepared_bf16_attention.hpp"
+#include "attn_core/prepared_bf16_cohort.hpp"
 
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -220,9 +221,172 @@ int shared_linear_cache_bounds() {
     return bad;
 }
 
+
+int shared_tiles(unsigned first, unsigned rows, unsigned window, unsigned page_rows, std::mt19937& rng,
+                 bool benchmark = false) {
+    namespace kv_pages = strix::attn::kv_pages;
+    const bool wrapped = window != 0U;
+    const unsigned end = first + rows, slots = wrapped ? kRing : end;
+    const unsigned lo = strix::attn_core::mask::window_lo(first, window);
+    const unsigned first_page = lo / page_rows;
+    const unsigned pages = (end - 1U) / page_rows - first_page + 1U;
+    std::vector<std::uint32_t> directory(pages);
+    for (unsigned i = 0; i < pages; ++i) directory[i] = pages - i;
+    strix::lowprec::KvQRowSelection selection{};
+    selection.pages = directory.data();
+    selection.page_rows = page_rows;
+    selection.page_count = pages;
+    selection.first_page = first_page;
+    selection.physical_rows = std::size_t(pages + 1U) * page_rows;
+
+    std::vector<void*> buffers;
+    const auto put = [&]<typename T>(const std::vector<T>& host) {
+        auto* ptr = upload(host);
+        buffers.push_back(ptr);
+        return ptr;
+    };
+    std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+    const auto input = [&](std::size_t size) {
+        std::vector<float> host(size);
+        for (auto& value : host) value = u(rng);
+        return put(host);
+    };
+    const std::size_t out_size = std::size_t(rows) * kHeads * kDim;
+    const auto* q = input(out_size);
+    const auto* k = input(std::size_t(rows) * kWidth);
+    const auto* v = input(std::size_t(rows) * kWidth);
+    const auto* bias = input(std::size_t(rows) * kHeads * kExtent);
+    const auto* sinks = input(std::size_t(rows) * kHeads);
+    const auto* zero = put(std::vector<std::uint16_t>(kDim, 0U));
+    auto* flags = put(std::vector<unsigned>(3U, 0U));
+    auto* out_ref = put(std::vector<float>(out_size));
+    auto* out_shared = put(std::vector<float>(out_size));
+    auto* out_paged = put(std::vector<float>(out_size));
+    const auto ws_size = dense::key_split_workspace_floats(rows, kHeads, kDim);
+    const auto ws = std::span<float>(put(std::vector<float>(ws_size)), ws_size);
+
+    std::array<std::uint16_t*, 2> serial{}, cohort{}, slab{};
+    std::array<std::vector<std::uint16_t>, 2> slab_image;
+    for (unsigned plane = 0; plane < 2U; ++plane) {
+        std::vector<std::uint16_t> cache(std::size_t(slots) * kWidth);
+        for (auto& x : cache) x = to_bf16(u(rng));
+        serial[plane] = put(cache);
+        cohort[plane] = put(cache);
+        auto& paged = slab_image[plane];
+        paged.resize(selection.physical_rows * kWidth, to_bf16(-3.0F));
+        for (unsigned p = lo; p < end; ++p) {
+            const auto physical_page = directory[p / page_rows - first_page];
+            const auto physical_row = std::size_t(physical_page) * page_rows + p % page_rows;
+            const auto slot = wrapped ? p % slots : p;
+            for (unsigned head = 0; head < kKvHeads; ++head) {
+                const auto src = std::size_t(slot) * kWidth + head * kDim;
+                const auto dst = (head * selection.physical_rows + physical_row) * kDim;
+                std::memcpy(paged.data() + dst, cache.data() + src, kDim * sizeof(std::uint16_t));
+            }
+        }
+        slab[plane] = put(paged);
+    }
+    auto device_selection = selection;
+    device_selection.pages = put(directory);
+
+    const dense::PreparedBf16Cache serial_cache{serial[0], serial[1], zero, slots, wrapped};
+    const dense::PreparedBf16Cache cohort_cache{cohort[0], cohort[1], zero, slots, wrapped};
+    const dense::PreparedBf16Cache page_cache{slab[0], slab[1], zero, end, false};
+    const strix::attn_core::PreparedGqaAttentionRows image{q, k, v, bias, sinks, out_shared, first, rows};
+    auto page_image = image;
+    page_image.output = out_paged;
+    const auto run_serial = [&](const dense::PreparedBf16Cache& cache) {
+        for (unsigned row = 0; row < rows; ++row) {
+            const auto offset = std::size_t(row) * kHeads * kDim;
+            const strix::attn_core::PreparedGqaAttentionRows single{
+                q + offset, k + std::size_t(row) * kWidth, v + std::size_t(row) * kWidth,
+                bias + std::size_t(row) * kHeads * kExtent, sinks + std::size_t(row) * kHeads, out_ref + offset,
+                first + row, 1U};
+            HIP_OK((dense::append_prepared_bf16<Policy, true>(kKvHeads, window, kExtent, single, cache,
+                     flags, nullptr, ws, dense::lane_key_splits(first + row, window))));
+        }
+    };
+    const auto run_shared = [&](const dense::PreparedBf16Cache& cache) {
+        HIP_OK((dense::append_prepared_bf16_cohort<Policy, true>(kKvHeads, window, kExtent, image, cache,
+                                                                flags + 1, nullptr, ws)));
+    };
+    run_serial(serial_cache);
+    run_shared(cohort_cache);
+    HIP_OK((dense::append_prepared_bf16_cohort<Policy, true, true>(kKvHeads, window, kExtent, page_image, page_cache,
+               flags + 2, nullptr, ws, {slab[0], slab[1], device_selection})));
+
+    const auto expected = download(out_ref, out_size);
+    const auto actual = download(out_shared, out_size);
+    const auto actual_pages = download(out_paged, out_size);
+    const auto result_flags = download(flags, 3U);
+    const std::size_t bytes = out_size * sizeof(float);
+    bool same = std::memcmp(expected.data(), actual.data(), bytes) == 0 &&
+                std::memcmp(expected.data(), actual_pages.data(), bytes) == 0 &&
+                result_flags == std::vector<unsigned>(3U, 0U);
+    for (unsigned plane = 0; plane < 2U; ++plane) {
+        const auto expected_cache = download(serial[plane], std::size_t(slots) * kWidth);
+        same &= expected_cache == download(cohort[plane], expected_cache.size());
+        auto& expected_slab = slab_image[plane];
+        for (unsigned pos = first; pos < end; ++pos)
+            for (unsigned head = 0; head < kKvHeads; ++head) {
+                const auto slot = wrapped ? pos % slots : pos;
+                const auto src = std::size_t(slot) * kWidth + head * kDim;
+                const auto dst = kv_pages::bf16_offset(selection, pos, head, kDim);
+                std::memcpy(expected_slab.data() + dst, expected_cache.data() + src, kDim * sizeof(std::uint16_t));
+            }
+        same &= expected_slab == download(slab[plane], expected_slab.size());
+    }
+    std::printf("shared_kv rows=%u first=%u window=%u page=%u %s\n",
+                rows, first, window, page_rows, same ? "BIT-IDENTICAL" : "DIFFER");
+    if (same && benchmark) {
+        hipEvent_t start{}, stop{};
+        HIP_OK(hipEventCreate(&start));
+        HIP_OK(hipEventCreate(&stop));
+        constexpr unsigned runs = 32U;
+        const auto sample = [&](const auto& run) {
+            HIP_OK(hipEventRecord(start, nullptr));
+            for (unsigned i = 0; i < runs; ++i) run();
+            HIP_OK(hipEventRecord(stop, nullptr));
+            HIP_OK(hipEventSynchronize(stop));
+            float ms = 0.0F;
+            HIP_OK(hipEventElapsedTime(&ms, start, stop));
+            return 1000.0F * ms / static_cast<float>(runs);
+        };
+        const auto measure = [&](unsigned lanes, const auto& arm_a, const auto& arm_b) {
+            const float a0 = sample(arm_a);
+            const float b0 = sample(arm_b);
+            const float b1 = sample(arm_b);
+            const float a1 = sample(arm_a);
+            std::printf("shared_kv_perf lanes=%u rows=%u first=%u window=%u repeat=%u A0_us=%.3f B0_us=%.3f "
+                        "B1_us=%.3f A1_us=%.3f\n", lanes, rows, first, window, runs,
+                        static_cast<double>(a0), static_cast<double>(b0), static_cast<double>(b1), static_cast<double>(a1));
+        };
+        measure(1U, [&] { run_serial(serial_cache); }, [&] { run_shared(cohort_cache); });
+        constexpr unsigned lanes = 8U;
+        std::array<dense::PreparedBf16Cache, lanes> baseline{}, shared{};
+        const auto keys = download(serial[0], std::size_t(slots) * kWidth);
+        const auto values = download(serial[1], std::size_t(slots) * kWidth);
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+            baseline[lane] = {put(keys), put(values), zero, slots, wrapped};
+            shared[lane] = {put(keys), put(values), zero, slots, wrapped};
+        }
+        const auto cohort_a = [&] { for (const auto& cache : baseline) run_serial(cache); };
+        const auto cohort_b = [&] { for (const auto& cache : shared) run_shared(cache); };
+        cohort_a();
+        cohort_b();
+        measure(lanes, cohort_a, cohort_b);
+        HIP_OK(hipEventDestroy(start));
+        HIP_OK(hipEventDestroy(stop));
+    }
+    for (void* ptr : buffers) HIP_OK(hipFree(ptr));
+    return same ? 0 : 1;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool benchmark = argc == 2 && std::strcmp(argv[1], "--bench-shared-kv") == 0;
+    if (argc != 1 && !benchmark) return 2;
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
         std::printf("SKIP: no HIP device\n");
@@ -243,6 +407,13 @@ int main() {
     for (unsigned l = 0; l < 6U; ++l) ring.push_back({100U + 700U * l, 1024U});
     bad += run_cohort(ring, 1024U, rng);
     bad += shared_linear_cache_bounds();
+    bad += shared_tiles(15U, 1U, 0U, 16U, rng);
+    bad += shared_tiles(126U, 5U, 0U, 16U, rng);
+    bad += shared_tiles(2059U, 8U, 0U, 64U, rng);
+    bad += shared_tiles(1037U, 8U, 1024U, 16U, rng);
+
+    bad += shared_tiles(2493U, 5U, 0U, 64U, rng, benchmark);
+    bad += shared_tiles(2510U, 5U, 1024U, 64U, rng, benchmark);
     std::printf("prepared_bf16_lanes: %s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;
 }

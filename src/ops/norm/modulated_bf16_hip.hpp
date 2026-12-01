@@ -65,7 +65,7 @@ static __global__ void __launch_bounds__(256) rmsnorm_mod_kernel(const std::uint
     if (r >= rows) return;
     const unsigned t = threadIdx.x & 31U;
     const std::uint16_t* xr = x + static_cast<std::size_t>(r) * n;
-    const float ss = wave_ref_sumsq(n, [&](std::uint32_t e) { return numeric::bf16_bits::bf16_to_float(xr[e]); });
+    const float ss = cascade_wave_sumsq(n, [&](std::uint32_t e) { return numeric::bf16_bits::bf16_to_float(xr[e]); });
     const float inv = rms_inv(ss, n, eps);
     std::uint16_t* hr = h + static_cast<std::size_t>(r) * n;
     const std::size_t mo = s1 ? static_cast<std::size_t>(mod_row[r]) * n : 0;

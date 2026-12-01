@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/device/launch_geometry.hpp"
+#include "strix/moe/expert_union.hpp"
 
 #include "core/gemv_rows.hpp"
 #include "moe_core/device_grouped_plan.hpp"
@@ -10,9 +11,7 @@
 #include "moe_core/r1_tail.hpp"
 
 #include "moe_core/microscaled_r1_geometry.hpp"
-#if defined(__HIPCC__) || defined(__CUDACC__)
 #include "strix/env_flags.hpp"
-#endif
 #include "strix/exec/descriptor.hpp"
 #include "strix/r1_rows_tiles.hpp"
 
@@ -48,6 +47,7 @@
 namespace strix::moe_core::microscaled_r1 {
 
 namespace packed = strix::weight::microscaled;
+namespace verify_union = strix::moe::expert_union;
 
 // Entry schedule of an R1 kernel (a trait of the one R1 family, not a second kernel).
 // EntryComplete: launched after its predecessor completed; the kernel has no griddepcontrol (incumbent instructions).
@@ -242,6 +242,29 @@ constexpr unsigned cuda_union_stage_bytes(unsigned width, unsigned outputs) {
     return bytes <= kCudaUnionStageMaxBytes ? static_cast<unsigned>(bytes) : 0U;
 }
 
+// Wider verify windows take fewer output columns per wave. CUDA uses the same four-input passes
+// as the cohort union with packed weights staged across passes. HIP keeps all eight inputs in one pass.
+template <unsigned Rows>
+inline constexpr Geometry kVerifyUnionGeometry =
+#if defined(__HIPCC__)
+    Rows <= 4U ? kHipGeometry : Geometry{1U, 2U};
+#else
+    Rows <= 2U ? kCudaGeometry : (Rows <= 4U ? Geometry{2U, 2U} : Geometry{1U, 2U});
+#endif
+
+template <unsigned Rows>
+inline constexpr unsigned kVerifyUnionInputs =
+#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+    kUnionInputs<Rows>;
+#else
+    Rows;
+#endif
+
+inline bool verify_union_selected() {
+    static const bool on = strix::envcfg::flag("STRIX_MOE_R1_VERIFY_UNION", false, strix::EnvFlagMatch::exact);
+    return on;
+}
+
 // Launch-grid limits are backend data. The shared geometry is computed in 64 bits; every launch checks the grid(s) it
 // submits against the limits of the backend that submits them before anything is enqueued (a call no form can
 // represent is refused with an invalid-value status).
@@ -328,6 +351,23 @@ inline bool fits_union(const Args& a, unsigned rows, const GridLimits& limits, G
            (grids == Grids::gate ||
             grid_launchable(down_blocks(a.hidden, geometry.down_columns), 1U, kBlockThreads, limits));
 }
+template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>
+inline bool fits_verify_union(const Args& a, unsigned rows, const GridLimits& limits) {
+    static_assert(Inputs <= verify_union::max_rows && TopK <= verify_union::max_top_k);
+    constexpr auto geometry = kVerifyUnionGeometry<Inputs>;
+#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+    if constexpr (Inputs > kVerifyUnionInputs<Inputs>) {
+        if (cuda_union_stage_bytes<Format>(a.hidden, 2U * geometry.gate_columns) == 0U ||
+            cuda_union_stage_bytes<Format>(a.intermediate, geometry.down_columns) == 0U)
+            return false;
+    }
+#endif
+    return rows >= 2U && rows <= Inputs && fits_rows<Format, TopK>(a, rows, limits) &&
+           grid_launchable(gate_blocks(a.intermediate, geometry.gate_columns), rows * TopK,
+                           kBlockThreads, limits) &&
+           grid_launchable(down_blocks(a.hidden, geometry.down_columns), 1U, kBlockThreads, limits);
+}
+
 // HIP gate_up input staging. Every wave of a gate_up CTA reads the same input row and rounds each value to BF16 before
 // its FMAs; the CTA instead rounds the row once into LDS (the same input_bf16 values, as FP32) and the waves read them
 // there. Layout: value v sits at v + kStagedInputPad * (v / chunk), chunk = one lane's code chunk (32 NVFP4 / 16 MXFP8
@@ -345,6 +385,7 @@ STRIX_R1_HD constexpr unsigned staged_input_slot(unsigned value, unsigned chunk)
 }
 template <packed::MatrixFormat Format>
 STRIX_R1_HD constexpr unsigned staged_input_bytes(unsigned hidden) {
+    if constexpr (Format == packed::MatrixFormat::sp3) return 0U;
     constexpr unsigned chunk = staged_input_chunk(Format);
     if (hidden == 0U || hidden % chunk != 0U || hidden > kStagedInputMaxBytes / sizeof(float)) return 0U;
     const unsigned bytes = staged_input_slot(hidden, chunk) * static_cast<unsigned>(sizeof(float));
@@ -362,6 +403,7 @@ STRIX_R1_HD constexpr unsigned union_stage_slot(unsigned value, unsigned chunk) 
 }
 template <packed::MatrixFormat Format, unsigned Inputs>
 STRIX_R1_HD constexpr unsigned union_stage_bytes(unsigned hidden) {
+    if constexpr (Format == packed::MatrixFormat::sp3) return 0U;
     constexpr unsigned chunk = staged_input_chunk(Format);
     if (hidden == 0U || hidden % chunk != 0U || hidden > kUnionStageMaxBytes) return 0U;
     const unsigned bytes = Inputs * union_stage_slot(hidden, chunk) * static_cast<unsigned>(sizeof(std::uint16_t));
@@ -976,12 +1018,60 @@ __device__ __forceinline__ const float* stage_input(const packed::PackedMatrix& 
 }
 #endif
 
+#if defined(__HIPCC__)
+// The SP3 operand decodes one K16 per lane and shares the BF16 pairs across the
+// input rows of an expert union. The route, activation and combine are the same
+// instantiations as for the other packed operands.
+template <unsigned Columns, unsigned Inputs, unsigned Outputs, class Input>
+__device__ __forceinline__ void dot_sp3(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
+                                        unsigned live, const Input* const (&input)[Inputs], unsigned count,
+                                        unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
+    using Operand = packed::PackedOperand<packed::MatrixFormat::sp3>;
+    const Operand weights{matrix};
+    const auto table = weights.table();
+    const std::uint8_t* rows[Outputs];
+#pragma unroll
+    for (unsigned i = 0; i < Outputs; ++i) {
+        rows[i] = weights.row_address(slot_row(col, i, Columns, stride, live));
+#pragma unroll
+        for (unsigned n = 0; n < Inputs; ++n) out[n][i] = 0.0F;
+    }
+    gemv::lane_chunks<Operand::kTileColumns>(width, lane, [&](unsigned k) {
+#pragma unroll
+        for (unsigned i = 0; i < Outputs; ++i) {
+            std::uint32_t pairs[8];
+            Operand::decode_bf16(Operand::load_chunk<true>(rows[i], k), table, pairs);
+#pragma unroll
+            for (unsigned n = 0; n < Inputs; ++n) {
+                if (n >= count) break;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const auto a = input_bf16(input[n][k + 2U * j]);
+                    const auto b = input_bf16(input[n][k + 2U * j + 1U]);
+                    out[n][i] = __fmaf_rn(widen(static_cast<std::uint16_t>(pairs[j])), a, out[n][i]);
+                    out[n][i] = __fmaf_rn(widen(static_cast<std::uint16_t>(pairs[j] >> 16U)), b, out[n][i]);
+                }
+            }
+        }
+    });
+#pragma unroll
+    for (unsigned n = 0; n < Inputs; ++n) {
+        if (n >= count) break;
+#pragma unroll
+        for (unsigned i = 0; i < Outputs; ++i) out[n][i] = gemv::butterfly_sum(out[n][i]);
+    }
+}
+#endif
+
 // Each lane accumulates its own K chunks in order, then the wave reduces
 // each output separately. CUDA and unaligned operands keep pair-sized chunks.
 // `staged` (HIP gate_up, stage_input) replaces the global input reads of the streamed body by the CTA's staged row;
 // TailAhead: stream_rows comment.
 template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input,
           class TailInput = std::nullptr_t>
+#if defined(__HIPCC__)
+    requires (Format != packed::MatrixFormat::sp3)
+#endif
 __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                               unsigned live, const Input* input, unsigned width, unsigned lane,
                                               float (&out)[Outputs], [[maybe_unused]] const float* staged,
@@ -1028,6 +1118,20 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
 #endif
 }
 
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input>
+    requires (Format == packed::MatrixFormat::sp3)
+__device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
+                                              unsigned live, const Input* input, unsigned width, unsigned lane,
+                                              float (&out)[Outputs], const float*) {
+    const Input* const inputs[]{input};
+    float sums[1][Outputs];
+    dot_sp3<Columns>(matrix, col, stride, live, inputs, 1U, width, lane, sums);
+#pragma unroll
+    for (unsigned i = 0; i < Outputs; ++i) out[i] = sums[0][i];
+}
+#endif
+
 template <packed::MatrixFormat Format, unsigned Columns, unsigned Outputs, class Input>
 __device__ __forceinline__ void dot_rows(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                          unsigned live, const Input* input, unsigned width, unsigned lane,
@@ -1042,23 +1146,26 @@ template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsign
 __device__ __forceinline__ void dot_inputs_streamed(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                                     unsigned live, const View (&inputs)[Inputs], unsigned count,
                                                     unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
-    using Operand = packed::PackedOperand<Format>;
-    const Operand weights{matrix};
-    const WaveRows<Operand, Columns> row_of{weights, col, stride, live};
-    typename Operand::Tile16Address rows[Outputs];
+    // SP3 consumes the original input rows in dot_sp3; its launch reserves no staged inputs.
+    if constexpr (Format != packed::MatrixFormat::sp3) {
+        using Operand = packed::PackedOperand<Format>;
+        const Operand weights{matrix};
+        const WaveRows<Operand, Columns> row_of{weights, col, stride, live};
+        typename Operand::Tile16Address rows[Outputs];
 #pragma unroll
-    for (unsigned i = 0; i < Outputs; ++i) rows[i] = row_of(i);
+        for (unsigned i = 0; i < Outputs; ++i) rows[i] = row_of(i);
 #pragma unroll
-    for (unsigned n = 0; n < Inputs; ++n) {
+        for (unsigned n = 0; n < Inputs; ++n) {
 #pragma unroll
-        for (unsigned i = 0; i < Outputs; ++i) out[n][i] = 0.0F;
-    }
-    stream_inputs(weights, row_of, rows, inputs, count, width, lane, out);
+            for (unsigned i = 0; i < Outputs; ++i) out[n][i] = 0.0F;
+        }
+        stream_inputs(weights, row_of, rows, inputs, count, width, lane, out);
 #pragma unroll
-    for (unsigned n = 0; n < Inputs; ++n) {
-        if (n >= count) break;
+        for (unsigned n = 0; n < Inputs; ++n) {
+            if (n >= count) break;
 #pragma unroll
-        for (unsigned i = 0; i < Outputs; ++i) out[n][i] = gemv::butterfly_sum(out[n][i]);
+            for (unsigned i = 0; i < Outputs; ++i) out[n][i] = gemv::butterfly_sum(out[n][i]);
+        }
     }
 }
 
@@ -1075,6 +1182,9 @@ __device__ __forceinline__ bool streams_weights(const packed::PackedMatrix& matr
 // CUDA packed body and the HIP streamed body (stream_inputs) read and decode each weight word once for all inputs (the
 // expert union); the other bodies run dot_rows per input (same bits, no read sharing).
 template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsigned Outputs, class Input>
+#if defined(__HIPCC__)
+    requires (Format != packed::MatrixFormat::sp3)
+#endif
 __device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                            unsigned live, const Input* const (&inputs)[Inputs], unsigned count,
                                            unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
@@ -1097,6 +1207,16 @@ __device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, u
     }
 #endif
 }
+
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsigned Outputs, class Input>
+    requires (Format == packed::MatrixFormat::sp3)
+__device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
+                                          unsigned live, const Input* const (&inputs)[Inputs], unsigned count,
+                                          unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
+    dot_sp3<Columns>(matrix, col, stride, live, inputs, count, width, lane, out);
+}
+#endif
 
 // Inline route of the CTA's own row (wave 0) into shared ids / weights / status (r1_route.hpp).
 template <class Policy, class Math, class Traits>
@@ -1387,6 +1507,55 @@ __device__ __forceinline__ unsigned wave_ballot(bool predicate) {
 #endif
 }
 
+// Materialize the small-window schedule once after routing. A wave ballots the first occurrence of each expert;
+// the earlier ballots give that occurrence's compact index. Failed rows contribute no assignments.
+template <unsigned TopK>
+__global__ __launch_bounds__(verify_union::max_assignments)
+void build_verify_union(Args args, unsigned rows, verify_union::Plan* out) {
+    constexpr unsigned assignments = verify_union::max_rows * TopK;
+    constexpr unsigned words = (assignments + kWarp - 1U) / kWarp;
+    __shared__ unsigned ids[assignments], firsts[words];
+    const unsigned a = threadIdx.x;
+    const unsigned n = rows * TopK;
+    const unsigned lane = a % kWarp, word = a / kWarp;
+    const unsigned expert = a < n && (!args.failure || args.failure[a / TopK] == 0U)
+                                ? args.ids[a] : args.experts;
+    if (a < assignments) ids[a] = expert;
+    __syncthreads();
+    bool first = expert < args.experts;
+    bool repeated_slot = false;
+    if (first) {
+        const unsigned row_start = a - a % TopK;
+        for (unsigned i = 0; i < a; ++i) {
+            if (ids[i] == expert) {
+                first = false;
+                repeated_slot |= i >= row_start;
+            }
+        }
+    }
+    // A checked router never repeats an id within a row. Keep any replayed duplicate as a
+    // separate assignment so it still receives the same projection and stable combine rank.
+    first |= repeated_slot;
+    const unsigned ballot = wave_ballot(first);
+    if (lane == 0U && word < words) firsts[word] = ballot;
+    __syncthreads();
+    if (first) {
+        unsigned rank = static_cast<unsigned>(__popc(ballot & ((1U << lane) - 1U)));
+        for (unsigned i = 0; i < word; ++i) rank += static_cast<unsigned>(__popc(firsts[i]));
+        auto entry = verify_union::collect_entry(ids, expert, rows, TopK);
+        if (repeated_slot) {
+            for (auto& slot : entry.slot) slot = verify_union::no_slot;
+            entry.slot[a / TopK] = static_cast<std::uint8_t>(a % TopK);
+        }
+        out->entries[rank] = entry;
+    }
+    if (a == 0U) {
+        unsigned count = 0U;
+        for (unsigned i = 0; i < words; ++i) count += static_cast<unsigned>(__popc(firsts[i]));
+        out->header = {count, rows, TopK, 0U};
+    }
+}
+
 // Shared plan: the route of every row, the live rows (valid step row, zero status) and the presence mask of the
 // distinct experts. Group g of the union is the g-th distinct expert in ascending id (r1_route::expert_union).
 template <unsigned TopK, unsigned MaxRows>
@@ -1504,51 +1673,10 @@ __device__ __forceinline__ unsigned union_take(unsigned (&mask)[Words], unsigned
     return count;
 }
 
-// gate_up over the expert union of `rows` <= MaxRows routed rows: blockIdx.y = union group g (the g-th distinct expert
-// of the live assignments, ascending id); CTAs past the union exit. Each warp streams its columns of that expert once
-// for all assignments that selected it and stores each assignment's activation row exactly as gate_up does (same dot
-// per input, same rounding), so every activation equals the rows launch. Route: an Inline source; waves w < rows route
-// row w (MaxRows <= kWarps) and CTA (0, 0) publishes every row's route. step (may be null): rows invalid in the step block
-// take no part (their activations are not written).
-template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows,
-          unsigned GateColumns = kUnionGeometry<MaxRows>.gate_columns, class Entry = EntryComplete, class... Route>
-__global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned rows, const exec::StepBlock* step,
-                                                           Route... route) {
-    static_assert(sizeof...(Route) <= 1U && (sizeof...(Route) == 0U || MaxRows <= kWarps));
-    using Plan = UnionPlan<TopK, MaxRows>;
-    enter<Entry>();
-    __shared__ Plan plan;
-    union_clear(plan, args.experts);
-    if constexpr (sizeof...(Route) == 1U) {
-        (route_union(route, plan.ids, plan.weights, plan.status, rows), ...);
-    } else {
-        union_load(plan, args, rows);
-    }
-    __syncthreads();
-    if constexpr (sizeof...(Route) == 1U) {
-        if (blockIdx.x == 0U && blockIdx.y == 0U) {
-            for (unsigned row = 0; row < rows; ++row) (publish_row<TopK>(route, plan.ids, plan.weights, plan.status, row), ...);
-        }
-    }
-    union_live(plan, rows, step);
-    __syncthreads();
-    union_mark(plan, rows, args.experts);
-    __syncthreads();
-    for (unsigned a = threadIdx.x; a < rows * TopK; a += kThreads) {
-        if (union_member(plan, a, args.experts) && union_rank(plan, plan.ids[a]) == blockIdx.y) {
-            atomicOr(&plan.group[a / 32U], 1U << (a % 32U));
-#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
-            atomicExch(&plan.expert, plan.ids[a]);
-#else
-            plan.expert = plan.ids[a];
-#endif
-        }
-    }
-    __syncthreads();
-    const unsigned expert = plan.expert;
+template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, unsigned kInputs, bool CanStageCuda = true,
+          unsigned Words>
+__device__ __forceinline__ void gate_up_union_expert(Args args, unsigned expert, unsigned (&mask)[Words]) {
     const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, GateColumns);
-    if (expert >= args.experts) return;
-    constexpr unsigned kInputs = kUnionInputs<MaxRows>;
 #if defined(__HIPCC__)
     // Staged passes (union_stage_bytes; the launcher sized the dynamic LDS with the same rule): every wave of the CTA
     // stages, so a wave past the columns stays for the barriers and skips its dot.
@@ -1562,13 +1690,10 @@ __global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned ro
     if (!staged && !active) return;
     const unsigned lane = threadIdx.x % kWarp;
     const unsigned live = active ? args.intermediate - col : 0U;
-    unsigned mask[Plan::kAssignmentWords];
-#pragma unroll
-    for (unsigned w = 0; w < Plan::kAssignmentWords; ++w) mask[w] = plan.group[w];
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     extern __shared__ unsigned packed_tiles[];
     constexpr unsigned kOutputs = 2U * GateColumns;
-    const cuda_body::UnionWeightTile<Format, GateColumns, kOutputs> tile{
+    const cuda_body::UnionWeightTile<Format, GateColumns, kOutputs, CanStageCuda> tile{
         args.matrices[expert].gate_up, col, args.intermediate, live, args.hidden, lane,
         union_assignment_count(mask) > kInputs, packed_tiles,
         static_cast<unsigned>(cuda_union_warp_words<Format>(args.hidden, kOutputs))};
@@ -1644,6 +1769,133 @@ __global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned ro
     }
 }
 
+// ROCm 7.2.4 (the CI image) cannot fully unroll some constant-trip loops of the union kernels after inlining and
+// reports -Wpass-failed; the loops then stay rolled (same results). The gfx1151 nodes' compiler unrolls them.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpass-failed"
+#endif
+// gate_up over the expert union of `rows` <= MaxRows routed rows: blockIdx.y = union group g (the g-th distinct expert
+// of the live assignments, ascending id); CTAs past the union exit. Each warp streams its columns of that expert once
+// for all assignments that selected it and stores each assignment's activation row exactly as gate_up does (same dot
+// per input, same rounding), so every activation equals the rows launch. Route: an Inline source; waves w < rows route
+// row w (MaxRows <= kWarps) and CTA (0, 0) publishes every row's route. step (may be null): rows invalid in the step block
+// take no part (their activations are not written).
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows,
+          unsigned GateColumns = kUnionGeometry<MaxRows>.gate_columns, class Entry = EntryComplete, class... Route>
+__global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned rows, const exec::StepBlock* step,
+                                                           Route... route) {
+    static_assert(sizeof...(Route) <= 1U && (sizeof...(Route) == 0U || MaxRows <= kWarps));
+    using Plan = UnionPlan<TopK, MaxRows>;
+    enter<Entry>();
+    __shared__ Plan plan;
+    union_clear(plan, args.experts);
+    if constexpr (sizeof...(Route) == 1U) {
+        (route_union(route, plan.ids, plan.weights, plan.status, rows), ...);
+    } else {
+        union_load(plan, args, rows);
+    }
+    __syncthreads();
+    if constexpr (sizeof...(Route) == 1U) {
+        if (blockIdx.x == 0U && blockIdx.y == 0U) {
+            for (unsigned row = 0; row < rows; ++row) (publish_row<TopK>(route, plan.ids, plan.weights, plan.status, row), ...);
+        }
+    }
+    union_live(plan, rows, step);
+    __syncthreads();
+    union_mark(plan, rows, args.experts);
+    __syncthreads();
+    for (unsigned a = threadIdx.x; a < rows * TopK; a += kThreads) {
+        if (union_member(plan, a, args.experts) && union_rank(plan, plan.ids[a]) == blockIdx.y) {
+            atomicOr(&plan.group[a / 32U], 1U << (a % 32U));
+#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+            atomicExch(&plan.expert, plan.ids[a]);
+#else
+            plan.expert = plan.ids[a];
+#endif
+        }
+    }
+    __syncthreads();
+    const unsigned expert = plan.expert;
+    if (expert >= args.experts) return;
+    unsigned mask[Plan::kAssignmentWords];
+#pragma unroll
+    for (unsigned w = 0; w < Plan::kAssignmentWords; ++w) mask[w] = plan.group[w];
+    gate_up_union_expert<Format, TopK, GateColumns, kUnionInputs<MaxRows>>(args, expert, mask);
+}
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>
+__global__ __launch_bounds__(kThreads)
+void gate_up_verify_union(Args args, const verify_union::Plan* plan) {
+    if (blockIdx.y >= plan->header.count) return;
+    const auto& entry = plan->entries[blockIdx.y];
+    unsigned mask[(Inputs * TopK + 31U) / 32U];
+    verify_union::assignment_mask<TopK, Inputs>(entry, mask);
+    constexpr unsigned pass_inputs = kVerifyUnionInputs<Inputs>;
+    gate_up_union_expert<Format, TopK, kVerifyUnionGeometry<Inputs>.gate_columns, pass_inputs, (Inputs > pass_inputs)>(
+        args, entry.expert, mask);
+}
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned DownColumns, unsigned Inputs,
+          bool CanStageCuda = true, unsigned Words>
+__device__ __forceinline__ void down_union_expert(Args args, const unsigned* route_ids, const float* route_weights,
+                                                 float (&terms)[MaxRows][DownColumns][TopK], unsigned expert,
+                                                 unsigned col, unsigned live, unsigned lane, unsigned (&mask)[Words]) {
+#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+    extern __shared__ unsigned packed_tiles[];
+    const cuda_body::UnionWeightTile<Format, DownColumns, DownColumns, CanStageCuda> tile{
+        args.matrices[expert].down, col, 0U, live, args.intermediate, lane,
+        union_assignment_count(mask) > Inputs, packed_tiles,
+        static_cast<unsigned>(cuda_union_warp_words<Format>(args.intermediate, DownColumns))};
+#endif
+    for (;;) {
+        unsigned taken[Inputs];
+        const unsigned count = union_take(mask, taken);
+        if (count == 0U) break;
+        const std::uint16_t* inputs[Inputs];
+#pragma unroll
+        for (unsigned n = 0; n < Inputs; ++n) {
+            inputs[n] = args.activation + std::size_t{n < count ? taken[n] : 0U} * args.intermediate;
+        }
+        float projected[Inputs][DownColumns];
+#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+        tile.dot(inputs, count, lane, projected);
+#else
+        dot_inputs<Format, DownColumns>(args.matrices[expert].down, col, 0U, live, inputs, count,
+                                        args.intermediate, lane, projected);
+#endif
+        if (lane == 0U) {
+#pragma unroll
+            for (unsigned n = 0; n < Inputs; ++n) {
+                if (n >= count) break;
+                const unsigned row = taken[n] / TopK, slot = taken[n] % TopK;
+                const auto* ids = route_ids + row * TopK;
+                unsigned rank = 0;
+#pragma unroll
+                for (unsigned i = 0; i < TopK; ++i) rank += ids[i] < expert || (ids[i] == expert && i < slot);
+#pragma unroll
+                for (unsigned i = 0; i < DownColumns; ++i) {
+                    terms[row][i][rank] = combine::weighted_bf16<false>(route_weights[taken[n]], projected[n][i]);
+                }
+            }
+        }
+    }
+}
+
+template <unsigned TopK, unsigned MaxRows, unsigned DownColumns>
+__device__ __forceinline__ void store_union_row(Args args, const float (&terms)[MaxRows][DownColumns][TopK],
+                                               unsigned row, unsigned col, unsigned live) {
+    float* output = args.output + row_offsets<TopK>(row, args.hidden, args.intermediate).output;
+#pragma unroll
+    for (unsigned i = 0; i < DownColumns; ++i) {
+        if (i >= live) break;
+        float result = 0.0F;
+#pragma unroll
+        for (unsigned slot = 0; slot < TopK; ++slot) result = __fadd_rn(result, terms[row][i][slot]);
+        output[col + i] = combine::rounded_bf16<false>(result);
+    }
+}
+
 // down_combine over the expert union of `rows` <= MaxRows routed rows: one CTA owns DownColumns hidden columns of every
 // row. Its warps take the union groups in turn and stream each expert's columns once for all assignments that selected
 // it; lane 0 stores each assignment's weighted term at the rank down_combine gives it (ascending expert, slot on ties).
@@ -1676,45 +1928,8 @@ __global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows,
             const unsigned a = w * kWarp + lane;
             mask[w] = wave_ballot(a < rows * TopK && union_member(plan, a, args.experts) && plan.ids[a] == expert);
         }
-#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
-        extern __shared__ unsigned packed_tiles[];
-        const cuda_body::UnionWeightTile<Format, DownColumns, DownColumns> tile{
-            args.matrices[expert].down, col, 0U, live, args.intermediate, lane,
-            union_assignment_count(mask) > kUnionInputs<MaxRows>, packed_tiles,
-            static_cast<unsigned>(cuda_union_warp_words<Format>(args.intermediate, DownColumns))};
-#endif
-        for (;;) {
-            unsigned taken[kUnionInputs<MaxRows>];
-            const unsigned count = union_take(mask, taken);
-            if (count == 0U) break;
-            const std::uint16_t* inputs[kUnionInputs<MaxRows>];
-#pragma unroll
-            for (unsigned n = 0; n < kUnionInputs<MaxRows>; ++n) {
-                inputs[n] = args.activation + std::size_t{n < count ? taken[n] : 0U} * args.intermediate;
-            }
-            float projected[kUnionInputs<MaxRows>][DownColumns];
-#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
-            tile.dot(inputs, count, lane, projected);
-#else
-            dot_inputs<Format, DownColumns>(args.matrices[expert].down, col, 0U, live, inputs, count,
-                                            args.intermediate, lane, projected);
-#endif
-            if (lane == 0U) {
-#pragma unroll
-                for (unsigned n = 0; n < kUnionInputs<MaxRows>; ++n) {
-                    if (n >= count) break;
-                    const unsigned row = taken[n] / TopK, slot = taken[n] % TopK;
-                    const auto* ids = plan.ids + row * TopK;
-                    unsigned rank = 0;
-#pragma unroll
-                    for (unsigned i = 0; i < TopK; ++i) rank += ids[i] < expert || (ids[i] == expert && i < slot);
-#pragma unroll
-                    for (unsigned i = 0; i < DownColumns; ++i) {
-                        terms[row][i][rank] = combine::weighted_bf16<false>(plan.weights[taken[n]], projected[n][i]);
-                    }
-                }
-            }
-        }
+        down_union_expert<Format, TopK, MaxRows, DownColumns, kUnionInputs<MaxRows>>(
+            args, plan.ids, plan.weights, terms, expert, col, live, lane, mask);
     }
     __syncthreads();
     const unsigned row = threadIdx.x;
@@ -1723,16 +1938,44 @@ __global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows,
     for (unsigned slot = 0; slot < TopK; ++slot) {
         if (plan.ids[row * TopK + slot] >= args.experts) return;
     }
-    float* output = args.output + row_offsets<TopK>(row, args.hidden, args.intermediate).output;
-#pragma unroll
-    for (unsigned i = 0; i < DownColumns; ++i) {
-        if (i >= live) break;
-        float result = 0.0F;
-#pragma unroll
-        for (unsigned slot = 0; slot < TopK; ++slot) result = __fadd_rn(result, terms[row][i][slot]);
-        output[col + i] = combine::rounded_bf16<false>(result);
-    }
+    store_union_row<TopK>(args, terms, row, col, live);
 }
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>
+__global__ __launch_bounds__(kThreads)
+void down_verify_union(Args args, unsigned rows, const verify_union::Plan* plan) {
+    constexpr unsigned columns = kVerifyUnionGeometry<Inputs>.down_columns;
+    __shared__ float terms[Inputs][columns][TopK];
+    __shared__ unsigned ids[Inputs * TopK];
+    __shared__ float weights[Inputs * TopK];
+    for (unsigned a = threadIdx.x; a < rows * TopK; a += kThreads) {
+        ids[a] = args.ids[a];
+        weights[a] = args.weights[a];
+    }
+    __syncthreads();
+    const unsigned col = blockIdx.x * columns;
+    const unsigned live = args.hidden - col;
+    const unsigned lane = threadIdx.x % kWarp;
+    for (unsigned g = threadIdx.x / kWarp; g < plan->header.count; g += kWarps) {
+        const auto& entry = plan->entries[g];
+        unsigned mask[(Inputs * TopK + 31U) / 32U];
+        verify_union::assignment_mask<TopK, Inputs>(entry, mask);
+        constexpr unsigned pass_inputs = kVerifyUnionInputs<Inputs>;
+        down_union_expert<Format, TopK, Inputs, columns, pass_inputs, (Inputs > pass_inputs)>(
+            args, ids, weights, terms, entry.expert, col, live, lane, mask);
+    }
+    __syncthreads();
+    const unsigned row = threadIdx.x;
+    if (row >= rows || (args.failure && args.failure[row] != 0U)) return;
+#pragma unroll
+    for (unsigned slot = 0; slot < TopK; ++slot) {
+        if (ids[row * TopK + slot] >= args.experts) return;
+    }
+    store_union_row<TopK>(args, terms, row, col, live);
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns = kDownColumns, class Entry = EntryComplete,
           class... Tail>
@@ -1810,7 +2053,7 @@ inline bool paired_down_selected() {
 template <packed::MatrixFormat Format, unsigned TopK, class... Tail>
 inline hipError_t enqueue_down_combine(const Args& args, hipStream_t stream, unsigned rows, Tail... tail) {
     constexpr bool kTail = sizeof...(Tail) != 0U;
-    if constexpr (TopK <= kPairedDownMaxTopK) {
+    if constexpr (TopK <= kPairedDownMaxTopK && Format != packed::MatrixFormat::sp3) {
         const unsigned blocks = down_blocks(args.hidden, kPairedDownColumns);
         constexpr auto threads = kPairedDownThreads<TopK>;
         if (rows == 1U && grid_launchable(blocks, 1U, threads, kHipGridLimits) && paired_down_selected()) {
@@ -2031,6 +2274,57 @@ inline bool expert_union_selected() {
 inline bool wide_rows_selected() {
     static const bool on = strix::envcfg::flag("STRIX_MOE_R1_WIDE_ROWS", false, strix::EnvFlagMatch::exact);
     return on;
+}
+
+// The checked verify route and the activation workspace stay live on this stream through both projections.
+// A width-specialized body reuses a weight stream across all participating rows.
+#if defined(__HIPCC__)
+using VerifyUnionError = hipError_t;
+using VerifyUnionStream = hipStream_t;
+inline constexpr auto kVerifyUnionSuccess = hipSuccess;
+inline constexpr auto kVerifyUnionInvalid = hipErrorInvalidValue;
+inline VerifyUnionError verify_union_last_error() { return hipGetLastError(); }
+#else
+using VerifyUnionError = cudaError_t;
+using VerifyUnionStream = cudaStream_t;
+inline constexpr auto kVerifyUnionSuccess = cudaSuccess;
+inline constexpr auto kVerifyUnionInvalid = cudaErrorInvalidValue;
+inline VerifyUnionError verify_union_last_error() { return cudaGetLastError(); }
+#endif
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>
+inline VerifyUnionError enqueue_verify_union(const Args& args, unsigned rows, verify_union::Plan* plan,
+                                             VerifyUnionStream stream) {
+    if (!plan || !fits_verify_union<Format, TopK, Inputs>(args, rows, kBackendGridLimits)) return kVerifyUnionInvalid;
+    constexpr auto geometry = kVerifyUnionGeometry<Inputs>;
+    constexpr unsigned threads = detail::kThreads;
+    constexpr unsigned planner_threads = ((verify_union::max_rows * TopK + detail::kWarp - 1U) / detail::kWarp) * detail::kWarp;
+    detail::build_verify_union<TopK><<<1U, planner_threads, 0U, stream>>>(args, rows, plan);
+    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+    const auto groups = rows * TopK;
+    const auto blocks = gate_blocks(args.intermediate, geometry.gate_columns);
+    unsigned gate_stage = 0U, down_stage = 0U;
+#if defined(__HIPCC__)
+    gate_stage = union_stage_bytes<Format, kVerifyUnionInputs<Inputs>>(args.hidden);
+#elif defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+    if constexpr (Inputs > kVerifyUnionInputs<Inputs>) {
+        gate_stage = cuda_union_stage_bytes<Format>(args.hidden, 2U * geometry.gate_columns);
+        down_stage = cuda_union_stage_bytes<Format>(args.intermediate, geometry.down_columns);
+    }
+#endif
+    detail::gate_up_verify_union<Format, TopK, Inputs><<<dim3(blocks, groups), threads, gate_stage, stream>>>(args, plan);
+    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+    detail::down_verify_union<Format, TopK, Inputs>
+        <<<down_blocks(args.hidden, geometry.down_columns), threads, down_stage, stream>>>(args, rows, plan);
+    return verify_union_last_error();
+}
+
+template <packed::MatrixFormat Format, unsigned TopK>
+inline VerifyUnionError launch_verify_union(const Args& args, VerifyUnionStream stream, unsigned rows,
+                                            verify_union::Plan* plan) {
+    if (rows <= 2U) return enqueue_verify_union<Format, TopK, 2U>(args, rows, plan, stream);
+    if (rows <= 4U) return enqueue_verify_union<Format, TopK, 4U>(args, rows, plan, stream);
+    return enqueue_verify_union<Format, TopK, 8U>(args, rows, plan, stream);
 }
 
 // Decode plan for 1 .. kMaxLaunchRows routed rows (one gate_up and one down_combine launch), or up to kWideLaunchRows with the opt-in. The caller admits a wave32

@@ -13,11 +13,13 @@
 #include "cuda/core/grouped_w4a4.hpp"
 #include "cuda/core/arch/sm120/grouped_w4a4_layout.hpp"
 #include "cuda/core/mma_tile.cuh"
+#include "strix/moe/activation_policy.hpp"
 #include "moe_core/expert_activation.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -846,9 +848,138 @@ void mxfp8_correctness(bool time) {
     CK(cudaFree(dc));
 }
 
+struct SmokeMath {
+    __host__ __device__ static float exp(float x) { return ::expf(x); }
+    __host__ __device__ static float tanh(float x) { return ::tanhf(x); }
+};
+
+void mxfp8_smoke() {
+    namespace cuda_gw = strix::cuda::core::grouped_w4a4;
+    namespace mx = strix::core::mxfp8_quant;
+    namespace sf = strix::weight::scalar_float;
+    constexpr unsigned hidden = 256U, inner = 128U, tokens = 5U, rows = 17U, first = 2U;
+    constexpr float cap = 4.F;
+
+    std::vector<float> input(tokens * hidden);
+    for (unsigned r = 0; r < tokens; ++r)
+        for (unsigned k = 0; k < hidden; ++k)
+            input[r * hidden + k] = std::ldexp(((r + k) % 2U ? -1.F : 1.F),
+                                             static_cast<int>((k / 32U + r) % 5U) - 4);
+    std::vector<std::uint32_t> index(first + rows);
+    for (unsigned r = 0; r < index.size(); ++r) index[r] = (2U * r + 1U) % tokens;
+
+    // One nonzero in each of the four scale positions of each K128 panel.
+    // Held weights have unequal UE8M0 rows and distinct logical gate/up rows.
+    const auto weight_order = packed::RowOrder::interleaved_halves;
+    std::vector<std::uint8_t> gate_codes(hidden * hidden, 0U), gate_scales(hidden * hidden / 32U);
+    for (unsigned o = 0; o < hidden; ++o) {
+        const auto w = packed::physical_row(weight_order, hidden, o);
+        for (unsigned b = 0; b < hidden / 32U; ++b) {
+            const unsigned k = b * 32U + (o * 5U + b * 3U) % 32U;
+            gate_codes[w * hidden + k] = ((o + b) % 3U == 0U) ? 0xB0U : 0x28U;
+            gate_scales[w * (hidden / 32U) + b] = static_cast<std::uint8_t>(123U + (o + b) % 5U);
+        }
+    }
+
+    std::vector<std::uint8_t> down_codes(hidden * inner, 0U), down_scales(hidden * inner / 32U, 127U);
+    for (unsigned o = 0; o < hidden; ++o) down_codes[o * inner + o % inner] = 0x38U;
+    auto* d_input = upload(input);
+    auto* d_index = upload(index);
+    auto* d_gate_codes = upload(gate_codes);
+    auto* d_gate_scales = upload(gate_scales);
+    auto* d_down_codes = upload(down_codes);
+    auto* d_down_scales = upload(down_scales);
+    std::uint16_t* bf16{};
+    float* results{};
+    std::uint8_t* images{};
+    CK(cudaMalloc(&bf16, (first + rows) * hidden * sizeof(std::uint16_t)));
+    CK(cudaMalloc(&results, (first + rows) * hidden * sizeof(float)));
+    const auto bytes = gw::mxfp8_image_bytes(tokens, first + rows, hidden, inner);
+    const auto inputs_bytes = gw::mxfp8_layout(tokens, hidden).bytes;
+    CK(cudaMalloc(&images, bytes));
+    CK(cudaMemset(images, 0xa5, bytes));
+    const auto token_image = gw::make_mxfp8_image(images, tokens, hidden);
+    const auto down_image = gw::make_mxfp8_image(images + inputs_bytes, first + rows, inner);
+    const packed::PackedMatrix gate{d_gate_codes, d_gate_scales, hidden, hidden, 1.F, weight_order};
+    const packed::PackedMatrix down{d_down_codes, d_down_scales, hidden, inner, 1.F, packed::RowOrder::contiguous};
+    const std::vector<view::TileRows> tiles{
+        {gate, bf16 + first * hidden, results + first * hidden, hidden, hidden, rows},
+        {down, bf16 + first * inner, results + first * hidden, inner, hidden, rows}};
+    auto* d_tiles = upload(tiles);
+    view::Args gate_args{d_tiles, 1U, hidden, hidden, nullptr, nullptr, rows};
+    gate_args.gate_cap = gate_args.up_cap = cap;
+    const view::Args down_args{d_tiles + 1U, 1U, inner, hidden, nullptr, nullptr, rows};
+    const gw::Args fused{gate_args, bf16, token_image, d_index, 1U, {}, down_image};
+    const gw::Args project_down{down_args, bf16, down_image};
+    const auto visit = [&] {
+        CK(cuda_gw::quantize_mxfp8({d_input, hidden, nullptr, tokens, hidden, token_image}, nullptr));
+        CK(cuda_gw::launch_mxfp8_image(fused, nullptr));
+        CK(cuda_gw::launch_mxfp8_image(project_down, nullptr));
+    };
+    visit();
+
+    std::vector<std::uint8_t> image_bytes(bytes);
+    CK(cudaMemcpy(image_bytes.data(), images, bytes, cudaMemcpyDeviceToHost));
+    std::vector<float> result((first + rows) * hidden);
+    CK(cudaMemcpy(result.data(), results, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const auto host_token = gw::make_mxfp8_image(image_bytes.data(), tokens, hidden);
+    const auto host_down = gw::make_mxfp8_image(image_bytes.data() + inputs_bytes, first + rows, inner);
+    for (unsigned r = 0; r < tokens; ++r)
+        for (unsigned k = 0; k < hidden; ++k) {
+            const float x = input[r * hidden + k];
+            const auto scale = mx::block_scale(std::fabs(x));
+            check(host_token.scales[r * host_token.scale_row + k / 32U] == scale &&
+                      host_token.codes[r * host_token.code_row + k] == mx::encode(x, scale),
+                  "MXFP8 token bytes match CPU");
+        }
+    const strix::moe::SoftcappedSwiglu<SmokeMath> swiglu{cap, cap};
+    for (unsigned r = first; r < first + rows; ++r) {
+        const auto dot = [&](unsigned o) {
+            const auto w = packed::physical_row(weight_order, hidden, o);
+            float sum = 0.F;
+            for (unsigned b = 0; b < hidden / 32U; ++b) {
+                const unsigned k = b * 32U + (o * 5U + b * 3U) % 32U;
+                const float v = sf::e4m3(gate_codes[w * hidden + k]) * sf::e8m0(gate_scales[w * (hidden / 32U) + b]);
+                sum += input[index[r] * hidden + k] * v;
+            }
+            return sf::bf16_round(sum);
+        };
+        std::array<float, inner> expected{};
+        for (unsigned c = 0; c < inner; ++c) expected[c] = sf::bf16_round(swiglu(dot(c), dot(inner + c)));
+        for (unsigned b = 0; b < inner / 32U; ++b) {
+            float amax = 0.F;
+            for (unsigned c = 0; c < 32U; ++c) amax = std::max(amax, std::fabs(expected[32U * b + c]));
+            const auto scale = mx::block_scale(amax);
+            check(host_down.scales[r * host_down.scale_row + b] == scale, "fused down image scale agrees with CPU");
+            for (unsigned c = 0; c < 32U; ++c) {
+                const unsigned col = 32U * b + c;
+                const auto code = mx::encode(expected[col], scale);
+                check(host_down.codes[r * host_down.code_row + col] == code, "fused down image code agrees with CPU");
+                const float value = sf::e4m3(code) * sf::e8m0(scale);
+                check(result[r * hidden + col] == value && result[r * hidden + inner + col] == value,
+                      "MXFP8 down output agrees with dequantized CPU dot");
+            }
+        }
+    }
+    check(host_down.codes[0] == 0xa5U && host_down.scales[first * host_down.scale_row - 1U] == 0xa5U,
+          "MXFP8 epilogue keeps prefix rows intact");
+    if (failures == 0) {
+        std::puts("SMOKE MXFP8 PASS token bytes, fused gate/up bytes, down projection");
+        std::printf("SMOKE MXFP8 no-model visit %.4f ms\n", static_cast<double>(median_ms(visit)));
+    }
+    for (void* p : {static_cast<void*>(d_input), static_cast<void*>(d_index), static_cast<void*>(d_gate_codes),
+                    static_cast<void*>(d_gate_scales), static_cast<void*>(d_down_codes), static_cast<void*>(d_down_scales),
+                    static_cast<void*>(d_tiles), static_cast<void*>(bf16), static_cast<void*>(results), static_cast<void*>(images)})
+        CK(cudaFree(p));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--mxfp8") == 0) {
+        mxfp8_smoke();
+        return failures == 0 ? 0 : 1;
+    }
     std::mt19937 rng(20261122U);
     const bool time = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     correctness(rng);

@@ -162,10 +162,11 @@ inline Status instantiate_step_graph(STRIX_DEVICE_RT(GraphExec_t)* executable, S
 #endif
 }
 
-class StepGraph {
+template <class Descriptor = session::StepDescriptor>
+class BasicStepGraph {
 public:
-    StepGraph() = default;
-    ~StepGraph() {
+    BasicStepGraph() = default;
+    ~BasicStepGraph() {
         discard_exec();
         if (device_) (void)STRIX_DEVICE_RT(Free)(device_);
 #if defined(__HIPCC__)
@@ -174,10 +175,10 @@ public:
         if (staging_) (void)cudaFreeHost(staging_);
 #endif
     }
-    StepGraph(const StepGraph&) = delete;
-    StepGraph& operator=(const StepGraph&) = delete;
+    BasicStepGraph(const BasicStepGraph&) = delete;
+    BasicStepGraph& operator=(const BasicStepGraph&) = delete;
 
-    [[nodiscard]] const session::StepDescriptor* capture_descriptor() const noexcept {
+    [[nodiscard]] const Descriptor* capture_descriptor() const noexcept {
         return capturing_ ? device_ : nullptr;
     }
 
@@ -196,22 +197,23 @@ public:
     // The serial owner drains the stream before returning or replacing storage.
     template <class Work>
     bool try_launch(Stream stream, bool enabled, unsigned rows, bool decode, bool stable_layout,
-                    session::StepDescriptor input, Work&& work) {
+                    Descriptor input, Work&& work) {
         const auto action = policy_.select(enabled, rows, decode, stable_layout);
         if (action == session::StepReplayAction::eager) {
             invalidate();
             return false;
         }
-        return exec::submit_graph(action == session::StepReplayAction::capture,
-            [&] { return try_capture(stream, work); }, [&] {
-                *staging_ = input;
-                return STRIX_DEVICE_RT(MemcpyAsync)(device_, staging_, sizeof(input), host_to_device, stream) ==
-                       STRIX_DEVICE_RT(Success);
-            }, [&] {
-                check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "launch step graph");
-                submissions_.submitted(nodes_, rows);
-            },
-            [&] { fail(); });
+        return submit(stream, rows, input, action, work);
+    }
+
+    // This owner binds a distinct physical shape to each instance. The same
+    // staging and fallback contract applies to descriptors beyond one row.
+    template <class Work>
+    bool try_launch_bound(Stream stream, unsigned rows, Descriptor input, Work&& work) {
+        const auto action = policy_.select_bound(rows);
+        if (action == session::StepReplayAction::eager) return false;
+        if (action == session::StepReplayAction::capture) discard_exec();
+        return submit(stream, rows, input, action, work);
     }
 
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
@@ -247,11 +249,25 @@ public:
 #endif
 
 private:
+    template <class Work>
+    bool submit(Stream stream, unsigned rows, Descriptor input, session::StepReplayAction action, Work& work) {
+        return exec::submit_graph(action == session::StepReplayAction::capture,
+            [&] { return try_capture(stream, rows, work); }, [&] {
+                *staging_ = input;
+                return STRIX_DEVICE_RT(MemcpyAsync)(device_, staging_, sizeof(input), host_to_device, stream) ==
+                       STRIX_DEVICE_RT(Success);
+            }, [&] {
+                check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "launch step graph");
+                submissions_.submitted(nodes_, rows);
+            },
+            [&] { fail(); });
+    }
+
     bool allocate_descriptor() noexcept {
         if (!device_) {
             void* address{};
             if (STRIX_DEVICE_RT(Malloc)(&address, sizeof(*device_)) != STRIX_DEVICE_RT(Success)) return false;
-            device_ = static_cast<session::StepDescriptor*>(address);
+            device_ = static_cast<Descriptor*>(address);
         }
         if (!staging_) {
             void* address{};
@@ -261,7 +277,7 @@ private:
             const auto status = cudaMallocHost(&address, sizeof(*staging_));
 #endif
             if (status != STRIX_DEVICE_RT(Success)) return false;
-            staging_ = static_cast<session::StepDescriptor*>(address);
+            staging_ = static_cast<Descriptor*>(address);
         }
         return true;
     }
@@ -275,12 +291,12 @@ private:
     }
 
     template <class Work>
-    bool try_capture(Stream stream, Work& work) {
+    bool try_capture(Stream stream, unsigned rows, Work& work) {
         if (!allocate_descriptor()) return false;
         const auto graph = record_step_graph(stream, capturing_, work);
         if (!graph) return false;
         std::size_t count{};
-        const bool instantiated = inspect_raw_step_graph(graph, count) && instantiate(graph);
+        const bool instantiated = inspect_raw_step_graph(graph, count) && instantiate(graph, rows);
         (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
         if (instantiated) nodes_ = count;
         return instantiated;
@@ -300,14 +316,16 @@ private:
     }
 
     session::StepReplayPolicy policy_;
-    session::StepDescriptor* device_{};
-    session::StepDescriptor* staging_{};
+    Descriptor* device_{};
+    Descriptor* staging_{};
     STRIX_DEVICE_RT(GraphExec_t) exec_{};
     bool capturing_{};
     unsigned instantiations_{};
     std::size_t nodes_{};
     exec::StepGraphSubmissions submissions_;
 };
+
+using StepGraph = BasicStepGraph<>;
 
 template <class T>
 class Buffer {
@@ -331,6 +349,35 @@ private:
     T* data_{};
     std::size_t size_{};
 };
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+// Pinned host allocation with a device alias. Both views have one owner.
+template <class T>
+class MappedHostBuffer {
+public:
+    explicit MappedHostBuffer(std::size_t elements) : size_(elements) {
+        if (elements > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw std::invalid_argument("mapped host buffer size overflow");
+        if (elements == 0U) return;
+        check_device_allocation(cudaHostAlloc(&host_, elements * sizeof(T), cudaHostAllocMapped), "allocate mapped host buffer");
+        void* device = nullptr;
+        const auto status = cudaHostGetDevicePointer(&device, host_, 0U);
+        if (status != cudaSuccess) {
+            (void)cudaFreeHost(host_);
+            check(status, "map host buffer");
+        }
+        device_ = static_cast<T*>(device);
+    }
+    ~MappedHostBuffer() { if (host_) (void)cudaFreeHost(host_); }
+    MappedHostBuffer(const MappedHostBuffer&) = delete;
+    MappedHostBuffer& operator=(const MappedHostBuffer&) = delete;
+    [[nodiscard]] std::span<T> span() const noexcept { return {device_, size_}; }
+private:
+    void* host_{};
+    T* device_{};
+    std::size_t size_{};
+};
+#endif
 
 }  // namespace strix::device::native
 

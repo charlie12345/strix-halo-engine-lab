@@ -3,8 +3,8 @@
 #include "inkling2_mini_cli.hpp"
 #if defined(STRIX_INKLING2_MEDIA)
 #include "inkling2_mini_media.hpp"
-#include "strix/session/kv_form_matrix.hpp"
 #endif
+#include "strix/session/kv_form_matrix.hpp"
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
 #include "inkling2/inkling2_mini_resident_decoder.hpp"
@@ -12,6 +12,7 @@
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #endif
 #include "inkling2/inkling2_mini_drafters.hpp"
+#include "inkling2/inkling2_mini_verify_cost.hpp"
 #include "inkling2/inkling2_mini_resident_dflash.hpp"
 #include "inkling2/inkling2_mini_resident_dspark.hpp"
 #include "inkling2/inkling2_mini_weight_device.hpp"
@@ -20,7 +21,9 @@
 #include "strix/serve/inkling2_chat.hpp"
 #include "strix/serve/scl_quality_lever.hpp"
 #include "strix/session/cli_output.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "strix/session/embed_splice.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "strix/spec/drafter_source.hpp"
 #include "strix/spec/engine_target.hpp"
 
@@ -52,15 +55,25 @@ public:
                      bool combine_image = false, bool prepared_round_fold = false, bool narrow_experts = false,
                      bool controller_one_plane = false, bool attn_projected_bias = false, bool screened_head = false,
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
-                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
+                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
+                     MiniIntegerSelection integer = {}, profile::Name tier = profile::Name::standard,
+                     unsigned dense_a4w4 = 0U, kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U,
+                     bool sp3_experts = false, bool route_prune = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
-                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows),
+                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
+                   kv_host_tail_rows, sp3_experts),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
+        decoder_.set_integer_projection(integer, tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
-                                                   attn_projected_bias, screened_head, verify_rows);
+                                                   attn_projected_bias, screened_head, verify_rows, route_prune, dense_a4w4);
+        std::cerr << "Inkling dense_a4w4 " << (levers.dense_a4w4 ? dense_a4w4 : 0U) << '\n';
+        if (route_prune) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
+        if (kv_host_tail_rows != 0U)
+            std::cerr << "kv_placement=device+mapped-host host_tail_rows=" << kv_host_tail_rows
+                      << " host_kv_bytes=" << decoder_.slot_host_kv_bytes() << '\n';
         std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, combine_image) << '\n';
         std::cerr << "Inkling prepared_round_fold " << mini_round_fold_name(levers.prepared_round_fold, prepared_round_fold)
                   << '\n';
@@ -70,9 +83,9 @@ public:
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
-            if (auto problem = MiniDFlashTarget::problem(dflash); !problem.empty())
+            if (auto problem = mini_dflash_asset_problem(dflash); !problem.empty())
                 throw std::invalid_argument("--dflash " + std::string(dflash) + ": " + problem);
-            dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash);
+            dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash, tier);
             std::cerr << "inkling2 drafter dflash block " << dflash_->config().block << " layers "
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
                       << dflash_->config().selector_top_k << '\n';
@@ -89,7 +102,7 @@ public:
         const char* row_route = strix::envcfg::text("STRIX_INKLING_PLAIN_ROW_ROUTE");
         if (row_route && std::string_view(row_route) == "resident") plain_program = false;
         // The fold the backend runs (levers), not the request: CUDA declines the default-on fold, so the program stays.
-        if (plain_program && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
+        if (plain_program && !integer.active() && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
             plain_.emplace(decoder_, true, mini_latency_forms(kMiniDefaultForms));
             // The decode split's band row was timed without speculation. With a drafter the split moves the trajectory
             // and the drafter's acceptance with it and measured no gain (ink_rtx s4, block drafter, 5 prompts: geometric
@@ -118,7 +131,8 @@ public:
         // Off switch STRIX_INKLING_WINDOW_PROGRAMS=0. With a drafter every width is captured here, at load, so no capture
         // wall enters a timed decode (prewarm_window_programs; the line counts them, and the end line counts any later).
         const bool asked = mini_window_programs_requested();  // the server's rule too (inkling2_mini_weight_options.hpp)
-        const bool proven = mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
+        const bool proven = !integer.active() && kv_form == kv::Form::bf16 && kv_host_tail_rows == 0U &&
+                            mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
                                                         controller_one_plane, moe_w4a4, attn_projected_bias, storage);
         if (asked && proven) decoder_.set_window_programs(true);
         else if (asked) std::cerr << "inkling2 verify window programs declined (unproven for this profile: the identity "
@@ -212,6 +226,10 @@ public:
 
     std::uint32_t max_verify_rows(serve::CliSpeculation) const override {
         return decoder_.max_verify_rows();
+    }
+
+    void seed_speculation(spec::BlockDrafter& drafter) const override {
+        drafter.seed_verify_shape(mini_verify_shape(decoder_.max_verify_rows()));
     }
 
     // Both drafters bound under the shared per-regime selector, in the backend's order (mini_arm_order, model data
@@ -319,12 +337,15 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
             options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
-            mini_controller_one_plane(options.tier), false, lowbit);
+            mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
+            options.kv_host_tail_rows, mini_experts_sp3(options.tier));
+        decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
         return decoder;
     });
     auto& decoder = *resident;
+    if (mini_route_prune(options.tier)) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
     std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, mini_combine_image(options.tier)) << '\n';
     std::cerr << "Inkling prepared_round_fold "
               << mini_round_fold_name(levers.prepared_round_fold, mini_prepared_round_fold(options.tier)) << '\n';
@@ -345,8 +366,8 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     for (const auto& window : windows) {
         if (!kMiniProfile.ladder.empty()) {
             const auto prompt_tokens = mode == session::HeadGateMode::decode ? window.ids.size() - options.gate_rows : window.ids.size();
-            decoder.set_moe_w4a4(mini_prompt_moe(options.weights, device, prompt_tokens, true, nullptr,
-                                                 MiniPromptExecution{product, positions, static_cast<std::uint32_t>(max_rows)}));
+            mini_prompt_select(decoder, options.weights, device, prompt_tokens, true,
+                               MiniPromptExecution{product, positions, static_cast<std::uint32_t>(max_rows)});
         }
         const auto dump = out / (window.name + "-" + options.gate_arm + ".f32");
         const auto ids_dump = out / (window.name + "-" + options.gate_arm + ".ids");
@@ -411,7 +432,8 @@ static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniForm
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
-                                                                                bool, bool);
+                                                                                bool, bool, weight::RoleStorage,
+                                                                                const MiniLowBitRows&);
 
 // The exact R1 latency forms are a template parameter of the loader; map the CLI mask to its instance.
 inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
@@ -502,17 +524,12 @@ int main(int argc, char** argv) {
 #endif
                      "\n"
                      "       MODEL.safetensors --tokenize FILE [--tokenizer FILE]\n"
-                     "       --profile exact|fast|turbo (default exact) [--qualify-q8 | --no-weight-q8]\n"
+                     "       --profile exact|fast|turbo (default fast) [--kv native|bf16|fp8]"
+                     " [--kv-host-tail ROWS] [--qualify-q8 | --no-weight-q8]\n"
                      "       --controller-planes 3|1 (default 3; 1 is a CUDA FAST/TURBO candidate)\n";
         return 2;
     }
     try {
-        // --kv through the shared KV form registry (bf16 native; other forms refused with their table state).
-#if defined(__HIPCC__)
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::hip);
-#else
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::cuda);
-#endif
         serve::SerialGenerationFamily family{
             executable, "Inkling 2 Mini", "MODEL.safetensors",
             kVocabulary, kOutputVocabulary, kMaxContext, kMiniEosToken,
@@ -525,6 +542,7 @@ int main(int argc, char** argv) {
             packed_decode_default, serve::render_inkling2_chat_request, true};
         // The served schedule's resolver (STRIX_INKLING_PREFILL_TAIL=0 restores greedy chunks on both entry points).
         family.speculation_probe_loss = kMiniProbeLoss;  // models/inkling2-mini.toml [drafter.policy.probe_loss]
+        family.speculation_probe_drafts = kMiniProbeDrafts;  // models/inkling2-mini.toml [drafter.policy] probe_drafts
         // SCL (off unless --scl / STRIX_SCL): models/inkling2-mini.toml [quality.adaptive], the server's same defaults.
         family.scl_defaults = mini_scl_defaults();
         family.scl_bound = true;
@@ -540,9 +558,15 @@ int main(int argc, char** argv) {
 #else
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
+        strix::session::kv_precision::emit_receipt(options.kv);
+        if (options.kv.changes_output() || options.kv_host_tail_rows != 0U)
+            std::cerr << "Inkling KV schedule=eager-resident\n";
+        if (!cli::kMiniHipSchedule && mini_experts_sp3(options.tier))
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires HIP");
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif
+        const auto integer = mini_integer_selection(options.tier);
         const auto schedule = mini_prefill_schedule_from_env(cli::kMiniHipSchedule, options.tier.profile);
         family.prefill_tail_divisor = schedule.tail_divisor;
         if (!options.generation.prefill_chunk_explicit) {
@@ -551,6 +575,7 @@ int main(int argc, char** argv) {
         }
 #if !defined(__HIPCC__)
         if (options.forced_verify_rows) {
+            if (integer.active()) throw std::invalid_argument("integer projection measurement uses --gate-mode decode");
             cli::run_forced_verify(argv[1], options);
             return 0;
         }
@@ -560,7 +585,7 @@ int main(int argc, char** argv) {
             cli::kMiniHipSchedule ? MiniPrefillBackend::hip : MiniPrefillBackend::cuda, options.tier.profile);
         family.prefill_chunk_intermediate = mini_prefill_chunk_intermediate(cli::kMiniHipSchedule, options.tier.profile);
         // The serial CLI resolves its one lane at load using prompt + generated positions. A gate knows its
-        // resident context from the manifest. CUDA step routing precedes serial loading and has no banded CUDA row.
+        // resident context from the manifest. The step program binds its decode image when it sees the request extent.
         struct ResolvedWeights {
             MiniWeightScope scope;
             strix::weight::WeightLoadPlan plan;
@@ -596,11 +621,13 @@ int main(int argc, char** argv) {
         std::optional<ResolvedWeights> loaded;
         auto& weights = early.plan;
         const auto step_graphs = options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs());
+        const bool route_prune = mini_route_prune(options.tier);
+        require_mini_route_prune_decode(route_prune, options.generation.packed_decode);
         bool plain_program = false;  // the verifying route's one-row steps on the CUDA step program
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
-        const auto route = cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1);
+        const auto route = cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active());
         const bool step_program = route.program;
         plain_program = route.plain_program;
         options.generation.speculation = route.speculation;
@@ -633,7 +660,7 @@ int main(int argc, char** argv) {
              .dspark_off = options.dspark_off,
              .speculating = may_draft,
              .block_by_default = block_by_default},
-            argv[1], [](const std::filesystem::path& dir) { return strix::inkling2::MiniDFlashTarget::problem(dir); },
+            argv[1], strix::inkling2::mini_dflash_asset_problem,
             [](const std::filesystem::path& file) {
                 return strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(file.string());
             });
@@ -645,7 +672,8 @@ int main(int argc, char** argv) {
         if (step_program)
             family.load = [program_load = cli::select_mini_cuda_program(program_options.epilogue_fusion,
                                                                         program_options.latency_forms),
-                           &options, device = early.scope.device_class, product = early.scope.cost_device,
+                           &options, &weight_options, &resolve_weights, &loaded, parsed_weights = weight_options,
+                           device = early.scope.device_class, product = early.scope.cost_device,
                            controller_one_plane = mini_controller_one_plane(options.tier),
                            projected_bias = mini_attn_projected_bias(options.tier),
                            screened_head = mini_screened_head(options.tier)](const serve::SerialGenerationLoad& load) {
@@ -654,24 +682,37 @@ int main(int argc, char** argv) {
                 const auto promotion = strix::profile::promotion_scope(mini_promotion_key_wanted(), product,
                                                                        load.checkpoint, "cli", 1U);
                 const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
-                // The decode split in this run's decode regime (prompt + generated positions, one lane).
-                const bool decode_split = mini_decode_split_in_regime(options.weights, device, {load.positions, 1U}, run);
-                return program_load(load, mini_prompt_moe(options.weights, device, load.prompt_tokens, false, &options.tier,
-                                                run),
-                                    controller_one_plane, projected_bias, screened_head, decode_split);
+                const strix::weight::WeightLoadExtent extent{load.positions, 1U};
+                weight_options = parsed_weights;
+                const auto selected = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
+                                                               load.positions, false);
+                if (!selected.ladder.empty()) std::cerr << selected.ladder << '\n';
+                const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
+                loaded = resolve_weights(extent);
+                const auto moe = mini_prompt_moe(parsed_weights, device, load.prompt_tokens, false, &options.tier, run);
+                auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
+                                                loaded->scope.view(), extent, "cli", [&](const MiniLowBitRows& lowbit) {
+                    return program_load(load, moe, controller_one_plane, projected_bias, screened_head, decode_split,
+                                        loaded->plan.roles(), lowbit);
+                });
+                const bool pack_declined = weight_options.governed_sp4 &&
+                    loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
+                mini_record_decode_entry(options.tier, selected,
+                                         pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+                return decoder;
             };
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, step_graphs, &drafter, &block_drafter, plain_program,
-                       block_arm, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
-                       narrow = mini_experts_nvfp4(options.tier),
+                       narrow = mini_experts_nvfp4(options.tier), sp3 = mini_experts_sp3(options.tier),
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
-                       verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
+                       route_prune, verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
             // The drafter loads only when this request may draft (the shared CLI's resolved mode, or SCL's lookahead
             // branches).
@@ -682,16 +723,15 @@ int main(int argc, char** argv) {
             const strix::weight::WeightLoadExtent extent{load.positions, 1U};
             // The SP4 attention + head column in this request's decode regime (same scope as serving).
             weight_options = parsed_weights;
-            const auto lowbit_head = mini_request_lowbit_head(weight_options, device, {product, 0U, load.prefill_chunk},
-                load.prompt_tokens, load.positions,
-                kMiniWeightBackend == strix::weight::Backend::hip);
-            if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
-            // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
+            // The promotion key of the CUDA rows uses the same request as the program route.
             const auto promotion = kMiniBuildBackend == "cuda"
                 ? strix::profile::promotion_scope(mini_promotion_key_wanted(), product, load.checkpoint, "cli", 1U)
                 : strix::profile::PromotionScope{};
-            const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent,
-                MiniPromptExecution{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion});
+            const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
+            const auto lowbit_head = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
+                load.positions, kMiniWeightBackend == strix::weight::Backend::hip);
+            if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
+            const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
             if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
                                                              extent);
                 !decline.empty())
@@ -707,7 +747,9 @@ int main(int argc, char** argv) {
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
-                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split);
+                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
+                    integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
+                    options.kv_host_tail_rows, sp3, route_prune);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

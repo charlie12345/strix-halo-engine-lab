@@ -1,6 +1,10 @@
 schema = "strix-model/v1"
 name = "inkling2-mini"
 
+# Checkpoint generation_config.json at revision ed40e7d.
+[sampling]
+temperature = 1.0
+
 [dims]
 context = 1048576
 window = 1024
@@ -27,16 +31,36 @@ softcap = 30.0
 
 [moe]
 grouped_decode_min_slots = 16
+# Physical row heights to evaluate in host route-trace replay.
+expert_tile_capacities = [16, 32, 48]
 mxfp8_first = 20
 route_scale = 8.0
 gate_softcap = 4.0
 up_softcap = 25.0
 
-[weights.format]
+# Explicit TURBO decode/verify candidate, pending its own gate v2 and timing.
+# Zero-based logical visits in the last pass through the repeated core.
+[moe.route_prune]
+first_visit = 30
+end_visit = 42
+keep = 6
+renorm = true
+
+[weights.role]
 attention = "bf16"
 head = "bf16"
 dense = "bf16"
-experts = ["nvfp4", "mxfp8"]
+# SP3 is a local routed-expert repack for HIP qualification.
+experts = ["nvfp4", "mxfp8", "strix.sp3"]
+
+[kv]
+# The CUDA FP8 arm is explicit in TURBO until gate v2 and a complete workload timing qualify its default.
+cuda_fp8_turbo_default = false
+
+[weights.sp4_decode]
+file = "inkling2-mini-sp4t-attn.lowbit-pack"
+identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef"
+cuda_arithmetic = "sp4t-bf16-mma1-v1"
 
 [fusion]
 groups = ["qkv", "conv4.clip.kv_append"]
@@ -71,6 +95,24 @@ drafter = "mtp.safetensors"
 block_drafter = "dflash2"
 max_draft_by_live = [7, 2]
 lookup = true
+# A probe episode of the shared per-regime selector measures the probed drafter drafting (spec::ArmSelectorConfig
+# probe_drafts): its own arbiter does not answer serial during the episode. gfx1151 CLI FAST, 256 tokens, round logs
+# (STRIX_SPEC_ROUND_LOG): the block arm alone drafts 2.6 tokens a pass from pass 41 of a chat reply (44.0 tok/s), but under
+# the selector its cold arbiter answered serial inside both probes (plain passes, counted dry), the second probe exited and
+# the arm was retired for the request (37.9 tok/s, the sidecar then serial for 60+ passes).
+probe_drafts = true
+
+# Cold verify shape for the resident MoE. Experts and top_k come from [dims].
+# There are 24 layers and 24 additional visits to the recurrent core. Each of
+# 44 NVFP4 and 4 MXFP8 visits reads three expert matrices, including scales.
+# The fixed bytes approximate BF16 attention/controller and the screened head.
+# The per-row bytes approximate a 1024-position BF16 KV walk over 48 visits.
+# Warm target walls anchor the shape to the actual backend, pack and context.
+[drafter.policy.verify_bytes]
+fixed_gb = 2.35
+per_row_gb = 0.201326592
+expert_gb = 0.004790016
+moe_layers = 48
 
 # Charged re-probe episodes of the shared arbiter (include/strix/spec/selector/probe_policy.hpp), per backend with a receipt.
 # cuda: RTX CLI EXACT, 256 tokens, ids equal: code 130.2 / 131.4 tok/s vs 116.0 with the fixed interval (90.8 with
@@ -78,13 +120,9 @@ lookup = true
 [drafter.policy.probe_loss]
 cuda = 0.015
 
-# Served lane speculation (include/strix/serve/cohort_decode.hpp, CohortConfig::lane_speculation) runs one verify window
-# per live lane, one lane after another; above this many live lanes the cohort takes its one batched decode pass instead.
-# Per backend, from served throughput receipts. STRIX_SERVE_LANE_SPEC_MAX_LIVE overrides it at server start.
-# cuda: RTX PRO, served FAST, --slots 8, greedy 256 tokens, replies equal, aggregate tok/s with 1 vs 8: C2 144.8 vs 114.3,
-# C4 206.6 vs 102.0, C8 268.2 vs 94.9; C1 156.8 vs 155.7 (one live lane speculates either way).
-# hip: gfx1151, served FAST, --slots 8, context 4096, aggregate tok/s with speculation off vs per-lane speculation:
-# C2 45.0 vs 30.5, C4 62.7 vs 31.2, C8 89.5 vs 31.5. Keep speculation for one live lane and batch the wider rounds.
+# Keep one speculative lane by default. The shared C2-C4 verifier
+# is available for qualification with STRIX_SERVE_MIXED_ROUNDS=1
+# and STRIX_SERVE_LANE_SPEC_MAX_LIVE=4.
 [drafter.policy.lane_max_live]
 cuda = 1
 hip = 1
@@ -138,8 +176,7 @@ reasoning_effort = "none"
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
-# The unqualified native Inkling Mini CLI runs EXACT; FAST is explicitly opt-in.
-default = "exact"
+default = "fast"
 
 [presets.exact]
 levers = "exact"
@@ -147,13 +184,9 @@ levers = "exact"
 [presets.fast]
 levers = "fast"
 
-# Under a preset the TURBO column of the shared engine is not forwarded off HIP (CUDA keeps the FAST levers).
+# Both backends resolve the native TURBO column. Its automatic rows still require a
+# quality and timing receipt for the selected device and regime.
 [presets.turbo]
-levers = "fast"
-
-# The HIP engine resolves its TURBO column (include/strix/profiles/inkling2_mini.hpp): the FAST levers plus the
-# prefill ladder rows with a measured gain (the CLI and the server select the same class per prompt).
-[presets.turbo.hip]
 levers = "turbo"
 
 # Multi-device placement, resolved by the shared profile resolver (strix-serve --model inkling2-mini --device-count N, strix-router

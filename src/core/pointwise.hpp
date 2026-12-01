@@ -3,7 +3,7 @@
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #elif defined(__CUDACC__)
-#include <cuda_runtime.h>
+#include "cuda/core/common.cuh"
 #endif
 #include "strix/device/decode_geometry.hpp"  // the launch plan of elements(), shared by both device languages
 
@@ -37,16 +37,23 @@ __device__ __forceinline__ void visit_elements(Index size, const Transform& tran
     }
 }
 
-template <bool GridStride, class Index, class Transform>
+template <bool GridStride, bool Pdl = false, class Index, class Transform>
 __global__ void elements_kernel(Index size, Transform transform) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if constexpr (Pdl) {
+        if constexpr (requires { transform.prefetch_weights(); }) transform.prefetch_weights();
+        (void)cuda_core::pdl_wait();
+        cuda_core::pdl_trigger();
+    }
+#endif
     visit_elements<GridStride>(size, transform);
 }
 
-template <class Transform>
+template <bool Pdl = false, class Transform>
 Status elements(std::size_t size, Transform transform, Stream stream) {
     if (size == 0 || size > std::numeric_limits<std::size_t>::max() / sizeof(float)) return invalid;
     const device::LaunchGeometry geometry = device::decode_geometry::pointwise(size);
-    elements_kernel<true><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(size, transform);
+    elements_kernel<true, Pdl><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(size, transform);
     return last_error();
 }
 

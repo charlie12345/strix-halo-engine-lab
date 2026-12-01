@@ -122,7 +122,19 @@ public:
         : ready(lanes, true), chain_starts(lanes, 0), released(lanes, 0), drafts(lanes, 0), lanes_(lanes), ctx_(lanes), chains_(lanes),
           arm_chains_(lanes), chain_on_(chain_on), tuning_{&clock, hybrid} {}
     std::uint32_t lanes() const override { return lanes_; }
-    std::uint32_t rows_per_forward() const override { return 16; }
+    std::uint32_t rows_per_forward() const override { return physical_rows; }
+    PrefillGroupCapacity prompt_group_capacity() const override {
+        if (mixed_rows == 0U) return CohortBackend::prompt_group_capacity();
+        return {.members = lanes_, .rows = 512U, .burst_rows = 512U};
+    }
+    void prefill_group(std::span<const CohortPrompt> members) override {
+        for (const auto& member : members) prefill(member.lane, member.tokens, member.first);
+    }
+    std::uint32_t max_batch_verify_rows() const override { return mixed_rows; }
+    void draft_chains(std::span<const CohortChainDraft> jobs) override {
+        batch_sizes.push_back(jobs.size());
+        CohortBackend::draft_chains(jobs);
+    }
     std::uint32_t max_positions() const override { return 4096; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
@@ -132,6 +144,15 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "verify with an open window");
+        if (mixed_rows != 0U) {
+            check(tokens.size() <= physical_rows, "verify fits one physical forward");
+            auto& recorded = group_rows.emplace_back();
+            for (const auto& group : groups) recorded.push_back(group.rows);
+        }
+        if (fail_next_verify) {
+            fail_next_verify = false;
+            throw std::runtime_error("injected verify failure");
+        }
         std::size_t base = 0;
         for (const auto& g : groups) {
             std::vector<std::uint32_t> c = ctx_.at(g.lane);
@@ -149,6 +170,7 @@ public:
     }
     void commit(std::span<const std::uint32_t> accept) override {
         check(accept.size() == window_.size(), "one keep count per group");
+        if (mixed_rows != 0U) batch_keeps.emplace_back(accept.begin(), accept.end());
         for (std::size_t g = 0; g < window_.size() && g < accept.size(); ++g) {
             check(accept[g] >= 1 && accept[g] <= window_[g].second.size(), "keep out of range");
             auto& c = ctx_.at(window_[g].first);
@@ -160,6 +182,7 @@ public:
     }
     void release(std::uint32_t lane) override {
         check(window_.empty(), "release with an open window");
+        if (mixed_rows != 0U) retired_contexts.push_back(ctx_.at(lane));
         ctx_.at(lane).clear();
         ++released.at(lane);
         chains_.at(lane).reset();
@@ -190,10 +213,31 @@ public:
                      return !skip_deep_on_second_lane || lane != 1U;
                  }}};
     }
-    void tune_lane_speculation(spec::BlockConfig& config) const override { tuning_.tune(config); }
-    void seed_lane_speculation(spec::BlockDrafter& drafter) const override { Tuning::seed(drafter); }
+    void tune_lane_speculation(spec::BlockConfig& config) const override {
+        tuning_.tune(config);
+        if (mixed_rows != 0U) {
+            config.copy = false;
+            config.fixed_costs = true;
+            config.chain_seed_step_ms = config.chain_seed_flush_ms = 0.01;
+        }
+    }
+    void seed_lane_speculation(spec::BlockDrafter& drafter) const override {
+        if (mixed_rows == 0U) {
+            Tuning::seed(drafter);
+            return;
+        }
+        for (std::uint32_t r = 1U; r <= kRows; ++r)
+            drafter.seed_verify_ms(r, 100.0 + 0.01 * static_cast<double>(r));
+        std::array<double, kRows> survival;
+        survival.fill(0.995);
+        drafter.seed_chain_survival(survival, 1024.0);
+    }
     bool lane_speculation_ready(std::uint32_t lane) const override { return ready.at(lane); }
 
+    std::uint32_t physical_rows = 16, mixed_rows = 0;
+    std::vector<std::size_t> batch_sizes;
+    std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
+    bool fail_next_verify = false;
     double clock = 0.0;
     Log* log = nullptr;
     std::vector<bool> ready;
@@ -626,6 +670,120 @@ void test_grouped_linear_arms() {
     check(b.selector().size() == 1, "absent block assets leave the lookup arm");
 }
 
+CohortConfig batch_config(std::uint32_t rows) {
+    auto config = spec_config();
+    config.lane_speculation.batch_verify = true;
+    config.burst_admission = true;
+    config.lane_speculation.max_live = 8;
+    config.lane_speculation.max_rows = rows;
+    config.max_draft = rows - 1U;
+    config.max_draft_by_live = {rows - 1U};
+    config.prior.fixed_ms = 100.0;
+    config.prior.row_ms = 0.01;
+    config.learn_cost = false;
+    return config;
+}
+
+void test_joint_round(std::uint32_t rows) {
+    SpecBackend engine(8, true, false);
+    engine.physical_rows = 39;
+    engine.mixed_rows = 64;  // the logical cap must never widen one physical forward
+    auto config = batch_config(rows);
+    CohortDecoder decoder(engine, config);
+    using Ids = std::vector<std::uint32_t>;
+    std::map<std::uint64_t, Ids> expected;
+    std::vector<Ids> expected_contexts;
+    std::uint64_t eos_request = 0;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+        CohortRequest request;
+        request.id = i + 1U;
+        request.max_tokens = 32;
+        request.prompt.assign(10U + i % 2U, i);
+        if (i == 7U) {
+            // Pick a stop that is first encountered after the initial window.
+            // The other slots keep decoding and eventually finish by length.
+            for (std::size_t j = 6U; j < 20U; ++j) {
+                const auto ids = solo(request);
+                if (std::find(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(j), ids[j]) !=
+                    ids.begin() + static_cast<std::ptrdiff_t>(j)) continue;
+                request.stop = {ids[j]};
+                eos_request = request.id;
+                break;
+            }
+        }
+        SpecBackend isolated(1, true, false);
+        isolated.physical_rows = 39;
+        isolated.mixed_rows = 64;
+        CohortDecoder alone(isolated, config);
+        alone.submit(request);
+        alone.run();
+        auto results = alone.take_finished();
+        check(results.size() == 1U && results.front().ids == solo(request), "solo model draft matches target");
+        if (!results.empty() && !results.front().ids.empty()) {
+            auto committed = request.prompt;
+            const auto& ids = results.front().ids;
+            committed.insert(committed.end(), ids.begin(), ids.end() - 1);
+            expected_contexts.push_back(std::move(committed));
+            expected[request.id] = std::move(results.front().ids);
+        }
+        decoder.submit(std::move(request));
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(eos_request != 0U && results.size() == 8U, "all lanes complete, including the EOS case");
+    std::ranges::sort(engine.retired_contexts);
+    std::ranges::sort(expected_contexts);
+    check(engine.retired_contexts == expected_contexts, "only the accepted context prefix is committed");
+    for (const auto& result : results) {
+        check(result.error.empty() && expected.contains(result.id) && result.ids == expected.at(result.id),
+              "joint IDs equal solo for this lane");
+        check(result.finish == (result.id == eos_request ? "stop" : "length"), "per-lane finish reason");
+        check(!result.lane_speculation.empty(), "joint lane records the settled speculator steps");
+    }
+    check(!engine.batch_sizes.empty() && engine.batch_sizes.front() == 8U, "first model offer is a batch of eight jobs");
+    check(!engine.group_rows.empty(), "joint target invoked");
+    if (engine.group_rows.empty()) return;
+    const auto& first = engine.group_rows.front();
+    std::cerr << "joint-test rows:";
+    for (const auto width : first) std::cerr << ' ' << width;
+    std::cerr << '\n';
+    if (rows == 4U) {
+        check(first == Ids(8U, 4U), "cap 39 fits one joint 8 x 4-row target window");
+        check(!engine.batch_keeps.empty() &&
+              std::ranges::any_of(engine.batch_keeps.front(), [](auto kept) { return kept > 1U && kept < 4U; }),
+              "joint target keeps a partially accepted prefix");
+    } else {
+        std::uint32_t total = 0;
+        for (const auto width : first) total += width;
+        check(first.size() == 8U && total > 32U && total <= 39U, "joint planner clips 40 offered rows to the physical cap");
+    }
+}
+
+void test_joint_failure() {
+    SpecBackend engine(2, true, false);
+    engine.physical_rows = engine.mixed_rows = 12;
+    CohortDecoder decoder(engine, batch_config(4U));
+    const auto a = request(1U, {1U, 2U, 3U}, 12U);
+    const auto b = request(2U, {3U, 2U, 1U}, 12U);
+    engine.fail_next_verify = true;
+    decoder.submit(a);
+    decoder.submit(b);
+    decoder.run();
+    const auto failed = decoder.take_finished();
+    check(failed.size() == 2U && engine.group_rows.size() == 1U, "failed joint verify is submitted once");
+    for (const auto& result : failed)
+        check(result.error.find("injected verify failure") != std::string::npos && result.ids.empty(),
+              "joint verify failure publishes no IDs");
+    check(engine.released == std::vector<std::uint32_t>({1U, 1U}), "joint failure releases both slots");
+    decoder.submit(a);
+    decoder.submit(b);
+    decoder.run();
+    const auto recovered = decoder.take_finished();
+    check(recovered.size() == 2U, "both replacement requests complete");
+    for (const auto& result : recovered)
+        check(result.error.empty() && result.ids == solo(result.id == a.id ? a : b), "slots are reusable after joint failure");
+}
+
 }  // namespace
 
 int main() {
@@ -647,6 +805,9 @@ int main() {
     test_cancel(true);
     test_default_off();
     test_grouped_linear_arms();
+    test_joint_round(4U);
+    test_joint_round(5U);
+    test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

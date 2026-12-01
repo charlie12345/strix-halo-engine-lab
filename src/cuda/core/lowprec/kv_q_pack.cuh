@@ -2,7 +2,7 @@
 
 #include "strix/lowprec/kv_q.hpp"
 #include "strix/session/kv_row_append.hpp"
-#include "strix/attn/kv_nvfp4_decode.hpp"
+#include "kv_q_pack_head.cuh"
 #include "strix/session/resident_kv_pages.hpp"
 
 #include <cuda_runtime.h>
@@ -18,102 +18,6 @@ using Lane = session::PreparedPagedKvAppend;
 // tables of simultaneous lanes own disjoint writable physical rows.
 // Positions, selection and generation remain stable through both passes.
 namespace detail {
-
-__device__ inline unsigned warp_max(unsigned value) {
-    for (int delta = 16; delta > 0; delta /= 2)
-        value = max(value, __shfl_xor_sync(0xffffffffU, value, delta));
-    return value;
-}
-
-template <kv::Form F, bool Write, bool Rne = false>
-__device__ void pack_head(const auto& source, unsigned width, std::uint8_t* codes,
-                          std::uint8_t* scales, float* outer, unsigned* failure) {
-    namespace kn = strix::attn::kv_nvfp4;
-    static_assert(!Rne || (F == kv::Form::nvfp4_g16_row && Write));
-    constexpr bool fp8 = F == kv::Form::e4m3_e8m0_g32;
-    constexpr unsigned group = fp8 ? codec::fp8_group : codec::fp4_group;
-    const unsigned lane = threadIdx.x;
-    if constexpr (F == kv::Form::bf16) {
-        if constexpr (Write) {
-            auto* output = reinterpret_cast<std::uint16_t*>(codes);
-            for (unsigned i = lane; i < width; i += 32U) output[i] = source[i];
-        } else {
-            for (unsigned i = lane; i < width; i += 32U)
-                if (!codec::finite(codec::magnitude(source[i]))) atomicOr(failure, 1U);
-        }
-    } else if constexpr (F == kv::Form::int8_token) {
-        namespace i8 = strix::attn::kv_int8_token;
-        unsigned maximum = 0;
-        for (unsigned i = lane; i < width; i += 32U)
-            maximum = max(maximum, codec::magnitude(source[i]));
-        maximum = warp_max(maximum);
-        if (!codec::finite(maximum)) {
-            if (lane == 0U) atomicOr(failure, 1U);
-            return;
-        }
-        if constexpr (Write) {
-            const float scale = i8::scale(codec::sf::u2f(maximum << 16U));
-            if (lane == 0U) *reinterpret_cast<float*>(scales) = scale;
-            for (unsigned i = lane; i < width; i += 32U)
-                reinterpret_cast<std::int8_t*>(codes)[i] = static_cast<std::int8_t>(
-                    i8::code(codec::sf::u2f(static_cast<unsigned>(source[i]) << 16U), scale));
-        }
-    } else {
-        int outer_e = 0;
-        if constexpr (!fp8) {
-            unsigned row_max = 0;
-            for (unsigned i = lane; i < width; i += 32U) row_max = max(row_max, codec::magnitude(source[i]));
-            row_max = warp_max(row_max);
-            if (!codec::finite(row_max)) {
-                if (lane == 0U) atomicOr(failure, 1U);
-                return;
-            }
-            outer_e = Rne ? kn::rne_outer_exponent(row_max) : codec::outer_exponent<F>(row_max);
-            if constexpr (Write) {
-                if (lane == 0U) *outer = codec::sf::pow2f(outer_e);
-            }
-        }
-        for (unsigned start = 0; start < width; start += group) {
-            const auto left = width - start;
-            const auto live = min(left, group);
-            const std::uint16_t bits = lane < live ? source[start + lane] : std::uint16_t{0};
-            const unsigned group_max = warp_max(codec::magnitude(bits));
-            if (!codec::finite(group_max)) {
-                if (lane == 0U) atomicOr(failure, 1U);
-                return;
-            }
-            const auto exponent = codec::group_exponent<F>(group_max, outer_e);
-            if constexpr (!Write) {
-                if (lane == 0U) {
-                    const auto largest = codec::code<F>(static_cast<std::uint16_t>(group_max), exponent + outer_e,
-                                                        group_max == 0U);
-                    if (!codec::finite_value<F>(largest, exponent + outer_e)) atomicOr(failure, 1U);
-                }
-            } else {
-                const auto scale = Rne ? kn::rne_scale_code(group_max, outer_e) : codec::scale_code<F>(exponent);
-                if (lane == 0U) scales[start / group] = scale;
-                const unsigned code = Rne ? kn::rne_code(bits, outer_e, kn::sf::e4m3(scale))
-                                         : codec::code<F>(bits, exponent + outer_e, group_max == 0U);
-                if constexpr (fp8) {
-                    auto* dst = codes + start;
-                    if (live == group && reinterpret_cast<std::uintptr_t>(dst) % alignof(std::uint32_t) == 0U) {
-                        const auto hi1 = __shfl_xor_sync(0xffffffffU, code, 1);
-                        const auto hi2 = __shfl_xor_sync(0xffffffffU, code, 2);
-                        const auto hi3 = __shfl_xor_sync(0xffffffffU, code, 3);
-                        if (lane % 4U == 0U)
-                            reinterpret_cast<std::uint32_t*>(dst)[lane / 4U] = code | hi1 << 8U | hi2 << 16U | hi3 << 24U;
-                    } else if (lane < live) {
-                        dst[lane] = static_cast<std::uint8_t>(code);
-                    }
-                } else {
-                    const auto high = __shfl_xor_sync(0xffffffffU, code, 1);
-                    if (lane < live && lane % 2U == 0U)
-                        codes[(start + lane) / 2U] = static_cast<std::uint8_t>(code | high << 4U);
-                }
-            }
-        }
-    }
-}
 
 struct Shape {
     session::ResidentKvSlabLayout slab{};

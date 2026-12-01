@@ -239,9 +239,9 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             require(implicit.requested == profile::parse_tier(*declared_name),
                     "implicit preset must agree with its declared tier");
             if (entry.family == "ernie") {
-                require(exact.levers == Name::standard && implicit.levers == Name::standard,
-                        "ERNIE inventory resolves EXACT");
-                // 3c0eef1101 binds ERNIE to the shared resolver: FAST and TURBO are declared presets, EXACT stays the default.
+                require(exact.levers == Name::standard && implicit.levers == Name::fast,
+                        "ERNIE inventory resolves EXACT on request and FAST by default");
+                // 3c0eef1101 binds ERNIE to the shared resolver: FAST and TURBO are declared presets; FAST is the default.
                 require(profile::resolve_model_preset(description, Name::fast, backend).levers == Name::fast &&
                             profile::resolve_model_preset(description, Name::turbo, backend).levers == Name::turbo,
                         "ERNIE declares FAST and TURBO presets");
@@ -260,8 +260,9 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             if (entry.family == "hy4_flash")
                 require(turbo.levers == Name::turbo, "Hy4 TURBO reaches the native TURBO resolver");
             if (entry.family == "inkling2")
-                require(implicit.requested == Name::standard && implicit.levers == Name::standard,
-                        "Inkling Mini implicit profile must remain EXACT");
+                // d3e2da6fd6: production Inkling launches use the FAST preset (presets.default = "fast").
+                require(implicit.requested == Name::fast && implicit.levers == Name::fast,
+                        "Inkling Mini implicit profile is FAST");
             require(exact.levers == Name::standard && fast.levers == Name::fast && fast.requested == Name::fast,
                     "explicit exact and FAST select their native columns");
             if (entry.family == "inkling2" && std::string_view(backend) == "hip") {
@@ -289,7 +290,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             require(exact.kv != "fp8" && fast.kv != "fp8", "FP8 KV shadow is TURBO only");
             require((turbo.kv == "fp8") == (entry.family == "qwen35" && std::string_view(backend) == "cuda"),
                     "only the CUDA dense route has an FP8 KV shadow");
-            require(fast.config.find("weights")->find("format")->is_object() && fast.config.find("drafter"),
+            require(fast.config.find("weights")->find("role")->is_object() && fast.config.find("drafter"),
                     "host configuration reports weight roles and drafter");
         }
     }

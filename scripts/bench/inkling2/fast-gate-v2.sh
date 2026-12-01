@@ -16,7 +16,8 @@ vocabulary=200058
 # STRIX_INKLING_GATE_ROUTE=row scores the admitted TURBO row with STRIX_INK_LOWBIT_TURBO=1 on a decode manifest
 # within its receipt caps. decode-arm (the low-bit default) uses --qualify-decode-weights to collect evidence on
 # BF16 prefill plus compact decode without a decision row. arm uses --qualify-weights (one image for all chunks).
-# Each candidate process must report its route and the full identity of the opened pack.
+# STRIX_INKLING_GATE_ROUTE=route-prune qualifies the TURBO route cap with BF16 weights in decode mode.
+# Each candidate process must report its route and the full identity of the opened pack, if used.
 # "resolved" checks a load-time image fingerprint supplied in STRIX_INKLING_GATE_PACK_IDENTITY.
 weight_policy=${STRIX_INKLING_GATE_WEIGHTS:-weights.attention_head.q8_0@1}
 default_policy=weights.attention_head.q8_0@1  # the policy the BF16 arms resolve under (no qualification arm)
@@ -30,6 +31,13 @@ cand_route=${STRIX_INKLING_GATE_ROUTE:-$([[ $lowbit_candidate == 1 ]] && echo de
 pack_identity=${STRIX_INKLING_GATE_PACK_IDENTITY:-}
 case "$cand_route" in
     arm) ;;
+    route-prune)
+        cand_tier=${STRIX_INKLING_GATE_TIER:-turbo}
+        [[ $cand_tier == turbo ]] || { echo "route-prune requires the turbo tier" >&2; exit 2; }
+        weight_policy=$default_policy
+        cand_storage=plain.bf16@1
+        lowbit_candidate=0
+        ;;
     row|decode-arm) [[ $lowbit_candidate == 1 ]] || { echo "$cand_route needs a low-bit candidate policy" >&2; exit 2; } ;;
     resolved)
         [[ $pack_identity =~ ^[0-9a-f]{64}$ ]] || { echo "resolved route needs a complete pack fingerprint" >&2; exit 2; }
@@ -199,7 +207,10 @@ case "$action" in
             [[ ! -e "$out/$arm.ticket" ]] || fail "ticket already completed: $arm"
             selected=("${cases[@]}")
         fi
-        unset STRIX_MOE_ROUTES_OUT STRIX_MOE_ROUTES_IN STRIX_MOE_ROUTE_NULL
+        unset STRIX_MOE_ROUTES_OUT STRIX_MOE_ROUTES_IN STRIX_MOE_ROUTE_NULL STRIX_INK_ROUTE_PRUNE
+        if [[ $cand_route == route-prune && $mode != decode ]]; then
+            fail "route-prune requires decode mode"
+        fi
         tier=exact
         weight_args=(--no-weight-q8)
         for option in "$@"; do
@@ -226,6 +237,7 @@ case "$action" in
                         weight_args=(--qualify-decode-weights "$weight_policy")
                         ;;
                     arm) weight_args=(--qualify-weights "$weight_policy") ;;
+                    route-prune) export STRIX_INK_ROUTE_PRUNE=1 ;;
                     resolved) weight_args=() ;;
                 esac
                 ;;
@@ -257,12 +269,16 @@ case "$action" in
         mkdir -p -- "$out/log"
         process_log="$out/log/$arm.$(date +%s).$$.process.stderr"
         status=0
-        timeout "${STRIX_INKLING_GATE_TIMEOUT:-110s}" "$binary" "$model" "$@" --profile "$tier" "${weight_args[@]}" \
+        timeout -k 2s "${STRIX_INKLING_GATE_TIMEOUT:-110s}" "$binary" "$model" "$@" --profile "$tier" "${weight_args[@]}" \
             --gate-manifest "$capture_manifest" --gate-out "$out" --gate-arm "$arm" --gate-rows "$rows" --gate-mode "$mode" \
             2> "$process_log" || status=$?
         cat -- "$process_log" >&2
         (( status == 0 )) || exit "$status"
         check_outputs "$arm" "${selected[@]}"
+        if [[ $cand_route == route-prune && ( $arm == CAND || $arm == CANDF ) ]]; then
+            grep -Fxq 'Inkling route_prune inkling2-mini-route-prune@1' "$process_log" ||
+                fail "the candidate did not bind the route-prune policy: $arm ${selected[*]}"
+        fi
         if [[ -n $pack_line ]]; then
             # The pack this process opened (full identity) and the route it admitted: the decision row keeps the BF16
             # image for the prompt prefill and runs the low-bit copies in decode steps; the arm runs one image.

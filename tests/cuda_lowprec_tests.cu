@@ -1,3 +1,4 @@
+#include "strix/lowprec/integer_projection.hpp"
 #include "../src/cuda/core/lowprec/gemm_q.cuh"
 #include "strix/lowprec/reference.hpp"
 
@@ -193,6 +194,16 @@ void int8_native() {
     compare(lp::pack_reference(a, values(33U, 75U, 2U), 33U, 75U),
             lp::pack_reference(b, values(15U, 75U, 5U), 15U, 75U), grouped, lp::MatrixClass::int8,
             lp::Body::native, -12345.0F, 0.0F, 3U, true);
+
+    for (auto mode : {lp::IntegerProjection::w4a8, lp::IntegerProjection::w4a4}) {
+        const auto route = lp::integer_projection_route(lp::capabilities(lp::Device::sm_120), lp::Tier::fast, mode);
+        const auto& contract = route.candidate.contract;
+        for (std::size_t rows : {1U, 17U, 65U}) {
+            compare(lp::pack_reference(contract.a, values(rows, 75U, 2U), rows, 75U),
+                    lp::pack_reference(contract.b, values(15U, 75U, 5U), 15U, 75U),
+                    contract, route.candidate.matrix, route.body, -12345.0F, 0.0F, 3U);
+        }
+    }
 
     constexpr std::size_t k = 1025U;
     auto one = lp::pack_reference(a, values(1U, k, 4U), 1U, k);

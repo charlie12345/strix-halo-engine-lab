@@ -222,7 +222,7 @@ __device__ __forceinline__ void pair_body(const F16RowsView& v, unsigned block, 
 template <unsigned R, unsigned KA, unsigned KB, unsigned Threads>
 __global__ __launch_bounds__(Threads) void f16_rows_pair_kernel(F16RowsView a, F16RowsView b, unsigned blocks_a) {
     constexpr std::size_t bytes = pair_lds_bytes<R, KA> > pair_lds_bytes<R, KB> ? pair_lds_bytes<R, KA> : pair_lds_bytes<R, KB>;
-    __shared__ alignas(16) unsigned char lds[bytes];
+    alignas(16) __shared__ unsigned char lds[bytes];
     if (blockIdx.x < blocks_a) pair_body<R, KA, Threads>(a, blockIdx.x, lds);
     else pair_body<R, KB, Threads>(b, blockIdx.x - blocks_a, lds);
 }

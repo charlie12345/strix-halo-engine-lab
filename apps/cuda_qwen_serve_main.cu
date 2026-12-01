@@ -12,6 +12,7 @@
 //       [--http-anthropic-thinking-budget enforce|note]
 //       [--expert-residency auto|full|tiered] [--vram-budget-gib N] [--expert-promotion-mib N] [--print-effective-config]
 //       [--prefix-cache on|off] [--prefix-cache-block 256] [--prefix-cache-stride 16384] [--prefix-cache-root on|off]
+//       [--prefix-cache-intermediate-limit N]
 //       [--prefix-cache-host-mb N] [--prefix-cache-vram-mb 0] [--reply-cache on|off] [--reply-cache-mb 2048]
 // Context cap: --max-positions P is the largest session (KV/index/pooled + MTP cache, 31,616 B per position + 233 MB).
 // Each request reserves its own session: prompt + max_tokens + 16 positions, rounded to --session-granule (256), capped
@@ -36,6 +37,7 @@
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/deploy/memory_plan.hpp"
 #include "cuda_qwen_prefix_cache.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 #include "strix/mtp_depth_host.hpp"
 #include "strix/mtp_draft_profiles.hpp"
 #include "cuda_qwen_serve_policy.hpp"
@@ -169,6 +171,7 @@ struct Options {
 
 Options parse(int argc, char** argv) {
     Options o;
+    std::optional<std::uint64_t> intermediate_limit;
     if (const char* v = std::getenv("STRIX_QRTX_PREFIX_CACHE")) o.prefix.enabled = v[0] != '0';
     if (const char* v = strix::envcfg::text("STRIX_QRTX_REPLY_CACHE")) o.prefix.reply = v[0] != '0';
     qo::Request request;  // common engine + profile options; serve differences are named in resolve()
@@ -207,6 +210,10 @@ Options parse(int argc, char** argv) {
         }
         else if (a == "--prefix-cache-block") o.prefix.block = cache_count();
         else if (a == "--prefix-cache-stride") o.prefix.stride = cache_count();
+        else if (a == serve::kPrefixIntermediateOption) {
+            if (intermediate_limit) throw std::invalid_argument("duplicate --prefix-cache-intermediate-limit");
+            intermediate_limit = serve::parse_prefix_intermediate_limit(next());
+        }
         else if (a == "--prefix-cache-root") {
             const auto value = next();
             if (value != "on" && value != "off") throw std::invalid_argument("--prefix-cache-root is on or off");
@@ -300,6 +307,7 @@ Options parse(int argc, char** argv) {
     px::validate_block(o.prefix.block);
     if (o.prefix.stride && o.prefix.stride % o.prefix.block)
         throw std::invalid_argument("--prefix-cache-stride must be 0 or a multiple of --prefix-cache-block");
+    o.prefix.max_intermediate = intermediate_limit ? intermediate_limit : serve::prefix_intermediate_limit();
     return o;
 }
 
@@ -439,11 +447,12 @@ public:
         else {
             auto prefilled = cache_.restore(e_, 0, job.prompt, prefix_restore_ms);
             st.cached_tokens = prefilled;
-            const auto points = cache_.plan(n, prefilled, job.stable_prefix);
+            const auto points = cache_.plan(job, prefilled);
             while (prefilled < n - 1) {
-                const auto rows = px::clip_chunk(prefilled, UINT32_MAX, points);
+                const auto rows = px::clip_chunk(prefilled, UINT32_MAX, points.stops);
                 prefilled = e_.prefill_chunk(0, job.prompt, n - 1, prefilled, rows);
-                if (std::binary_search(points.begin(), points.end(), prefilled)) prefix_capture_ms += cache_.capture(e_, 0, job.prompt, prefilled);
+                if (job.cache_retention != serve::CacheRetention::no_store && points.publishes(prefilled))
+                    prefix_capture_ms += cache_.capture(e_, 0, job.prompt, prefilled, points.intermediate(prefilled));
             }
         }
         const auto t1 = Clock::now();
@@ -669,7 +678,7 @@ public:
                 if (slot->job->ticket->cancelled()) { finish(*slot, {}, "cancelled"); slot = nullptr; }
                 if (slot) {
                     try {
-                        const auto rows = px::clip_chunk(slot->prefilled, prefill_limit(true), slot->capture_points);
+                        const auto rows = px::clip_chunk(slot->prefilled, prefill_limit(true), slot->marks.stops);
                         e_.prefill_chunk_async(slot->session, slot->job->job.prompt, slot->n - 1, slot->prefilled, rows);
                         slot->launched = slot->prefilled + rows;
                         inflight_ = slot;
@@ -720,7 +729,7 @@ private:
         std::optional<serve::TakenJob> job;
         Phase phase = Phase::prefill;
         std::uint64_t n = 0, prefilled = 0;
-        std::vector<std::uint64_t> capture_points;
+        px::Cache::Plan marks = {};
         double prefix_restore_ms = 0, prefix_capture_ms = 0;
         qc::Stream stream;
         std::optional<strix::TokenSampler> sampler{};
@@ -960,7 +969,7 @@ private:
         }
         s.prefilled = cache_.restore(e_, s.session, job.prompt, s.prefix_restore_ms);
         s.st.cached_tokens = s.prefilled;
-        s.capture_points = cache_.plan(s.n, s.prefilled, job.stable_prefix);
+        s.marks = cache_.plan(job, s.prefilled);
         join_or_announce(s);
         if (job.on_progress) job.on_progress({serve::GenerationPhase::prefill, s.prefilled, 0, s.n});
     }
@@ -986,15 +995,17 @@ private:
             });
         if (choice && inflight_dir_.acquire(choice.entry)) {
             Slot& p = slots_[choice.lane];
-            const auto at = std::lower_bound(p.capture_points.begin(), p.capture_points.end(), choice.boundary);
-            if (at == p.capture_points.end() || *at != choice.boundary) p.capture_points.insert(at, choice.boundary);
+            auto& stops = p.marks.stops;
+            const auto at = std::lower_bound(stops.begin(), stops.end(), choice.boundary);
+            if (at == stops.end() || *at != choice.boundary) stops.insert(at, choice.boundary);
             s.join_entry = choice.entry;
             s.join_lane = choice.lane;
             s.join = {choice.entry, choice.boundary};
             s.join_boundary = choice.boundary;
             return;
         }
-        s.prefix_entry = inflight_dir_.announce({}, prompt, lane_of(s));
+        if (s.job->job.cache_retention != serve::CacheRetention::no_store)
+            s.prefix_entry = inflight_dir_.announce({}, prompt, lane_of(s));
     }
     // True while s waits for its producer's checkpoint (the capture is synchronous: it exists once the producer has
     // prefilled to the boundary). On release (checkpoint taken, or the producer ended, was cancelled or failed) the
@@ -1015,8 +1026,9 @@ private:
         s.prefilled = cache_.restore(e_, s.session, job.prompt, ms);  // the session holds exactly the restored rows
         s.prefix_restore_ms += ms;
         s.st.cached_tokens = s.prefilled;
-        s.capture_points = cache_.plan(s.n, s.prefilled, job.stable_prefix);
-        s.prefix_entry = inflight_dir_.announce({}, job.prompt, lane_of(s));
+        s.marks = cache_.plan(job, s.prefilled);
+        if (job.cache_retention != serve::CacheRetention::no_store)
+            s.prefix_entry = inflight_dir_.announce({}, job.prompt, lane_of(s));
         if (job.on_progress) job.on_progress({serve::GenerationPhase::prefill, s.prefilled, 0, s.n});
         return false;
     }
@@ -1043,12 +1055,13 @@ private:
         std::vector<serve::GroupCandidate> candidates;
         const auto offer = [&](const Slot& s) {
             const auto rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                s.n - 1 - s.prefilled, px::clip_chunk(s.prefilled, max_rows, s.capture_points)));
+                s.n - 1 - s.prefilled, px::clip_chunk(s.prefilled, max_rows, s.marks.stops)));
             candidates.push_back({lane_of(s), rows, candidates.size(), rows <= 16U ? 0U : 1U});
         };
         offer(*first);
         const auto row_cap = e_.prefill_group_rows(candidates.front().rows);
-        if (row_cap == 0U || (candidates.front().route_class != 0U && !prompt_groups_.explicit_mode)) return {first};
+        // The native capacity rejects profiles and forms whose grouped rows differ from their solo rows.
+        if (row_cap == 0U) return {first};
         const serve::PrefillGroupCapacity capacity{.members = 8, .rows = row_cap, .member_rows = row_cap};
         for (Slot* s : lanes)
             if (s != first && !s->job->ticket->cancelled()) offer(*s);
@@ -1095,13 +1108,20 @@ private:
             fit_chunk_time(rows, ms);
         }
         s.prefilled = length;
-        if (std::binary_search(s.capture_points.begin(), s.capture_points.end(), length))
-            s.prefix_capture_ms += cache_.capture(e_, s.session, s.job->job.prompt, length);
+        const auto& job = s.job->job;
+        const bool live_joiner = s.prefix_entry && std::ranges::any_of(slots_, [&](const Slot& waiter) {
+            return waiter.job && waiter.join_entry == s.prefix_entry && waiter.join.boundary == length &&
+                !waiter.job->ticket->cancelled();
+        });
+        if (!s.job->ticket->cancelled() && job.cache_retention != serve::CacheRetention::no_store &&
+            (s.marks.publishes(length) || live_joiner))
+            s.prefix_capture_ms += cache_.capture(e_, s.session, job.prompt, length,
+                                                !live_joiner && s.marks.intermediate(length));
         (overlapped ? s.prefill_gpu_ms : s.prefill_sync_ms) += ms;
         ++s.prefill_chunks;
         s.grouped_chunks += grouped ? 1U : 0U;
         s.overlapped_chunks += overlapped ? 1U : 0U;
-        auto& job = s.job->job;
+        if (s.job->ticket->cancelled()) { finish(s, {}, "cancelled"); return; }
         if (s.prefilled < s.n - 1) {
             if (job.on_progress) job.on_progress({serve::GenerationPhase::prefill, s.prefilled, 0, s.n});
             return;
@@ -1141,7 +1161,7 @@ private:
             std::uint64_t length = 0;
             try {
                 length = e_.prefill_chunk(s.session, s.job->job.prompt, s.n - 1, s.prefilled,
-                                          px::clip_chunk(s.prefilled, chunk, s.capture_points));
+                                          px::clip_chunk(s.prefilled, chunk, s.marks.stops));
             } catch (const std::exception& ex) {
                 finish(s, ex.what(), "length");
                 return;
@@ -1153,7 +1173,7 @@ private:
         members.reserve(slots.size());
         for (const Slot* s : slots) {
             const auto rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                s->n - 1 - s->prefilled, px::clip_chunk(s->prefilled, chunk, s->capture_points)));
+                s->n - 1 - s->prefilled, px::clip_chunk(s->prefilled, chunk, s->marks.stops)));
             members.push_back({s->session, s->job->job.prompt, s->n - 1, s->prefilled, rows});
         }
         try {
@@ -1398,6 +1418,11 @@ int main(int argc, char** argv) {
             return plan.decision.ok ? 0 : 3;
         }
         std::cerr << "strix-cuda-qwen-serve: loading " << o.engine.model_gguf << std::endl;
+        qp::Prefill engine(o.engine);
+        if (!engine.has_mtp()) {
+            o.engine.mtp_sidecar_gguf.clear();
+            o.engine.draft_vocab.clear();
+        }
         if (!o.engine.mtp_sidecar_gguf.empty() && o.mtp_depth > 0) std::cerr << "strix-cuda-qwen-serve: " << strix::mtp_depth_state_line(o.min_p) << ", mtp_depth=" << o.mtp_depth
             << ", min_p_source=" << o.min_p_source
             << ", context_draft=" << qc::context_mode_name(qc::context_mode_default())
@@ -1407,7 +1432,6 @@ int main(int argc, char** argv) {
             << " ms), copy_wide_accept=" << qc::copy_wide_accept_default()
             << ", context_draft_effective=" << qc::context_mode_name(qc::context_mode_default())
             << ", context_draft_applicable=" << (o.http_slots > 1 ? "cohort" : "single lane") << std::endl;
-        qp::Prefill engine(o.engine);
         o.engine.max_positions = engine.max_positions();  // resolved limit for admission, cache and capabilities
         std::cerr << "strix-cuda-qwen-serve: loaded " << engine.describe() << std::endl;
         if (budget.device_capped()) {
@@ -1433,6 +1457,8 @@ int main(int argc, char** argv) {
         const auto tokenizer = serve::BpeTokenizer::load_gguf(o.engine.model_gguf);
         serve::ApiConfig config;
         config.model_id = o.model_id;
+        config.prefix_intermediate_limit = o.prefix.max_intermediate;
+        config.prefix_mark_block = o.prefix.enabled ? o.prefix.block : 0U;
         config.http_slots = o.http_slots;
         config.api_key = read_key(o.api_key_file);
         config.engine_description = o.http_slots > 1

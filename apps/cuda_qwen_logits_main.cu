@@ -1,5 +1,5 @@
 // Diagnostic teacher forcing over the production CUDA engine; no sampling or draft tokens.
-#include "strix/cuda/qwen_prefill.hpp"
+#include "strix/cuda/qwen_options.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 #include <algorithm>
 #include <cmath>
@@ -28,7 +28,7 @@ template<class T> static void put(std::ofstream& f, T value) {
 int main(int argc, char** argv) {
     try {
         strix::device::bind_cuda_main(argc, argv);
-        if (argc != 9 && argc != 10) throw std::invalid_argument("usage: strix-cuda-qwen-logits MODEL TABLES ROPE IDS POSITIONS CAP OUT BLOCK_ROWS [STEP_ROWS=1] (text uint IDs/positions; positions predict IDS[p+1])");
+        if (argc < 9) throw std::invalid_argument("usage: strix-cuda-qwen-logits MODEL TABLES ROPE IDS POSITIONS CAP OUT BLOCK_ROWS [STEP_ROWS=1] [--profile TIER] (text uint IDs/positions; positions predict IDS[p+1])");
         const auto input = ids(argv[4]);
         std::ifstream pf(argv[5]);
         std::vector<std::uint64_t> positions;
@@ -42,16 +42,28 @@ int main(int argc, char** argv) {
         // Prefill::verify requires a nonempty prefix; the frozen TURBO selections begin at >=64.
         if (positions.front() == 0) throw std::invalid_argument("position zero has no prefilled state; select positions >=1");
         const auto cap = std::stoull(argv[6]), block = std::stoull(argv[8]);
-        const auto step_rows = argc == 10 ? std::stoull(argv[9]) : 1ULL;
+        int first_option = 9;
+        const auto step_rows = argc > first_option && !std::string_view(argv[first_option]).starts_with("--")
+            ? std::stoull(argv[first_option++]) : 1ULL;
         if (cap < input.size() || cap > UINT32_MAX || !block || block > UINT32_MAX)
             throw std::invalid_argument("invalid capacity/block rows");
         if (!step_rows || step_rows > 8) throw std::invalid_argument("teacher STEP_ROWS must be 1..8");
         if (std::filesystem::exists(argv[7])) throw std::invalid_argument("output already exists");
-        qp::Config config;
+        namespace options = strix::cuda::qwen_options;
+        options::Request request;
+        auto& config = request.engine;
+        request.blocks_typed = true;  // preserve positional BLOCK_ROWS through the resolver
+        request.release_by_layer = false;
         config.model_gguf = argv[1]; config.tables_dir = argv[2]; config.rope_table = argv[3];
         config.max_positions = static_cast<std::uint32_t>(cap);
         config.block_schedule = {static_cast<std::uint32_t>(block)};
         config.decode = true; config.export_state = false; config.release_by_layer = false;
+        if (first_option < argc) {
+            for (int i = first_option; i < argc; ++i)
+                if (!options::take(argc, argv, i, request))
+                    throw std::invalid_argument("unknown teacher option: " + std::string(argv[i]));
+            config = options::resolve(request, options::Entry::cli).config;
+        }
         qp::Prefill engine(config);
         std::cerr << "teacher engine: " << engine.describe() << '\n';
         const auto identity = engine.numerical_identity();

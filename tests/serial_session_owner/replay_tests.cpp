@@ -26,6 +26,8 @@ struct MtpServeRequest {
  serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
  std::vector<std::uint32_t> prompt,stop_tokens;
  std::uint32_t stable_prefix=0;
+ std::optional<std::uint64_t> prefix_intermediate_limit;
+ std::vector<std::uint32_t> message_starts;
  std::uint32_t max_tokens=0;
  std::optional<bool> ngram_draft;
  std::function<bool(std::span<const std::uint32_t>)> on_tokens;
@@ -122,11 +124,19 @@ static serve::Json bridge(unsigned mode) {
  using namespace decode_cli;serve::GenerationQueue queue;HttpConstraintRequests constraints;std::vector<std::string> events;
  MtpServeRunner native=[&](const MtpServeRequest& r) {
   events.push_back("native:"+r.session_id);CHECK(r.cache_retention==serve::CacheRetention::no_store && r.ngram_draft==false);
+#ifndef SERIAL_ENTRY
+  CHECK(r.prefix_intermediate_limit==32U);
+  CHECK(r.message_starts==std::vector<std::uint32_t>{0U});
+#endif
   if(mode==1)throw SessionApiError(409,"session_incompatible","incompatible");if(mode==2)throw std::runtime_error("native failure");if(mode==3)throw 17;
   if(r.on_admitted)r.on_admitted();if(r.on_progress)r.on_progress({serve::GenerationPhase::prefill,1,0,1});
   std::uint32_t ids[]={65,66};r.on_tokens(ids);return MtpServeResult{};
  };
  MtpBridgeEngine engine(native,64,constraints,true,true,true);serve::GenerationJob j;j.prompt={10};j.session_id="named";j.cache_retention=serve::CacheRetention::no_store;j.ngram_draft=false;
+#ifndef SERIAL_ENTRY
+ j.prefix_intermediate_limit=32U;
+ j.message_starts={0U};
+#endif
  if(mode==4)j.constraint=std::make_shared<serve::ConstraintSpec>();
  auto a=queue.submit(j);auto b=queue.submit(j);unsigned count=0;execute(queue,engine,[&](const auto&){if(++count==2)queue.shutdown();});
  auto out=serve::Json::array();for(auto t:{a,b}){auto v=stats_json(t->stats());v.set("error",t->error());out.push(v);}out.push(engine.failed());return out;

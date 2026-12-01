@@ -13,6 +13,7 @@
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 
 #include "strix/numeric/rsqrt_exact.hpp"
+#include "strix/weight/formats/ggml_exact.hpp"
 
 #if defined(__HIPCC__)
 #define STRIX_G4_HD __host__ __device__
@@ -79,29 +80,9 @@ STRIX_G4_HD inline float fp16_value(std::uint16_t h) {
     return bit_cast<float>(sign | ((e + 112U) << 23U) | (m << 13U));
 }
 
-// Original packed blocks, little endian: Q8_0=34/32, Q4_K=144/256, Q6_K=210/256 bytes/values.
-STRIX_G4_HD inline float q8_0_value(const std::uint8_t* b, std::uint32_t i) {
-    const int q = b[2U + i] < 128U ? b[2U + i] : int(b[2U + i]) - 256;
-    return fp16_value(load16(b)) * float(q);
-}
-STRIX_G4_HD inline float q4_k_value(const std::uint8_t* b, std::uint32_t i) {
-    const auto j = i / 32U;
-    const auto* s = b + 4;
-    const int scale = j < 4U ? s[j] & 63 : (s[j + 4U] & 15) | ((s[j - 4U] >> 6U) << 4U);
-    const int minimum = j < 4U ? s[j + 4U] & 63 : (s[j + 4U] >> 4U) | ((s[j] >> 6U) << 4U);
-    const auto qbyte = b[16U + (i / 64U) * 32U + i % 32U];
-    const int q = (qbyte >> ((j & 1U) * 4U)) & 15;
-    return fp16_value(load16(b)) * float(scale * q) - fp16_value(load16(b + 2)) * float(minimum);
-}
-STRIX_G4_HD inline float q6_k_value(const std::uint8_t* b, std::uint32_t i) {
-    const auto half = i / 128U, quarter = (i % 128U) / 32U, l = i % 32U;
-    const auto low = b[half * 64U + l + (quarter & 1U) * 32U];
-    const auto high = b[128U + half * 32U + l];
-    const int q = ((low >> (quarter >= 2U ? 4U : 0U)) & 15) | (((high >> (2U * quarter)) & 3) << 4);
-    const auto raw = b[192U + i / 16U];
-    const int s = raw < 128U ? raw : int(raw) - 256;
-    return fp16_value(load16(b + 208)) * float(s * (q - 32));
-}
+using strix::weight::ggml_exact::q8_0_value;
+using strix::weight::ggml_exact::q4_k_value;
+using strix::weight::ggml_exact::q6_k_value;
 
 namespace detail {
 STRIX_G4_HD inline float pow2(int k) { return bit_cast<float>(std::uint32_t(k + 127) << 23U); }

@@ -27,7 +27,7 @@
 //   default  today's exact defaults (exports nothing: the plain invocation, byte for byte)
 //   fast     default + every QUALIFIED bit-changing lever of the engine (and any marked provisional, stamped so)
 //   quality  a quality pack where the engine has one, else default plus one notice
-//   turbo    opt-in by name, never a default: every speed lever under the relative TURBO bar (strix/turbo.hpp). An
+//   turbo    automatically selects qualified TURBO levers in their measured regimes (strix/turbo.hpp). An
 //            empty turbo cell takes the lever's fast cell (value and admission); a cell equal to `off` keeps the lever
 //            out. Its versioned name (Engine::turbo_version) and the weight toggle enter the rank agreement and the
 //            cache namespace even with every lever off. An engine without a versioned name refuses turbo.
@@ -83,6 +83,8 @@ struct Lever {
     bool timed = false;
     // For 0/1 environment switches, match the runtime flag parser with `builtin` as its default.
     std::optional<EnvFlagMatch> env_flag_match{};
+    // An additive opt-in whose builtin is identical to the execution before the row existed.
+    bool omit_builtin_ladder = false;
 };
 
 // True when `value` is one whole item of the comma list `list`.
@@ -1356,6 +1358,7 @@ struct LadderArms {
     std::array<std::vector<std::string>, 3> values;     // standard, fast, turbo; values[t][i] = what lever i runs in t
     std::array<std::vector<std::string>, 3> incumbent;  // what lever i runs in t without any ordinary timing row
     std::array<std::vector<LadderCell>, 3> cells;       // the resolved cell of lever i in t
+    std::vector<std::string> omitted_builtins;          // opt-in rows with an identical incumbent
 
     [[nodiscard]] static constexpr std::size_t slot(Name tier) noexcept {
         return tier == Name::turbo ? 2U : tier == Name::fast ? 1U : 0U;
@@ -1373,12 +1376,24 @@ struct LadderArms {
         out.append(levers[i]).append("=").append(value).append("{").append(identity).append("}");
         return true;
     }
+    // True when lever i at `value` is a dormant additive row left out of ladder keys.
+    [[nodiscard]] bool omitted(std::size_t i, std::string_view value) const noexcept {
+        return i < omitted_builtins.size() && !omitted_builtins[i].empty() && omitted_builtins[i] == value;
+    }
+    [[nodiscard]] bool spell_state(std::string& out, std::size_t i, std::string_view value, bool& first,
+                                   bool omit_builtin = true) const {
+        if (omit_builtin && omitted(i, value)) return true;
+        if (!first) out.append(",");
+        first = false;
+        return spell(out, i, value);
+    }
     // The complete key of an ordinary receipt of `candidate` for `lever` in `tier` (LadderRow::over):
     // kLadderArmVersion; the execution outside the table (Regime::execution); then every lever of the table in table
     // order with its declared identity: the levers before `lever` at the value they run in `tier`, `lever` at its
     // resolved cell of the tier below, every later lever at its incumbent value in `tier` (incumbent grants, exact
     // schedules and explicit settings included, no timing receipt); then "candidate=" and the candidate with its
-    // identity. A timed change therefore extends the complete execution that runs under it, and a later timed change
+    // identity. Dormant additive levers are omitted, except for the candidate's own denominator entry.
+    // A timed change therefore extends the complete execution that runs under it, and a later timed change
     // extends that one in turn: the cells a tier exports are one measured chain from its incumbent execution. Empty
     // (no receipt matches) when the execution is not known, `lever` is not in the table these arms were built from, or
     // any spelled value has no declared identity. Ends with ";tier=<tier>": a key compares one pair of executions for
@@ -1402,10 +1417,9 @@ struct LadderArms {
             return {};
         std::string out(kLadderArmVersion);
         out.append(";").append(execution_key).append(";");
-        for (std::size_t i = 0; i < levers.size(); ++i) {
-            if (i != 0) out.append(",");
-            if (!spell(out, i, i < at ? upper[i] : i == at ? lower[i] : later[i])) return {};
-        }
+        bool first = true;
+        for (std::size_t i = 0; i < levers.size(); ++i)
+            if (!spell_state(out, i, i < at ? upper[i] : i == at ? lower[i] : later[i], first, i != at)) return {};
         out.append(";candidate=");
         if (!spell(out, at, candidate)) return {};
         out.append(";tier=").append(name(tier));
@@ -1417,10 +1431,9 @@ struct LadderArms {
         std::string out(kLadderArmVersion);
         out.append(";").append(execution).append(";");
         const auto& at = values[slot(tier)];
-        for (std::size_t i = 0; i < levers.size() && i < at.size(); ++i) {
-            if (i != 0) out.append(",");
-            if (!spell(out, i, at[i])) return {};
-        }
+        bool first = true;
+        for (std::size_t i = 0; i < levers.size() && i < at.size(); ++i)
+            if (!spell_state(out, i, at[i], first)) return {};
         return out;
     }
 };
@@ -1505,8 +1518,8 @@ template <class Row, class Admission>
     std::string step = " " + std::string(name(tier)) + "=" + std::string(wanted) + " ";
     // The complete key of the execution that runs under this cell (the lower cell of this lever included): only a
     // receipt of exactly that key decides; any other receipt has no effect here.
-    const std::string reference = arms.over(tier, lever.name, wanted);
-    const std::string promotion_reference = arms.promotion_over(tier, lever.name, wanted);
+    const std::string reference = arms.over_execution(regime.execution, tier, lever.name, wanted);
+    const std::string promotion_reference = arms.over_execution(regime.promotion_execution, tier, lever.name, wanted);
     std::string_view identity{};
     if constexpr (requires { lever.identity; }) identity = declared_identity(lever.identity, wanted);
     const auto verdict = ladder_judge(rows, lever.name, wanted, tier, regime, reference, identity, promotion_reference);
@@ -1545,10 +1558,14 @@ template <class Row, class Admission>
 // exactly its incumbent value and the chain is final after one judged pass. `allow_pending` is the run's
 // --allow-pending: an unqualified benchmark cell it runs is part of the reference, and the tier above falls back to it.
 // A table read with timing receipts must declare every row's identities (identity_defect(); std::logic_error at load).
-template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting>
+struct DefaultLeverRegime {
+    constexpr const Regime& operator()(const auto&, const Regime& fallback) const noexcept { return fallback; }
+};
+
+template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting, class RegimeOf = DefaultLeverRegime>
 [[nodiscard]] inline LadderArms ladder_arms(std::span<const Row> table, std::span<const LadderRow> rows,
                                             const Regime& regime, const AdmitOf& admit_of,
-                                            const ExplicitOf& explicit_of = {}, bool allow_pending = false) {
+                                            const ExplicitOf& explicit_of = {}, bool allow_pending = false, const RegimeOf& regime_of = {}) {
     LadderArms arms;
     arms.execution = std::string(regime.execution);
     arms.promotion_execution = std::string(regime.promotion_execution);
@@ -1562,6 +1579,9 @@ template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting>
                 throw std::logic_error("profile ladder: " + defect + " has no declared implementation identity");
         arms.levers.emplace_back(lever.name);
         arms.identities.emplace_back(lever.identity);
+        auto& omitted = arms.omitted_builtins.emplace_back();
+        if constexpr (requires { lever.omit_builtin_ladder; })
+            if (lever.omit_builtin_ladder) omitted = lever.builtin;
     }
     std::vector<LadderRow> grants;
     for (const auto& row : rows) {
@@ -1589,7 +1609,7 @@ template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting>
             const auto lower = tier == Name::standard ? LadderCell{} : arms.cells[LadderArms::slot(tier_below(tier))][i];
             // Legacy adapters still build the common arms to resolve FAST. They cannot select TURBO.
             if (tier == Name::turbo && static_cast<unsigned>(tier) >= std::size(lever.value)) return lower;
-            return ladder_cell(lever, judged, tier, regime, [&](unsigned c) { return admit_of(lever, c); },
+            return ladder_cell(lever, judged, tier, regime_of(lever, regime), [&](unsigned c) { return admit_of(lever, c); },
                                allow_pending, arms, lower);
         };
         const auto run = [&](std::span<const LadderRow> judged) {
@@ -1676,15 +1696,15 @@ inline LadderCell select_profile_cell(const Row& lever, std::span<const LadderRo
 
 // Prepare the ladder and select its profile cell once, in table order. Adapters bind launch precedence
 // (including the arm value of their explicit switches) and write their established receipt schema.
-template <class Row, class Admission, class ArmValue, class Active, class Emit>
+template <class Row, class Admission, class ArmValue, class Active, class Emit, class RegimeOf = DefaultLeverRegime>
 void resolve_rows(std::span<const Row> table, Name tier, const Regime& regime, bool allow_pending,
                   std::span<const LadderRow> registered, std::span<const LadderRow> additional,
                   const Admission& admit, const ArmValue& explicit_arm, const Active& active, const Emit& emit,
-                  bool bind_bands = true) {
+                  bool bind_bands = true, const RegimeOf& regime_of = {}) {
     std::vector<LadderRow> rows(registered.begin(), registered.end());
     rows.insert(rows.end(), additional.begin(), additional.end());
     const auto build_arms = [&] {
-        return ladder_arms(table, std::span<const LadderRow>(rows), regime, admit, explicit_arm, allow_pending);
+        return ladder_arms(table, std::span<const LadderRow>(rows), regime, admit, explicit_arm, allow_pending, regime_of);
     };
     auto arms = build_arms();
     std::deque<std::string> band_references;
@@ -1693,7 +1713,7 @@ void resolve_rows(std::span<const Row> table, Name tier, const Regime& regime, b
         if (!active(lever)) continue;
         const auto column = value_column(lever, tier);
         const auto admit_column = [&](unsigned c) { return admit(lever, c); };
-        emit(lever, column, admit_column, select_profile_cell(lever, rows, tier, regime, admit_column,
+        emit(lever, column, admit_column, select_profile_cell(lever, rows, tier, regime_of(lever, regime), admit_column,
                                                              allow_pending, arms));
     }
 }
@@ -1740,10 +1760,11 @@ struct SwitchPolicy {
     bool admit_builtin_column = false;
 };
 
+template <class RegimeOf = DefaultLeverRegime>
 inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name tier, const Regime& regime,
                                            bool allow_pending, std::span<const LadderRow> registered,
                                            std::span<const LadderRow> additional, const auto& admit,
-                                           const auto& setting, SwitchPolicy policy = {}) {
+                                           const auto& setting, SwitchPolicy policy = {}, const RegimeOf& regime_of = {}) {
     std::vector<Entry> entries;
     resolve_rows(table, tier, regime, allow_pending, registered, additional, admit,
         [&](const Lever& lever) -> std::optional<std::string_view> {
@@ -1777,7 +1798,7 @@ inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name ti
                 apply_ladder(entry, tier, admit_column, std::move(cell));
             }
             entries.push_back(std::move(entry));
-        });
+        }, true, regime_of);
     return entries;
 }
 

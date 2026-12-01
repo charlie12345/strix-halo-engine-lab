@@ -36,11 +36,13 @@ struct Options {
     std::optional<sv::CohortCliOptions> session_cli;
     pair::Settings pair;                    // --rank / --model / --port / --ctx (the native rank's parser)
     std::string tokenizer;                  // --tokenizer PATH: default MODEL/tokenizer.json
+    std::string prompt_u32;                 // raw token input for the served route's one-shot CLI
     std::uint32_t max_tokens = pair::kDefaultMaxTokens;  // --max-tokens N: default reply cap (shared ApiConfig)
     std::string model_id;                   // --model-id NAME: the id the API reports (default: the chat binding's)
     bool max_tokens_given = false;
     std::uint32_t slots = kCohortSlots;
     bool slots_given = false;
+    bool pair_decode_batch = false;        // explicit pending device identity and throughput receipts
     bool print_effective_config = false;    // --print-effective-config
     bool help = false;                      // --help
 };
@@ -65,7 +67,7 @@ struct LeaderAssets {
     sv::CohortConfig config;
     sv::CohortRetention retention;
     std::function<std::shared_ptr<const sv::CohortTurn>(const sv::GenerationJob&)> turn;
-    std::chrono::microseconds arrival_gather{};
+    std::chrono::microseconds arrival_gather{sv::CohortSessionHooks::kArrivalGather};
     bool greedy_id_only = false;
     std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
 };

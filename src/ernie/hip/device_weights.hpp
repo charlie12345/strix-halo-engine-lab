@@ -120,11 +120,14 @@ public:
             const auto image = expert_pack_->sp2_image(name);
             return upload_matrix(name, wd::Format::sp2_b32, unsigned(columns * 2U), unsigned(rows), image);
         }
+        const auto window = row_window(name, rows);  // tensor-parallel share: rows [first, first + count)
         if (t.wire_dtype == "BF16") {
             std::vector<std::uint8_t> image(rows * columns * 2U);
             read_raw(t, image, name);
-            return upload_matrix(name, wd::Format::bf16, unsigned(columns), unsigned(rows), image);
+            const auto bytes = std::span<const std::uint8_t>(image).subspan(window.first * columns * 2U, window.second * columns * 2U);
+            return upload_matrix(name, wd::Format::bf16, unsigned(columns), unsigned(window.second), bytes);
         }
+        if (t.wire_dtype == "I8" && window.second != rows) throw std::runtime_error("ERNIE device: no row window for MXFP4 " + name);
         if (t.wire_dtype == "I8") {  // split MXFP4 expert matrix: two E2M1 per byte + one E8M0 per 32 inputs
             const auto& s = tensor(inverse_scale_name(name));
             const auto inputs = columns * 2U, blocks = inputs / 32U;
@@ -154,11 +157,18 @@ public:
         if (!weight::read_float_slice(raw, scales)) throw std::runtime_error("ERNIE device: scale plane of " + name);
         const Fp8 fp8(codes, scales, rows, columns);
         const auto row_bytes = wd::row_bytes(wd::Format::e4m3_b128, columns);
-        std::vector<std::uint8_t> image(rows * row_bytes);
-        for (std::size_t o = 0; o < rows; ++o) fp8.pack_row_blocks(o, std::span(image.data() + o * row_bytes, row_bytes));
-        return upload_matrix(name, wd::Format::e4m3_b128, unsigned(columns), unsigned(rows), image);
+        std::vector<std::uint8_t> image(window.second * row_bytes);
+        for (std::size_t o = 0; o < window.second; ++o)
+            fp8.pack_row_blocks(window.first + o, std::span(image.data() + o * row_bytes, row_bytes));
+        return upload_matrix(name, wd::Format::e4m3_b128, unsigned(columns), unsigned(window.second), image);
     }
 
+    // Tensor-parallel share of a projection (before its first matrix()): the device image keeps output rows
+    // [first, first + count) only (FP8 / BF16; a row's image and bits are those of the whole matrix: row-local scales).
+    void set_row_window(const std::string& name, std::size_t first, std::size_t count) {
+        if (matrices_.contains(name)) throw std::logic_error("ERNIE device: row window after upload: " + name);
+        windows_[name] = {first, count};
+    }
     // A row image packed by the caller (format-specific binder), registered under `key`.
     const Matrix& upload_matrix(const std::string& key, wd::Format format, unsigned inputs, unsigned outputs,
                                 std::span<const std::uint8_t> image) {
@@ -230,6 +240,14 @@ private:
     std::unique_ptr<CheckpointWeights> host_;
     std::unique_ptr<moe_core::PackedExpertRows> expert_pack_;
     std::map<std::string, Matrix> matrices_;
+    std::map<std::string, std::pair<std::size_t, std::size_t>> windows_;  // set_row_window: name -> (first, count)
+    std::pair<std::size_t, std::size_t> row_window(const std::string& name, std::size_t rows) const {
+        const auto it = windows_.find(name);
+        if (it == windows_.end()) return {0, rows};
+        if (it->second.second == 0U || it->second.first + it->second.second > rows)
+            throw std::runtime_error("ERNIE device: row window outside " + name);
+        return it->second;
+    }
     bool decoded_tile_, expert_grouping_;
     std::map<std::string, const float*> vectors_;
     std::vector<void*> owned_;

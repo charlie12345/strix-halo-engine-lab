@@ -80,19 +80,19 @@ inline unsigned* da16_counters(bool setup = false) {
 // Reuse (MoE header reuse, STRIX_QPF2K_MOE_HDR): the body skips reloading the superblock header / Q5_K qh words that the
 // register stage already holds (hip_moe_f16x_project_body.inc); the base kernel instantiates Reuse = false.
 // Clamp (K-quant envelope, clamped routed experts): project_prefill_f16x_clamped's body (project_f16x_body_clamped, Q4_K).
-template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false>
+template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false,class Tile=F16TileX<Tune,0U>>
 __device__ __forceinline__ void project_prefill_f16x_da16_entry(const unsigned char* gate,const unsigned char* up,
     const PrefillRows& view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list=nullptr,
     float swiglu_limit=0.0F) {
-    using L=F16LdsOf<F16TileX<Tune,0U>>;
+    using L=F16LdsOf<Tile>;
     __shared__ __align__(16) typename L::Stage sb[1];
     __shared__ typename L::Rows rows;
     __shared__ unsigned last;
-    __shared__ float scale_of[F16TileX<Tune,0U>::Batch];
+    __shared__ float scale_of[Tile::Batch];
     if constexpr(Listed)if(blockIdx.y>=list[0])return;
     const unsigned batch=Listed?list[1U+blockIdx.y]:blockIdx.y,t=threadIdx.x;
-    if constexpr(Clamp)project_f16x_body_clamped<Tune,Reuse>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows,swiglu_limit);
-    else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
+    if constexpr(Clamp)project_f16x_body_clamped<Tune,Reuse,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows,swiglu_limit);
+    else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
     const auto& csr=view.csr;
     // The body's own guard (bit 8 masked: it may be set by other CTAs meanwhile, the rest is fixed before the launch).
     if((csr.summary[0]&~projection_nonfinite)||batch>=csr.summary[2])return;
@@ -126,17 +126,17 @@ __global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_prefill_
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
     project_prefill_f16x_da16_entry<Q5K,Tune,false>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
-template<bool Q5K,unsigned Tune>
-__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
+template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>>
+__global__ __launch_bounds__((Tile::Threads)) void project_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
-    project_prefill_f16x_da16_entry<Q5K,Tune,true>(gate,up,view,hidden,outputs,a16,arrive,image);
+    project_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
 // K-quant envelope, clamped routed experts: project_prefill_f16x_clamped (header reuse on, same launch bounds) + the image.
-template<unsigned Tune>
-__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads),prefill_core2_min_waves(Tune,0U)) void project_prefill_f16x_clamped_da16(
+template<unsigned Tune,class Tile=F16TileX<Tune,0U>>
+__global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) void project_prefill_f16x_clamped_da16(
     const unsigned char* gate,const unsigned char* up,PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,
     uint4* image,float swiglu_limit) {
-    project_prefill_f16x_da16_entry<false,Tune,true,false,0U,true>(gate,up,view,hidden,outputs,a16,arrive,image,nullptr,swiglu_limit);
+    project_prefill_f16x_da16_entry<false,Tune,true,false,0U,true,Tile>(gate,up,view,hidden,outputs,a16,arrive,image,nullptr,swiglu_limit);
 }
 // Down: down_prefill_f16x (Core 0, no probe bits) with A staged from the image. B, the K chain and the epilogue are the base's.
 template<bool Q51,unsigned Tune,bool UniformA>

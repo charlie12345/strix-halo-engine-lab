@@ -50,6 +50,10 @@ inline constexpr unsigned kGroupA = 32;   // activation group
 inline constexpr unsigned kGroupsPerBlock = kBlock / kGroupA;
 inline constexpr int kUMax = 255;
 inline constexpr unsigned kMaxInputs = 131072;  // keeps |C| < 2^23 (a signed 24-bit multiply operand)
+[[nodiscard]] constexpr bool dense_shape(unsigned inputs, unsigned outputs) {
+    return inputs != 0U && inputs % kBlock == 0U && inputs <= kMaxInputs &&
+           outputs != 0U && outputs % 16U == 0U;
+}
 static_assert(std::int64_t{kMaxInputs} * 49 < (std::int64_t{1} << 23), "cumulative C must fit a signed 24-bit operand");
 static_assert(std::int64_t{kBlock} * 49 * kUMax < (std::int64_t{1} << 24), "a block's t must convert to FP32 exactly");
 

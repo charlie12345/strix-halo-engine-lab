@@ -221,7 +221,10 @@ __global__ void __launch_bounds__(256) pack_row_e4m3(const T* src, std::size_t s
         mx = fmaxf(mx, fabsf(value));
     }
     if (__syncthreads_or(bad)) {
-        if (threadIdx.x == 0U) atomicExch(dst.failure, 1U);
+        if (threadIdx.x == 0U) {
+            atomicExch(dst.failure, 1U);
+            if (dst.sticky_failure) atomicOr(dst.sticky_failure, 1U);
+        }
         return;
     }
 #pragma unroll

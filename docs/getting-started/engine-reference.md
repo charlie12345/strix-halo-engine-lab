@@ -100,9 +100,11 @@ ninja -C build strix-hip-decode-token
 
 ## Command line
 
-TURBO (`--profile turbo`, opt-in by name, never a default) is shared by Qwen,
-DS41 pair, GLM pair and MiniMax pair ([turbo.hpp](../../include/strix/turbo.hpp)):
-versioned names `qwen-turbo-v1`, `ds41-turbo-v1`, `glm-turbo-v1`,
+FAST is the default profile. EXACT is bit-exact to the engine reference.
+Under `--profile turbo`, qualified TURBO levers turn on automatically in
+regimes where they beat FAST. Qwen, DS41 pair, GLM pair and MiniMax pair use
+the [shared resolver](../../include/strix/turbo.hpp) with versioned names
+`qwen-turbo-v1`, `ds41-turbo-v1`, `glm-turbo-v1`,
 `minimax-turbo-v1`; an empty turbo cell takes the lever's fast cell; every lever
 keeps its own on/off switch (CLI > environment > profile > builtin). The weight
 toggle `--turbo-weights native|onfly|converted` (`--turbo-weight-bits`,
@@ -111,8 +113,9 @@ with its reason, and a request the build cannot load refuses the run. TURBO
 states use their own cache namespace (`STRIX_TURBO_CACHE_NS`, exported by the
 profile) even with every lever off, and ranks must agree on it. MiniMax rank's
 per-phase timing session is now `--timing-profile NAME:PROMPT.u32:STEPS` (the
-old `--profile NAME:PROMPT.u32:STEPS` still works, with a notice). Quality bar:
-`tools/strix-gate/fast_logit_gate.py compare --mode turbo` (see its README).
+old `--profile NAME:PROMPT.u32:STEPS` still works, with a notice).
+The [TURBO quality gate](../../tools/strix-gate/README.md#turbo-tier-qual---tier-turbo)
+uses `gate_v2.py qual --tier turbo`.
 
 KV precision uses the shared `--kv PRECISION` resolver on routes that expose it.
 The serving configuration key is `kv`. EXACT requires the route's native precision.
@@ -147,7 +150,8 @@ regime only: prefill blocks of at least `--expert-turbo-rows N` rows (`STRIX_QRT
 FAST decode. The rule is in the arithmetic contract (`+experts[prefill_rows>=N:...,else:...]`) and in the effective
 config (`expert_regime`); `--expert-turbo off` gives FAST. Lower precision than FAST. 32K logit gate, 4 prompts x 128
 rows: the regime (`--profile turbo`, default rows) KL 0.00906, top-1 0.9844, dNLL +0.00102; int8 in every MoE call
-(`--expert-turbo-rows off`) KL 0.00948, top-1 0.9785, dNLL +0.00543. Explicit only, never a default.
+(`--expert-turbo-rows off`) KL 0.00948, top-1 0.9785, dNLL +0.00543. The reported bundle needs qualification
+for automatic selection via the model preset.
 
 Qwen accepts `--profile default|fast|quality|turbo` for CLI decode, `--http-serve`,
 MTP and the MTP qualification runner. Omission means `default`: it exports no

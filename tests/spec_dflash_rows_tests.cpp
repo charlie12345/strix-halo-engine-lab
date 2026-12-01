@@ -3,15 +3,20 @@
 // non-finite logits raise the failure word and never enter), the grouped convolution equals its formula, and the
 // selector's edge scores + greedy path follow the chosen predecessor (anchor at step 0, softcap after the correction).
 
-#include "attn_core/masks.hpp"
-#include "spec/dflash_rows.hpp"
+#include "attn_core/dense_flash_keysplit.hpp"
+#include "strix/exec/draft_graph.hpp"
+#include "strix/session/step_replay.hpp"
+#include "spec/dflash/dflash_rows.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -58,18 +63,172 @@ void staged_top_k(const std::vector<float>& logits, unsigned rows, unsigned voca
 
 void test_block_row_window() {
     using strix::attn_core::mask::block_row_range;
+    using strix::attn_core::mask::block_tile_range;
     constexpr unsigned rows = 8U;
-    for (const unsigned anchor : {0U, 3U, 2047U, 2048U, 2049U, 4096U}) {
-        for (const unsigned window : {0U, 1U, 4U, 2048U}) {
+    for (const unsigned anchor : {0U, 3U, 1023U, 1024U, 2047U, 2048U, 2049U, 4096U, 131072U}) {
+        for (const unsigned window : {0U, 1U, 4U, 1024U, 2048U}) {
+            const auto tiles = block_tile_range(anchor, rows, window, true);
+            const auto fixed = block_tile_range(anchor, rows, window, false);
+            const unsigned row_zero_begin = window != 0U && anchor >= window ? anchor - window + 1U : 0U;
+            const unsigned fixed_begin = window != 0U && anchor > window ? anchor - window : 0U;
+            expect(tiles.begin == row_zero_begin && tiles.end == anchor + rows, "tiles cover exactly the first row");
+            expect(fixed.begin == fixed_begin && fixed.end == anchor + rows, "fixed tiles retain the checkpoint window");
             for (unsigned row = 0; row < rows; ++row) {
                 const auto range = block_row_range(anchor, rows, row, window);
+                expect(range.begin >= tiles.begin && range.end == tiles.end, "tile pruning keeps every row's live keys");
                 for (unsigned key = 0; key <= anchor + rows; ++key) {
+                    // Independent membership check for the DFlash host forward.
                     const bool context = key < anchor && (window == 0U || anchor + row - key < window);
                     const bool block = key >= anchor && key < anchor + rows;
                     expect(range.contains(key) == (context || block), "sliding context and full bidirectional block");
                 }
             }
         }
+    }
+    constexpr unsigned window = 2048U;
+    constexpr unsigned anchor = 2U * (window + rows - 1U) - 4U;
+    constexpr auto tiles = block_tile_range(anchor, rows, window, true);
+    constexpr auto legacy = block_tile_range(anchor, rows, window, false);
+    constexpr auto slots = window + rows - 1U;
+    static_assert(tiles.end - tiles.begin == slots);
+    static_assert(legacy.end - legacy.begin == slots + 1U);
+    static_assert(tiles.begin % slots > (tiles.end - 1U) % slots); // the tight ring wraps
+    std::vector<unsigned> ring(slots);
+    for (unsigned key = tiles.begin; key < tiles.end; ++key) ring[key % slots] = key;
+    for (unsigned row = 0; row < rows; ++row) {
+        const auto live = block_row_range(anchor, rows, row, window);
+        for (unsigned key = live.begin; key < live.end; ++key)
+            expect(ring[key % slots] == key, "the first-row tile range sizes a wrapping ring without aliasing");
+    }
+}
+
+struct SplitMath {
+    static float exp2(float x) { return std::exp2(x); }
+    static float fma(float a, float b, float c) { return std::fma(a, b, c); }
+};
+
+void test_block_key_splits() {
+    namespace dense = strix::attn_core::dense;
+    namespace mask = strix::attn_core::mask;
+    constexpr unsigned rows = 8U, window = 2048U;
+    for (const bool row_window : {false, true}) {
+        for (const unsigned anchor : {0U, 127U, 2048U, 2173U, 128000U}) {
+            const auto plan = dense::block_key_split_plan(anchor, rows, window, row_window);
+            const auto whole = row_window ? mask::block_row_range(anchor, rows, 0U, window)
+                                          : mask::block_range(anchor, rows, window);
+            expect(plan.first == whole.begin && plan.last + 1U == whole.end,
+                   "block splits cover just the visible union");
+            expect(plan.splits >= 1U && plan.splits <= dense::block_key_split_capacity(rows, window),
+                   "live splits fit the replay grid");
+            expect(anchor < window || (plan.keys <= window + rows && plan.splits > 1U),
+                   "split work stays bounded at long context");
+            unsigned cursor = whole.begin;
+            for (unsigned split = 0; split < plan.splits; ++split) {
+                expect(plan.chunk_begin(split) == cursor && plan.chunk_end(split) > cursor,
+                       "split intervals have no gaps or overlap");
+                if (split != 0U) expect(cursor % 32U == 0U, "interior cuts keep whole hardware tiles");
+                cursor = plan.chunk_end(split);
+            }
+            expect(cursor == whole.end, "last split ends with the query block");
+            for (unsigned row = 0; row < rows; ++row) {
+                const auto visible = row_window ? mask::block_row_range(anchor, rows, row, window) : whole;
+                for (const bool constant_scores : {true, false}) {
+                    constexpr unsigned pitch = 3U;
+                    std::vector<float> records(std::size_t{plan.splits} * pitch);
+                    const auto score = [constant_scores](unsigned key) {
+                        return constant_scores ? 0.0F : static_cast<float>(key % 19U) * 0.125F;
+                    };
+                    const auto value = [](unsigned key) { return static_cast<float>(key % 31U) * 0.25F; };
+                    double ref_num = 0.0, ref_den = 0.0;
+                    for (unsigned key = visible.begin; key < visible.end; ++key) {
+                        const double weight = std::exp2(double(score(key)));
+                        ref_den += weight;
+                        ref_num += weight * double(value(key));
+                    }
+                    unsigned seen = 0U;
+                    for (unsigned split = 0; split < plan.splits; ++split) {
+                        const unsigned begin = std::max(visible.begin, plan.chunk_begin(split));
+                        const unsigned end = std::min(visible.end, plan.chunk_end(split));
+                        auto* record = records.data() + std::size_t{split} * pitch;
+                        record[0] = mask::excluded_score;
+                        for (auto key = begin; key < end; ++key) record[0] = std::max(record[0], score(key));
+                        for (auto key = begin; key < end; ++key) {
+                            const float weight = std::exp2(score(key) - record[0]);
+                            record[1] += weight;
+                            record[2] = std::fma(weight, value(key), record[2]);
+                            ++seen;
+                        }
+                    }
+                    expect(seen == visible.end - visible.begin, "split masks keep exactly the row's keys");
+                    const auto merged = dense::merge_block_split_component<SplitMath>({records.data(), pitch, plan.splits}, 0U);
+                    const auto single = static_cast<float>(ref_num / ref_den);
+                    expect(constant_scores ? std::bit_cast<std::uint32_t>(merged) == std::bit_cast<std::uint32_t>(single)
+                                           : std::abs(merged - single) <= 4.0e-6F,
+                           "ascending merge matches single-pass attention");
+                }
+            }
+        }
+    }
+    expect(dense::block_key_split_plan(0U, 0U, window, true).splits == 0U &&
+           dense::block_key_split_plan(128000U, rows, 0U, true).splits == 0U,
+           "block split requires a bounded, nonempty query");
+}
+
+void test_draft_graph_metadata() {
+    namespace exec = strix::exec;
+    constexpr unsigned block = 8U, pitch = 2U, ring_slots = 13U, steps = 7U, candidates = 2U;
+    constexpr exec::DraftGraphShape captured{steps, block, 15U};
+    using strix::session::StepReplayAction;
+    strix::session::StepReplayPolicy capture;
+    expect(capture.select_bound(captured.proposals) == StepReplayAction::capture, "first use records one graph");
+    capture.captured(captured.proposals);
+    std::array<std::uint16_t, 64> tap_storage{};
+    for (unsigned i = 0; i < tap_storage.size(); ++i) tap_storage[i] = to_bf16(static_cast<float>(i));
+    expect(exec::draft_eager_context_end(7U, 42U, 16U, block) == 39U &&
+           exec::draft_eager_context_end(7U, 32U, 16U, block) == 32U,
+           "only the existing short eager tail can move into the graph");
+
+    std::array<std::uint16_t, 32> codebook{};
+    for (unsigned i = 0; i < codebook.size(); ++i) codebook[i] = to_bf16(static_cast<float>(i % 4U) - 1.0F);
+    std::array<std::uint32_t, steps * candidates> ids{};
+    std::array<float, steps * candidates> unary{};
+    for (unsigned i = 0; i < ids.size(); ++i) ids[i] = 1U + i;
+    const std::array<float, steps> hidden{1.0F, 2.0F, -1.0F, -2.0F, 2.0F, 0.5F, 1.0F};
+    for (const unsigned delta : {0U, 1U, 3U, 7U, block}) {
+        const exec::DraftGraphInput input{tap_storage.data() + (delta % 2U) * pitch, 11U, delta, 11U + delta, delta};
+        const exec::DraftGraphShape current{steps, block, 15U};
+        expect(captured == current && capture.select_bound(current.proposals) == StepReplayAction::replay,
+               "tap pointer, delta and frontier reuse the captured program");
+        expect(!(captured == exec::DraftGraphShape{steps - 1U, block, 15U}), "proposal shape changes capture identity");
+
+        std::array<float, block * pitch> wide{};
+        run(wide.size(), WidenGraphTaps{&input, wide.data(), pitch});
+        std::array<std::uint16_t, ring_slots * pitch> ring_k{}, ring_v{};
+        unsigned failure = 0U;
+        run(wide.size(), StoreIndirectKv{wide.data(), wide.data(), ring_k.data(), ring_v.data(),
+            &input.tap_begin, &input.tap_rows, pitch, ring_slots, &failure});
+        std::array<std::uint16_t, ring_slots * pitch> eager_ring{};
+        for (unsigned row = 0; row < delta; ++row) {
+            const auto source = (input.tap_begin + row) * pitch;
+            const auto dest = ((input.tap_begin + row) % ring_slots) * pitch;
+            std::copy_n(input.taps + source, pitch, eager_ring.data() + dest);
+        }
+        expect(failure == 0U && ring_k == eager_ring && ring_v == eager_ring,
+               "metadata gather and predicated stores match eager writes across wrap");
+
+        std::array<float, steps * candidates * candidates> scores{}, eager_scores{};
+        const EdgeScores edge{unary.data(), ids.data(), hidden.data(), codebook.data(), codebook.data(), 0U,
+                              static_cast<unsigned>(codebook.size()), candidates, 1U, 30.0F, false, scores.data(), &failure};
+        run(scores.size(), AtResidentAnchor{edge, &input});
+        auto eager_edge = edge;
+        eager_edge.anchor = input.anchor;
+        eager_edge.scores = eager_scores.data();
+        run(eager_scores.size(), eager_edge);
+        std::array<std::uint32_t, steps> picks{}, eager_picks{};
+        std::array<float, steps> confidence{}, eager_confidence{};
+        run(1U, GreedyPath{scores.data(), ids.data(), steps, candidates, picks.data(), confidence.data()});
+        run(1U, GreedyPath{eager_scores.data(), ids.data(), steps, candidates, eager_picks.data(), eager_confidence.data()});
+        expect(picks == eager_picks && confidence == eager_confidence, "metadata replay keeps eager drafter IDs and confidence");
     }
 }
 
@@ -105,13 +264,44 @@ void test_top_k() {
         }
     }
     // All finite: no failure.
-    std::vector<float> logits(2000, 1.0F);
+    std::vector<float> logits(2000, 0.0F);
+    logits[1] = -0.0F;
     std::vector<float> values;
     std::vector<std::uint32_t> ids;
     unsigned failure = 7U;
     staged_top_k(logits, 1U, 2000U, 16U, values, ids, failure);
     expect(failure == 0U, "finite logits leave the failure word clear");
-    for (unsigned j = 0; j < 16U; ++j) expect(ids[j] == j, "all-equal logits select the lowest ids in order");
+    for (unsigned j = 0; j < 16U; ++j) {
+        expect(ids[j] == j, "all-equal logits select the lowest ids in order");
+        expect(std::bit_cast<std::uint32_t>(values[j]) == std::bit_cast<std::uint32_t>(logits[j]),
+               "staged selection preserves raw logit bits, including signed zero");
+    }
+}
+
+void test_radix_order() {
+    constexpr unsigned k = 16U;
+    std::vector<float> score(2011);
+    std::vector<std::uint64_t> keys(score.size());
+    for (unsigned pattern = 0; pattern < 4U; ++pattern) {
+        TopList<k> reference;
+        reference.clear();
+        for (unsigned i = 0; i < score.size(); ++i) {
+            switch (pattern) {
+            case 0: score[i] = i % 2U == 0U ? 0.0F : -0.0F; break;
+            case 1: score[i] = std::nextafter(1.0F, i % 17U == 0U ? 2.0F : 0.0F); break;
+            case 2: score[i] = -static_cast<float>(i % 20U) * 0.042F; break;
+            default: score[i] = i < 7U ? static_cast<float>(i) : std::numeric_limits<float>::infinity(); break;
+            }
+            if (std::isfinite(score[i])) reference.offer(score[i] == 0.0F ? 0.0F : score[i], i, k);
+            keys[i] = rank_key(score[i], i);
+        }
+        std::partial_sort(keys.begin(), keys.begin() + k, keys.end(), std::greater<>{});
+        for (unsigned i = 0; i < k; ++i) {
+            const float value = rank_value(keys[i]);
+            expect(reference.id[i] == rank_id(keys[i]), "radix key preserves exact order and lower-ID ties");
+            expect(std::memcmp(&value, &reference.value[i], sizeof(value)) == 0, "radix key preserves FP32 or canonical padding");
+        }
+    }
 }
 
 void test_conv() {
@@ -123,8 +313,11 @@ void test_conv() {
     for (auto& x : in) x = u(rng);
     for (auto& x : delta) x = u(rng);
     for (auto& x : base) x = to_bf16(u(rng));
+    std::vector<float> rounded(in.size());
     for (unsigned side = 0; side < 2U; ++side) {
         run(in.size(), GroupedConv{in.data(), base.data(), delta.data(), out.data(), width, taps, group, side});
+        run(in.size(), GroupedConv<std::uint16_t, true>{in.data(), base.data(), delta.data(), rounded.data(),
+                                                       width, taps, group, side});
         for (unsigned r = 0; r < rows; ++r)
             for (unsigned c = 0; c < width; ++c) {
                 float acc = 0.0F;
@@ -132,11 +325,15 @@ void test_conv() {
                     acc = acc + (decode_bf16(base[(std::size_t{side} * taps + t) * width + c]) +
                                  delta[std::size_t{r} * 2U * taps * groups + (side * taps + t) * groups + c / group]) *
                                     in[std::size_t{r - t} * width + c];
-                expect(out[std::size_t{r} * width + c] == bf16_round(acc), "grouped convolution equals its formula");
+                const auto i = std::size_t{r} * width + c;
+                expect(std::bit_cast<std::uint32_t>(out[i]) == std::bit_cast<std::uint32_t>(acc),
+                       "grouped convolution matches the FP32 reference bits");
+                expect(std::bit_cast<std::uint32_t>(rounded[i]) == std::bit_cast<std::uint32_t>(bf16_round(acc)),
+                       "resident boundary rounds the reference value to BF16");
             }
         // Row 0 reads only itself (no row before the anchor row).
-        expect(out[0] == bf16_round((decode_bf16(base[std::size_t{side} * taps * width]) +
-                                     delta[side * taps * groups]) * in[0]), "row 0 sees tap 0 only");
+        expect(out[0] == (decode_bf16(base[std::size_t{side} * taps * width]) +
+                          delta[side * taps * groups]) * in[0], "row 0 sees tap 0 only");
     }
 }
 
@@ -154,11 +351,12 @@ void test_selector() {
     for (auto& x : cand) x = id(rng);
     for (auto& x : pred) x = to_bf16(u(rng));
     for (auto& x : succ) x = to_bf16(u(rng));
+    unsigned failure = 0U;
     for (const bool before : {false, true}) {
         const float cap = 30.0F;
         std::vector<float> scores(std::size_t{steps} * K * K);
         run(scores.size(), EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), anchor, vocab, K,
-                                      rank, cap, before, scores.data()});
+                                      rank, cap, before, scores.data(), &failure});
         std::vector<std::uint32_t> picks(steps);
         run(1U, GreedyPath{scores.data(), cand.data(), steps, K, picks.data()});
         // The optional confidence output leaves the picks unchanged and holds each pick's softmax over its K options.
@@ -173,15 +371,20 @@ void test_selector() {
             unsigned best = 0U;
             float best_score = -std::numeric_limits<float>::infinity();
             for (unsigned c = 0; c < K; ++c) {
-                float dot = 0.0F;
-                for (unsigned q = 0; q < rank; ++q)
-                    dot = dot + (decode_bf16(pred[std::size_t{prev} * rank + q]) * hidden[std::size_t{j} * rank + q]) *
-                                    decode_bf16(succ[std::size_t{cand[std::size_t{j} * K + c]} * rank + q]);
+                float p[8]{};
+                for (unsigned q = 0; q < rank; ++q) {
+                    const float weighted = decode_bf16(pred[std::size_t{prev} * rank + q]) *
+                                           hidden[std::size_t{j} * rank + q];
+                    p[q % 8U] += weighted * decode_bf16(succ[std::size_t{cand[std::size_t{j} * K + c]} * rank + q]);
+                }
+                const float dot = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
                 float s = unary[std::size_t{j} * K + c];
                 if (before) s = cap * std::tanh(s / cap);
                 float e = s + dot;
                 if (!before) e = cap * std::tanh(e / cap);
-                expect(scores[(std::size_t{j} * K + (j == 0U ? 0U : prev_index)) * K + c] == e, "edge score formula");
+                const auto i = (std::size_t{j} * K + prev_index) * K + c;
+                expect(std::bit_cast<std::uint32_t>(scores[i]) == std::bit_cast<std::uint32_t>(e),
+                       "edge score matches the reference reduction bits");
                 if (c == 0U || e > best_score) {
                     best = c;
                     best_score = e;
@@ -202,17 +405,25 @@ void test_selector() {
     // Anchor ids beyond the codebooks clamp to the last row (as the host reference).
     std::vector<float> scores(std::size_t{1U} * K * K), clamped(scores.size());
     run(scores.size(), EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), vocab + 50U, vocab, K,
-                                  rank, 30.0F, false, scores.data()});
+                                  rank, 30.0F, false, scores.data(), &failure});
     run(clamped.size(), EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), vocab - 1U, vocab, K,
-                                   rank, 30.0F, false, clamped.data()});
-    expect(scores == clamped, "anchor beyond the codebooks reads the last row");
+                                   rank, 30.0F, false, clamped.data(), &failure});
+    expect(scores == clamped && failure == 0U, "anchor beyond the codebooks reads the last row");
+    cand[0] = std::numeric_limits<std::uint32_t>::max();
+    EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), anchor, vocab, K,
+               rank, 30.0F, false, scores.data(), &failure}(0U);
+    expect(failure != 0U && scores[0] == -std::numeric_limits<float>::infinity(),
+           "a vacant top-k entry is rejected before indexing a codebook");
 }
 
 }  // namespace
 
 int main() {
     test_block_row_window();
+    test_block_key_splits();
+    test_draft_graph_metadata();
     test_top_k();
+    test_radix_order();
     test_conv();
     test_selector();
     if (failures) {

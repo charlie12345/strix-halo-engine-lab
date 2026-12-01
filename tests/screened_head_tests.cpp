@@ -8,6 +8,7 @@
 // It prints the mean candidate counts (the screen's tightness) for Gaussian-like and peaked rows.
 #include "core/screened_head.hpp"
 #include "core/screened_head_plan.hpp"
+#include "core/screened_sampled_head.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -324,10 +325,11 @@ void rescore_plan_tests() {
 
 void builder_tests() {
     expect(sh::plane_layout(2304U, 4U).row_bytes == 1296U, "layout 2304x4");
+    expect(sh::plane_layout(2304U, 2U).row_bytes == 720U, "layout 2304x2");
     expect(sh::plane_layout(2304U, 8U).row_bytes == 2448U, "layout 2304x8");
     expect(sh::plane_layout(4096U, 8U).row_bytes % 2048U != 0U, "pitch never a 2 KiB multiple");
     for (unsigned width : {32U, 64U, 128U, 256U, 1024U, 2048U, 4096U, 6144U, 8192U})
-        for (unsigned bits : {4U, 8U}) {
+        for (unsigned bits : {2U, 4U, 8U}) {
             const auto l = sh::plane_layout(width, bits);
             expect(l.row_bytes % 16U == 0U && l.row_bytes % 2048U != 0U, "layout pitch rule", width, bits);
         }
@@ -337,7 +339,7 @@ void builder_tests() {
     const unsigned rows = 50U, k = 96U;
     std::vector<std::uint16_t> w(std::size_t{rows} * k);
     for (auto& v : w) v = bf16_encode(gauss(rng));
-    for (unsigned bits : {4U, 8U}) {
+    for (unsigned bits : {2U, 4U, 8U}) {
         const auto plane = sh::build_plane(w, k, rows, bits);
         expect(plane.usable && plane.rows == rows && plane.data.size() == rows * plane.layout.row_bytes, "plane shape");
         for (unsigned r = 0; r < rows; ++r) {
@@ -449,6 +451,68 @@ void pass1_schedule_tests() {
     std::puts("screened-head pass1 schedule: lanes 1..32, tiles 1/2/4, one-wave grids, folded groups ok");
 }
 
+void sampled_head_tests() {
+    constexpr unsigned width = 64U, rows = 128U;
+    std::vector<float> x(width, 0.0F), logits(rows);
+    x[0] = 1.0F;
+    std::vector<std::uint16_t> weights(std::size_t{rows} * width, 0U);
+    for (unsigned i = 0; i < rows; ++i) {
+        const float v = i == 11U || i == 31U ? 0.75F : -0.125F * static_cast<float>(i % 25U);
+        weights[std::size_t{i} * width] = bf16_encode(v);
+        logits[i] = sh::softcap_g(v, kCap);
+    }
+    unsigned pruned = 0U;
+    const strix::TokenSamplerOptions options{.acceptance = strix::SampledAcceptance::coupled};
+    for (const unsigned bits : {2U, 4U, 8U}) {
+        const auto plane = sh::build_plane(weights, width, rows, bits);
+        for (unsigned filter = 0U; filter < 6U; ++filter) {
+            const strix::TokenSamplingPolicy policy{
+                .temperature = filter == 5U ? std::numeric_limits<float>::denorm_min() : 0.7F,
+                .top_k = filter == 1U ? 1U : filter == 2U ? 20U : 0U,
+                .top_p = filter == 3U ? 0.86F : 1.0F, .min_p = filter == 4U ? 0.11F : 0.0F,
+                .seed = 0x8877665544332211ULL, .identity = strix::SamplingPolicyIdentity::keyed_race_v3};
+            strix::TokenSampler full(policy, options), screened(policy, options);
+            for (std::uint64_t pos = 9999U; pos < 10032U; ++pos) {
+                const auto proposal = full.draft(logits, {}, pos);
+                const auto reference = full.decide(logits, pos, &proposal);
+                unsigned rescored = 0U;
+                const auto exact = [&](unsigned i) { ++rescored; return logits[i]; };
+                const auto result = sh::decide_screened_sample(plane, x, kCap, screened, pos, &proposal, exact);
+                expect(result.token == reference.token && result.accepted && !result.residual,
+                       "keyed screened sample matches full row", bits, filter);
+                if (filter == 1U) expect(result.token == 11U, "lower id wins the top-k boundary tie", bits);
+                if (filter == 0U && rescored < rows) ++pruned;
+            }
+        }
+    }
+    expect(pruned > 0U, "keyed race pruned eligible rows");
+
+    // Neither an invalid plane nor a non-finite activation nor an unusable interval can certify a screen.
+    const strix::TokenSamplingPolicy policy{.temperature = 1.0F, .identity = strix::SamplingPolicyIdentity::keyed_race_v3};
+    strix::TokenSampler sampler(policy, options);
+    const auto valid = sh::build_plane(weights, width, rows, 2U);
+    weights[0] = 0x7fc0U; // BF16 NaN
+    const auto unusable = sh::build_plane(weights, width, rows, 2U);
+    for (const auto* plane : {&valid, &unusable}) {
+        if (plane == &valid) x[0] = std::numeric_limits<float>::infinity();
+        else x[0] = 1.0F;
+        unsigned rescored = 0U;
+        bool rejected = false;
+        try {
+            (void)sh::decide_screened_sample(*plane, x, kCap, sampler, 0U, nullptr, [&](unsigned i) {
+                ++rescored;
+                return i == 0U ? std::numeric_limits<float>::quiet_NaN() : logits[i];
+            });
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        expect(rejected && rescored == rows, "non-finite sampled rows follow full-head rejection", rescored);
+    }
+    const sh::LogitInterval bad[]{ {0.0F, std::numeric_limits<float>::infinity()} };
+    expect(sh::sampled_candidates(bad, policy, 0U).empty(), "non-finite bound requests full head");
+    std::puts("screened-head keyed draws: 2/4/8-bit, filters, ties, pruning and non-finite fallback ok");
+}
+
 }  // namespace
 
 // Unimodal post-transform (logit hinges on bf16(y)): the ERNIE 5.5 Flash hinge set is not monotone but unimodal; a
@@ -507,6 +571,7 @@ void unimodal_hinge_tests() {
 }
 
 int main() {
+    sampled_head_tests();
     unimodal_hinge_tests();
     builder_tests();
     pass1_schedule_tests();
@@ -527,7 +592,7 @@ int main() {
         {"large weights", 600, 256, 1.0e6F, 1.0e6F, 0.0F, false, false, 1.0F},
     };
     for (const auto& sc : scenarios)
-        for (const unsigned bits : {4U, 8U}) {
+        for (const unsigned bits : {2U, 4U, 8U}) {
             Stats stats;
             const unsigned trials = sc.width > 1000U ? 3U : 6U;
             for (unsigned t = 0; t < trials; ++t) run(sc, bits, 1000U * t + bits, stats);

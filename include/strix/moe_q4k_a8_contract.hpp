@@ -1,4 +1,6 @@
 #pragma once
+
+#include "strix/known_prefill_limits.hpp"
 #include "strix/moe/activation_policy.hpp"
 #include <array>
 #include <cstddef>
@@ -21,6 +23,19 @@ static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= m
 [[nodiscard]] constexpr bool fits_c1(const Geometry& g) {
     return g.hidden <= max_hidden && g.intermediate <= c1_max_rows && g.top_k <= c1_max_top_k && g.experts <= max_experts;
 }
+inline constexpr int kquant_gate_a8_form = 67;
+inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-kquant-prefill-v1";
+[[nodiscard]] constexpr bool kquant_down_uses_a8(unsigned down) noexcept { return down == 12U; }
+[[nodiscard]] constexpr bool kquant_gate_a8_supported(unsigned hidden, unsigned intermediate, unsigned experts,
+                                                      unsigned top_k, unsigned rows, unsigned gate, unsigned up,
+                                                      unsigned down) noexcept {
+    return gate == 12U && up == 12U && (down == 12U || down == 14U) &&
+           hidden > 0U && hidden <= max_hidden && hidden % 256U == 0U &&
+           intermediate > 0U && intermediate <= c1_max_rows && intermediate % 256U == 0U &&
+           experts > 0U && experts <= max_experts && top_k > 0U && top_k <= c1_max_top_k && top_k <= experts &&
+           rows >= 16U && rows <= known_prefill_max_rows && rows % 8U == 0U;
+}
+
 inline constexpr std::string_view numerical_identity =
     "strix-moe-q4k-a8g32-probe-v2:f32-div-rne:g32-sym127-zero1-finite-noflush:"
     "dot-s8xu8-i32:combine-separate-f32:pair-ascending-sb-tree4:writer-c0:wave32:proj-nonfinite=propagate-unqualified";
@@ -110,7 +125,7 @@ struct Request {
     std::uint32_t gate_type = 12, up_type = 12;
     bool fused_gate_up = false;
     // SwiGLU clamp of the routed experts (strix::moe::swiglu_clamp; +inf = none = every incumbent identity). Finite: only the
-    // f16x prefill K-quant envelope (known_rows enqueue_prefill) and the C1 down trait (DownRequest) apply it; every other
+    // K-quant prefill envelope (known_rows enqueue_prefill) and the C1 down trait (DownRequest) apply it; every other
     // form refuses it.
     float swiglu_limit = moe::kSwigluNoClamp;
 };

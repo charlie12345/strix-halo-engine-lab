@@ -131,9 +131,10 @@ inline constexpr std::string_view gguf_architecture = "gemma4";
 inline constexpr std::string_view text_model_type = "gemma4_text";
 } // namespace source
 namespace weights {
-namespace format {
+namespace role {
 inline constexpr std::string_view dense[] = {"q4_k", "exl3"};
-} // namespace format
+} // namespace role
 } // namespace weights
+namespace weights { namespace format = role; }
 
 } // namespace strix::model_data::nemotron_3_5_bolt_e4b

@@ -670,6 +670,12 @@ inline void agree_max_rows(Effective& e, unsigned rank_min) {
 
 // Process environment for the resolved items (setenv if unset: an explicit value always wins). Default: the app-set
 // items' `on`; baseline: every baseline item's `off` (engine items included, they read the environment at load).
+// Explicit measurement arm. Keep it outside the qualified profile's comparison chain until it has receipts.
+[[nodiscard]] inline bool prefill_iu4(const Effective& e, const EnvGet& env) {
+    return !e.baseline && e.product && (e.product->profile == strix::profile::Name::fast ||
+           e.product->profile == strix::profile::Name::turbo) && env_is(env, "STRIX_GLM_PF_IU4", "1");
+}
+
 inline void apply_env(const Effective& e, const std::function<void(const char*, const char*)>& setenv_if_unset) {
     for (const auto& it : env_items()) {
         const Value& v = e.env.at(it.env);
@@ -706,6 +712,7 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     }
     if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
+    if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
     line("mtp", e.mtp);
     line("mtp-spec", e.mtp_spec);
     line("spec", e.spec);

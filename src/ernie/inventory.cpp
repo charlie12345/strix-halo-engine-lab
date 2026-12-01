@@ -201,6 +201,17 @@ std::optional<unsigned> tensor_layer(std::string_view name, bool drafter) {
     return layer;
 }
 
+Tensor describe_tensor(std::string_view name, Module module, std::string_view dtype,
+                       std::span<const std::uint64_t> shape, weight::Slice payload = {}) {
+    const bool drafter = name.starts_with(names::drafter_prefix);
+    return {module, drafter, tensor_layer(name, drafter), std::string(dtype), {shape.begin(), shape.end()},
+            std::move(payload)};
+}
+
+std::span<const std::uint64_t> tensor_shape(const Expected& expected) {
+    return std::span(expected.shape).first(expected.shape[1] == 0 ? 1U : 2U);
+}
+
 Status check_manifest(const std::filesystem::path& path, Inventory& inventory) {
     auto missing = inventory.missing_shards;
     std::erase(missing, kFlashIndexerShard); // The sidecar is outside the main index.
@@ -287,20 +298,25 @@ Status add_shard(const weight::TensorIndex& shard, Inventory& inventory) {
         Module module = unclassified;
         if (const auto it = schema.find(raw.name); it != schema.end()) {
             const auto& expected = it->second;
-            const auto rank = expected.shape[1] == 0 ? 1U : 2U;
-            if (expected.dtype != raw.wire_dtype ||
-                !std::ranges::equal(raw.extents, std::span(expected.shape).first(rank)))
+            if (expected.dtype != raw.wire_dtype || !std::ranges::equal(raw.extents, tensor_shape(expected)))
                 return {Error::malformed, "wire dtype or shape disagrees for " + raw.name};
             module = expected.module;
         }
         if (module != unclassified && (module == flash_indexer) != (shard_name == kFlashIndexerShard))
             return {Error::malformed, "unexpected FlashIndexer shard mapping for " + raw.name};
-        const bool drafter = raw.name.starts_with(names::drafter_prefix);
-        pending.emplace(raw.name, Tensor{module, drafter, tensor_layer(raw.name, drafter),
-                                         raw.wire_dtype, raw.extents, raw.payload});
+        pending.emplace(raw.name, describe_tensor(raw.name, module, raw.wire_dtype, raw.extents, raw.payload));
     }
     inventory.tensors.merge(pending);
     return {Error::ok, {}};
+}
+
+Inventory checkpoint_schema_inventory() {
+    Inventory inventory;
+    for (const auto& [name, expected] : known_schema()) {
+        inventory.tensors.emplace_hint(inventory.tensors.end(), name,
+            describe_tensor(name, expected.module, expected.dtype, tensor_shape(expected)));
+    }
+    return inventory;
 }
 
 std::size_t count_missing_known_tensors(const Inventory& inventory) {

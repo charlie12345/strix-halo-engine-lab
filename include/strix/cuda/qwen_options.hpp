@@ -5,6 +5,7 @@
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/cuda/qwen_turbo.hpp"
 #include "strix/profiles/qwen_cuda.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/lever.hpp"
@@ -247,6 +248,9 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         if (c.forms.qsa_mma)
             throw std::invalid_argument("--kv fp16 requires --qsa-mma off");
     }
+    auto allocation = ::strix::qwen::prefill_lowbit::from_environment(
+        entry == Entry::cli && !r.print_effective_config && weight::PrefillAllocation::eligible(profile));
+    if (allocation) c.prefill_allocation = std::make_shared<const weight::PrefillAllocation>(std::move(*allocation));
     if (r.no_mtp) {
         c.mtp_sidecar_gguf.clear();
         c.draft_vocab.clear();
@@ -553,6 +557,11 @@ inline ::strix::cuda::qwen_route::Identity numerical_identity(const qp::Config& 
         id.hash=route::hash_part(id.hash,expert_regime(c));
     }
     if (c.qsa_kv_fp16) id.hash = route::hash_part(id.hash, cp::kFp16KvIdentity);
+    if (c.prefill_allocation) {
+        id.prefill = "cuda-qwen-prefill-lowbit-allocation-v1";
+        id.hash = route::hash_part(id.hash, "prefill-lowbit-allocation-v1");
+        id.hash = route::hash_part(id.hash, std::to_string(c.prefill_allocation->identity()));
+    }
     return id;
 }
 // Hand-off producer id: the exact CUDA path keeps its historical id bytes; a FAST arithmetic folds its contract in, so an

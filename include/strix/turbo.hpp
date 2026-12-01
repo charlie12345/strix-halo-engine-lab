@@ -16,8 +16,8 @@
 #include <vector>
 
 // TURBO product mechanics shared by every engine (host only, header only; strix/engine_profile.hpp includes it).
-// TURBO is a product profile selected by name ('--profile turbo'), never a default: it turns on every speed lever
-// whose measured loss stays inside the relative bar (tools/strix-gate/fast_logit_gate.py compare --mode turbo).
+// FAST is the default product profile. '--profile turbo' automatically selects levers that pass gate v2 with
+// '--tier turbo' and beat FAST in the measured regime.
 // Every family carries a versioned name (qwen-turbo-v1, ds41-turbo-v1, glm-turbo-v1, minimax-turbo-v1) that enters
 // the rank agreement and the cache identity even when every lever of the profile is switched off.
 //

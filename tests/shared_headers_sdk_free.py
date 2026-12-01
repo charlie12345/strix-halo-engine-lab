@@ -117,6 +117,7 @@ NATIVE_HEADERS = {
     "src/core/hip_host_ready.hpp",
     "src/core/hip_screened_head.hpp",
     "src/core/hip_weight_uploader.hpp",
+    "src/core/integer_projection_device.hpp",  # CUDA/HIP bodies of the signed integer projection images.
     "src/core/i4_shadow.hpp",
     "src/core/iu4a4_dense.hpp",
     "src/core/iu4a4_projections.hpp",
@@ -149,8 +150,10 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_a8_f16.hpp",
     "src/moe_core/grouped_dispatch.hpp",
     "src/moe_core/grouped_integer_decode.hpp",
+    "src/moe_core/grouped_integer_projection.hpp",  # HIP/CUDA launch of the grouped integer expert projections.
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
+    "src/moe_core/grouped_row_iu4.hpp",  # HIP launch of the grouped rotated IU4 expert rows.
     "src/moe_core/grouped_rows.hpp",
     "src/moe_core/grouped_row_image.hpp",  # HIP launch of the grouped row-image expert tile.
     "src/moe_core/microscaled_r1.hpp",
@@ -177,6 +180,15 @@ NATIVE_HEADERS = {
     "src/xport/tp_join_bf16_hip.hpp",
     "src/xport/tp_join_exec_hip.hpp",
     "src/xport/tp_join_map_hip.hpp",
+    # Native launch headers added by the integ/next-20 folds (HIP/CUDA bodies and launches).
+    "src/attn_core/index_score_decode_hip.hpp",
+    "src/attn_core/prepared_bf16_cohort.hpp",
+    "src/attn_core/prepared_bf16_long_context.hpp",
+    "src/core/hip_tile_resources.hpp",
+    "src/core/resident_q8_rows.hpp",  # Per-backend resident Q8 row launches; its CUDA branch binds the SP4 MMA1 rows.
+    "src/core/wmma_tiled_panel_hip.hpp",
+    "src/moe_core/slot_owner_join.hpp",  # HIP slot owner join of the split-weight pair pass.
+    "src/xport/tp_rows_join_hip.hpp",
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""

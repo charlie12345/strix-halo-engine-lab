@@ -5,6 +5,7 @@
 #include <cmath>
 #include <iostream>
 #include <ranges>
+#include <utility>
 
 namespace {
 
@@ -100,6 +101,7 @@ void check_attention(mini_gpu::Stream stream) {
     std::vector<float> host_v(host_k.size());
     for (unsigned h = 0; h < kKvHeads; ++h) {
         host_v[h * kHeadWidth] = 4.0F;
+        host_v[(anchor - D::context_window + 1U) * kKvWidth + h * kHeadWidth] = 2.0F;
         host_v[(anchor + block - 1U) * kKvWidth + h * kHeadWidth] = static_cast<float>(h + 1U);
     }
     mini_gpu::Buffer<float> q(host_q.size()), k(host_k.size()), v(host_v.size()), output(host_q.size());
@@ -111,21 +113,49 @@ void check_attention(mini_gpu::Stream stream) {
     mini_gpu::clear(zeros.data(), zeros.span().size_bytes(), stream);
     const MiniDSparkCachePlan cache_plan(anchor + block, 1U);
     strix::session::ResidentRowSlot<MiniDSparkCachePlan, mini_gpu::Buffer> storage(cache_plan);
-    for (const auto window : {0U, D::context_window}) {
+    const std::array cases{std::pair{0U, false}, std::pair{D::context_window, false},
+                          std::pair{D::context_window, true}};
+    for (const auto& [window, row_window] : cases) {
         const auto cache = strix::session::slice_kv_visit(cache_plan, window == 0U ? 1U : 0U, storage.planes());
         mini_gpu::clear(failure.data(), sizeof(unsigned), stream);
         mini_dspark_device::store_context(cache, k.data(), v.data(), 0U, anchor, failure.data(), stream);
-        mini_dspark_device::attend(window, anchor, cache, q.data(), k.data() + anchor * kKvWidth,
+        mini_dspark_device::attend(window, row_window, anchor, cache, q.data(), k.data() + anchor * kKvWidth,
                                    v.data() + anchor * kKvWidth, output.data(), zeros.data(), failure.data(), stream);
         const auto actual = download(output, stream);
         require(download(failure, stream).front() == 0U, "device rejected DSpark GQA operands");
-        const auto range = ref::mask::block_range(anchor, block, window);
-        const auto offset = range.begin * kKvWidth;
         std::vector<float> expected(host_q.size());
-        ref::bidirectional_gqa_reference(kQueryHeads, kKvHeads, kHeadWidth, host_q,
-            std::span(host_k).subspan(offset), std::span(host_v).subspan(offset), expected);
+        for (unsigned row = 0; row < block; ++row) {
+            // In this fixture the local window exceeds the block and starts inside the cached context.
+            const unsigned first = window == 0U ? 0U : anchor - window + (row_window ? row + 1U : 0U);
+            const auto offset = first * kKvWidth;
+            ref::bidirectional_gqa_reference(kQueryHeads, kKvHeads, kHeadWidth,
+                std::span(host_q).subspan(row * kQueryWidth, kQueryWidth), std::span(host_k).subspan(offset),
+                std::span(host_v).subspan(offset), std::span(expected).subspan(row * kQueryWidth, kQueryWidth));
+        }
         for (std::size_t i = 0; i < actual.size(); ++i)
             require(std::abs(actual[i] - expected[i]) < 2e-6F, "DSpark shared GQA differs from the oracle");
+#if !defined(__HIPCC__)
+        if (row_window) {
+            // Use exactly the first-row range. The fixed-window store guard would require one extra slot.
+            const unsigned slots = window + block - 1U, begin = anchor - window + 1U;
+            mini_gpu::Buffer<std::uint16_t> keys(slots * kKvWidth), values(slots * kKvWidth);
+            mini_gpu::Buffer<unsigned> device_anchor(1U);
+            upload<unsigned>(std::span(&anchor, 1U), device_anchor, stream);
+            const strix::session::VisitKvRows tight{keys.data(), values.data(), slots, true};
+            mini_dspark_device::store_context(tight, k.data() + begin * kKvWidth, v.data() + begin * kKvWidth,
+                                               begin, anchor - begin, failure.data(), stream);
+            const strix::cuda_core::AttentionDims dims{
+                kQueryHeads, kKvHeads, kHeadWidth, 0.08838834764831845F, slots};
+            const strix::cuda_core::PreparedBf16Flash prepared{nullptr, nullptr, 0U, window, true, true, true};
+            mini_gpu::check(strix::cuda_core::append_attention_prepared_bf16(dims, prepared, q.data(),
+                k.data() + anchor * kKvWidth, v.data() + anchor * kKvWidth,
+                reinterpret_cast<__nv_bfloat16*>(keys.data()), reinterpret_cast<__nv_bfloat16*>(values.data()),
+                0U, block, output.data(), stream, strix::cuda_core::FlashPipe::pad2, failure.data(), device_anchor.data()),
+                "attend block at a device position with a tight ring");
+            require(download(output, stream) == actual && download(failure, stream).front() == 0U,
+                    "device-position row window differs from the host-position launch");
+        }
+#endif
     }
 }
 

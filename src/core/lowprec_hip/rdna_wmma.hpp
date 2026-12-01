@@ -43,16 +43,15 @@ using Prefill = Schedule<2U, 2U, 2U>;
 static_assert(Prefill::rows + Prefill::columns == Prefill::threads);
 
 template <int Bits, class Plan, bool Raw, class Args>
-__global__ __launch_bounds__(Plan::threads) void gemm(Args p) {
+__device__ __forceinline__ void gemm_tile(const Args& p, unsigned block_row, unsigned block_column,
+                                         std::conditional_t<Bits == 4, Int2, Int4>* stage) {
     using Fragment = std::conditional_t<Bits == 4, Int2, Int4>;
     constexpr unsigned tiles = Plan::tiles;
-    __shared__ Fragment stage[Plan::staged ? Plan::rows + Plan::columns : 1U];
 
     const unsigned tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
     const unsigned lane_column = lane % kTile, lane_row = lane / kTile;
     const unsigned wave_row = (wave / Plan::waves_n) * tiles * kTile;
     const unsigned wave_column = (wave % Plan::waves_n) * tiles * kTile;
-    const unsigned block_row = blockIdx.y * Plan::rows, block_column = blockIdx.x * Plan::columns;
     using Accumulator = std::conditional_t<Raw, Int8, Float8>;
     Accumulator total[tiles][tiles]{};
 
@@ -124,6 +123,31 @@ __global__ __launch_bounds__(Plan::threads) void gemm(Args p) {
                 if (row < p.rows) p.store(row, column, total[m][n][e]);
             }
         }
+}
+
+template <int Bits, class Plan, bool Raw, class Args>
+__global__ __launch_bounds__(Plan::threads) void gemm(Args p) {
+    using Fragment = std::conditional_t<Bits == 4, Int2, Int4>;
+    __shared__ Fragment stage[Plan::staged ? Plan::rows + Plan::columns : 1U];
+    gemm_tile<Bits, Plan, Raw>(p, blockIdx.y * Plan::rows, blockIdx.x * Plan::columns, stage);
+}
+
+template <int Bits, class Plan, class Batch>
+__global__ __launch_bounds__(Plan::threads) void gemm_grouped(Batch batch) {
+    using Fragment = std::conditional_t<Bits == 4, Int2, Int4>;
+    __shared__ Fragment stage[Plan::staged ? Plan::rows + Plan::columns : 1U];
+    const auto p = batch.at(blockIdx.z);
+    const unsigned first = blockIdx.y * Plan::rows;
+    if (first < p.rows)
+        gemm_tile<Bits, Plan, false>(p, first, blockIdx.x * Plan::columns, stage);
+}
+
+template <int Bits, class Plan, class Batch>
+inline hipError_t launch_grouped(const Batch& batch, unsigned count, unsigned rows, unsigned columns, hipStream_t stream) {
+    hipLaunchKernelGGL((gemm_grouped<Bits, Plan, Batch>),
+        dim3(1U + (columns - 1U) / Plan::columns, 1U + (rows - 1U) / Plan::rows, count),
+        dim3(Plan::threads), 0U, stream, batch);
+    return hipGetLastError();
 }
 
 template <int Bits, class Plan, bool Raw, class Args>

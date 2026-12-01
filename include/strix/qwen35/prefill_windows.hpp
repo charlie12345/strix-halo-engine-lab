@@ -8,17 +8,18 @@
 //     no host read). Diagnostics keep their rows: --dump-logits (row path: every row of every window; wide path with
 //     --dump-window: every row of the last wide window), --tf-rows N (the last N prompt tokens as <= max_rows windows on
 //     the decode row path, logits of every row when dumping), --rows N (row-path windows of N rows).
-// The rows a window computes do not depend on whether logits are asked (logits are a read of the final hidden rows), and
-// the engine's windows of any width are bitwise equal to row-by-row decode (hip_engine.hpp), so the plan changes the
-// work, never the committed state.
+// Window shape stays fixed when the last layer only needs to write its cache.
+// The liveness plan below describes the readers that keep that layer's output live.
 // Home: shared (host shared, qwen35 family: HIP decode + HIP spec CLIs bound; the CUDA SpecEngine::prefill callers chunk
 // the same way and can bind it, no backend type here). Host test: tests/qwen35_prefill_windows_tests.cpp.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
+#include "strix/prefill_row_liveness.hpp"
 #include "strix/qwen35/engine_types.hpp"
 
 namespace strix::qwen35 {
@@ -57,6 +58,17 @@ struct PrefillWindow {
         return want == LogitRows::all ? rows : want == LogitRows::last ? 1U : 0U;
     }
 };
+
+// Every trunk layer owns either K/V or recurrent state. The backend can stop
+// at the final owner's state writes when it is a full-attention layer.
+[[nodiscard]] constexpr prefill_liveness::Plan plan_prefill_window(
+    unsigned layers, bool last_has_kv, LogitRows want, bool mtp_hidden,
+    std::span<const std::uint32_t> taps = {}) {
+    if (!last_has_kv) return {layers, layers};
+    return prefill_liveness::plan(layers, [](unsigned) { return true; },
+                                  {.taps = taps, .every_row = mtp_hidden || want == LogitRows::all,
+                                   .head_row = want != LogitRows::none});
+}
 
 struct PrefillPlan {
     bool row_path = false;         // --rows / --dump-logits without a width: decode-row windows

@@ -105,6 +105,8 @@ InstanceLayout geometry(const Decl& d, const Layout& plan, const LayoutOptions& 
         throw std::invalid_argument("replay workspace declared for a different rollback policy");
     if (d.rollback == Rollback::replay && !d.replay_input_bytes)
         throw std::invalid_argument("replay requires a retained input image");
+    if (d.rollback == Rollback::tape && (d.kind != Kind::recurrent || d.window))
+        throw std::invalid_argument("tape requires fixed recurrent state");
     if (d.checkpoint_interval == 1 || d.checkpoint_interval > plan.max_pending)
         throw std::invalid_argument("invalid state checkpoint interval");
 
@@ -129,7 +131,7 @@ InstanceLayout geometry(const Decl& d, const Layout& plan, const LayoutOptions& 
         (d.kind == Kind::taps && d.rollback == Rollback::rewind && !out.window))
         throw std::invalid_argument("incompatible state row geometry");
 
-    if (d.rollback == Rollback::snapshot) {
+    if (per_row_checkpoints(d.rollback)) {
         out.rows = Size{plan.max_pending} + 1U;
     } else if (d.rollback != Rollback::rewind) {
         out.rows = 3;  // committed plus two working images

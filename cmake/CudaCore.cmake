@@ -45,7 +45,10 @@ endif()
 add_library(strix_cuda_core_kernels STATIC
     $<TARGET_OBJECTS:strix_cuda_core_fp4>
     ${_cc_root}/src/cuda/core/dense/dense.cu
+    ${_cc_root}/src/cuda/core/dense/chunk16_linear.cu
     ${_cc_root}/src/cuda/core/dense/dense_mma.cu
+    ${_cc_root}/src/cuda/core/dense/q8_a8_packed.cu
+    ${_cc_root}/src/cuda/core/dense/q8_a8_decode.cu
     ${_cc_root}/src/cuda/core/dense/dense_big.cu
     ${_cc_root}/src/cuda/core/norms/norms.cu
     ${_cc_root}/src/cuda/core/norms/rope.cu
@@ -95,7 +98,7 @@ endif()
 
 # Shared multi-request decoder (serve/cohort_decode) bound to the qwen35 slots: N requests per forward, ids == solo.
 add_executable(strix-cuda-qwen35-cohort ${_cc_root}/apps/cuda_qwen35_cohort_main.cu ${_cc_root}/src/serve/cohort_decode.cpp
-    ${_cc_root}/src/spec/lane/lane_speculation.cpp ${_cc_root}/src/serve/row_budget.cpp ${_cc_root}/src/serve/step_planner.cpp ${_cc_root}/src/spec/lookup/mtp_context_draft.cpp
+    ${_cc_root}/src/spec/lane/lane_speculation.cpp ${_cc_root}/src/serve/row_budget.cpp ${_cc_root}/src/serve/step_planner.cpp
     ${_cc_root}/src/token_sampling.cpp ${_cc_root}/src/spec/verify/speculation_rng.cpp
     ${_cc_root}/src/spec/verify/mtp_selection_transaction.cpp)  # shared window selection (sampled/constrained lanes)
 target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec)  # strix_spec: lane speculation
@@ -256,7 +259,7 @@ if(TARGET strix_inkling2_mini_checkpoint)
     add_executable(strix-inkling2-mini-cuda ${_cc_root}/apps/inkling2_mini_cuda.cu)
     target_include_directories(strix-inkling2-mini-cuda PRIVATE ${_cc_root}/src)
     target_link_libraries(strix-inkling2-mini-cuda PRIVATE strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve
-        strix_spec_dflash)
+        strix_spec_dflash strix_draft_runner)
     target_compile_options(strix-inkling2-mini-cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
     target_compile_options(strix-inkling2-mini-cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
@@ -266,6 +269,12 @@ if(TARGET strix_inkling2_mini_checkpoint)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(cuda_core_prepared_kv_view_test ${_cc_root}/tests/cuda_core/prepared_kv_view_test.cu)
+    target_link_libraries(cuda_core_prepared_kv_view_test PRIVATE strix_cuda_core_kernels)
+    target_compile_options(cuda_core_prepared_kv_view_test PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+    add_test(NAME cuda_core_prepared_kv_view_test COMMAND cuda_core_prepared_kv_view_test)
+    set_tests_properties(cuda_core_prepared_kv_view_test PROPERTIES LABELS "gpu;cuda;attention;exactness")
+
     # Grouped BF16 expert projection, tall slab schedule: device fixture (every form bitwise the staged schedule) + no-model
     # bench (--bench [tokens]).
     add_executable(strix-cuda-grouped-tall-test ${_cc_root}/tests/moe_core/grouped_tall_cuda.cu)
@@ -434,6 +443,11 @@ if(BUILD_TESTING)
         set_tests_properties(${t} PROPERTIES LABELS "gpu;cuda;inkling2")
     endforeach()
     add_test(NAME gguf_pack_writer_test COMMAND gguf_pack_writer_test)
+    add_executable(cuda_core_kv_decode_dispatch_host_test ${_cc_root}/tests/cuda_core/kv_decode_dispatch_host_tests.cpp)
+    target_include_directories(cuda_core_kv_decode_dispatch_host_test PRIVATE ${_cc_root}/include)
+    target_include_directories(cuda_core_kv_decode_dispatch_host_test SYSTEM PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    add_test(NAME cuda_core_kv_decode_dispatch_host_test COMMAND cuda_core_kv_decode_dispatch_host_test)
+    set_tests_properties(cuda_core_kv_decode_dispatch_host_test PROPERTIES LABELS "cpu;cuda")
     foreach(t cuda_core_test qwen35_cuda_engine_test cuda_core_dense_big_test cuda_core_bf16_plane_report_test)
         add_test(NAME ${t} COMMAND ${t})
         set_tests_properties(${t} PROPERTIES LABELS "gpu;cuda")

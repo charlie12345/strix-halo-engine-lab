@@ -1,6 +1,8 @@
 #include "strix/residency/expert_residency.hpp"
 
 #include "strix/env_flags.hpp"
+#include "strix/residency/async_refill.hpp"
+#include "strix/residency/hybrid_budget.hpp"
 #include "strix/residency/replacement.hpp"
 
 #include <algorithm>
@@ -137,6 +139,11 @@ Options with_environment(Options in) {
         if (const char* v = envcfg::text("STRIX_EXPERT_PROMOTION_MIB"); v && *v)
             in.promotion_budget_bytes = parse_promotion_bytes("STRIX_EXPERT_PROMOTION_MIB", v);
     }
+    if (const char* v = envcfg::text("STRIX_TIER_ASYNC_PROMOTION_MIB"); v && *v)
+        in.async_buffer_bytes = parse_promotion_bytes("STRIX_TIER_ASYNC_PROMOTION_MIB", v);
+    if (const char* v = envcfg::text("STRIX_TIER_COLD_STORAGE_MIB"); v && *v)
+        in.cold_storage_budget = parse_promotion_bytes("STRIX_TIER_COLD_STORAGE_MIB", v);
+    if (envcfg::flag("STRIX_TIER_PROTECT_DRAFT_RESIDENCY", false)) in.protect_draft_residency = true;
     return in;
 }
 
@@ -184,8 +191,9 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
     d.cap = cap;
     d.cap_source = applied.source;
     d.budget = applied.available;
-    if (m.expert_bytes.size() != m.layers || m.layers == 0 || m.experts == 0) {
-        d.error = "residency: model bytes inconsistent (expert_bytes size != layers, or empty)";
+    if (m.expert_bytes.size() != m.layers || m.layers == 0 || m.experts == 0 ||
+        std::ranges::any_of(m.expert_bytes, [](std::uint64_t bytes) { return bytes == 0; })) {
+        d.error = "residency: model bytes inconsistent (missing expert layer or byte count)";
         d.reason = d.error;
         return d;
     }
@@ -200,7 +208,7 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
     d.session_total = sessions(s.positions);
 
     const bool fits = need_full <= d.budget;
-    if (opt.mode == Mode::full || (opt.mode == Mode::automatic && fits)) {
+    if (opt.unified_memory || opt.mode == Mode::full || (opt.mode == Mode::automatic && fits)) {
         d.mode = Mode::full;
         d.slots_per_layer = m.experts;
         d.host_expert_bytes = 0;
@@ -244,6 +252,24 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
         d.reason = d.error;
         return d;
     }
+    // Admission never contracts the context to fund speculative transfers.
+    // Charge both work buffers in VRAM and pinned RAM before exposing a plan.
+    const auto largest = *std::ranges::max_element(m.expert_bytes);
+    const auto host_fixed = m.host_tables + 4 * kGiB;
+    const auto async = opt.async_buffer_bytes;
+    const auto host_room = host.available > host_fixed ? host.available - host_fixed : 0;
+    if (async != 0 && async >= largest && opt.promotion_budget_bytes.value_or(1) != 0 &&
+        async <= (d.expert_pool - zero_all) / kPromotionBuffers &&
+        async <= host_room / kPromotionBuffers) {
+        const auto pool = d.expert_pool - async * kPromotionBuffers;
+        const auto slots = std::min<std::uint64_t>(pool / zero_all, m.experts);
+        const auto cold = place_cold_weights(experts_all - slots * zero_all, host, host_fixed,
+                                             async * kPromotionBuffers, false);
+        if (cold.fits || !opt.host_check) {
+            d.async_buffer_bytes = async;
+            d.expert_pool = pool;
+        }
+    }
     d.slots_per_layer = static_cast<std::uint32_t>(std::min<std::uint64_t>(d.expert_pool / zero_all, m.experts));
     d.reason = "tiered: " + gib(need_full) + " GiB needed, budget " + gib(d.budget) + " GiB, " +
                std::to_string(d.slots_per_layer) + "/" + std::to_string(m.experts) + " slots per layer";
@@ -252,8 +278,12 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
     // the CPU only reads experts that are not resident (promotions re-read the mapped model file)
     std::uint64_t resident = 0;
     for (const auto b : m.expert_bytes) resident += std::uint64_t{d.slots_per_layer} * b;
-    const std::uint64_t host_need = experts_all - std::min(resident, experts_all) + m.host_tables + 4 * kGiB;
-    if (host.available < host_need) {
+    const auto nonresident = experts_all - std::min(resident, experts_all);
+    const auto pinned = d.async_buffer_bytes * kPromotionBuffers;
+    const auto cold = place_cold_weights(nonresident, host, host_fixed, pinned, false);
+    d.cold_storage_bytes = cold.storage;
+    const auto host_need = nonresident + host_fixed + pinned;
+    if (!cold.fits) {
         const std::string shortfall = "host RAM short for tiered experts: need " + gib(host_need) +
                                       " GiB (non-resident experts + tables + 4 GiB), available " + gib(host.available) + " GiB";
         if (opt.host_check) {
@@ -279,6 +309,11 @@ std::string decision_json(const Decision& d) {
     o += ",\"positions\":" + std::to_string(d.positions);
     o += ",\"positions_requested\":" + std::to_string(d.positions_requested);
     o += ",\"host_expert_bytes\":" + std::to_string(d.host_expert_bytes);
+    if (d.async_buffer_bytes)
+        o += ",\"expert_async_buffer_bytes\":" + std::to_string(d.async_buffer_bytes);
+    if (d.cold_storage_bytes)
+        o += ",\"expert_cold_storage_bytes\":" + std::to_string(d.cold_storage_bytes);
+    if (!d.draft_veto.empty()) o += ",\"draft_residency_veto\":" + json_str(d.draft_veto);
     if (d.promotion_budget_bytes) {
         o += ",\"expert_promotion_budget_bytes\":" + std::to_string(*d.promotion_budget_bytes);
         o += ",\"expert_promotion_budget_active\":";

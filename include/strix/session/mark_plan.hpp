@@ -7,12 +7,18 @@
 // where a state is exported.
 //
 // Marks of one pass, ascending, unique, every one a multiple of `block`, above `restored` and at most the end mark:
-// - grid: absolute multiples of `stride` (anchored at row 0, so two passes over the same prefix mark the same rows);
+// - grid: absolute multiples of `stride`, or a bounded ladder of power-of-two multiples;
 // - root: the deepest block boundary strictly inside the prefix other conversations repeat (system prompt + tools,
 //   GenerationJob::stable_prefix). Strictly inside, so the token at the mark (which a checkpoint with a draft head
 //   records and matches on restore) is part of the repeated prefix;
-// - end: the deepest block boundary a restore of this same prompt may use (tokens - tail).
+// - end: the deepest block boundary a restore of this same prompt may use (tokens - tail);
+// - requested joiner cuts and previously verified message cuts at aligned frontiers.
+#include <algorithm>
+#include <bit>
 #include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -25,6 +31,9 @@ struct MarkPlanRequest {
     std::uint64_t stride = 0;    // grid spacing in rows, a multiple of block; 0: no grid
     std::uint64_t root = 0;      // tokens of the repeated prefix (system + tools); 0: no root mark
     std::uint64_t tail = 2;      // rows a restoring request still prefills after a mark, >= 1
+    std::optional<std::uint64_t> max_intermediate = {}; // unset: full grid; set: bounded publication
+    std::span<const std::uint64_t> joiners = {};       // already certified by the producer
+    std::span<const std::uint32_t> message_starts = {}; // verified token offsets at message seams
 };
 
 // Deepest row a restore of a prompt of `tokens` may resume at (0 when the prompt is not longer than `tail`).
@@ -48,19 +57,41 @@ struct MarkPlanRequest {
     const auto last = mark_limit(r.tokens, r.tail) / r.block * r.block;
     std::vector<std::uint64_t> marks;
     if (last <= r.restored) return marks;
+    const auto eligible = [&](std::uint64_t p) { return p > r.restored && p < last && p % r.block == 0; };
     const auto root = root_mark(r.root, r.tokens, r.block, r.tail);
-    bool root_pending = root > r.restored && root < last;
-    if (r.stride) {
-        for (auto p = (r.restored / r.stride + 1) * r.stride; p < last; p += r.stride) {
-            if (root_pending && root <= p) {
-                if (root < p) marks.push_back(root);
-                root_pending = false;
-            }
-            marks.push_back(p);
-        }
-    }
-    if (root_pending) marks.push_back(root);
+    if (eligible(root)) marks.push_back(root);
+    for (const auto p : r.joiners)
+        if (eligible(p)) marks.push_back(p);
     marks.push_back(last);
+    std::sort(marks.begin(), marks.end());
+    marks.erase(std::unique(marks.begin(), marks.end()), marks.end());
+
+    if (!r.max_intermediate) {
+        if (r.stride) {
+            // Bound the quotient before multiplying, including at UINT64_MAX.
+            const auto limit = (last - 1) / r.stride;
+            for (auto k = r.restored / r.stride; k < limit;) marks.push_back(++k * r.stride);
+        }
+    } else if (*r.max_intermediate) {
+        std::vector<std::uint64_t> extra;
+        for (const auto p : r.message_starts)
+            if (eligible(p) && !std::binary_search(marks.begin(), marks.end(), p)) extra.push_back(p);
+        std::sort(extra.begin(), extra.end(), std::greater<>{});
+        extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+        if (extra.size() > *r.max_intermediate) extra.resize(static_cast<std::size_t>(*r.max_intermediate));
+        // Deepest requested rewinds first, then the deepest distinct ladder
+        // rungs that fit within the same intermediate limit.
+        if (r.stride) {
+            for (auto k = std::bit_floor((last - 1) / r.stride); k && extra.size() < *r.max_intermediate; k >>= 1) {
+                const auto p = k * r.stride;
+                if (eligible(p) && !std::binary_search(marks.begin(), marks.end(), p) &&
+                    std::find(extra.begin(), extra.end(), p) == extra.end()) extra.push_back(p);
+            }
+        }
+        marks.insert(marks.end(), extra.begin(), extra.end());
+    }
+    std::sort(marks.begin(), marks.end());
+    marks.erase(std::unique(marks.begin(), marks.end()), marks.end());
     return marks;
 }
 

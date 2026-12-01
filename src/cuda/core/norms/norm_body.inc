@@ -50,5 +50,10 @@
             }
             if constexpr (M == Mode::rms_bf16) v = __bfloat162float(__float2bfloat16_rn(v));
             yp[idx] = v;
+#ifdef STRIX_NORM_WRITE_A8
+            // The width is a multiple of 32: no partial warp enters the store.
+            const auto group = std::size_t{r} * (a8.stride / 32U) + idx / 32U;
+            cuda::core::dense::detail::store_a8_group(v, a8.codes, a8.deltas, a8.sums, group, idx % 32U);
+#endif
         }
     }

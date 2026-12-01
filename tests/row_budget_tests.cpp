@@ -61,6 +61,26 @@ void large_cohort_confidence_test() {
           "C64 latency bound keeps all anchors before drafts");
 }
 
+void measured_depth_test() {
+    auto demand = lanes(2U, 1U, 4U);
+    const std::array strong{1.0F, 0.9F, 0.9F, 0.9F};
+    const std::array weak{1.0F, 0.4F, 0.4F, 0.4F};
+    demand[0].accept = strong;
+    demand[1].accept = weak;
+    const std::array walls{0.0, 10.0, 11.0, 12.0, 30.0, 31.0, 32.0, 33.0};
+    CycleCost cost{10.0, 0.0, 0.0, 0.5, 1.0, walls};
+    RowPlanner planner;
+    const auto first = planner.plan(demand, cost, RowLimits{});
+    check(first.rows == std::vector<std::uint32_t>{3U, 1U} && near(first.expected_ms, 13.0),
+          "measured width and confidence buy only two rows from the strong lane");
+    check(planner.plan(demand, cost, RowLimits{}).rows == first.rows, "priced depths repeat deterministically");
+    std::reverse(demand.begin(), demand.end());
+    check(planner.plan(demand, cost, RowLimits{}).rows == std::vector<std::uint32_t>{1U, 3U},
+          "priced depths follow lane confidence and retain lane identity");
+    cost.measured_verify_ms = {};
+    check(total(planner.plan(demand, cost, RowLimits{})) > total(first), "cold linear price chooses a wider total");
+}
+
 void cost_model_tests() {
     // The priors with a = 0.9: four lanes hold four rows each and eight lanes fill 32 rows.
     const std::array<std::uint32_t, 4> totals{4, 8, 16, 32};
@@ -378,6 +398,7 @@ void plane_slot_tests() {
 
 int main() {
     cost_model_tests();
+    measured_depth_test();
     large_cohort_confidence_test();
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
     plane_slot_tests(); drafting_lane_tests();

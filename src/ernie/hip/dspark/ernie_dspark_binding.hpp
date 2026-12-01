@@ -17,13 +17,16 @@
 
 namespace strix::ernie::device {
 
-// Rank 1 owns the model taps and the DSpark weights. Rank 0 supplies an anchor embedding.
-class DsparkBinding {
+// The rank that owns the model taps and the DSpark weights: rank 1 of the layer cut (HipRank; rank 0 supplies an anchor
+// embedding), or rank 0 of the tensor-parallel pair (TpRank with the whole head; every tap layer runs on both ranks).
+// Rank: head() (nullptr = no drafter here), weights(), stream(), observe_draft(RankForward::Observer).
+template <class Rank>
+class RankDsparkBinding {
     static constexpr auto kPositions = model::narrow<unsigned>(draft_data::drafter::policy::context_positions);
     static constexpr auto kWindow = model::narrow<unsigned>(draft_data::attention::sliding_window);
 
 public:
-    DsparkBinding(HipRank& rank, std::string_view mode) : rank_(rank) {
+    RankDsparkBinding(Rank& rank, std::string_view mode) : rank_(rank) {
         if (rank.head() == nullptr || (mode != "auto" && mode != dspark_declaration.id)) return;
         const auto& missing = rank.weights().inventory().missing_known;
         if (!rank.weights().has(std::string(dspark_declaration.tensors) + "feature_projection.weight") ||
@@ -41,7 +44,7 @@ public:
         binding_.emplace(*device_, dspark_block_policy, kPositions);
         check(hipStreamSynchronize(rank.stream()), "draft load sync");
     }
-    ~DsparkBinding() { rank_.observe_draft({}); }
+    ~RankDsparkBinding() { rank_.observe_draft({}); }
 
     // The lead's arm choice (pair protocol): false retires DSpark for the rest of the request (observer detached).
     void set_live(bool live) {
@@ -121,7 +124,7 @@ private:
         live_ = false;
     }
 
-    HipRank& rank_;
+    Rank& rank_;
     std::unique_ptr<DsparkDevice> device_;
     std::optional<spec::dspark::BlockForwardBinding<DsparkDevice>> binding_;
     unsigned write_ = 0;  // position of the next target row the observer sees
@@ -131,5 +134,6 @@ private:
     std::vector<float> noise_, streams_, host_;
     bool host_taps_ = ::strix::envcfg::flag("STRIX_ERNIE_DSPARK_HOST_TAPS", false);
 };
+using DsparkBinding = RankDsparkBinding<HipRank>;
 
 }  // namespace strix::ernie::device

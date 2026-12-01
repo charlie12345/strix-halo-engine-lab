@@ -99,9 +99,9 @@ reason why the specification and shared components cannot express the model's re
   `--profile fast`** in that regime. Changing bits is not a defect in FAST; "gate not run" and
   "gate failed" are the only reportable states.
 - **TURBO**: FAST plus levers that trade more quality for speed. Tiers are nested: the resolved
-  turbo set contains the fast set, each turbo lever is enabled only in regimes where a receipt
-  shows it faster than FAST, so TURBO is never slower than FAST. Explicit opt-in, never a default.
-  A lever that passes the FAST gate belongs in FAST.
+  turbo set contains the fast set. Under `--profile turbo`, a lever that passes the TURBO gate
+  turns on automatically in regimes where a receipt shows it beats FAST. FAST is the default
+  profile. A lever that passes the FAST gate belongs in FAST.
 - **quality** (`--profile quality`): a base tier (EXACT or FAST) plus extra depth (`--loop`, the model's
   `[loop]` section, `strix/core/loop_plan.hpp`). It may be slower per token, so the speed ladder does not
   apply; a quality gate judges it. Opt-in, never a default; `--loop off` keeps every model's native schedule
@@ -149,6 +149,13 @@ reason why the specification and shared components cannot express the model's re
 - dNLL is scored on token ids that neither arm generated, with its standard error printed.
 - One gate tool for every engine (`tools/strix-gate/gate_v2.py`: PASS / UNRESOLVED / FAIL, HOLD for
   the reference check); an engine only binds its route output and input.
+
+## Quality gate for TURBO levers
+
+- Run `gate_v2.py qual --tier turbo` with the same held-out evidence and rules. The pooled limits are
+  KL <= 0.12, top-1 agreement >= 0.85, dNLL <= 0.06 and route flip ratio <= 3.0. Use the same
+  per-window and per-class formulas with those limits. Any window with KL > 0.5 or top-1 agreement
+  < 0.70 fails outright, including on the free-running arm.
 
 ## Measuring
 

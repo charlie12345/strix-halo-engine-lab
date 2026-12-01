@@ -177,7 +177,7 @@ taps = [40, 41, 42]
 arms = ["dspark", "lookup"]
 
 [presets]
-default = "exact"
+default = "fast"
 
 [presets.native_resolution]
 hip = ["implicit", "exact", "fast", "turbo"]

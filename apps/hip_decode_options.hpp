@@ -41,6 +41,8 @@
 #include "strix/session/speculation_default.hpp"
 #include "strix/spec/wide_window.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_decode_policy.hpp"
+#include "strix/qwen35/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
 #include <fstream>
@@ -151,6 +153,7 @@ struct MtpCliOptions {
     // draft early-stop probability (negative = unset: 0.5 with a row set, else 0).
     std::vector<std::uint32_t> window_rows_set;
     double spec_min_p=-1.0;
+    spec::MtpDecodePolicy decode_policy, shared_decode_policy;
     std::uint64_t window_arena_bytes=0,window_capture_bytes=0,window_checkpoint_bytes=0,window_total_bytes=0,window_history_intervals=0;
     double max_hidden_error=0.0,max_logit_error=0.0;
     bool window_expert_union=false;
@@ -177,7 +180,7 @@ struct MtpCliOptions {
     // --mtp-copy-wide-rows N[,M] (0 = off; a descending list of distinct sizes from 32 and 16): with =copy or =wide on
     // the tiled MTP prompt, a cycle whose context span is long, unanimous and confident verifies N-1 copied tokens in
     // one N-row tiled known forward (the N-row tiled tail owner, all-rows heads) instead of the 8-row verify window,
-    // trying the largest size first (apps/hip_mtp_wide_copy.hpp). Empty = off. Absent: off on the CLI, the served
+    // trying the largest size first (src/spec/wide_copy_cycle.hpp). Empty = off. Absent: off on the CLI, the served
     // default on --http-serve (apply_mtp_copy_wide_default).
     std::vector<std::uint32_t> copy_wide_rows;
     // --mtp-copy-wide-rows auto: the sizes come from the shared wide-window rule (strix/spec/wide_window.hpp) over this
@@ -231,10 +234,26 @@ inline bool mtp_sampling(const MtpCliOptions& m) noexcept {return m.sample_tempe
 inline float mtp_draft_min_probability(const MtpCliOptions& m) {
     if(mtp_depth_controller_enabled() && mtp_sampling(m))
         throw std::invalid_argument("depth MTP controller requires greedy selection");
+    if(m.decode_policy.confidence_cut && !m.window_rows_set.empty() && (m.runtime_automatic || m.spec_min_p<0.0))
+        return mtp_depth_domain_min_probability(*m.decode_policy.confidence_cut);
     if(m.spec_min_p>=0.0) return static_cast<float>(m.spec_min_p);
     if(m.window_rows_set.empty()) return 0.0F;
     const auto* profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
     return mtp_depth_domain_min_probability(mtp_draft_backend_min_probability(profile,MtpDraftBackend::hip));
+}
+// Bind the shared ranking to the compact proposal head. Its row IDs still
+// address the full target vocabulary and the target head keeps its own storage.
+inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCliOptions& options,
+    std::span<const std::uint32_t> prompt, std::uint32_t vocabulary) {
+    const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows);
+    if (!cap) return;
+    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
+    const auto context = std::min(draft.context_capacity, cap - 1U);
+    auto base = spec::mtp_proposal_vocabulary(ordered, vocabulary, cap - context);
+    if (base.empty()) return;
+    draft.base_tokens = std::move(base);
+    draft.context_capacity = context;
+    draft.full = false;
 }
 // The n-gram extension runs: explicitly required, or by default (auto) where it is admissible:
 // greedy, one request, the draft chain with prefix windows, a generation route. The bridge also leaves
@@ -309,6 +328,8 @@ struct Options {
     bool early_setup = true;
     bool eager_code_load = true;
     bool qwen_router_bf16 = true;
+    // FAST decode dense weights (profile row decode_q6p): load-time Q6P32 copies, resolved by initialize_prefill_config.
+    bool qwen_decode_q6p = false;
     // TURBO+ onfly INT4 weights: as typed (CLI) and as resolved by initialize_prefill_config (CLI + environment).
     strix::onfly_i4::Request turbo_request;
     strix::onfly_i4::Resolved turbo;
@@ -1774,7 +1795,7 @@ inline void validate_resolved_gdn_islands(const Options& options) {
 
 // Measured wide copy table of the Qwen HIP route (gfx1151, one served lone request, decode profile; same binary,
 // def / wide ABAB x 3, token ids equal in 24 of 24 run/prompt pairs): 8-row window 78.2 ms (code edit), 32-row tiled
-// owner 166.7 ms, 16-row 142 ms (one sample). The wide cycle is all-or-nothing (apps/hip_mtp_wide_copy.hpp: a rejected
+// owner 166.7 ms, 16-row 142 ms (one sample). The wide cycle is all-or-nothing (src/spec/wide_copy_cycle.hpp: a rejected
 // row discards the pass); about 9 of 15 long copy-edit proposals were accepted to the last row (0.60). With these the rule
 // admits 32 (break-even 0.53) and refuses 16 (0.91). Re-measure after a verify-owner change or a keep_stride change.
 [[nodiscard]] inline strix::spec::WideWindowTable hip_qwen_wide_copy_table() {
@@ -2253,10 +2274,46 @@ inline std::string qwen_promotion_execution(const Options& o, std::uint64_t prom
         o.promotion.scope()});
 }
 // Whether this run spells the promotion key: a sealed promotion row of the Qwen ladder, or STRIX_PROMOTION_KEY=1.
-inline bool qwen_promotion_key_wanted() {
+inline bool qwen_promotion_key_wanted(strix::profile::Name tier) {
     const char* request = strix::profile::promotion_key_request();
-    return strix::profile::promotion_key_wanted(strix::qwen::profile::ladder_rows, request != nullptr ? request : "");
+    return (request && std::string_view(request) == "1") ||
+        std::any_of(std::begin(strix::qwen::profile::ladder_rows), std::end(strix::qwen::profile::ladder_rows),
+            [tier](const auto& row) {
+                using strix::profile::Name;
+                return !row.promotion.empty() && (row.tier == tier || (tier == Name::turbo && row.tier == Name::fast));
+            });
 }
+// Price plain C1 decode with the preset's native KV and calibrated weight overlay.
+// The prefill tile is outside this timing segment. Decode reads one row per step.
+inline std::string qwen_decode_promotion_execution(const Options& o, std::uint64_t prompt_tokens,
+    const strix::profile::turbo::Weights& weights) {
+    namespace p = strix::profile;
+    if (!o.promotion.known() || !p::full_device_product("hip", o.profile_device_product) ||
+        o.promotion.route != "cli" || !p::model_preset() ||
+        weights.effective != p::turbo::Source::converted || o.mtp.enabled || !o.mtp.cohort.empty() ||
+        o.http_serve || o.deployment_spec || o.generate_tokens != 256U || prompt_tokens == 0 ||
+        prompt_tokens > 8192U - 256U || (o.context_explicit && o.context_tokens != 8192U) ||
+        o.baseline || o.optimization_profile != OptimizationProfile::automatic || o.any_low_level_flag ||
+        o.route_owned || o.prompt_lookup || o.teacher_forced_score || o.prefill_exact_fp16 || o.prefill_disabled ||
+        o.prefill_numerical_profile ||
+        (o.kv_request.value && *o.kv_request.value != session::kv_precision::Precision::bf16) ||
+        o.numerical_profile_explicit || !o.dense_q6p_pack_path.empty() ||
+        !o.dense_trellis_pack_path.empty() || o.rotary.mode() != RotaryMode::native ||
+        o.execution.mode != DecodeExecutionMode::eager)
+        return {};
+    const auto overlay = onfly_i4::resolve(o.turbo_request,
+        [&](const char* key) { return p::environment(o.product_profile_inputs.env, key); },
+        onfly_i4::Source::converted, weights.pack);
+    const auto overlay_sha = model_content_identity_hex(pack_content_identity(overlay.pack));
+    const std::string settings = "kv=bf16|mtp=0|overlay=" + overlay_sha + "|groups=" +
+        std::to_string(overlay.groups) + "|keep=" + overlay.keep_hex() + "|iu4-reduction=" +
+        std::string(core::iu4_rows::row_reduction_contract(overlay.row_reduction.effective)) + "|iu4-decode=" +
+        std::string(core::iu4_rows::single_decode_policy_name(overlay.row_decode.effective));
+    return p::ladder_promotion_execution({"hip", o.profile_device_product,
+        {prompt_tokens, 8192U, 1U, 1U, 0U, 1U, 0U, static_cast<std::uint32_t>(o.generate_tokens)},
+        settings, o.promotion.scope()});
+}
+
 // The profile of one prefill of `prompt_tokens`: the CLI prompt, or one HTTP request's prompt (same code, same
 // regime: phase, prompt length as context, one lane, device class, execution key).
 inline strix::qwen::profile::Resolution resolve_request_product_profile(const Options& o, std::uint64_t prompt_tokens) {
@@ -2266,6 +2323,12 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     const std::string promotion_execution = qwen_promotion_execution(o, prompt_tokens);
     inputs.regime = strix::profile::Regime{strix::profile::Phase::prefill, prompt_tokens, 1, o.profile_device_class, execution};
     inputs.regime.promotion_execution = promotion_execution;
+    auto resolution = strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
+    if (!resolution.is_turbo()) return resolution;
+    const auto decode_execution = qwen_decode_promotion_execution(o, prompt_tokens, resolution.weights);
+    if (decode_execution.empty()) return resolution;
+    inputs.decode_regime = strix::profile::Regime{strix::profile::Phase::decode, prompt_tokens, 1, o.profile_device_class};
+    inputs.decode_regime->promotion_execution = decode_execution;
     return strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
 }
 
@@ -4099,7 +4162,19 @@ inline Options parse_options(
     options.product_profile_inputs.regimes = strix::qwen::profile::fast_regimes;
     options.profile_device_class = std::string(device_class);
     options.profile_device_product = std::string(device_product);
-    options.promotion = strix::profile::promotion_scope(qwen_promotion_key_wanted(), std::string(device_product),
+    const bool evaluate_mtp_policy = options.mtp.enabled && options.mtp.draft_chain && options.mtp.window_prefix &&
+        !options.mtp.metadata_only && !options.mtp.draft_exact && !options.baseline && !options.session_mtp_fixed &&
+        options.rotary.mode() == RotaryMode::native && strix::envcfg::flag("STRIX_MTP_FLASH_POLICY", false);
+    const bool known_solo = options.mtp.cohort.empty() && (!options.http_serve || options.http_batch == 0U);
+    options.mtp.decode_policy = spec::flash_mtp_decode_policy(device_class, known_solo ? 1U : 2U,
+        !mtp_sampling(options.mtp), evaluate_mtp_policy);
+    options.mtp.shared_decode_policy = spec::flash_mtp_decode_policy(device_class, 2U,
+        !mtp_sampling(options.mtp), evaluate_mtp_policy);
+    if (!strix::envcfg::flag("STRIX_MTP_FLASH_CONFIDENCE", true)) options.mtp.decode_policy.confidence_cut.reset();
+    if (!strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true)) options.mtp.decode_policy.proposal_vocabulary_rows = 0U;
+    const auto promotion_tier = options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
+    options.promotion = strix::profile::promotion_scope(
+        !device_product.empty() && qwen_promotion_key_wanted(promotion_tier), std::string(device_product),
         options.model_path, options.http_serve ? "serve" : "cli", 1U);
     // A serving capacity is not a request's actual prompt length: HTTP keeps the startup regime (no execution key), so
     // the band rows (for example TURBO cap9 on 4,096-32,768 prompt tokens) are CLI-only. The server's levers are process

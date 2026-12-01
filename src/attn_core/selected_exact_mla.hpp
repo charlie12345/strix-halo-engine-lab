@@ -246,7 +246,7 @@ __global__ __launch_bounds__(256) void obar_lanes_kernel(typename S::Cache sl, c
                                                           const float* e_all, float* ob) {
     static_assert(kSpecOk<S>, "selected_exact: kLat a multiple of 128, kListCap <= 2304");
     constexpr unsigned Sl = Steps * kRounds<S>, LV = Sl * kLanesDims / 8, LD = (LV + 255) / 256;
-    __shared__ alignas(16) float lt[2][Sl][kLanesDims];  // Steps x 36 rounds x 512 B: 36 KB (4), 18 KB (2)
+    alignas(16) __shared__ float lt[2][Sl][kLanesDims];  // Steps x 36 rounds x 512 B: 36 KB (4), 18 KB (2)
     const unsigned r = blockIdx.y, d0 = blockIdx.x * kLanesDims, n = n_all[r];
     const unsigned tid = threadIdx.x, lane = tid % 32, w = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid / 32)));
     const std::uint32_t* tok = tokens_all + static_cast<std::size_t>(r) * S::kListCap;

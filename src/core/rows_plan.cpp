@@ -1,4 +1,4 @@
-#include "core/rows_plan.hpp"
+#include "strix/core/rows_plan.hpp"
 
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/registry.hpp"
@@ -7,8 +7,6 @@
 
 namespace strix::core::rows {
 namespace {
-
-constexpr std::uint32_t kOccupancyWaves = 4;
 
 float add(float a, float b) { const volatile float value = a + b; return value; }
 float mul(float a, float b) { const volatile float value = a * b; return value; }
@@ -37,10 +35,10 @@ RowsPlan plan_rows(std::span<const RoleJob> jobs, std::span<const RoleFormat> fo
         bound.push_back(entry.job);
     }
 
-    const auto base = plan({bound, rows, 0, Packing::fewest_launches}, device);
+    const auto base = plan({bound, rows, 0, Packing::fewest_launches, RowDomain::verify}, device);
     RowsPlan result;
     result.rows_ = rows;
-    result.target_blocks_ = std::uint64_t{device.units} * kOccupancyWaves;
+    result.target_blocks_ = wave_target(device.units);
     result.launches_.reserve(base.launches().size());
     std::size_t index = 0;
     for (const auto& launch : base.launches()) {
@@ -57,8 +55,7 @@ RowsPlan plan_rows(std::span<const RoleJob> jobs, std::span<const RoleFormat> fo
                 if (entry.splits != 0) {
                     splits = entry.splits;
                 } else if (entry.policy == SplitPolicy::occupancy) {
-                    const auto needed = (result.target_blocks_ + blocks - 1) / blocks;
-                    splits = static_cast<std::uint32_t>(std::min<std::uint64_t>(needed, cap));
+                    splits = occupancy_splits(blocks, cap, result.target_blocks_);
                     identity = kMxfp8OccupancySplitIdentity;
                 }
             } else if (entry.splits != 0 && entry.splits != splits) {
@@ -83,9 +80,7 @@ float mxfp8_rows_reference(const SplitTree& tree, std::span<const std::uint8_t> 
         scales.size() != tree.chunks)
         throw std::invalid_argument("rows: invalid MXFP8 reference tree or input");
 
-    float sum = 0.0f;
-    for (std::uint32_t split = 0; split < tree.splits; ++split) {
-        const auto range = tree.range(split);
+    return interpret_split_tree(tree, [&](ChunkRange range) {
         float part = 0.0f;
         for (auto c = range.begin; c < range.end; ++c) {
             float dot = 0.0f;
@@ -94,9 +89,8 @@ float mxfp8_rows_reference(const SplitTree& tree, std::span<const std::uint8_t> 
                 dot = add(dot, mul(weight::scalar_float::e4m3(codes[k]), x[k]));
             part = add(part, mul(dot, weight::scalar_float::e8m0(scales[c])));
         }
-        sum = split == 0 ? part : add(sum, part);
-    }
-    return sum;
+        return part;
+    });
 }
 
 void validate_a8_consumer(const A8ReadView& a, std::uint32_t rows, std::uint32_t width, weight::FormatId weights,
@@ -104,8 +98,8 @@ void validate_a8_consumer(const A8ReadView& a, std::uint32_t rows, std::uint32_t
     if (admission != weight::Exactness::fast || weights.name != weight::kQ8WeightStorage.name ||
         weights.revision != weight::kQ8WeightStorage.revision)
         throw std::invalid_argument("rows: A8 requires explicit bit-changing admission and Q8_0 weights");
-    if (!a.codes || !a.deltas || rows == 0 || rows > kMaxRows || a.rows != rows || width == 0 || a.width != width ||
-        width % kBlockIn != 0 || a.stride < width || a.stride % kBlockIn != 0 ||
+    if (!a.codes || !a.deltas || rows == 0 || rows > kWideVerifyRows || a.rows != rows || width == 0 || a.width != width ||
+        !a8g32::Layout{a.rows, a.width, a.stride}.valid() ||
         !aligned(a.codes, 8) || !aligned(a.deltas, alignof(float)) || !aligned(a.sums, alignof(std::int32_t)))
         throw std::invalid_argument("rows: invalid planar block32 A8 binding");
 }

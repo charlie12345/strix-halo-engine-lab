@@ -23,6 +23,7 @@ public:
         device_.reset();
         position_ = static_cast<std::uint32_t>(prompt.size());
         const auto limit = std::min(request_.max_tokens, request_.context - position_);
+        end_ = position_ + limit;
         const auto flags = kSpeculate | (model_requested_ ? kModel : 0U) | (scores_ ? kSample : 0U);
         started_ = true;
         if (cohort_lane_) send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
@@ -62,6 +63,15 @@ public:
     // host bookkeeping on both ranks, and the reply is one id. Not for a sampled lane (the reply carries the scores)
     // nor a lane that feeds the model drafter (the follower's draft.keep reads the last forward's rows).
     [[nodiscard]] bool decode_overlappable() const { return !scores_ && !live_; }
+    [[nodiscard]] std::uint32_t decode_frontier() const {
+        if (!opened_ || position_ >= end_ - 1U)
+            throw std::logic_error("ernie pair: decode round exceeds a lane's frontier");
+        return position_;
+    }
+    void finish_group_decode() {
+        if (scores_) receive_scores(link_, final_);
+        ++position_;
+    }
 
 private:
     void issue_window(std::span<const std::uint32_t> ids) {
@@ -140,8 +150,28 @@ private:
     bool scores_ = static_cast<bool>(request_.sample) || request_.final_logits;
     std::optional<std::uint32_t> cohort_lane_;
     std::vector<float> final_;
-    std::uint32_t position_ = 0;
+    std::uint32_t position_ = 0, end_ = 0;
 };
+
+// Lead half of the packed decode command. Each slot owns its score row and
+// frontier, as with a solo verify. The caller aborts the pair on a wire error.
+template <class Device, class Link, class SlotFor>
+void lead_group_decode(Device& device, Link& link, ::strix::pair::layers::CohortLayers& payload,
+                       ::strix::pair::layers::LayerDecodeRound& round,
+                       std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
+                       std::span<std::uint32_t> top, SlotFor&& slot_for) {
+    if (lanes.size() != ids.size() || ids.size() != top.size())
+        throw std::invalid_argument("ernie pair: decode round token extent");
+    const auto plan = round.plan(lanes, [&](std::uint32_t lane) { return slot_for(lane).decode_frontier(); });
+    const auto hidden = device.lead_group(plan, ids);
+    if (hidden.size() != lanes.size() * kFlatFloats)
+        throw std::logic_error("ernie pair: wrong decode round seam size");
+    send_value(link, CohortCommand{CohortOp::decode_round, static_cast<std::uint32_t>(lanes.size())});
+    link.send(std::as_bytes(lanes));
+    payload.send(std::as_bytes(hidden));
+    payload.receive(std::as_writable_bytes(top));
+    for (const auto lane : lanes) slot_for(lane).finish_group_decode();
+}
 
 template <class Slot>
 class PairDraft final : public serve::FixedKvLaneBinding, private spec::ChainDrafter {

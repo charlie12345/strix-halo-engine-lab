@@ -1,5 +1,6 @@
 #include "strix/serve/short_first.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/serve/startup_phases.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -153,6 +154,7 @@ bool GenerationTicket::publish(std::span<const std::uint32_t> tokens) {
             token_emissions_.push_back({ns, static_cast<std::uint64_t>(tokens.size())});
         }
         pending_.insert(pending_.end(), tokens.begin(), tokens.end());
+        if (!tokens.empty()) record_startup_first_token();
         changed_.notify_all();
     }
     return !cancelled_.load();

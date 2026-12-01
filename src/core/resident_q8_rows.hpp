@@ -10,6 +10,7 @@
 #include "core/f16_tile_gemm_small.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #else
+#include "cuda/core/dense/dense_mma.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/cuda_core/dense_big.hpp"
 #endif
@@ -99,8 +100,13 @@ inline row_transforms::Status enqueue_resident_lowbit_rows(
                ? detail::launch_lowbit_group<weight::Q4G64Storage>(input, rows, width, group, stream, arithmetic)
                : detail::launch_lowbit_group<weight::Q6G64Storage>(input, rows, width, group, stream, arithmetic);
 #else
-    (void)stream;
-    return row_transforms::invalid;
+    if (matrix.storage != weight::kSP4TWeightStorage) return row_transforms::invalid;
+    return for_each_dense_chunk<kSp4Mma1MaxRows>(rows, cudaSuccess, [&](unsigned first, unsigned count) {
+        Sp4Mma1Rows group{input + std::size_t{first} * matrix.columns, static_cast<unsigned>(matrix.columns), count};
+        if (!bind_sp4_mma1_projection(group, matrix, live_outputs, output + std::size_t{first} * live_outputs))
+            return cudaErrorInvalidValue;
+        return cuda_core::dense_sp4t_mma1_rows(group, stream);
+    });
 #endif
 }
 
@@ -154,8 +160,7 @@ inline row_transforms::Status enqueue_resident_q8_rows(
 }
 
 // The grouped contract of a compact list, checked before anything is enqueued: one matrix row per output and the
-// storage's own validator per descriptor (low-bit storages on HIP only: the CUDA dense family has no decoder for
-// them), and the whole list's byte ranges. enqueue_resident_q8_projections runs exactly this check; a mixed list
+// storage's own validator per descriptor, and the whole list's byte ranges. enqueue_resident_q8_projections runs exactly this check; a mixed list
 // (dispatch_resident_rows) runs it for every compact run before its first launch.
 template <unsigned Capacity>
 inline bool resident_q8_projections_admitted(const float* input, unsigned width, unsigned rows,
@@ -175,7 +180,12 @@ inline bool resident_q8_projections_admitted(const float* input, unsigned width,
                    : !valid_resident_q8_rows(*matrix, projection.outputs, input, rows, projection.output))
             return false;
 #else
-        if (lowbit || !valid_resident_q8_rows(*matrix, projection.outputs, input, rows, projection.output)) return false;
+        if (matrix->storage == weight::kSP4TWeightStorage) {
+            if (!valid_resident_lowbit_rows(*matrix, projection.outputs, input, rows, projection.output, arithmetic))
+                return false;
+        } else if (lowbit || !valid_resident_q8_rows(*matrix, projection.outputs, input, rows, projection.output)) {
+            return false;
+        }
 #endif
     }
     return resident_list_ranges_disjoint(input, width, rows, projections);
@@ -250,14 +260,34 @@ inline row_transforms::Status enqueue_resident_q8_projections(
     }
     return success;
 #else
-    constexpr auto success = cudaSuccess;
-    for (const auto& projection : projections) {
-        const auto status = enqueue_resident_q8_rows(std::get<weight::ResidentMatrixView>(projection.weights),
-                                                     projection.outputs, input, rows, projection.output, stream,
-                                                     context);
-        if (status != success) return status;
+    for (std::size_t first = 0U; first < projections.size();) {
+        const auto& projection = projections[first];
+        const auto& matrix = std::get<weight::ResidentMatrixView>(projection.weights);
+        if (matrix.storage != weight::kSP4TWeightStorage) {
+            const auto status = enqueue_resident_q8_rows(matrix, projection.outputs, input, rows, projection.output,
+                                                         stream, context);
+            if (status != cudaSuccess) return status;
+            ++first;
+            continue;
+        }
+        auto end = first + 1U;
+        while (end < projections.size() && end - first < kSp4Mma1MaxProjections &&
+               std::get<weight::ResidentMatrixView>(projections[end].weights).storage == weight::kSP4TWeightStorage)
+            ++end;
+        const auto status = for_each_dense_chunk<kSp4Mma1MaxRows>(rows, cudaSuccess, [&](unsigned start, unsigned count) {
+            Sp4Mma1Rows group{input + std::size_t{start} * width, width, count};
+            for (const auto& member : projections.subspan(first, end - first)) {
+                const auto& weight = std::get<weight::ResidentMatrixView>(member.weights);
+                if (!bind_sp4_mma1_projection(group, weight, member.outputs,
+                                              member.output + std::size_t{start} * member.outputs))
+                    return cudaErrorInvalidValue;
+            }
+            return cuda_core::dense_sp4t_mma1_rows(group, stream);
+        });
+        if (status != cudaSuccess) return status;
+        first = end;
     }
-    return success;
+    return cudaSuccess;
 #endif
 }
 

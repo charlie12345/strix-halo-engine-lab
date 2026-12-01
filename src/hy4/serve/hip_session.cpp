@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -54,6 +55,7 @@ public:
 
     void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
         if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
+        prompt_tokens_ = tokens.size();
         forward_.sync();
         forward_.reset();
         auto* feed = feed_ ? static_cast<rows::PromptFeed*>(&*feed_)
@@ -102,7 +104,10 @@ public:
         auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
             mtp_.has_value());
-        if (mtp_) return {{&mtp_->chain(), "mtp"}, std::move(block)};
+        if (mtp_) {
+            auto arms = rows::ordered_arms({&mtp_->chain(), "mtp"}, std::move(block), prompt_tokens_, false);
+            return {std::move(arms[0]), std::move(arms[1])};
+        }
         return {block, rows::block_lookup_fallback(block)};
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override {
@@ -122,6 +127,7 @@ private:
     std::optional<rows::RowsTarget<hb::Forward>> target_;
     rows::SpecOptions prices_;
     std::vector<std::uint32_t> greedy_;
+    std::uint64_t prompt_tokens_ = 0;
     std::uint32_t anchor_ = 0;
 };
 
@@ -268,9 +274,9 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
         const auto* value = envcfg::text(name);
         return std::string(value ? value : "");
     }, sv::PrefillGroupPolicy::Mode::automatic);
-    local->backend.set_prompt_passes({.rows = rows::kMaxVerifyRows, .members = grouping.groups() ? 0U : 1U,
-                                     .group_rows = grouping.groups() ? rows::kMaxVerifyRows : 0U,
-                                     .pieces = {1U, 0U}});
+    const auto width = rows::kMaxVerifyRows;
+    const auto group_policy = sv::bind_pair_packed_prompts(local->backend, *link, grouping,
+        sv::packed_short_prompt_passes(width, width, 0U, true, true, {1U, 0U}));
     sv::ReplicaOptions replica;
     replica.collective_reads = true;
     SessionAssets assets;
@@ -282,8 +288,8 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     schedule.prompt_slice = rows::kMaxVerifyRows;
     schedule.prompt_slice_decoding = rows::kMaxVerifyRows;
     schedule.prompt_share = 0;
-    schedule.prompt_group = grouping;
-    schedule.burst_admission = grouping.groups();
+    schedule.prompt_group = group_policy;
+    schedule.burst_admission = local->backend.prompt_group_capacity().burst_rows != 0U;
     schedule.forward_prompts = true;
     schedule.context_draft = false;
     schedule.max_draft = 0;
@@ -314,8 +320,11 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
             sv::bind_pair_turns(hooks, api, topology, "hy4-chat", local->forward.slot_state_bytes(native.context));
     }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
-    assets.pair = std::make_unique<sv::PairCohortService>(local->backend, *link, schedule, std::move(hooks), replica,
+    auto service = std::make_unique<sv::PairCohortService>(local->backend, *link, schedule, std::move(hooks), replica,
                         std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
+    if (!options.prompt_u32.empty())
+        std::cout << service->generate_tokens(options.prompt_u32, options.max_tokens, sv::hy4_stop_tokens).dump() << '\n';
+    assets.pair = std::move(service);
     return assets;
 }
 } // namespace
@@ -341,6 +350,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
     native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));
     native.decode_iu4 = load_profile.decode_iu4;
+    native.prefill_expert_a8 = resolved->prefill_expert_a8;
     if (options.pair_cut != 0U) {
         ::strix::profile::apply(resolved->resolution);
         return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint());
@@ -366,7 +376,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
             const auto* value = envcfg::text(name);
             return std::string(value ? value : "");
-        }, sv::PrefillGroupPolicy::Mode::off);
+        });
         auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows, grouping.groups());
         slots->backend.set_drafting(enabled);
         SessionAssets assets;

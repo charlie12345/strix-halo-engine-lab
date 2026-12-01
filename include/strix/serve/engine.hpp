@@ -187,6 +187,10 @@ struct GenerationJob {
     // chat requests: the prompt's first tokens that render the system prompt and the tools (a prefix every turn of the
     // conversation, and often other conversations, repeat: a prefix cache may snapshot there); 0: none known
     std::uint32_t stable_prefix = 0;
+    // Snapshot publication hints. The engine still checks its capture geometry,
+    // restore identity, cache permissions and the committed frontier.
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::vector<std::uint32_t> message_starts = {};
     std::uint32_t max_tokens = 256;
     std::vector<std::uint32_t> stop_tokens;
     SamplingParameters sampling;

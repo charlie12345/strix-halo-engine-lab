@@ -10,6 +10,7 @@
 #include "strix/env_flags.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <mutex>
@@ -20,13 +21,78 @@
 
 namespace strix::moe_core {
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_ROUTE_PRUNE_HD __host__ __device__
+#define STRIX_ROUTE_PRUNE_INLINE __host__ __device__ inline __attribute__((always_inline))  // = __forceinline__, no runtime header
+#else
+#define STRIX_ROUTE_PRUNE_HD
+#define STRIX_ROUTE_PRUNE_INLINE inline
+#endif
+
 struct RoutePrune {
     enum Mode : unsigned { off = 0U, relative = 1U, top_p = 2U, cap = 3U };
     unsigned mode = off;
     float value = 0.0F;
     unsigned renorm = 0U;
-    constexpr bool active() const { return mode != off; }
+    STRIX_ROUTE_PRUNE_HD constexpr bool active() const { return mode != off; }
 };
+
+// Keep mask of one row (bit s = slot s stays). k <= 32. A row with a non-finite or non-positive weight sum is left whole
+// (the validity checks of the planner decide). sum = ordered sum of the k weights, kept = ordered sum of the kept ones.
+STRIX_ROUTE_PRUNE_INLINE unsigned route_prune_keep(const float* w, unsigned k, RoutePrune p,
+                                                       float& sum, float& kept) {
+    const unsigned all = k >= 32U ? 0xffffffffU : (1U << k) - 1U;
+    sum = 0.0F;
+    for (unsigned s = 0; s < k; ++s) sum = sum + w[s];
+    kept = sum;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    const bool finite = isfinite(sum);
+#else
+    const bool finite = std::isfinite(sum);
+#endif
+    if (!p.active() || !(sum > 0.0F) || !finite) return all;
+    const float bound = p.value * sum;
+    unsigned mask = 0U;
+    for (unsigned s = 0; s < k; ++s) {
+        unsigned rank = 0U;
+        float before = 0.0F;  // mass of the slots ranked ahead of s
+        for (unsigned q = 0; q < k; ++q)
+            if (w[q] > w[s] || (w[q] == w[s] && q < s)) { ++rank; before = before + w[q]; }
+        const bool keep = rank == 0U || (p.mode == RoutePrune::relative ? w[s] >= bound
+                                         : p.mode == RoutePrune::top_p ? before < bound
+                                         : static_cast<float>(rank) < p.value);
+        if (keep) mask |= 1U << s;
+    }
+    kept = 0.0F;
+    for (unsigned s = 0; s < k; ++s) if (mask >> s & 1U) kept = kept + w[s];
+    return mask;
+}
+
+STRIX_ROUTE_PRUNE_INLINE float route_prune_scale(RoutePrune p, float sum, float kept) {
+    return p.renorm && kept > 0.0F ? sum / kept : 1.0F;
+}
+
+// Pack a fixed cap in original slot order into disjoint rows. The caller consumes
+// exactly cap slots when this succeeds and marks invalid routes as failed.
+STRIX_ROUTE_PRUNE_INLINE bool route_prune_pack_cap(const unsigned* ids, const float* weights, unsigned top_k,
+                                                     unsigned cap, RoutePrune p, unsigned* packed_ids,
+                                                     float* packed_weights) {
+    float sum, kept;
+    const auto mask = route_prune_keep(weights, top_k, p, sum, kept);
+    const float scale = route_prune_scale(p, sum, kept);
+    unsigned count = 0U;
+    for (unsigned slot = 0; slot < top_k; ++slot) {
+        if ((mask >> slot & 1U) == 0U) continue;
+        if (count == cap) return false;
+        packed_ids[count] = ids[slot];
+        packed_weights[count] = p.renorm ? weights[slot] * scale : weights[slot];
+        ++count;
+    }
+    return count == cap;
+}
+
+#undef STRIX_ROUTE_PRUNE_HD
+#undef STRIX_ROUTE_PRUNE_INLINE
 
 inline RoutePrune parse_route_prune(std::string_view text) {
     if (text.empty() || text == "off" || text == "0") return {};

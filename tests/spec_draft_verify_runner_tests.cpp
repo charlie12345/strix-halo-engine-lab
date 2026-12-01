@@ -1,3 +1,4 @@
+#include "strix/exec/verify_program.hpp"
 #include "strix/session/draft_verify_runner.hpp"
 #include "strix/session/linear_verify_step.hpp"
 #include "strix/graph/model_decl.hpp"
@@ -56,6 +57,7 @@ struct Trace {
     std::map<ex::ProgramKey, unsigned> compiles;
     std::map<ex::ProgramKey, unsigned> verifies;
     unsigned drafts = 0;
+    unsigned draft_catchups = 0;
     float confidence = 0.95F;
     std::optional<std::uint32_t> correction;
     std::optional<std::uint32_t> stop;
@@ -97,6 +99,7 @@ void script(std::span<const std::byte> raw, const ex::Grid&, const ex::CpuLaunch
             }
         } else {
             check(args.key.phase == ex::Phase::state_only, "unexpected draft program phase");
+            ++trace.draft_catchups;
             if (trace.fail_catchup) throw std::runtime_error("injected P1 catch-up failure");
             const auto token = desc.row[0].token;
             std::memcpy(ctx.arena_row(args.output, 0).data(), &token, sizeof(token));
@@ -180,7 +183,30 @@ struct Fixture {
         return std::span(arena).subspan(static_cast<std::size_t>(offset), sizeof(Image));
     }
 
-    ex::DraftRunner drafter() {
+    static constexpr sp::DraftDecl declaration{
+        .id = "block", .kind = sp::DraftKind::block, .graph = "draft.block", .block = 8,
+        .noise_token = noise, .attention = sp::DraftAttention::block_noncausal, .confidence = "p"
+    };
+
+    ex::DraftRunner drafter(bool device = false) {
+        if (device) {
+            return ex::DraftRunner(declaration, ex::DraftRunner::DeviceBinding{
+                .key = {.graph_id = 1},
+                .submit = [this](const ex::ProgramKey& key, const ex::StepBlock& step,
+                                 std::span<ex::RowOut> picks, std::span<float> confidence) {
+                    check(key.phase == ex::Phase::draft && key.rows == step.h.rows, "device draft key");
+                    const auto rows = std::span(step.row).first(step.h.rows);
+                    const auto& program = compiler.get(key);
+                    executor.wait(executor.submit(program, {rows}), picks);
+                    check(std::memcmp(executor.descriptor(), &step, sizeof(step)) == 0, "device draft descriptor");
+                    for (std::uint32_t i = 0; i < confidence.size(); ++i) {
+                        if (rows[i].flags & ex::step_sample)
+                            std::memcpy(&confidence[i], image(program, i).data(), sizeof(float));
+                    }
+                }
+            });
+        }
+
         ex::DraftRunner::CpuBinding binding{compiler, executor, arena, {.graph_id = 1}};
         binding.confidence = [this](const ex::Program& program, std::span<const std::byte>, std::uint32_t row) {
             float confidence = 0.0F;
@@ -194,10 +220,7 @@ struct Fixture {
                 out[0] = image(program, row).first(sizeof(std::uint32_t));
             };
         }
-        return ex::DraftRunner({.id = "block", .kind = sp::DraftKind::block, .graph = "draft.block",
-                                .block = 8, .noise_token = noise,
-                                .attention = sp::DraftAttention::block_noncausal, .confidence = "p"},
-                               std::move(binding));
+        return ex::DraftRunner(declaration, std::move(binding));
     }
 
     Runner runner(ex::DraftRunner& draft) {
@@ -334,7 +357,13 @@ void linear_descriptor_test() {
     // Forced rows: three ids at position 100 in a width-four program. Row 1 sees row 0 and itself (the
     // CUDA pending-row K/V lookup matches inclusive ancestors only); the draft-verify window shows row 0.
     constexpr std::array<std::uint32_t, 3> forced{11U, 17U, 23U};
-    const auto inclusive = se::linear_verify_step({4U, 100U, 0U, 100U, se::LinearVerifyRows::inclusive_valid}, forced);
+    const auto bucket = ex::verify_bucket(static_cast<std::uint32_t>(forced.size()));
+    const auto key = ex::verify_program_key({.ctx_bucket = 2U}, bucket);
+    check(key.phase == ex::Phase::verify && key.rows == 4U && key.ctx_bucket == 2U &&
+          ex::verify_bucket(4U) == bucket && ex::verify_bucket(5U) == 8U, "wrong T bucket key");
+    const auto inclusive = ex::verify_program_step(key, forced, 100U, 0U, se::LinearVerifyRows::inclusive_valid, 100U);
+    const auto original = se::linear_verify_step({4U, 100U, 0U, 100U, se::LinearVerifyRows::inclusive_valid}, forced);
+    check(std::memcmp(&inclusive, &original, sizeof(inclusive)) == 0, "forced descriptor bytes changed");
     const auto exclusive = se::linear_verify_step({4U, 100U, 0U, 0U, se::LinearVerifyRows::exclusive_pending}, forced);
     check(inclusive.h.rows == 4U && inclusive.h.valid_mask == 7U && inclusive.h.step == 100U &&
           inclusive.h.feed_mask == 0U, "forced descriptor header");
@@ -365,14 +394,19 @@ void linear_descriptor_test() {
                 cases);
 }
 
-void greedy_test() {
+void greedy_test(bool device) {
     Fixture fixture;
-    auto draft = fixture.drafter();
+    auto draft = fixture.drafter(device);
     auto runner = fixture.runner(draft);
     check(runner.step(0).kept == 0 && runner.step(8, 0).kept == 0 && fixture.trace.drafts == 0,
           "zero budget executed a pass");
     fixture.trace.correction = 0;
     fixture.compare(runner.step(8), 8, 7, 1);
+    const auto rejected = serial_row(initial_anchor + 1U, 1U, fixture.serial.front().carry, fixture.trace).state;
+    const auto& rejected_cell = fixture.window[geometry.window_cell(1U)];
+    check(std::memcmp(&rejected, &rejected_cell, sizeof(rejected)) == 0 &&
+          fixture.convolution[geometry.convolution_cell(1U)] == rejected.carry,
+          "reject restored staged bytes instead of hiding them behind the frontier");
     fixture.trace.correction = 2;
     fixture.compare(runner.step(8), 8, 7, 2);
     fixture.compare(runner.step(8), 8, 7, 8);
@@ -403,7 +437,46 @@ void greedy_test() {
     const auto stop = runner.step(8, 4);
     fixture.compare(stop, 4, 3, 2);
     check(stop.stopped && runner.step(8).kept == 0, "matching stop did not end the stream");
-    std::puts("PASS B1 greedy picks, logits and ring bytes match serial");
+    check(fixture.trace.draft_catchups == 0U, "stateless draft launched a restore or catch-up");
+    std::puts(device ? "PASS B1 device binding on CPU executor: greedy picks and ring bytes match serial without restore"
+                     : "PASS B1 greedy picks, logits and ring bytes match serial");
+}
+
+// The incumbent block forward used ParallelBlockDrafter's full-width
+// request and returned selector picks from rows 1..k.
+class LegacyForward final : public sp::BlockForward {
+public:
+    void forward(const sp::BlockRequest& request, std::vector<std::uint32_t>& proposals,
+                 std::vector<float>& confidence) override {
+        check(request.ids.size() == 8U && request.prefix == 0U && request.ids.back() == noise, "legacy DFlash layout");
+        for (std::uint32_t i = 1U; i <= request.k; ++i) proposals.push_back(request.ids.front() + i);
+        confidence.assign(request.k, 0.95F);
+    }
+    void accept(std::span<const std::uint32_t>) override {}
+};
+
+void proposal_parity() {
+    Fixture fixture;
+    auto draft = fixture.drafter(true);
+    LegacyForward forward;
+    sp::BlockPolicy policy{.block = 8U, .fill_token = noise, .ring = 8U, .draft_layers = 1U};
+    sp::ParallelBlockDrafter legacy(policy, forward);
+    legacy.start(initial_anchor, 11U);
+    draft.start(initial_anchor, 11U);
+    std::vector<std::uint32_t> expected, actual;
+    legacy.draft({}, 7U, expected);
+    draft.draft({}, 7U, actual);
+    check(expected == actual, "device proposals differ from incumbent");
+    constexpr std::array emitted{initial_anchor + 1U, 70U};
+    legacy.accept(emitted);
+    draft.accept(emitted);
+    check(fixture.trace.drafts == 1U && fixture.trace.draft_catchups == 0U, "reject reran the draft");
+    legacy.draft({}, 2U, expected);
+    draft.draft({}, 2U, actual);
+    check(expected == actual && actual == std::vector<std::uint32_t>{71U, 72U}, "device draft used a rejected anchor");
+    check(fixture.trace.compiles.at({.phase = ex::Phase::draft, .rows = 8U, .graph_id = 1U}) == 1U,
+          "new anchor or proposal count compiled another draft program");
+    std::puts("PASS B1 device proposals match the incumbent across partial reject");
 }
 
 void retry_test() {
@@ -487,7 +560,9 @@ int main() {
     try {
         plan_test();
         linear_descriptor_test();
-        greedy_test();
+        greedy_test(false);
+        greedy_test(true);
+        proposal_parity();
         retry_test();
         resident_transaction_test();
     } catch (const std::exception& error) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +17,23 @@
 #include "strix/device_allocation_error.hpp"
 
 namespace strix::serve {
+
+struct CohortGeometry {
+    std::uint32_t slot_cap;
+    // Zero retains the incumbent-capacity rule of the chunk ladder.
+    std::uint32_t chunk_slot_floor;
+};
+
+// Bound automatic reservations by expected concurrency. The resident memory probe
+// may admit fewer slots, and keeps the primary chunk as long as it fits one slot.
+// Explicit reservations keep the incumbent-capacity rule.
+[[nodiscard]] constexpr CohortGeometry resolve_cohort_geometry(std::uint32_t offered_slots,
+    std::uint32_t explicit_slots, std::uint32_t expected_concurrency) noexcept {
+    if (explicit_slots != 0U) return {explicit_slots, 0U};
+    if (expected_concurrency == 0U) return {offered_slots, 0U};
+    const auto cap = std::min(offered_slots, expected_concurrency);
+    return {cap, cap != 0U ? 1U : 0U};
+}
 
 struct PrefillChunkLadder {
     std::array<std::uint32_t, 4> rows{};
@@ -77,24 +96,27 @@ struct ChunkLadderPick {
     std::uint32_t chunk = 0;
 };
 
-// Served chunk admission of an implicit server chunk: the largest candidate whose WHOLE load (row-scaled workspaces and
-// session slots, allocated) keeps the slot capacity of the incumbent chunk. `chunks`: the candidates, largest first,
-// the incumbent last. `cap`: the most slots one service uses (its lanes). load(chunk, last) builds the service at
+// Served chunk admission of an implicit server chunk. `chunks`: the candidates, largest first, the incumbent last.
+// `cap`: the most slots one service uses (its lanes). load(chunk, last) builds the service at
 // `chunk` rows with its slots allocated and returns ChunkAdmission{service, slots}; a non-last load declines with zero
 // slots or the typed device allocation failure (strix::DeviceAllocationError); the last load (the incumbent) applies
 // the caller's own refusals. The pick (ChunkLadderPick) adds the kept chunk. bound(chunk): an upper bound of the slots
 // a candidate can admit, called only after the incumbent loaded (host arithmetic from the incumbent's measured budget),
-// so a candidate that cannot keep the capacity is never loaded. Loads, in order:
-//   1. the largest candidate: kept when it admits `cap` slots (no smaller chunk admits more than the cap);
-//   2. the incumbent: its slots are the capacity to keep; kept when no other candidate can reach them;
+// so a candidate that cannot keep the capacity is never loaded. The optional minimum is the useful concurrency of an
+// automatic slot plan. When memory admits the minimum at a larger chunk, keep that chunk even if the incumbent would
+// admit more slots. Loads, in order:
+//   1. the largest candidate: kept when it admits the minimum (or `cap` if no minimum was specified);
+//   2. the incumbent: its slots (bounded by the optional minimum) are the capacity to keep;
 //   3. the other candidates, largest first: the first that reaches the capacity is kept; else the incumbent again.
 // The returned service is always the last one loaded, so side outputs of `load` describe it. One line names a change.
 template <class Load, class Bound>
 auto load_with_chunk_ladder(std::span<const std::uint32_t> chunks, std::uint32_t cap, std::ostream& log, Load&& load,
-                            Bound&& bound) {
+                            Bound&& bound, std::uint32_t minimum = 0U) {
     using Service = decltype(load(std::uint32_t{}, true).service);
     using Admission = ChunkLadderPick<Service>;
     if (chunks.empty()) throw std::invalid_argument("chunk ladder: no candidate chunk");
+    if (minimum > cap) throw std::invalid_argument("chunk ladder: minimum exceeds slot cap");
+    const auto desired = minimum == 0U ? cap : minimum;
     const std::size_t last = chunks.size() - 1U;
     const auto admit = [&](std::size_t i, bool final_load) {
         auto loaded = load(chunks[i], final_load);
@@ -115,14 +137,17 @@ auto load_with_chunk_ladder(std::span<const std::uint32_t> chunks, std::uint32_t
     };
     const auto changed = [&](const Admission& kept, std::uint32_t target) {
         log << "strix-prefill-chunk " << chunks[0] << " -> " << kept.chunk << " (slots " << slots[0] << " < "
-            << target << " of the " << chunks[last] << "-row chunk)\n";
+            << target;
+        if (minimum == 0U) log << " of the " << chunks[last] << "-row chunk";
+        else log << " useful concurrency";
+        log << ")\n";
     };
-    if (auto first = attempt(0U); first && first->slots >= cap) return std::move(*first);
+    if (auto first = attempt(0U); first && first->slots >= desired) return std::move(*first);
     std::uint32_t target = 0;
     std::vector<bool> reachable(last, false);
     {
         auto incumbent = admit(last, true);
-        target = incumbent.slots;
+        target = minimum == 0U ? incumbent.slots : std::min(incumbent.slots, minimum);
         bool any = false;
         for (std::size_t i = 0; i < last; ++i) {
             reachable[i] = slots[i] == kUnmeasured ? bound(chunks[i]) >= target : slots[i] >= target;

@@ -182,6 +182,9 @@ struct SerialGenerationFamily {
     // The model TOML's [speculation.probe_loss] value for this build's backend (spec::resolve_probe_loss). Default:
     // the fixed re-probe interval unless STRIX_SPEC_PROBE_LOSS is set.
     double speculation_probe_loss = 0.0;
+    // The model TOML's [drafter.policy] probe_drafts row (spec::ArmSelectorConfig::probe_drafts): a probe episode of the
+    // several-drafter selector measures the probed arm drafting. Default: the recorded policy.
+    bool speculation_probe_drafts = false;
     // SCL defaults declared by the model (strix/quality/scl.hpp; off unless --scl / STRIX_SCL turns it on) and whether
     // this engine binds the SCL epilogue. An unbound engine reports the request as declined and decodes as with off.
     quality::scl::Params scl_defaults{};

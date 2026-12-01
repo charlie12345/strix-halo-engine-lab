@@ -1,5 +1,8 @@
 #include "executor_cuda.hpp"
 #include "executor_cuda_binding.hpp"
+#include "../cuda/arch/capability.hpp"
+#include "../cuda/core/common.cuh"
+#include "strix/env_flags.hpp"
 #include "native_launch_contract.hpp"
 #include "strix/device/runtime.hpp"
 
@@ -178,6 +181,9 @@ void validate_capture_grid(cudaGraphNode_t node, const BoundLaunch& launch) {
 
 void capture_bound(const Program& program, std::span<const CudaNodeBinding> plan, cudaStream_t stream,
                    CudaGraphStats& captured, bool verify_grid, bool native_chain, bool& inspection_failed) {
+    // The planner supplies the complete edge set, including mixed PDL and
+    // completion dependencies. Thunk launch attributes must not add edges.
+    const cuda_core::ScopedExplicitGraphEdges manual_edges;
     std::vector<cudaGraphNode_t> nodes(plan.size());
     std::vector<cudaGraphNode_t> parents;
     std::vector<cudaGraphEdgeData> edges;
@@ -265,7 +271,7 @@ struct CudaExecutor::Impl {
     Impl(bool enable_pdl, bool enable_replay, CudaDescriptorLayout layout)
         : block(layout == CudaDescriptorLayout::legacy ? 1U : 0U),
           x3_block(layout == CudaDescriptorLayout::x3 ? 1U : 0U),
-          results(layout == CudaDescriptorLayout::resident ? 0U : max_rows), pdl(enable_pdl), replay(enable_replay) {
+          results(layout == CudaDescriptorLayout::resident ? 0U : max_rows), pdl(enable_pdl && envcfg::flag("STRIX_CUDA_PROGRAM_PDL", true) && cuda::arch::has_pdl()), replay(enable_replay) {
         if (layout != CudaDescriptorLayout::resident) {
             stream.emplace();
             for (auto& slot : slots) slot.allocate();

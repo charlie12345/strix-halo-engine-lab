@@ -9,6 +9,21 @@
 
 namespace strix::session {
 
+// The two contiguous page ranges of a dense visit. Their union is the
+// logical position range. Rings keep every physical row on the device.
+struct KvTailRows {
+    unsigned device = 0;
+    unsigned host = 0;
+};
+
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr unsigned kv_tail_local_row(unsigned position, unsigned device_rows) noexcept {
+    return position < device_rows ? position : position - device_rows;
+}
+
 // Device-neutral owner table; Page may own a backend allocation/descriptor.
 // Allocation and cloning stay in backend callbacks. No byte layout, kernels or
 // numerical decisions live here. All accesses are externally serialized and

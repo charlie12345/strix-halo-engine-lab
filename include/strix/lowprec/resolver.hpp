@@ -96,6 +96,18 @@ template <class Contract>
     return best;
 }
 
+// Explicit one-candidate measurement. The incumbent remains the reference;
+// qualification and timing evidence are attached only by the normal resolver.
+template <class Contract>
+[[nodiscard]] constexpr Resolution<Contract> resolve_measurement(
+    DeviceCaps caps, Tier tier, const Candidate<Contract>& exact_reference,
+    const Candidate<Contract>& candidate) noexcept {
+    if (!detail::valid_reference(exact_reference) || !detail::admits(tier, candidate) ||
+        candidate.identity == exact_reference.identity || detail::bound_body(caps, candidate) != Body::native)
+        return {};
+    return {candidate, Body::native};
+}
+
 // Fixed storage cannot be replaced with different source bytes. An admitted
 // BF16 fallback has its own numerical identity and gate for the same input
 // contract. bf16_fallback attests that both conversion and the BF16 body are

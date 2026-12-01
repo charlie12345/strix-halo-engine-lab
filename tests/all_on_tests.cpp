@@ -367,6 +367,10 @@ void engaged_tests() {
 
 // The review's two cases on the shipped catalogue (P2-2).
 void explicit_catalogue_tests(const std::filesystem::path& root) {
+    const auto ink_description = description(root, "inkling2-mini");
+    const auto expert_formats = ao::model_values(&ink_description, "weights.role.experts");
+    require(!expert_formats.empty() && ao::model_values(&ink_description, "weights.format.experts") == expert_formats,
+            "legacy model predicates read the migrated role data");
     const auto& levers = ao::catalogue();
     const auto run = [&](const std::string& model, ao::Tier tier, EnvValue env, std::string band = "any") {
         const auto desc = description(root, model);

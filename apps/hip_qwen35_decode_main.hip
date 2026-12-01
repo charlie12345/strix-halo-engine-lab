@@ -5,6 +5,7 @@
 // shared resolver finds an MTP layer
 // (hip_spec_defaults.hpp: --mtp auto|off|FILE, --draft-rows on|off), else one row per step. --dump-logits keeps one row per step.
 // Home: specific = app glue; engine in include/strix/qwen35/hip_engine.hpp, kernels shared.
+#include "strix/weight/prefill_allocation.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <algorithm>
@@ -266,6 +267,7 @@ int main(int argc, char** argv) try {
     }
 
     HipEngineOptions opt;
+    opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
     opt.max_positions = maxpos;
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4
@@ -325,6 +327,8 @@ int main(int argc, char** argv) try {
     if (!plan.mtp_source.empty()) {
         E->load_mtp(plan.mtp_source);
         chain = std::make_unique<HipMtpChain>(*E, false, HipEngine::mtp_max_rows());
+        if (tp_rank < 0)
+            chain->set_kv_catchup(strix::envcfg::flag("STRIX_QWEN35_MTP_KV_CATCHUP", true));
         chain->set_device_feed(plan.device_feed);  // --chain-feed (shared spec flags)
         if (plan.draft_rows) drows = std::make_unique<strix::spec::DraftRows>(hip_dense_draft_rows_config(V, plan));
     }
@@ -510,7 +514,7 @@ int main(int argc, char** argv) try {
     if (chain) chain->reset();
     const auto t_pf0 = std::chrono::steady_clock::now();
     for (const auto& w : pplan.windows) {
-        const auto o = E->forward_commit(uprompt.data() + resumed + w.at, w.rows, w.want);
+        const auto o = E->forward_prefill(uprompt.data() + resumed + w.at, w.rows, w.want);
         if (const unsigned m = w.tops()) {
             // A window of more rows than the decode window returns every row's logits but only the last row's argmax
             // (engine: the all-rows head of a wide window); read what it returns.
@@ -531,6 +535,9 @@ int main(int argc, char** argv) try {
         std::printf("prefill %u/%u (%s): %zu tokens %.1f ms = %.1f tok/s\n", pass + 1U, repeat,
                     pass == 0U ? "cold" : pass + 1U == repeat ? "warm" : "mid", prompt.size(), pf_ms, double(prompt.size()) * 1000.0 / pf_ms);
     }
+    if (opt.prefill_liveness)
+        std::printf("prefill liveness: trunk K/V-only windows %llu\n",
+                    static_cast<unsigned long long>(E->prefill_kv_only_windows()));
     if (resumed) std::printf("prompt %zu tokens (state in at %zu: %zu prefilled): %.1f ms\n", prompt.size(), resumed, prompt.size() - resumed, pf_ms);
     else std::printf("prompt %zu tokens: %.1f ms\n", prompt.size(), pf_ms);
     if (!state_out.empty()) {
@@ -712,6 +719,8 @@ int main(int argc, char** argv) try {
     sampler.join();
     if (tpg) tpg->finish();  // the channel's last gathers are checked before any result is printed
     std::printf("decode host loop: %s\n", speculative ? "speculative" : pipelined ? "resident" : "scalar");
+    if (chain)
+        std::printf("mtp catch-up: K/V-only chunks %llu\n", static_cast<unsigned long long>(chain->kv_calls()));
     std::printf("generated:");
     for (const auto t : generated) std::printf(" %u", t);
     std::printf("\n");

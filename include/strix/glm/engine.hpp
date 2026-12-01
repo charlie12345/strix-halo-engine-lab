@@ -113,6 +113,7 @@ struct MoeLayerWeights {
     Mlp shared;                             // rank slice
     const std::uint16_t* router_packed = nullptr;  // optional R1b v5 copy
     I4Routed i4;                                   // fast_i4 only (else empty)
+    I4Routed prefill_i4;                           // prefill-only pilot; source EXL3 remains resident
 };
 
 // ---------------------------------------------------------------- per-slot state (device memory, owned by the engine)
@@ -202,6 +203,7 @@ struct CallCtx {
     strix::pair::ProducerPublish publish_tail{};
     void (*split_mid)(void*) = nullptr;
     void* split_mid_ctx = nullptr;
+    unsigned flag_stride = 0;  // drafter: per-row flags when several slots share DSA
 };
 
 // ---------------------------------------------------------------- seams
@@ -293,6 +295,9 @@ public:
     using MergeRow = spec::MergeRow;
     using MergeCtl = spec::MergeCtl;
     virtual void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s);
+    // One packed drafter result, with an independent control word per slot.
+    virtual void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                             std::span<const unsigned> ends, hipStream_t s);
 };
 // Prefill of one layer over a chunk of rows of ONE slot at consecutive positions. Default: row-by-row decode order
 // (the --reference identity). A chunked implementation must reproduce it bit for bit or carry a declared deviation.
@@ -341,6 +346,8 @@ inline const char* identity_mode_name(IdentityMode mode) {
     }
     throw std::invalid_argument("invalid GLM identity mode");
 }
+inline constexpr unsigned kPrefillIu4Layer = 44U;
+
 struct Options {
     std::string model_dir;
     std::uint32_t rank = 0, world = 2;   // world 1 = one node (all heads / full I / full vocab)
@@ -349,6 +356,7 @@ struct Options {
     bool auto_rows = false;             // recheck admission after communication growth, before weights
     unsigned exchange_rows = 0;         // 0 uses max_rows; startup may grow Comm buffers after selection
     std::uint32_t max_rows = 1024;       // rows per forward call (prefill chunk)
+    bool prefill_iu4 = false;             // Explicit FAST/TURBO pilot on kPrefillIu4Layer
     // Prefill units (serving under load): reserve 8 decode rows above max_rows in every row buffer a forward writes,
     // so a prefill piece can pause at a layer boundary while decode runs (prefill_mtp_begin / _advance); ~2.2 MiB.
     bool prefill_units = false;
@@ -506,6 +514,8 @@ public:
         std::span<const std::uint32_t> tokens;
         std::uint64_t pos;
     };
+    // In slot order; each input hidden slice comes from the trunk or the
+    // window's own resident MTP rows. The returned confidence is per window.
     std::vector<MtpOut> mtp_batch(std::span<const MtpWindow> windows, std::span<Exchange::MergeCtl> controls);
     [[nodiscard]] const float* mtp_hidden() const;
     // The same h' rows of the last mtp() call of `slot`, kept per slot ([<= 8][4096] device) until that slot's next

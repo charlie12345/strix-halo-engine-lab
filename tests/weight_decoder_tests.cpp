@@ -9,6 +9,9 @@
 #include "strix/ggml_dequant.hpp"
 #include "strix/iq4_nl.hpp"
 #include "strix/kv_storage.hpp"
+#include "strix/lowprec/q6p32.hpp"
+#include "strix/numeric/bf16_bits.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/weight/formats/ggml.hpp"
 #include "strix/weight/formats/microscaled.hpp"
@@ -19,6 +22,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -568,6 +572,129 @@ template <F... Formats>
 void fixed() {
     (fixed_blocks<Formats>(), ...);
 }
+
+// q6p::requantize_q8_0_q6p32 (lossy 6-bit decode copies): blocks that fit stay exact, every code lands in [-32, 31],
+// the chosen scale is never worse than the k = 31 rule, the error per weight stays under one 6-bit step, a zero scale
+// decodes to zeros, and the bytes do not depend on the thread count.
+void q6_requant() {
+    namespace fb = ::strix::numeric::f16_bits;
+    constexpr unsigned rows = 131, width = 96, groups = width / 32;
+    std::vector<std::uint8_t> q8(std::size_t{rows} * groups * 34U);
+    std::uint32_t seed = 12345U;
+    for (unsigned b = 0; b < rows * groups; ++b) {
+        auto* dest = q8.data() + std::size_t{b} * 34U;
+        const unsigned kind = b % 5U;  // 0: fits [-32, 31]; 1: zero scale, full range; 2-4: full range
+        store_half(dest, kind == 1U ? std::uint16_t{0} : static_cast<std::uint16_t>(0x1c00U + (b * 37U) % 0x0c00U));
+        for (unsigned i = 0; i < 32U; ++i) {
+            seed = seed * 1664525U + 1013904223U;
+            const int span = kind == 0U ? 64 : 255;
+            dest[2 + i] = std::bit_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<int>(seed >> 8U) % span - (span == 64 ? 32 : 127)));
+        }
+    }
+    std::vector<std::uint8_t> one(q6p::q6p32_bytes(rows, width)), many(one.size()), back(q8.size());
+    const auto s1 = q6p::requantize_q8_0_q6p32(q8.data(), rows, width, one.data(), 1U);
+    const auto s3 = q6p::requantize_q8_0_q6p32(q8.data(), rows, width, many.data(), 3U);
+    check(one == many && s1.error == s3.error && s1.exact_blocks == s3.exact_blocks, "q6 requantize depends on threads");
+    check(s1.blocks == rows * groups && s1.exact_blocks == (rows * groups + 4U) / 5U, "q6 requantize block counts");
+    check(s1.error > 0.0 && s1.error < 2e-3 * s1.energy, "q6 requantize relative error");
+    q6p::to_q8_0(one.data(), rows, width, back.data());
+    const auto half = [](const std::uint8_t* p) { return fb::f16_bits_to_f32(static_cast<std::uint16_t>(p[0] | p[1] << 8)); };
+    for (unsigned b = 0; b < rows * groups; ++b) {
+        const auto* in = q8.data() + std::size_t{b} * 34U;
+        const auto* out = back.data() + std::size_t{b} * 34U;
+        if (b % 5U == 0U) {
+            check(std::memcmp(in, out, 34U) == 0, "q6 requantize changed a block that fits");
+            continue;
+        }
+        const double d = half(in), ds = half(out);
+        int amax = 0;
+        for (unsigned i = 0; i < 32U; ++i) amax = std::max(amax, std::abs(static_cast<int>(std::bit_cast<std::int8_t>(in[2 + i]))));
+        double error = 0.0, rule31 = 0.0;
+        const double d31 = fb::f16_bits_to_f32(fb::f32_to_f16_bits(static_cast<float>(d * amax / 31.0)));
+        for (unsigned i = 0; i < 32U; ++i) {
+            const int q = std::bit_cast<std::int8_t>(in[2 + i]), c = std::bit_cast<std::int8_t>(out[2 + i]);
+            check(c >= -32 && c <= 31, "q6 requantize code out of range");
+            const double v = d * q, e = v - ds * c;
+            error += e * e;
+            check(std::abs(e) <= d * amax / 28.0 + 1e-12, "q6 requantize error above one 6-bit step");
+            if (d31 > 0.0) {
+                const double r = v - d31 * static_cast<double>(std::clamp(std::lround(v / d31), -32L, 31L));
+                rule31 += r * r;
+            }
+        }
+        if (b % 5U == 1U) check(error == 0.0, "q6 requantize zero scale must decode to zeros");
+        else check(error <= rule31 * (1.0 + 1e-12), "q6 requantize scale worse than the k = 31 rule");
+    }
+    std::cout << "q6 requantize: " << s1.blocks << " blocks, " << s1.exact_blocks << " exact, relative error "
+              << s1.error / s1.energy << "\n";
+}
+
+void q6_bf16_projection_weights() {
+    namespace bf16 = numeric::bf16_bits;
+    namespace f16 = numeric::f16_bits;
+    namespace w6 = lowprec::w6;
+    constexpr unsigned outputs = 131U, inputs = 288U;
+    constexpr auto bytes = w6::storage_bytes(outputs, inputs);
+    constexpr auto pitch = w6::storage_bytes(1U, inputs);
+    static_assert(bytes == outputs * (inputs / 32U) * 26U);
+    std::vector<std::uint16_t> source(std::size_t{outputs} * inputs);
+    for (unsigned row = 1U; row < outputs; ++row)
+        for (unsigned col = 0U; col < inputs; ++col) {
+            const int code = static_cast<int>((row * 107U + col * 37U) % 229U) - 119;
+            const float scale = std::ldexp(0.00013F, static_cast<int>((row + col / 32U) % 13U));
+            source[std::size_t{row} * inputs + col] = bf16::float_to_bf16(static_cast<float>(code) * scale);
+        }
+    source.back() = 1U;  // finite BF16 subnormal
+
+    std::vector<std::uint8_t> one(bytes + 2U, 0xab), many(one);
+    auto data = std::span(one).subspan(1U, bytes);
+    check(q6p::quantize_bf16_q6p32(source, outputs, inputs, data, 1U), "BF16 to W6 packing");
+    check(q6p::quantize_bf16_q6p32(source, outputs, inputs, std::span(many).subspan(1U, bytes), 4U),
+          "multithreaded BF16 to W6 packing");
+    check(one == many && one.front() == 0xab && one.back() == 0xab, "W6 thread parity and output canaries");
+
+    std::vector<std::uint8_t> decoded(std::size_t{outputs} * inputs / 32U * 34U);
+    q6p::to_q8_0(data.data(), outputs, inputs, decoded.data());
+    const auto word = [](const std::uint8_t* p) {
+        std::uint32_t bits = 0U;
+        for (unsigned i = 0U; i < 4U; ++i) bits |= std::uint32_t{p[i]} << (i * 8U);
+        return bits;
+    };
+    double energy = 0.0, error = 0.0;
+    for (unsigned row = 0U; row < outputs; ++row) {
+        const auto* packed = data.data() + row * pitch;
+        for (unsigned col = 0U; col < inputs; col += 16U) {
+            const unsigned block = col / 32U, half = (col / 16U) % 2U;
+            const auto offsets = q6p::block_offsets(inputs, block);
+            const auto* ref = decoded.data() + (std::size_t{row} * (inputs / 32U) + block) * 34U;
+            check(packed[offsets.d] == ref[0] && packed[offsets.d + 1U] == ref[1], "W6 fragment scale");
+            const float d = f16::f16_bits_to_f32(static_cast<std::uint16_t>(ref[0] | ref[1] << 8U));
+            const auto high = word(packed + offsets.qh + 4U * half);
+            for (unsigned i = 0U; i < 16U; ++i) {
+                const auto low = word(packed + offsets.qs + 8U * half + (i / 8U) * 4U);
+                const auto code = q6p::tile_code(low, high, i);
+                check(code == std::bit_cast<std::int8_t>(ref[2U + half * 16U + i]), "W6 fragment code");
+                const double value = bf16::bf16_to_float(source[std::size_t{row} * inputs + col + i]);
+                const double diff = value - bf16::bf16_to_float(bf16::float_to_bf16(d * static_cast<float>(code)));
+                if (row == 0U) check(d == 0.0F && code == 0, "W6 zero block");
+                energy += value * value;
+                error += diff * diff;
+            }
+        }
+    }
+    check(error > 0.0 && error < 0.002 * energy, "W6 BF16 operand reconstruction error");
+    const q6p::Tensor target_head{data.data(), outputs, inputs};
+    const auto selector = w6::output_prefix(target_head, outputs - 1U, inputs);
+    check(selector.base == target_head.base && w6::matches(selector, outputs - 1U, inputs) &&
+          !w6::output_prefix(target_head, outputs + 1U, inputs).base &&
+          !w6::output_prefix(target_head, outputs, inputs - 32U).base, "selector reuses the real vocabulary prefix");
+    check(!q6p::quantize_bf16_q6p32(source, outputs, inputs - 1U, data, 1U) &&
+          !q6p::quantize_bf16_q6p32(source, outputs, inputs, data.first(bytes - 1U), 1U), "W6 bounds refusal");
+    source.front() = 0x7f80U;
+    check(!q6p::quantize_bf16_q6p32(source, outputs, inputs, data, 1U), "W6 refuses a nonfinite source");
+    source.front() = 0x7f7fU;
+    check(!q6p::quantize_bf16_q6p32(source, outputs, inputs, data, 1U), "W6 refuses unrepresentable scales");
+}
 } // namespace
 
 int main() {
@@ -589,6 +716,8 @@ int main() {
         }
         packed<F::q6p32>(ds41::PackedLayout::interleaved);
         iu4_image();
+        q6_requant();
+        q6_bf16_projection_weights();
         channels<F::int8_channel>();
         channels<F::w4a8_grouped>();
         channels<F::w4a8_grouped>(true);

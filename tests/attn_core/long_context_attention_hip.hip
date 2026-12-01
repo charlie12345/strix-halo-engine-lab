@@ -1,0 +1,281 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "attn_core/prepared_bf16_long_context.hpp"
+#include "inkling2/inkling2_mini_attention_hip.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace dense = strix::attn_core::dense;
+namespace ink = strix::inkling2;
+namespace sp = strix::attn_split;
+
+namespace {
+
+constexpr unsigned kHeads = ink::kQueryHeads;
+constexpr unsigned kKvHeads = ink::kKvHeads;
+constexpr unsigned kDim = ink::kHeadWidth;
+constexpr unsigned kKvWidth = kKvHeads * kDim;
+constexpr unsigned kQWidth = kHeads * kDim;
+constexpr unsigned kRows = 64U;
+constexpr unsigned kDecodeRows = 4U;
+constexpr unsigned kPageKeys = 64U;
+constexpr unsigned kIters = 12U;
+
+using Decode = ink::detail::MiniHipAttentionPolicy;
+using Canonical = dense::PreparedBf16Canonical<Decode>;
+using Paged = dense::PreparedBf16Paged<Decode>;
+using PagedCanonical = dense::PreparedBf16Paged<Canonical>;
+using Prefill = ink::detail::MiniHipAttentionProjectedPolicy;
+using FarNear = dense::PreparedBf16FarNear<Prefill>;
+
+void check(hipError_t error) {
+    if (error != hipSuccess) throw std::runtime_error(hipGetErrorString(error));
+}
+
+template <class T>
+using Device = std::unique_ptr<T, void (*)(T*)>;
+
+template <class T>
+Device<T> allocate(std::size_t count) {
+    T* data = nullptr;
+    check(hipMalloc(&data, count * sizeof(T)));
+    return Device<T>(data, [](T* p) { static_cast<void>(hipFree(p)); });
+}
+
+template <class T>
+Device<T> upload(const std::vector<T>& data) {
+    auto device = allocate<T>(data.size());
+    check(hipMemcpy(device.get(), data.data(), data.size() * sizeof(T), hipMemcpyHostToDevice));
+    return device;
+}
+
+float sample(std::uint32_t seed) {
+    seed ^= seed >> 16U;
+    seed *= 0x7feb352dU;
+    seed ^= seed >> 15U;
+    seed *= 0x846ca68bU;
+    seed ^= seed >> 16U;
+    return static_cast<float>(static_cast<int>(seed & 255U) - 128) / 128.0F;
+}
+
+std::uint16_t encode(float value) {
+    return static_cast<std::uint16_t>(strix::weight::scalar_float::f2u(value) >> 16U);
+}
+
+std::vector<std::uint16_t> kv_plane(unsigned slots, const sp::KvHeadPages* pages, unsigned salt) {
+    const std::size_t count = pages ? std::size_t{pages->physical_pages} * kPageKeys : slots;
+    std::vector<std::uint16_t> data(count * kKvWidth);
+    for (unsigned p = 0; p < slots; ++p) {
+        const auto physical = pages ? pages->page(p) : 0U;
+        for (unsigned h = 0; h < kKvHeads; ++h) {
+            const auto linear = (std::size_t{p} * kKvHeads + h) * kDim;
+            const auto offset = pages ? pages->offset(physical, p, h, kKvHeads, kDim) : linear;
+            for (unsigned d = 0; d < kDim; ++d) {
+                const auto seed = static_cast<std::uint32_t>(linear + d) ^ salt;
+                data[offset + d] = encode(sample(seed));
+            }
+        }
+    }
+    return data;
+}
+
+std::vector<float> samples(std::size_t count, unsigned salt) {
+    std::vector<float> data(count);
+    for (std::size_t i = 0; i < count; ++i) data[i] = sample(static_cast<std::uint32_t>(i) ^ salt);
+    return data;
+}
+
+struct Fixture {
+    const unsigned slots;
+    const unsigned page_count;
+    const std::size_t scratch_floats = std::max(
+        dense::workspace_floats(kRows, kHeads, kDim, 2U),
+        dense::workspace_floats(kDecodeRows, kHeads, kDim, dense::kKeySplitMaxChunks));
+    Device<float> queries = upload(samples(kRows * kQWidth, 15U));
+    Device<float> sinks = upload(samples(kRows * kHeads, 81U));
+    Device<float> bias = upload(samples(kDecodeRows * kHeads * ink::kRelativeExtent, 32U));
+    Device<float> features = upload(samples(kRows * kHeads * ink::kRelativeWidth, 44U));
+    Device<float> output = allocate<float>(kRows * kQWidth);
+    Device<float> scratch = allocate<float>(scratch_floats);
+    Device<unsigned> failure = allocate<unsigned>(1U);
+    Device<std::uint16_t> padding = upload(std::vector<std::uint16_t>(kDim));
+    Device<std::uint16_t> keys, values, paged_keys, paged_values, weights;
+    Device<std::uint32_t> table;
+
+    explicit Fixture(unsigned n)
+        : slots(n), page_count((n + kPageKeys - 1U) / kPageKeys),
+          keys(upload(kv_plane(n, nullptr, 11U))), values(upload(kv_plane(n, nullptr, 63U))),
+          paged_keys(nullptr, nullptr), paged_values(nullptr, nullptr),
+          weights(nullptr, nullptr), table(nullptr, nullptr) {
+        std::vector<std::uint32_t> ids(page_count);
+        for (unsigned i = 0; i < page_count; ++i) ids[i] = page_count - 1U - i;
+        const sp::KvHeadPages pages{ids.data(), page_count, page_count, kPageKeys};
+        paged_keys = upload(kv_plane(slots, &pages, 11U));
+        paged_values = upload(kv_plane(slots, &pages, 63U));
+        table = upload(ids);
+        const auto bias_weights = samples(ink::kRelativeWidth * ink::kRelativeExtent, 29U);
+        std::vector<std::uint16_t> packed(bias_weights.size());
+        std::ranges::transform(bias_weights, packed.begin(), [](float x) { return encode(x * 0.25F); });
+        weights = upload(packed);
+    }
+
+    dense::PreparedBf16Args args(unsigned first, unsigned rows) const {
+        return {queries.get(), output.get(), keys.get(), values.get(), padding.get(), failure.get(), rows,
+                kKvHeads, first, 0U, slots, false, {bias.get(), kHeads, ink::kRelativeExtent}, {sinks.get(), kHeads}};
+    }
+
+    template <class Policy>
+    typename Policy::Args paged(dense::PreparedBf16Args a) const {
+        a.keys = paged_keys.get();
+        a.values = paged_values.get();
+        return {a, {table.get(), page_count, page_count, kPageKeys}};
+    }
+
+    std::span<float> workspace() const { return {scratch.get(), scratch_floats}; }
+
+    template <class Launch>
+    std::vector<float> run(unsigned rows, const Launch& launch) const {
+        check(hipMemset(failure.get(), 0, sizeof(unsigned)));
+        check(hipMemset(output.get(), 0xff, std::size_t{rows} * kQWidth * sizeof(float)));
+        check(launch());
+        check(hipDeviceSynchronize());
+        unsigned failed = 0U;
+        check(hipMemcpy(&failed, failure.get(), sizeof(failed), hipMemcpyDeviceToHost));
+        if (failed != 0U) throw std::runtime_error("attention failure word is set");
+        std::vector<float> result(std::size_t{rows} * kQWidth);
+        check(hipMemcpy(result.data(), output.get(), result.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if (!std::ranges::all_of(result, [](float x) { return std::isfinite(x); })) {
+            throw std::runtime_error("non-finite output");
+        }
+        return result;
+    }
+};
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+template <class Launch>
+float time_ms(const Launch& launch) {
+    hipEvent_t start = nullptr, end = nullptr;
+    check(hipEventCreate(&start));
+    check(hipEventCreate(&end));
+    check(hipEventRecord(start, nullptr));
+    for (unsigned i = 0; i < kIters; ++i) check(launch());
+    check(hipEventRecord(end, nullptr));
+    check(hipEventSynchronize(end));
+    float elapsed = 0.0F;
+    check(hipEventElapsedTime(&elapsed, start, end));
+    check(hipEventDestroy(start));
+    check(hipEventDestroy(end));
+    return elapsed / static_cast<float>(kIters);
+}
+
+template <class Control, class Candidate>
+std::pair<float, float> time_pair(const Control& control, const Candidate& candidate) {
+    const float a = time_ms(control);
+    const float b = time_ms(candidate);
+    const float c = time_ms(candidate);
+    const float d = time_ms(control);
+    return {(a + d) * 0.5F, (b + c) * 0.5F};
+}
+
+void test_canonical(const Fixture& f, unsigned first) {
+    const auto a = f.args(first, kDecodeRows);
+    const auto p = f.paged<PagedCanonical>(a);
+    const auto control = f.run(kDecodeRows, [&] {
+        return dense::launch_prepared_bf16_canonical<Canonical>(a, nullptr, f.workspace());
+    });
+    const auto candidate = f.run(kDecodeRows, [&] {
+        return dense::launch_prepared_bf16_canonical<PagedCanonical>(p, nullptr, f.workspace());
+    });
+    if (!same_bits(control, candidate)) throw std::runtime_error("canonical paged versus contiguous bytes");
+    const auto serial = f.run(kDecodeRows, [&] {
+        for (unsigned r = 0; r < kDecodeRows; ++r) {
+            auto row = p;
+            row.rows = 1U;
+            row.first_position += r;
+            row.queries += r * kQWidth;
+            row.output += r * kQWidth;
+            row.sinks.logits += r * kHeads;
+            row.relative_bias.logits += r * kHeads * ink::kRelativeExtent;
+            const auto status = dense::launch_prepared_bf16_canonical<PagedCanonical>(row, nullptr, f.workspace());
+            if (status != hipSuccess) return status;
+        }
+        return hipSuccess;
+    });
+    if (!same_bits(candidate, serial)) throw std::runtime_error("canonical batched versus individual bytes");
+    std::printf("LONGKV_HIP_POSITION first=%u rows=%u paged_bitwise=PASS width_bitwise=PASS\n", first, kDecodeRows);
+}
+
+void test_decode(const Fixture& f, unsigned context) {
+    const auto a = f.args(context - 1U, 1U);
+    const auto p = f.paged<Paged>(a);
+    const auto c = f.paged<PagedCanonical>(a);
+    const unsigned splits = dense::small_row_key_splits(a.first_position, a.rows, a.window);
+    const auto baseline = [&] { return dense::launch_prepared_bf16<Decode>(a, nullptr, f.workspace(), splits); };
+    const auto paged = [&] { return dense::launch_prepared_bf16<Paged>(p, nullptr, f.workspace(), splits); };
+    const auto canonical = [&] {
+        return dense::launch_prepared_bf16_canonical<PagedCanonical>(c, nullptr, f.workspace());
+    };
+    const auto expect = f.run(1U, baseline);
+    if (!same_bits(expect, f.run(1U, paged))) throw std::runtime_error("paged versus baseline decode bytes");
+    const bool canonical_equal = same_bits(expect, f.run(1U, canonical));
+    const auto [base_ms, paged_ms] = time_pair(baseline, paged);
+    const auto [base_repeat_ms, canonical_ms] = time_pair(baseline, canonical);
+    std::printf("LONGKV_HIP_DECODE context=%u paged_bitwise=PASS canonical_vs_base=%s base_ms=%.4f "
+                "paged_ms=%.4f base_repeat_ms=%.4f canonical_ms=%.4f\n",
+                context, canonical_equal ? "equal" : "different",
+                static_cast<double>(base_ms), static_cast<double>(paged_ms), static_cast<double>(base_repeat_ms),
+                static_cast<double>(canonical_ms));
+}
+
+void test_prefill(const Fixture& f, unsigned context) {
+    auto a = f.args(context - 1U, kRows);
+    a.relative_bias = {nullptr, kHeads, 0U};
+    const dense::PreparedBf16ProjectedArgs args{a, {f.features.get(), f.weights.get(), kHeads, ink::kRelativeExtent}};
+    const auto baseline = [&] { return dense::launch_prepared_bf16<Prefill>(args, nullptr); };
+    const auto far_near = [&] {
+        return dense::launch_prepared_bf16_far_near<FarNear>(args, nullptr, f.workspace(), 2048U);
+    };
+    const auto expect = f.run(kRows, baseline);
+    const auto got = f.run(kRows, far_near);
+    float max_abs = 0.0F;
+    for (std::size_t i = 0; i < got.size(); ++i) max_abs = std::max(max_abs, std::abs(got[i] - expect[i]));
+    const auto [base_ms, far_near_ms] = time_pair(baseline, far_near);
+    std::printf("LONGKV_HIP_PREFILL context=%u rows=%u max_abs=%.7g baseline_ms=%.4f far_near_ms=%.4f\n",
+                context, kRows, static_cast<double>(max_abs), static_cast<double>(base_ms),
+                static_cast<double>(far_near_ms));
+    if (max_abs > 0.005F) throw std::runtime_error("far/near fixture error exceeds 0.005");
+}
+
+}  // namespace
+
+int main() {
+    try {
+        int devices = 0;
+        if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
+        const Fixture fixture(131072U + kRows);
+        test_canonical(fixture, sp::kUnit - 1U);  // The batch crosses the one-split boundary.
+        for (const unsigned context : {8192U, 32768U, 131072U}) {
+            test_canonical(fixture, context - 1U);
+            test_decode(fixture, context);
+            test_prefill(fixture, context);
+        }
+        std::puts("LONGKV_HIP_RESULT PASS");
+    } catch (const std::exception& failure) {
+        std::fprintf(stderr, "LONGKV_HIP_FAIL %s\n", failure.what());
+        return 1;
+    }
+}

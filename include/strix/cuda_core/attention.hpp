@@ -133,9 +133,9 @@ struct PreparedBf16Flash {
     const float* relative_bias = nullptr;  // [query row][query head][backward distance], natural units.
     const float* sinks = nullptr;          // [query row][query head], natural units, zero values.
     std::uint32_t relative_extent = 0;
-    std::uint32_t window = 0;  // Includes the current row. Zero means a full causal prefix.
+    std::uint32_t window = 0;  // Zero retains the full prefix. Causal and per-row masks count the current query.
     bool wrapped = false;     // Cache slot = absolute position % max_positions.
-    bool bidirectional = false;  // Entire block plus window preceding pos0; no bias or sinks.
+    bool bidirectional = false;  // Entire block plus preceding context; no bias or sinks.
     bool row_window = false;     // Bidirectional block with context bounded by each query's inclusive window.
 };
 
@@ -202,6 +202,15 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                             FlashPipe pipe = FlashPipe::pad2,
                                             const std::uint32_t* device_position = nullptr);
 
+// Qualification entry for split-KV bidirectional attention. Callers
+// own the pre-appended cache and must qualify the numerical identity before
+// binding this route in a production tier.
+std::size_t prepared_bf16_block_split_workspace_floats(const AttentionDims& d, unsigned rows, unsigned window);
+cudaError_t attention_prefill_prepared_bf16_split_block(
+    const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
+    float* out, std::span<float> workspace, cudaStream_t stream, const std::uint32_t* device_position = nullptr);
+
 // Experimental FP16-cache decode flash, one row at a time, D128 or D256. Q and output are contiguous FP32.
 // K/V are FP16 [slot][kv_head][dim]; the caller provides finite FP16 K/V and FP32 Q in the finite FP16 range.
 // QK uses RNE(Q) and its FP16 residual, P V uses one FP16 probability and FP32 accumulation.
@@ -219,6 +228,26 @@ cudaError_t attention_decode_prepared_split_f16x2(const AttentionDims& d, const 
                                                    std::uint32_t pos, float* out, float* partial, std::size_t partial_floats,
                                                    cudaStream_t stream, const std::uint32_t* device_position = nullptr);
 
+
+// One dense visit can store positions [device_rows, max_positions) in a
+// second, mapped allocation with the same row representation.
+struct PreparedKvTail {
+    void* keys = nullptr;
+    void* values = nullptr;
+    std::uint32_t device_rows = 0;
+};
+
+cudaError_t append_attention_prepared_bf16_tail(const AttentionDims& dims, const PreparedBf16Flash& prepared,
+                                               const float* q, const float* k, const float* v, void* keys, void* values,
+                                               std::uint32_t first, std::uint32_t rows, float* out,
+                                               cudaStream_t stream, unsigned* failure, PreparedKvTail tail);
+
+// Prepared causal D128 attention over interleaved E4M3/E8M0 token rows.
+// Appends the prepared K/V and reads the same physical row layout in the flash.
+cudaError_t append_attention_prepared_fp8(const AttentionDims& dims, const PreparedBf16Flash& prepared,
+                                         const float* q, const float* k, const float* v, void* keys, void* values,
+                                         std::uint32_t first, std::uint32_t rows, float* out,
+                                         cudaStream_t stream, unsigned* failure, PreparedKvTail tail = {});
 
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.
@@ -462,9 +491,31 @@ cudaError_t attention_prefill_flash8(const AttentionDims& d, const float* q, con
 // of a kv head and all rows share each K/V tile read. Per (row, head) the bits depend only on that row's q and the shadow keys
 // 0 .. its position (absolute chunks, per-row tile skip and per-row P'' scale), so verify of R rows == R one-row calls and the
 // launch shape never matters. Keys 0 .. last row's position must be in the shadow (kv_shadow_e4m3 / kv_shadow_e4m3_rows).
+// rm.self selects the physical shadow row for each query's own key. Ancestors stay indexed by logical position.
 // rm.slot is not supported (the shadow has no slot dimension): returns cudaErrorNotSupported. Scratch: attention_decode8_scratch_floats.
 constexpr std::uint32_t kAttn8Chunk = attn::fp8::split_keys;
 [[nodiscard]] inline std::size_t attn8_max_chunks(const AttentionDims& d) { return (static_cast<std::size_t>(d.max_positions) + kAttn8Chunk - 1) / kAttn8Chunk; }
+
+namespace detail {
+struct KvDecodeRowMapSupport {
+    bool slots, indexed_self;
+
+    [[nodiscard]] constexpr bool supports(const RowMap& rm) const {
+        return (slots || rm.slot == nullptr) && (indexed_self || rm.self == nullptr);
+    }
+};
+
+inline constexpr KvDecodeRowMapSupport kBf16KvRowMap{.slots = true, .indexed_self = true};
+inline constexpr KvDecodeRowMapSupport kE4m3KvRowMap{.slots = false, .indexed_self = true};
+inline constexpr KvDecodeRowMapSupport kPacked4KvRowMap{.slots = false, .indexed_self = false};
+}  // namespace detail
+
+// Capability of the selected reader for the supplied attention shape.
+[[nodiscard]] inline bool attention_decode_kv_supports_tree(const AttentionDims& d, bool e4m3, bool packed4) {
+    if (packed4) return detail::kPacked4KvRowMap.indexed_self;
+    if (e4m3) return detail::kE4m3KvRowMap.indexed_self && attn8_capacity(d) != 0;
+    return detail::kBf16KvRowMap.indexed_self;
+}
 [[nodiscard]] std::size_t attention_decode8_scratch_floats(const AttentionDims& d, std::uint32_t rows);
 // Quantises the shadow at the positions of `rows` decode rows (same bytes as kv_shadow_e4m3 for those positions); call after kv_store.
 cudaError_t kv_shadow_e4m3_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowE4m3& sh,
@@ -481,7 +532,7 @@ inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, c
                                        const KvShadowE4m3* kv8, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out,
                                        float* scratch, cudaStream_t stream, const RowMap& rm = {}) {
     if (kv8 == nullptr) return attention_decode(d, q, qv, gate, gv, k_cache, v_cache, pos0_dev, rows, out, scratch, stream, rm);
-    if (rm.self != nullptr) return cudaErrorNotSupported;  // the e4m3 shadow is indexed by position: no token-tree leaf K/V index
+    if (!detail::kE4m3KvRowMap.supports(rm)) return cudaErrorNotSupported;
     if (const cudaError_t e = kv_shadow_e4m3_rows(d, k_cache, v_cache, *kv8, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
     return attention_decode8(d, q, qv, gate, gv, *kv8, pos0_dev, rows, out, scratch, stream, rm);
 }
@@ -517,7 +568,7 @@ inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, c
                                        const KvShadowNvfp4* kv4, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out,
                                        float* scratch, cudaStream_t stream, const RowMap& rm = {}) {
     if (kv4 == nullptr) return attention_decode(d, q, qv, gate, gv, k_cache, v_cache, pos0_dev, rows, out, scratch, stream, rm);
-    if (rm.slot != nullptr || rm.self != nullptr) return cudaErrorNotSupported;
+    if (!detail::kPacked4KvRowMap.supports(rm)) return cudaErrorNotSupported;
     if (const cudaError_t e = kv_shadow_nvfp4_rows(d, k_cache, v_cache, *kv4, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
     return attention_decode_nvfp4(d, q, qv, gate, gv, k_cache, v_cache, *kv4, pos0_dev, rows, out, scratch, stream, rm);
 }

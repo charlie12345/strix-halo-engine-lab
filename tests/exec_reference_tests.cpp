@@ -87,7 +87,7 @@ struct Operation {
     bool full;
     int layer;
     unsigned width;
-    std::vector<float> weights;
+    std::array<float, experts * 2 * hidden * hidden> weights;
 };
 
 struct Lane {
@@ -331,7 +331,6 @@ Operation operation(const gr::Instance& instance, bool inkling, bool full, std::
     if (!inkling && stage.id == "qkv") op.width = 3 * hidden;
     if (!inkling && stage.id == "q") op.width = 2 * hidden;
     if (stage.id == "alpha" || stage.id == "beta") op.width = 1;
-    op.weights.resize(experts * 2 * hidden * hidden);
     for (float& weight : op.weights) {
         seed = seed * 1664525U + 1013904223U;
         weight = static_cast<float>(static_cast<int>(seed >> 24U) - 128) * (1.0F / 512.0F);

@@ -42,7 +42,9 @@ struct Storage {
     static constexpr std::uint32_t code_bytes = elements * Bits / 8U;
     static constexpr std::uint32_t scale_offset = code_bytes;
     static constexpr std::uint32_t bytes = code_bytes + groups;
-    static constexpr std::uint64_t row_bytes(std::uint64_t width) noexcept { return width / elements * bytes; }
+    STRIX_SP_STORAGE_HD static constexpr std::uint64_t row_bytes(std::uint64_t width) noexcept {
+        return width / elements * bytes;
+    }
     // Unsigned code of element j (0..127): sign << (Bits - 1) | magnitude index.
     STRIX_SP_STORAGE_HD static unsigned code(const std::uint8_t* block, unsigned j) noexcept {
         if constexpr (Bits == 4U) {
@@ -77,6 +79,15 @@ constexpr std::array<std::uint8_t, 8> default_table() noexcept {
     else if constexpr (Bits == 3U) return {3, 10, 18, 30, 0, 0, 0, 0};
     else return {1, 3, 0, 0, 0, 0, 0, 0};
 }
+
+// By-value lookup for device code that cannot call the host std::array methods.
+inline constexpr std::uint64_t kPackedDefaultSp4Table = [] {
+    constexpr auto table = default_table<4>();
+    std::uint64_t packed = 0;
+    for (unsigned i = 0; i < table.size(); ++i) packed |= std::uint64_t{table[i]} << (8U * i);
+    return packed;
+}();
+
 template <unsigned Bits>
 constexpr std::array<std::uint8_t, 8> linear_table() noexcept {
     std::array<std::uint8_t, 8> t{};

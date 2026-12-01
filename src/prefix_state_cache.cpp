@@ -483,7 +483,8 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
     decltype(entries_) pending_directory;
     std::map<std::string, NamedView> pending_view;
     pending_lru.push_back(value->digest);
-    pending_directory.emplace(value->digest, Entry{retained, pending_lru.begin(), serial, 0, {}, !value->keep.empty()});
+    pending_directory.emplace(value->digest, Entry{retained, pending_lru.begin(), serial, 0, {},
+                                                         /*intermediate_mark=*/false, !value->keep.empty()});
     if (value->encoded) pending_view.emplace(value->name, NamedView{*value->encoded, serial});
     const auto credited = credit && credit->ledger_ == ledger_ ? std::min(needed, credit->bytes_) : 0;
     const auto incremental = needed - credited;
@@ -763,7 +764,9 @@ PrefixStateCache::Reservation PrefixStateCache::reserve(std::uint64_t bytes, con
             payload_pool_->can_allocate(payloads));
     };
     if (bytes <= policy_.host_byte_budget) {
-        evict_to_budget_locked(bytes, policy_.retention == PrefixCacheRetention::fair ? incoming : nullptr,payloads,metadata,protected_name);
+        const auto* candidate = policy_.retention == PrefixCacheRetention::fair || (incoming && incoming->intermediate_mark)
+            ? incoming : nullptr;
+        evict_to_budget_locked(bytes,candidate,payloads,metadata,protected_name);
         if ((!incoming || policy_.retention != PrefixCacheRetention::fair || entries_.size() < 256) &&
             retained_bytes_locked() <= policy_.host_byte_budget - bytes && physical_fits()) {
             std::lock_guard ledger_lock(ledger_->mutex);
@@ -1015,7 +1018,8 @@ void PrefixStateCache::add_locked(std::shared_ptr<const PrefixCacheCheckpoint> c
     lru_.push_back(checkpoint->digest);
     const auto link = std::prev(lru_.end());
     try {
-        const auto [entry, inserted] = entries_.emplace(checkpoint->digest, Entry{checkpoint, link, epoch_ + 1, 0, {}});
+        const auto [entry, inserted] = entries_.emplace(checkpoint->digest,
+            Entry{checkpoint, link, epoch_ + 1, 0, {}, checkpoint->intermediate_mark});
         if (!inserted) { lru_.erase(link); return; }
         ++epoch_;
         try {
@@ -1031,6 +1035,7 @@ void PrefixStateCache::add_locked(std::shared_ptr<const PrefixCacheCheckpoint> c
     }
     // Node transfer and weak-pointer assignment allocate nothing; DigestLess is
     // noexcept. Repeated digests retain the same last-value-wins behavior.
+    if (checkpoint->intermediate_mark) ++intermediate_marks_;
     segments_.merge(staged_segments);
     for (const auto& segment : checkpoint->segments) segments_.find(segment->digest)->second = segment;
     prune_receipts_locked();
@@ -1077,6 +1082,7 @@ void PrefixStateCache::erase_locked(const ModelContentIdentity& digest, bool evi
         }
     }
     lru_.erase(it->second.lru);
+    if (it->second.intermediate_mark) --intermediate_marks_;
     entries_.erase(it);
 }
 void PrefixStateCache::touch_locked(Entry& entry, bool reused) {
@@ -1102,6 +1108,22 @@ void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const Prefi
             retained_bytes_locked() > policy_.host_byte_budget - reserve || physical_pressure;
         const bool entry_pressure = policy_.retention == PrefixCacheRetention::fair && entries_.size() + (incoming ? 1U : 0U) > 256;
         if (!pressure && !entry_pressure) break;
+        if (intermediate_marks_) {
+            const auto mark = std::find_if(lru_.begin(), lru_.end(), [&](const auto& digest) {
+                const auto& e = entries_.at(digest);
+                return e.intermediate_mark && !e.protected_entry && !e.queue_refs &&
+                    e.checkpoint.use_count() == 1 && (protected_name.empty() || e.checkpoint->name != protected_name);
+            });
+            if (mark != lru_.end()) {
+                // erase_locked removes the LRU node as well as the entry.
+                const auto digest = *mark;
+                erase_locked(digest);
+                ++stats_.evicted;
+                ++stats_.evictions_space;
+                continue;
+            }
+        }
+        if (incoming && incoming->intermediate_mark) break;
         const bool mixed = std::any_of(entries_.begin(), entries_.end(), [](const auto& item) {
             return item.second.checkpoint->retention.scope != 0;
         });
@@ -1262,6 +1284,10 @@ bool PrefixStateCache::insert(std::shared_ptr<const PrefixCacheCheckpoint> check
     {
         std::lock_guard lock(mutex_);
         if (const auto found = entries_.find(checkpoint->digest); found != entries_.end()) {
+            if (!checkpoint->intermediate_mark && found->second.intermediate_mark) {
+                found->second.intermediate_mark = false;
+                --intermediate_marks_;
+            }
             if (!checkpoint->conversation.empty() && checkpoint->conversation.size()<=128 && found->second.conversations.size()<16)
                 associate_locked(found->second, checkpoint->conversation);
             touch_locked(found->second);
@@ -1281,7 +1307,8 @@ bool PrefixStateCache::insert(std::shared_ptr<const PrefixCacheCheckpoint> check
             ++stats_.rejected_over_budget; ++stats_.budget_skips;
             return false;
         }
-        evict_to_budget_locked(need, !policy_.legacy && policy_.retention == PrefixCacheRetention::fair ? checkpoint.get() : nullptr);
+        evict_to_budget_locked(need, checkpoint->intermediate_mark ||
+            (!policy_.legacy && policy_.retention == PrefixCacheRetention::fair) ? checkpoint.get() : nullptr);
         if ((!policy_.legacy && policy_.retention == PrefixCacheRetention::fair && entries_.size() >= 256) ||
             retained_bytes_locked() > policy_.host_byte_budget - need) {
             ++stats_.budget_skips; ++stats_.rejected_over_budget; return false;
@@ -1299,10 +1326,17 @@ bool PrefixStateCache::insert(std::shared_ptr<const PrefixCacheCheckpoint> check
     return true;
 }
 
-bool PrefixStateCache::contains(const ModelContentIdentity& digest) {
+bool PrefixStateCache::contains(const ModelContentIdentity& digest, bool promote_endpoint) {
     {
         std::lock_guard lock(mutex_);
-        if (entries_.count(digest)) return true;
+        const auto found = entries_.find(digest);
+        if (found != entries_.end()) {
+            if (promote_endpoint && found->second.intermediate_mark) {
+                found->second.intermediate_mark = false;
+                --intermediate_marks_;
+            }
+            return true;
+        }
     }
     if (policy_.disk_directory.empty()) return false;
     std::error_code error;

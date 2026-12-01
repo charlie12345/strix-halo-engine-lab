@@ -172,6 +172,9 @@ template <class C> struct StageRaw { using type = int; };
 template <ColsStageSplit C> struct StageRaw<C> { using type = decltype(std::declval<const C&>().stage_load(0U, 0U, 0U)); };
 template <class C> inline constexpr unsigned kCtaWaves = 8U;
 template <class C> requires requires { C::kWaves; } inline constexpr unsigned kCtaWaves<C> = C::kWaves;
+// A panel can distribute its column tiles across waves, keeping fewer live accumulators.
+template <class C> inline constexpr unsigned kWaveTiles = 0U;
+template <class C> requires requires { C::kWaveTiles; } inline constexpr unsigned kWaveTiles<C> = C::kWaveTiles;
 template <class C> inline constexpr bool kColumnFast = false;
 template <class C> requires requires { C::kColumnFast; } inline constexpr bool kColumnFast<C> = C::kColumnFast;
 
@@ -179,8 +182,8 @@ template <class C> requires requires { C::kColumnFast; } inline constexpr bool k
 template <class S> concept PairStoreMode = requires(S& s, const typename S::Tile& t) { s.put_pair(t, 0U, 0.0F, 0.0F); };
 
 // Pitch 36 dwords per column: b128 accesses stay aligned and columns rotate banks. 2,304 bytes per column tile.
-template <unsigned TC> struct alignas(16) Storage {
-    std::uint32_t w[16U * TC][36];
+template <unsigned TC, unsigned StageK = 64U> struct alignas(16) Storage {
+    std::uint32_t w[16U * TC][StageK / 2U + 4U];
 };
 static_assert(sizeof(Storage<16>) == 36864 && sizeof(Storage<4>) == 9216 && sizeof(Storage<1>) == 2304);
 
@@ -225,14 +228,17 @@ inline bool tail_policy() {
     return on;
 }
 
-template <unsigned TC, class Cols, class Store = RawStore>
-__device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, Cols cols, Storage<TC>& lds, Store store = {},
+template <unsigned TC, class Cols, class Store = RawStore, unsigned StageK>
+__device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, Cols cols, Storage<TC, StageK>& lds, Store store = {},
                                      bool skip_dead_waves = true) {
-    // No 8-tile width: its WMMAs sink below the fragment reads of the whole stage and the kernel spills (124+ VGPRs).
-    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 16);
+    constexpr unsigned WaveTiles = kWaveTiles<Cols> ? kWaveTiles<Cols> : TC;
+    constexpr unsigned Groups = TC / WaveTiles, RowWaves = kCtaWaves<Cols> / Groups;
+    static_assert(TC % WaveTiles == 0U && kCtaWaves<Cols> % Groups == 0U);
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 16 || (TC == 8 && Groups > 1U));
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, c = lane & 15U;
     const unsigned rblock = kColumnFast<Cols> ? blockIdx.y : blockIdx.x, cblock = kColumnFast<Cols> ? blockIdx.x : blockIdx.y;
-    const unsigned row0 = rblock * (16U * kCtaWaves<Cols>) + wave * 16U;
+    const unsigned row0 = rblock * (16U * RowWaves) + (wave / Groups) * 16U;
+    const unsigned tile_first = (wave % Groups) * WaveTiles;
     const unsigned units = detail::uni(in) / 16U;
     const auto* xb = reinterpret_cast<const unsigned char*>(detail::uniform(x));
     // Rows past nr read row 0 (their sums are never stored).
@@ -255,8 +261,8 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     const unsigned stile = cblock * TC + (stager ? tid / 16U : 0U);
     const auto* wp = ColsStage<Cols> ? nullptr : reinterpret_cast<const unsigned char*>(cols.tile(stile).w) +
                                                      static_cast<std::size_t>(tid & 15U) * in * 2U;
-    U4 nb[8];
-    const auto fetch = [&](unsigned unit) __attribute__((always_inline)) {
+    [[maybe_unused]] U4 nb[8];
+    [[maybe_unused]] const auto fetch = [&](unsigned unit) __attribute__((always_inline)) {
         if constexpr (ColsStage<Cols>) {
             cols.stage(stile, tid & 15U, unit, nb);
         } else {
@@ -266,62 +272,100 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     };
     // A wave with no live row keeps its staging and barrier duties and skips its row loads and WMMAs.
     const bool idle = detail::uni(skip_dead_waves && row0 >= nr ? 1U : 0U) != 0U;
-    Float8 acc[TC] = {};
-    [[maybe_unused]] detail::HiLoChains<Cols, TC> hl;  // ColsHiLo only: low chains and block sums
-    auto ar = frag_load(0U);
-    if (stager) {
-        if constexpr (ColsStageSplit<Cols>) cols.stage_decode(cols.stage_load(stile, tid & 15U, 0U), nb);
-        else fetch(0U);
-    }
-    // Schedule (no operand or order of arithmetic changes; measured, wave4 hip_dense2): every load is issued ahead of
-    // the WMMAs that hide its latency and waited for after them. The fences keep the compiler from sinking the waits
-    // back next to the loads (it did: each B fragment, each A fragment and the stagers' weights were waited for
-    // immediately, 52 % of the wave time in waits). B fragments run two WMMAs ahead.
-    constexpr unsigned kAhead = TC < 2U ? TC : 2U;
-    for (unsigned base = 0; base < units; base += 8U) {
+    Float8 acc[WaveTiles] = {};
+    [[maybe_unused]] detail::HiLoChains<Cols, WaveTiles> hl;  // ColsHiLo only: low chains and block sums
+
+    constexpr unsigned kPanelUnits = 8U, kStageUnits = StageK / 16U;
+    constexpr bool Panel = Groups > 1U;
+    constexpr unsigned kAhead = WaveTiles == 1U ? 1U : 2U;
+    decltype(frag_load(0U)) ar{};
+    if constexpr (!Panel) ar = frag_load(0U);
+    static_assert(kPanelUnits % kStageUnits == 0U && (Panel || StageK == 64U));
+    const auto multiply_unit = [&](unsigned u0, unsigned kk, bool more) __attribute__((always_inline)) {
+        const Half16 a = Panel ? frag_half(frag_load(u0 + kk)) : frag_half(ar);
+        [[maybe_unused]] Half16 al;
+        if constexpr (ColsHiLo<Cols>) al = cols.fragment_lo(xr, u0 + kk);
+        if constexpr (!Panel) {
+            if (kk + 1U < kStageUnits || more) ar = frag_load(u0 + kk + 1U);
+        }
+        detail::sched_fence();
+        if constexpr (Panel) {
 #pragma unroll
-        for (unsigned s = 0; s < 2U; ++s) {
-            const unsigned u0 = base + 4U * s;
-            const bool more = s == 0U || u0 + 4U < units;
-            __syncthreads();  // every wave finished reading the previous stage
-            if (stager) {
+            for (unsigned t = 0; t < WaveTiles; ++t) {
+                const auto b = detail::staged_fragment(&lds.w[16U * (tile_first + t) + c][kk * 8U]);
+                detail::sched_fence();
+                acc[t] = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b), acc[t]);
+                detail::sched_fence();
+            }
+        } else {
+            detail::Frag b[kAhead + 1U];  // 8 dwords each; Half16 only at the WMMA (see staged_fragment)
 #pragma unroll
-                for (unsigned i = 0; i < 8U; ++i) *reinterpret_cast<U4*>(&lds.w[tid][4U * i]) = nb[i];
-            }
-            __syncthreads();
-            [[maybe_unused]] typename StageRaw<Cols>::type sraw{};
-            if (stager && more) {
-                if constexpr (ColsStageSplit<Cols>) sraw = cols.stage_load(stile, tid & 15U, u0 + 4U);
-                else fetch(u0 + 4U);
-            }
-            asm volatile("" ::: "memory");  // the requests stay ahead of this stage's WMMAs
+            for (unsigned t = 0; t < kAhead; ++t) b[t] = detail::staged_fragment(&lds.w[16U * (tile_first + t) + c][kk * 8U]);
             detail::sched_fence();
-            if (!idle) {
 #pragma unroll
-                for (unsigned kk = 0; kk < 4U; ++kk) {
-                    const Half16 a = frag_half(ar);
-                    [[maybe_unused]] Half16 al;
-                    if constexpr (ColsHiLo<Cols>) al = cols.fragment_lo(xr, u0 + kk);
-                    if (kk + 1U < 4U || more) ar = frag_load(u0 + kk + 1U);
-                    detail::sched_fence();
-                    detail::Frag b[kAhead + 1U];  // 8 dwords each; Half16 only at the WMMA (see staged_fragment)
-#pragma unroll
-                    for (unsigned t = 0; t < kAhead; ++t) b[t] = detail::staged_fragment(&lds.w[16U * t + c][kk * 8U]);
-                    detail::sched_fence();
-#pragma unroll
-                    for (unsigned t = 0; t < TC; ++t) {
-                        if (t + kAhead < TC) b[(t + kAhead) % (kAhead + 1U)] = detail::staged_fragment(&lds.w[16U * (t + kAhead) + c][kk * 8U]);
-                        acc[t] = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[t]);
-                        if constexpr (ColsHiLo<Cols>) hl.lo[t] = STRIX_HIP_WMMA_F16(al, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), hl.lo[t]);
+            for (unsigned t = 0; t < WaveTiles; ++t) {
+                if (t + kAhead < WaveTiles) b[(t + kAhead) % (kAhead + 1U)] = detail::staged_fragment(&lds.w[16U * (tile_first + t + kAhead) + c][kk * 8U]);
+                acc[t] = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[t]);
+                if constexpr (ColsHiLo<Cols>) hl.lo[t] = STRIX_HIP_WMMA_F16(al, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), hl.lo[t]);
 #if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
-                        if constexpr (requires { cols.capture_partial(acc[t]); }) cols.capture_partial(acc[t]);
+                if constexpr (requires { cols.capture_partial(acc[t]); }) cols.capture_partial(acc[t]);
 #endif
-                        detail::sched_fence();
-                    }
-                }
+                detail::sched_fence();
             }
-            if constexpr (ColsStageSplit<Cols>) {
-                if (stager && more) cols.stage_decode(sraw, nb);
+        }
+    };
+    const auto multiply_stage = [&](unsigned u0, bool more) __attribute__((always_inline)) {
+        if (idle) return;
+        if constexpr (Panel) {
+#pragma unroll 1
+            for (unsigned kk = 0; kk < kStageUnits; ++kk) multiply_unit(u0, kk, more);
+        } else {
+#pragma unroll
+            for (unsigned kk = 0; kk < kStageUnits; ++kk) multiply_unit(u0, kk, more);
+        }
+    };
+    if constexpr (!Panel) {
+        if (stager) {
+            if constexpr (ColsStageSplit<Cols>) cols.stage_decode(cols.stage_load(stile, tid & 15U, 0U), nb);
+            else fetch(0U);
+        }
+    }
+    // Each stager decodes one 32-weight block. With 64 columns both
+    // slices fit in LDS. The 128-column form streams the same two slices
+    // through one LDS image. Each wave retains two output accumulators.
+    for (unsigned base = 0; base < units; base += kPanelUnits) {
+#pragma unroll
+        for (unsigned s = 0; s < kPanelUnits / kStageUnits; ++s) {
+            const unsigned u0 = base + kStageUnits * s;
+            const bool more = u0 + kStageUnits < units;
+            __syncthreads();
+            if constexpr (Panel) {
+                static_assert(ColsStage<Cols> && !ColsHiLo<Cols>);
+                constexpr unsigned columns = 16U * TC, parts = StageK / 32U;
+                const unsigned col = tid % columns, part = tid / columns;
+                if (tid < columns * parts) {
+                    cols.stage_block(cblock * TC + col / 16U, col % 16U, u0 + 2U * part,
+                                     reinterpret_cast<U4*>(&lds.w[col][16U * part]));
+                }
+                __syncthreads();
+                multiply_stage(u0, more);
+            } else {
+                if (stager) {
+#pragma unroll
+                    for (unsigned i = 0; i < 8U; ++i) *reinterpret_cast<U4*>(&lds.w[tid][4U * i]) = nb[i];
+                }
+                __syncthreads();
+                [[maybe_unused]] typename StageRaw<Cols>::type sraw{};
+                if (stager && more) {
+                    if constexpr (ColsStageSplit<Cols>) sraw = cols.stage_load(stile, tid & 15U, u0 + kStageUnits);
+                    else fetch(u0 + kStageUnits);
+                }
+                asm volatile("" ::: "memory");  // retain the legacy issue-ahead schedule
+                detail::sched_fence();
+                multiply_stage(u0, more);
+                if constexpr (ColsStageSplit<Cols>) {
+                    if (stager && more) cols.stage_decode(sraw, nb);
+                }
             }
         }
         // Hi/lo blocked: after every kHiLoBlockUnits units and the last one, s = s + (h + l * unscale), chains to +0.
@@ -329,7 +373,7 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
             if constexpr (Cols::kHiLoBlockUnits != 0U) {
                 if (f16_hilo::merge_after(base + 7U, units, Cols::kHiLoBlockUnits)) {
 #pragma unroll
-                    for (unsigned t = 0; t < TC; ++t) {
+                    for (unsigned t = 0; t < WaveTiles; ++t) {
 #pragma unroll
                         for (unsigned j = 0; j < 8U; ++j)
                             hl.sum[t][j] = hl.sum[t][j] + f16_hilo::merge(acc[t][j], hl.lo[t][j], Cols::kHiLoUnscale);
@@ -343,7 +387,7 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     // Hi/lo: the stored value is the merged one (blocked: the block sum; unblocked: h + l * unscale).
     if constexpr (ColsHiLo<Cols>) {
 #pragma unroll
-        for (unsigned t = 0; t < TC; ++t) {
+        for (unsigned t = 0; t < WaveTiles; ++t) {
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j)
                 acc[t][j] = Cols::kHiLoBlockUnits != 0U ? hl.sum[t][j] : f16_hilo::merge(acc[t][j], hl.lo[t][j], Cols::kHiLoUnscale);
@@ -355,7 +399,7 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
         // Pair store (the mode has put_pair): tile t and tile t + TC / 2 hold two products of the same outputs (for
         // example gate and up); open() sees tile t, put_pair gets both sums of the same lane slot. Same WMMA chains.
         if constexpr (PairStoreMode<std::remove_cvref_t<decltype(s)>>) {
-            static_assert(TC % 2U == 0U, "a pair store needs an even tile count");
+            static_assert(TC == WaveTiles && TC % 2U == 0U, "a pair store needs both halves in the same wave");
 #pragma unroll
             for (unsigned t = 0; t < TC / 2U; ++t) {
                 const ColumnTile ct = cols.tile(cblock * TC + t);
@@ -369,10 +413,11 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
             }
         } else {
 #pragma unroll
-            for (unsigned t = 0; t < TC; ++t) {
-                const ColumnTile ct = cols.tile(cblock * TC + t);
+            for (unsigned t = 0; t < WaveTiles; ++t) {
+                const unsigned tile = cblock * TC + tile_first + t;
+                const ColumnTile ct = cols.tile(tile);
                 if (!detail::uni(ct.live ? 1U : 0U)) continue;
-                const auto st = s.open(cblock * TC + t, ct, c);
+                const auto st = s.open(tile, ct, c);
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j) {
                     const unsigned r = row0 + 2U * j + (lane >> 4U);

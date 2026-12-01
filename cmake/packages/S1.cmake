@@ -6,6 +6,7 @@ if(TARGET strix_model_decl)
 
     if(BUILD_TESTING)
         add_executable(strix-state-txn-tests tests/state_txn_tests.cpp)
+        target_include_directories(strix-state-txn-tests PRIVATE src)
         target_link_libraries(strix-state-txn-tests PRIVATE strix_state)
         strix_target_warnings(strix-state-txn-tests)
         add_test(NAME state_txn COMMAND strix-state-txn-tests)

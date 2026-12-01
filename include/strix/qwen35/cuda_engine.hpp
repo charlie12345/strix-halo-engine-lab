@@ -104,6 +104,7 @@ struct EngineOptions {
     // multi_gemv (above) is also the TURBO multi-launch lever.
     // Large-M prefill (CudaEngine::prefill). Default exact = bitwise equal to the windowed path.
     PrefillArith prefill_arith = PrefillArith::exact;
+    bool prefill_allocation = false;  // FAST/TURBO CLI opt-in to the packbits projection allowlist
     PrefillGdn prefill_gdn = PrefillGdn::serial;  // ignored (and not in the identity) under prefill_arith exact
     PrefillHid prefill_hid = PrefillHid::f32;     // FAST4 FFN hidden rows (see PrefillHid); ignored unless prefill_arith fast4
     // FAST4 only: the hidden RMSNorms (attn / post) and, on the chunked GDN path, the gated RMSNorm of the ssm_out input are folded
@@ -269,6 +270,7 @@ public:
     void commit(std::uint32_t k);
     // Token tree (strix/spec/tree_window.hpp): the rows of `tree` (tokens[tree.rows]) in one window; each row gets the bits a
     // linear window of its own path gives (EXACT). Accept with commit_path (commit(k) refuses a tree window). Async on stream().
+    [[nodiscard]] bool supports_tree_kv() const;
     RowsOut forward_tree(const std::uint32_t* tokens, const strix::spec::TreeWindow& tree, LogitRows want = LogitRows::all);
     void commit_path(const strix::spec::PathCommit& pc);
 

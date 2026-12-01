@@ -1,4 +1,3 @@
-#include "strix/device/hip_gate.hpp"
 #include "gemma4/engine/runtime.hpp"
 #include "gemma4/ref/npz.hpp"
 #include "gemma4_prefill_ab.hpp"
@@ -50,7 +49,8 @@ int main(int argc, char** argv) {
     // Start gate: resolves the declared device (--devices FILE, --device-id ID, STRIX_DEVICES, STRIX_DEVICE), refuses an
     // excluded or undeclared one and prints the "device:" receipt line. Without a declaration the single integrated
     // GPU of a node keeps working (declared=implicit).
-    strix::device::bind_hip_main(argc, argv);
+    try { e::bind_main_device(argc, argv); }
+    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     for (int i = 1; i < argc; ++i) if (std::string_view(argv[i]) == "--ab-switch") return prefill_ab::run(argc, argv);
     try {
         // A --deploy spec pinning a staged topology (pipeline | disaggregated) selects the two-node route like
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
                 "  --draft DRAFT.gguf --draft-rope TABLE.g4dr (DFlash), --draft-eagle EAGLE.gguf (e4b-eagle fallback)\n"
                 "env: STRIX_G4_DRAFT_KIND=dflash|mtp|eagle (how --draft is read), STRIX_G4_MTP_TOPK=1..64 (clusters, default 64),\n"
                 "  STRIX_G4_MTP_Q8=1 (Q8_0 assistant matrices), STRIX_G4_MTP_GRAPHS=0 (no HIP graph replay), STRIX_G4_DFLASH=0 (no drafting)\n"
-                "profiles: --profile exact|fast|turbo|quality (default: exact; explicit options and env win); the MTP drafter is found at\n"
+                "profiles: --profile exact|fast|turbo|quality (default: exact) [--kv native|fp32|fp16|int8]; the MTP drafter is found at\n"
                 "  <model dir>/drafter-mtp unless --draft-mtp DIR is given; --draft off or STRIX_G4_DRAFT=0 disables it\n";
             return 0;
         }

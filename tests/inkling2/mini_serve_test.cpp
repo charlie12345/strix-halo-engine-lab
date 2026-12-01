@@ -10,6 +10,8 @@
 #include "strix/serve/replica_router.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <cstdlib>
 #include <functional>
 #include <future>
@@ -298,6 +300,145 @@ struct Writer final : sv::HttpResponseWriter {
     bool client_gone() const override { return false; }
 };
 
+// Each pick depends on the append-only prefix, the wrapped SWA ring and
+// the convolution history. Restoring only the frontier changes the picks.
+class ConversationFixture {
+public:
+    using MutableState = std::array<std::uint32_t, 10>;
+    using Restore = std::pair<std::uint32_t, std::uint64_t>;
+
+    explicit ConversationFixture(std::vector<Restore>& restores) : restores_(restores) {}
+    void allocate_slots(unsigned slots) { slots_.resize(slots); }
+    void prefill_slot(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) {
+        auto& state = slots_.at(lane);
+        if (first) state = {};
+        for (const auto id : ids) (void)append(state, id);
+    }
+    void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
+                      std::span<std::uint32_t> top) {
+        for (std::size_t i = 0; i < lanes.size(); ++i) top[i] = append(slots_.at(lanes[i]), ids[i]);
+    }
+    [[nodiscard]] std::uint64_t slot_checkpoint_bytes(std::uint32_t, std::uint64_t) const { return sizeof(MutableState); }
+    [[nodiscard]] std::vector<std::uint8_t> capture_slot_checkpoint(std::uint32_t lane, std::uint64_t rows) const {
+        const auto& state = slots_.at(lane);
+        require(state.rows == rows, "fixture captured the wrong frontier");
+        std::vector<std::uint8_t> image(sizeof(state.mutable_state));
+        std::memcpy(image.data(), state.mutable_state.data(), image.size());
+        return image;
+    }
+    bool restore_slot_checkpoint(std::uint32_t lane, std::uint64_t rows, std::span<const std::uint8_t> image) {
+        auto& state = slots_.at(lane);
+        require(rows <= state.rows && image.size() == sizeof(MutableState), "fixture restore shape");
+        state.rows = static_cast<std::size_t>(rows);
+        std::memcpy(state.mutable_state.data(), image.data(), image.size());
+        restores_.emplace_back(lane, rows);
+        return true;
+    }
+
+private:
+    struct Slot {
+        std::vector<std::uint32_t> kv;
+        MutableState mutable_state{};
+        std::size_t rows = 0U;
+    };
+
+    static std::uint32_t append(Slot& state, std::uint32_t id) {
+        const auto pos = state.rows++;
+        const auto old = pos != 0U ? state.kv[pos - 1U] : 0U;
+        const auto ring = pos % 8U;
+        auto& tape = state.mutable_state;
+        tape[9] = tape[8];
+        tape[8] = (id + 2U * tape[8] + tape[ring]) % 251U;
+        tape[ring] = (id + old + tape[9]) % 127U;
+        const auto value = (id + 3U * old + tape[ring] + tape[8] + tape[9]) % 997U;
+        if (pos == state.kv.size()) state.kv.push_back(value);
+        else state.kv[pos] = value;
+        return value % 8U;
+    }
+
+    std::vector<Slot> slots_;
+    std::vector<Restore>& restores_;
+};
+
+void conversations(const char* root) {
+    const std::string common(768U, 'a');
+    const std::string a = common + std::string(263U, 'b');
+    const std::string b = common + std::string(7U, 'c');
+    const std::array prompts{a, b, a + "bbbbbb", b + "cccccc", common + std::string(302U, 'd')};
+
+    struct Reply { std::string ids; std::int64_t cached; };
+    const auto run = [&](bool enabled, std::vector<ConversationFixture::Restore>& restores) {
+        sv::ServiceFactories factories;
+        mini::install_mini_service(factories, {{}, [&](const mini::MiniServeOptions& options) {
+            require(options.slots == 2U, "--parallel did not configure two lanes");
+            using Backend = sv::FixedKvCohort<ConversationFixture>;
+            return mini::MiniServeCohort{std::make_unique<Backend>(
+                std::make_unique<ConversationFixture>(restores), options.context, 2U, options.slots), {}, {}};
+        }}, [](const std::string&) {
+            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d", "e", "f", "g", "h"},
+                                               {1, 1, 1, 1, 1, 1, 1, 1}, {}, "o200k");
+        }, [](const sv::Json& messages, const sv::Json&, const sv::Json&) {
+            return messages.as_array().back().find("content")->as_string();
+        });
+        std::vector<Reply> replies;
+        sv::ServeShell shell;
+        shell.serve = [&](const sv::HttpServerConfig&, sv::HttpHandler handle, sv::SessionRuntime& owner) {
+            std::exception_ptr failure;
+            std::thread control([&] { try { owner.run(); } catch (...) { failure = std::current_exception(); } });
+            const auto stop = [&] { owner.shutdown(); control.join(); };
+            try {
+                for (const auto& prompt : prompts) {
+                    sv::HttpRequest request;
+                    request.method = "POST";
+                    request.target = request.path = "/v1/chat/completions";
+                    request.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + prompt +
+                        "\"}],\"max_tokens\":8,\"temperature\":0,\"return_token_ids\":true}";
+                    Writer writer;
+                    handle(request, writer);
+                    require(writer.status == 200, "conversation fixture request failed");
+                    const auto response = sv::parse_json(writer.body);
+                    const auto* usage = response.find("usage");
+                    const auto* details = usage ? usage->find("prompt_tokens_details") : nullptr;
+                    const auto* receipt = response.find("strix");
+                    require(details && details->find("cached_tokens") && receipt && receipt->find("token_ids"),
+                            "conversation fixture receipts missing");
+                    replies.push_back({receipt->find("token_ids")->dump(), details->find("cached_tokens")->as_int()});
+                }
+            } catch (...) {
+                stop();
+                if (failure) std::rethrow_exception(failure);
+                throw;
+            }
+            stop();
+            if (failure) std::rethrow_exception(failure);
+        };
+        std::vector<std::string> args{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
+            "--checkpoint", "MODEL.safetensors", "--backend", "cuda", "--profile", "exact",
+            "--speculation", "off", "--parallel", "2", "--context", "2048", "--prefill-rows", "128",
+            "--conversation-cache-bytes", enabled ? "65536" : "0"};
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        std::ostringstream out, error;
+        if (sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell) != 0)
+            throw std::runtime_error(error.str());
+        return replies;
+    };
+
+    std::vector<ConversationFixture::Restore> off_restores, on_restores;
+    const auto cold = run(false, off_restores);
+    const auto warm = run(true, on_restores);
+    require(cold.size() == prompts.size() && warm.size() == prompts.size() && off_restores.empty(),
+            "conversation cold fixture");
+    require(on_restores == std::vector<ConversationFixture::Restore>{{0U, 1024U}, {1U, 768U}, {1U, 768U}},
+            "alternating or diverged conversation restored the wrong slot/frontier");
+    const std::array<std::int64_t, 5> cached{0, 0, 1024, 768, 768};
+    for (std::size_t i = 0; i < cold.size(); ++i) {
+        require(cold[i].cached == 0 && warm[i].cached == cached[i], "wrong cached row receipt");
+        require(!sv::parse_json(cold[i].ids).as_array().empty() && warm[i].ids == cold[i].ids,
+                "conversation restore changed output IDs");
+    }
+}
+
 constexpr std::string_view sample_request = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":3,"temperature":0.8,"top_k":1,"seed":544,"return_token_ids":true})";
 
 void require_sample_reply(int status, std::string_view body, bool sample_capable) {
@@ -458,7 +599,74 @@ void set_expert_env(const char* value) {
 
 // Run the native CLI parser and the real service factory up to its decoder
 // construction boundary. The factory needs neither a device nor a listener.
+void cuda_sp4_decode_band() {
+    using namespace strix;
+    using profile::Name;
+    auto table = mini::kMiniLevers;
+    for (auto& lever : table)
+        if (lever.name == mini::kMiniCudaSp4) lever.ready = {false, true, false, true};
+    // Fixture evidence only. Production still has no CUDA promotion.
+    constexpr std::array band{profile::LadderRow{
+        .lever = mini::kMiniCudaSp4, .value = "mma1", .tier = Name::fast, .phase = profile::Phase::decode,
+        .device = "sm_120", .min_context = 256U, .max_context = 1024U, .min_lanes = 1U, .max_lanes = 2U,
+        .speedup = 1.10, .noise = 0.01, .receipt = "test timing", .identity = mini::kMiniCudaSp4Identity,
+        .band_bound = true, .band_evidence = {{256U, 1024U}, {}, "test gate v2 PASS"}}};
+    auto engine = mini::kMiniProfile;
+    engine.table = table;
+    engine.ladder = band;
+    constexpr mini::MiniPromptExecution run{"fixture product", 1024U, 128U, "cuda"};
+    for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        for (const auto context : {255U, 256U, 1024U, 1025U}) {
+            for (const auto lanes : {0U, 1U, 2U, 3U}) {
+                for (const std::string_view device : {"sm_120", "gfx1151"}) {
+                    mini::MiniWeightOptions options;
+                    options.tier.profile = tier;
+                    options.tier.env = [](const char*) -> const char* { return nullptr; };
+                    const weight::WeightLoadExtent extent{context, lanes};
+                    const auto cell = mini::mini_decode_lowbit_head(options, device, extent, run, false, engine);
+                    const bool compact = options.governed_sp4;
+                    const bool expected = tier != Name::standard && device == "sm_120" &&
+                                          context >= 256U && context <= 1024U && lanes >= 1U && lanes <= 2U;
+                    require(compact == expected && (cell.value == "mma1") == expected,
+                            "CUDA SP4 requires a matching tier, device, extent and winning receipt");
+                    const auto plan = mini::resolve_mini_resident_weight_load(
+                        tier, options, {weight::Backend::cuda, device, "fixture compiler", weight::kDecodeRegime, {}, {}},
+                        extent);
+                    require((plan.head_storage == weight::kSP4TWeightStorage) == compact &&
+                            (plan.storage == weight::kSP4TWeightStorage) == compact,
+                            "the CUDA plan binds attention and head to one image");
+                    for (const auto rows : {1U, 2U, 8U, 17U, 32U}) {
+                        for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
+                                                mini::MiniAppendKind::verify}) {
+                            require(mini::mini_compact_weight_pass(compact, true, true, compact, kind, rows) ==
+                                    (compact && kind != mini::MiniAppendKind::prefill),
+                                    "serial and verify passes share the bound CUDA decode image");
+                            require(mini::mini_compact_weight_pass(compact, true, true, compact,
+                                                                  mini::MiniAppendKind::decode, rows, 32U) == compact,
+                                    "split or padded cohort passes keep the same CUDA image");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (const auto* setting : {static_cast<const char*>(nullptr), "0", "mma1"}) {
+        mini::MiniWeightOptions options;
+        options.tier.profile = Name::fast;
+        options.tier.env = [setting](std::string_view name) -> const char* {
+            return name == "STRIX_INK_CUDA_SP4" ? setting : nullptr;
+        };
+        auto unreceipted = options;
+        mini::mini_decode_lowbit_head(unreceipted, "sm_120", {512U, 1U}, run, false);
+        require(!unreceipted.governed_sp4, "production excludes unreceipted CUDA SP4");
+        mini::mini_decode_lowbit_head(options, "sm_120", {512U, 1U}, run, false, engine);
+        require(options.governed_sp4 == (setting == nullptr),
+                "CUDA SP4 honours the off switch and a force-on cannot bypass the ladder");
+    }
+}
+
 void profile_parity() {
+    cuda_sp4_decode_band();
     const sv::SerialGenerationFamily family{"mini", "Mini", "MODEL", 8U, 8U, 16U, 0U, nullptr, 8U,
         true, false, [](const std::string&) -> std::shared_ptr<const sv::BpeTokenizer> { return {}; },
         true, {}, true};
@@ -466,7 +674,7 @@ void profile_parity() {
                                std::initializer_list<const char*> input = {"1", "--generate", "2"}) {
         std::vector<std::string> args{"mini", "MODEL.safetensors"};
         args.insert(args.end(), input.begin(), input.end());
-        args.insert(args.end(), {"--profile", tier});
+        if (tier) args.insert(args.end(), {"--profile", tier});
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
         return mini::cli::parse(static_cast<int>(argv.size()), argv.data(), family, backend);
@@ -532,6 +740,15 @@ void profile_parity() {
     }
     set_expert_env(nullptr);
     set_w4a4_env(nullptr);
+    for (const auto* backend : {"hip", "cuda"}) {
+        auto implicit = selection;
+        implicit.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend};
+        const auto cli = parse_cli(nullptr, backend);
+        loaded.reset();
+        const auto service = factory->create(implicit);
+        require(service && loaded && cli.tier.profile == strix::profile::Name::fast && loaded->tier == cli.tier.profile,
+                "omitted CLI and HTTP profile must both resolve FAST");
+    }
     {
         // The HIP tall chunk admission: one source for the server and the catalogue (c.md table). Arguments: hip, tier,
         // served_cli_route, explicit_rows, context, bf16 tile, experts_nvfp4, decode-only image, requested.
@@ -602,9 +819,11 @@ void profile_parity() {
         // Exercise the measured single-slot cell and the multislot record geometry through the service factory.
         constexpr auto group_switch = "STRIX_INKLING_GROUP_TAPS_REFUSE";
         constexpr auto live_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
+        constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
+        set_env(mixed_switch, nullptr);
         set_env(group_switch, nullptr);
         set_env(live_switch, nullptr);
-        for (const auto* tier : {"exact", "fast"}) {
+        for (const auto* tier : {"exact", "fast", "turbo"}) {
             for (const unsigned slots : {1U, 8U, 0U}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                        "--context", slots == 0U ? "8192" : "4096"};
@@ -614,19 +833,32 @@ void profile_parity() {
                 require(service && loaded && loaded->slots == slots && loaded->served_cli_route && loaded->speculation,
                         "HIP serve resolves the requested slot regime with the CLI route and automatic speculation");
                 const auto offered = mini::mini_serve_lane_rows(*loaded);
-                require(offered == (slots != 0U ? slots : std::string_view(tier) == "fast" ? 8U : 128U),
-                        "explicit slots are a hard cap and omitted slots offer the automatic cap");
+                require(offered == (slots != 0U ? slots : 8U) && loaded->lane_target == (slots ? 0U : 8U),
+                        "explicit slots set the cap and auto slots follow expected concurrency");
                 const bool packed = mini::mini_served_packed_decode(true, loaded->served_cli_route,
                                                                     loaded->packed_decode_flag,
                                                                     loaded->grouped_decode_flag);
                 require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
                 const auto limit = mini::mini_serve_speculation_limit(*loaded, packed, offered);
                 const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, limit);
-                require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
-                        "C1 can speculate and C2+ uses plain cohort decode");
+                const auto admitted = std::min(offered, loaded->lane_max_live);
+                require(spec.enabled && spec.max_live == admitted && spec.select_by_live == (admitted > 1U),
+                        "the model's default bounds the admitted mixed regime");
+                set_env(mixed_switch, "0");
+                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == 1U,
+                        "the mixed off switch restores one-lane speculation");
+                set_env(mixed_switch, "1");
+                set_env(live_switch, "2");
+                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == std::min(offered, 2U),
+                        "an explicit mixed lane cap is applied before allocating slots");
+                set_env(live_switch, nullptr);
+                set_env(mixed_switch, nullptr);
                 mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered,
-                                         .draft_taps = mini::mini_serve_group_refuses_draft_taps(limit)};
+                                         .draft_taps = mini::mini_serve_group_refuses_draft_taps(1U)};
                 const auto* reason = mini::mini_group_refusal(group);
+                const auto group_policy = mini::mini_serve_prompt_group(loaded->prefill_rows,
+                    [](const char*) { return std::string{}; });
+                require(group_policy.groups(), "every tier requests grouping for eligible BF16 prompts");
                 require(slots == 1U ? reason && std::string_view(reason) == "one-slot" : reason == nullptr,
                         "HIP whole prompts can group with captured taps only when the slots allow a cohort");
                 set_env(group_switch, "1");
@@ -641,17 +873,32 @@ void profile_parity() {
             }
         }
     }
-    for (const auto* cap : {"auto", "128"}) {
-        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                "--context", "8192", "--speculation", "off"};
-        if (std::string_view(cap) != "auto") selection.arguments.insert(selection.arguments.end(), {"--slots", cap});
-        loaded.reset();
         const auto service = factory->create(selection);
-        const auto native = parse_cli("fast", "hip", {"1", "--generate", "1", "--speculation", "off"});
-        require(service && loaded && loaded->served_cli_route &&
-                loaded->prefill_rows == mini::mini_prefill_schedule_from_env(true, native.tier.profile).chunk &&
-                mini::mini_serve_lane_rows(*loaded) == (std::string_view(cap) == "auto" ? 8U : 128U),
-                "FAST HIP offers the CLI chunk at the implicit eight-slot cap and preserves explicit capacity");
+        const auto native = parse_cli(tier, "hip", {"1", "--generate", "1", "--speculation", "off"});
+        const auto native_chunk = mini::mini_prefill_schedule_from_env(true, native.tier.profile).chunk;
+        require(service && loaded && loaded->served_cli_route && loaded->prefill_rows == native_chunk &&
+                native_chunk == 8192U, "automatic HIP keeps the CLI prefill chunk in every profile");
+        const auto ladder = mini::mini_served_chunk_ladder(loaded->prefill_rows, loaded->prefill_fallback_rows);
+        const auto geometry = mini::mini_serve_geometry(*loaded);
+        for (const unsigned available : {0U, 1U, 3U, 12U}) {
+            std::ostringstream log;
+            const auto admitted = sv::load_with_chunk_ladder(ladder.view(), geometry.slot_cap, log,
+                [&](unsigned rows, bool) {
+                    const auto slots = rows == native_chunk ? available : 12U;
+                    return sv::ChunkAdmission<unsigned>{rows, std::min(slots, geometry.slot_cap)};
+                }, [&](unsigned) { return geometry.slot_cap; }, geometry.chunk_slot_floor);
+            require(admitted.chunk == (available ? native_chunk : 128U) &&
+                    admitted.slots == (available ? std::min(available, 8U) : 8U),
+                    "automatic HIP clips the reservation to memory and changes chunk only when no slot fits");
+        }
+        selection.arguments.insert(selection.arguments.end(), {"--slots", "128"});
+        require(factory->create(selection) && loaded, "create explicit-capacity HIP service");
+        const auto explicit_geometry = mini::mini_serve_geometry(*loaded);
+        require(explicit_geometry.slot_cap == 128U && explicit_geometry.chunk_slot_floor == 0U,
+                "explicit capacity preserves the original chunk admission rule");
     }
     {
         sample_capable = true;
@@ -720,7 +967,7 @@ void profile_parity() {
                 [&](auto chunk, bool final) { serial.emplace_back(chunk.size(), final); }, cli_tail);
             const auto cli_run = mini::mini_request_prompt_execution({product, 0U, cli_chunk, "hip"}, rows, rows + 1U);
             const auto cli_moe = mini::mini_prompt_moe(cli.weights, device, rows, false, nullptr, cli_run);
-            require(cli_moe == (std::string_view(tier) == "turbo" && rows >= 2048U ? A::iu4_rot : A::bf16),
+            require(cli_moe == A::bf16,
                     "retained gfx1151 record bands and EXACT arithmetic");
 
             PrefillPasses served;
@@ -794,14 +1041,15 @@ void profile_parity() {
                 const auto lane = mini::mini_served_lane_speculation(
                     loaded->speculation, loaded->probe_loss, std::min(8U, loaded->lane_max_live));
                 require(loaded->speculation && loaded->probe_loss == mini::mini_probe_loss(hip) && lane.enabled &&
-                            lane.max_live == 1U && !lane.select_by_live && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
+                            lane.max_live == mini::mini_served_lane_max_live(hip, 8U) &&
+                            lane.select_by_live == (lane.max_live > 1U) && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
                             lane.max_draft_by_live == mini::mini_served_draft_by_live() &&
                             lane.probe_loss == loaded->probe_loss && !mini::mini_served_lane_speculation(false, 0.0, 8U).enabled,
-                        "an eight-slot HIP or CUDA server speculates only while one lane is live");
-                require(mini::mini_served_lane_max_live(hip, 64U) == 1U &&
+                        "an eight-slot HIP or CUDA server uses the model's admitted speculative width");
+                require(mini::mini_served_lane_max_live(hip, 64U) == std::min(64U, loaded->lane_max_live) &&
                             mini::mini_served_lane_max_live(hip, 1U) == 1U &&
                             loaded->lane_max_live == mini::mini_served_lane_max_live(hip, UINT32_MAX),
-                        "the serve factory binds the model's measured live-lane limit");
+                        "the serve factory binds the model's live-lane limit");
             }
         }
     }
@@ -901,6 +1149,11 @@ void profile_parity() {
                             (options.qualify == &strix::weight::kAttentionHeadSP4TPolicy) == expected &&
                             (options.qualify == nullptr) == !expected,
                         "the SP4 attention + head arm loads exactly in the measured decode band");
+                if (!c.hip) {
+                    require(entry.lever && entry.lever->name == mini::kMiniCudaSp4 && entry.value == "0",
+                            "CUDA has its own SP4 receipt and cannot take the HIP band");
+                    continue;
+                }
                 if (std::string_view(tier) != "exact")
                     require(entry.value == (c.band ? "sp4t-attn" : "0"),
                             ("the decode regime's cell is the one the band row decides: " + std::string(tier) + " ctx " +
@@ -953,13 +1206,15 @@ void profile_parity() {
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
-            for (const auto* capacity : {"8192", "65536"}) {
+            for (const auto& [capacity, slots] : {std::pair{"8192", 0U}, std::pair{"8192", 1U},
+                                                  std::pair{"65536", 0U}, std::pair{"65536", 1U}}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
-                                       "--context", capacity, "--slots", "1"};
+                                       "--context", capacity};
+                if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", "1"});
                 loaded.reset();
                 require(factory->create(selection) && loaded, "create Inkling server for SP4 request parity");
                 const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
-                const auto extent = mini::mini_serve_weight_extent(*loaded, 1U);
+                const auto extent = mini::mini_serve_weight_extent(*loaded, mini::mini_serve_lane_rows(*loaded));
                 const auto admitted = mini::mini_serve_decode_weights(*loaded, "gfx1151", extent, run, true, true);
                 const bool fast = std::string_view(tier) != "exact";
                 const bool automatic = setting == nullptr && fast;
@@ -982,6 +1237,11 @@ void profile_parity() {
                                                                           positions, true);
                         require(served.value == request.value && served.status == request.status,
                                 "request receipts use the same resolver status in serving and CLI");
+                        require(mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
+                                    {positions - 64U, positions, true, 1U}, true) == cli.governed_sp4 &&
+                                !mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
+                                    {positions - 64U, positions, true, 2U}, true),
+                                "one live request matches CLI SP4 and multiple live requests use incumbent weights");
                     }
                     require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
                             "serving and CLI use the same effective image across both candidate edges");
@@ -1148,13 +1408,13 @@ void profile_parity() {
     std::cout << "inkling2-mini-profile-parity: ok\n";
 }
 
-// The native column the registry preset forwards for a served --profile on `backend` (models/inkling2-mini.toml
-// [presets.*]): TURBO forwards the engine's TURBO column on HIP and the FAST levers elsewhere.
+// The native column the registry preset forwards for a served --profile (models/inkling2-mini.toml [presets.*]):
+// TURBO forwards the engine's TURBO column on every backend.
 strix::profile::Name served_native_tier(std::string_view tier_name, std::string_view backend) {
+    static_cast<void>(backend);
     namespace presets = strix::model_data::inkling2_mini::presets;
     return strix::profile::parse(tier_name == "exact" ? presets::exact::levers
                                  : tier_name == "fast" ? presets::fast::levers
-                                 : backend == "hip"    ? presets::turbo::hip::levers
                                                        : presets::turbo::levers);
 }
 
@@ -1241,7 +1501,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
                 : hip_backend                           ? 128U
                 : mini::mini_cli_prefill_fallback_rows(mini::MiniPrefillBackend::cuda, options.tier);
             require(options.prefill_rows == chunk && mini::mini_serve_lane_rows(options) == lanes &&
-                        options.prefill_tail == 0U && options.lane_rows == incumbent &&
+                        options.prefill_tail == 0U && options.lane_rows == incumbent && options.lane_target == 0U &&
                         options.prefill_fallback_rows == fallback,
                     "lever off: held-back chunk (CUDA: the command line's), incumbent lane cap, no tail");
             // The load's candidates: an implicit CUDA chunk walks down to the incumbent 128 rows; one candidate else.
@@ -1274,20 +1534,20 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             // (clamped) --prefill-rows, else the served lane cap.
             const auto cli = mini::mini_prefill_schedule_from_env(hip_backend, options.tier);
             const unsigned chunk = std::min(shape.prefill_rows.value_or(cli.chunk), context);
-            const bool halo_fast_default = hip_backend && options.tier == strix::profile::Name::fast &&
-                                           context >= 4096U && context <= 8192U;
+            const bool automatic = hip_backend && !shape.slots && !shape.prefill_rows;
             const unsigned lanes = shape.slots.value_or(0U) != 0U ? *shape.slots
                                    : shape.prefill_rows                ? chunk
-                                   : halo_fast_default                ? 8U
+                                   : automatic                        ? 8U
                                                                       : mini::kMiniServeLaneRows;
             const auto rule = mini::mini_prefill_piece_rule(hip_backend, true);
             // The chunk ladder: an implicit chunk keeps the held-back ladder (HIP: the held-back 128 rows; CUDA: the
             // command line's fallback rows, then 128), whose smaller candidates run the held-back route (the lever runs
-            // at the command line's chunk only), so the command line's chunk never costs a session slot.
+            // at the command line's chunk only). The automatic HIP plan keeps the larger chunk if one slot fits.
             const unsigned fallback = shape.prefill_rows ? 0U
                 : hip_backend ? 128U
                 : mini::mini_cli_prefill_fallback_rows(mini::MiniPrefillBackend::cuda, options.tier);
             require(options.prefill_rows == chunk && mini::mini_serve_lane_rows(options) == lanes &&
+                        options.lane_target == (automatic ? 8U : 0U) &&
                         options.prefill_tail == mini::mini_prefill_tail_capacity(chunk, cli.tail_divisor, context) &&
                         (hip_backend || options.prefill_tail == 0U) && rule.cuttable() &&
                         options.prefill_fallback_rows == fallback &&
@@ -1381,8 +1641,13 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
         const bool hip = std::string_view(backend) == "hip";
+        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+        const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
+        const bool automatic = route_on && !shape.prefill_rows && !shape.slots &&
+                               (!shape.context || *shape.context >= 175U);
         const auto expected = qualify_q8 ? "weight_storage gguf.q8_0@1 weight_status unqualified" :
-            hip && shape.slots == 1U ? "weight_status pending-device" : "weight_storage plain.bf16@1 weight_status pending";
+            hip && (shape.slots == 1U || automatic) ? "weight_status pending-device"
+                                                   : "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
         require(out.str().find(expected) != std::string::npos, "inspection weight plan differs from CLI plan");
@@ -1561,6 +1826,11 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             const auto* temperature = sampling ? sampling->find("positive_temperature") : nullptr;
             require(temperature && temperature->as_string() == (sample_capable ? "sample" : "reject"),
                     "Inkling capability response advertised the wrong sampling mode");
+            const auto* defaults = sampling->find("defaults");
+            const auto* temp_default = defaults ? defaults->find("temperature") : nullptr;
+            const auto* temp_value = temp_default ? temp_default->find("value") : nullptr;
+            require(temp_value && temp_value->as_double() == (sample_capable ? 1.0 : 0.0),
+                    "Inkling advertises the checkpoint's omitted-temperature default when sampling can run");
             req.method = "POST";
             req.target = req.path = "/v1/chat/completions";
             req.body = sample_request;
@@ -1572,7 +1842,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             handle(req, draft);
             require(draft.status == 400 && draft.body.find("dspark") != std::string::npos,
                     "greedy-only cohort accepted a DSpark request");
-            req.body = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":3})";
+            req.body = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":3,"temperature":0})";
             Writer completion;
             handle(req, completion);
             require(completion.status == 200 && completion.body.find("\"content\":\"bab\"") != std::string::npos,
@@ -1582,6 +1852,9 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             handle(req, streaming);
             require(streaming.status == 200 && streaming.ended && streaming.body.find("data: [DONE]") != std::string::npos,
                     "shared SSE did not complete");
+            if (sample_capable)
+                require(streaming.body.find("\"sampling_effective\":\"sample\"") != std::string::npos,
+                        "Inkling omitted temperature did not sample");
             served_dispatches = 5U;
         } catch (...) {
             owner.shutdown();
@@ -1660,6 +1933,10 @@ int main(int argc, char** argv) try {
     if (argc == 3 && std::string_view(argv[2]) == "--controller-planes-only") {
         wiring(argv[1], "cuda", false);
         wiring(argv[1], "cuda", false, false, W4a4::bf16, "fast", false, false, false, {}, true);
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--conversations") {
+        conversations(argv[1]);
         return 0;
     }
     require(argc == 2, "expected repository root");

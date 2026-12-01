@@ -411,9 +411,89 @@ void prepared_prefill_schedule(unsigned context, unsigned rows, unsigned window)
     std::printf("schedule context=%u rows=%u window=%u digest=%016llx milliseconds=%.6f\n",
                 context, rows, window, static_cast<unsigned long long>(hash), ms / repeats);
 }
+void prepared_block_key_split() {
+    constexpr unsigned rows = 8U, window = 2048U, heads = 32U, kv_heads = 8U, dim = 128U;
+    constexpr unsigned slots = window + rows, cells = slots * kv_heads * dim, elements = rows * heads * dim;
+    const incumbent::AttentionDims dims{heads, kv_heads, dim, 0.08838834764831844F, slots};
+    Values values(17U);
+    Device<__nv_bfloat16> k(values.make<__nv_bfloat16>(cells, 0.25F));
+    Device<__nv_bfloat16> v(values.make<__nv_bfloat16>(cells, 0.5F));
+    Device<float> q(values.make<float>(elements, 0.25F)), reference(elements), split(elements), replay(elements);
+    Device<float> workspace(incumbent::prepared_bf16_block_split_workspace_floats(dims, rows, window));
+    const auto floats = incumbent::prepared_bf16_block_split_workspace_floats(dims, rows, window);
+    Device<std::uint32_t> position(1U);
+    cudaStream_t stream{};
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create draft block stream");
+    for (const bool row_window : {false, true}) {
+        const incumbent::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
+        const auto enqueue_split = [&](unsigned anchor, const std::uint32_t* indirect, float* output) {
+            check(incumbent::attention_prefill_prepared_bf16_split_block(dims, policy,
+                q.data(), k.data(), v.data(), anchor, rows, output, {workspace.data(), floats}, stream, indirect),
+                "enqueue block split");
+        };
+        const auto enqueue_reference = [&](unsigned anchor) {
+            check(incumbent::attention_prefill_prepared_bf16(dims, policy,
+                q.data(), k.data(), v.data(), anchor, rows, reference.data(), stream), "enqueue unsplit block");
+        };
+        cudaGraph_t graph{};
+        cudaGraphExec_t executable{};
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "record draft block");
+        enqueue_split(0U, position.data(), replay.data());
+        check(cudaStreamEndCapture(stream, &graph), "end draft block recording");
+        check(cudaGraphInstantiate(&executable, graph, 0U), "instantiate draft block");
+        check(cudaGraphDestroy(graph), "drop draft block recording");
+        float largest_gap = 0.0F;
+        for (const unsigned anchor : {1U, 2047U, 2051U, 2173U, 128035U}) {
+            enqueue_reference(anchor);
+            enqueue_split(anchor, nullptr, split.data());
+            check(cudaMemcpyAsync(position.data(), &anchor, sizeof(anchor), cudaMemcpyHostToDevice, stream),
+                  "stage block position");
+            check(cudaGraphLaunch(executable, stream), "replay draft block");
+            check(cudaStreamSynchronize(stream), "wait for draft block");
+            compare("block split replay", anchor, split, replay);
+            if (anchor == 1U) compare("single segment fallback", anchor, reference, split);
+            const auto a = reference.download(), b = split.download();
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) std::exit(EXIT_FAILURE);
+                largest_gap = std::max(largest_gap, std::abs(a[i] - b[i]));
+            }
+        }
+        if (largest_gap > 0.002F) {
+            std::fprintf(stderr, "draft-block-split row_window=%u max_abs=%.7f FAIL\n",
+                         static_cast<unsigned>(row_window), static_cast<double>(largest_gap));
+            std::exit(EXIT_FAILURE);
+        }
+        cudaEvent_t start{}, end{};
+        check(cudaEventCreate(&start), "create block split start");
+        check(cudaEventCreate(&end), "create block split end");
+        constexpr unsigned repeats = 30U, anchor = 128035U;
+        const auto time_us = [&](const auto& enqueue) {
+            check(cudaEventRecord(start, stream), "start block split timing");
+            for (unsigned i = 0U; i < repeats; ++i) enqueue();
+            check(cudaEventRecord(end, stream), "end block split timing");
+            check(cudaEventSynchronize(end), "wait for block split timing");
+            float milliseconds = 0.0F;
+            check(cudaEventElapsedTime(&milliseconds, start, end), "read block split time");
+            return static_cast<double>(milliseconds) * 1000.0 / repeats;
+        };
+        const auto single_us = time_us([&] { enqueue_reference(anchor); });
+        const auto split_us = time_us([&] { enqueue_split(anchor, nullptr, split.data()); });
+        std::printf("draft-block-split row_window=%u max_abs=%.7f single_us=%.3f split_us=%.3f PASS\n",
+                    static_cast<unsigned>(row_window), static_cast<double>(largest_gap), single_us, split_us);
+        check(cudaEventDestroy(start), "drop block split start");
+        check(cudaEventDestroy(end), "drop block split end");
+        check(cudaGraphExecDestroy(executable), "drop draft block executable");
+    }
+    check(cudaStreamDestroy(stream), "drop draft block stream");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--prepared-block-split") {
+        prepared_block_key_split();
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--prepared-prefill") {
         for (const unsigned context : {513U, 4096U, 32768U})
             for (const unsigned rows : {129U, 257U})

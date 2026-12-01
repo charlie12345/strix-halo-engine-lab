@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -148,7 +149,7 @@ inline unsigned step_token(unsigned slot, unsigned step) { return cohort_token(s
 // in prefill and one at step 0, emits-first commits the whole prompt in prefill; each later step commits one row.
 inline unsigned step_position(unsigned slot, unsigned step) { return kPromptRows[slot] - 1U + step; }
 
-inline int cohort_lanes(const char* checkpoint, weight::FormatId storage, bool requested, bool admitted) {
+inline int cohort_lanes(const char* checkpoint, weight::FormatId storage, bool requested, bool admitted, bool graph_times) {
     auto owned = served_decoder(checkpoint, kCohortContext, kCohortChunk, storage, kCohortSlots, 0U, admitted);
     auto& decoder = *owned;
     MiniFixedCohort cohort(std::move(owned), kCohortContext, kCohortSlots, kCohortSlots);
@@ -178,7 +179,7 @@ inline int cohort_lanes(const char* checkpoint, weight::FormatId storage, bool r
                 const auto first = cohort.prefill_top(slots[r]);
                 seen(r, first, cohort.read_final_logits(slots[r]));
             }
-            return;
+            return 0.0;
         }
         if (step == 0U)
             for (const auto slot : slots) ingest_prompt(cohort, slot);
@@ -189,10 +190,13 @@ inline int cohort_lanes(const char* checkpoint, weight::FormatId storage, bool r
             groups.push_back({slots[r], 1U});
             ids[r] = step_token(slots[r], step);
         }
+        const auto start = std::chrono::steady_clock::now();
         cohort.verify(groups, ids, top);
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
         for (unsigned r = 0; r < slots.size(); ++r) seen(r, top[r], cohort.read_final_logits(slots[r]));
         keep.assign(slots.size(), 1U);
         cohort.commit(keep);
+        return us;
     };
 
     // Reference: every slot's sequence alone (the lone-lane route), the first generated id included.
@@ -234,8 +238,9 @@ inline int cohort_lanes(const char* checkpoint, weight::FormatId storage, bool r
         const std::array<std::uint64_t, 2> replays_before{decoder.cohort_replay_count(false),
                                                           decoder.cohort_replay_count(true)};
 #endif
-        for (unsigned step = 0; step < kCohortSteps; ++step)
-            run_step(slots, step, [&](unsigned r, unsigned pick, std::span<const float> scores) {
+        std::array<double, kCohortSteps - 2U> warm{};
+        for (unsigned step = 0; step < kCohortSteps; ++step) {
+            const double us = run_step(slots, step, [&](unsigned r, unsigned pick, std::span<const float> scores) {
                 const auto slot = slots[r];
                 LaneStep s;
                 s.top = pick;
@@ -261,6 +266,14 @@ inline int cohort_lanes(const char* checkpoint, weight::FormatId storage, bool r
                 if (s.kv != lone[slot][step].kv) fail(width, step, slot, "kv rows");
                 if (s.history != lone[slot][step].history) fail(width, step, slot, "histories");
             });
+            if (step >= 2U) warm[step - 2U] = us;
+        }
+        if (graph_times) {
+            std::sort(warm.begin(), warm.end());
+            const auto mid = warm.size() / 2U;
+            std::cout << "WIDTH_GRAPH_COHORT width=" << width << " warm_median_us=" << (warm[mid - 1U] + warm[mid]) / 2.0
+                      << " warm_reps=" << warm.size() << '\n';
+        }
 #if !defined(__HIPCC__)
         // The program width the policy resolves for these lanes (STRIX_COHORT_WIDTHS=classes: 3 lanes replay the width-4
         // program, 9 lanes the width-16 one); readiness, a declined capture and a COMPLETED replay are read at that width.
@@ -856,10 +869,10 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
-                "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST]");
+                 "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times]");
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
-        bool served_prefill = false;
+        bool served_prefill = false, graph_times = false;
 #if !defined(__HIPCC__)
         bool split_slots = false, wide_slots = false;
 #endif
@@ -871,6 +884,7 @@ int main(int argc, char** argv) {
             if (option == "--qualify-q8") storage = weight::kQ8WeightStorage;
             else if (option == "--served-route") served_route = true;
             else if (option == "--served-prefill") served_prefill = true;
+            else if (option == "--graph-times") graph_times = true;
 #if !defined(__HIPCC__)
             else if (option == "--split-slots") split_slots = true;
             else if (option == "--wide-slots") wide_slots = true;
@@ -905,7 +919,7 @@ int main(int argc, char** argv) {
 #endif
         const bool admitted = inkling2::mini_served_prefill_emits_first(hip_backend, served_route);
         if (served_route && !admitted) std::cout << "NOTE served route lever declined by this backend\n";
-        return inkling2::test::cohort_lanes(argv[1], storage, served_route, admitted);
+        return inkling2::test::cohort_lanes(argv[1], storage, served_route, admitted, graph_times);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini cohort lanes: " << error.what() << '\n';
         return 1;

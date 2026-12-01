@@ -198,7 +198,12 @@ inline bool fits_rows(const TileRows& tile, unsigned inputs, unsigned outputs, u
         outputs > max_input / inputs) return false;
     if (w.row_order != packed::RowOrder::contiguous &&
         (w.row_order != packed::RowOrder::interleaved_halves || w.rows % 2U != 0)) return false;
-    if constexpr (Format == packed::MatrixFormat::nvfp4) {
+    if constexpr (Format == packed::MatrixFormat::sp3) {
+        return inputs % packed::PackedOperand<Format>::kBlockColumns == 0U &&
+               w.outer_scale >= static_cast<float>(weight::sp::kMinBase) &&
+               w.outer_scale <= static_cast<float>(weight::sp::kMaxBase) &&
+               w.outer_scale == static_cast<float>(static_cast<int>(w.outer_scale));
+    } else if constexpr (Format == packed::MatrixFormat::nvfp4) {
         return std::isfinite(w.outer_scale) && w.outer_scale >= 0.0F;
     } else {
         return true;

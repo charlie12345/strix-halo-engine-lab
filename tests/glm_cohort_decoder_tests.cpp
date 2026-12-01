@@ -59,6 +59,7 @@ struct FakeGlm {
     std::uint32_t chunk_rows;
     std::vector<gs::WireRow> staged;
     std::vector<std::string> log;
+    unsigned draft_batches = 0;
     std::uint64_t accepted_drafts = 0, prefill_calls = 0, last_flags = 0, step_calls = 0, verify_calls = 0;
     bool chunk_ok = true;
 
@@ -129,6 +130,13 @@ struct FakeGlm {
         st.drafts.push_back(guess(c));
         st.conf.push_back(0.6F);
         return st.drafts.back();
+    }
+    void spec_draft_batch(std::span<const std::uint32_t> slots) {
+        if (slots.size() < 2 || !std::ranges::is_sorted(slots) || std::ranges::adjacent_find(slots) != slots.end())
+            throw std::logic_error("draft batch must contain distinct slots in ascending order");
+        ++draft_batches;
+        note("draft batch " + std::to_string(slots.size()));
+        for (const auto slot : slots) (void)spec_draft(slot);
     }
     gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
         ++verify_calls;
@@ -339,7 +347,7 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     QueueTransport t0(wire, 0), t1(wire, 1);
     Engine e0(8, 4), e1(8, 4);
     auto cc = config(kmax, 4, eager);
-    cc.batch_catchup = batch;
+    cc.batch_mtp = batch;
     cc.sparse_drafts = batch;
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
@@ -382,7 +390,7 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
 }
 
 // Grouped prompt admission: requests that are ready together share one prefill_mtp_group call (STRIX_SERVE_PREFILL_GROUP
-// on); ids equal solo runs; every member is a whole prompt of at most one chunk; off (the GLM default) = no group call;
+// auto); ids equal solo runs; every member is a whole prompt of at most one chunk; explicit off = no group call;
 // an engine without the grouped MTP bootstrap reports one member (no grouping).
 void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = true) {
     const std::string name = "group n=" + std::to_string(n) + " chunk=" + std::to_string(chunk) + (on ? " on" : " off") +
@@ -393,9 +401,9 @@ void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = t
     const auto cc = config(3U, chunk);
     auto backend = gs::make_glm_cohort(eng, cc);
     auto sched = gs::glm_cohort_scheduling(cc);
-    check(!sched.prompt_group.groups(), name + ": grouping is off by default for GLM");
+    check(sched.prompt_group.groups(), name + ": grouping is on by default for eligible GLM prefill");
     check(sched.prompt_group.short_rows == gs::kGroupShortRows, name + ": the GLM short-prompt limit");
-    if (on) sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::automatic;
+    if (!on) sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
     sv::CohortDecoder dec(*backend, std::move(sched));
     const auto reqs = requests(n);
     for (const auto& r : reqs) dec.submit(r);
@@ -412,13 +420,14 @@ void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = t
 }
 
 // The grouped pass on the pair: rank 1 replays the same group call (ReplicatedCohort / follow_cohort).
-void run_group_pair(std::uint32_t n) {
-    const std::string name = "group pair n=" + std::to_string(n);
+void run_group_pair(std::uint32_t n, bool packed_mtp = false) {
+    const std::string name = "group pair n=" + std::to_string(n) + (packed_mtp ? " packed MTP" : "");
     std::cerr << name << '\n';
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
     GroupEngine e0(8, 16), e1(8, 16);
-    const auto cc = config(3U, 16U);
+    auto cc = config(3U, 16U);
+    cc.batch_mtp = packed_mtp;
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
     sv::ReplicaOptions options;
@@ -437,7 +446,6 @@ void run_group_pair(std::uint32_t n) {
     try {
         sv::ReplicatedCohort rep(*b0, t0, options);
         auto sched = gs::glm_cohort_scheduling(cc);
-        sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::automatic;
         sv::CohortDecoder dec(rep, std::move(sched));
         for (const auto& r : reqs) dec.submit(r);
         dec.run();
@@ -452,6 +460,12 @@ void run_group_pair(std::uint32_t n) {
     check_results(res, reqs, name);
     check(e0.group_calls != 0U, name + ": prompts ran grouped on the pair");
     check(e0.log == e1.log, name + ": both ranks made the same calls (group calls included)");
+    if (packed_mtp) {
+        check(e0.keep_batches > 0, name + ": catch-up used multiple slots");
+        if (n == 2U)
+            check(e0.draft_batches > 0, name + ": a proposal depth extended both chains in one call");
+    }
+    else check(e0.draft_batches == 0, name + ": the reference extends chains individually");
 }
 
 }  // namespace
@@ -504,6 +518,7 @@ int main() {
             run_group(n, 16U, true, false);
         }
         for (const std::uint32_t n : {2U, 8U}) run_group_pair(n);
+        for (const std::uint32_t n : {2U, 4U, 8U, 16U}) run_group_pair(n, true);
         for (const std::uint32_t n : {1U, 4U, 8U}) {
             const auto local = run_pair(n, 3U);
             const auto flush = run_pair(n, 3U, false);

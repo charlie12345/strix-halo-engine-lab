@@ -37,11 +37,11 @@ public:
     bool prepare(KeepCandidate c, std::vector<std::uint8_t> state) {
         commit(false);
         c.payload_bytes = state.size();
-        if (!keep_.can_stage(c.payload_bytes, c.ids.size())) return false;
+        if (!keep_.can_stage(c.payload_bytes, c.ids.size())) { note_refused(); return false; }
         try {
             pending_payload_.emplace_back(c.id, std::move(state));
             if (!keep_.prepare(std::move(c))) { commit(false); return false; }
-        } catch (...) { commit(false); return false; }
+        } catch (...) { commit(false); note_refused(); return false; }
         return true;
     }
     // Ordered eviction list that makes room for the prepared entry (lead only; the follower replays the erasures).
@@ -54,6 +54,18 @@ public:
     bool can_stage(std::uint64_t bytes, std::size_t tokens) const { return keep_.can_stage(bytes, tokens); }
     std::vector<std::uint64_t> reclaim_plan(std::uint64_t target) const { return keep_.reclaim_plan(target); }
     std::vector<std::uint64_t> shrink_plan() const { return keep_.shrink_plan(); }
+    std::vector<std::uint64_t> room_plan(std::uint64_t bound, const KeepIdentity& identity,
+                                         std::span<const std::uint32_t> ids) const {
+        return keep_.room_plan(bound, identity, ids);
+    }
+    // A single-process owner can release its payloads immediately. Paired owners replay the plan on each rank.
+    bool make_room(std::uint64_t bound, const KeepIdentity& identity, std::span<const std::uint32_t> ids) {
+        if (can_stage(bound, ids.size())) return true;
+        const auto plan = room_plan(bound, identity, ids);
+        if (plan.empty()) return false;
+        for (const auto id : plan) erase(id);
+        return true;
+    }
     void set_budget(std::uint64_t b) { keep_.set_budget(b); }
     void clear() { commit(false); keep_.clear(); payload_.clear(); }
     std::uint64_t bytes() const { return keep_.bytes(); }

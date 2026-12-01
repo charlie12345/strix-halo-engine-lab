@@ -1,8 +1,13 @@
 #include "inkling2/inkling2_mini_resident_route.hpp"
+#include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/env_arms.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <numeric>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -54,12 +59,13 @@ struct PresetEnv {
 // Hermetic environment: only the Inkling switches under test, when given.
 profile::Inputs inputs(profile::Name tier, const char* value = nullptr, const char* image = nullptr,
                        const char* fold = nullptr, const char* narrow = nullptr,
-                       const char* controller = nullptr) {
+                       const char* controller = nullptr, const char* dense = nullptr) {
     profile::Inputs in;
     in.profile = tier;
-    in.env = [value, image, fold, narrow, controller](const char* key) -> const char* {
+    in.env = [value, image, fold, narrow, controller, dense](const char* key) -> const char* {
         if (std::strcmp(key, "STRIX_INK_MOE_W4A4") == 0) return value;
         if (std::strcmp(key, "STRIX_INK_COMBINE_IMAGE") == 0) return image;
+        if (std::strcmp(key, "STRIX_INK_DENSE_A4W4") == 0) return dense;
         if (std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0) return fold;
         if (std::strcmp(key, "STRIX_MOE_EXPERTS_NVFP4") == 0) return narrow;
         return std::strcmp(key, "STRIX_INK_CONTROLLER_PLANES") == 0 ? controller : nullptr;
@@ -110,9 +116,9 @@ void test_controller_planes() {
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 20U,
+    require(mini::kMiniProfile.table.size() == 28U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head and the CUDA decode split");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows and the dense A4W4 row");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -125,7 +131,17 @@ void test_row() {
     const auto& split = mini::kMiniLevers[19];
     require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
                 !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
-            "the CUDA decode split row closes the table: bit-changing, ready in FAST and TURBO only, builtin off");
+            "the CUDA decode split row: bit-changing, ready in FAST and TURBO only, builtin off");
+    const auto sp4 = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
+        return lever.name == mini::kMiniCudaSp4;
+    });
+    const bool receipted = !mini::kMiniCudaSp4Bands.empty();
+    require(sp4 != mini::kMiniLevers.end() && sp4->kind == profile::Kind::bit_changing &&
+                sp4->builtin == "0" && sp4->off == "0" && !sp4->ready[0] && !sp4->ready[2] &&
+                sp4->ready[1] == receipted && sp4->ready[3] == receipted,
+            "CUDA SP4 is off by default and requires a receipt for FAST and TURBO readiness");
+    require(std::ranges::any_of(mini::kMiniLevers, [](const auto& lever) { return lever.name == mini::kMiniRoutePrune; }),
+            "the route-prune candidate is bound to the engine");
     // The speculation row: exact, builtin auto (the default of every tier, legacy identity), off explicit.
     const auto speculation = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
         return lever.name == mini::kMiniSpeculation;
@@ -151,15 +167,60 @@ void test_row() {
     require(lever.name == mini::kMiniMoeW4a4 && lever.name == "inkling2-mini-moe-w4a4@1", "w4a4 identity");
     require(lever.env == "STRIX_INK_MOE_W4A4" && lever.off == "0" && lever.builtin == "0", "w4a4 off switch");
     require(lever.kind == profile::Kind::bit_changing, "bit-changing lever");
-    require(lever.value[0].empty() && lever.value[1] == "r2" && lever.value[3] == "iu4", "exact off, fast r2, turbo iu4");
+    require(lever.value[0].empty() && lever.value[1] == "r2" && lever.value[3].empty(),
+            "exact off, fast r2, turbo inherits r2 (iu4 failed the TURBO gate v2 bar)");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
         require(lever.ready[column] == (column == 1U || column == 3U) && !lever.provisional[column],
-                "fast r2 is ready in its promotion band; turbo iu4 is ready with its declared quality");
+                "fast r2 is ready in its promotion band; turbo reads the fast cell");
     require(profile::declared_identity(lever.identity, "r2") == strix::moe_core::grouped_w4a4::identity(
                 strix::moe_core::grouped_w4a4::Activations::nvfp4_r2),
             "the FAST cell is identified by its activation class");
     require(profile::ladder_defect(mini::kMiniProfile).empty(), "Inkling ladder rows are well formed");
     require(lever.runnable[1] && lever.runnable[3] && !lever.runnable[0], "fast/turbo columns runnable");
+}
+
+void test_prompt_fp8_resolution() {
+    using A = strix::moe_core::grouped_w4a4::Activations;
+    const auto& lever = *std::ranges::find(mini::kMiniLevers, mini::kMiniPromptFp8, &profile::Lever::name);
+    require(lever.name == mini::kMiniPromptFp8 && lever.builtin == "0" &&
+                std::ranges::none_of(lever.ready, [](bool ready) { return ready; }),
+            "FP8 prompt candidate defaults off until a gate and receipt qualify it");
+    for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto in = inputs(tier);
+        const auto incumbent = profile::resolve(mini::kMiniProfile, in);
+        in.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0 ? "0" : nullptr;
+        };
+        require(profile::resolve(mini::kMiniProfile, in).fingerprint() == incumbent.fingerprint(),
+                "explicit off preserves the incumbent profile fingerprint");
+        in.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0 ? "1" : nullptr;
+        };
+        bool refused = false;
+        try {
+            const auto candidate = profile::resolve(mini::kMiniProfile, in);
+            require(mini::admit_mini_moe_w4a4(candidate, "cuda") == A::mxfp8, "FP8 selects the grouped W8A8 trait");
+            require(candidate.qualification() == "unqualified: " + std::string(mini::kMiniPromptFp8) &&
+                        candidate.fingerprint() != incumbent.fingerprint(),
+                    "explicit FP8 selection carries an unqualified numerical identity");
+            bool hip_refused = false;
+            try {
+                static_cast<void>(mini::admit_mini_moe_w4a4(candidate, "hip"));
+            } catch (const std::invalid_argument&) {
+                hip_refused = true;
+            }
+            require(hip_refused, "HIP declines the sm120 prompt FP8 candidate");
+            in.env = [](const char* key) -> const char* {
+                if (std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0) return "1";
+                return std::strcmp(key, "STRIX_INK_MOE_W4A4") == 0 ? "r2" : nullptr;
+            };
+            require(mini::mini_moe_w4a4_class(profile::resolve(mini::kMiniProfile, in)) == A::mxfp8_r2,
+                    "FP8 preserves the r2 class on NVFP4 layers");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused == (tier == profile::Name::standard), "EXACT refuses the FP8 prompt candidate");
+    }
 }
 
 // Exact and default fast/turbo keep the BF16 tile; an explicit STRIX_INK_MOE_W4A4=1 opts in (receipt unqualified);
@@ -248,8 +309,8 @@ void test_resolution() {
     require(refused, "malformed W4A4 switch must be refused");
 }
 
-// TURBO iu4 runs only in the measured prefill regimes of its ladder rows (gfx1151, prompts of 1,143..35,170 tokens);
-// every other regime, device and tier keeps the BF16 tile; explicit switches run as set.
+// TURBO carries no iu4 cell (it failed the TURBO gate v2 bar on held-out decode, ink_gate2): every tier keeps the BF16
+// tile on gfx1151 at every prompt size; explicit switches run as set.
 void test_ladder() {
     using A = strix::moe_core::grouped_w4a4::Activations;
     mini::MiniWeightOptions options;
@@ -264,7 +325,7 @@ void test_ladder() {
     };
     for (const std::uint64_t tokens : {1143ULL, 1148ULL, 2048ULL, 4096ULL, 4306ULL, 4307ULL, 4309ULL,
                                       8192ULL, 8236ULL, 8237ULL, 32758ULL, 32760ULL, 35170ULL})
-        require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::iu4_rot, "TURBO prefill inside the rows runs iu4");
+        require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::bf16, "TURBO prefill keeps the BF16 tile (no iu4 cell)");
     for (const std::uint64_t tokens : {0ULL, 1ULL, 128ULL, 512ULL, 1024ULL, 1142ULL, 35171ULL, 59258ULL, 131072ULL})
         require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::bf16, "unmeasured prompt sizes keep the BF16 tile");
     const mini::MiniPromptExecution cuda{"sm_120|product|cu188|mem", 65536U, 8192U, "cuda"};
@@ -297,14 +358,13 @@ void test_ladder() {
     options.tier = inputs(profile::Name::turbo);
     static_cast<void>(mini::mini_prompt_moe(options, "gfx1151", 8236U, false, &receipt, known));
     const auto* entry = receipt.find(mini::kMiniMoeW4a4);
-    require(entry != nullptr && entry->status == profile::Status::set, "TURBO iu4 applies as a ready cell");
-    require(entry->ladder.find("turbo=iu4 applies x1.091") != std::string::npos, "route line names the measured row");
+    require(entry != nullptr && entry->value != "iu4", "TURBO resolves no iu4 cell");
     auto decode = inputs(profile::Name::turbo);
     decode.regime = {profile::Phase::decode, 8236U, 1, "gfx1151"};
     require(mini::mini_moe_w4a4_class(profile::resolve(mini::kMiniProfile, decode)) == A::bf16, "decode keeps the BF16 tile");
 
     options.tier = inputs(profile::Name::turbo);
-    require(mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a TURBO gfx1151 load builds iu4 images");
+    require(!mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a TURBO gfx1151 load builds no iu4 images");
     require(!mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot), "an unknown execution builds none");
     require(!mini::mini_prompt_moe_may_select(options, "sm_120", A::iu4_rot, known), "a TURBO load elsewhere builds none");
     options.tier = inputs(profile::Name::fast);
@@ -349,15 +409,15 @@ void test_ladder() {
     }
 
     // strix-serve resolves under a model preset, which admits only ready cells: the server selects what the CLI
-    // selects for the same prompt (served prompts of the receipts: 1,148 / 4,307 / 8,234 / 32,758 tokens).
+    // selects for the same prompt (BF16 tile on gfx1151 in every tier since TURBO carries no iu4 cell).
     {
         const PresetEnv preset;
         for (const std::uint64_t tokens : {1148ULL, 2048ULL, 4307ULL, 8234ULL, 32758ULL})
-            require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::iu4_rot, "served TURBO selects the CLI cell");
+            require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::bf16, "served TURBO selects the CLI cell (BF16)");
         require(prompt(profile::Name::turbo, "gfx1151", 1024U) == A::bf16, "served TURBO keeps BF16 outside the rows");
         require(prompt(profile::Name::fast, "gfx1151", 8234U) == A::bf16, "served FAST keeps the BF16 tile");
         options.tier = inputs(profile::Name::turbo);
-        require(mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a served TURBO load builds images");
+        require(!mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a served TURBO load builds no iu4 images");
     }
     require(!profile::model_preset(), "preset scope restored");
 }
@@ -433,6 +493,8 @@ struct FakeDecoder {
     int image_calls = 0, screen_builds = 0;
     bool image = false, runs = true, fold = false, folds = true, projected = false, builds = true;
     unsigned verify = 0U, verifies = 2U;  // selected verify rows level; highest level this backend admits (0: declines)
+    bool prune = false;
+    void set_route_prune(bool selected) { prune = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
     bool set_prepared_round_fold(bool selected) { fold = selected; return selected && folds; }
     void set_moe_w4a4(strix::moe_core::grouped_w4a4::Activations a) { w4a4 = a; }
@@ -441,7 +503,145 @@ struct FakeDecoder {
         return mini::mini_select_head(selected, [this] { ++screen_builds; return builds; });
     }
     unsigned set_verify_rows(unsigned selected) { verify = selected; return selected < verifies ? selected : verifies; }
+    unsigned dense = 0xFFU;
+    bool set_dense_a4w4(unsigned roles) { dense = roles; return roles != 0U && runs; }
 };
+
+// The dense A4W4 measurement is explicit and can select a subset of the projections.
+void test_dense_a4w4() {
+    require(mini::mini_dense_a4w4_roles("") == 0U && mini::mini_dense_a4w4_roles("0") == 0U, "dense off");
+    require(mini::mini_dense_a4w4_roles("all") == mini::kMiniDenseAll, "dense all");
+    require(mini::mini_dense_a4w4_roles("qo") == (mini::kMiniDenseQuery | mini::kMiniDenseOutput), "dense q + o");
+    require(mini::mini_dense_a4w4_roles("kvgr") ==
+                (mini::kMiniDenseKey | mini::kMiniDenseValue | mini::kMiniDenseGate | mini::kMiniDenseRelative),
+            "dense k v g r");
+    for (const char* bad : {"qq", "x", "1", "q,o", "ALL"}) {
+        bool refused = false;
+        try {
+            static_cast<void>(mini::mini_dense_a4w4_roles(bad));
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, "malformed dense value refused");
+    }
+    mini::MiniWeightOptions options;
+    // A known HIP execution (as the iu4 rows' test): an unknown one has no ladder row deciding.
+    const mini::MiniPromptExecution known{"gfx1151|product|cu40|mem", 65536U, 128U, "hip"};
+    const auto prompt = [&](profile::Name tier, const char* device, std::uint64_t tokens, const char* dense = nullptr) {
+        options.tier = inputs(tier, nullptr, nullptr, nullptr, nullptr, nullptr, dense);
+        FakeDecoder decoder;
+        static_cast<void>(mini::mini_prompt_select(decoder, options, device, tokens, false, known));
+        return decoder.dense;
+    };
+    for (const std::uint64_t tokens : {0ULL, 4309ULL, 8236ULL, 8237ULL, 32760ULL, 131072ULL})
+        require(prompt(profile::Name::turbo, "gfx1151", tokens) == 0U, "TURBO defaults to BF16 at every prompt size");
+    require(prompt(profile::Name::fast, "gfx1151", 8236U) == 0U, "FAST defaults to BF16");
+    require(prompt(profile::Name::standard, "gfx1151", 8236U) == 0U, "EXACT keeps BF16 projections");
+    require(prompt(profile::Name::turbo, "gfx1151", 8236U, "0") == 0U, "explicit off keeps BF16");
+    require(prompt(profile::Name::turbo, "gfx1151", 8236U, "all") == mini::kMiniDenseAll, "TURBO explicit all");
+    require(prompt(profile::Name::fast, "gfx1151", 2048U, "kq") == (mini::kMiniDenseKey | mini::kMiniDenseQuery),
+            "FAST explicit roles run as set");
+    bool exact_refused = false;
+    try {
+        static_cast<void>(prompt(profile::Name::standard, "gfx1151", 8236U, "all"));
+    } catch (const std::invalid_argument&) {
+        exact_refused = true;
+    }
+    require(exact_refused, "EXACT refuses the bit-changing measurement");
+    options.tier = inputs(profile::Name::turbo, nullptr, nullptr, nullptr, nullptr, nullptr, "qgo");
+    FakeDecoder decoder;
+    const auto resolved = mini::resolve_mini_profile(options, true);
+    require(resolved.qualification().find(mini::kMiniDenseA4w4) != std::string::npos,
+            "explicit dense roles are unqualified");
+    static_cast<void>(mini::configure_mini_decoder(decoder, resolved));
+    require(decoder.dense == (mini::kMiniDenseQuery | mini::kMiniDenseGate | mini::kMiniDenseOutput),
+            "the explicit dense value reaches the decoder");
+}
+
+void test_route_prune() {
+    namespace moe = strix::moe_core;
+    constexpr std::array<unsigned, 8> ids{26, 112, 3, 18, 91, 77, 8, 12};
+    constexpr std::array<float, 8> weights{0.03125F, 0.25F, 0.0625F, 0.125F, 0.03125F, 0.25F, 0.125F, 0.125F};
+    constexpr unsigned top_k = static_cast<unsigned>(ids.size());
+    float sum = 0.0F, kept = 0.0F;
+    require(moe::route_prune_keep(weights.data(), top_k, moe::parse_route_prune("topp0.625n"), sum, kept) == 0x2aU &&
+                sum == 1.0F && kept == 0.625F,
+            "top-p keeps the crossing slot and breaks ties by original slot");
+    require(moe::route_prune_keep(weights.data(), top_k, moe::parse_route_prune("cap6n"), sum, kept) == 0xeeU &&
+                sum == 1.0F && kept == 0.9375F,
+            "cap keeps the six largest weights");
+    require(moe::route_prune_keep(weights.data(), top_k, {}, sum, kept) == 0xffU && sum == kept,
+            "off keeps every original slot");
+    const auto resolve = [](profile::Name tier, const char* value, bool native = true) {
+        mini::MiniWeightOptions options;
+        options.tier = inputs(tier);
+        options.tier.env = [value](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_ROUTE_PRUNE") == 0 ? value : nullptr;
+        };
+        return mini::resolve_mini_profile(options, native);
+    };
+    for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        using Kind = mini::MiniAppendKind;
+        const auto incumbent = resolve(tier, nullptr);
+        const auto disabled = resolve(tier, "0");
+        require(!mini::mini_route_prune(incumbent) && !mini::mini_route_prune(disabled) &&
+                    incumbent.fingerprint() == disabled.fingerprint(),
+                "route prune is off by default and explicit off retains the identity");
+        bool selected = false;
+        try {
+            const auto candidate = resolve(tier, "1");
+            FakeDecoder decoder;
+            (void)mini::configure_mini_decoder(decoder, candidate);
+            selected = decoder.prune;
+            require(selected && candidate.fingerprint() != incumbent.fingerprint(),
+                    "an explicit route-prune candidate reaches the decoder with a distinct identity");
+        } catch (const std::invalid_argument&) {
+            require(tier != profile::Name::turbo, "TURBO admits the explicit route-prune candidate");
+        }
+        require(selected == (tier == profile::Name::turbo), "EXACT and FAST cannot enable route pruning");
+        for (const auto kind : {Kind::prefill, Kind::decode, Kind::verify}) {
+            unsigned pruned_visits = 0U;
+            for (const auto visit : mini::mini_schedule()) {
+                auto actual_ids = ids;
+                auto actual_weights = weights;
+                const auto prune = mini::mini_route_prune_for_visit(selected, kind, visit.logical_layer);
+                const bool expect_prune = selected && kind != Kind::prefill && mini::is_core(visit.physical_layer) &&
+                                          visit.pass + 1U == mini::kCorePasses;
+                require(prune.active() == expect_prune, "only decode and verify visits of the final core pass prune");
+                if (!prune.active()) {
+                    require(std::memcmp(actual_weights.data(), weights.data(), sizeof(weights)) == 0 &&
+                                std::memcmp(actual_ids.data(), ids.data(), sizeof(ids)) == 0,
+                            "unpruned visits keep IDs and weights bitwise");
+                    continue;
+                }
+                ++pruned_visits;
+                const auto cap = mini::kMiniRoutePruneKeep;
+                require(moe::route_prune_pack_cap(ids.data(), weights.data(), top_k, cap, prune,
+                                                 actual_ids.data(), actual_weights.data()),
+                        "pack the cap into disjoint arrays");
+                constexpr std::array<unsigned, 6> expected{112, 3, 18, 77, 8, 12};
+                require(cap == expected.size() && std::equal(expected.begin(), expected.end(), actual_ids.begin()),
+                        "packed IDs preserve original slot order");
+                require(std::abs(std::accumulate(actual_weights.begin(), actual_weights.begin() + cap, 0.0F) - sum) <
+                            1.0e-6F && actual_weights[0] == weights[1] * (sum / 0.9375F),
+                        "renorm restores the pre-prune weight mass");
+            }
+            require(pruned_visits == (selected && kind != Kind::prefill ? mini::MiniLayers::core_width : 0U),
+                    "visit-range coverage");
+        }
+    }
+    bool host_refused = false;
+    try { (void)resolve(profile::Name::turbo, "1", false); } catch (const std::invalid_argument&) { host_refused = true; }
+    require(host_refused, "the host model cannot advertise the device route-prune identity");
+
+    auto invalid = weights;
+    invalid.back() = std::numeric_limits<float>::infinity();
+    auto packed_ids = ids;
+    auto packed_weights = weights;
+    require(!moe::route_prune_pack_cap(ids.data(), invalid.data(), top_k, mini::kMiniRoutePruneKeep,
+                                      moe::parse_route_prune("cap6n"), packed_ids.data(), packed_weights.data()),
+            "packing fails for an invalid weight sum");
+}
 
 void test_configure() {
     mini::MiniWeightOptions options;
@@ -1046,6 +1246,7 @@ void test_served_route() {
 int main() {
     try {
         test_row();
+        test_prompt_fp8_resolution();
         test_exact_decode_launch_switches();
         test_vision_recipe_row();
         test_served_route();
@@ -1055,6 +1256,7 @@ int main() {
         test_combine_image();
         test_controller_planes();
         test_configure();
+        test_route_prune();
         test_round_fold_admission();
         test_projected_bias();
         test_verify_rows();
@@ -1062,6 +1264,7 @@ int main() {
         test_narrow_experts();
         test_screened_head_row();
         test_screened_head_decision();
+        test_dense_a4w4();
     } catch (const std::exception& error) {
         std::cerr << "inkling2-mini-moe-lever: " << error.what() << '\n';
         return 1;

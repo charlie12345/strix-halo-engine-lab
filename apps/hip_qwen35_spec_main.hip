@@ -5,6 +5,7 @@
 // Sources: copy (n-gram / prompt lookup); with --mtp F.gguf also chain + hybrid (native MTP head from a side GGUF: blk.<layers>.*,
 // bf16 through the shared dense dispatch). --chain-hidden post|pre, --chain-k N; --mtp-ref = mtp_forward vs a host reference.
 // Home: specific = app glue; drafting logic, VerifyTarget binding and the MTP chain glue are shared (strix/spec/*.hpp), engine is HipEngine.
+#include "strix/weight/prefill_allocation.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -327,6 +329,7 @@ int main(int argc, char** argv) try {
                                     "[--max-block 1..16] [--check 0|1] [--max-pos N] [--label S] "
                                     "[--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N]");
     q::HipEngineOptions opt;
+    opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? q::DecodeKv::k8v4
                     : decode_kv.kv8 ? q::DecodeKv::kv8 : decode_kv.kv4 ? q::DecodeKv::kv4 : decode_kv.fp4 ? (decode_kv.kv.precision == strix::session::kv_precision::Precision::nvfp4_rne
@@ -346,6 +349,7 @@ int main(int argc, char** argv) try {
     std::optional<q::HipDenseCosts> costs;  // measured once per process (first spec run, after its prompt)
     if (E->has_mtp()) {
         chain_glue = std::make_unique<HipMtpChain>(*E, chain_hidden == "pre", q::HipEngine::mtp_max_rows());
+        chain_glue->set_kv_catchup(strix::envcfg::flag("STRIX_QWEN35_MTP_KV_CATCHUP", true));
         chain_glue->set_device_feed(plan.device_feed);  // --chain-feed (shared spec flags)
     }
     std::printf("loaded: weights %.2f GB/pass, state %.0f MB/pass, max_positions %u\n", double(E->weight_bytes()) / 1e9,
@@ -356,7 +360,7 @@ int main(int argc, char** argv) try {
         if (chain_glue) chain_glue->reset();
         for (const auto& w : q::plan_prefill(pfl, ids.size(), E->prefill_rows(), q::HipEngine::max_rows()).windows) {
             const bool last = w.at + w.rows == ids.size();  // the plan asks logits of the last window only
-            const auto o = E->forward_commit(ids.data() + w.at, w.rows, w.want);
+            const auto o = E->forward_prefill(ids.data() + w.at, w.rows, w.want);
             if (last) E->read_top(o, 1, &anchor);
             if (feed_chain && chain_glue) chain_glue->observe_prefill(o, w.rows, ids.data() + w.at, last ? anchor : ids[w.at + w.rows]);
         }

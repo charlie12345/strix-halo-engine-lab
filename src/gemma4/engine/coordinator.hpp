@@ -140,6 +140,7 @@ public:
     [[nodiscard]] virtual std::optional<std::uint64_t> native_turn_work_bound() const { return {}; }
     // Existing device/pinned buffer payload only; not full service memory/RSS.
     [[nodiscard]] virtual std::optional<memory::Payload> native_buffer_payload() const { return {}; }
+    [[nodiscard]] virtual bool uses_packed_serve() const { return false; }
     virtual std::unique_ptr<StreamState> create_stream() = 0;
     virtual std::unique_ptr<StreamState> create_stream(std::uint32_t admitted_context) {
         (void)admitted_context;
@@ -322,7 +323,7 @@ struct Result {
     std::uint64_t prefill_batched_calls = 0, prefill_batch_streams = 0;
     // Executed, not scheduled: the most streams whose decode rows one forward_rows pass carried with this request's,
     // and this request's decode passes that ran in a step where another stream executed a prefill_rows call
-    // (receipt fields with STRIX_G4_LOGITS_DIGEST=1 only).
+    // (receipts with STRIX_SERVE_RECEIPT=1 or STRIX_G4_LOGITS_DIGEST=1).
     std::uint64_t decode_pass_streams_max = 0, decode_beside_prefill_calls = 0;
 };
 const char* status_name(Status status);

@@ -16,6 +16,7 @@
 // refuses every lossy form; a form with no receipt on an engine is explicit-only there. caps() derives the --kv
 // capability mask from the table; tests/kv_form_matrix_tests.cpp keeps it equal to each engine's own kKvCaps.
 #include "strix/attn/kv_row_forms.hpp"
+#include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <array>
@@ -85,6 +86,7 @@ struct Row {
     kvp::Precision fast_default = kvp::Precision::bf16;   // tier defaults as the engine resolves them today
     kvp::Precision turbo_default = kvp::Precision::bf16;
     std::string_view int8_form{};      // the engine's int8 form identity when not kv-int8-tok-v1
+    std::string_view fp8_form{};
     [[nodiscard]] constexpr const Cell& cell(kvp::Precision p) const { return cells[form_index(p)]; }
 };
 
@@ -133,9 +135,11 @@ inline constexpr std::array<Row, 20> kRows{{
       detail::C,
       detail::D(detail::kShadowRead, Gate::none, "nvfp4_g16_row shadow, explicit (no CUDA gate)"),
       detail::D(detail::kShadowRead, Gate::none, "E4M3-RNE shadow, explicit")}},
-    // Inkling2 mini: BF16 KV (8 x 128) on both backends.
+    // Inkling2 mini: BF16 on HIP; CUDA also has a compact E4M3/E8M0 writer and prepared attention reader.
     {Engine::inkling, Backend::hip, "inkling2-hip", kvp::Precision::bf16, {}, 0U, detail::heads(8, 128), false, detail::all_contract},
-    {Engine::inkling, Backend::cuda, "inkling2-cuda", kvp::Precision::bf16, {}, 0U, detail::heads(8, 128), false, detail::all_contract},
+    {Engine::inkling, Backend::cuda, "inkling2-cuda", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
+     detail::heads(8, 128), false, detail::all_contract, kvp::Precision::bf16, kvp::Precision::bf16, {},
+     attn::kv_grouped_rows::Fp8::identity},
     // MiniMax M3.1: MSA BF16 K/V (4 x 128) + BF16 index keys (index keys keep their form: top-k selection input).
     {Engine::minimax, Backend::hip, "minimax-pair", kvp::Precision::bf16, {}, 0U, detail::heads(4, 128), true, detail::all_contract},
     {Engine::minimax, Backend::cuda, "minimax-pair", kvp::Precision::bf16, {}, 0U, detail::heads(4, 128), false, detail::all_contract},
@@ -183,7 +187,7 @@ inline constexpr std::array<Row, 20> kRows{{
     return mask;
 }
 [[nodiscard]] constexpr kvp::Caps caps(const Row& r, std::string_view unavailable = {}) {
-    return kvp::Caps{r.caps_engine, r.native, device_mask(r), r.native_form, {}, unavailable, r.int8_form};
+    return kvp::Caps{r.caps_engine, r.native, device_mask(r), r.native_form, r.fp8_form, unavailable, r.int8_form};
 }
 
 // Why a --kv form is refused on this engine (empty when the form has a device path).
@@ -202,7 +206,9 @@ inline constexpr std::array<Row, 20> kRows{{
         const std::string why = refusal_note(r, *request.value);
         (void)kvp::resolve(tier, request, caps(r, why));  // throws the shared refusal with the table note
     }
-    kvp::Resolution res = kvp::resolve(tier, request, caps(r), kvp::TierDefault::resolved_by_levers);
+    const bool lacks_fp8_default = r.turbo_default == r.native && !caps(r).supports(kvp::Precision::fp8);
+    kvp::Resolution res = kvp::resolve(tier, request, caps(r), lacks_fp8_default
+        ? kvp::TierDefault::fp8_if_supported : kvp::TierDefault::resolved_by_levers);
     if (!request.value && !request.native && tier != profile::Name::standard) {
         const kvp::Precision want = tier == profile::Name::fast ? r.fast_default : tier == profile::Name::turbo ? r.turbo_default : r.native;
         if (want != r.native && caps(r).supports(want)) {
@@ -218,16 +224,7 @@ inline constexpr std::array<Row, 20> kRows{{
 // resolves through the table and prints the "strix-kv:" receipt. Throws kvp::RequestError on a refused form.
 inline kvp::Resolution bind_main(int& argc, char** argv, Engine e, Backend b) {
     const kvp::Request request = kvp::extract(argc, argv);
-    profile::Name tier = profile::Name::standard;
-    for (int i = 1; i + 1 < argc; ++i) {
-        const std::string_view a(argv[i]);
-        if (a == "--") break;
-        if (a == "--profile") {
-            const std::string_view v(argv[i + 1]);
-            tier = v == "exact" ? profile::Name::standard : profile::parse(v);
-        }
-    }
-    const kvp::Resolution res = resolve(e, b, tier, request);
+    const kvp::Resolution res = resolve(e, b, kvp::scan_tier(argc, argv), request);
     kvp::emit_receipt(res);
     return res;
 }

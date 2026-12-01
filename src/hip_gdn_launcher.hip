@@ -28,6 +28,7 @@ static_assert(strix::gdn_window_cohort_max_segments >= strix::kCohortWideMaxSess
               "GDN cohort segment capacity below the shared wide cohort session cap");
 #include "strix/recurrent_state_policy.hpp"
 #include "attn_core/recurrent_state.hpp"
+#include "attn_core/recurrent_round.hpp"
 #include "ops/recur/gated_delta_prologue.hpp"
 #include "ops/recur/gated_delta_rows.hpp"
 #include "ops/recur/gated_delta_step.hpp"
@@ -1175,6 +1176,9 @@ void recurrent_rows_kernel(
     const ops::recur::ScalarGate policy{};  // F9 gated_delta rows form, scalar gate (src/ops/recur)
 #include "ops/recur/gated_delta_rows_body.inc"
 }
+using GdnRecordCheckpoints = attn_core::CheckpointRows<ops::recur::ScalarGate>;
+using GdnReplayState = attn_core::StateOnlyRows<ops::recur::ScalarGate>;
+
 #ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
 template <unsigned Rows> struct GdnRecurrentWindowPointers {
     const float* qkv[Rows];
@@ -4569,13 +4573,13 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in.input[r] = reinterpret_cast<const void*>(row.input.address);
             in.output[0][r] = row.workspace.qkv; in.output[1][r] = row.workspace.z;
         }
-        q8_rows::launch_prefill(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill);
+        q8_rows::launch_prefill(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_in);
         check_hip(hipGetLastError(), "GDN prefill Q8 input projection launch");
     };
     // Dense A8 with 256-row output launches over whole 256-row steps: the gated RMSNorm quantizes the out
     // projection's input (no quantizer launch). STRIX_GDN_FUSED_A8=0 keeps the quantizer launches.
     static const bool fused_env = strix::envcfg::flag("STRIX_GDN_FUSED_A8", true);
-    const q8_rows::DenseA8Slot fused_slot = fused_env && !config.dense_f16_prefill && !config.dense_g64_prefill && dense_wide >= q8_rows::kDenseA8WideRows && count % q8_rows::kDenseA8WideRows == 0U &&
+    const q8_rows::DenseA8Slot fused_slot = fused_env && !config.dense_f16_prefill && !config.dense_g64_prefill && !config.prefill_g64_out && dense_wide >= q8_rows::kDenseA8WideRows && count % q8_rows::kDenseA8WideRows == 0U &&
             count <= kGdnFusedA8Rows && q8_rows::dense_a8_width(first.value_width) && first.tensors.out.manifest->ggml_type == 8U &&
             reinterpret_cast<std::uintptr_t>(first.tensors.out.runtime->address) % 4U == 0U ? gdn_fused_a8_scratch() : q8_rows::DenseA8Slot{};
     const q8_rows::DenseA8Slot* fused_a8 = nullptr;
@@ -4619,7 +4623,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 return;
             }
         }
-        q8_rows::launch_prefill(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill);
+        q8_rows::launch_prefill(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_out);
         check_hip(hipGetLastError(), "GDN prefill Q8 output projection launch");
     };
     static const std::uint32_t dense_rows_env = [] {
@@ -4637,6 +4641,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         return true;
     };
     const auto strided_in = [&]<std::uint32_t W>(std::size_t t) {
+        if (config.prefill_g64_in) return false;
         GdnInputStridedRowsSite<W> in{};
         std::uint64_t si = 0, sq = 0, sz = 0;
         if (!uniform(t, W, [](const auto& row) { return reinterpret_cast<const void*>(row.input.address); }, si) ||
@@ -4672,7 +4677,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     const bool fast16 = rows && !check && !qpf2k_check && gdn_fp16_chunk_enabled(first, strided);
     const std::uint16_t* x16 = nullptr;
     const auto tiled_in = [&]() {
-        if (!tiled_rows || !q8_rows::tiled::site_enabled(1U) || count < q8_rows::tiled::min_rows(1U)) return false;
+        if (!tiled_rows || config.prefill_g64_in || !q8_rows::tiled::site_enabled(1U) || count < q8_rows::tiled::min_rows(1U)) return false;
         std::uint64_t si = 0, sq = 0, sz = 0;
         if (!uniform(0U, count, [](const auto& row) { return reinterpret_cast<const void*>(row.input.address); }, si) ||
             !uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.qkv); }, sq) ||
@@ -4713,7 +4718,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             const int n = v ? std::atoi(v) : 2048;
             return n >= 0 ? static_cast<std::uint32_t>(n) : 2048U;
         }();
-        if (!tiled_rows || !q8_rows::tiled::site_enabled(2U) || count < minimum ||
+        if (!tiled_rows || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) || count < minimum ||
             first.value_width != 6144U || first.head_dim != 128U) return false;
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
         if (hipStreamIsCapturing(stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone) return false;
@@ -4749,7 +4754,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             });
             return true;
         }
-        if (!tiled_rows || !q8_rows::tiled::site_enabled(2U)) return false;
+        if (!tiled_rows || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U)) return false;
         std::uint64_t si = 0, so = 0;
         if (!uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.core); }, si) ||
             !uniform(0U, count, [](const auto& row) { return reinterpret_cast<const void*>(row.output.address); }, so))
@@ -6724,9 +6729,11 @@ void hip_gdn_decode_fuse_fixture(const HipGdnDecodeFuseFixture& v, bool fuse,
 // Window forms of the per-row R1 helpers (the same bodies, the same per-row operation order: bitwise the per-row
 // launches). conv: one thread per channel walks the rows in order (its conv history is that channel's own state);
 // transform / normalize: grid.y = row. STRIX_GDN_DIMS_ROW_LAUNCH=1 keeps the old per-row launches.
-constexpr auto conv_update_rows_kernel = &core::causal_conv::ring_update_rows_kernel<GdnBf16, GdnSmallLoad>;
-template <unsigned Taps>
-constexpr auto conv_update_rows_ring_kernel = &core::causal_conv::ring_update_rows_registers_kernel<GdnBf16, GdnSmallLoad, Taps>;
+template <bool Stage>
+constexpr auto conv_update_rows_kernel = &core::causal_conv::ring_update_rows_kernel<GdnBf16, GdnSmallLoad, Stage>;
+template <unsigned Taps, bool Stage>
+constexpr auto conv_update_rows_ring_kernel =
+    &core::causal_conv::ring_update_rows_registers_kernel<GdnBf16, GdnSmallLoad, Taps, 8U, Stage>;
 constexpr auto transform_beta_gate_rows_kernel = &ops::recur::gated_delta_gate_rows_kernel<GdnGate, GdnBf16, GdnSmallLoad>;
 __global__ void normalize_qk_rows_kernel(float* qkv, std::uint32_t key_heads, std::uint32_t head_dim, float epsilon,
                                          std::uint64_t channels) {
@@ -6757,19 +6764,31 @@ static bool gdn_dims_row_launch() {
 void hip_gdn_decode_step_dims(const HipGdnDimsStep& v, void* stream_ptr) {
     const auto stream = static_cast<hipStream_t>(stream_ptr);
     constexpr unsigned d = kRecurrentThreads;
-    if (v.head_dim != d || v.value_heads % v.key_heads != 0U || v.kernel == 0U)
-        throw std::invalid_argument("hip_gdn_decode_step_dims: head_dim must be 128 and value_heads a multiple of key_heads");
+    if (v.head_dim != d || v.key_heads == 0 || v.value_heads == 0 || v.value_heads % v.key_heads != 0U ||
+        v.kernel == 0U || (v.conv_out && v.conv_out == v.conv_state) || (v.conv_tape && !v.conv_out) ||
+        (v.checkpoints && (!v.matrix_out || v.matrix_out == v.matrix ||
+                           v.checkpoint_stride < std::size_t{v.value_heads} * d * d)))
+        throw std::invalid_argument("invalid HIP GDN decode geometry or staged buffers");
     const auto kind = small_weight_kind(v.small_type);
     const unsigned channels = (2U * v.key_heads + v.value_heads) * d;
     // Rows run one after the other (R1 per row): row r is bit-identical alone or in any window. The conv / transform / norm
     // steps are per row (the conv history is sequential); the recurrence of all rows is ONE launch (state in registers).
     const bool window = v.rows > 1U && !gdn_dims_row_launch();
-    if (window && v.kernel == kGdnWindowKernel && gdn_dims_conv_ring())
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_update_rows_ring_kernel<kGdnWindowKernel>), dim3((channels + kProjectionThreads - 1U) / kProjectionThreads),
-            dim3(kProjectionThreads), 0, stream, v.qkv, v.conv_state, v.conv, kind, channels, v.rows);
-    else if (window)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, conv_update_rows_kernel, dim3((channels + kProjectionThreads - 1U) / kProjectionThreads),
-            dim3(kProjectionThreads), 0, stream, v.qkv, v.conv_state, v.conv, kind, channels, v.kernel, v.rows);
+    const bool staged_conv = v.conv_out != nullptr;
+    if (window || staged_conv) {
+        const dim3 grid((channels + kProjectionThreads - 1U) / kProjectionThreads);
+        if (window && v.kernel == kGdnWindowKernel && gdn_dims_conv_ring()) {
+            const auto kernel = staged_conv ? conv_update_rows_ring_kernel<kGdnWindowKernel, true>
+                                            : conv_update_rows_ring_kernel<kGdnWindowKernel, false>;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(kProjectionThreads), 0, stream,
+                v.qkv, staged_conv ? v.conv_out : v.conv_state, v.conv, kind, channels, v.rows, v.conv_state, v.conv_tape);
+        } else {
+            const auto kernel = staged_conv ? conv_update_rows_kernel<true> : conv_update_rows_kernel<false>;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(kProjectionThreads), 0, stream,
+                v.qkv, staged_conv ? v.conv_out : v.conv_state, v.conv, kind, channels, v.kernel, v.rows,
+                v.conv_state, v.conv_tape);
+        }
+    }
     if (window) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, transform_beta_gate_rows_kernel, dim3((v.value_heads + kProjectionThreads - 1U) / kProjectionThreads, v.rows),
             dim3(kProjectionThreads), 0, stream, v.beta, v.gate, v.dt, kind, v.a, kind, v.value_heads);
@@ -6780,9 +6799,10 @@ void hip_gdn_decode_step_dims(const HipGdnDimsStep& v, void* stream_ptr) {
         float* qkv = v.qkv + std::size_t(r) * channels;
         float* beta = v.beta + std::size_t(r) * v.value_heads;
         float* gate = v.gate + std::size_t(r) * v.value_heads;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, conv_update_kernel, dim3((channels + kProjectionThreads - 1U) / kProjectionThreads),
-            dim3(kProjectionThreads), 0, stream, qkv, v.conv_state, v.conv, kind, channels, v.kernel,
-            static_cast<std::uint32_t*>(nullptr));
+        if (!staged_conv)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, conv_update_kernel, dim3((channels + kProjectionThreads - 1U) / kProjectionThreads),
+                dim3(kProjectionThreads), 0, stream, qkv, v.conv_state, v.conv, kind, channels, v.kernel,
+                static_cast<std::uint32_t*>(nullptr));
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, transform_beta_gate_kernel, dim3((v.value_heads + kProjectionThreads - 1U) / kProjectionThreads),
             dim3(kProjectionThreads), 0, stream, beta, gate, v.dt, kind, v.a, kind, v.value_heads);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, normalize_qk_kernel, dim3(v.key_heads * 2U), dim3(d), 0, stream,
@@ -6805,11 +6825,20 @@ void hip_gdn_decode_step_dims(const HipGdnDimsStep& v, void* stream_ptr) {
                                QCols::Chunk, QCols::Opt>),
             dim3(v.value_heads * (d / qpf2k_gdn::ColsShape<QCols::G, QCols::C, QCols::W>::columns)), dim3(QCols::W * 32U), 0, stream,
             all, part.bulk, v.matrix, v.key_heads, static_cast<const unsigned*>(nullptr));   // Nan 3 (pinned): the flag is not read
-    if (const auto tail = gdn_recurrence::advance(all, part.bulk); part.bulk < v.rows)
+    if (v.checkpoints) {
+        const auto record = gdn_rows_lds_lane_major()
+            ? ops::recur::gated_delta_rows_kernel<gdn_recurrent_lds::Form::lane_major, GdnRecordCheckpoints>
+            : ops::recur::gated_delta_rows_kernel<gdn_recurrent_lds::Form::column_major, GdnRecordCheckpoints>;
+        const GdnRecordCheckpoints policy{{}, v.checkpoints, v.checkpoint_stride};
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, record, dim3(v.value_heads * (d / kValueTile)), dim3(d), 0, stream,
+            v.qkv, v.beta, v.gate, v.matrix, v.matrix_out, v.core, v.key_heads, v.value_heads, d, v.rows,
+            all.qkv_stride, all.core_stride, policy);
+    } else if (const auto tail = gdn_recurrence::advance(all, part.bulk); part.bulk < v.rows) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_kernel, dim3(v.value_heads * (d / kValueTile)), dim3(d), 0, stream,
             tail.qkv, tail.beta, tail.gate, v.matrix, v.matrix_out ? v.matrix_out : v.matrix, tail.core,
             v.key_heads, v.value_heads, d, v.rows - part.bulk,
             static_cast<std::uint64_t>(channels), static_cast<std::uint64_t>(v.value_heads) * d);
+    }
     if (window && v.norm_kind == HipGdnGatedNorm::swish)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_rms_norm_swish_kernel, dim3(v.value_heads, v.rows), dim3(d), 0, stream,
             v.core, v.z, v.norm, kind, v.value_heads, d, v.rms_epsilon);
@@ -6832,6 +6861,8 @@ void hip_gdn_decode_step_slots(const HipGdnDimsStep& v, const HipGdnSlotGroups& 
     if (v.head_dim != d || v.key_heads == 0U || v.value_heads == 0U ||
         v.value_heads % v.key_heads != 0U || v.kernel == 0U)
         throw std::invalid_argument("hip_gdn_decode_step_slots: head_dim must be 128 and value_heads a multiple of key_heads");
+    if (v.conv_out || v.conv_tape || v.checkpoints)
+        throw std::invalid_argument("hip_gdn_decode_step_slots: staged convolution and checkpoint views require one lane");
     if (groups.count == 0U || groups.count > kHipGdnSlotGroups)
         throw std::invalid_argument("hip_gdn_decode_step_slots: 1..16 groups");
     std::uint32_t next = 0;
@@ -6870,6 +6901,32 @@ void hip_gdn_decode_step_slots(const HipGdnDimsStep& v, const HipGdnSlotGroups& 
             v.core + std::size_t(r) * v.value_heads * d, v.z + std::size_t(r) * v.value_heads * d, v.norm, kind, v.value_heads, d,
             v.rms_epsilon, static_cast<std::uint32_t*>(nullptr));
     check_hip(hipGetLastError(), "HIP GDN slots decode step launch");
+}
+
+void hip_gdn_commit_partial_dims(const HipGdnPartialCommit& v, void* stream_ptr) {
+    constexpr auto d = kRecurrentThreads;
+    if (v.layers == 0U) return;
+    const auto channels = (std::uint64_t{v.key_heads} * 2U + v.value_heads) * d;
+    const auto matrix_elements = std::uint64_t{v.value_heads} * d * d;
+    if (v.head_dim != d || v.key_heads == 0U || v.value_heads == 0U || v.value_heads % v.key_heads != 0U ||
+        !v.keep || !v.taps || !v.conv || !v.samples || !v.conv_out || v.conv == v.conv_out || !v.matrix_out ||
+        v.matrix_layer_stride < matrix_elements || v.conv_layer_stride < channels * v.taps ||
+        v.sample_layer_stride < channels * v.keep)
+        throw std::invalid_argument("invalid HIP GDN partial commit geometry");
+    const bool tape = v.checkpoint != nullptr;
+    if (tape ? v.checkpoint_layer_stride < v.matrix_layer_stride :
+        (!v.qkv || !v.beta || !v.gate || !v.matrix || v.matrix == v.matrix_out ||
+         v.qkv_layer_stride < channels * v.keep || v.scalar_layer_stride < std::uint64_t{v.value_heads} * v.keep))
+        throw std::invalid_argument("invalid HIP GDN partial commit source");
+    const auto recur_blocks = tape ? static_cast<std::uint32_t>((matrix_elements + 4U * d - 1U) / (4U * d))
+                                  : v.value_heads * (d / kValueTile);
+    const auto conv_blocks = static_cast<std::uint32_t>((channels + d - 1U) / d);
+    const auto kernel = tape ? ops::recur::gated_delta_commit_partial_kernel<gdn_recurrent_lds::Form::column_major, true, HipGdnPartialCommit, GdnReplayState>
+        : gdn_rows_lds_lane_major() ? ops::recur::gated_delta_commit_partial_kernel<gdn_recurrent_lds::Form::lane_major, false, HipGdnPartialCommit, GdnReplayState>
+                                    : ops::recur::gated_delta_commit_partial_kernel<gdn_recurrent_lds::Form::column_major, false, HipGdnPartialCommit, GdnReplayState>;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(recur_blocks + conv_blocks, v.layers), dim3(d), 0,
+        static_cast<hipStream_t>(stream_ptr), v, recur_blocks);
+    check_hip(hipGetLastError(), "HIP GDN partial commit launch");
 }
 
 }  // namespace strix

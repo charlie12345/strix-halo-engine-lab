@@ -28,8 +28,72 @@ float bf(float x) {
     u = (u + 0x7fffU + ((u >> 16U) & 1U)) & 0xffff0000U;
     return std::bit_cast<float>(u);
 }
+template <unsigned Rows, class Key>
+void pooled_decode_tile() {
+    constexpr unsigned blocks = 8195U, dim = 128U, heads = 4U, stride = blocks + 8U, reps = 8U;
+    constexpr unsigned waves = (Rows / (Rows < 4U ? Rows : 4U)) * ((blocks + 31U) / 32U);
+    constexpr float poison = std::bit_cast<float>(0x7fc12345U);
+    std::vector<Key> hk(std::size_t{blocks} * dim);
+    std::vector<float> hq(Rows * dim * heads);
+    for (unsigned i = 0; i < hk.size(); ++i) {
+        const float x = bf(static_cast<float>(static_cast<int>((i * 77623U) % 1021U) - 512) / 1024.0F);
+        if constexpr (std::is_same_v<Key, float>) hk[i] = x;
+        else hk[i] = static_cast<std::uint16_t>(std::bit_cast<unsigned>(x) >> 16U);
+    }
+    for (unsigned i = 0; i < hq.size(); ++i)
+        hq[i] = static_cast<float>(static_cast<int>((i * 24419U) % 521U) - 260) / 1024.0F;
+    Device<Key> keys(hk.size()); keys.put(hk);
+    Device<float> query(hq.size()); query.put(hq);
+    Device<float> scores(std::size_t{Rows} * stride), maxima((blocks + 3U) / 4U + 4U);
+    QsaRowsScoreViews<Rows> views{};
+    for (unsigned row = 0; row < Rows; ++row) {
+        views.index_query[row] = query.p + row * dim * heads;
+        views.block_scores[row] = scores.p + row * stride;
+        // Empty rows, a partial final group, and an entirely empty last CTA on verify.
+        views.blocks[row] = Rows == 1U ? blocks : row == 0U ? 0U : blocks - 32U - (Rows - 1U - row) * 7U;
+    }
+    const auto clear = [&] {
+        scores.put(std::vector<float>(scores.n, poison));
+        maxima.put(std::vector<float>(maxima.n, poison));
+    };
+    const auto launch = [&](bool tiled) {
+        if (tiled) {
+            require(launch_qsa_decode_score_tile(views, keys.p, blocks, dim, nullptr, Rows == 1U ? maxima.p : nullptr),
+                    "pooled decode tile exceeds a kernel budget");
+        } else if constexpr (Rows == 1U) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_decode_maxima_kernel<Key>),
+                dim3((waves + 7U) / 8U), dim3(256), 0, nullptr, views, keys.p, blocks, dim, maxima.p);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, 4U, Key>),
+                dim3((waves + 7U) / 8U), dim3(256), 0, nullptr, views, keys.p, blocks, dim);
+        }
+        check(hipGetLastError());
+    };
+    clear(); launch(false);
+    const auto expected = scores.get(), expected_maxima = maxima.get();
+    clear(); launch(true);
+    const auto actual = scores.get(), actual_maxima = maxima.get();
+    require(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0 &&
+            std::memcmp(expected_maxima.data(), actual_maxima.data(), expected_maxima.size() * sizeof(float)) == 0,
+            "pooled decode score/maxima canary or value bytes");
+    hipEvent_t start{}, end{};
+    check(hipEventCreate(&start)); check(hipEventCreate(&end));
+    const auto time = [&](bool tiled) {
+        check(hipEventRecord(start, nullptr));
+        for (unsigned i = 0; i < reps; ++i) launch(tiled);
+        check(hipEventRecord(end, nullptr)); check(hipEventSynchronize(end));
+        float ms = 0.0F;
+        check(hipEventElapsedTime(&ms, start, end));
+        return static_cast<double>(ms) * 1000.0 / reps;
+    };
+    const auto a0 = time(false), b0 = time(true), b1 = time(true), a1 = time(false);
+    check(hipEventDestroy(start)); check(hipEventDestroy(end));
+    std::printf("PASS pooled decode Rows=%u packed=%u blocks=%u base_us=%.3f,%.3f candidate_us=%.3f,%.3f\n",
+        Rows, unsigned{std::is_same_v<Key, std::uint16_t>}, blocks, a0, a1, b0, b1);
+}
+
 template <unsigned Rows, bool Batch>
-void run(unsigned blocks, unsigned topk, bool packed, unsigned edge, bool preserve) {
+void run(unsigned blocks, unsigned topk, bool packed, unsigned edge, bool preserve, bool double_buffer = false) {
     constexpr unsigned groups = Batch ? 2U : 1U, rows = groups * Rows, dim = 128U, heads = 4U;
     constexpr unsigned guard = 8U, poison = 0x4e123456U;
     const unsigned stride = blocks + guard, ms = (blocks + 3U) / 4U + guard, ss = topk * 4U + 3U + guard;
@@ -110,6 +174,54 @@ void run(unsigned blocks, unsigned topk, bool packed, unsigned edge, bool preser
     }
     check(hipGetLastError()); check(hipDeviceSynchronize());
     const auto exact = scores[0].get(), approximate = scores[1].get(), hm = maxima[1].get();
+    if (double_buffer) {
+        namespace idx = attn_core::idx;
+        using P = qsa_flash::BandScorePolicy<Rows, Batch>;
+        require(idx::wmma_use_double_buffer(true, blocks), "double buffer context bound");
+        const auto split = idx::wmma_split((blocks + idx::kKeys - 1U) / idx::kKeys);
+        const auto launches = [&](bool candidate) {
+            for (unsigned g = 0; g < groups; ++g) {
+                const typename P::Args a{Batch ? QsaRowsScoreViews<Rows>{} : hg[1][g].views, operand, blocks, dim,
+                    Batch ? 0U : ms, Batch ? nullptr : maxima[1].p, Batch ? desc[1].p + g : nullptr, packed};
+                const auto row_groups = (Rows + 31U) / 32U;
+                if (candidate) idx::launch<P, true>(a, split, row_groups, nullptr);
+                else idx::launch<P>(a, split, row_groups, nullptr);
+            }
+            check(hipGetLastError());
+        };
+        scores[1].put(std::vector<float>(scores[1].n, std::bit_cast<float>(poison)));
+        maxima[1].put(std::vector<float>(maxima[1].n, std::bit_cast<float>(poison)));
+        launches(false);
+        const auto serial = scores[1].get(), serial_maxima = maxima[1].get();
+        require(std::memcmp(serial.data(), approximate.data(), serial.size() * sizeof(float)) == 0 &&
+                std::memcmp(serial_maxima.data(), hm.data(), serial_maxima.size() * sizeof(float)) == 0,
+                "double buffer materialized score/maxima bytes differ");
+        // The fixture also drives the candidate explicitly. A declined kernel
+        // is a qualification failure, even if the product route fell back.
+        require(core::hip_tile_resources<idx::score_buffered_kernel<P>>("qsa-index-double-buffer-fixture", idx::kTileBytes),
+                "double buffer exceeds a kernel budget");
+        hipEvent_t begin{}, end{};
+        check(hipEventCreate(&begin)); check(hipEventCreate(&end));
+        const auto time = [&](bool candidate) {
+            check(hipEventRecord(begin, nullptr));
+            for (unsigned i = 0; i < 5U; ++i) launches(candidate);
+            check(hipEventRecord(end, nullptr)); check(hipEventSynchronize(end));
+            float ms_elapsed = 0.0F;
+            check(hipEventElapsedTime(&ms_elapsed, begin, end));
+            return static_cast<double>(ms_elapsed) * 200.0;
+        };
+        const auto a0 = time(false), b0 = time(true), b1 = time(true), a1 = time(false);
+        check(hipEventDestroy(begin)); check(hipEventDestroy(end));
+        scores[1].put(std::vector<float>(scores[1].n, std::bit_cast<float>(poison)));
+        maxima[1].put(std::vector<float>(maxima[1].n, std::bit_cast<float>(poison)));
+        launches(true);
+        const auto timed_scores = scores[1].get(), timed_maxima = maxima[1].get();
+        require(std::memcmp(timed_scores.data(), serial.data(), serial.size() * sizeof(float)) == 0 &&
+                std::memcmp(timed_maxima.data(), serial_maxima.data(), serial_maxima.size() * sizeof(float)) == 0,
+                "double buffer repeat changed score/maxima bytes");
+        std::printf("PASS double buffer Rows=%u blocks=%u packed=%u base_us=%.3f,%.3f candidate_us=%.3f,%.3f\n",
+            Rows, blocks, unsigned{packed}, a0, a1, b0, b1);
+    }
     const float kn = bound.get()[0];
     for (unsigned row = 0; row < rows; ++row) {
         float error = 0.0F;
@@ -174,10 +286,23 @@ void run(unsigned blocks, unsigned topk, bool packed, unsigned edge, bool preser
         Rows, unsigned{Batch}, blocks, topk, unsigned{packed}, edge, unsigned{preserve});
 }
 } // namespace
-int main() try {
+int main(int argc, char** argv) try {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || !count) return 77;
+    if (argc == 2 && std::string_view(argv[1]) == "--decode") {
+        require(qsa_decode_score_tile_enabled(), "enable STRIX_QSA_DECODE_SCORE_TILE for qualification");
+        pooled_decode_tile<1U, std::uint16_t>();
+        pooled_decode_tile<8U, std::uint16_t>();
+        pooled_decode_tile<8U, float>();
+        return 0;
+    }
     if (!qsa_flash::index_band()) return 77;
+    if (argc == 2 && std::string_view(argv[1]) == "--long") {
+        run<16U, false>(32768U, 384U, false, 0U, true, true);
+        run<64U, true>(32771U, 512U, true, 0U, false, true);
+        return 0;
+    }
+    require(argc == 1, "usage: index band fixture [--long|--decode]");
     for (bool packed : {false, true}) for (bool preserve : {false, true}) {
         run<16U, false>(4099U, 384U, packed, 0U, preserve);
         run<32U, false>(4099U, 512U, packed, 0U, preserve);

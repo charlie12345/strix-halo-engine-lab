@@ -6,6 +6,7 @@
 #include "inkling2_mini_dspark_taps.hpp"
 #include "inkling2_mini_messages.hpp"
 #include "inkling2_mini_state.hpp"
+#include "strix/lowprec/contract.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,8 @@ using MiniResidentAppendGroup = MiniResidentSessionState::AppendGroup;
 struct MiniResidentAttentionGroup {
     MiniResidentChunk chunk;
     MiniResidentVisitState state;
+    // For a staged paged visit, state.kv holds the slab plane bases.
+    const lowprec::KvQRowSelection* kv_pages = nullptr;
 };
 
 enum class MiniConvolutionStream : unsigned { key, value, attention, moe };

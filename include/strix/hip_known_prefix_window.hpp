@@ -26,6 +26,7 @@ struct HipKnownPrefixCohortMember {
     SerialSessionContext* session = nullptr;
     std::span<const std::uint32_t> tokens;
     std::shared_ptr<HipMtpTargetWindowCapture> capture;
+    std::uint32_t active_rows = 0;  // nonzero limits this window's contributions to the round-wide expert union
 };
 struct HipKnownPrefixUnionObservation {
     std::uint64_t first_position = 0;
@@ -153,6 +154,8 @@ public:
     // Prefix acceptance (deferred GDN / PLE rows windows). The window executed all rows but only
     // [0, n_keep) are committed; the caller rewinds its session frontier to match.
     [[nodiscard]] bool defers_state() const noexcept;
+    // The forward leaves all recurrent state recoverable at the old frontier.
+    [[nodiscard]] bool supports_empty_slot_commit() const noexcept;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     [[nodiscard]] std::string arithmetic_witness() const;
     void commit_prefix(std::uint32_t n_keep);

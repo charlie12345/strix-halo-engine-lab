@@ -38,6 +38,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -283,6 +284,22 @@ public:
         return s + "}";
     }
 
+    // Offline replay for diagnostics. The visitor sees the same row-major
+    // ID payload written by the tap. The span is valid only during the visit.
+    template <class Visitor>
+    static void for_each_record_ids(const std::string& path, Visitor&& visitor) {
+        std::vector<std::uint32_t> ids;
+        scan_records(path, [&](std::ifstream& stream, const RouteRecordHeader& h, std::uint64_t count) {
+            if (count > ids.max_size() ||
+                count > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) / sizeof(std::uint32_t))
+                throw std::runtime_error("route tap: record too large in " + path);
+            ids.resize(static_cast<std::size_t>(count));
+            stream.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(count * sizeof(std::uint32_t)));
+            if (!stream) throw std::runtime_error("route tap: truncated record IDs in " + path);
+            visitor(h, std::span<const std::uint32_t>(ids));
+        });
+    }
+
     // The process tap (environment switches, read once). Prints its receipt on stderr at exit when active.
     static RouteTap& instance();
 
@@ -319,12 +336,7 @@ private:
         if (!config_.in_path.empty()) {
             in_.open(config_.in_path, std::ios::binary);
             if (!in_) throw std::runtime_error("route tap: cannot open " + config_.in_path);
-            char magic[8] = {};
-            std::uint32_t head[2] = {};
-            in_.read(magic, 8);
-            in_.read(reinterpret_cast<char*>(head), sizeof(head));
-            if (!in_ || std::memcmp(magic, kRouteFileMagic, 8) != 0 || head[0] != kRouteFileVersion)
-                throw std::runtime_error("route tap: " + config_.in_path + " is not a strix-route-file/v1");
+            read_file_header(in_, config_.in_path);
             in_total_ = count_records(config_.in_path);
         }
     }
@@ -357,32 +369,49 @@ private:
         return q + "\"";
     }
 
-    static std::uint64_t count_records(const std::string& path) {
-        // seekg() may succeed beyond EOF: use the actual file length to reject truncated bodies and partial headers
-        // before a replay starts. Otherwise the receipt can claim a route file is complete when it is corrupt.
+    static void read_file_header(std::ifstream& stream, const std::string& path) {
+        char magic[8] = {};
+        std::uint32_t head[2] = {};
+        stream.read(magic, 8);
+        stream.read(reinterpret_cast<char*>(head), sizeof(head));
+        if (!stream || std::memcmp(magic, kRouteFileMagic, 8) != 0 || head[0] != kRouteFileVersion)
+            throw std::runtime_error("route tap: " + path + " is not a strix-route-file/v1");
+    }
+
+    template <class Visitor>
+    static std::uint64_t scan_records(const std::string& path, Visitor&& visitor) {
+        // seekg() may succeed beyond EOF. Validate each record against the
+        // actual file length before using its shape or counting it.
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) throw std::runtime_error("route tap: cannot inspect " + path);
         const auto end = f.tellg();
-        if (end < static_cast<std::streamoff>(16)) throw std::runtime_error("route tap: short header in " + path);
-        f.seekg(16, std::ios::beg);
+        f.seekg(0, std::ios::beg);
+        read_file_header(f, path);
         std::uint64_t n = 0;
-        RouteRecordHeader h{};
         while (f.tellg() < end) {
             const auto left = end - f.tellg();
-            if (left < static_cast<std::streamoff>(sizeof(h)))
+            if (left < static_cast<std::streamoff>(sizeof(RouteRecordHeader)))
                 throw std::runtime_error("route tap: partial record header in " + path);
+            RouteRecordHeader h{};
             f.read(reinterpret_cast<char*>(&h), sizeof(h));
             if (!f || h.rows == 0 || h.top_k == 0 || h.top_k > kRouteMaxTopK || h.flags != 0)
                 throw std::runtime_error("route tap: corrupt record in " + path);
-            const auto body = std::uint64_t{h.rows} * h.top_k * 8U;
-            const auto remaining = end - f.tellg();
+            const auto count = std::uint64_t{h.rows} * h.top_k;
+            const auto body = count * (sizeof(std::uint32_t) + sizeof(float));
+            const auto begin = f.tellg();
+            const auto remaining = end - begin;
             if (remaining < 0 || body > static_cast<std::uint64_t>(remaining))
                 throw std::runtime_error("route tap: truncated record body in " + path);
-            f.seekg(static_cast<std::streamoff>(body), std::ios::cur);
+            visitor(f, h, count);
+            f.seekg(begin + static_cast<std::streamoff>(body));
             if (!f) throw std::runtime_error("route tap: corrupt record offset in " + path);
             ++n;
         }
         return n;
+    }
+
+    static std::uint64_t count_records(const std::string& path) {
+        return scan_records(path, [](std::ifstream&, const RouteRecordHeader&, std::uint64_t) {});
     }
 
     std::string out_pattern_, in_pattern_;  // as configured ("{seq}" unresolved)

@@ -6,6 +6,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/exec/keyed_width_graphs.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -64,6 +65,7 @@
 #include "strix/moe_a8_down_contract.hpp"
 #include "strix/weight/bf16_storage.hpp"
 
+#include <cstdio>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -305,6 +307,7 @@ struct Forward::Impl {
     bool store_epilogue = true;  // STRIX_HY4_Q8_STORE_EPILOGUE
     // Explicit candidate until the grouped attention projections pass the model identity check.
     bool attn_group = false;
+    bool pf_expert_a8 = false;
     bool pf_store_epilogue = true;  // STRIX_HY4_PF_STORE_EPILOGUE: prompt windows' bf16 epilogues in the producer's store (EXACT)
     bool q_image = false;           // pf_store_epilogue: K_b stores the bf16 query operand image in the GEMM (allocate_prompt)
     // STRIX_HY4_PF_MHA (FAST, default off until gate v2): the sliding layers' prompt attention in the expanded-MHA form
@@ -1888,7 +1891,16 @@ struct Forward::Impl {
         const auto lay = strix::q51_known_rows::scratch_layout(R, c.experts, c.top_k, true);
         const auto ptr = [&](std::uint64_t at) { return reinterpret_cast<unsigned*>(pr.csr + at); };
         v.csr = {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots), ptr(lay.batch_experts), ptr(lay.batch_begins)};
-        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, 3);
+        const bool use_a8 = pf_expert_a8 &&
+            a8::kquant_gate_a8_supported(c.latent, c.expert_ff, c.experts, c.top_k, R, wg.type, wu.type, wd.type);
+        if (use_a8) {
+            static const bool witness = [] {
+                std::fprintf(stderr, "hy4 routed prefill active: %s\n", a8::kquant_gate_a8_identity.data());
+                return true;
+            }();
+            (void)witness;
+        }
+        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, use_a8 ? a8::kquant_gate_a8_form : 3);
         check(hipGetLastError(), "grouped expert prefill launch");
         status_host.assign(std::size_t{R} * 64U, 0U);
         check(hipMemcpyAsync(status_host.data(), pr.status, status_host.size() * 4U, hipMemcpyDeviceToHost, s), "expert rows status read");
@@ -2682,6 +2694,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
+    impl_->pf_expert_a8 = o.prefill_expert_a8;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;
     if (o.nextn && (impl_->first != 0U || impl_->last != impl_->c.layers || impl_->c.nextn != 1U))
@@ -2816,6 +2829,12 @@ const std::vector<float>& Forward::prefill(const std::vector<std::uint32_t>& pro
 Forward::~Forward() {
     if (impl_ && impl_->s) {
         (void)hipStreamSynchronize(impl_->s);
+        if (impl_->vrows_graphs) {
+            const auto& graphs = *impl_->vrows_graphs;
+            std::fprintf(stderr, "hy4 width graphs: captures=%u launches=%llu\n", graphs.instantiations(),
+                         static_cast<unsigned long long>(graphs.runs()));
+            impl_->vrows_graphs.reset();
+        }
         impl_->nx.q8.reset();  // the draft heads synchronise their stream (s) on destruction
         impl_->nx.q4.reset();
         (void)hipStreamDestroy(impl_->s);

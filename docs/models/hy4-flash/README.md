@@ -152,10 +152,50 @@ place. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#l
 
 Before the first collective the two ranks exchange their placement decision (the form and a hash of the measured
 receipt reference) and both refuse at start-up when they differ, for example when only one rank was given the
-deployment receipt. The pair placement (layers or tensor) is a `strix-hy4-rank` feature: the HTTP server
-(`strix-serve --model hy4_flash`) serves on one node and never resolves a pair placement.
+deployment receipt. The HTTP server supports single-device and explicit layer-pair placement.
+`strix-serve --model hy4_flash --asset MODEL.gguf -- --ctx 4096 --slots 8` admits up to eight resident
+requests on one device. On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0`
+on both ranks, with `--rank 0|1 --transport usb4auto`. Rank 0 serves HTTP. An explicit
+`--prompt-u32 FILE --max-tokens N` on the leader runs one greedy request through that same route
+and prints the full generated IDs. Tensor-parallel placement is available in `strix-hy4-rank`.
 
 ## Measured
+
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. CLI in FAST with default settings, one request and up to 256 output
+tokens. Hy4 uses BASE as its reference. Prose prompts.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Hy4-flash | 1 node | Drafter | 2,048 / 8,192 / 32,500 | 24.9 / 25.3 / 26.8 | 17.0 / 17.0 / 16.9 |
+
+Measured on `42fd3c3f7e`, 2026-11-30. CLI in FAST with default settings, one request and up to 128 output
+tokens. Hy4 uses BASE as its reference.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Hy4-flash | 1 node | Drafter | 2,048 / 8,192 | 23.9 / 24.1 | 17.0 / 17.0 |
+| Hy4-flash | USB4 pair | Drafter | 2,048 / 8,192 | 31.1 / 28.6 | — |
+
+Pair-to-one-node scaling with default drafting, in prompt order. Hy4-flash 1.30× / 1.19×.
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Hy4-flash | 1 node | CLI | FAST | 2,048 / 8,192 / 32,500 | 822.3 / 782.3 / 735.5 |
+| Hy4-flash | USB4 pair | CLI (layers) | FAST | 2,048 / 8,192 / 32,500 | 818.0 / 1,354.1 / 1,326.3 |
+
+Pair-to-one-node scaling in table prompt order. Hy4-flash 0.99× / 1.73× / 1.80×.
+
+### Earlier measurements
 
 Class (see [Arithmetic class](#arithmetic-class)): the default-path line is BASE; the table rows use the FAST lever
 `prompt_rows` and are unqualified. Q4_K_M pack; Strix Halo nodes with 128 GB each;

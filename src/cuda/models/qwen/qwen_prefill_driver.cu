@@ -45,10 +45,14 @@
 #include "strix/cuda/core/nvfp4_a8_cuda.hpp"
 #include "strix/gguf_reader.hpp"
 #include "qwen_tier_adapter.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/residency/hybrid_budget.hpp"
 #include <filesystem>
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/qwen_weight_packs.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
+#include "strix/lowprec/capability.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "strix/rows_fit.hpp"
 
 #include "strix/cuda/amd_math_tables.hpp"
@@ -556,6 +560,13 @@ struct Prefill::Impl : BlockFields {
     std::uint64_t onfly_source_bytes = 0, onfly_image_bytes = 0;
     double onfly_seconds = 0;
     void convert_onfly();
+    struct FreeOnfly {
+        void operator()(void* p) const { if (p) (void)cudaFree(p); }
+    };
+    std::vector<std::unique_ptr<void, FreeOnfly>> onfly_allocations;
+    dn::OnflyImages prefill_lowbit_images, decode_onfly_images;
+    std::array<lowprec::PrefillProjectionSelection, kLayers> allocated_prefill{};
+    bool prefill_lowbit_int8 = false;
     std::string block_fit_note;  // "8192->6144 rows (reserve 512 MiB)" when the block fit reduced the capacity
     std::uint32_t transcoded = 0;              // tensors transcoded at load
     StateCopyStream state_copy;
@@ -844,7 +855,19 @@ void Prefill::Impl::upload_model() {
     if (admission.pack->arithmetic == "exact" && native_experts)
         throw std::logic_error(std::string("Qwen weight pack ") + std::string(admission.pack->id) + " disagrees with the expert route");
     ck(cudaStreamSynchronize(stream), "hc pack");
-    if (cfg.turbo_onfly_nvfp4) convert_onfly();
+    if (cfg.prefill_allocation) {
+        cudaDeviceProp props{};
+        ck(cudaGetDeviceProperties(&props, cfg.device), "prefill low-bit device");
+        const auto dev = lowprec::device_for_sm(static_cast<unsigned>(props.major), static_cast<unsigned>(props.minor));
+        const auto caps = lowprec::capabilities(dev);
+        prefill_lowbit_int8 = caps.supports(lowprec::MatrixClass::int8);
+        for (std::uint32_t l = 0; l < kLayers; ++l)
+            allocated_prefill[l] = ::strix::qwen::prefill_lowbit::bind(*cfg.prefill_allocation, l,
+                                                                    weight::PrefillAllocation::Width::four);
+        if (cfg.turbo_onfly_nvfp4 || caps.supports(lowprec::MatrixClass::nvfp4)) convert_onfly();
+    } else if (cfg.turbo_onfly_nvfp4) {
+        convert_onfly();
+    }
 }
 #endif
 
@@ -860,10 +883,17 @@ void Prefill::Impl::convert_onfly() {
                                       k_ffn_up_shexp_weight, k_ffn_down_shexp_weight};
     constexpr std::uint32_t kQ8_0 = 8;
     const auto t0 = Clock::now();
-    float* scratch = dev_alloc<float>(1, "turbo onfly scratch");
+    const std::unique_ptr<float, FreeOnfly> scratch(dev_alloc<float>(1, "turbo onfly scratch"));
     for (std::uint32_t l = 0; l < kLayers; ++l) {
         const std::string blk = "blk." + std::to_string(l);
+        const auto& chosen = allocated_prefill[l];
         for (const LayerTensor role : kRoles) {
+            const bool prefill = role == k_attn_qkv_weight || role == k_attn_gate_weight ? chosen.gdn_in :
+                role == k_ssm_out_weight ? chosen.gdn_out :
+                role == k_attn_output_weight ? chosen.attention_out :
+                role == k_attn_q_weight || role == k_attn_k_weight || role == k_attn_v_weight ? chosen.attention_in :
+                chosen.shared_expert;
+            if (!prefill && !cfg.turbo_onfly_nvfp4) continue;
             void* q8 = lw[l].p[role];
             if (!q8) continue;   // GDN-only / QSA-only roles
             const std::string name = blk + kLayerTensorSuffix[role];
@@ -873,25 +903,31 @@ void Prefill::Impl::convert_onfly() {
             const auto k = static_cast<std::uint32_t>(t->dimensions[0]), n = static_cast<std::uint32_t>(t->dimensions[1]);
             if (k % 64U != 0U) continue;
             a8::Image image;
-            image.codes = dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 2U), "turbo onfly codes");
-            image.scales = dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 16U), "turbo onfly scales");
-            ck(a8::convert_q8_0(q8, n, k, image, scratch, stream), "turbo onfly convert");
+            auto codes = std::unique_ptr<std::uint8_t, FreeOnfly>(
+                dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 2U), "turbo onfly codes"));
+            auto scales = std::unique_ptr<std::uint8_t, FreeOnfly>(
+                dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 16U), "turbo onfly scales"));
+            image.codes = codes.get();
+            image.scales = scales.get();
+            ck(a8::convert_q8_0(q8, n, k, image, scratch.get(), stream), "turbo onfly convert");
+            onfly_allocations.emplace_back(std::move(codes));
+            onfly_allocations.emplace_back(std::move(scales));
             dn::OnflyImage reg;
             reg.codes = image.codes;
             reg.scales = image.scales;
             reg.tensor_scale = image.tensor_scale;
             reg.outputs = n;
             reg.width = k;
-            dn::onfly_register(q8, reg);
+            if (cfg.turbo_onfly_nvfp4) decode_onfly_images.emplace(q8, reg);
+            if (prefill) prefill_lowbit_images.emplace(q8, reg);
             ++onfly_tensors;
             onfly_source_bytes += t->byte_size;
             onfly_image_bytes += a8::image_bytes(n, k);
         }
     }
     ck(cudaStreamSynchronize(stream), "turbo onfly");
-    ck(cudaFree(scratch), "turbo onfly scratch");
     onfly_seconds = std::chrono::duration<double>(Clock::now() - t0).count();
-    if (onfly_tensors == 0) throw std::runtime_error("--turbo-weights onfly: no Q8_0 dense tensor to convert in this pack");
+    if (cfg.turbo_onfly_nvfp4 && onfly_tensors == 0) throw std::runtime_error("--turbo-weights onfly: no Q8_0 dense tensor to convert in this pack");
 }
 
 void Prefill::Impl::upload_ple() {
@@ -1301,6 +1337,8 @@ ResidencyPlan plan_residency(const Config& config) {
     // ONE budget resolver: the bound device profile's cap (strix/device/budget.hpp, the same route_budget the server's
     // admission view uses) is an input of the residency plan; an explicit tighter --vram-budget-gib still wins.
     r.options = config.residency;
+    r.options.unified_memory = bound.visible.integrated;
+    if (config.diagnostic_bf16_mtp) r.options.protect_draft_residency = false;
     r.options.device_cap = strix::device::route_budget(bound, {}).device_bytes;
     ck(cudaSetDevice(bound.visible.ordinal), "set device");
     auto& m = r.model;
@@ -1344,7 +1382,7 @@ ResidencyPlan plan_residency(const Config& config) {
     std::size_t free_bytes = 0, total_bytes = 0;
     ck(cudaMemGetInfo(&free_bytes, &total_bytes), "memory info");
     r.card = {total_bytes, free_bytes};
-    r.host.available = host_available_bytes();
+    r.host = {host_available_bytes(), r.options.cold_storage_budget};
     auto& s = r.session;
     s.per_position = (12ULL + (mtp ? 1ULL : 0ULL)) * (2048 + 256);
     s.per_group = (12ULL + (mtp ? 1ULL : 0ULL)) * 128 * 4;
@@ -1362,7 +1400,20 @@ ResidencyPlan plan_residency(const Config& config) {
         return qsa::workspace_bytes(std::min(full_rows, 1024U), positions) +
             std::uint64_t{positions} * qsa::kRotaryPairs * sizeof(qsa::RopeTable);
     };
-    r.decision = strix::residency::resolve(r.options, m, r.card, s, r.host);
+    namespace rb = strix::residency;
+    namespace data = strix::model_data::qwen3_8_flash_next::residency;
+    const rb::HybridBudgetRule draft_rule{std::uint64_t{data::drop_draft_below_mib} << 20U,
+                                          data::veto_slot_loss_permille};
+    const auto without_draft = [&](rb::SessionBytes session) {
+        session.per_position -= 2048 + 256;
+        session.per_group -= 128 * 4;
+        if (config.decode) session.fixed -= kWide * 2;
+        return session;
+    };
+    const auto resolve = [&](const rb::Options& options) {
+        return rb::resolve_with_draft(options, m, r.card, r.host, s, mtp ? without_draft(s) : s, draft_rule);
+    };
+    r.decision = resolve(r.options);
     if (r.decision.mode == strix::residency::Mode::tiered) {
         // the tiered route runs blocks of the exchange's rows: its scratch is smaller, so the pool is re-sized with it
         s.scratch = scratch_estimate(kTierRows);
@@ -1373,7 +1424,12 @@ ResidencyPlan plan_residency(const Config& config) {
         r.block_rows = kTierRows;
         auto forced = r.options;
         forced.mode = strix::residency::Mode::tiered;
-        r.decision = strix::residency::resolve(forced, m, r.card, s, r.host);
+        r.decision = resolve(forced);
+    }
+    if (!r.decision.draft_veto.empty()) {
+        m.core -= m.mtp_head;
+        m.mtp_head = 0;
+        s = without_draft(s);
     }
     auto json = strix::residency::decision_json(r.decision);
     if (!json.empty() && json.back() == '}') json.pop_back();
@@ -1426,6 +1482,10 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     // the card keeps a slot pool of the hot ones, blocks are capped to the exchange's rows, the position limit may shrink.
     m.plan = plan_residency(m.cfg);
     if (!m.plan.decision.ok) throw std::runtime_error("expert residency: " + m.plan.decision.error);
+    if (!m.plan.decision.draft_veto.empty()) {
+        m.cfg.mtp_sidecar_gguf.clear();
+        m.cfg.draft_vocab.clear();
+    }
     const tiered::AllocationBudget budget(m.plan.card.free, m.plan.decision.budget);
     if (m.plan.decision.mode == strix::residency::Mode::tiered) {
         if (m.route_policy.enabled)
@@ -1561,6 +1621,11 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
             ",\"rawdot_row_bytes\":" + std::to_string(qwen_route::row_bytes(true)) +
             ",\"rawdot_capacity_bytes\":" + std::to_string(qwen_route::layout(m.cap, true).bytes) + "}";
     }
+    if (config.prefill_allocation) {
+        m.describe.pop_back();
+        m.describe += ",\"prefill_lowbit_allocation\":" + std::to_string(config.prefill_allocation->identity()) +
+            ",\"prefill_lowbit_nvfp4_tensors\":" + std::to_string(m.prefill_lowbit_images.size()) + "}";
+    }
     if (config.turbo_onfly_nvfp4) {
         m.describe.pop_back();
         m.describe += ",\"turbo_weights\":\"onfly-nvfp4-rtn-g16\",\"turbo_arithmetic\":\"" +
@@ -1619,13 +1684,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     NvtxScope nv;
     // TURBO onfly: decode windows (every row count, so a session's bits never depend on its cohort) read the NVFP4
     // images; prefill blocks keep Q8_0. No registration (exact / FAST): no route changes.
-    const dn::OnflyScope onfly(window && cfg.turbo_onfly_nvfp4);
     std::uint32_t rows = 0;  // all rows of the block
     for (std::uint32_t i = 0; i < count; ++i) {
         if (seg[i].s->target_identity != qwen_options::numerical_identity(cfg).hash)
             throw std::logic_error("Qwen session target identity mismatch");
         rows += seg[i].rows;
     }
+    const bool lowbit_prompt = cfg.prefill_allocation && ::strix::qwen::prefill_lowbit::cuda_dense_rows(window, rows);
+    const dn::OnflyScope onfly(window ? cfg.turbo_onfly_nvfp4 : lowbit_prompt,
+                               window ? &decode_onfly_images : &prefill_lowbit_images);
     if (trace_file && rows > trace_cap) {
         ck(cudaStreamSynchronize(stream), "expert trace grow");
         if (trace_host) ck(cudaFreeHost(trace_host), "expert trace free");
@@ -1883,6 +1950,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         ew.gate = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_gate_exps_weight]);
         ew.up = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_up_exps_weight]);
         ew.down = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_down_exps_weight]);
+        if (lowbit_prompt && ::strix::qwen::prefill_lowbit::cuda_expert_rows(rows) && prefill_lowbit_int8 && !tier && !route_policy.enabled &&
+            !cfg.forms.moe_mma && allocated_prefill[l].routed_experts && moe::gsq_types(ew))
+            ew.arithmetic = qwen_packs::ExpertArithmetic::gsq_i8_turbo;
         nv.push("moe_routed");
         if (!tier) {
             // FAST form: prefill blocks only; the receipt records what was dispatched (native experts fall back).
@@ -2463,6 +2533,8 @@ std::uint64_t cohort_high(const std::vector<CohortRows>& cohort) {
 
 std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& cohort, bool want_logits) {
     auto& m = *impl_;
+    // A replay bypasses the host launcher's slot check.
+    if (m.tier) m.tier->require_promotion_health();
     if (cohort.size() > 1U) qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::cohort);
     if (m.use_graphs) qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::graphs);
     if (!m.cfg.decode) throw std::logic_error("step() needs Config::decode");
@@ -2980,6 +3052,7 @@ GraphCounters Prefill::graph_counters() const {
     return GraphCounters{m.graphs.size(), m.graph_cap, m.graph_captures, m.graph_replays, m.graph_evictions, m.eager_windows};
 }
 
+bool Prefill::has_mtp() const { return !impl_->cfg.mtp_sidecar_gguf.empty(); }
 std::uint32_t Prefill::max_positions() const { return impl_->cfg.max_positions; }
 
 std::string Prefill::draft_stats() const {

@@ -47,7 +47,8 @@ struct IntegerOperand {
     __device__ __forceinline__ void load(unsigned row, unsigned k, unsigned count, Fragment* dest) const {
         constexpr unsigned per_word = 32U / Bits;
         constexpr std::uint32_t mask = (1U << Bits) - 1U;
-        if (count == rdna_wmma::kTile && (Bits == 8 || k % 2U == 0U) &&
+        const auto packed_format = Bits == 4 ? Format::int4 : Format::int8;
+        if (matrix.operand.format == packed_format && count == rdna_wmma::kTile && (Bits == 8 || k % 2U == 0U) &&
             (matrix.view.column_stride_bytes == 0U || (Bits == 8 && matrix.view.column_stride_bytes == 1U))) {
             const auto* bytes = static_cast<const std::uint8_t*>(matrix.view.data);
             const auto* src = bytes + std::size_t{row} * matrix.view.row_stride_bytes + std::size_t{k} * Bits / 8U;
@@ -166,14 +167,16 @@ hipError_t launch_integer(const IntegerArgs& p, hipStream_t stream) {
     const bool raw = contract.accumulate == Accumulate::i32;
     if (resolved.body != Body::native || !rdna_layout || !caps.supports(matrix) ||
         resolved.candidate.minimum_tier == Tier::exact || (!raw && contract.accumulate != Accumulate::i32_then_fp32) ||
-        contract.a.format != contract.b.format)
+        !::strix::lowprec::detail::integer_codes(contract.a.format) ||
+        !::strix::lowprec::detail::integer_codes(contract.b.format) ||
+        (raw && contract.a.format != contract.b.format))
         return hipErrorNotSupported;
 
     const detail::IntegerArgs p{{a}, {b}, output, rows, cols, inner,
                                 detail::group_width(contract.a.scales, inner), detail::group_width(contract.b.scales, inner)};
-    if (matrix == MatrixClass::iu8 && contract.a.format == Format::int8)
+    if (matrix == MatrixClass::iu8 && (contract.a.format == Format::int8 || contract.b.format == Format::int8))
         return raw ? detail::launch_integer<8, true>(p, stream) : detail::launch_integer<8, false>(p, stream);
-    if (matrix == MatrixClass::iu4 && contract.a.format == Format::int4)
+    if (matrix == MatrixClass::iu4 && contract.a.format == Format::int4 && contract.b.format == Format::int4)
         return raw ? detail::launch_integer<4, true>(p, stream) : detail::launch_integer<4, false>(p, stream);
     return hipErrorNotSupported;
 }

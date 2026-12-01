@@ -3,8 +3,10 @@
 #include "strix/session/prompt_windows.hpp"
 
 #include "strix/attn/cache_rows.hpp"
+#include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/kv_storage.hpp"
 #include "strix/session/kv.hpp"
+#include "strix/session/kv_capacity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -67,10 +69,17 @@ struct VisitCacheLayout {
     std::uint64_t kv_offset{};
     std::array<std::uint64_t, Streams> convolution_offsets{};
     unsigned history_rows{};
+    strix::kv::Form kv_form = strix::kv::Form::bf16;
+    KvTailRows placement{};
+    std::uint64_t host_kv_offset{};
 
-    constexpr std::uint64_t kv_elements() const { return std::uint64_t{kv_rows} * kv.width; }
+    constexpr std::size_t kv_row_words() const {
+        return kv_form == strix::kv::Form::bf16 ? kv.width
+            : attn::kv_grouped_rows::Fp8{kv.width}.stride() / sizeof(std::uint16_t);
+    }
+    constexpr std::uint64_t kv_elements() const { return checked_cache_bytes(kv_rows, kv_row_words()); }
     constexpr std::uint64_t kv_bytes() const {
-        return checked_cache_bytes(kv_rows, strix::kv::bytes_per_token(strix::kv::Form::bf16, {1, kv.width}));
+        return checked_cache_bytes(kv_elements(), 2U * sizeof(std::uint16_t));
     }
     constexpr std::uint64_t convolution_elements(std::size_t stream) const {
         if constexpr (Streams == 0U) {  // no stream: every index is out of range (and no unreachable product for MSVC)
@@ -105,14 +114,25 @@ public:
     static constexpr auto visits() { return Traits::schedule(); }
     using Layout = decltype(Traits::layout(Visit{}, 0U, 0U));
 
-    constexpr VisitCachePlan(unsigned context, unsigned max_chunk)
-        : context_(context), max_chunk_(max_chunk) {
+    constexpr VisitCachePlan(unsigned context, unsigned max_chunk, kv::Form form = kv::Form::bf16,
+                             unsigned host_tail_rows = 0U)
+        : context_(context), max_chunk_(max_chunk), form_(form) {
         if (context == 0U || max_chunk == 0U || max_chunk > context)
             throw std::invalid_argument("invalid session cache context or chunk size");
+        if (form != kv::Form::bf16 && form != attn::kv_grouped_rows::Fp8::form)
+            throw std::invalid_argument("unsupported resident visit cache form");
         for (const auto visit : visits()) {
             auto layout = Traits::layout(visit, context_, max_chunk_);
+            if (form == attn::kv_grouped_rows::Fp8::form &&
+                layout.kv.width % attn::kv_grouped_rows::Fp8::group != 0U)
+                throw std::invalid_argument("FP8 KV width must be a multiple of the group size");
+            layout.kv_form = form;
+            layout.placement = plan_kv_host_tail(layout.kv_rows, host_tail_rows, layout.window != 0U);
             layout.kv_offset = kv_elements_;
-            kv_elements_ = add_cache_bytes(kv_elements_, layout.kv_elements());
+            layout.host_kv_offset = host_kv_elements_;
+            kv_elements_ = add_cache_bytes(kv_elements_, checked_cache_bytes(layout.placement.device, layout.kv_row_words()));
+            host_kv_elements_ = add_cache_bytes(host_kv_elements_,
+                checked_cache_bytes(layout.placement.host, layout.kv_row_words()));
             for (std::size_t stream = 0; stream != layout.convolution_offsets.size(); ++stream) {
                 layout.convolution_offsets[stream] = convolution_elements_;
                 convolution_elements_ = add_cache_bytes(convolution_elements_, layout.convolution_elements(stream));
@@ -137,10 +157,16 @@ public:
         return layouts_[Traits::index(visit)];
     }
 
+    constexpr kv::Form kv_form() const { return form_; }
     constexpr std::uint64_t kv_elements_per_plane() const { return kv_elements_; }
-    constexpr std::uint64_t kv_bytes() const {
-        return checked_cache_bytes(kv_elements_, kv::bytes_per_token(kv::Form::bf16, {1, 1}));
+    constexpr std::uint64_t host_kv_elements_per_plane() const { return host_kv_elements_; }
+    constexpr std::uint64_t device_kv_bytes() const {
+        return checked_cache_bytes(kv_elements_, 2U * sizeof(std::uint16_t));
     }
+    constexpr std::uint64_t host_kv_bytes() const {
+        return checked_cache_bytes(host_kv_elements_, 2U * sizeof(std::uint16_t));
+    }
+    constexpr std::uint64_t kv_bytes() const { return add_cache_bytes(device_kv_bytes(), host_kv_bytes()); }
     constexpr std::uint64_t convolution_elements() const { return convolution_elements_; }
     // Elements of one input row of every convolution stream of every visit. A convolution tape for staged
     // chunks of up to R rows holds R times this many floats.
@@ -155,14 +181,16 @@ public:
     constexpr std::size_t kv_checkpoint_elements() const {
         std::uint64_t count = 0;
         for (const auto& layout : layouts_)
-            if (layout.kv.ring != 0U) count += 2U * std::uint64_t{layout.kv.width};
+            if (layout.kv.ring != 0U) count += 2U * layout.kv_row_words();
         return cache_buffer_elements<std::uint16_t>(count);
     }
 
 private:
     unsigned context_;
     unsigned max_chunk_;
+    kv::Form form_;
     std::uint64_t kv_elements_ = 0;
+    std::uint64_t host_kv_elements_ = 0;
     std::uint64_t convolution_elements_ = 0;
     std::array<Layout, Traits::schedule().size()> layouts_{};
 };
@@ -170,6 +198,8 @@ private:
 struct KvRowPlanes {
     std::span<std::uint16_t> keys;
     std::span<std::uint16_t> values;
+    std::span<std::uint16_t> host_keys{};
+    std::span<std::uint16_t> host_values{};
 };
 
 struct VisitKvRows {
@@ -177,24 +207,36 @@ struct VisitKvRows {
     std::uint16_t* values{};
     unsigned slots{};
     bool wrapped{};
+    kv::Form form = kv::Form::bf16;
+    std::uint16_t* host_keys{};
+    std::uint16_t* host_values{};
+    unsigned device_slots{};  // only used when this visit has a host tail
 };
 
 template <class Plan>
 VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPlanes planes) {
+    const auto host_words = plan.host_kv_elements_per_plane();
     if (!plan.valid(visit) || planes.keys.size() < plan.kv_elements_per_plane() ||
-        planes.values.size() < plan.kv_elements_per_plane() || planes.keys.data() == planes.values.data())
+        planes.values.size() < plan.kv_elements_per_plane() || planes.keys.data() == planes.values.data() ||
+        planes.host_keys.size() < host_words || planes.host_values.size() < host_words ||
+        (host_words != 0U && planes.host_keys.data() == planes.host_values.data()))
         return {};
     const auto& layout = plan.visit(visit);
     return {planes.keys.data() + layout.kv_offset, planes.values.data() + layout.kv_offset,
-            layout.kv_rows, layout.kv.ring != 0U};
+            layout.kv_rows, layout.kv.ring != 0U, layout.kv_form,
+            layout.placement.host ? planes.host_keys.data() + layout.host_kv_offset : nullptr,
+            layout.placement.host ? planes.host_values.data() + layout.host_kv_offset : nullptr,
+            layout.placement.device};
 }
 
 // The persistent state of one visit as element ranges of the session planes, for moving it between devices (the
 // pair's state relay to a single decoder, strix/pair/layer_pipeline.hpp relay_state). Backend-neutral: the binder
 // copies each range with its own device API, the sender and the receiver walk the same list (same plan, same
 // committed frontier), so the concatenated bytes are the message. KV: the committed rows of a full cache (slot =
-// position), the whole ring of a windowed one (its slots are position % ring); keys then values. Convolution: every
-// stream's history rows. Rows beyond the frontier are not state (the next append overwrites them before a read).
+// position); of a windowed ring only the last `window` committed positions (one or two slot spans, position % ring):
+// the windowed reader reads no older row (cache_rows window_ring), so the rest of the ring is not state. At 32K with an
+// 8192-row chunk a 2048-window ring has 16384 slots: 8x fewer bytes. Keys then values. Convolution: every stream's
+// history rows. Rows beyond the frontier are not state (the next append overwrites them before a read).
 enum class VisitStatePlane : std::uint8_t { keys, values, history };
 struct VisitStateRegion {
     VisitStatePlane plane{};
@@ -204,25 +246,31 @@ struct VisitStateRegion {
     constexpr std::uint64_t bytes() const { return elements * element_bytes; }
 };
 template <class Plan>
-std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Plan::Visit visit, unsigned committed) {
+std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Plan::Visit visit, unsigned committed,
+                                                 bool live_ring_only = true) {
     if (!plan.valid(visit)) throw std::invalid_argument("visit state regions: invalid visit");
     const auto& layout = plan.visit(visit);
     std::vector<VisitStateRegion> out;
-    const std::uint64_t rows = layout.kv.ring != 0U ? layout.kv_rows : std::min<std::uint64_t>(committed, layout.kv_rows);
-    const std::uint64_t kv = rows * layout.kv.width;
-    if (kv != 0U) {
-        out.push_back({VisitStatePlane::keys, layout.kv_offset, kv, sizeof(std::uint16_t)});
-        out.push_back({VisitStatePlane::values, layout.kv_offset, kv, sizeof(std::uint16_t)});
-    }
+    const std::uint64_t width = layout.kv.width;
+    const bool ring = layout.kv.ring != 0U;
+    const std::uint64_t p1 = ring ? (live_ring_only ? committed : layout.kv_rows)
+                                  : std::min<std::uint64_t>(committed, layout.kv_rows);
+    const std::uint64_t p0 = ring && live_ring_only && layout.window != 0U && p1 > layout.window ? p1 - layout.window : 0U;
+    const auto spans = attn::cache_rows::slot_spans(layout.kv, p0, p1);
+    for (const auto plane : {VisitStatePlane::keys, VisitStatePlane::values})
+        for (unsigned i = 0; i < spans.count; ++i)
+            if (spans.span[i].rows != 0U)
+                out.push_back({plane, layout.kv_offset + spans.span[i].slot * width, spans.span[i].rows * width,
+                               sizeof(std::uint16_t)});
     for (std::size_t stream = 0; stream < layout.convolution_offsets.size(); ++stream)
         if (const auto n = layout.convolution_elements(stream); n != 0U)
             out.push_back({VisitStatePlane::history, layout.convolution_offsets[stream], n, sizeof(float)});
     return out;
 }
 template <class Plan>
-std::uint64_t visit_state_bytes(const Plan& plan, typename Plan::Visit visit, unsigned committed) {
+std::uint64_t visit_state_bytes(const Plan& plan, typename Plan::Visit visit, unsigned committed, bool live_ring_only = true) {
     std::uint64_t total = 0;
-    for (const auto& r : visit_state_regions(plan, visit, committed)) total += r.bytes();
+    for (const auto& r : visit_state_regions(plan, visit, committed, live_ring_only)) total += r.bytes();
     return total;
 }
 
@@ -361,7 +409,9 @@ public:
                 if (spans_overlap(group.history_checkpoint, o.history_) || spans_overlap(group.kv_checkpoint, o.history_) ||
                     spans_overlap(group.history_checkpoint, o.tape_) || spans_overlap(group.kv_checkpoint, o.tape_) ||
                     spans_overlap(group.history_checkpoint, o.kv_.keys) || spans_overlap(group.kv_checkpoint, o.kv_.keys) ||
-                    spans_overlap(group.history_checkpoint, o.kv_.values) || spans_overlap(group.kv_checkpoint, o.kv_.values))
+                    spans_overlap(group.history_checkpoint, o.kv_.values) || spans_overlap(group.kv_checkpoint, o.kv_.values) ||
+                    spans_overlap(group.history_checkpoint, o.kv_.host_keys) || spans_overlap(group.kv_checkpoint, o.kv_.host_keys) ||
+                    spans_overlap(group.history_checkpoint, o.kv_.host_values) || spans_overlap(group.kv_checkpoint, o.kv_.host_values))
                     throw std::invalid_argument("staged batch checkpoint overlaps a lane's resident state");
                 if (&other != &group &&
                     (spans_overlap(group.history_checkpoint, other.history_checkpoint) ||
@@ -424,6 +474,11 @@ public:
             history_.size() < plan_.convolution_elements())
             throw std::invalid_argument("incomplete resident session storage");
         history_ = history_.first(static_cast<std::size_t>(plan_.convolution_elements()));
+        if (spans_overlap(kv_.host_keys, kv_.host_values) ||
+            spans_overlap(kv_.host_keys, kv_.keys) || spans_overlap(kv_.host_keys, kv_.values) ||
+            spans_overlap(kv_.host_values, kv_.keys) || spans_overlap(kv_.host_values, kv_.values) ||
+            spans_overlap(kv_.host_keys, history_) || spans_overlap(kv_.host_values, history_))
+            throw std::invalid_argument("aliased resident KV host tail");
     }
 
     RowAppendState(const RowAppendState&) = delete;
@@ -431,6 +486,14 @@ public:
 
     const Plan& plan() const { return plan_; }
     unsigned committed() const { return committed_; }
+
+    // The caller has restored the mutable planes of this physical slot.
+    // Append-only rows before the new frontier are already resident.
+    void rewind_checkpoint(unsigned rows) {
+        if (poisoned_ || staged() || rows > committed_)
+            throw std::logic_error("invalid resident checkpoint frontier");
+        committed_ = rows;
+    }
     bool staged() const { return pending_.has_value(); }
     bool poisoned() const { return poisoned_; }
     void poison() noexcept { poisoned_ = true; }
@@ -481,6 +544,15 @@ public:
     void require_append(KvAppendChunk chunk) const {
         if (poisoned_ || staged() || chunk.first_position != committed_ || !plan_.admits(chunk.first_position, chunk.rows))
             throw std::invalid_argument("invalid resident append frontier");
+    }
+
+    // One device runs the stages of a layer-range split one after another over the same window (the pair self-cut
+    // identity run): after a stage that does not end the walk, the frontier steps back over its `rows` so the next stage
+    // appends the same positions. Each stage writes only its own layers' rows and histories, so nothing is restored.
+    void reopen_last(unsigned rows) {
+        if (poisoned_ || staged() || rows == 0U || rows > committed_)
+            throw std::invalid_argument("invalid resident append reopen");
+        committed_ -= rows;
     }
 
     // If a later chunk fails after earlier publication, prevent a retry from
@@ -575,7 +647,13 @@ public:
             if constexpr (requires { backend.try_window_graph(chunk, work, tape); }) {
                 if (stage) graphed = backend.try_window_graph(chunk, work, tape);
             }
-            if (!graphed) work();
+            if (!graphed) {
+                if constexpr (requires { backend.submit_eager_step(chunk, work); }) {
+                    if (stage || !backend.submit_eager_step(chunk, work)) work();
+                } else {
+                    work();
+                }
+            }
             taping_ = 0U;
         } catch (...) {
             taping_ = 0U;
@@ -772,11 +850,12 @@ private:
         for (const auto visit : Plan::visits()) {
             const auto& layout = plan_.visit(visit);
             if (!overwrites_committed_row(layout, chunk)) continue;
-            const auto width = layout.kv.width;
+            const auto width = layout.kv_row_words();
             if (scratch.size() / width < 2U)
                 throw std::invalid_argument("incomplete resident KV checkpoint workspace");
             const auto position = chunk.first_position - std::min(layout.window, chunk.first_position);
-            const auto offset = static_cast<std::size_t>(layout.kv_offset + attn::cache_rows::row_offset(layout.kv, position));
+            const auto slot = attn::cache_rows::slot(layout.kv, position);
+            const auto offset = static_cast<std::size_t>(layout.kv_offset + slot * width);
             for (auto plane : {kv_.keys, kv_.values}) {
                 backups[count++] = {plane.subspan(offset, width), scratch.first(width)};
                 scratch = scratch.subspan(width);
@@ -799,12 +878,23 @@ private:
 // Storage binding for a resident lane. Buffer<T> allocates a typed span. Reset
 // clears recurrent histories and renews the state frontier; append only reads
 // KV rows visible from that frontier, so the old KV planes need no clear.
-template <class Plan, template <class> class Buffer>
+template <class T>
+class NoMappedKvBuffer {
+public:
+    explicit NoMappedKvBuffer(std::size_t elements) {
+        if (elements != 0U) throw std::invalid_argument("mapped KV storage is unavailable");
+    }
+    [[nodiscard]] std::span<T> span() const noexcept { return {}; }
+};
+
+template <class Plan, template <class> class Buffer, template <class> class HostBuffer = NoMappedKvBuffer>
 class ResidentRowSlot {
 public:
     explicit ResidentRowSlot(const Plan& plan)
         : plan_(plan), keys_(cache_buffer_elements<std::uint16_t>(plan.kv_elements_per_plane())),
           values_(keys_.span().size()),
+          host_keys_(cache_buffer_elements<std::uint16_t>(plan.host_kv_elements_per_plane())),
+          host_values_(host_keys_.span().size()),
           histories_(cache_buffer_elements<float>(plan.convolution_elements())) {}
 
     template <class Clear>
@@ -826,8 +916,29 @@ public:
     }
 
     [[nodiscard]] std::uint64_t convolution_row_elements() const { return plan_.convolution_row_elements(); }
-    [[nodiscard]] KvRowPlanes planes() { return {keys_.span(), values_.span()}; }
+    [[nodiscard]] KvRowPlanes planes() { return {keys_.span(), values_.span(), host_keys_.span(), host_values_.span()}; }
     [[nodiscard]] std::span<float> history() { return histories_.span(); }
+
+    // The ring can overwrite live rows between capture and restore. Dense
+    // planes only append. The persistent convolution histories are the
+    // committed tapes; staged-append scratch is outside this image.
+    template <class Region>
+    void visit_checkpoint_regions(unsigned frontier, Region region) {
+        const auto kv = planes();
+        for (const auto visit : Plan::visits()) {
+            const auto& layout = plan_.visit(visit);
+            if (layout.kv.ring == 0U) continue;
+            const auto spans = attn::cache_rows::checkpoint_spans(layout.kv, frontier, layout.window);
+            for (unsigned part = 0; part < spans.count; ++part) {
+                const auto [slot, rows] = spans.span[part];
+                const auto offset = cache_buffer_elements<std::uint16_t>(layout.kv_offset + slot * layout.kv.width);
+                const auto elems = cache_buffer_elements<std::uint16_t>(rows * layout.kv.width);
+                region(std::as_writable_bytes(kv.keys.subspan(offset, elems)));
+                region(std::as_writable_bytes(kv.values.subspan(offset, elems)));
+            }
+        }
+        region(std::as_writable_bytes(history()));
+    }
     [[nodiscard]] KvStore::RowAppendState<Plan>& state() {
         if (!state_) throw std::logic_error("resident slot has no active state");
         return *state_;
@@ -841,6 +952,7 @@ public:
 private:
     Plan plan_;
     Buffer<std::uint16_t> keys_, values_;
+    HostBuffer<std::uint16_t> host_keys_, host_values_;
     Buffer<float> histories_;
     std::optional<KvStore::RowAppendState<Plan>> state_;
     std::span<float> tape_;

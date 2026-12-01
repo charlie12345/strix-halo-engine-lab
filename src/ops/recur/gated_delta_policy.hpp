@@ -103,6 +103,26 @@ template <class Exp = DeclaredExp> struct PerKeyChannelGate {
     }
 };
 
+// A window can omit its readout or record intermediate checkpoints while it holds the state tile.
+template <class Policy>
+inline constexpr bool emit_row_output = [] {
+    if constexpr (requires { Policy::emit_output; }) return Policy::emit_output;
+    else return true;
+}();
+
+template <class Policy, std::size_t Columns>
+STRIX_RECUR_HD inline void record_row_checkpoint(const Policy& policy, std::uint32_t row, std::uint32_t rows,
+                                                 std::uint64_t tile_base, const float (&retained)[Columns]) {
+    if constexpr (requires { policy.checkpoints; }) {
+        if (row + 1U == rows) return;  // the last row is written to the regular output bank
+        auto* tile = policy.checkpoints + std::uint64_t{row} * policy.checkpoint_stride + tile_base;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+        for (std::size_t column = 0; column < Columns; ++column) tile[column] = retained[column];
+    }
+}
+
 // Host reference of one step on one value head in the device order (f32 state, in place). D = head_dim must be a power
 // of two; q, k index the key head, v the value head. Writes out[0..D).
 template <class Policy>

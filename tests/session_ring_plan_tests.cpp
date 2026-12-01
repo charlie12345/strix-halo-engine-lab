@@ -1,4 +1,5 @@
 #include "strix/session/ring_plan.hpp"
+#include "strix/session/recurrent_round.hpp"
 
 #include "core/short_convolution.hpp"
 #include "strix/session/kv_row_append.hpp"
@@ -230,8 +231,14 @@ void refusals() {
     constexpr session::RingPlan plan(4, 3, 2);
     static_assert(plan.staged_end(max - 2, 2) == max);
     static_assert(session::parse_rollback_mode("position_rings") == session::RollbackMode::position_rings);
-    expect_refusal<std::invalid_argument>("rollback must be \"position_rings\"",
+    static_assert(session::parse_rollback_mode("replay") == session::RollbackMode::replay);
+    static_assert(session::parse_rollback_mode("tape") == session::RollbackMode::tape);
+    expect_refusal<std::invalid_argument>("unknown rollback mode",
         [] { (void)session::parse_rollback_mode("Position_Rings"); });
+    expect_refusal<std::invalid_argument>("invalid recurrent commit",
+        [] { (void)session::plan_recurrent_commit(session::RollbackMode::tape, 4, 5); });
+    expect_refusal<std::invalid_argument>("invalid recurrent commit",
+        [] { (void)session::plan_recurrent_commit(session::RollbackMode::position_rings, 4, 1); });
     expect_refusal<std::invalid_argument>("RingPlan: zero window", [] { (void)session::RingPlan(0, 3, 2); });
     expect_refusal<std::invalid_argument>("RingPlan: max_window is zero", [] { (void)session::RingPlan(4, 3, 0); });
     expect_refusal<std::overflow_error>("RingPlan: window cell count overflow", [] { (void)session::RingPlan(max, 3, 2); });

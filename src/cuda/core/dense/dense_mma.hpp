@@ -2,10 +2,14 @@
 // Internal: tensor-core dense path (see dense.hpp "mma arithmetic").
 #include "strix/cuda_core/dense.hpp"
 #include "../../../core/dense_mma_group_plan.hpp"
+#include "../../../core/sp4_mma1_rows.hpp"
 
 namespace strix::cuda_core {
 
 cudaError_t dense_bf16_mma3_r1(const MmaGroupTable& args, cudaStream_t stream);
+
+cudaError_t dense_sp4t_mma1_rows(const core::Sp4Mma1Rows&, cudaStream_t,
+                                 DenseArith arithmetic = DenseArith::mma1);
 
 constexpr int kMmaMaxMulti = 4;
 // The legacy launch keeps its original argument layout. Ready jobs with

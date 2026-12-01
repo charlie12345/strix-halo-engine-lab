@@ -80,7 +80,11 @@ inline MiniWeightScope mini_weight_scope(const std::string& model, profile::Name
     if (cudaGetDevice(&ordinal) != cudaSuccess) return out;
     const auto visible = device::CudaEnumerator{}.enumerate();
     out.compiler_id = "cuda-" + std::to_string(CUDART_VERSION / 1000) + "." + std::to_string(CUDART_VERSION % 1000 / 10);
-    const auto identity = weight::implementation_identity(core::kResidentQ8ArithmeticCuda);
+    const bool sp4 = mini_cuda_sp4_qualification(options);
+    const auto identity = weight::implementation_identity(sp4
+        ? std::span<const weight::ArithmeticId>(core::kResidentSp4ArithmeticCuda)
+        : std::span<const weight::ArithmeticId>(core::kResidentQ8ArithmeticCuda));
+    if (sp4) out.regime = kMiniWeightRegime;
 #endif
     for (const auto& device : visible)
         if (device.ordinal == ordinal) out.device_class = device.arch;
@@ -201,6 +205,8 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
     static const std::string compiler_id = weight::hip_clang_compiler_id(__clang_version__);
     incumbent_scope.compiler_id = compiler_id;
     incumbent_scope.build = weight::implementation_identity(core::kResidentQ8ArithmeticHip);
+#else
+    incumbent_scope.build = weight::implementation_identity(core::kResidentQ8ArithmeticCuda);
 #endif
     return load_mini_weight_pack(plan, tier, options, incumbent_scope, extent, source.path,
                                  source.identity, std::cerr, load_with_arithmetic);

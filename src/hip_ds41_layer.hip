@@ -2003,7 +2003,7 @@ __device__ inline ArgmaxCandidate better(const ArgmaxCandidate& a, const ArgmaxC
 __global__ __launch_bounds__(argmax_threads) void argmax_partial_kernel(const float* __restrict__ logits, unsigned count,
                                                                         unsigned stride, unsigned first_index, unsigned blocks,
                                                                         ArgmaxCandidate* __restrict__ partial) {
-    __shared__ alignas(ArgmaxCandidate) unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
+    alignas(ArgmaxCandidate) __shared__ unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
     auto* s = reinterpret_cast<ArgmaxCandidate*>(storage);
     const unsigned r = blockIdx.y, b = blockIdx.x;
     const float* x = logits + static_cast<std::size_t>(r) * stride;
@@ -2021,7 +2021,7 @@ __global__ __launch_bounds__(argmax_threads) void argmax_partial_kernel(const fl
 
 __global__ __launch_bounds__(argmax_threads) void argmax_final_kernel(const ArgmaxCandidate* __restrict__ partial, unsigned blocks,
                                                                       ArgmaxCandidate* __restrict__ out) {
-    __shared__ alignas(ArgmaxCandidate) unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
+    alignas(ArgmaxCandidate) __shared__ unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
     auto* s = reinterpret_cast<ArgmaxCandidate*>(storage);
     const unsigned r = blockIdx.x;
     ArgmaxCandidate best{-__builtin_huge_valf(), 0xffffffffU, 1};

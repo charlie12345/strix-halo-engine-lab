@@ -3,6 +3,7 @@
 #include "inkling2_mini_resident_route.hpp"
 #include "inkling2_mini_schedule.hpp"
 #include "inkling2_mini_weight_options.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -27,6 +28,7 @@ struct MiniServeOptions {
     // Prefill chunk rows (resolve: --prefill-rows, else the route's chunk, clamped to the context).
     unsigned prefill_rows = 128;
     unsigned slots = 0;
+    std::uint64_t conversation_cache_bytes = 0;
     unsigned queue_depth = 0;  // automatic when omitted
     serve::QueueSelection admission = serve::QueueSelection::short_first;
     double admission_max_wait_ms = 0.0;
@@ -36,9 +38,9 @@ struct MiniServeOptions {
     bool served_cli_route = false;
     // Tail capacity of the admitted route (the command line's tail rule).
     unsigned prefill_tail = 0;
-    // Lane cap resolved when --slots is omitted. The admitted route can select a
-    // context-band cap. The held-back route keeps its incumbent cap.
+    // Physical offer and expected concurrency of the automatic packed service.
     unsigned lane_rows = 0;
+    unsigned lane_target = 0;
     // Held-back route: rows the decoder load retries at when the implicit chunk's device workspaces are refused
     // (mini_served_prefill_fallback_rows, serve::load_with_chunk_ladder); 0 = no retry.
     unsigned prefill_fallback_rows = 0;
@@ -50,14 +52,18 @@ struct MiniServeOptions {
     std::optional<double> prompt_share;
     std::uint64_t kv_bytes = 0;
     MiniWeightOptions weight_options;
+    MiniIntegerSelection integer_projection{};
+    bool route_prune = false;
     profile::Name tier = profile::Name::standard;
+    session::kv_precision::Resolution kv;
+    unsigned kv_host_tail_rows = 0U;
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off): the served prefill runs
     // the class the profile line reports, as the CLI and the gate do.
     moe_core::grouped_w4a4::Activations moe_w4a4 = moe_core::grouped_w4a4::Activations::bf16;
     // Resolved prepared-attention round fold (mini_prepared_round_fold), the CLI's setting from the same resolution.
     bool prepared_round_fold = false;
     // Resolved narrow expert image lever (mini_experts_nvfp4): the MXFP8 expert layers load as NVFP4.
-    bool experts_nvfp4 = false;
+    bool experts_nvfp4 = false, experts_sp3 = false;
     // Resolved exact down-image lever (mini_combine_image): the HIP resident prefill stores the BF16 down image where the
     // target is qualified.
     bool combine_image = false;
@@ -85,6 +91,8 @@ struct MiniServeOptions {
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
     // SCL as the command line resolves it (quality::scl::resolve over mini_scl_defaults); the served cohort declines it.
     quality::scl::Params scl{};
+    // Resolved A4W4 dense lever (mini_dense_a4w4 role bits, 0 = off): the served prefill runs what the CLI runs.
+    unsigned dense_a4w4 = 0U;
 };
 
 // The served speculation field of the startup and model lines: off, auto, or declined (requested, not admitted).
@@ -106,19 +114,23 @@ std::uint32_t mini_serve_kv_slots(Decoder& decoder, std::uint64_t free, std::uin
     return plan.slots;
 }
 
-// Lanes per batched forward: --slots, else, on the held-back served route, the cap it always had (an explicit
-// --prefill-rows, else 128 rows, context-clamped: lane_rows from resolve, the chunk for options built without it);
-// the admitted route reads the resolved cap and falls back to kMiniServeLaneRows.
-inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
-    if (opt.slots) return opt.slots;
-    if (!opt.served_cli_route) return opt.lane_rows ? opt.lane_rows : opt.prefill_rows;
-    return opt.lane_rows ? opt.lane_rows : kMiniServeLaneRows;
+inline serve::CohortGeometry mini_serve_geometry(const MiniServeOptions& opt) noexcept {
+    const auto offered = opt.lane_rows ? opt.lane_rows : opt.served_cli_route ? kMiniServeLaneRows : opt.prefill_rows;
+    return serve::resolve_cohort_geometry(offered, opt.slots, opt.lane_target);
 }
 
-// A lane verify must have the round's row arithmetic before speculation can run in multi-lane rounds.
+inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
+    return mini_serve_geometry(opt).slot_cap;
+}
+
+// A mixed verify is admitted only when it matches the decode target. An
+// explicit mixed-round request can use the admitted cohort width when the
+// model's default is still one. Apply the server override before allocation.
 inline std::uint32_t mini_serve_speculation_limit(const MiniServeOptions& opt, bool verify_matches_decode,
-                                                  std::uint32_t lanes) noexcept {
-    return verify_matches_decode ? std::min(lanes, opt.lane_max_live) : 1U;
+                                                  std::uint32_t lanes) {
+    if (!verify_matches_decode || !serve::mixed_rounds_enabled(opt.lane_max_live > 1U)) return 1U;
+    const auto configured = opt.lane_max_live > 1U ? opt.lane_max_live : lanes;
+    return std::min(lanes, serve::lane_speculation_max_live(configured));
 }
 
 // Under the HIP lone-lane policy, a prompt group has at least two live lanes and does not need drafter taps.
@@ -144,15 +156,15 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
                                                          bool hip, bool request_routing) {
     MiniServeWeightSelection selected;
     selected.options = opt.weight_options;
+    const bool request_route = hip && request_routing && opt.served_cli_route &&
+        (extent.lanes == 1U || opt.lane_target != 0U) && opt.tier != profile::Name::standard;
+    if (request_route) extent.lanes = 1U;  // the measured compact decode leg
     selected.instance = mini_decode_lowbit_head(selected.options, device, extent, run, hip);
-    if (!hip || !request_routing || !opt.served_cli_route || extent.lanes != 1U ||
-        selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance) ||
-        opt.tier == profile::Name::standard)
+    if (!request_route || selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance))
         return selected;
 
-    // The dual image belongs to the instance. Even when the reservation is larger than the timing band,
-    // a request within it uses the same image as the CLI. Only a one-slot instance can switch both images
-    // between requests without affecting another lane's live sequence.
+    // The dual image belongs to the instance. A lone request uses the CLI's
+    // band even when the reservation is larger. A wider decode uses BF16.
     if (!selected.options.governed_sp4) {
         selected.residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn", profile::Phase::decode,
             device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
@@ -166,6 +178,16 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
     }
     selected.per_request = selected.options.governed_sp4;
     return selected;
+}
+
+inline bool mini_serve_request_compact(MiniWeightOptions options, std::string_view device,
+                                       const MiniPromptExecution& run, const serve::CohortPrefillScope& request,
+                                       bool hip) {
+    if (request.live_lanes != 1U) return false;
+    const auto context = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(request.positions, std::numeric_limits<std::uint32_t>::max()));
+    mini_request_lowbit_head(options, device, run, request.prompt_rows, context, hip);
+    return options.governed_sp4;
 }
 
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)

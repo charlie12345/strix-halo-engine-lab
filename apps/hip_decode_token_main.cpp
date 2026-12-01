@@ -1,3 +1,5 @@
+#include "strix/lowprec/capability.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "device/hip_cost_identity.hpp"
 #include "strix/numeric/logit_comparison.hpp"
 #include "strix/pair/link_flags.hpp"
@@ -26,6 +28,7 @@
 #include "qwen_prefill_plan.hpp"
 #include "qwen_deploy_provider.hpp"
 #include "qwen_model_description_hook.hpp"
+#include "strix/build_info.hpp"
 #include "../src/model_graph/qwen_adapter.hpp"
 #include "qwen_yarn_registered_admission.hpp"
 #include "ple_resident_fallback.hpp"
@@ -41,6 +44,7 @@
 #include "strix/hip_q6p_pack.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/hip_qwen_onfly_i4.hpp"
+#include "strix/hip_onfly_q6p.hpp"
 #include <map>
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/hip_dense_trellis_pack.hpp"
@@ -2386,6 +2390,24 @@ static int run_decode_entry(
             if (strix::qpf2k::has_gsq_gate(manifest) && (profile_pair.fast_components & strix::kFastPrefillMoe))
                 gsq_moe_receipt = "  \"prefill_gsq_moe_arithmetic\": \"" + std::string(strix::moe_q4k_a8::gsq_fast_prefill_moe_name()) + "\",\n";
             prefill_binding_request.prefill_arithmetic_identity = identity;
+            const bool measure_lowbit = strix::weight::PrefillAllocation::eligible(options.product_profile.profile) &&
+                !options.baseline && !options.prefill_exact_fp16 && !options.http_serve && options.known_prefix_prefill_rows &&
+                prefill_dense_a8;
+            auto allocation = strix::qwen::prefill_lowbit::from_environment(measure_lowbit);
+            if (allocation) {
+                hipDeviceProp_t props{};
+                check_hip(hipGetDeviceProperties(&props, original_work_device->device_index()), "low-bit prefill device");
+                const auto caps = strix::lowprec::capabilities(strix::lowprec::device_for_gfx(props.gcnArchName));
+                if (caps.family == strix::lowprec::InstructionFamily::rdna_wmma && caps.supports(strix::lowprec::MatrixClass::iu8)) {
+                    const auto allocation_id = allocation->identity();
+                    prefill_binding_request.prefill_arithmetic_identity ^= allocation_id;
+                    auto& projections = prefill_catalog_config.prefill_projections;
+                    projections.reserve(model.hidden_layers);
+                    for (unsigned l = 0; l < model.hidden_layers; ++l)
+                        projections.push_back(strix::qwen::prefill_lowbit::bind(*allocation, l));
+                    gsq_moe_receipt += "  \"prefill_lowbit_allocation\": " + std::to_string(allocation_id) + ",\n";
+                }
+            }
         }
         prefill_catalog_config.numerical_profile = profile_pair.prefill;
         prefill_catalog_config.dense_a8 = prefill_dense_a8;
@@ -2673,6 +2695,31 @@ static int run_decode_entry(
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
+    }
+    // FAST decode dense weights (row decode_q6p): load-time Q6P32 copies of the Q8_0 dense decode projections and the head,
+    // admitted against shared storage like the router copy, registered before any kernel plan. Prefill keeps Q8_0.
+    const strix::OnflyQ6pSelect q6p_select = options.qwen_decode_q6p ? &strix::qwen_onfly_q6p_candidate : nullptr;
+    if (const auto q6p_plan = strix::plan_onfly_q6p(manifest, q6p_select); q6p_plan.device_bytes) {
+        (void)strix::plan_uma_reservation_growth(shared_model_inventory, q6p_plan.device_bytes, q6p_plan.setup_host_bytes,
+            {options.model_retained_budget, options.model_setup_peak_budget});
+        strix::decode_cli::PrefillCapabilities caps;
+        const auto free = strix::decode_cli::observe_prefill_memory(caps);
+        if ((free.available && q6p_plan.device_bytes + q6p_plan.setup_host_bytes > *free.available) ||
+            (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
+                q6p_plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
+            throw std::runtime_error("FAST decode Q6P32 copies exceed available UMA/GTT");
+    }
+    const auto onfly_q6p_owner = strix::load_hip_onfly_q6p(mapped, manifest, model_residency.binding(), q6p_select);
+    if (onfly_q6p_owner->active()) {
+        const auto inventory = onfly_q6p_owner->owner_inventory(onfly_q6p_owner);
+        auto views = shared_model_inventory.pinned_views;
+        views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
+        shared_model_inventory = strix::build_uma_owner_inventory(views);
+        optimization_profile_receipt += onfly_q6p_owner->receipt_json();
+        std::cerr << "decode Q6P32 copies: " << onfly_q6p_owner->copies.size() << " tensors, " << onfly_q6p_owner->source_bytes
+                  << " Q8_0 bytes -> " << onfly_q6p_owner->copy_bytes << " Q6P32 bytes in " << onfly_q6p_owner->convert_seconds
+                  << " s (" << onfly_q6p_owner->verbatim_blocks << "/" << onfly_q6p_owner->blocks << " blocks verbatim, "
+                  << onfly_q6p_owner->skipped << " already registered)\n";
     }
     // TURBO+ onfly INT4 g64 copies of the dense decode projections (--turbo-weights onfly): after the router copy, before any kernel plan.
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
@@ -4289,6 +4336,9 @@ static int run_decode_entry(
         };
         // Key of the persisted window-cost tables: filled after the HTTP slot capacity is final.
         const auto cost_table_config = std::make_shared<std::string>();
+        const auto mtp_width_proof = options.mtp.decode_policy.require_width_identity
+            ? strix::spec::read_mtp_verify_width_proof(strix::envcfg::text("STRIX_MTP_VERIFY_WIDTH_PROOF"))
+            : strix::spec::MtpVerifyWidthProof{};
         const auto window_factory_for = [&](std::shared_ptr<strix::decode_cli::MtpDecodeTargetParents> request_parents,
             std::shared_ptr<const SharedWindowStream> window_stream) -> strix::decode_cli::MtpDecodeWindowFactory {
             if (!options.mtp.window_rows || (options.session_mtp_fixed && !options.http_serve)) return {};
@@ -4296,6 +4346,12 @@ static int run_decode_entry(
               const auto row_set = options.mtp.window_rows_set.empty()
                   ? std::vector<std::uint32_t>{options.mtp.window_rows} : options.mtp.window_rows_set;
               std::vector<std::shared_ptr<strix::HipKnownPrefixWindow>> owners;
+              strix::spec::MtpVerifyWidthProof width_identities;
+              const auto build = strix::build_info();
+              const bool identified_build = build.find("\"git_sha\":\"") != std::string_view::npos &&
+                  build.find("\"dirty\":true") == std::string_view::npos;
+              const auto model_identity = strix::model_content_identity_hex(
+                  request_parents->resources.model_weights->model_content_identity);
               const auto pool_reservation=prepare_mtp_pool(request_parents.get());
               std::uint64_t retained_total = pool_reservation, union_total = 0, union_steps = 0, union_generation = 0;
               for (const auto window_rows : row_set) {
@@ -4333,6 +4389,17 @@ static int run_decode_entry(
                     request_parents->resources, window_memory->scratch, window_memory->scope, std::static_pointer_cast<const void>(window_memory),
                     union_bytes ? strix::q51_known_rows::Workspace{window_memory->union_scratch,
                         std::static_pointer_cast<const void>(window_memory)} : strix::q51_known_rows::Workspace{}));
+                if (identified_build && !options.profile_device_product.empty() && (window_rows == 4U || window_rows == 8U)) {
+                    const auto identity = std::string(strix::spec::mtp_verify_proof_schema) + '|' +
+                        std::string(build) + '|' + model_identity + '|' + options.profile_device_product + '|' +
+                        std::to_string(window_rows) + '|' + std::to_string(options.context_tokens) + '|' +
+                        std::to_string(plan.serial_execution_identity) + '|' +
+                        std::to_string(plan.serial_kernel_plan_identity) + '|' +
+                        std::to_string(plan.window_execution_identity) + '|' +
+                        std::to_string(plan.window_kernel_plan_identity) + '|' + owners.back()->arithmetic_witness();
+                    width_identities[window_rows == 4U ? 0U : 1U] = strix::model_content_identity_hex(
+                        strix::sha256_bytes(std::as_bytes(std::span(identity.data(), identity.size()))));
+                }
                 retained_total += reservation.retained_window_bytes; union_total += union_bytes;
                 union_steps += plan.routed_expert_union_steps;
                 if (union_bytes) union_generation = window_memory->union_scratch.allocation_generation;
@@ -4347,8 +4414,19 @@ static int run_decode_entry(
                     strix::decode_cli::mtp_sampling(options.mtp) && !options.mtp.sample_timing_schedule;
                 // Persisted window costs (cost_table_directory_from_env; OFF: STRIX_COST_TABLE=0): the
                 // configuration is filled once the route and HTTP capacity are resolved (below).
-                policy.cost_table_configuration = cost_table_config;
+                policy.require_width_identity = options.mtp.decode_policy.require_width_identity;
+                if (!policy.require_width_identity) policy.cost_table_configuration = cost_table_config;
                 policy.cost_table_baseline = options.baseline;
+                policy.width_identities = std::move(width_identities);
+                if (policy.require_width_identity) {
+                    policy.width_proof = mtp_width_proof;
+                    for (const auto rows : row_set) if (rows == 4U || rows == 8U) {
+                        const auto& width_identity = policy.width_identities[rows == 4U ? 0U : 1U];
+                        std::cerr << "mtp-verify-width rows=" << rows << " admission="
+                                  << (strix::spec::mtp_verify_width_admitted(rows, width_identity, policy.width_proof)
+                                          ? "identity-proven" : "proof-required") << '\n';
+                    }
+                }
                 auto verifier = std::make_shared<strix::HipMtpWindowVerifier>(std::move(target), std::move(owners),
                     request_parents->resources, request_parents, policy, generations);
                 request_parents->window_setup = {union_steps, union_total, union_generation, retained_total};

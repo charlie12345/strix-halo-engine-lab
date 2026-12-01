@@ -21,6 +21,9 @@
 #include "../common.cuh"
 #include "../step_rows.cuh"
 
+#include <algorithm>
+#include <limits>
+
 namespace strix::cuda_core {
 namespace {
 
@@ -29,6 +32,11 @@ struct MmaArgs {
     float* y[kMmaMaxMulti];
     std::uint32_t out[kMmaMaxMulti];
     std::uint32_t tile_end[kMmaMaxMulti];
+};
+
+struct Sp4MmaArgs {
+    MmaArgs mma;
+    int base[kMmaMaxMulti];
 };
 
 namespace rows = core::rows;
@@ -139,9 +147,40 @@ __device__ __forceinline__ void a_words(const WLoad<F>& l, int h, std::uint32_t 
     }
 }
 
-template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false>
+// Fixed-table SP4 expands exactly to BF16. Keep the codes and scales packed in global memory.
+__device__ __forceinline__ float sp4_value(std::uint32_t code, float scale) {
+    const auto magnitude = static_cast<unsigned>((weight::sp::kPackedDefaultSp4Table >> (8U * (code & 7U))) & 255U);
+    return __fmul_rn(static_cast<float>(magnitude), (code & 8U) ? -scale : scale);
+}
+
+__device__ __forceinline__ void wload_sp4(WLoad<WeightFormat::bf16>& load, const void* base,
+                                          unsigned in, unsigned out, unsigned o0, int g, int qd, unsigned kb, int exponent) {
+    using Storage = weight::sp::SP4Storage;
+    const auto row_bytes = Storage::row_bytes(in);
+    const auto* block = static_cast<const std::uint8_t*>(base) +
+        std::size_t{kb / Storage::groups} * Storage::bytes;
+    const unsigned group = kb % Storage::groups;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const unsigned col = o0 + g + 8 * h;
+        const auto* row = block + (col < out ? col : o0) * row_bytes;
+        const auto* codes = row + (group * Storage::group / 2U) + 4 * qd;
+        const auto packed = __ldg(reinterpret_cast<const std::uint32_t*>(codes));
+        const float scale = __uint_as_float(weight::sp::scale_bits(Storage::scale_byte(row, group), exponent));
+        std::uint32_t words[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) {
+            const unsigned pair = packed >> (8U * i);
+            words[i] = pack_bf16(sp4_value(pair & 15U, scale), sp4_value((pair >> 4U) & 15U, scale));
+        }
+        load.u[h] = make_uint4(words[0], words[1], words[2], words[3]);
+    }
+}
+
+template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false>
 __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std::uint32_t o0, const float* x, std::uint32_t rows, int warp,
-                                        int g, int qd, float (&tot)[NT][4], uint4* stg, int lane, bool upper = false) {
+                                        int g, int qd, float (&tot)[NT][4], uint4* stg, int lane, bool upper = false,
+                                        int exponent = 0, unsigned outputs = 0U) {
     const std::uint32_t nkb = in >> 5;
     const bool staged = F == WeightFormat::q8_0 && (in & 255) == 0;  // rows 16 B aligned: stage 16 rows x 8 blocks (272 B each) through smem
     for (std::uint32_t kb0 = warp * U; kb0 < nkb; kb0 += 8 * U) {
@@ -168,7 +207,9 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
         for (int u = 0; u < U; ++u) {
             const std::uint32_t kb = kb0 + u;
             if (kb < nkb) {
-                if constexpr (SplitOutputs) {
+                if constexpr (Sp4) {
+                    wload_sp4(l[u], base, in, outputs, o0, g, qd, kb, exponent);
+                } else if constexpr (SplitOutputs) {
                     static_assert(F == WeightFormat::bf16);
                     const auto* p = reinterpret_cast<const uint4*>(
                         static_cast<const std::uint16_t*>(base) + static_cast<std::size_t>(o0 + g) * in) + kb * 4 + qd;
@@ -217,7 +258,7 @@ __device__ __forceinline__ int warp_id_of(int t) { return t >> 5; }
 // changed nvcc's thread-index range analysis and the legacy SASS.
 // The staging area is reused for reduction. Element e = nt * 128 + o * 8 + c,
 // where o is the output within the tile and c is the activation row within nt.
-#define STRIX_MMA_TILE_BODY \
+#define STRIX_MMA_TILE_BODY_WEIGHT(Sp4, Exponent) \
     float a0[NT][4], a1[NT][4]; \
 _Pragma("unroll") \
     for (int nt = 0; nt < NT; ++nt) \
@@ -228,7 +269,7 @@ _Pragma("unroll") \
         if constexpr (FUSED) prefetch_tile<F>(w1, in, o0); \
     } \
     pdl_wait(); \
-    mma_dot<F, NT, TERMS, U>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane); \
+    mma_dot<F, NT, TERMS, U, false, Sp4>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out); \
     if constexpr (FUSED) { __syncwarp(); mma_dot<F, NT, TERMS, U>(w1, in, o0, x, rows, warp, g, qd, a1, stg, lane); } \
     __syncthreads(); \
 _Pragma("unroll") \
@@ -251,7 +292,7 @@ _Pragma("unroll") \
             if constexpr (FUSED) u = __fadd_rn(u, red[1][w][e]); \
         } \
         const std::uint32_t r = (e >> 7) * 8 + (e & 7), o = o0 + ((e & 127) >> 3); \
-        if (r >= rows) continue; \
+        if (r >= rows || (Sp4 && o >= out)) continue; \
         const std::size_t idx = static_cast<std::size_t>(r) * out + o; \
         float v = s; \
         if constexpr (FUSED) v = __fmul_rn(cc_silu(s), u); \
@@ -259,10 +300,25 @@ _Pragma("unroll") \
         y[idx] = RoundBf16 ? attn::group_indexer::bf16_round(v) : v; \
     }
 
+#define STRIX_MMA_TILE_BODY STRIX_MMA_TILE_BODY_WEIGHT(false, 0)
+
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
 __global__ void __launch_bounds__(256) mma_kernel(MmaArgs ma, const void* w1, const float* x, const float* resid,
                                                   std::uint32_t in, std::uint32_t rows) {
 #include "rows_mma_body.inc"
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256) sp4t_mma1_kernel(Sp4MmaArgs args, const float* x, unsigned in, unsigned rows) {
+    const auto& ma = args.mma;
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int TERMS = 1;
+    constexpr bool FUSED = false, RoundBf16 = false;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+#define STRIX_MMA_TILE_BODY_SP4
+#include "rows_mma_body.inc"
+#undef STRIX_MMA_TILE_BODY_SP4
 }
 
 template <unsigned Width, bool RoundBf16>
@@ -282,7 +338,7 @@ __global__ void __launch_bounds__(256) mma_step_kernel(MmaArgs ma, const float* 
 #include "rows_mma_body.inc"
 }
 
-template <WeightFormat F, int NT>
+template <WeightFormat F, int NT, bool Striped = false>
 __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGroupArgs args, std::uint32_t rows) {
     constexpr int U = F == WeightFormat::bf16 ? 4 : 8;
     constexpr int TERMS = 3;
@@ -299,27 +355,100 @@ __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGro
     decode::locate(args.tiles.first, args.tiles.count, blockIdx.x, member, local);
     const auto& job = args.jobs[member];
     const auto* wsel = job.w;
+    const auto in = job.in, out = job.out, o0 = local * core::rows::kTileOut;
     const auto* x = job.x;
     auto* y = job.y;
     const auto* resid = job.residual;
-    const auto in = job.in, out = job.out, o0 = local * core::rows::kTileOut;
+    if constexpr (Striped) {
+        constexpr unsigned bucket = NT * 8U;
+        const unsigned first = blockIdx.y * bucket;
+        x += std::size_t{first} * in;
+        y += std::size_t{first} * out;
+        if (resid) resid += std::size_t{first} * out;
+        rows = rows - first < bucket ? rows - first : bucket;
+    }
     const bool RoundBf16 = F == WeightFormat::bf16 && job.round_bf16;
     STRIX_MMA_TILE_BODY
 }
 
 #undef STRIX_MMA_TILE_BODY
+#undef STRIX_MMA_TILE_BODY_WEIGHT
 
 #include "rows_bf16_narrow_body.inc"
 #include "controller_block_body.inc"
 
 template <WeightFormat F>
-cudaError_t grouped_by_nt(const MmaGroupArgs& args, std::uint32_t row_count, cudaStream_t stream) {
-    const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(args.tiles.total());
+cudaError_t grouped_by_nt(const MmaGroupArgs& args, std::uint32_t row_count, cudaStream_t stream,
+                          std::uint64_t target_blocks = 0U) {
+    const auto shape = rows::row_grid(row_count, args.tiles.total(), 8U, kMaxRows, target_blocks);
+    const auto geometry = device::decode_geometry::dense_mma(args.tiles.total(), shape.row_blocks);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
+    if (shape.row_blocks > 1U) {
+        switch (shape.rows_per_block / 8U) {
+        case 1U: return launch_pdl(mma_kernel<F, 1, true>, grid, block, stream, args, row_count);
+        case 2U: return launch_pdl(mma_kernel<F, 2, true>, grid, block, stream, args, row_count);
+        case 3U: return launch_pdl(mma_kernel<F, 3, true>, grid, block, stream, args, row_count);
+        default: return launch_pdl(mma_kernel<F, 4, true>, grid, block, stream, args, row_count);
+        }
+    }
     if (row_count <= 8) return launch_pdl(mma_kernel<F, 1>, grid, block, stream, args, row_count);
     if (row_count <= 16) return launch_pdl(mma_kernel<F, 2>, grid, block, stream, args, row_count);
     if (row_count <= 24) return launch_pdl(mma_kernel<F, 3>, grid, block, stream, args, row_count);
     return launch_pdl(mma_kernel<F, 4>, grid, block, stream, args, row_count);
+}
+
+// Move each of the incumbent eight K chains intact to its owning CTA.
+// The epilogue fold still adds all eight individual partials in warp order.
+constexpr unsigned kMinLiveBf16SplitWidth = kBf16RowsSplitChains * 4U * 32U;
+
+__global__ void __launch_bounds__(256) bf16_r1_k_chains(const __grid_constant__ MmaGroupArgs args, float* scratch) {
+    const auto range = rows::split_range(kBf16RowsSplitChains, gridDim.y, blockIdx.y);
+    const unsigned chain = range.begin + threadIdx.x / 32U;
+    if (chain >= range.end) return;  // uniform for one warp
+    const int lane = threadIdx.x & 31, g = lane >> 2, qd = lane & 3;
+    unsigned member;
+    std::uint32_t local;
+    decode::locate(args.tiles.first, args.tiles.count, blockIdx.x, member, local);
+    const auto& job = args.jobs[member];
+    float sum[1][4]{};
+    pdl_trigger();
+    pdl_wait();
+    mma_dot<WeightFormat::bf16, 1, 3, 4>(
+        job.w, job.in, local * rows::kTileOut, job.x, 1U, static_cast<int>(chain), g, qd, sum, nullptr, lane);
+    if (qd == 0) {
+        auto* const dst = scratch + (std::size_t{blockIdx.x} * kBf16RowsSplitChains + chain) * rows::kTileOut;
+        dst[g] = sum[0][0];
+        dst[g + 8] = sum[0][2];
+    }
+}
+
+__global__ void bf16_r1_k_fold(const __grid_constant__ MmaGroupArgs args, const float* scratch) {
+    pdl_wait();
+    pdl_trigger();
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned tile = idx / rows::kTileOut, col = idx % rows::kTileOut;
+    if (tile >= args.tiles.first[args.tiles.count]) return;
+    unsigned member;
+    std::uint32_t local;
+    decode::locate(args.tiles.first, args.tiles.count, tile, member, local);
+    const auto& job = args.jobs[member];
+    const unsigned out = local * rows::kTileOut + col;
+    const auto* part = scratch + std::size_t{tile} * kBf16RowsSplitChains * rows::kTileOut + col;
+    float value = part[0];
+#pragma unroll
+    for (unsigned chain = 1; chain < kBf16RowsSplitChains; ++chain) value = __fadd_rn(value, part[chain * rows::kTileOut]);
+    if (job.residual) value = __fadd_rn(job.residual[out], value);
+    job.y[out] = job.round_bf16 ? attn::group_indexer::bf16_round(value) : value;
+}
+
+cudaError_t launch_bf16_r1_k_chains(const MmaGroupArgs& args, unsigned splits, float* scratch, cudaStream_t stream) {
+    const unsigned cols = args.tiles.total();
+    const dim3 grid(cols, splits);
+    const dim3 block(static_cast<unsigned>(rows::ceil_div(kBf16RowsSplitChains, splits)) * 32U);
+    const auto status = launch_pdl(bf16_r1_k_chains, grid, block, stream, args, scratch);
+    if (status != cudaSuccess) return status;
+    const auto folds = static_cast<unsigned>(rows::ceil_div(std::uint64_t{cols} * rows::kTileOut, 128U));
+    return launch_pdl(bf16_r1_k_fold, dim3(folds), dim3(128U), stream, args, scratch);
 }
 
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
@@ -374,6 +503,43 @@ static bool dense_mma_supported_up_to(const MmaCall& c, unsigned cap) {
     return true;
 }
 
+cudaError_t dense_sp4t_mma1_rows(const core::Sp4Mma1Rows& group, cudaStream_t stream, DenseArith arithmetic) {
+    using namespace core;
+    using Storage = weight::sp::SP4Storage;
+    const auto aligned = [](const void* p, std::uintptr_t bytes) {
+        return p && reinterpret_cast<std::uintptr_t>(p) % bytes == 0U;
+    };
+    static_assert(kMmaMaxMulti == kSp4Mma1MaxProjections);
+    if (arithmetic != DenseArith::mma1 || !aligned(group.input, 16U) || group.width == 0U ||
+        group.width % Storage::elements != 0U || group.rows == 0U || group.rows > kSp4Mma1MaxRows ||
+        group.count == 0U || group.count > group.projections.size())
+        return cudaErrorInvalidValue;
+    Sp4MmaArgs args{};
+    unsigned tiles = 0U;
+    for (unsigned i = 0; i < group.count; ++i) {
+        const auto& p = group.projections[i];
+        if (!aligned(p.weights, 4U) || !aligned(p.output, alignof(float)) || p.outputs == 0U ||
+            p.base < weight::sp::kMinBase || p.base > weight::sp::kMaxBase)
+            return cudaErrorInvalidValue;
+        args.mma.w[i] = p.weights;
+        args.mma.y[i] = p.output;
+        args.mma.out[i] = p.outputs;
+        tiles += 1U + (p.outputs - 1U) / rows::kTileOut;
+        args.mma.tile_end[i] = tiles;
+        args.base[i] = p.base;
+    }
+    for (unsigned i = group.count; i < kSp4Mma1MaxProjections; ++i) args.mma.tile_end[i] = tiles;
+    const auto geometry = device::decode_geometry::dense_mma(tiles);
+    const auto launch = [&]<int NT> {
+        return launch_pdl(sp4t_mma1_kernel<NT>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                          args, group.input, group.width, group.rows);
+    };
+    if (group.rows <= 8U) return launch.template operator()<1>();
+    if (group.rows <= 16U) return launch.template operator()<2>();
+    if (group.rows <= 24U) return launch.template operator()<3>();
+    return launch.template operator()<4>();
+}
+
 bool dense_mma_supported(const MmaCall& c) {
     return dense_mma_supported_up_to(c, kMaxRows);
 }
@@ -387,7 +553,17 @@ cudaError_t dense_bf16_mma3_r1(const MmaGroupTable& args, cudaStream_t stream) {
     return grouped_by_nt<WeightFormat::bf16>(MmaGroupArgs{args}, 1, stream);
 }
 
-cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream) {
+std::size_t dense_mma3_rows_split_floats(const rows::Plan& plan) {
+    if (plan.rows() != 1U) return 0U;
+    std::size_t floats = 0;
+    for (const auto& launch : plan.launches())
+        if (launch.jobs[0].w.has_format(weight::kBf16WeightStorage))
+            floats = std::max(floats, std::size_t{launch.tiles.total()} * kBf16RowsSplitChains * rows::kTileOut);
+    return floats;
+}
+
+cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream, bool fill_waves,
+                                    std::span<float> split_scratch) {
     if (plan.launches().empty() || plan.prologue() != 0) return cudaErrorInvalidValue;
     const auto aligned = [](const void* p, std::uintptr_t bytes) {
         return reinterpret_cast<std::uintptr_t>(p) % bytes == 0;
@@ -408,11 +584,20 @@ cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream)
         }
     }
 
+    const auto target = fill_waves ? plan.target_tiles() : 0U;
     for (const auto& launch : plan.launches()) {
         const MmaGroupArgs args{mma_group_args(launch, kRowsAddResidual, kRowsRoundBf16)};
-        const auto status = launch.jobs[0].w.has_format(weight::kBf16WeightStorage)
-            ? grouped_by_nt<WeightFormat::bf16>(args, plan.rows(), stream)
-            : grouped_by_nt<WeightFormat::q8_0>(args, plan.rows(), stream);
+        const bool bf16 = launch.jobs[0].w.has_format(weight::kBf16WeightStorage);
+        const auto tiles = launch.tiles.total();
+        const auto splits = rows::occupancy_splits(tiles, kBf16RowsSplitChains, target);
+        const auto jobs = std::span(launch.jobs).first(launch.tiles.count);
+        const bool split_bf16 = bf16 && plan.rows() == 1U && splits > 1U &&
+            tiles <= std::numeric_limits<unsigned>::max() / rows::kTileOut &&
+            split_scratch.size() >= std::size_t{tiles} * kBf16RowsSplitChains * rows::kTileOut &&
+            std::ranges::all_of(jobs, [](const auto& job) { return job.in >= kMinLiveBf16SplitWidth; });
+        const auto status = split_bf16 ? launch_bf16_r1_k_chains(args, splits, split_scratch.data(), stream) :
+            bf16 ? grouped_by_nt<WeightFormat::bf16>(args, plan.rows(), stream, target) :
+                   grouped_by_nt<WeightFormat::q8_0>(args, plan.rows(), stream, target);
         if (status != cudaSuccess) return status;
     }
     return cudaSuccess;

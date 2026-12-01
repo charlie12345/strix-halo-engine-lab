@@ -9,6 +9,7 @@
 #include "strix/compact_stage_images.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
@@ -180,7 +181,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS", "STRIX_KNOWN_PREFIX_EXPERT_UNION",
             "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS",
             "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP", "STRIX_PROMPT_BATCH_ROWS", "STRIX_PREFILL_LOGITS_DIGEST",
-            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES",
+            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT",
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
@@ -582,6 +583,18 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             return true;
         }();
         (void)noted;
+    }
+    // FAST decode dense Q6P32 copies (row decode_q6p: explicit environment or a profile column). A dense Q6P32 pack
+    // already supplies the copies of an emulated checkpoint, so the load-time conversion stays off beside it.
+    if (const auto* row = result.options.product_profile.find("decode_q6p")) {
+        const auto& tier = result.options.product_profile;
+        const auto admission = strix::admit_onfly_q6p(row->value == "1",
+            tier.is_turbo() || tier.profile == strix::qwen::profile::Name::fast, enabled("STRIX_Q6P"),
+            !result.options.dense_q6p_pack_path.empty());
+        if (admission == strix::OnflyQ6pAdmission::refused)
+            throw std::invalid_argument("decode_q6p (lossy Q6P32 decode copies) runs only under --profile fast|turbo; "
+                                        "EXACT and quality refuse it (unset STRIX_QWEN_DECODE_Q6P)");
+        result.options.qwen_decode_q6p = admission == strix::OnflyQ6pAdmission::on;
     }
     // TURBO+ weight source: one resolver for the CLI and the server (both build their Options through this function).
     decline_profile_lowbit_on_batching(result.options, result.environment);

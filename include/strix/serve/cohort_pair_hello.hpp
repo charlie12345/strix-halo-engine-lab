@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/pair/handshake.hpp"
-#include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/row_budget.hpp"
 
 namespace strix::serve {

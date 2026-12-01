@@ -1,7 +1,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/descriptor.hpp"
-#include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/spec/arm_selector.hpp"
 
 #include <algorithm>

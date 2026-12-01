@@ -8,6 +8,7 @@
 #include "glm/spec/glm_spec_merge.hpp"
 #include "glm/engine/glm_mem.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <barrier>
 #include <cstring>
@@ -444,6 +445,65 @@ void test_mtp_default() {
         CHECK(!band("fast", w));
         CHECK(!band("fast", prompt(8192), {"--baseline"}));
         CHECK(!band("fast", prompt(8192), {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+    }
+    // A real seal supplies the native product, pack, link and scratch used by this test. Before the
+    // seal, spelling the same execution key is available to the campaign and leaves FAST pending.
+    {
+        constexpr std::string_view id = "glm-pair-pf-wmma-long-fast";
+        const auto row = std::find_if(std::begin(rd::product_ladder_rows), std::end(rd::product_ladder_rows),
+                                      [id](const auto& candidate) { return candidate.promotion == id; });
+        const bool sealed = row != std::end(rd::product_ladder_rows);
+        const Env env;
+        CHECK(rd::promotion_key_wanted(getter(env)) == sealed);
+        CHECK(rd::promotion_key_wanted(getter({{"STRIX_PROMOTION_KEY", "1"}})));
+        const auto reference = sealed ? strix::profile::band_reference(row->over) : strix::profile::BandReference{};
+        constexpr std::string_view device_field = " device=";
+        constexpr std::string_view pack_field = " settings=pack=";
+        rd::PrefillWork work = rd::single_lane_prefill(true, 8193, rd::kTurboPrefillCapacity,
+                                                       rd::kTurboPrefillRows, rd::kTurboPrefillGenerated);
+        if (sealed) {
+            const auto device_at = reference.product.find(device_field);
+            const auto pack_at = reference.remainder.find(pack_field);
+            CHECK(device_at != reference.product.npos && pack_at != reference.remainder.npos);
+            if (device_at != reference.product.npos && pack_at != reference.remainder.npos) {
+                work.product = reference.product.substr(device_at + device_field.size());
+                work.scope = {reference.remainder.substr(pack_at + pack_field.size(), 64), "cli", 2};
+            }
+            const auto link = std::find_if(std::begin(rd::kMeasuredPrefillLayouts), std::end(rd::kMeasuredPrefillLayouts),
+                                           [&](std::string_view value) { return reference.remainder.find(value) != reference.remainder.npos; });
+            CHECK(link != std::end(rd::kMeasuredPrefillLayouts));
+            if (link != std::end(rd::kMeasuredPrefillLayouts)) work.link = *link;
+            work.routed_scratch = reference.remainder.find("-pipeline2-routed-") != reference.remainder.npos;
+        } else {
+            work.product = "gfx1151|Radeon 8060S Graphics|cu20|mem64|clk1000|hip7|drv7";
+            work.scope = {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cli", 2};
+        }
+        const auto select = [&](const char* profile, const rd::PrefillWork& input, const Env& overrides = {}) {
+            const auto request = rd::scan(cat(cat(kDeploy, kDecodeWork), {"--profile", profile}));
+            const auto effective = rd::resolve(request, getter(overrides), facts);
+            return rd::select_prefill_wmma(request, effective, getter(overrides), input);
+        };
+        for (const std::uint64_t prompt : {8193U, 16384U, 32768U}) {
+            work.prompt = prompt;
+            CHECK(select("fast", work) == sealed);
+            CHECK(!select("exact", work));
+            CHECK(!select("fast", work, {{"STRIX_GLM_PF_WMMA", "0"}}));
+        }
+        work.prompt = 32769;
+        CHECK(!select("fast", work));
+        work.prompt = 32768;
+        auto mismatch = work;
+        ++mismatch.capacity;
+        CHECK(!select("fast", mismatch));
+        mismatch = work;
+        --mismatch.generated;
+        CHECK(!select("fast", mismatch));
+        mismatch = work;
+        mismatch.scope.route = "serve";
+        CHECK(!select("fast", mismatch));
+        mismatch = work;
+        mismatch.scope.pack_sha256 = {};
+        CHECK(!select("fast", mismatch));
     }
     const auto off = resolve_head({"--mtp", "0"});
     std::string why;

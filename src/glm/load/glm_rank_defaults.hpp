@@ -391,6 +391,15 @@ inline PrefillWork serve_prefill_work(bool pair_ready, bool fresh, std::uint64_t
     return work;
 }
 
+inline strix::profile::JointWorkload prefill_workload(const PrefillWork& work) {
+    return {work.prompt, work.capacity, work.lanes, work.rows, work.rows, 1, 0, work.generated};
+}
+
+inline std::string prefill_promotion_execution(const PrefillWork& work, std::string_view settings) {
+    return strix::profile::ladder_promotion_execution(
+        {"hip", work.product, prefill_workload(work), settings, work.scope});
+}
+
 inline std::optional<strix::profile::Resolution> resolve_product(const Request& r, const EnvGet& env, bool baseline,
                                                                 const PrefillWork& work = {}) {
     const auto profile_env = [&](const char* key) -> const char* {
@@ -405,11 +414,11 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     auto inputs = r.product;
     inputs.env = profile_env;
     const auto settings = prefill_settings(work.link, work.routed_scratch);
-    const p::JointWorkload workload{work.prompt, work.capacity, work.lanes, work.rows, work.rows, 1, 0, work.generated};
+    const auto workload = prefill_workload(work);
     const auto execution = work.pair_ready && !work.promotion_only
         ? p::ladder_execution({"hip", kTurboPrefillDevice, workload, settings}) : std::string{};
     const auto promotion = work.pair_ready
-        ? p::ladder_promotion_execution({"hip", work.product, workload, settings, work.scope}) : std::string{};
+        ? prefill_promotion_execution(work, settings) : std::string{};
     inputs.regime = {p::Phase::prefill, work.prompt, work.lanes,
                      execution.empty() && promotion.empty() ? std::string_view{} : kTurboPrefillDevice, execution};
     inputs.regime.promotion_execution = promotion;

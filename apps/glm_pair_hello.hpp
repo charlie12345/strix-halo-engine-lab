@@ -7,13 +7,18 @@
 #include "strix/dist/transport.hpp"
 #include "strix/glm/engine.hpp"
 #include "strix/pair/handshake_hip.hpp"
+#include "strix/profile/promotion_scope.hpp"
+
+#include <algorithm>
+#include <cstring>
 
 namespace strix::glm::rank_defaults {
 
 // Runs on the raw host link before an automatic row or layout admission can enter a different sequence.
 inline bool agree_glm_pair(dist::Transport& transport, const engine::Options& opt, const Effective& eff,
                            bool serving, bool gpu_direct, std::uint32_t capabilities,
-                           std::uint64_t prompt_and_decode = 0, std::uint64_t lane_contract = 0, bool turbo = false) {
+                           std::uint64_t prompt_and_decode = 0, std::uint64_t lane_contract = 0, bool turbo = false,
+                           profile::PromotionScope* promotion = nullptr, std::string_view promotion_link = {}) {
     try {
         auto hello = pair::native_hello(serving ? 0x32534c47U : 0x32524c47U, opt.rank);  // "GLS2" / "GLR2"
         std::vector<ModelContentFile> files;
@@ -53,7 +58,18 @@ inline bool agree_glm_pair(dist::Transport& transport, const engine::Options& op
             "model depth or MTP window", "MTP adaptive policy", "prompt or decode count", "serve lane or import policy",
             "effective runtime flags", "indexer score mode"};
         hello.offers[0] = turbo ? 1U : 0U;
+        // Offers may differ without refusing the pair. Both ranks discard a scoped promotion when either
+        // device product, pack or negotiated link disagrees. Unscoped FAST rows use their original offer.
+        if (promotion && promotion->known() && !promotion->product.empty()) {
+            const std::string scope = promotion->product + '|' + promotion->pack_sha256 + '|' +
+                std::string(promotion_link);
+            const auto digest = strix::sha256_bytes_fast(std::as_bytes(std::span{scope.data(), scope.size()}));
+            static_assert(sizeof(hello.offers) <= sizeof(digest.bytes));
+            std::memcpy(&hello.offers[1], digest.bytes.data(), sizeof(hello.offers) - sizeof(hello.offers[0]));
+        }
         const auto peer = pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); }, fields);
+        if (promotion && !std::equal(hello.offers.begin() + 1, hello.offers.end(), peer.offers.begin() + 1))
+            *promotion = {};
         return turbo && peer.offers[0] != 0U;
     } catch (const std::exception& e) {
         transport.abort(e.what());

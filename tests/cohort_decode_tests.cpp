@@ -273,9 +273,16 @@ void test_proposal_depth() {
     rooms.fill(7U);
     planner.plan(rooms, lanes, 64U, 0U, CycleCost{1.0, 100.0}, 0.8, 2.0);
     check(std::ranges::all_of(rooms, [](auto room) { return room == 1U; }), "cold lanes sample one draft within the budget");
-    check(padded_verify_width(96U, 512U, 64U, 8U) == 512U &&
-          padded_verify_width(320U, 512U, 64U, 8U) == 512U &&
-          padded_verify_width(42U, 32U, 8U, 8U) == 0U, "active depth changes within one padded verify geometry");
+    check(padded_verify_width(33U, 64U) == 48U && padded_verify_width(49U, 64U) == 64U &&
+          padded_verify_width(96U, 512U) == 96U && padded_verify_width(97U, 512U) == 128U &&
+          padded_verify_width(129U, 512U) == 192U && padded_verify_width(193U, 512U) == 256U &&
+          padded_verify_width(320U, 512U) == 384U && padded_verify_width(385U, 512U) == 512U &&
+          padded_verify_width(513U, 1024U) == 768U && padded_verify_width(769U, 1024U) == 1024U,
+          "mixed verify rounds choose the smallest fitting class from live rows");
+    check(padded_verify_width(0U, 64U) == 0U && padded_verify_width(42U, 32U) == 0U &&
+          padded_verify_width(1025U, 2048U) == 0U, "mixed verify rejects empty or oversized rounds");
+    check(padded_verify_width(42U, 45U) == 42U && padded_verify_width(129U, 160U) == 129U,
+          "mixed verify can replay live rows at a capacity between classes");
 }
 
 class ResidentRoundFixture : public ProposalDepthFixture {

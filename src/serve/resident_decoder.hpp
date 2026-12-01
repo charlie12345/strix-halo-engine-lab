@@ -3703,16 +3703,21 @@ private:
                                                     [[maybe_unused]] ResidentAppendKind kind,
                                                     bool resident = false) const {
         if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() ||
-            lanes.size() < 2U || slot_directory_.span().empty() || !kv_windows_supported()) return 0U;
-        static const bool pad_depth = serve::dynamic_draft_depth_enabled();
-        if (!resident && pad_depth && cohort_policy_.widths == exec::CohortWidths::classes) {
+            !cohort_policy_.enabled || lanes.size() < 2U || slot_directory_.span().empty() || !kv_windows_supported()) return 0U;
+        if (cohort_policy_.widths == exec::CohortWidths::classes) {
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
             if (kind == ResidentAppendKind::verify) capacity = std::min(capacity, kMaxVerifyRows);
 #endif
-            const auto padded = serve::padded_verify_width(rows, capacity, static_cast<std::uint32_t>(lanes.size()),
-                                                            max_slot_window());
-            if (const auto width = cohort_policy_.decode_width(padded, capacity); width != 0U) return width;
+            if (serve::dense_verify_buckets_enabled()) return serve::padded_verify_width(rows, capacity);
+
+            static const bool pad_depth = serve::dynamic_draft_depth_enabled();
+            if (!resident && pad_depth) {
+                const auto worst_case = serve::cohort_verify_rows(static_cast<std::uint32_t>(lanes.size()),
+                                                                 max_slot_window(), capacity);
+                if (const auto width = cohort_policy_.decode_width(std::max(rows, worst_case), capacity); width != 0U)
+                    return width;
+            }
         }
         const auto width = cohort_policy_.decode_width(rows, mixed_verify_rows_);
 #if !defined(__HIPCC__)

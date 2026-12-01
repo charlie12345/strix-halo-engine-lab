@@ -1,9 +1,11 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/exec/cohort_limits.hpp"
 #include "strix/serve/row_budget.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -111,13 +113,20 @@ private:
     std::vector<float> probabilities_;
 };
 
-// A binding that already masks padded rows can replay one geometry for
-// different active depths at a given lane count and physical capacity.
-[[nodiscard]] constexpr std::uint32_t padded_verify_width(std::uint32_t active, std::uint32_t capacity,
-                                                           std::uint32_t lanes, std::uint32_t max_window) noexcept {
+[[nodiscard]] inline bool dense_verify_buckets_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_DENSE_VERIFY_BUCKETS", true);
+    return enabled;
+}
+
+// Only bindings that mask padding and preserve per-row arithmetic use this ladder.
+[[nodiscard]] constexpr std::uint32_t padded_verify_width(std::uint32_t active, std::uint32_t capacity) noexcept {
+    constexpr std::array widths{1U, 2U, 4U, 8U, 16U, 32U, 48U, 64U, 96U, 128U,
+                                192U, 256U, 384U, 512U, 768U, exec::kCohortTableMaxRows};
+    capacity = std::min(capacity, exec::kCohortTableMaxRows);
     if (active == 0U || active > capacity) return 0U;
-    const auto ceiling = std::min<std::uint64_t>(capacity, std::uint64_t{lanes} * max_window);
-    return std::max(active, static_cast<std::uint32_t>(ceiling));
+    const auto bucket = *std::lower_bound(widths.begin(), widths.end(), active);
+    // At a non-class capacity, keep the same unpadded replay as other cohort forwards.
+    return bucket <= capacity ? bucket : active;
 }
 
 }  // namespace strix::serve

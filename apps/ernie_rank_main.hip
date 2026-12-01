@@ -11,8 +11,8 @@
 //                    HIDDEN.tsv: the host run's per position / layer RMS + sha256 of the streams: the trace)
 // Prints per chat: prefill rows, TTFT, decode tok/s, ids and the count equal to EXPECT (host ids), and the seam
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
-#include "strix/serve/sampling_cli.hpp"
 #include "ernie/hip/rank_device.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
 #include "ernie/hip/tp_rank.hpp"
@@ -459,7 +459,7 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
     return 0;
 }
 
-// --tp: the pair tensor-parallel pass (src/ernie/hip/tp_rank.hpp), both ranks with the same arguments (each node holds the
+// The tensor-parallel pair (src/ernie/hip/tp_rank.hpp) runs the lead's requests on both ranks (each node holds the
 // whole checkpoint in --model). The pair transport opens after the load (STRIX_TP_TRANSPORT, default usb4auto; the
 // device-waited channel route unless STRIX_TP_CHANNEL=0). Per chat: prompt in pieces of 16 rows, greedy decode of
 // --generate tokens. Prints per rank: load, prefill ms, decode ms per token, joins per token, ids equal to EXPECT, and
@@ -477,38 +477,69 @@ struct LateGather {  // the gather callback bound once the pair transport is ope
 };
 
 int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigned generate,
+           const pr::RankOptions& plan, strix::dist::OpenedTransport opened,
            const strix::TokenSamplingPolicy& sampling) {
     const unsigned rank = settings.rank;
     hipStream_t stream = nullptr;
     dev::check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "tp stream");
     LateGather late;
     const std::string draft_mode(settings.draft_depth == 0U ? std::string_view("off") : pr::draft_mode(settings));
-    const bool speculate = draft_mode != "off";
-    const bool sampled = strix::token_sampling_enabled(sampling);
+    const bool pair_rounds = plan.speculate;
+    const bool speculate = rank == strix::ernie::kTpDrafterRank && draft_mode != "off";
+    const bool witness = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WITNESS", false);
+    if (witness && pair_rounds) throw std::invalid_argument("TP prefill witness requires greedy decode with --draft off");
     const auto t_load = clock_type::now();
-    dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream, speculate, sampled);
+    dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
+                       speculate, plan.wide_prefill, plan.split_head);
+    dev::StepClock prefill_clock;
+    const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
+    if (profile_prefill) device.profile_prefill(&prefill_clock);
     std::optional<dev::RankDsparkBinding<dev::TpRank>> draft;
     if (speculate && rank == strix::ernie::kTpDrafterRank) draft.emplace(device, draft_mode);
     std::printf("rank%u tp load_s=%.1f device_GiB=%.2f experts=[%u,%u)\n", rank, ms_since(t_load) / 1000.0,
                 static_cast<double>(device.weights().device_bytes()) / 1073741824.0, device.kept_first(), device.kept_end());
     std::fflush(stdout);
-    const char* transport = strix::envcfg::text("STRIX_TP_TRANSPORT");
-    auto opened = strix::dist::open_pair(transport ? transport : "usb4auto", rank);
     if (!opened.receipt.empty()) std::printf("rank%u tp transport: %s\n", rank, opened.receipt.c_str());
-    const bool channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true);
     auto tpg = std::make_unique<strix::xport::tp_gather::HipPairGather>(std::move(opened), rank,
-                                                                       dev::TpRank::kWireFloats * sizeof(float), stream, channel);
+        dev::TpRank::gather_bytes(plan.wide_prefill), stream, plan.channel);
     late.gather = tpg.get();
     const strix::dist::PairAbortOnUnwind abort_on_failure(&tpg->host_transport(), rank);
-    std::printf("rank%u tp route: %s draft=%s\n", rank, strix::pair::gather_route_name(tpg->link().route()), draft_mode.c_str());
+    std::printf("rank%u tp route: %s draft=%s prefill=%s\n", rank, strix::pair::gather_route_name(tpg->link().route()),
+                rank == 0U ? draft_mode.c_str() : pair_rounds ? "follow" : "off", plan.wide_prefill ? "wide" : "small");
     std::uint64_t control = std::uint64_t{1} << 32U;  // one control sequence for every host message of the pair
     const strix::spec::pair_round::Exchange exchange = [&](const std::uint8_t* mine, std::uint8_t* peer) {
         tpg->exchange_control(mine, peer, strix::spec::pair_round::kMessageBytes, control++);
     };
+    const auto print_prefill = [&](std::size_t chat) {
+        const auto& stats = device.prefill_stats();
+        std::printf("rank%u tp prefill chat=%zu piece_rows=%u joins=%llu sent_bytes=%llu\n", rank, chat, stats.piece_rows,
+                    static_cast<unsigned long long>(stats.joins), static_cast<unsigned long long>(stats.wire_bytes));
+        if (profile_prefill) {
+            std::printf("rank%u tp prefill stages chat=%zu", rank, chat);
+            for (unsigned i = 0; i < dev::StepClock::kSteps; ++i) {
+                const auto stage = static_cast<dev::Step>(i);
+                std::printf(" %s_ms=%.2f", dev::StepClock::name(stage), prefill_clock.ms(stage));
+            }
+            std::printf("\n");
+        }
+    };
     unsigned all_equal = 0, agreed = 0, with_expect = 0;
-    for (std::size_t c = 0; c < chats.size(); ++c) {
-        const auto& chat = chats[c];
-        if (speculate || sampled) {  // the rounds check that both ranks end at the same position (pair_follow's end message)
+    std::size_t c = 0;
+    for (;; ++c) {
+        Chat incoming;
+        auto& host = tpg->host_transport();
+        const auto chat_id = static_cast<unsigned>(c);
+        if (rank == 0U) {
+            if (c == chats.size()) {
+                pr::lead_done(host);
+                break;
+            }
+            pr::send_tp_prompt(host, chat_id, chats[c].prompt, generate);
+        } else if (!pr::receive_tp_prompt(host, chat_id, settings.context, incoming.prompt, generate)) {
+            break;
+        }
+        const auto& chat = rank == 0U ? chats[c] : incoming;
+        if (pair_rounds) {  // the rounds check that both ranks end at the same position (pair_follow's end message)
             std::vector<std::uint32_t> ids;
             const auto joins0 = device.joins();
             std::uint64_t mine = 1, peer = 0;
@@ -517,7 +548,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
                 request.prompt = chat.prompt;
                 request.max_tokens = generate;
                 request.sampling = sampling;
-                request.chat = static_cast<unsigned>(c);
+                request.chat = chat_id;
                 request.context = settings.context;
                 request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
                 const auto r = pr::tp_generate(device, exchange, draft ? draft->hooks() : pr::FollowerDraft{}, request, draft_mode,
@@ -534,11 +565,11 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
                             "tok_s=%.2f joins_per_token=%.1f ids_equal=%u/%zu finish=%s\n",
                             c, chat.prompt.size(), r.ttft_ms, r.generated, static_cast<unsigned long long>(r.cycles),
                             decode_ms / steps, 1000.0 * steps / decode_ms,
-                            static_cast<double>(device.joins() - joins0) / steps, equal,
+                            static_cast<double>(device.joins() - joins0 - device.prefill_stats().joins) / steps, equal,
                             std::min(ids.size(), chat.expect.size()), r.finish.c_str());
                 if (!r.speculation.empty()) std::printf("rank0 tp spec chat %zu speculation %s\n", c, r.speculation.c_str());
                 std::printf("rank0 tp ids");
-                for (std::size_t i = 0; i < ids.size() && i < 64U; ++i) std::printf(" %u", ids[i]);
+                for (const auto token : ids) std::printf(" %u", token);
                 std::printf("\n");
             } else {
                 const auto f = pr::tp_follow(device, exchange, chat.prompt);
@@ -548,6 +579,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
             }
             tpg->exchange_control(&mine, &peer, sizeof(mine), control++);
             if (mine == peer) ++agreed;
+            print_prefill(c);
             std::fflush(stdout);
             continue;
         }
@@ -556,6 +588,12 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
         const auto t0 = clock_type::now();
         std::uint32_t id = device.step(chat.prompt, 0U);
         const double prefill_ms = ms_since(t0);
+        print_prefill(c);
+        if (witness) {
+            const auto hashes = device.prefill_witness(static_cast<unsigned>(chat.prompt.size()));
+            std::printf("rank%u tp witness chat=%zu state=%016llx scores=%016llx\n", rank, c,
+                        static_cast<unsigned long long>(hashes.state), static_cast<unsigned long long>(hashes.scores));
+        }
         ids.push_back(id);
         const auto joins0 = device.joins();
         const auto t1 = clock_type::now();
@@ -583,21 +621,21 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
                     mine == peer ? "yes" : "NO");
         if (rank == 0U) {
             std::printf("rank0 tp ids");
-            for (std::size_t i = 0; i < ids.size() && i < 64U; ++i) std::printf(" %u", ids[i]);
+            for (const auto token : ids) std::printf(" %u", token);
             std::printf("\n");
         }
         std::fflush(stdout);
     }
     tpg->finish();
-    std::printf("RESULT tp chats=%zu ids_equal_chats=%u ranks_agree=%u\n", chats.size(), all_equal, agreed);
+    std::printf("RESULT tp chats=%zu ids_equal_chats=%u ranks_agree=%u\n", c, all_equal, agreed);
     tpg.reset();
     (void)hipStreamDestroy(stream);
-    return agreed == chats.size() && all_equal == with_expect ? 0 : 3;
+    return agreed == c && all_equal == with_expect ? 0 : 3;
 }
 
 int run(int argc, char** argv) {
     strix::serve::SamplingCli sampling;
-    bool tp = false;
+    auto layout = pr::RankLayout::automatic;
     unsigned generate = 16;
     pr::Settings settings;
     bool print_effective_config = false;
@@ -614,8 +652,11 @@ int run(int argc, char** argv) {
             if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
             return args[++i];
         };
-        if (a == "--tp") {
-            tp = true;
+        if (a == "--tp" || a == "--layer-cut") {
+            const auto requested = a == "--tp" ? pr::RankLayout::tensor : pr::RankLayout::layer_cut;
+            if (layout != pr::RankLayout::automatic && layout != requested)
+                throw std::invalid_argument("--tp conflicts with --layer-cut");
+            layout = requested;
             continue;
         }
         if (pr::take_pair_option(args, i, settings)) continue;
@@ -650,14 +691,17 @@ int run(int argc, char** argv) {
         } else throw std::invalid_argument("unknown argument " + a);
     }
     if (print_effective_config) {
-        std::printf("%s\n", pr::profile_json(settings).c_str());
+        auto config = pr::profile_json(settings);
+        config.pop_back();
+        config += ",\"rank_layout_requested\":\"" + std::string(pr::rank_layout_name(layout)) + "\"}";
+        std::printf("%s\n", config.c_str());
         return 0;
     }
     const auto sampling_policy = sampling.policy();
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--expert-pack FILE]"
-                                    " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
+                                    " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
     pr::resolve_settings(settings);
     const char* iu4 = strix::envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
@@ -668,9 +712,40 @@ int run(int argc, char** argv) {
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
             throw std::invalid_argument("chat too long for --ctx " + std::to_string(settings.context));
-    if (tp) {
-        if (chats.empty()) throw std::invalid_argument("--tp needs --chat on both ranks");
-        return tp_run(settings, chats, generate, sampling_policy);
+    const bool offline = !replay_dir.empty() || !step_lengths.empty() || !decode_lengths.empty();
+    if (offline && layout == pr::RankLayout::tensor)
+        throw std::invalid_argument("--tp requires a paired chat run");
+    std::unique_ptr<strix::dist::Transport> link;
+    if (!offline) {
+        const bool trace = std::ranges::any_of(chats, [](const Chat& chat) { return !chat.hidden.empty(); });
+        // A provisional FAST default has no TP qualification. Keep explicit numerical requests on the layer cut.
+        const bool use_decoded_tile = settings.decoded_tile &&
+            (settings.product.allow_pending || settings.product.find("decoded_tile")->status != strix::profile::Status::provisional);
+        const pr::RankOptions options{
+            .layout = layout,
+            .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4 && !use_decoded_tile &&
+                                !settings.window_given && settings.window_costs.empty(),
+            .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
+            .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),
+            // Sampling uses the same pair round with a complete head, even with no drafter.
+            .speculate = strix::token_sampling_enabled(sampling_policy) ||
+                         (settings.draft_depth != 0U && pr::draft_mode(settings) != "off"),
+            .split_head = strix::envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true),
+            .context = settings.context,
+        };
+        const char* tp_transport = layout == pr::RankLayout::tensor ? strix::envcfg::text("STRIX_TP_TRANSPORT") : nullptr;
+        const auto t_link = clock_type::now();
+        auto opened = tp_transport ? strix::dist::open_pair(tp_transport, rank)
+                                   : strix::pair::open_device_link(rank, "ERNIE", settings.port);
+        const auto plan = pr::agree_rank_layout(*opened.host, rank, options);
+        std::printf("rank%u pair layout=%s link_s=%.1f\n", rank, pr::rank_layout_name(plan.layout).data(),
+                    ms_since(t_link) / 1000.0);
+        if (plan.layout == pr::RankLayout::tensor) {
+            std::printf("rank%u pair arithmetic=checkpoint-order%s\n", rank,
+                        settings.decoded_tile ? " decoded_tile=provisional-declined" : "");
+            return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
+        }
+        link = std::move(opened.host);
     }
 
     // Probes of the native rank: host trace per layer, seam digest of the prompt rows.
@@ -719,10 +794,8 @@ int run(int argc, char** argv) {
 
     const std::string draft_mode(settings.draft_depth == 0U ? std::string_view("off") : pr::draft_mode(settings));
     dev::DsparkBinding draft(device, draft_mode);
-    auto link = strix::pair::open_link(rank, "ERNIE", settings.port);
-    std::printf("ernie rank %u link open s=%.1f\n", rank, ms_since(t_load) / 1000.0);
     if (rank == 0U) {
-        unsigned all_equal = 0;
+        unsigned all_equal = 0, with_expect = 0;
         for (std::size_t c = 0; c < chats.size(); ++c) {
             const auto& chat = chats[c];
             std::vector<std::uint32_t> ids;
@@ -738,6 +811,7 @@ int run(int argc, char** argv) {
             unsigned equal = 0;
             for (std::size_t i = 0; i < ids.size() && i < chat.expect.size(); ++i) equal += ids[i] == chat.expect[i];
             const bool same = !chat.expect.empty() && equal == ids.size();
+            with_expect += !chat.expect.empty();
             all_equal += same;
             std::printf("chat %zu prompt=%zu ttft_ms=%.1f decode_tok_s=%.3f ids_equal=%u/%zu %s seam_digest sum=%.9g "
                         "sumsq=%.9g n=%zu\nids", c, chat.prompt.size(), result.ttft_ms,
@@ -751,7 +825,7 @@ int run(int argc, char** argv) {
         }
         pr::lead_done(*link);
         std::printf("RESULT first-token chats=%zu ids_equal_chats=%u\n", chats.size(), all_equal);
-        return all_equal == chats.size() ? 0 : 3;
+        return all_equal == with_expect ? 0 : 3;
     }
 
     (void)pr::follow(device, *link, draft.hooks());

@@ -8,6 +8,7 @@
 #include "strix/pair/lane_overlap.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
@@ -54,6 +55,10 @@ public:
         in_->cv.wait(lock, [&] { return in_->closed || in_->bytes.size() >= message.size(); });
         if (in_->bytes.size() < message.size()) throw std::runtime_error("follower link closed");
         for (auto& b : message) { b = in_->bytes.front(); in_->bytes.pop_front(); }
+    }
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) {
+        send(out);
+        receive(in);
     }
     void abort(const std::string&) {
         {
@@ -1128,6 +1133,66 @@ void served_concurrency() {
     check(draft_lanes > 1U, "local grouped DSpark rotates proposals beyond the first slot");
 }
 
+void native_rank_layout() {
+    pr::RankOptions lead{.context = pr::kContextLimit}, follow = lead;
+    check(pr::resolve_rank_layout(lead, follow).layout == pr::RankLayout::tensor, "checkpoint pair defaults to TP");
+    ++follow.context;
+    check(pr::resolve_rank_layout(lead, follow).layout == pr::RankLayout::layer_cut, "different context keeps layer cut");
+    follow.context = lead.context;
+    follow.tensor_supported = false;
+    check(pr::resolve_rank_layout(lead, follow).layout == pr::RankLayout::layer_cut, "a cut-only request keeps both ranks on the cut");
+    bool refused = false;
+    lead.layout = pr::RankLayout::tensor;
+    try { (void)pr::resolve_rank_layout(lead, follow); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "explicit TP refuses a cut-only pair");
+    follow.tensor_supported = true;
+    follow.layout = pr::RankLayout::layer_cut;
+    refused = false;
+    try { (void)pr::resolve_rank_layout(lead, follow); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "conflicting explicit layouts fail before loading");
+    lead.layout = follow.layout = pr::RankLayout::automatic;
+    lead.speculate = true;
+    follow.wide_prefill = follow.channel = false;
+
+    const auto to_follow = std::make_shared<Channel>(), to_lead = std::make_shared<Channel>();
+    MemLink a(to_follow, to_lead), b(to_lead, to_follow);
+    std::array<pr::RankOptions, 2> plans;
+    const std::vector<std::uint32_t> input{2U, 0U, 9U};
+    std::vector<std::uint32_t> prompt;
+    unsigned generate = 0;
+    bool accepted = false, ended = false;
+    std::exception_ptr failure;
+    std::jthread other([&] {
+        try {
+            plans[1] = pr::agree_rank_layout(b, 1U, follow);
+            accepted = pr::receive_tp_prompt(b, 0U, follow.context, prompt, generate);
+            ended = !pr::receive_tp_prompt(b, 1U, follow.context, prompt, generate);
+        } catch (...) {
+            failure = std::current_exception();
+            b.abort("test follower failed");
+        }
+    });
+    try {
+        plans[0] = pr::agree_rank_layout(a, 0U, lead);
+        pr::send_tp_prompt(a, 0U, input, 11U);
+        pr::lead_done(a);
+    } catch (...) {
+        a.abort("test lead failed");
+        throw;
+    }
+    other.join();
+    if (failure) std::rethrow_exception(failure);
+    for (const auto& plan : plans)
+        check(plan.layout == pr::RankLayout::tensor && plan.speculate && !plan.split_head && !plan.wide_prefill && !plan.channel,
+              "peer options agree on wire and leader's draft mode");
+    check(accepted && ended && prompt == input && generate == 11U, "TP frames lead-only tokens and clean shutdown");
+
+    pr::send_tp_prompt(a, 0U, input, 4U);
+    refused = false;
+    try { (void)pr::receive_tp_prompt(b, 0U, 6U, prompt, generate); } catch (const std::runtime_error&) { refused = true; }
+    check(refused, "TP rejects out-of-context peer prompts before reading the payload");
+}
+
 void options() {
     const auto parse = [](std::vector<std::string> args) {
         pr::Settings s;
@@ -1221,6 +1286,7 @@ int main() {
         default_arms_identity(1.0F);
         draft_frontier();
         options();
+        native_rank_layout();
         served_local_groups();
         served_concurrency();
     } catch (const std::exception& e) {

@@ -20,6 +20,7 @@
 
 #include "strix/ernie/draft.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/pair/rank_layout.hpp"
 #include "strix/pair/cohort_layers.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/speculation_default.hpp"
@@ -261,6 +262,17 @@ inline void resolve_settings(const Settings& settings) {
     if (settings.model.empty()) throw std::invalid_argument("--model DIR (this rank's checkpoint copy) is required");
 }
 
+using ::strix::pair::RankLayout;
+using ::strix::pair::RankOptions;
+using ::strix::pair::rank_layout_name;
+using ::strix::pair::resolve_rank_layout;
+
+template <class Link>
+RankOptions agree_rank_layout(Link& link, unsigned rank, const RankOptions& options) {
+    constexpr std::uint32_t kNativeRankProtocol = 0x45525031U;  // ERNIE rank startup v1
+    return ::strix::pair::agree_rank_layout(link, rank, options, kNativeRankProtocol, kContextMax);
+}
+
 // ---- the request loops ------------------------------------------------------------------------------------------------
 // Both devices: reset(); stage_ops(chat) -> layers::StageOps of the rank for the prompt windows (rank 0 embeds the
 // window's ids, rank 1 runs the head on the last row of the last window); make_staging(bytes) -> the seam staging of the
@@ -427,6 +439,30 @@ LeadResult lead_generate(Device& device, Link& link, const LeadRequest& request)
 
 template <class Link>
 void lead_done(Link& link) { send_value(link, RequestHeader{kRequestProtocol, 0U, 0U, 0U, 0U, 0U}); }
+
+// TP has the whole prompt on both ranks. Keep the same lead-only prompt contract as the layer pipeline.
+template <class Link>
+void send_tp_prompt(Link& link, unsigned chat, std::span<const std::uint32_t> prompt, unsigned generate) {
+    send_value(link, RequestHeader{kRequestProtocol, static_cast<std::uint32_t>(prompt.size()), generate, chat, 0U, 0U});
+    link.send(std::as_bytes(prompt));
+}
+
+template <class Link>
+bool receive_tp_prompt(Link& link, unsigned chat, unsigned context, std::vector<std::uint32_t>& prompt, unsigned& generate) {
+    RequestHeader h{};
+    receive_value(link, h);
+    if (h.protocol != kRequestProtocol || h.flags != 0U || h.window != 0U)
+        throw std::runtime_error("ERNIE TP: invalid prompt header");
+    if (h.rows == 0U && h.tokens == 0U && h.chat == 0U) return false;
+    if (h.chat != chat || h.rows == 0U || h.rows >= context || h.tokens == 0U ||
+        h.tokens > context - h.rows)
+        throw std::runtime_error("ERNIE TP: invalid prompt extent");
+    prompt.resize(h.rows);
+    link.receive(std::as_writable_bytes(std::span(prompt)));
+    generate = h.tokens;
+    return true;
+}
+
 
 // Target-state hooks for the rank that owns the model drafter.
 struct FollowerDraft {

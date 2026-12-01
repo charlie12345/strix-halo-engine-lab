@@ -12,14 +12,17 @@ namespace strix::attn_core {
 struct DecodeLaneTile {
     static constexpr unsigned rows = 4U;
 
+    template <unsigned SegmentRows = rows, class ContinuesWindow>
 #if defined(__CUDACC__) || defined(__HIPCC__)
     __host__ __device__
 #endif
-    static unsigned count(unsigned first, unsigned limit, auto continues_window) {
-        const unsigned in_segment = first % rows;
+    static constexpr unsigned count(unsigned first, unsigned limit, ContinuesWindow continues_window) {
+        static_assert(SegmentRows > 0U);
+        if (first >= limit) return 0U;
+        const unsigned in_segment = first % SegmentRows;
         if (in_segment != 0U && continues_window(first)) return 0U;
         unsigned count = 1U;
-        while (count < rows - in_segment && count < limit - first && continues_window(first + count)) ++count;
+        while (count < SegmentRows - in_segment && count < limit - first && continues_window(first + count)) ++count;
         return count;
     }
 };

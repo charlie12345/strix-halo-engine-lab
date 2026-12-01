@@ -420,10 +420,39 @@ void plane_slot_tests() {
     check(capped.slots == 2 && capped.keep_plane, "plane: an explicit KV cap the plane does not lower keeps it");
     const auto rows = resident_kv_slots_with_plane(300, 1000, 0, 0, 100, 3, 50);  // 3 rows either way
     check(rows.slots == 3 && rows.keep_plane, "plane: a row cap the plane does not lower keeps it");
-    // A plane larger than the used bytes never frees more than they hold.
+    // Returning a plane cannot return the separately resident slot.
     const auto oversized = resident_kv_slots_with_plane(900, 1000, 0, 0, 10, 1000, 5000);
-    check(oversized.slots == resident_kv_slots(900, 1000, 0, 0, 10, 1000) && oversized.keep_plane,
-          "plane: released bytes are capped by the used bytes");
+    check(oversized.slots == resident_kv_slots(990, 1000, 0, 0, 10, 1000) && !oversized.keep_plane,
+          "plane: retain the separately resident slot bytes");
+}
+
+void wide_reservation_tests() {
+    constexpr CohortStepLimits capped{192U, 256U};
+    static_assert(capped.rows(1024U) == 192U && capped.slots(256U) == 192U);
+    static_assert(CohortStepLimits{}.slots(256U) == 256U);
+    static_assert(cohort_verify_rows(256U, 8U, 1024U) == 1024U);
+    static_assert(cohort_verify_rows(128U, 8U, 1024U) == 1024U);
+    static_assert(cohort_verify_rows(UINT32_MAX, UINT32_MAX, 1024U) == 1024U);
+    static_assert(cohort_verify_rows(0U, 8U, 1024U) == 0U);
+    static_assert(cohort_verify_rows(256U, 0U, 1024U) == 0U);
+
+    constexpr std::uint64_t mib = 1U << 20;
+    constexpr std::uint64_t total = 96U * 1024U * mib;
+    constexpr ResidentSlotFootprint slot{240U * mib, 155U * mib};
+    constexpr auto free = 72U * 1024U * mib;
+    check(resident_kv_slots(free, total, 0U, 0U, slot, 256U) == 256U, "wide: full observed capacity");
+    check(resident_kv_slots(free, total, 64U * 1024U * mib, 0U, slot, 256U) == 149U,
+          "wide: declared budget includes the already-resident weights and workspace");
+    check(resident_kv_slots(free, total, 0U, slot.bytes * 128U, slot, 256U) == 128U,
+          "wide: KV commitment caps the promised contexts");
+    check(resident_kv_slots(100U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 99U}, 4U) == 1U &&
+              resident_kv_slots(100U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 100U}, 4U) == 1U,
+          "wide: only the resident portion of the first slot earns credit");
+    check(resident_kv_slots(0U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 99U}, 4U) == 0U &&
+              resident_kv_slots(0U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 100U}, 4U) == 1U,
+          "wide: a partially resident first slot still needs room to grow");
+    check(resident_kv_slots(100U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 101U}, 4U) == 0U,
+          "wide: invalid credit is rejected");
 }
 }  // namespace
 
@@ -433,7 +462,7 @@ int main() {
     measured_depth_test();
     large_cohort_confidence_test();
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
-    plane_slot_tests(); drafting_lane_tests();
+    plane_slot_tests(); wide_reservation_tests(); drafting_lane_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

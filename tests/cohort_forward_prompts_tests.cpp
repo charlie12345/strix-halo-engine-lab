@@ -289,8 +289,7 @@ void unified_token_budget() {
     }
 }
 
-void wide_unified_token_budget(bool adaptive) {
-    constexpr std::uint32_t sequences = 64U, budget = 512U;
+void wide_unified_token_budget(std::uint32_t sequences, std::uint32_t budget, bool adaptive) {
     MixBackend be(sequences, budget, {budget, budget, 0U, 4096U, budget, sequences, true,
                                      budget, 8U, true}, true);
     be.offer_drafts = true;
@@ -309,21 +308,21 @@ void wide_unified_token_budget(bool adaptive) {
         dec.submit(requests.back());
     }
     dec.step();
-    requests.push_back(request(sequences - 1U, 530U, 4U, 11U));
+    requests.push_back(request(sequences - 1U, budget + 18U, 4U, 11U));
     dec.submit(requests.back());
     dec.step();
     check(be.last_mixed_decode_lanes == sequences - 1U && be.last_mixed_verify_rows >= 2U * (sequences - 1U),
-          "C64 issues every decoding lane and its first draft beside prefill");
+          "wide round issues every decoding lane and its first draft beside prefill");
     const auto spare = be.last_mixed_verify_rows < budget ? budget - be.last_mixed_verify_rows : 0U;
     const bool pace = adaptive && strix::env_flag_default_on("STRIX_SERVE_ADAPTIVE_PREFILL");
     const auto grant = pace ? (spare * spare + budget - 1U) / budget : spare;
     check(grant != 0U && be.max_mixed_rows == be.last_mixed_verify_rows + grant,
-          "C64 grants the planned adaptive or full prompt tail without overshoot");
+          "wide round grants the planned adaptive or full prompt tail without overshoot");
     dec.run();
     const auto results = dec.take_finished();
-    check(results.size() == sequences, "all C64 slots drain");
+    check(results.size() == sequences, "all wide slots drain");
     for (const auto& result : results)
-        check(result.error.empty() && result.ids == solo(requests.at(result.id)), "C64 mixed IDs equal solo");
+        check(result.error.empty() && result.ids == solo(requests.at(result.id)), "wide mixed IDs equal solo");
 }
 
 void chunked_sampled_identity() {
@@ -617,8 +616,11 @@ int main() {
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
     unified_token_budget();
-    wide_unified_token_budget(false);
-    wide_unified_token_budget(true);
+    wide_unified_token_budget(64U, 512U, false);
+    wide_unified_token_budget(64U, 512U, true);
+    wide_unified_token_budget(128U, 1024U, false);
+    wide_unified_token_budget(256U, 1024U, false);
+    wide_unified_token_budget(256U, 1024U, true);
     packed_binding();
     packed_recurrent_rollback();
     reuse_kv_block();

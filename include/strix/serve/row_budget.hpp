@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -16,6 +17,33 @@
 namespace strix::serve {
 
 inline constexpr std::uint32_t kCohortServingSlots = 64U;
+inline constexpr std::uint32_t kWideCohortServingSlots = 256U;
+
+[[nodiscard]] bool wide_cohort_enabled();
+
+struct CohortStepLimits {
+    std::uint32_t tokens = 0;
+    std::uint32_t sequences = 0;
+
+    [[nodiscard]] constexpr std::uint32_t rows(std::uint32_t capacity) const noexcept {
+        return tokens == 0U ? capacity : std::min(capacity, tokens);
+    }
+
+    [[nodiscard]] constexpr std::uint32_t slots(std::uint32_t capacity) const noexcept {
+        return rows(sequences == 0U ? capacity : std::min(capacity, sequences));
+    }
+};
+
+// Use the same startup limits for workspace reservation and request admission.
+[[nodiscard]] CohortStepLimits resolve_cohort_step_limits(bool enabled, CohortStepLimits defaults = {});
+
+// A lane can contribute at most one window to a target pass. Saturate at
+// the physical limit before multiplying, even for an unchecked caller offer.
+[[nodiscard]] constexpr std::uint32_t cohort_verify_rows(
+    std::uint32_t lanes, std::uint32_t window, std::uint32_t limit) noexcept {
+    if (lanes == 0U || window == 0U) return 0U;
+    return lanes > limit / window ? limit : lanes * window;
+}
 
 // Every active lane gets an anchor. Some schedulers also require enough
 // remaining rows to give every lane a draft before enabling speculation.
@@ -48,6 +76,14 @@ inline constexpr std::uint32_t kCohortServingSlots = 64U;
     std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
     bool first_slot_charged = true);
 
+struct ResidentSlotFootprint {
+    std::uint64_t bytes = 0;          // full per-slot promise, including lazy backing and scratch
+    std::uint64_t first_resident = 0; // bytes of that promise already charged to the observed free pool
+};
+
+[[nodiscard]] std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total,
+    std::uint64_t device_limit, std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows);
+
 // resident_kv_slots beside an optional resident plane (`plane_bytes`, already allocated when `free` was read) that only
 // speeds a path whose result is the same without it (e.g. an EXACT screened greedy head plane): the plane stays only
 // when it costs no slot. Releasing it would return its bytes to `free` (never past `total`); when that admits more
@@ -60,6 +96,9 @@ struct PlaneKvSlots {
 [[nodiscard]] PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total,
     std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
     std::uint64_t plane_bytes, bool first_slot_charged = true);
+[[nodiscard]] PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total,
+    std::uint64_t device_limit, std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows,
+    std::uint64_t plane_bytes);
 
 // Cycle time model: fixed_ms + row_ms * rows + lane_ms * running lanes + draft_row_ms * drafted rows,
 // plus draft_fixed_ms when any extra row is bought. A lane with r rows drafts r - 1 of them.

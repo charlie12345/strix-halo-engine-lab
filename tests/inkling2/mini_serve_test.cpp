@@ -1,6 +1,7 @@
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_serve.hpp"
+#include "inkling2/inkling2_mini_state.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "inkling2_mini_cli.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
@@ -675,13 +676,36 @@ void cuda_sp4_decode_band() {
 void profile_parity() {
     {
         constexpr auto rows_switch = "STRIX_CUDA_COHORT_ROWS";
+        constexpr auto wide_switch = "STRIX_SERVE_WIDE_COHORT";
         mini::MiniServeOptions options;
         options.tier = strix::profile::Name::standard;
         options.slots = 128U;
         set_env(rows_switch, nullptr);
+        set_env(wide_switch, "0");
         const auto incumbent = mini::mini_cuda_cohort_capacity(options, true);
         require(incumbent.rows == 64U && incumbent.slots == 64U,
-                "CUDA serves the default packed reservation in one 64-row pass");
+                "wide OFF keeps the incumbent CUDA geometry");
+        set_env(wide_switch, nullptr);
+        const auto c128 = mini::mini_cuda_cohort_capacity(options, true);
+        require(c128.rows == 128U && c128.slots == 128U, "CUDA offers a 128-lane reservation");
+        options.slots = 256U;
+        const auto c256 = mini::mini_cuda_cohort_capacity(options, true);
+        require(c256.rows == 256U && c256.slots == 256U, "CUDA offers a 256-lane reservation");
+        require(mini::mini_hip_cohort_capacity(options).slots == 256U, "HIP offers 256 logical slots");
+        set_env("STRIX_SERVE_MAX_NUM_SEQS", "128");
+        require(mini::mini_cuda_cohort_capacity(options, true).slots == 128U &&
+                    mini::mini_hip_cohort_capacity(options).slots == 128U,
+                "both native backends cap geometry before reserving workspace");
+        set_env("STRIX_SERVE_MAX_NUM_SEQS", nullptr);
+        constexpr auto compact = strix::session::VisitRingCapacity::dense_append;
+        constexpr mini::MiniSessionStatePlan old_layout(4096U, 1024U);
+        constexpr mini::MiniSessionStatePlan small_append(4096U, 128U, strix::kv::Form::bf16, 0U, 0U, compact);
+        constexpr auto sliding = small_append.visit(mini::mini_schedule().front());
+        static_assert(sliding.kv.ring == mini::kSlidingWindow + 128U);
+        static_assert(strix::attn::cache_rows::slot(sliding.kv, sliding.kv.ring + 3U) == 3U);
+        static_assert(!strix::session::overwrites_committed_row(sliding, {sliding.kv.ring - 1U, 128U}));
+        static_assert(old_layout.device_kv_bytes() == 448ULL * 1024U * 1024U);
+        static_assert(small_append.device_kv_bytes() == 308ULL * 1024U * 1024U);
         options.slots = 8U;
         const auto narrow = mini::mini_cuda_cohort_capacity(options, true);
         require(narrow.rows == 8U && narrow.slots == 8U, "the default pass never exceeds the reservation");
@@ -701,6 +725,10 @@ void profile_parity() {
         set_env(lane_switch, nullptr);
         require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == 1U,
                 "the CUDA cohort uses one speculative lane by default");
+        options.speculation = true;
+        options.dflash = "dflash-fixture";
+        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
+                "an explicitly selected DFlash drafter is offered on the wide cohort");
         set_env(mixed_switch, "1");
         require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
                 "explicit mixed rounds can use the full admitted CUDA cohort");

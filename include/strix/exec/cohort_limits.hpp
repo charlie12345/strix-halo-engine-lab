@@ -5,6 +5,6 @@
 namespace strix::exec {
 
 // Maximum physical rows in one cohort forward. Native workspace admission may narrow it.
-inline constexpr std::uint32_t kCohortTableMaxRows = 512U;
+inline constexpr std::uint32_t kCohortTableMaxRows = 1024U;
 
 }  // namespace strix::exec

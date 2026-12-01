@@ -136,11 +136,11 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 [[nodiscard]] inline bool mixed_rounds_enabled(bool enabled_by_default = false) {
     return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", enabled_by_default);
 }
-// The mixed cohort program (one replayed step program per width for the packed mixed pass) and the mixed-row pricing of
-// the shared row planner are opt-in as well: STRIX_INKLING_MIXED_PROGRAM=1 / STRIX_SERVE_MIXED_ROW_COST=1. Off, the
-// eager packed pass and the plain-round pricing run unchanged. Like the rounds, the model policy may supply the pricing's
-// startup default (DS41 pair cohort serving prices mixed rows when it has draft ranks); the variable overrides it.
-[[nodiscard]] inline bool mixed_program_enabled() { return envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", false); }
+// Bindings select their graph and pricing defaults. The process-wide switches
+// allow the same physical work to run eagerly and with the incumbent pricing.
+[[nodiscard]] inline bool mixed_program_enabled(bool enabled_by_default = false) {
+    return envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
+}
 [[nodiscard]] inline bool mixed_row_cost_enabled(bool enabled_by_default = false) {
     return envcfg::flag("STRIX_SERVE_MIXED_ROW_COST", enabled_by_default);
 }

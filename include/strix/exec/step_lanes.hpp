@@ -169,7 +169,8 @@ inline void validate_cohort_windows(std::span<const CohortWindow> windows, std::
 
 // The table descriptor carries a lease generation and window index per row.
 inline constexpr std::uint32_t kCohortTableVersion = 1U;
-inline constexpr std::array<std::uint32_t, 11> kCohortTableWidths{1U, 2U, 4U, 8U, 16U, 32U, 64U, 96U, 128U, 256U, 512U};
+inline constexpr std::array<std::uint32_t, 12> kCohortTableWidths{
+    1U, 2U, 4U, 8U, 16U, 32U, 64U, 96U, 128U, 256U, 512U, kCohortTableMaxRows};
 
 enum class CohortStepClass : std::uint8_t { decode, verify, mixed };
 enum class CohortEpilogue : std::uint8_t { picks, scores, sampled };

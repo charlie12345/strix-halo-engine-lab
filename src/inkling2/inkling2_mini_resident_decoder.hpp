@@ -161,7 +161,8 @@ public:
                         unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U, bool paged_kv = false,
                         MiniTensorWeights tensor_formats = {},
                         weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
-                        const std::filesystem::path& affine_dir = {}, bool resident_draft_window = false)
+                        const std::filesystem::path& affine_dir = {}, bool resident_draft_window = false,
+                        bool wide_serve = false)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -174,8 +175,11 @@ public:
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
                               wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows),
                               decode_rows_, mixed_verify_rows_})),
-          layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows, paged_kv),
-                  kv_host_tail_rows, paged_kv ? kHeadWidth : 0U),
+          wide_serve_(wide_serve),
+          layout_(max_positions, wide_serve_ ? std::min(max_positions, std::max(prefill_rows_ + tail_rows_, verify_limit_))
+                                             : max_rows_,
+                  resident_kv_form(kv_form, kv_host_tail_rows, paged_kv),
+                  kv_host_tail_rows, paged_kv ? kHeadWidth : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows)),
           resident_draft_window_(resident_draft_window && !eager_kv() && cold_layers == 0U),
           weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers, tensor_formats,
                                    narrow_policy, affine_dir)),
@@ -422,17 +426,40 @@ public:
         return layout_.device_kv_bytes() + layout_.convolution_bytes() +
                slot_tape_elements() * sizeof(float) + tap_bytes + draft_bytes;
     }
+    // slot zero's KV directory, state and taps already exist at admission.
+    // Its mixed rollback scratch and per-lane drafter ring are still lazy.
+    [[nodiscard]] serve::ResidentSlotFootprint slot_footprint(bool mixed) const {
+        auto footprint = layout_footprint(layout_);
+        const auto tape = std::max(convolution_tape_.span().size_bytes(),
+                                   conv_tape_ ? conv_tape_->span().size_bytes() : 0U);
+        const auto tap_bytes = MiniDSparkTapPlan::elements(cohort_tap_rows_) * sizeof(std::uint16_t);
+        footprint.first_resident += std::min(slot_tape_elements() * sizeof(float), std::uint64_t{tape}) +
+                                    std::min(tap_bytes, draft_taps_.span().size_bytes());
+        footprint.bytes = slot_bytes();
+        if (mixed)
+            footprint.bytes += layout_.convolution_bytes() +
+                mini_resident_max_kv_checkpoint_elements() * sizeof(std::uint16_t);
+        return footprint;
+    }
+
     [[nodiscard]] std::uint64_t slot_host_kv_bytes() const { return layout_.host_kv_bytes(); }
     // slot_bytes() of a decoder built for the held-back served route (no tail, no verify rows, so no slot tapes) at
     // `chunk` prefill rows and `decode_rows` lanes, before it is built (the served chunk ladder's host bound).
     [[nodiscard]] static std::uint64_t held_back_slot_bytes(unsigned max_positions, unsigned chunk,
                                                            unsigned decode_rows, kv::Form form = kv::Form::bf16,
                                                            unsigned kv_host_tail_rows = 0U, bool paged_kv = false) {
+        return held_back_slot_footprint(max_positions, chunk, decode_rows, form, kv_host_tail_rows, paged_kv, false).bytes;
+    }
+
+    [[nodiscard]] static serve::ResidentSlotFootprint held_back_slot_footprint(
+        unsigned max_positions, unsigned chunk, unsigned lane_rows, kv::Form form,
+        unsigned kv_host_tail_rows, bool paged_kv, bool wide) {
         const auto rows = std::max(MiniResidentBackend::checked_chunk_rows(chunk),
-                                   MiniResidentBackend::checked_chunk_rows(decode_rows));
+                                   MiniResidentBackend::checked_chunk_rows(lane_rows));
         const MiniSessionStatePlan layout(max_positions, rows, resident_kv_form(form, kv_host_tail_rows, paged_kv),
-                                          kv_host_tail_rows, paged_kv ? kHeadWidth : 0U);
-        return layout.device_kv_bytes() + layout.convolution_bytes();
+                                          kv_host_tail_rows, paged_kv ? kHeadWidth : 0U,
+                                          serve_ring_capacity(wide, kv_host_tail_rows));
+        return layout_footprint(layout);
     }
 
     void allocate_slots(unsigned slots) {
@@ -747,9 +774,11 @@ public:
     // FixedKvCohort leases the decoder's one workspace. A prompt call may
     // span multiple physical chunks, each using the same scratch. Slots own
     // their KV, convolution history and verify tapes.
-    [[nodiscard]] unsigned prefill_scratch_capacity() const noexcept { return prefill_rows_ + tail_rows_; }
+    [[nodiscard]] unsigned prefill_scratch_capacity() const noexcept {
+        return std::max(prefill_rows_ + tail_rows_, co_forward_capacity());
+    }
     [[nodiscard]] std::size_t prefill_scratch_rows(std::size_t tokens) const noexcept {
-        return std::min(tokens, std::size_t{prefill_scratch_capacity()});
+        return std::min(tokens, std::size_t{prefill_rows_ + tail_rows_});
     }
     [[nodiscard]] bool prefill_scratch_ready() const {
         // Successful prefills already synchronize before committing. This
@@ -795,13 +824,20 @@ public:
         co_forward_decode_first_ = co_forward_enabled_ && serve::unified_token_budget_enabled();
     }
 
+    [[nodiscard]] unsigned co_forward_capacity() const noexcept {
+        if (!co_forward_enabled_) return 0U;
+        return wide_serve_ && co_forward_decode_first_
+            ? std::max({prefill_rows_, decode_rows_, mixed_verify_rows_}) : prefill_rows_;
+    }
+
     [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
         if (!co_forward_enabled_) return {};
         // A rejected draft must restore the exact prefix evaluated by this pass.
         // Taped history and the append ring let a partial commit keep it by copies.
         const auto window = co_forward_decode_first_ && slot_tape_elements() != 0U
             ? std::min(max_slot_window(), tape_rows_) : 0U;
-        return {.rows = prefill_rows_, .prompt_rows = std::numeric_limits<unsigned>::max(), .co_forward_rows = prefill_rows_,
+        return {.rows = co_forward_capacity(), .lane_rows = prefill_rows_,
+                .prompt_rows = std::numeric_limits<unsigned>::max(), .co_forward_rows = co_forward_capacity(),
                 .members = decode_rows_, .decode_windows = false,
                 .unified_verify_rows = window > 1U ? std::max(decode_rows_, mixed_verify_rows_) : 0U,
                 .unified_window_rows = window, .decode_first = co_forward_decode_first_};
@@ -847,7 +883,7 @@ public:
                 co_forward_picks_.push_back(row);
             if (member.lane == 0U && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
         }
-        if (pass_ids_.size() > prefill_rows_ || co_forward_picks_.size() != picks.size() ||
+        if (pass_ids_.size() > co_forward_capacity() || co_forward_picks_.size() != picks.size() ||
             picks.size() > std::max(decode_rows_, mixed_verify_rows_))
             throw std::invalid_argument("Inkling 2 Mini: co-forward exceeds its workspaces");
         const auto rows = static_cast<unsigned>(pass_ids_.size());
@@ -1787,6 +1823,19 @@ public:
     }
 
 private:
+    [[nodiscard]] static constexpr session::VisitRingCapacity serve_ring_capacity(bool wide,
+                                                                                unsigned host_tail_rows) {
+        return wide && host_tail_rows == 0U ? session::VisitRingCapacity::dense_append
+                                            : session::VisitRingCapacity::power_of_two;
+    }
+
+    [[nodiscard]] static serve::ResidentSlotFootprint layout_footprint(const MiniSessionStatePlan& layout) {
+        const auto full = layout.device_kv_bytes() + layout.convolution_bytes();
+        const auto resident = layout.paged() ? layout.page_entries() * sizeof(std::uintptr_t) +
+            layout.convolution_bytes() : full;
+        return {full, resident};
+    }
+
     friend class MiniDSparkTarget;
     friend class MiniDFlashTarget;
     [[nodiscard]] bool eager_kv() const {
@@ -2985,6 +3034,7 @@ private:
     }
 
     unsigned prefill_rows_, tail_rows_, decode_rows_, mixed_verify_rows_, slot_capacity_, verify_limit_, max_rows_;
+    bool wide_serve_ = false;
     MiniSessionStatePlan layout_;
     const bool resident_draft_window_;
     MiniResidentWeightPlan weight_plan_;
@@ -3378,7 +3428,8 @@ private:
     std::vector<exec::CohortLane> cohort_lanes_;
     serve::CohortVerifyWork decode_slot_work_{};
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs(backend_.packed_decode())};
-    const bool mixed_graphs_enabled_{serve::mixed_forward_graphs_enabled(backend_.packed_decode())};
+    // Packed decode and wide serving replay the mixed pass by default.
+    const bool mixed_graphs_enabled_{serve::mixed_forward_graphs_enabled(backend_.packed_decode() || wide_serve_)};
     std::vector<exec::CohortTableRow> cohort_table_;
     std::vector<MiniResidentAppendGroup> padded_groups_;
 #if !defined(__HIPCC__)

@@ -518,7 +518,7 @@ bool table_graph_case() {
     bool ok = true;
     {
         ex::CohortTableGraphs graphs(capacity);
-        for (const auto width : {16U, 32U, 64U, 128U, 256U, 512U}) {
+        for (const auto width : {16U, 32U, 64U, 128U, 256U, 512U, capacity}) {
             std::vector<ex::CohortTableRow> rows(width);
             std::vector<std::uint32_t> tokens(width, 5U);
             const auto launch = [&] {

@@ -10,6 +10,18 @@
 
 namespace strix::serve {
 
+bool wide_cohort_enabled() {
+    return envcfg::flag("STRIX_SERVE_WIDE_COHORT", true);
+}
+
+CohortStepLimits resolve_cohort_step_limits(bool enabled, CohortStepLimits defaults) {
+    if (!enabled) return {};
+    return {
+        envcfg::number<std::uint32_t>("STRIX_SERVE_MAX_NUM_BATCHED_TOKENS", defaults.tokens, 0U, UINT32_MAX),
+        envcfg::number<std::uint32_t>("STRIX_SERVE_MAX_NUM_SEQS", defaults.sequences, 0U, UINT32_MAX),
+    };
+}
+
 std::uint32_t fixed_kv_slots(std::uint64_t budget, std::uint64_t slot_bytes, std::uint32_t rows, std::uint32_t cap) {
     if (slot_bytes == 0) return 0;
     const auto affordable = std::min<std::uint64_t>(budget / slot_bytes, rows);
@@ -19,7 +31,13 @@ std::uint32_t fixed_kv_slots(std::uint64_t budget, std::uint64_t slot_bytes, std
 std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
                                std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
                                bool first_slot_charged) {
-    if (free > total || (first_slot_charged && slot_bytes > total - free)) return 0;
+    return resident_kv_slots(free, total, device_limit, kv_limit,
+                             {slot_bytes, first_slot_charged ? slot_bytes : 0U}, rows);
+}
+
+std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
+                               std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows) {
+    if (free > total || slot.first_resident > slot.bytes || slot.first_resident > total - free) return 0U;
     if (device_limit != 0U && device_limit < total) {
         const auto used = total - free;
         if (used > device_limit) return 0;
@@ -27,18 +45,26 @@ std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::ui
     }
     // Include the first slot in the returned capacity. Its bytes may already
     // be charged in 'used'. The explicit KV cap covers every admitted slot.
-    const auto slot_budget = free - free / 8U + (first_slot_charged ? slot_bytes : 0U);
-    return fixed_kv_slots(kv_limit == 0U ? slot_budget : std::min(kv_limit, slot_budget), slot_bytes, rows);
+    const auto slot_budget = free - free / 8U + slot.first_resident;
+    return fixed_kv_slots(kv_limit == 0U ? slot_budget : std::min(kv_limit, slot_budget), slot.bytes, rows);
 }
 
 PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
                                           std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
                                           std::uint64_t plane_bytes, bool first_slot_charged) {
-    const auto with_plane = resident_kv_slots(free, total, device_limit, kv_limit, slot_bytes, rows, first_slot_charged);
+    return resident_kv_slots_with_plane(free, total, device_limit, kv_limit,
+        {slot_bytes, first_slot_charged ? slot_bytes : 0U}, rows, plane_bytes);
+}
+
+PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
+                                          std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows,
+                                          std::uint64_t plane_bytes) {
+    const auto with_plane = resident_kv_slots(free, total, device_limit, kv_limit, slot, rows);
     if (plane_bytes == 0U) return {with_plane, false};
-    const auto used = total - std::min(free, total);
-    const auto without = resident_kv_slots(free + std::min(plane_bytes, used), total, device_limit, kv_limit,
-                                           slot_bytes, rows, first_slot_charged);
+    if (free > total || slot.first_resident > total - free) return {};
+    const auto releasable = total - free - slot.first_resident;
+    const auto without = resident_kv_slots(free + std::min(plane_bytes, releasable), total, device_limit, kv_limit,
+                                           slot, rows);
     return without > with_plane ? PlaneKvSlots{without, false} : PlaneKvSlots{with_plane, true};
 }
 

@@ -44,20 +44,29 @@ inline MiniServeCohort make_mini_device_cohort(
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
     const auto geometry = mini_serve_geometry(opt);
     const auto requested = geometry.slot_cap;
-    const auto capacity = kServeHip ? exec::CohortDecodeCapacity{requested, requested}
+    const auto capacity = kServeHip ? mini_hip_cohort_capacity(opt)
         : mini_cuda_cohort_capacity(opt, packed_decode);
     const auto [rows, slot_cap] = capacity;
     // The physical row cap of a CUDA pass: the explicit STRIX_CUDA_COHORT_ROWS override, else the cohort table cap.
     const auto cohort_override = exec::cuda_cohort_row_override();
     const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
     const bool wide_rows = packed_decode && serve::wide_cohort_rows_enabled();
+    const bool wide_enabled = serve::wide_cohort_enabled();
+    const bool wide = wide_enabled && slot_cap > serve::kCohortServingSlots;
+    const bool wide_dflash = mini_serve_wide_dflash(opt, slot_cap);
+    const bool mixed_requested = mini_serve_mixed_rounds(opt, slot_cap);
+    const auto step_limits = serve::resolve_cohort_step_limits(serve::unified_token_budget_enabled());
+    const auto round_limit = step_limits.rows(exec::kCohortTableMaxRows);
+    // Reserve verify rows independently of the plain decode width. A wider
+    // CUDA pass uses the same table geometry as the wide decode programs.
+    const auto native_verify = std::min(row_limit, MiniResidentDecoder::kMixedVerifyWidePassLimit);
+    const auto verify_limit = step_limits.rows(wide_enabled ? native_verify : std::min(native_verify, 512U));
     const auto mixed_override = !packed_decode || (kServeHip && !wide_rows) ? 0U :
-        envcfg::number<unsigned>("STRIX_INKLING_MIXED_VERIFY_ROWS", 0U, 0U,
-            std::min(row_limit, MiniResidentDecoder::kMixedVerifyWidePassLimit));
+        envcfg::number<unsigned>("STRIX_INKLING_MIXED_VERIFY_ROWS",
+            wide && opt.speculation && mixed_requested ? verify_limit : 0U, 0U, verify_limit);
     const auto mixed_pass_limit = std::max(MiniResidentDecoder::kMixedVerifyPassLimit, mixed_override);
     const auto verify_pass = kServeHip ? rows : std::max(std::min(rows, exec::kStepMaskRows), mixed_override);
     // A split round can stage packed windows across physical passes.
-    const bool mixed_requested = serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
     const bool split_spec_default = (packed_decode && mixed_requested) ||
                                     (!kServeHip && opt.tier != profile::Name::standard);
     const bool spec_blocked = !serve::windows_in_split_round(verify_pass, slot_cap, split_spec_default);
@@ -185,7 +194,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats, opt.expert_nvfp4_policy,
-                opt.expert_affine4_dir, resident_draft);
+                opt.expert_affine4_dir, resident_draft, wide);
             if (serve::device_sampled_windows_candidate(opt.tier)) {
 #if defined(__HIPCC__)
                 using Sampler = HipTokenSamplerDevice;
@@ -264,22 +273,28 @@ inline MiniServeCohort make_mini_device_cohort(
                                                                  block_arm.wins_ties, opt.tier,
                                                                  slot_cap, mixed_dspark, mixed_dflash);
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
-            const auto plane = decoder->screen_device_bytes();
             auto memory = mini_gpu::memory_info();
+            auto plane = decoder->screen_device_bytes();
+            const auto footprint = [&] {
+                if (wide) return decoder->slot_footprint(windows && packed_decode);
+                const auto bytes = decoder->slot_bytes();
+                return serve::ResidentSlotFootprint{bytes, opt.kv_paged ? 0U : bytes};
+            };
+            const auto slot_plan = [&] {
+                return serve::resident_kv_slots_with_plane(memory.free, memory.total, budget.device_bytes,
+                    opt.kv_bytes, footprint(), slot_cap, plane);
+            };
             if (round_tap_rows != 0U) {
-                const auto slot_plan = [&] {
-                    return serve::resident_kv_slots_with_plane(memory.free, memory.total, budget.device_bytes,
-                        opt.kv_bytes, decoder->slot_bytes(), slot_cap, plane, !opt.kv_paged);
-                };
                 const auto incumbent = slot_plan();
                 const auto fits = [&](unsigned tap_rows) {
                     decoder->set_cohort_draft_taps(tap_rows, binding->round_bytes_per_slot(tap_rows));
                     const auto with_taps = slot_plan();
+                    if (wide_dflash && mixed_dflash) return with_taps.slots != 0U;
                     return incumbent.slots == with_taps.slots && incumbent.keep_plane == with_taps.keep_plane;
                 };
                 if (!fits(round_tap_rows)) {
                     const auto short_taps = std::min(round_tap_rows, MiniDSparkCheckpoint::context_window);
-                    if (short_taps < round_tap_rows && fits(short_taps)) {
+                    if (!(wide_dflash && mixed_dflash) && short_taps < round_tap_rows && fits(short_taps)) {
                         round_tap_rows = short_taps;
                     } else {
                         round_tap_rows = 0U;
@@ -288,13 +303,23 @@ inline MiniServeCohort make_mini_device_cohort(
                 }
             }
             // Apply the screened-plane policy once, with the admitted slot size.
-            slot_bytes = decoder->slot_bytes();
+            const auto admit_slots = [&] {
+                const auto count = mini_serve_kv_slots(*decoder, memory.free, memory.total, budget.device_bytes,
+                    opt.kv_bytes, footprint(), slot_cap);
+                if (plane != 0U && decoder->screen_device_bytes() == 0U) {
+                    plane = 0U;
+                    memory = mini_gpu::memory_info();
+                }
+                return count;
+            };
+            slot_bytes = footprint().bytes;
             slot_host_kv_bytes = decoder->slot_host_kv_bytes();
-            lanes = mini_serve_kv_slots(*decoder, memory.free, memory.total, budget.device_bytes, opt.kv_bytes, slot_cap, !opt.kv_paged);
+            lanes = admit_slots();
             if (calibrated && weight_selection.per_request && opt.speculation &&
                 (!windows || (!automatic_weights && lanes < slot_cap)))
                 throw std::runtime_error("request weight residency cannot retain the speculative slot");
-            if (windows && opt.slots != 0U && lanes < slot_cap) {
+            const bool keep_wide_dflash = wide_dflash && mixed_dflash && round_tap_rows != 0U;
+            if (windows && opt.slots != 0U && lanes < slot_cap && !keep_wide_dflash) {
                 // The windows' tapes and scratch would cost a configured slot: the slots win, the lanes decode one row.
                 binding.reset();
                 round_tap_rows = 0U;
@@ -305,14 +330,14 @@ inline MiniServeCohort make_mini_device_cohort(
                 window_programs = false;
                 decoder->set_window_programs(false);
 #endif
-                slot_bytes = decoder->slot_bytes();
+                slot_bytes = footprint().bytes;
                 memory = mini_gpu::memory_info();
-                lanes = mini_serve_kv_slots(*decoder, memory.free, memory.total, budget.device_bytes, opt.kv_bytes, slot_cap, !opt.kv_paged);
+                lanes = admit_slots();
             }
             admission_free = memory.free;
             if (last) {
                 incumbent_free = memory.free;
-                incumbent_slot_bytes = slot_bytes;
+                incumbent_slot_bytes = wide ? footprint().first_resident : slot_bytes;
                 incumbent_plane = plane;
             } else if (lanes == 0U) {
                 return Admission{};  // a larger candidate holds no slot: the ladder declines it
@@ -381,7 +406,8 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             const auto forward_rows = std::max({decode_pass_rows, windows ? decoder->max_slot_window() : 1U,
                                                 decoder->max_mixed_rows()});
-            const auto round_rows = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
+            const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
+            const auto round_rows = wide ? std::min(offered_round, round_limit) : offered_round;
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
@@ -421,11 +447,19 @@ inline MiniServeCohort make_mini_device_cohort(
         // implicit CUDA chunk (and the explicit HIP tall-chunk option) has more than one candidate; the bound leaves
         // verify tapes out, so it can only over-estimate and the candidate's own load decides.
         const auto bound = [&](std::uint32_t chunk) -> std::uint32_t {
+            const auto memory = mini_gpu::memory_info();
+            if (wide) {
+                const auto slot = MiniResidentDecoder::held_back_slot_footprint(opt.context, chunk, 1U,
+                    mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.kv_paged, true);
+                const auto before_slot = incumbent_free + incumbent_slot_bytes;
+                const auto free = before_slot > slot.first_resident ? before_slot - slot.first_resident : 0U;
+                return serve::resident_kv_slots_with_plane(free, memory.total, budget.device_bytes,
+                    opt.kv_bytes, slot, slot_cap, incumbent_plane).slots;
+            }
             const auto bytes = MiniResidentDecoder::held_back_slot_bytes(opt.context, chunk, rows, mini_kv_form(opt.kv),
                                                                       opt.kv_host_tail_rows, opt.kv_paged);
             const std::uint64_t returned = incumbent_free + incumbent_slot_bytes;
             const std::uint64_t room = opt.kv_paged ? incumbent_free : returned > bytes ? returned - bytes : 0U;
-            const auto memory = mini_gpu::memory_info();
             return serve::resident_kv_slots_with_plane(room, memory.total, budget.device_bytes, opt.kv_bytes, bytes,
                                                        slot_cap, incumbent_plane, !opt.kv_paged).slots;
         };
@@ -455,6 +489,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " chunk_slot_floor " << chunk_slot_floor
               << " weight_routing " << (cohort->live_decode_weight_routes() ? "live-width" : "instance")
               << " physical_rows " << cohort->rows_per_forward() << " round_rows " << cohort->rows_per_round()
+              << " wide_reservation " << (wide ? "on" : "off")
               << " verify_rows " << cohort->max_batch_verify_rows()
               << " wide_cohort " << ((wide_rows || !kServeHip) && cohort->rows_per_forward() > exec::kStepMaskRows ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
@@ -512,7 +547,7 @@ inline MiniServeCohort make_mini_device_cohort(
         if (round_tap_rows != 0U)
             std::cerr << "Inkling " << backend << " mixed drafter tap_rows=" << round_tap_rows << '\n';
         std::cerr << "Inkling lane_speculation on max_live "
-                  << (serve::mixed_rounds_enabled(opt.lane_max_live > 1U) && cohort->max_round_verify_rows() > cohort->lanes()
+                  << (mixed_requested && cohort->max_round_verify_rows() > cohort->lanes()
                          ? mini_serve_speculation_limit(opt, cohort_verify_matches_decode, lanes)
                          : serve::lane_speculation_max_live(1U))
                   << " drafter " << lanes_name << '\n';

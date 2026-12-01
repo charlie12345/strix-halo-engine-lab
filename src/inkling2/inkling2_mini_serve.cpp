@@ -287,14 +287,15 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     const bool windows = opt.speculation && backend.max_window(0U) > 1U;
     const bool mixed_rounds = windows && device.cohort_verify_matches_decode &&
                               backend.max_round_verify_rows() > backend.lanes() &&
-                              serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
+                              mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt));
     const auto spec_lanes = mixed_rounds
         ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), mixed_rounds);
     config.lane_speculation.batch_verify = mixed_rounds;
     config.lane_speculation.single_verify_pass =
-        envcfg::flag("STRIX_SERVE_MIXED_SINGLE_PASS", opt.weight_options.tier.backend == "hip");
+        envcfg::flag("STRIX_SERVE_MIXED_SINGLE_PASS", opt.weight_options.tier.backend == "hip" &&
+            !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots));
     if (mixed_rounds) {
         config.context_draft = backend.device_drafts();
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
@@ -468,11 +469,10 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             // Without a device the plan is exact unless a full row (gate + gain) of this backend could select for this
             // instance's extent there (the same extent make_mini_device_cohort resolves with).
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
-            const auto offered = mini_serve_lane_rows(opt);
             const auto capacity = backend == weight::Backend::cuda
                 ? mini_cuda_cohort_capacity(opt, mini_served_packed_decode(
                     false, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag))
-                : exec::CohortDecodeCapacity{offered, offered};
+                : mini_hip_cohort_capacity(opt);
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
                     << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");

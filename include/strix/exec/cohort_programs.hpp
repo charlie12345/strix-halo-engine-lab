@@ -5,7 +5,7 @@
 // default wherever an engine binds it; the switches only choose the schedule.
 //   STRIX_COHORT_GRAPHS=0            every multi-request step runs eagerly (the incumbent launch sequence)
 //   STRIX_COHORT_WIDTHS=exact        one program per request count
-//   STRIX_COHORT_WIDTHS=classes      padded width classes, up to 512 for table-backed decode
+//   STRIX_COHORT_WIDTHS=classes      padded width classes for table-backed decode
 //   STRIX_COHORT_GRAPH_OUTPUT=1      capture the output of unpadded programs where the binding supports it
 
 #include "strix/env_flags.hpp"

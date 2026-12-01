@@ -449,17 +449,11 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.unified_token_budget = unified_token_budget_enabled(config_.unified_token_budget);
     config_.adaptive_prefill = config_.unified_token_budget && config_.adaptive_prefill &&
         envcfg::flag("STRIX_SERVE_ADAPTIVE_PREFILL", true, EnvFlagMatch::exact);
-    if (config_.unified_token_budget) {
-        config_.max_num_batched_tokens = envcfg::number<std::uint32_t>("STRIX_SERVE_MAX_NUM_BATCHED_TOKENS",
-            config_.max_num_batched_tokens, 0U, std::numeric_limits<std::uint32_t>::max());
-        config_.max_num_seqs = envcfg::number<std::uint32_t>("STRIX_SERVE_MAX_NUM_SEQS",
-            config_.max_num_seqs, 0U, std::numeric_limits<std::uint32_t>::max());
-    } else {
-        config_.max_num_batched_tokens = config_.max_num_seqs = 0U;
-    }
-    auto n = std::min(backend_.lanes(), backend_.rows_per_round());
-    if (config_.max_num_batched_tokens != 0U) n = std::min(n, config_.max_num_batched_tokens);
-    if (config_.max_num_seqs != 0U) n = std::min(n, config_.max_num_seqs);
+    const auto limits = resolve_cohort_step_limits(config_.unified_token_budget,
+        {config_.max_num_batched_tokens, config_.max_num_seqs});
+    config_.max_num_batched_tokens = limits.tokens;
+    config_.max_num_seqs = limits.sequences;
+    const auto n = limits.slots(std::min(backend_.lanes(), backend_.rows_per_round()));
     if (!std::isfinite(config_.admission_max_wait_ms) || config_.admission_max_wait_ms < 0.0)
         throw std::invalid_argument("cohort decoder: admission age must be finite and nonnegative");
     if (n == 0) throw std::invalid_argument("cohort decoder: backend has no lanes");

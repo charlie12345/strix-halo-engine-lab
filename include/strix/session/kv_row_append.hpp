@@ -121,6 +121,10 @@ constexpr VisitCacheLayout<Streams> make_visit_cache_layout(
     return {{width, ring}, ring == 0U ? context : ring, history_widths, window, 0, {}, history_rows};
 }
 
+// Compact rings are for bindings whose dense readers address by modulo.
+// The window and the entire newly appended chunk must coexist for rollback.
+enum class VisitRingCapacity { power_of_two, dense_append };
+
 // Traits declares Visit, schedule(), index(Visit), valid(Visit) and
 // layout(Visit, context, max_chunk). Each scheduled visit has its own slice.
 template <class Traits>
@@ -131,7 +135,8 @@ public:
     using Layout = decltype(Traits::layout(Visit{}, 0U, 0U));
 
     constexpr VisitCachePlan(unsigned context, unsigned max_chunk, kv::Form form = kv::Form::bf16,
-                             unsigned host_tail_rows = 0U, unsigned paged_head_dim = 0U)
+                             unsigned host_tail_rows = 0U, unsigned paged_head_dim = 0U,
+                             VisitRingCapacity ring_capacity = VisitRingCapacity::power_of_two)
         : context_(context), max_chunk_(max_chunk), form_(form) {
         if (context == 0U || max_chunk == 0U || max_chunk > context)
             throw std::invalid_argument("invalid session cache context or chunk size");
@@ -141,6 +146,11 @@ public:
             throw std::invalid_argument("unsupported resident visit cache form or placement");
         for (const auto visit : visits()) {
             auto layout = Traits::layout(visit, context_, max_chunk_);
+            const auto dense_ring = std::uint64_t{layout.window} + max_chunk_;
+            if (ring_capacity == VisitRingCapacity::dense_append && layout.window != 0U && dense_ring < context_) {
+                layout.kv.ring = static_cast<unsigned>(dense_ring);
+                layout.kv_rows = layout.kv.ring;
+            }
             if (form == attn::kv_grouped_rows::Fp8::form &&
                 layout.kv.width % attn::kv_grouped_rows::Fp8::group != 0U)
                 throw std::invalid_argument("FP8 KV width must be a multiple of the group size");

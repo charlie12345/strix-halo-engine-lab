@@ -62,4 +62,7 @@ if(NOT MSVC)
     target_compile_options(minimax_service_tests PRIVATE -Wno-missing-field-initializers)
 endif()
 add_test(NAME minimax-service COMMAND minimax_service_tests "${REPO_ROOT}")
-set_tests_properties(minimax-service PROPERTIES LABELS "cpu;session;minimax" TIMEOUT 60)
+add_test(NAME minimax-service-default-pair
+    COMMAND minimax_service_tests "${REPO_ROOT}" --default-pair-startup)
+set_tests_properties(minimax-service minimax-service-default-pair
+    PROPERTIES LABELS "cpu;session;minimax" TIMEOUT 60)

@@ -108,7 +108,7 @@ void contract_tests(const std::string& path) {
     require(!model.fields.empty(), "load shipped contract");
     for (const auto& [field, value] : flatten(model)) {
         auto bad = model;
-        if (field != "attention.rotary_dim" && field != "attention.rope_theta") {
+        if (field != "attention.rotary_dim" && field != "attention.rope_theta" && field != "moe.prefill_operands") {
             erase(bad, field);
             refuses([&] { mm::validate(bad); }, field);
         }
@@ -131,7 +131,13 @@ void contract_tests(const std::string& path) {
     auto legacy = model;
     erase(legacy, "attention.rotary_dim");
     erase(legacy, "attention.rope_theta");
+    erase(legacy, "moe.prefill_operands");
     mm::validate(legacy);
+    auto other_bands = model;
+    auto& bands = std::get<md::Value::Array>(field(other_bands, "moe.prefill_operands").data);
+    auto& first = std::get<md::Value::Table>(bands.at(0).data);
+    ++std::get<std::int64_t>(first.at("last").data);
+    refuses([&] { mm::validate(other_bands); }, "moe.prefill_operands");
     auto bad = model;
     field(bad, "dims.hidden") = {std::int64_t{1}};
     field(bad, "moe.experts") = {std::int64_t{2}};

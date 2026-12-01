@@ -186,7 +186,7 @@
 {"src/minimax/engine/prefill_timeline.hpp", 0xe8c4c7e786022305ULL},
 {"src/minimax/engine/route_identity.hpp", 0xce9ff0577900b009ULL},
 {"src/minimax/model_assets.cpp", 0xf6dd048a1cd319b2ULL},
-{"src/minimax/model_description.cpp", 0xf207a61c72bac67fULL},
+{"src/minimax/model_description.cpp", 0xe50ef0f76d9bfcc5ULL},
 {"src/minimax/model_graph.cpp", 0xd9fc7e674b160052ULL},
 {"src/minimax/model_graph.hpp", 0x6da3d65a441de0c4ULL},
 {"src/minimax/moe/mmx_moe.hip", 0xc21c56d25e13121cULL},

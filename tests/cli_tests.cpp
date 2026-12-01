@@ -289,7 +289,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             require(exact.kv != "fp8" && fast.kv != "fp8", "FP8 KV shadow is TURBO only");
             require((turbo.kv == "fp8") == (entry.family == "qwen35" && std::string_view(backend) == "cuda"),
                     "only the CUDA dense route has an FP8 KV shadow");
-            require(fast.config.find("weights")->find("format")->is_object() && fast.config.find("drafter"),
+            require(fast.config.find("weights")->find("role")->is_object() && fast.config.find("drafter"),
                     "host configuration reports weight roles and drafter");
         }
     }

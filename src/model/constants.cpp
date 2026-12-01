@@ -69,7 +69,7 @@ void validate_drafter(const Value::Table& table) {
     const std::string path = "drafter";
     known_fields(table, path, {"kind", "block", "taps", "layers", "windows", "rank", "head_screen", "weights",
                                "max_window", "rollback", "arms", "asset_dir", "inflight", "lookup", "lookup_tokens",
-                               "file_suffix", "policy"});
+                               "file_suffix", "policy", "decode"});
     const auto& kind = expect<std::string>(required(table, "kind", path), "drafter.kind", "a drafter kind");
     if (!one_of(kind, {"chain", "block", "lookup", "table", "model"}))
         bad_field("drafter.kind", "unknown drafter kind '" + kind + "'");
@@ -78,8 +78,9 @@ void validate_drafter(const Value::Table& table) {
         const auto field = path + "." + key;
         if (one_of(key, {"block", "layers", "rank", "max_window"})) {
             (void)count(value, field);
-        } else if (key == "policy") {
-            (void)expect<Value::Table>(value, field, "a policy table");
+        } else if (key == "policy" || key == "decode") {
+            // decode: per-regime greedy decode candidates (solo, shared), read by the MTP decode policy.
+            (void)expect<Value::Table>(value, field, key == "policy" ? "a policy table" : "a decode regime table");
         } else if (key == "asset_dir") {
             const auto& dir = expect<std::string>(value, field, "a directory name");
             if (dir.empty() || dir == "." || dir == ".." || dir.find_first_of("/\\:") != std::string::npos)

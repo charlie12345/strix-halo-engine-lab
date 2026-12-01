@@ -752,6 +752,12 @@ private:
 };
 
 struct MiniLowBitRows;
+// The decoder is an alias of the shared serve::ResidentDecoder; declare it here for builds without the step program.
+struct MiniResidentModel;
+}  // namespace strix::inkling2
+namespace strix::serve { template <class Binding> class ResidentDecoder; }
+namespace strix::inkling2 {
+using MiniResidentDecoder = serve::ResidentDecoder<MiniResidentModel>;
 
 class MiniCudaProgramDecoder {
 public:

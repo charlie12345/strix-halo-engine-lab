@@ -540,7 +540,7 @@ public:
     // set. A change retires the verify graphs that were captured with the previous form. CUDA ignores it.
     void set_verify_lanes(bool enabled) noexcept {
 #if defined(__HIPCC__)
-        if (verify_lanes_ != enabled) window_graphs_.invalidate();
+        if (verify_lanes_ != enabled) programs_.invalidate_window_graphs();
         verify_lanes_ = enabled;
 #else
         static_cast<void>(enabled);
@@ -783,9 +783,9 @@ public:
                                  output, controller_.span(), *this);
     }
 
-    void residual_read(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view name,
+    void residual_read(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
                        std::span<const MiniMutableRows> output) {
-        check(launch_mini_residual_read(weights_, blocks, current, name, output, stream_));
+        check(launch_mini_residual_read(weights_, blocks, current, site, output, stream_));
     }
 
     void capture_message_bank(const std::array<MiniConstRows, 2>& bank,

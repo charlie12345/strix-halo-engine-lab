@@ -55,7 +55,7 @@ template<unsigned Experts, unsigned TopK>
 using Planner = device_plan::PackedPlan<CsrPolicy<Experts, TopK>>;
 
 template<unsigned Experts, unsigned TopK>
-inline auto enqueue_plan(const Routes& routes, unsigned rows, std::span<unsigned> scratch,
+inline auto enqueue_plan(const Routes& routes, unsigned rows, unsigned* scratch,
                          device_plan::detail::Stream stream) {
     const unsigned assignments = rows * TopK;
     if (assignments <= 128U) {
@@ -66,7 +66,7 @@ inline auto enqueue_plan(const Routes& routes, unsigned rows, std::span<unsigned
              0U, kTileAssignments, true}, stream);
     }
     return Planner<Experts, TopK>::enqueue(routes, rows, Experts, TopK, kTileAssignments,
-                                          scratch.data(), stream, false, true);
+                                          scratch, stream, false, true);
 }
 
 struct Tile {

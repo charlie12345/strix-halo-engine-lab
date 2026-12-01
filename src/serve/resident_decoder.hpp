@@ -1067,7 +1067,7 @@ public:
         if (sliced_prefill_group_) {
             const std::vector<unsigned> lengths(rows.begin(), rows.end());
 #if defined(__HIPCC__)
-            constexpr auto tile_rows = attn_core::dense::positions_per_block<detail::AttentionProjectedPolicy>();
+            constexpr auto tile_rows = attn_core::dense::positions_per_block<AttentionProjectedPolicy>();
             passes = serve::plan_prefill_group_rows(lengths, prefill_rows_, std::min(tile_rows, prefill_rows_));
 #else
             passes = serve::plan_prefill_group_rows(lengths, prefill_rows_);

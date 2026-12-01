@@ -29,7 +29,7 @@ struct MiniResidentModel {
     using WeightPlan = MiniResidentWeightPlan;
 #if defined(__HIPCC__)
     using DenseProjection = MiniHipDenseProjection;
-    using AttentionProjectedPolicy = MiniHipAttentionProjectedPolicy;
+    using AttentionProjectedPolicy = detail::MiniHipAttentionProjectedPolicy;
 #endif
 
     static constexpr auto hidden_width = kHiddenWidth;

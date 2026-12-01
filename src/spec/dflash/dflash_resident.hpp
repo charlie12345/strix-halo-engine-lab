@@ -787,6 +787,18 @@ public:
             input[i] = {lane.context.anchor, lane.context.frontier, lane.frontier.depth};
         }
     };
+    struct SeedRoundForeground {
+        const RoundDraftTake* takes;
+        RoundDraftNext* next;
+        device_ops::LaneInput* inputs;
+        __device__ void operator()(std::size_t slot) const {
+            const auto& take = takes[slot];
+            const auto& offer = take.expected;
+            if (offer.depth == 0U) return;
+            next[take.index] = {{}, offer};
+            inputs[take.index] = {offer.anchor, offer.position, offer.depth};
+        }
+    };
 
     void enqueue_round_drafts(bool capturing, bool resident) {
         auto& round = *round_drafts_;
@@ -1205,21 +1217,9 @@ private:
     }
 
     void enqueue_foreground_round(RoundDrafts& round, std::span<const LaneRequest> lanes) {
-        struct SeedForeground {
-            const RoundDraftTake* takes;
-            RoundDraftNext* next;
-            device_ops::LaneInput* inputs;
-            __device__ void operator()(std::size_t slot) const {
-                const auto& take = takes[slot];
-                const auto& offer = take.expected;
-                if (offer.depth == 0U) return;
-                next[take.index] = {{}, offer};
-                inputs[take.index] = {offer.anchor, offer.position, offer.depth};
-            }
-        };
         resident_draft_transaction([&] {
             lane_contexts_.resize(lane_slots_);
-            device_ops::transform(lane_slots_, SeedForeground{round.takes->device(), round.next.data(), round.input.data()},
+            device_ops::transform(lane_slots_, SeedRoundForeground{round.takes->device(), round.next.data(), round.input.data()},
                                   stream_, "seed resident draft proposals");
             for_each_block_batch(lanes, batch_lanes_, [&](auto batch, std::size_t first) {
                 draft_lane_pass(batch, first, false, round.input.data() + first, false, &round.replies);

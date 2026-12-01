@@ -12,9 +12,11 @@
 namespace strix::spec {
 
 // Causal predictors use the resident pass by default. Keep the same switch as
-// block drafting so a process can force the same arm for both predictor types.
+// block drafting so a process can force the same arm for both predictor types:
+// the switch is tri-state here (unset = each predictor type's own default; "0" /
+// "1" pin both), so it is read as a choice, not as a second default-on flag.
 [[nodiscard]] inline bool causal_resident_runtime_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_SPEC_RESIDENT_RUNTIME", true, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::choice("STRIX_SPEC_RESIDENT_RUNTIME", {"0", "1"}, 1) == 1;
     return enabled;
 }
 

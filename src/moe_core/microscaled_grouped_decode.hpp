@@ -151,7 +151,7 @@ inline VerifyUnionError launch_grouped_decode(const Args& args, unsigned rows, c
                                               VerifyUnionStream stream) {
     if (!fits_grouped_decode<Format, Experts, TopK>(args, rows, w)) return kVerifyUnionInvalid;
     const grouped_decode::Routes routes{args.ids, args.failure, w.csr, w.tile_count};
-    if (const auto status = grouped_decode::enqueue_plan<Experts, TopK>(routes, rows, w.planner, stream);
+    if (const auto status = grouped_decode::enqueue_plan<Experts, TopK>(routes, rows, w.planner.data(), stream);
         status != kVerifyUnionSuccess) return status;
 
     constexpr auto geometry = kGroupedDecodeGeometry;

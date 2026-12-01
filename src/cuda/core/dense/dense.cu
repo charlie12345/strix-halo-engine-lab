@@ -133,15 +133,15 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 #undef STRIX_DENSE_STORE
 }
 
-template <Bf16Fp32Store Store>
+template <Bf16Fp32Store Store, int R = 1>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32)
-    dense_bf16_fp32_r1_store(MultiArgs ma, const float* x, std::uint32_t in, float cap) {
+    dense_bf16_fp32_store(MultiArgs ma, const float* x, std::uint32_t in, float cap) {
     constexpr auto F = WeightFormat::bf16;
-    constexpr int R = 1, ORO = 1;
+    constexpr int ORO = 1;
     constexpr bool FUSED = false, RowGrid = false;
     constexpr const void* w1 = nullptr;
     constexpr const float* resid = nullptr;
-    std::uint32_t rows = 1;
+    std::uint32_t rows = R;
     const Bf16Store<Store> store{cap};
 #define STRIX_DENSE_STORE(value) store(value)
 #include "rows_body.inc"
@@ -325,12 +325,35 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
     switch (store) {
     case Bf16Fp32Store::round:
-        return launch_pdl(dense_bf16_fp32_r1_store<Bf16Fp32Store::round>, grid, block, stream, args, input, in, 0.0F);
+        return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::round>, grid, block, stream, args, input, in, 0.0F);
     case Bf16Fp32Store::softcap:
         if (!(cap > 0.0F) || !std::isfinite(cap)) return cudaErrorInvalidValue;
-        return launch_pdl(dense_bf16_fp32_r1_store<Bf16Fp32Store::softcap>, grid, block, stream, args, input, in, cap);
+        return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::softcap>, grid, block, stream, args, input, in, cap);
     }
     return cudaErrorInvalidValue;
+}
+
+cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const float* input, float* output,
+                                        unsigned in, unsigned out, unsigned rows, float cap, cudaStream_t stream) {
+    if (!weights || !input || !output || out == 0U || in == 0U || in % 8U != 0U ||
+        !(cap > 0.0F) || !std::isfinite(cap)) return cudaErrorInvalidValue;
+    MultiArgs args{};
+    args.n = 1;
+    args.w[0] = weights;
+    args.y[0] = output;
+    args.out[0] = out;
+    for (auto& end : args.row_end) end = out;
+    const auto geometry = device::decode_geometry::dense_fma(out);
+    const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
+    const auto enqueue = [&]<int Rows>() {
+        return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::softcap, Rows>, grid, block, stream, args, input, in, cap);
+    };
+    switch (rows) {
+    case 2U: return enqueue.template operator()<2>();
+    case 4U: return enqueue.template operator()<4>();
+    case 8U: return enqueue.template operator()<8>();
+    default: return cudaErrorInvalidValue;
+    }
 }
 
 cudaError_t dense_bf16_fp32_r1_mapped_epilogue(const std::uint16_t* weights, const float* input, float* output,

@@ -432,6 +432,52 @@ void lanes_case(unsigned lanes, unsigned width, unsigned bits_per_code, std::mt1
     CK(cudaFree(dxc));
 }
 
+// Compare every live logit with the engine's one-row projection and softcap.
+void fused_verify_rows(std::mt19937& rng) {
+    constexpr unsigned width = 2304U, vocab = 1062U, pitch = 1064U, max_rows = 8U;
+    constexpr float cap = 30.0F;
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<std::uint16_t> weights(std::size_t{pitch} * width);
+    std::vector<float> input(std::size_t{max_rows} * width);
+    for (auto& value : weights) value = to_bf16(normal(rng));
+    for (auto& value : input) value = normal(rng);
+
+    auto* dw = device_alloc<std::uint16_t>(weights.size());
+    auto* dx = device_alloc<float>(input.size());
+    auto* expected = device_alloc<float>(std::size_t{max_rows} * pitch);
+    auto* actual = device_alloc<float>(std::size_t{max_rows} * pitch);
+    CK(cudaMemcpy(dw, weights.data(), weights.size() * sizeof(weights[0]), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, input.data(), input.size() * sizeof(input[0]), cudaMemcpyHostToDevice));
+    cudaStream_t stream{};
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    for (unsigned row = 0U; row < max_rows; ++row) {
+        const auto* x = dx + std::size_t{row} * width;
+        const strix::core::Bf16RowProjection projection{dw, vocab, expected + std::size_t{row} * pitch};
+        CK(strix::core::enqueue_bf16_softcap_head(1U, projection, cap, stream,
+            [&](std::span<const strix::core::Bf16RowProjection> p) {
+                return cc::enqueue_bf16_dense_rows(x, width, 1U, p, stream, cc::DenseArith::mma3, nullptr);
+            }));
+    }
+    CK(cudaStreamSynchronize(stream));
+    std::vector<float> want(std::size_t{max_rows} * vocab), got(want.size());
+    CK(cudaMemcpy2D(want.data(), vocab * sizeof(float), expected, pitch * sizeof(float),
+                    vocab * sizeof(float), max_rows, cudaMemcpyDeviceToHost));
+    for (const unsigned rows : {2U, 4U, 8U}) {
+        CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, actual, width, pitch, rows, cap, stream));
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy2D(got.data(), vocab * sizeof(float), actual, pitch * sizeof(float),
+                        vocab * sizeof(float), rows, cudaMemcpyDeviceToHost));
+        const bool same = std::memcmp(want.data(), got.data(), std::size_t{rows} * vocab * sizeof(float)) == 0;
+        if (!same) ++failures;
+        std::printf("%s fused verify head rows=%u (live logits bitwise)\n", same ? "PASS" : "FAIL", rows);
+    }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(actual));
+    CK(cudaFree(expected));
+    CK(cudaFree(dx));
+    CK(cudaFree(dw));
+}
+
 bool run_tests() {
     for (const float cap : {30.0F, 15.0F, 50.0F}) monotone(cap);
     std::mt19937 rng(1234U);
@@ -443,6 +489,7 @@ bool run_tests() {
     for (const unsigned lanes : {1U, 2U, 3U, 4U, 8U})
         for (const unsigned bits_per_code : {8U, 4U, 2U}) lanes_case(lanes, 2304U, bits_per_code, rng);
     lanes_case(5U, 512U, 8U, rng);
+    fused_verify_rows(rng);
     return failures == 0;
 }
 
@@ -498,6 +545,20 @@ void bench() {
         CK(cudaEventElapsedTime(&ms, start, stop));
         return static_cast<double>(ms) * 1000.0 / iterations;
     };
+    auto* batch_logits = device_alloc<float>(std::size_t{8U} * rows);
+    for (const unsigned batch : {2U, 4U, 8U}) {
+        const double serial_us = time_us([&] {
+            for (unsigned row = 0U; row < batch; ++row)
+                CK(cc::dense_bf16_fp32_r1_epilogue(dw, dxl + std::size_t{row} * width,
+                    batch_logits + std::size_t{row} * rows, width, rows, cc::Bf16Fp32Store::softcap, 30.0F, stream));
+        });
+        const double batch_us = time_us([&] {
+            CK(cc::dense_bf16_fp32_softcap_rows(dw, dxl, batch_logits, width, rows, batch, 30.0F, stream));
+        });
+        std::printf("verify-head-cuda bench rows=%u outputs=%u serial_us=%.1f batch_us=%.1f\n",
+                    batch, rows, serial_us, batch_us);
+    }
+    CK(cudaFree(batch_logits));
     const double full_us = time_us([&] { CK(full.enqueue(dw, dx, width, 30.0F, stream)); });
     const auto base = screen.grids();
     double best_us = 1.0e30;

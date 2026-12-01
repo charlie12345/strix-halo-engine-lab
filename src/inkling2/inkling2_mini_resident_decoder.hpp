@@ -18,6 +18,7 @@
 #include "core/lowprec_hip/q6p32.hpp"
 #include "core/hip_weight_uploader.hpp"
 #else
+#include "cuda/core/dense/rows_bf16_epilogue.cuh"
 #include "cuda/core/head_argmax.cuh"
 #include "cuda/core/head_screened.cuh"
 #include "cuda/core/weight_uploader.hpp"
@@ -1412,9 +1413,7 @@ public:
 #if defined(__HIPCC__)
                 project_head_rows(rows.data(), width, scores);
 #else
-                for (unsigned row = 0U; row < width; ++row)
-                    project_head(rows.data() + std::size_t{row} * kHiddenWidth,
-                                 scores.subspan(row * kLogitPitch, kOutputVocabulary), true);
+                project_resident_verify_head(rows.data(), width, scores);
 #endif
             }, [&] {
                 if (!transaction.observe(pass.reply()))
@@ -2306,6 +2305,28 @@ private:
             return;
         }
         project_head(input, scores.first(kOutputVocabulary), true);
+    }
+#endif
+
+#if !defined(__HIPCC__)
+    void project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
+        static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
+        if (batch) {
+            if (project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
+            if (!(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
+                // The live vocabulary refuses MMA3 and the single-row head
+                // already uses the FP32 dot. Every valid output keeps that order.
+                static_assert(kOutputVocabulary % 16U != 0U && kLogitPitch <= kVocabulary);
+                static_assert(exec::kResidentDraftVerifyRows <= 8U);
+                const auto matrix = weights_.bf16("unembed.weight");
+                backend_.check(cuda_core::dense_bf16_fp32_softcap_rows(matrix.data(), input, scores.data(),
+                    kHiddenWidth, static_cast<unsigned>(kLogitPitch), rows, kLogitSoftcap, stream_.get()));
+                return;
+            }
+        }
+        for (unsigned row = 0U; row < rows; ++row)
+            project_head(input + std::size_t{row} * kHiddenWidth,
+                         scores.subspan(row * kLogitPitch, kOutputVocabulary), true);
     }
 #endif
 

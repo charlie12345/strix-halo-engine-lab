@@ -27,6 +27,11 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
                                        unsigned in, unsigned out, Bf16Fp32Store store, float cap,
                                        cudaStream_t stream);
 
+// Score 2, 4 or 8 inputs against one weight image, sharing the weight loads.
+// 'out' is also the score pitch, including any stored padding rows.
+cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const float* input, float* output,
+                                        unsigned in, unsigned out, unsigned rows, float cap, cudaStream_t stream);
+
 // Mapped-rows trait of the same kernel family: group g computes head row ids[g] (every row 0..rows-1 when *count > capacity)
 // with the incumbent per-output instruction sequence and stores store(y) at output[g]. ids / count are device data written
 // by a predecessor launch (waited for inside). Warps loop over groups: any `blocks` gives the same output.

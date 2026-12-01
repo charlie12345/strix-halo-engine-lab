@@ -139,7 +139,7 @@ class NativeAssets final : public ServiceAssets {
     std::unique_ptr<strix::dist::DeviceExchange> gpu_direct;
     std::unique_ptr<strix::dist::Transport> transport;
     std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
-    
+
     pfx::Startup prefill_exchange;
     std::unique_ptr<strix::dist::Communicator> comm_owner;
     std::unique_ptr<mm::Engine> engine_owner;

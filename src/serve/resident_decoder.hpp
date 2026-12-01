@@ -1043,7 +1043,10 @@ public:
             if (scored == 0U) return;
             const bool batch_head = resident_batched_head_enabled();
 #if !defined(__HIPCC__)
-            if (scored == 1U || !batch_head) {
+            // The explicit W8A8 tensor head takes the compact rows; otherwise the
+            // reference arithmetic is batched when the switch allows it.
+            const bool tensor_head = tensor_head_w8a8(scored);
+            if (!tensor_head && (scored == 1U || !batch_head)) {
                 for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
                     project_head(hidden.data() + co_forward_picks_[i] * Model::hidden_width,
                                  scores.subspan(i * kLogitPitch, Model::output_vocabulary), true);
@@ -1067,7 +1070,10 @@ public:
 #if defined(__HIPCC__)
             project_head_rows(input, scored, scores);
 #else
-            project_cuda_cohort_scores(input, scored, scores, true);
+            if (tensor_head)
+                (void)project_tensor_head(input, scored, scores, static_cast<unsigned>(kLogitPitch), true);
+            else
+                project_cuda_cohort_scores(input, scored, scores, true);
 #endif
             greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
         };
@@ -2074,13 +2080,20 @@ public:
             throw std::invalid_argument("invalid resident prefill gate head shape");
         const auto start = state.committed();
         const auto first_tail_row = prompt.size() - rows;
+        const auto score_rows = static_cast<unsigned>(std::min<std::size_t>(prefill_rows_, rows));
+        // A prefill gate normally scores one row at a time. Preserve its
+        // narrow arm, and score W8A8 with the same pitched head as a live pass.
+        device::native::Buffer<float> wide_scores(tensor_head_w8a8(score_rows)
+            ? ::strix::head::logit_rows_elements(score_rows, Model::output_vocabulary, kLogitPitch) : 0U);
         (void)state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool /*last*/) {
             const auto first = std::size_t{state.committed() - start};
             const auto end = first + chunk.size();
             if (end <= first_tail_row) return append(state, chunk, false, {});
             const auto offset = std::max(first, first_tail_row) - first_tail_row;
             const auto count = end - std::max(first, first_tail_row);
-            return append(state, chunk, false, logits.subspan(offset * Model::output_vocabulary, count * Model::output_vocabulary));
+            return append(state, chunk, false,
+                          logits.subspan(offset * Model::output_vocabulary, count * Model::output_vocabulary),
+                          ResidentAppendKind::prefill, {}, nullptr, false, wide_scores.span());
         }, prefill_rows_);
     }
 
@@ -2767,6 +2780,10 @@ private:
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
+    [[nodiscard]] bool tensor_head_w8a8(unsigned rows) const noexcept {
+        return has_tensor_head() && tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16;
+    }
+
     bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
                              unsigned pitch, bool softcap) {
         if (!has_tensor_head()) return false;
@@ -2836,7 +2853,7 @@ private:
     void project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
         if (try_project_batched_head(input, rows, logits)) return;
         const bool packed_head = has_tensor_head();
-        if (packed_head && (tensor_batch || lowprec::resident_projection::reuse_row_weights()) &&
+        if (packed_head && (tensor_batch || tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
             project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
         static const bool batch_bf16_head = env_flag_default_off("STRIX_CUDA_COHORT_HEAD_ROWS");
         // A non-tile-aligned vocabulary uses the same FP32 reduction in the
@@ -2859,7 +2876,7 @@ private:
     void project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
         if (try_project_batched_head(input, rows, scores)) return;
         static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
-        if (has_tensor_head() && (batch || lowprec::resident_projection::reuse_row_weights()) &&
+        if (has_tensor_head() && (batch || tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
             project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
         if (batch) {
             if (!(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
@@ -2935,7 +2952,7 @@ private:
     [[nodiscard]] unsigned append(AppendState& state, std::span<const unsigned> ids, bool pick_next,
                                   std::span<float> host_logits, ResidentAppendKind kind = ResidentAppendKind::prefill,
                                   std::span<unsigned> verify_top = {}, const session::EmbedSplice* splice = nullptr,
-                                  bool scores_read = false) {
+                                  bool scores_read = false, std::span<float> gate_head_scores = {}) {
         static_assert(std::is_same_v<unsigned, std::uint32_t>);
         const auto rows = static_cast<unsigned>(ids.size());
         const auto elements = ids.size() * Model::hidden_width;
@@ -3033,6 +3050,15 @@ private:
                     const auto head_rows = !verify_top.empty() ? verify_top.size() :
                         (pick_next ? std::size_t{1} : host_logits.size() / Model::output_vocabulary);
                     const auto tail = hidden.last(head_rows * Model::hidden_width);
+                    if (!gate_head_scores.empty() && tensor_head_w8a8(static_cast<unsigned>(head_rows))) {
+                        (void)project_tensor_head(tail.data(), static_cast<unsigned>(head_rows), gate_head_scores,
+                                                  static_cast<unsigned>(kLogitPitch), true);
+                        for (std::size_t row = 0U; row < head_rows; ++row)
+                            device::native::copy(staged_logits_.get() + row * Model::output_vocabulary,
+                                gate_head_scores.data() + row * kLogitPitch, Model::output_vocabulary * sizeof(float),
+                                device::native::device_to_host, stream_.get());
+                        return;
+                    }
                     const auto scores = multi_pick ? verify_logits_->span() : logits_.span();
                     // Batch scored verify windows on the single-row arithmetic. A single pick stays in the loop below.
                     bool rows_head = false;

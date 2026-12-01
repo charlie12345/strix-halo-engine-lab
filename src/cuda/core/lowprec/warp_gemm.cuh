@@ -66,7 +66,7 @@ __device__ __forceinline__ void store_word(std::uint8_t* bytes, std::uint32_t va
         bytes[i] = static_cast<std::uint8_t>(value >> (8U * i));
 }
 
-template <lp::Format Format>
+template <lp::Format Format, bool TightRow8 = false>
 __device__ __forceinline__ std::uint32_t read_native(lp::OperandView view, std::size_t row, std::size_t rows,
                                                     std::size_t k, std::size_t end) {
     constexpr bool nibble = Format == lp::Format::nvfp4;
@@ -74,6 +74,10 @@ __device__ __forceinline__ std::uint32_t read_native(lp::OperandView view, std::
     constexpr unsigned elements = nibble ? 8U : half ? 2U : 4U;
     if (row >= rows || k >= end) return 0U;
     const auto* data = static_cast<const std::uint8_t*>(view.data) + row * view.row_stride_bytes;
+    if constexpr (TightRow8) {
+        static_assert(!nibble && !half);
+        return __ldg(reinterpret_cast<const std::uint32_t*>(data + k));
+    }
     if constexpr (nibble) {
         if (k % 2U == 0U && end - k >= elements) return load_word<4>(data + k / 2U);
     } else if (view.column_stride_bytes == (half ? 2U : 1U) && end - k >= elements) {
@@ -170,21 +174,30 @@ struct HalfTile {
     }
 };
 
-template <lp::Format A, lp::Format B>
+template <bool TightRow8>
+__device__ __forceinline__ float tile_scale(lp::Operand operand, lp::OperandView view, std::size_t row, std::size_t k) {
+    if constexpr (TightRow8) return static_cast<const float*>(view.scales)[row];
+    return lp::operand::scale({operand, view}, row, k);
+}
+
+template <lp::Format A, lp::Format B, bool TightRow8 = false>
 struct Fp8Tile {
     using Acc = float;
 
     __device__ static void run(WarpTile tile, lp::GemmQArgs args, lp::GemmQContract contract, float (&acc)[4]) {
         for (std::size_t k = 0; k < args.k;) {
-            const auto a_span = scale_span(contract.a.scales, k, args.k - k);
-            const auto b_span = scale_span(contract.b.scales, k, args.k - k);
-            const auto end = k + (a_span < b_span ? a_span : b_span);
+            auto end = args.k;
+            if constexpr (!TightRow8) {
+                const auto a_span = scale_span(contract.a.scales, k, args.k - k);
+                const auto b_span = scale_span(contract.b.scales, k, args.k - k);
+                end = k + (a_span < b_span ? a_span : b_span);
+            }
             float dot[4] = {};
             for (std::size_t base = k; base < end; base += 32U) {
                 std::uint32_t a[4], b[2];
                 tile.fragments<4U>(a, b,
-                    [&](std::size_t row, unsigned j) { return read_native<A>(args.a, row, args.m, base + j, end); },
-                    [&](std::size_t row, unsigned j) { return read_native<B>(args.b, row, args.n, base + j, end); });
+                    [&](std::size_t row, unsigned j) { return read_native<A, TightRow8>(args.a, row, args.m, base + j, end); },
+                    [&](std::size_t row, unsigned j) { return read_native<B, TightRow8>(args.b, row, args.n, base + j, end); });
                 constexpr bool a_e5m2 = A == lp::Format::fp8_e5m2, b_e5m2 = B == lp::Format::fp8_e5m2;
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
                 constexpr bool sm120_kind = !a_e5m2 && !b_e5m2;
@@ -197,8 +210,8 @@ struct Fp8Tile {
             for (unsigned slot = 0U; slot < 4U; ++slot) {
                 const auto row = tile.m + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
                 if (row < args.m && col < args.n) {
-                    const auto scale = __fmul_rn(lp::operand::scale({contract.a, args.a}, row, k),
-                                                lp::operand::scale({contract.b, args.b}, col, k));
+                    const auto scale = __fmul_rn(tile_scale<TightRow8>(contract.a, args.a, row, k),
+                                                tile_scale<TightRow8>(contract.b, args.b, col, k));
                     acc[slot] = __fmaf_rn(dot[slot], scale, acc[slot]);
                 }
             }
@@ -230,11 +243,11 @@ struct Nvfp4Tile {
     }
 };
 
-template <lp::Format Format>
+template <lp::Format Format, bool TightRow8 = false>
 __device__ __forceinline__ std::uint32_t read_int8_word(lp::OperandView view, std::size_t row, std::size_t rows,
                                                         std::size_t k, std::size_t end) {
     if constexpr (Format == lp::Format::int8) {
-        return read_native<Format>(view, row, rows, k, end);
+        return read_native<Format, TightRow8>(view, row, rows, k, end);
     } else {
         if (row >= rows || k >= end) return 0U;
         constexpr lp::Operand operand{Format};
@@ -247,7 +260,7 @@ __device__ __forceinline__ std::uint32_t read_int8_word(lp::OperandView view, st
     }
 }
 
-template <bool RawDot, lp::Format A = lp::Format::int8, lp::Format B = lp::Format::int8>
+template <bool RawDot, lp::Format A = lp::Format::int8, lp::Format B = lp::Format::int8, bool TightRow8 = false>
 struct Int8Tile {
     using Acc = std::conditional_t<RawDot, std::int32_t, float>;
 
@@ -255,7 +268,7 @@ struct Int8Tile {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         for (std::size_t k = 0; k < args.k;) {
             auto end = args.k;
-            if constexpr (!RawDot) {
+            if constexpr (!RawDot && !TightRow8) {
                 const auto a_span = scale_span(contract.a.scales, k, args.k - k);
                 const auto b_span = scale_span(contract.b.scales, k, args.k - k);
                 end = k + (a_span < b_span ? a_span : b_span);
@@ -264,8 +277,8 @@ struct Int8Tile {
             for (std::size_t base = k; base < end; base += 32U) {
                 std::uint32_t a[4], b[2];
                 tile.fragments<4U>(a, b,
-                    [&](std::size_t row, unsigned j) { return read_int8_word<A>(args.a, row, args.m, base + j, end); },
-                    [&](std::size_t row, unsigned j) { return read_int8_word<B>(args.b, row, args.n, base + j, end); });
+                    [&](std::size_t row, unsigned j) { return read_int8_word<A, TightRow8>(args.a, row, args.m, base + j, end); },
+                    [&](std::size_t row, unsigned j) { return read_int8_word<B, TightRow8>(args.b, row, args.n, base + j, end); });
                 int partial[4];
                 ptx::mma_s8(make_uint4(a[0], a[1], a[2], a[3]), static_cast<int>(b[0]), static_cast<int>(b[1]), partial);
 #pragma unroll
@@ -278,8 +291,8 @@ struct Int8Tile {
                 } else {
                     const auto row = tile.m + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
                     if (row < args.m && col < args.n) {
-                        const auto scale = __fmul_rn(lp::operand::scale({contract.a, args.a}, row, k),
-                                                    lp::operand::scale({contract.b, args.b}, col, k));
+                        const auto scale = __fmul_rn(tile_scale<TightRow8>(contract.a, args.a, row, k),
+                                                    tile_scale<TightRow8>(contract.b, args.b, col, k));
                         acc[slot] = __fmaf_rn(__int2float_rn(dot[slot]), scale, acc[slot]);
                     }
                 }
@@ -301,9 +314,9 @@ inline constexpr unsigned kWarpSize = 32U;
 inline constexpr unsigned kTileM = 16U;
 inline constexpr unsigned kTileN = 8U;
 
-template <class TileBody>
+template <class TileBody, class Store>
 __device__ __forceinline__ void store_gemm_tile(lp::GemmQArgs args, lp::GemmQContract contract,
-                                               std::size_t m, std::size_t n) {
+                                               std::size_t m, std::size_t n, Store store) {
     const auto lane = threadIdx.x % kWarpSize;
     const WarpTile tile{m, n, lane / 4U, lane % 4U};
     typename TileBody::Acc acc[4] = {};
@@ -313,8 +326,16 @@ __device__ __forceinline__ void store_gemm_tile(lp::GemmQArgs args, lp::GemmQCon
         const auto row = m + tile.m_offset(slot);
         const auto col = n + tile.n_offset(slot);
         if (row < args.m && col < args.n)
-            store_output(args.output, contract.output, row, col, acc[slot]);
+            store(row, col, acc[slot]);
     }
+}
+
+template <class TileBody>
+__device__ __forceinline__ void store_gemm_tile(lp::GemmQArgs args, lp::GemmQContract contract,
+                                               std::size_t m, std::size_t n) {
+    store_gemm_tile<TileBody>(args, contract, m, n, [&](std::size_t row, std::size_t col, typename TileBody::Acc value) {
+        store_output(args.output, contract.output, row, col, value);
+    });
 }
 
 template <class TileBody>

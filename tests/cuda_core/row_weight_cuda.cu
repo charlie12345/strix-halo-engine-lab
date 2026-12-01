@@ -180,6 +180,8 @@ int main() try {
         const Graph fixture;
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true);
         std::cout << "TENSOR_PROJECTION CUDA PASS\n";
     }
     exercise(lp::Format::bf16, lp::int8_row_weight, true);

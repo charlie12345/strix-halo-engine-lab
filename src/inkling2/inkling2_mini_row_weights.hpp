@@ -60,7 +60,7 @@ public:
             if (const auto status = weight::subslice(tensor->payload, {0U, std::uint64_t{n} * k * sizeof(std::uint16_t)},
                                                      rows); !status)
                 throw std::runtime_error(status.detail);
-            auto image = Image::load(format, device, rows, n, k, stream);
+            auto image = Image::load(format, device, rows, n, k, stream, formats.activation8);
             image->include_workspace(scratch, max_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
@@ -87,7 +87,8 @@ public:
                   << " qkvr " << tensor_projection::storage_id(formats.qkvr).name
                   << " wo " << tensor_projection::storage_id(formats.wo).name << " packed_bytes " << packed_bytes
                   << " source_bytes " << source_bytes
-                  << " workspace_bytes " << scratch.activations * sizeof(std::uint16_t) + scratch.partials * sizeof(float)
+                  << " workspace_bytes " << scratch.bytes()
+                  << " activation " << (formats.activation8 ? lowprec::kTensorW8A8Identity : "bf16")
                   << '\n';
     }
 

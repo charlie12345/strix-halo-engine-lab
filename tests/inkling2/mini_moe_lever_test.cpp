@@ -1375,12 +1375,25 @@ void test_block_scaled_moe_decode() {
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto alone = inputs(name);
+        alone.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_INK_TENSOR_W8A8" ? "1" : nullptr;
+        };
+        bool refused_without_image = false;
+        try {
+            (void)mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, alone), false);
+        } catch (const std::invalid_argument&) {
+            refused_without_image = true;
+        }
+        require(refused_without_image, "W8A8 requires FAST/TURBO and a resident row-weight image");
         const auto defaults = profile::resolve(mini::kMiniProfile, inputs(name));
         const auto inactive = mini::mini_tensor_weights(defaults, false);
-        require(!inactive.target() && inactive.drafter == TensorWeight::bf16, "formats await scoped qualification");
+        require(!inactive.target() && !inactive.activation8 && inactive.drafter == TensorWeight::bf16,
+                "formats await scoped qualification");
         auto request = inputs(name);
         request.env = [](const char* key) -> const char* {
-            return std::string_view(key).starts_with("STRIX_INK_TENSOR_") ? "1" : nullptr;
+            const std::string_view flag(key);
+            return flag.starts_with("STRIX_INK_TENSOR_") && flag != "STRIX_INK_TENSOR_W8A8" ? "1" : nullptr;
         };
         const auto candidate = profile::resolve(mini::kMiniProfile, request);
         if (name == profile::Name::standard) {
@@ -1397,6 +1410,18 @@ void test_tensor_formats() {
                 hip.head == TensorWeight::w6_group32 && hip.drafter == TensorWeight::int8_row &&
                 hip.qkvr == TensorWeight::w8_group32 && hip.wo == TensorWeight::w6_group32,
                 "FAST and TURBO use the backend's TOML formats");
+        require(!cuda.activation8 && !hip.activation8, "weight candidates retain A16 without a receipt");
+
+        request.env = [](const char* key) -> const char* {
+            return std::string_view(key).starts_with("STRIX_INK_TENSOR_") ? "1" : nullptr;
+        };
+        const auto wide = profile::resolve(mini::kMiniProfile, request);
+        const auto cuda_wide = mini::mini_tensor_weights(wide, false);
+        const auto hip_wide = mini::mini_tensor_weights(wide, true);
+        require(cuda_wide.activation8 && cuda_wide.head == cuda.head && cuda_wide.qkvr == cuda.qkvr &&
+                cuda_wide.wo == cuda.wo && hip_wide.activation8 && hip_wide.head == TensorWeight::int8_row &&
+                hip_wide.qkvr == TensorWeight::int8_row && hip_wide.wo == TensorWeight::int8_row,
+                "only explicit FAST and TURBO use native W8A8 by backend");
     }
 }
 

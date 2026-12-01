@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/lowprec/tensor_projection.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
@@ -328,11 +329,13 @@ inline constexpr std::string_view kMiniBlockScaledMoeDecode = "inkling2-mini-blo
 inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@1";
 inline constexpr std::string_view kMiniTensorAttention = "inkling2-mini-tensor-attention@1";
 inline constexpr std::string_view kMiniTensorDraft = "inkling2-mini-tensor-draft@1";
+inline constexpr std::string_view kMiniTensorW8A8 = "inkling2-mini-tensor-w8a8@1";
 
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
 
-constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::string_view env) {
+constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::string_view env,
+                                                        std::string_view identity = "tensor-projection-v1") {
     const auto qualified = [&](profile::Name tier) {
         return std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
             return band.lever == name && band.tier == tier;
@@ -344,7 +347,7 @@ constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::st
             .runnable = {false, true, false, true}, .target = "1", .off = "0",
             .source = "Requires gate v2 and a same-device workload timing per backend",
             .omit_builtin_fingerprint = true,
-            .identity = {{{"0", "v1"}, {"1", name == kMiniTensorDraft ? "tensor-draft-int8-row@1" : "tensor-projection-v1"}}},
+            .identity = {{{"0", "v1"}, {"1", identity}}},
             .omit_builtin_ladder = true};
 }
 
@@ -510,7 +513,8 @@ inline constexpr std::array<profile::Lever, 35> kMiniLevers{{
      .omit_builtin_ladder = true},
     mini_tensor_format_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD"),
     mini_tensor_format_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION"),
-    mini_tensor_format_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT"),
+    mini_tensor_format_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT", "tensor-draft-int8-row@1"),
+    mini_tensor_format_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity),
     {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "", .off = "0",

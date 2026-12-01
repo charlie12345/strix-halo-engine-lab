@@ -41,6 +41,7 @@ namespace strix::inkling2 {
 
 struct MiniTensorWeights {
     lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
+    bool activation8{};
 
     [[nodiscard]] bool attention() const noexcept {
         return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
@@ -68,6 +69,14 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
     }
     if (selected(kMiniTensorDraft))
         out.drafter = tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter);
+    out.activation8 = selected(kMiniTensorW8A8);
+    if (out.activation8 && !out.target())
+        throw std::invalid_argument("STRIX_INK_TENSOR_W8A8 requires a tensor head or attention image");
+    if (out.activation8 && hip) {
+        const auto row_int8 = lowprec::TensorWeight::int8_row;
+        if (out.head != lowprec::TensorWeight::bf16) out.head = row_int8;
+        if (out.attention()) out.qkvr = out.wo = row_int8;
+    }
     return out;
 }
 

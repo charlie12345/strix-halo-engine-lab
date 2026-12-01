@@ -51,6 +51,14 @@ __device__ std::uint32_t mixed_word(std::uint32_t packed) {
                (std::uint32_t{__half_as_ushort(__float2half_rn(hi))} << 16U);
 }
 
+__device__ inline float finish_row_weight(float value, lp::RowWeightEpilogue epilogue, float softcap) {
+    if (epilogue == lp::RowWeightEpilogue::bf16_softcap)
+        return ::strix::core::row_transforms::bf16_softcap(value, softcap);
+    if (epilogue == lp::RowWeightEpilogue::bf16)
+        return ::strix::core::row_transforms::bf16_round(value);
+    return value;
+}
+
 template <bool AlignedFp32 = false>
 __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contract, lp::RowWeightEpilogue epilogue,
                                     float softcap, std::size_t row, std::size_t col, float dot) {
@@ -62,11 +70,7 @@ __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contrac
             return lp::operand::scale({contract.b, args.b}, col, 0U);
         }
     }();
-    float value = __fmul_rn(dot, scale);
-    if (epilogue == lp::RowWeightEpilogue::bf16_softcap)
-        value = ::strix::core::row_transforms::bf16_softcap(value, softcap);
-    else if (epilogue == lp::RowWeightEpilogue::bf16)
-        value = ::strix::core::row_transforms::bf16_round(value);
+    const float value = finish_row_weight(__fmul_rn(dot, scale), epilogue, softcap);
     if constexpr (AlignedFp32) {
         auto* output = static_cast<std::uint8_t*>(args.output.data) + row * args.output.row_stride_bytes;
         reinterpret_cast<float*>(output)[col] = value;
@@ -164,6 +168,22 @@ __global__ void row_weight_reduce(lp::GemmQArgs args, lp::GemmQContract contract
     store_mixed(args, contract, epilogue, softcap, cell / args.n, cell % args.n, dot);
 }
 
+template <class Tile>
+__global__ void row_weight_a8(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t m_tiles,
+                              lp::RowWeightEpilogue epilogue, float softcap) {
+    const auto index = std::size_t{blockIdx.x} * kWarpsPerBlock + threadIdx.x / kWarpSize;
+    // Nearby warps consume the same weight tile for different activation rows.
+    const auto column = (index / m_tiles) * kTileN;
+    if (column >= args.n) return;
+    const auto row = (index % m_tiles) * kTileM;
+    cuda_core::pdl_trigger();
+    cuda_core::pdl_wait();
+    store_gemm_tile<Tile>(args, contract, row, column,
+        [&](std::size_t m, std::size_t n, float value) {
+            store_output(args.output, contract.output, m, n, finish_row_weight(value, epilogue, softcap));
+        });
+}
+
 template <class... KArgs, class... Args>
 cudaError_t dispatch_mixed(bool pdl, void (*kernel)(KArgs...), unsigned blocks, unsigned threads, cudaStream_t stream,
                             Args... args) {
@@ -245,6 +265,66 @@ inline cudaError_t prepare_row_weight(const lp::GemmQContract& contract, lp::Row
     }
     output = {producer, contract, plan, pdl, reuse, reuse_min_blocks};
     return cudaSuccess;
+}
+
+struct RowWeightA8Launch {
+    using Producer = void (*)(lp::GemmQArgs, lp::GemmQContract, std::size_t, lp::RowWeightEpilogue, float);
+    Producer producer{};
+    lp::GemmQContract contract{};
+    bool pdl{}, tight{};
+};
+
+inline cudaError_t prepare_row_weight_a8(lp::Operand weights, unsigned width, bool request_pdl,
+                                       RowWeightA8Launch& output) {
+    using enum lp::Format;
+    RowWeightA8Launch::Producer producer{};
+    auto mode = lp::Accumulate::fp32;
+    int minimum_image = 89;
+    const bool tight = width != 0U && width % 32U == 0U;
+    if (weights == lp::int8_row_weight) {
+        producer = tight ? detail::row_weight_a8<detail::Int8Tile<false, int8, int8, true>>
+                         : detail::row_weight_a8<detail::Int8Tile<false>>;
+        mode = lp::Accumulate::i32_then_fp32;
+        minimum_image = 80;
+    } else if (weights == lp::e4m3_row_weight) {
+        producer = tight ? detail::row_weight_a8<detail::Fp8Tile<fp8_e4m3, fp8_e4m3, true>>
+                         : detail::row_weight_a8<detail::Fp8Tile<fp8_e4m3, fp8_e4m3>>;
+    } else {
+        return cudaErrorNotSupported;
+    }
+    const lp::GemmQContract contract{.a = weights, .b = weights, .accumulate = mode, .output = fp32};
+    cudaFuncAttributes image{};
+    if (const auto status = cudaFuncGetAttributes(&image, producer); status != cudaSuccess) return status;
+    if (image.ptxVersion < minimum_image) return cudaErrorNotSupported;
+    output = {producer, contract, request_pdl && image.ptxVersion >= 90, tight};
+    return cudaSuccess;
+}
+
+inline cudaError_t enqueue_row_weight_a8(const RowWeightA8Launch& launch, lp::GemmQArgs args, cudaStream_t stream,
+    lp::RowWeightEpilogue epilogue, float softcap) {
+    const auto& contract = launch.contract;
+    if (!launch.producer || args.m == 0U || args.n == 0U || args.k == 0U ||
+        (contract.b == lp::int8_row_weight && !detail::int8_dot_fits(contract, args.k)) ||
+        !detail::bind_args(contract, args) ||
+        (epilogue == lp::RowWeightEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap))))
+        return cudaErrorInvalidValue;
+    if (launch.tight) {
+        const auto aligned_row = [width = args.k](lp::OperandView view) {
+            return view.column_stride_bytes == 1U && view.row_stride_bytes == width &&
+                view.scale_row_stride_bytes == sizeof(float) &&
+                reinterpret_cast<std::uintptr_t>(view.data) % sizeof(std::uint32_t) == 0U &&
+                reinterpret_cast<std::uintptr_t>(view.scales) % alignof(float) == 0U;
+        };
+        if (args.k % 32U != 0U || !aligned_row(args.a) || !aligned_row(args.b))
+            return cudaErrorInvalidValue;
+    }
+    constexpr std::size_t max_grid = 0x7fffffffU;
+    const auto n_tiles = detail::ceil_div(args.n, detail::kTileN);
+    const auto m_tiles = detail::ceil_div(args.m, detail::kTileM);
+    if (m_tiles > max_grid * detail::kWarpsPerBlock / n_tiles) return cudaErrorInvalidValue;
+    const auto blocks = static_cast<unsigned>(detail::ceil_div(m_tiles * n_tiles, detail::kWarpsPerBlock));
+    return detail::dispatch_mixed(launch.pdl, launch.producer, blocks, detail::kWarpsPerBlock * detail::kWarpSize,
+                                  stream, args, contract, m_tiles, epilogue, softcap);
 }
 
 // The owner supplies disjoint device buffers and enough scratch for every

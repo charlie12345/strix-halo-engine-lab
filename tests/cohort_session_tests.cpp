@@ -1,5 +1,6 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/session/checkpoint_io.hpp"
 
 #include <algorithm>
@@ -33,16 +34,20 @@ void backend_contract(bool ok, const char* message) {
 // publication path are the production implementations under test.
 class Backend final : public sv::CohortBackend {
 public:
-    std::uint32_t lanes() const override { return 2; }
-    std::uint32_t rows_per_forward() const override { return 2; }
+    explicit Backend(std::uint32_t slots = 2U, std::uint32_t pass_rows = 2U)
+        : contexts(slots), retained(slots), pass_rows_(pass_rows) {}
+    std::uint32_t lanes() const override { return static_cast<std::uint32_t>(contexts.size()); }
+    std::uint32_t rows_per_forward() const override { return pass_rows_; }
+    std::uint32_t rows_per_round() const override { return lanes(); }
     std::uint32_t max_positions() const override { return 32; }
     sv::PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
     sv::PrefillGroupCapacity prompt_group_capacity() const override {
-        return group_prefill ? sv::PrefillGroupCapacity{.members = 2, .rows = 32, .reason = "fixture-group"}
+        return group_prefill ? sv::PrefillGroupCapacity{.members = lanes(), .rows = std::max(32U, 4U * lanes()),
+                                                       .reason = "fixture-group"}
                              : CohortBackend::prompt_group_capacity();
     }
     void prefill_group(std::span<const sv::CohortPrompt> members) override {
-        backend_contract(group_prefill && members.size() == 2, "unavailable group pass ran");
+        backend_contract(group_prefill && members.size() <= lanes(), "unavailable group pass ran");
         ++group_calls;
         for (const auto& member : members) prefill(member.lane, member.tokens, member.first);
     }
@@ -57,16 +62,20 @@ public:
                 std::span<std::uint32_t> top) override {
         backend_contract(pending.empty(), "verify overlaps an uncommitted batch");
         max_groups = std::max(max_groups, groups.size());
-        std::size_t offset = 0;
-        for (const auto& group : groups) {
-            backend_contract(group.rows == 1, "greedy fixture unexpectedly drafts");
-            auto context = contexts.at(group.lane);
-            context.push_back(ids[offset]);
-            top[offset] = next(context);
-            pending.push_back({group.lane, ids[offset]});
-            ++offset;
+        backend_contract(groups.size() == ids.size() && ids.size() == top.size(), "batch shape mismatch");
+        const auto passes = sv::plan_cohort_passes(static_cast<unsigned>(groups.size()), pass_rows_);
+        max_passes = std::max(max_passes, passes.count);
+        for (unsigned pass = 0; pass < passes.count; ++pass) {
+            const auto first = passes.first(pass);
+            for (unsigned row = first; row < first + passes.rows(pass); ++row) {
+                const auto& group = groups[row];
+                backend_contract(group.rows == 1, "greedy fixture unexpectedly drafts");
+                auto context = contexts.at(group.lane);
+                context.push_back(ids[row]);
+                top[row] = next(context);
+                pending.push_back({group.lane, ids[row]});
+            }
         }
-        backend_contract(offset == ids.size() && ids.size() == top.size(), "batch shape mismatch");
     }
     void commit(std::span<const std::uint32_t> keep) override {
         backend_contract(keep.size() == pending.size(), "commit shape mismatch");
@@ -110,12 +119,15 @@ public:
         for (const auto id : context) value = (value * 5U + id) % 97U;
         return value;
     }
-    std::array<std::vector<std::uint32_t>, 2> contexts, retained;
+    std::vector<std::vector<std::uint32_t>> contexts, retained;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
     bool sampled = false, retain = false, group_prefill = false;
     std::uint32_t group_calls = 0;
+    unsigned max_passes = 0;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
+private:
+    std::uint32_t pass_rows_;
 };
 
 sv::GenerationJob job(std::vector<std::uint32_t> prompt, std::uint32_t count = 4) {
@@ -149,6 +161,41 @@ std::vector<std::uint32_t> drain(const std::shared_ptr<sv::GenerationTicket>& ti
     check(done, "ticket was not completed");
     check(ticket->error().empty(), "unexpected request error");
     return ids;
+}
+
+void exercise_wide_session() {
+    constexpr unsigned pass_rows = 16U;
+    for (const unsigned width : {16U, 32U, 64U}) {
+        Backend backend(width, pass_rows);
+        backend.group_prefill = true;
+        sv::GenerationQueue queue(width);
+        sv::CohortConfig config;
+        config.context_draft = false;
+        config.prompt_slice = 4U * width;
+        config.prompt_group.max_members = width;
+        sv::CohortSession session(queue, backend, config);
+        session.set_fake_clock(1.0);
+
+        std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+        std::vector<std::vector<std::uint32_t>> expected;
+        for (unsigned lane = 0; lane < width; ++lane) {
+            const auto request = job({lane, 11U, 13U}, 4U + lane % 3U);
+            expected.push_back(solo(request));
+            auto ticket = queue.submit(request);
+            check(ticket != nullptr, "queue refused a request within the cohort capacity");
+            tickets.push_back(std::move(ticket));
+        }
+        session.runtime().step(false);
+        check(session.runtime().live() == width, "full-width burst did not admit every request");
+        drain_owner(session.runtime(), queue);
+        check(backend.group_calls != 0U && backend.max_groups == width && backend.max_passes == width / pass_rows,
+              "wide session did not exercise a full round and all its physical passes");
+        for (unsigned lane = 0; lane < width; ++lane) {
+            check(drain(tickets[lane]) == expected[lane], "wide cohort IDs differed from solo");
+            check(tickets[lane]->stats().finish == "length", "wide cohort did not finish normally");
+        }
+        check(queue.snapshot().completed == width && backend.releases == width, "wide cohort leaked a request or slot");
+    }
 }
 
 void exercise_session() {
@@ -744,6 +791,7 @@ void exercise_token_cli() {
 int main() {
     try {
         exercise_session();
+        exercise_wide_session();
         exercise_token_cli();
         exercise_receipt_split();
         exercise_sampling();

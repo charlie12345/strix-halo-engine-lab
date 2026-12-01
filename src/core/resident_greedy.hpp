@@ -16,7 +16,6 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace strix::core {
 
@@ -33,8 +32,9 @@ struct StoreGreedyReplyToken {
 };
 
 // Greedy over a contiguous logits matrix in one stream. The shared selector
-// handles rows in bounded launch groups and returns mapped replies. Read a
-// reply only after the producer and all groups have completed on that stream.
+// reduces logits in bounded launch groups. A direct producer can write the
+// whole contiguous reply buffer in one launch. Read the replies after the
+// stream completes.
 class ResidentGreedy {
     struct FreePinned {
         void operator()(HipGreedyRowsReply* p) const noexcept { (void)hipHostFree(p); }
@@ -44,18 +44,13 @@ public:
         : capacity_(capacity), vocabulary_(vocabulary), partials_(static_cast<std::size_t>(
               hip_greedy_rows_scratch_bytes(std::min(capacity, hip_greedy_rows_max), vocabulary_))) {
         if (!capacity || !vocabulary) throw std::invalid_argument("invalid resident greedy capacity");
-        replies_.reserve((capacity - 1U) / hip_greedy_rows_max + 1U);
-        device_replies_.reserve(replies_.capacity());
-        for (unsigned base = 0; base < capacity; base += hip_greedy_rows_max) {
-            const auto count = std::min(capacity - base, hip_greedy_rows_max);
-            void* address{};
-            device::native::check(hipHostMalloc(&address, std::size_t{count} * sizeof(HipGreedyRowsReply),
-                                         hipHostMallocMapped | hipHostMallocCoherent), "allocate resident HIP greedy replies");
-            replies_.emplace_back(static_cast<HipGreedyRowsReply*>(address));
-            void* mapped{};
-            device::native::check(hipHostGetDevicePointer(&mapped, address, 0), "map resident HIP greedy reply");
-            device_replies_.push_back(static_cast<HipGreedyRowsReply*>(mapped));
-        }
+        void* address{};
+        device::native::check(hipHostMalloc(&address, std::size_t{capacity} * sizeof(HipGreedyRowsReply),
+            hipHostMallocMapped | hipHostMallocCoherent), "allocate resident HIP greedy replies");
+        replies_.reset(static_cast<HipGreedyRowsReply*>(address));
+        void* mapped{};
+        device::native::check(hipHostGetDevicePointer(&mapped, address, 0U), "map resident HIP greedy replies");
+        device_replies_ = static_cast<HipGreedyRowsReply*>(mapped);
     }
 
     void enqueue(std::span<const float> logits, device::native::Stream stream) {
@@ -84,15 +79,14 @@ public:
                 addresses[i] = {{}, reinterpret_cast<std::uintptr_t>(row), row_bytes, 0U};
             }
             enqueue_hip_greedy_rows_device(std::span(addresses).first(count), vocabulary_, scratch,
-                                           device_replies_[base / addresses.size()], stream);
+                                           device_replies_ + base, stream);
         }
         submitted_rows_ = rows;
     }
     void export_device_tokens(unsigned rows, std::uint32_t* tokens, device::native::Stream stream) const {
         for (unsigned base = 0U; base < rows; base += hip_greedy_rows_max) {
             const auto count = std::min(rows - base, hip_greedy_rows_max);
-            const auto* replies = device_replies_[base / hip_greedy_rows_max];
-            device::native::check(pointwise::elements(count, StoreGreedyReplyToken{replies, tokens + base}, stream),
+            device::native::check(pointwise::elements(count, StoreGreedyReplyToken{device_replies_ + base, tokens + base}, stream),
                                   "export resident HIP greedy tokens");
         }
     }
@@ -103,18 +97,18 @@ public:
     template <class Producer>
     void enqueue_produced(Producer&& produce) {
         submitted_rows_ = 0;
-        produce_checked(std::forward<Producer>(produce), device_replies_.front(), "enqueue produced HIP greedy reply");
+        produce_checked(std::forward<Producer>(produce), device_replies_, "enqueue produced HIP greedy reply");
         submitted_rows_ = 1;
     }
     // Rows 0..rows-1 picked by one device producer (e.g. the lanes form of the EXACT screened head): `produce`
-    // enqueues them with the device-visible replies of the first launch group (rows <= hip_greedy_rows_max), row r
-    // at replies[r]; token(r) then reads them after the same stream fence.
+    // enqueues them with the device-visible reply buffer, row r at replies[r].
+    // The producer supplies its own launch width limit.
     template <class Producer>
     void enqueue_produced_rows(unsigned rows, Producer&& produce) {
         submitted_rows_ = 0;
-        if (rows == 0U || rows > capacity_ || rows > hip_greedy_rows_max)
+        if (rows == 0U || rows > capacity_)
             throw std::invalid_argument("invalid resident HIP greedy produced rows");
-        produce_checked(std::forward<Producer>(produce), device_replies_.front(), "enqueue produced HIP greedy replies");
+        produce_checked(std::forward<Producer>(produce), device_replies_, "enqueue produced HIP greedy replies");
         submitted_rows_ = rows;
     }
 
@@ -130,8 +124,7 @@ public:
 
     [[nodiscard]] unsigned token(std::size_t row = 0) const {
         if (row >= submitted_rows_) throw std::out_of_range("invalid resident HIP greedy reply row");
-        const auto reply = replies_[row / hip_greedy_rows_max].get()[row % hip_greedy_rows_max];
-        return greedy_reply_token(reply);
+        return greedy_reply_token(replies_.get()[row]);
     }
 
     void replayed(unsigned rows) {
@@ -143,8 +136,8 @@ private:
     unsigned capacity_, vocabulary_;
     std::size_t submitted_rows_ = 0;
     device::native::Buffer<std::uint8_t> partials_;
-    std::vector<std::unique_ptr<HipGreedyRowsReply, FreePinned>> replies_;
-    std::vector<HipGreedyRowsReply*> device_replies_;
+    std::unique_ptr<HipGreedyRowsReply, FreePinned> replies_;
+    HipGreedyRowsReply* device_replies_ = nullptr;
 };
 
 

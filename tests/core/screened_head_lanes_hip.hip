@@ -5,6 +5,7 @@
 // (fallback); a head of identical rows sends every lane over the candidate capacity. Rows are strided (padded pitch).
 // The bench (informational) times lanes x the one-row head against one lanes enqueue at the Inkling 2 Mini head shape.
 #include "core/hip_screened_head.hpp"
+#include "core/resident_greedy.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -111,6 +112,17 @@ void run(unsigned width, unsigned bits, unsigned rows, bool identical, unsigned 
             check(screen.enqueue(dx + std::size_t{l} * stride, one.device + l, nullptr), "one-row");
         check(hipDeviceSynchronize(), "sync one-row");
         const std::vector<HipGreedyRowsReply> single(one.host, one.host + lanes);
+        strix::core::ResidentGreedy resident(lanes, rows);
+        resident.enqueue_produced_rows(lanes, [&](HipGreedyRowsReply* replies) {
+            return screen.enqueue_lanes(dx, lanes, stride, replies, nullptr);
+        });
+        check(hipDeviceSynchronize(), "sync resident replies");
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+            if (resident.token(lane) != strix::core::greedy_reply_token(single[lane])) {
+                std::fprintf(stderr, "FAIL resident screened reply lanes=%u lane=%u\n", lanes, lane);
+                ++failures;
+            }
+        }
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {  // the second launch reuses the scratch state
             check(screen.enqueue_lanes(dx, lanes, stride, many.device, nullptr), "lanes");
             check(hipDeviceSynchronize(), "sync lanes");
@@ -207,6 +219,7 @@ int main() {
         for (const unsigned bits : {8U, 4U})
             for (const unsigned lanes : {1U, 2U, 3U, 4U, 5U, 8U}) run(width, bits, 6000U, false, lanes, rng);
     for (const unsigned lanes : {2U, 4U}) run(2304U, 8U, 20000U, true, lanes, rng);
+    for (const unsigned lanes : {16U, 32U}) run(2304U, 8U, 6000U, false, lanes, rng);
     bench(rng);
     if (failures != 0) {
         std::fprintf(stderr, "screened_head_lanes_hip: %d failure(s)\n", failures);

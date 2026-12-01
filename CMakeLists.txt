@@ -4956,7 +4956,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix-hip-screened-head-test PRIVATE strix_hip_runtime)
         # lanes form of the screened head: several activation rows against one head (verify rows, cohort lanes)
         add_executable(strix-hip-screened-head-lanes-test tests/core/screened_head_lanes_hip.hip)
-        target_link_libraries(strix-hip-screened-head-lanes-test PRIVATE strix_tiled_core)
+        target_link_libraries(strix-hip-screened-head-lanes-test PRIVATE strix_tiled_core strix_hip_runtime)
         strix_target_warnings(strix-hip-screened-head-lanes-test)
         target_compile_options(strix-hip-screened-head-lanes-test PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
             -fno-fast-math)

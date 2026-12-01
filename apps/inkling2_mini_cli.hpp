@@ -43,6 +43,7 @@ struct Options {
     profile::Resolution tier;
     session::kv_precision::Resolution kv;
     unsigned kv_host_tail_rows = 0U;
+    bool kv_paged = false;
     moe_core::grouped_w4a4::Activations moe_w4a4 = moe_core::grouped_w4a4::Activations::bf16;
 };
 
@@ -118,9 +119,10 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (native && !gate && !options.forced_verify_rows && !generation.tokenize_file && !options.weights.tier.profile)
         options.weights.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
-    options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend);
+    options.kv_paged = !generation.tokenize_file && mini_kv_paged(backend, options.tier.profile, options.kv_host_tail_rows);
+    options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend, options.kv_paged);
     require_mini_kv_host_tail(options.kv_host_tail_rows, backend);
-    if ((options.kv.changes_output() || options.kv_host_tail_rows != 0U) &&
+    if ((options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U) &&
         (options.step_graphs.value_or(false) || generation.tokenize_file || options.forced_verify_rows))
         throw std::invalid_argument("Inkling selected KV configuration requires eager generation");
     if (options.verify_compare && !options.forced_verify_rows)
@@ -262,7 +264,7 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
             throw std::invalid_argument("integer projection measurement requires the CUDA resident route");
         return {false, requested_mode, {}, false};
     }
-    if (options.kv.changes_output() || options.kv_host_tail_rows != 0U) {
+    if (options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U) {
         if (program_options.requested || program_options.latency_forms_set || !program_options.epilogue_fusion)
             throw std::invalid_argument("Inkling selected KV configuration requires the eager resident decoder");
         return {false, requested_mode, {}, false};

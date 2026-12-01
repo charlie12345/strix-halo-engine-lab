@@ -181,20 +181,28 @@ and `STRIX_INK_MOE_W4A4=0` to disable the individual levers.
 
 ## KV precision and placement
 
-The native cache is BF16. CUDA accepts `--profile turbo --kv fp8` for
-qualification of compact E4M3 KV with one E8M0 scale per 32 values. EXACT and
-FAST use BF16. TURBO also defaults to BF16 while the CUDA FP8 arm awaits gate
-v2 and workload timing. HIP keeps BF16 and reports that FP8 is unavailable.
-`--kv native` explicitly selects BF16. For `strix-serve`, the same setting is
-available as `kv = "fp8"` in the serve config. CLI and serve receipts name
-the selected precision and storage form.
+The native cache precision is BF16. CLI, `strix-serve` and serve config
+use the same precision selector (`--kv FORMAT` or `kv = "FORMAT"`). The
+startup receipt reports the selected precision, form and layout. The
+server also exposes these as `kv` and `kv_layout` in `/v1/capabilities`.
 
-On CUDA, `--kv-host-tail ROWS` places the last `ROWS` positions of each global
-attention visit in mapped host memory. The context capacity includes the
-device prefix and host tail. Sliding attention and convolution history stay
-on the device. Placement applies to either cache precision and keeps the
-selected representation across the cutoff. The receipt reports the mapped
-rows and bytes. FP8 and mapped host KV currently use eager resident launches.
+Set `STRIX_INK_KV_PAGED=1` to use 128-row KV blocks on CUDA or HIP. The slot
+allocates blocks as its sequence grows and releases them when the sequence
+retires. Slot admission still budgets the maximum context of each accepted
+slot. Paged attention currently uses eager resident launches.
+
+- EXACT accepts `--kv native` and `--kv bf16`.
+- With paging enabled, FAST and TURBO accept explicit `fp8`, `int8` and
+  `int4` on both backends. CUDA also accepts `nvfp4` with power-of-two
+  scales. BF16 remains the default while gate v2 and timing are pending.
+- With paging disabled, CUDA retains its explicit TURBO
+  `--kv fp8` option. FP8 uses E4M3 codes and one E8M0 scale per 32 values.
+
+On CUDA with the linear layout, `--kv-host-tail ROWS` places the last
+`ROWS` positions of each global attention visit in mapped host memory.
+The context capacity includes the device prefix and host tail. Sliding
+attention and convolution history stay on the device. The receipt reports
+the mapped rows and bytes. FP8 and mapped host KV use eager resident launches.
 
 ## Performance measurements
 

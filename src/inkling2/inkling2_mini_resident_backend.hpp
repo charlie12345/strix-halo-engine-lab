@@ -1159,6 +1159,16 @@ private:
                 attended + base * kQueryWidth, group.chunk.first_position, group.chunk.rows,
             };
         };
+        const auto bind_paged_lanes = [&](std::span<const MiniResidentAttentionGroup> lanes) {
+            if (rows < 2U || !lanes.front().state.kv.pages ||
+                (route_.attention_rows != 1U &&
+                 !std::ranges::all_of(lanes, [](const auto& group) { return group.chunk.rows == 1U; }))) return false;
+            page_lane_scratch_.clear();
+            for (const auto& group : lanes)
+                for (unsigned row = 0U; row < group.chunk.rows; ++row)
+                    page_lane_scratch_.push_back({group.state.kv.pages, group.chunk.first_position + row});
+            return true;
+        };
 #if defined(__HIPCC__)
         const auto cache_of = [&](const MiniResidentAttentionGroup& group) {
             const auto& kv = group.state.kv;
@@ -1182,6 +1192,11 @@ private:
         // Admit every lane before any preparation writes.
         const auto admit = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto attention = image_of(group, base);
+            if (group.state.kv.pages) {
+                if (!host_attention_positions() || !valid_mini_hip_attention_rows(visit, attention))
+                    check(hipErrorInvalidValue);
+                return;
+            }
             if (group.kv_pages) {
                 const auto& kv = group.state.kv;
                 const auto window = mini_prepared_gqa_window(visit);
@@ -1209,12 +1224,15 @@ private:
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
                     failure, stream_, attention_partials_.span(), {cache.keys, cache.values, *group.kv_pages});
-            if (share_kv(group))
+            if (!group.state.kv.pages && share_kv(group))
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
                     failure, stream_, attention_partials_.span());
             const auto launch = [&](const auto& window) {
                 const auto window_splits = key_splits(window);
+                if (group.state.kv.pages)
+                    return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
+                        failure, stream_, workspace(window_splits), window_splits);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
                                                         workspace(window_splits), window_splits, device_position);
             };
@@ -1226,11 +1244,11 @@ private:
         // Keep the decode attention geometry for every query in a mixed
         // window. The shared lane launcher validates the ring for each slot.
         const bool decode_lanes = !single && !step && std::ranges::all_of(groups, [](const auto& group) {
-            return group.chunk.rows == 1U && !group.kv_pages;
+            return group.chunk.rows == 1U && !group.kv_pages && !group.state.kv.pages;
         });
         const bool verify_lanes = !step && route_.attention_rows == 1U &&
             rows > 1U && rows <= attn_core::dense::kMaxPreparedBf16Lanes && (!single || verify_lanes_) &&
-            std::ranges::none_of(visits, [&](const auto& group) { return group.kv_pages || share_kv(group); });
+            std::ranges::none_of(visits, [&](const auto& group) { return group.kv_pages || group.state.kv.pages || share_kv(group); });
         const auto launch_lanes = [&] {
             lanes_.clear();
             for (const auto& group : visits) {
@@ -1256,6 +1274,13 @@ private:
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kMiniLaneKeys, kv.keys), indirect->plane(kMiniLaneValues, kv.values),
                      kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
+                return;
+            }
+            if (bind_paged_lanes(lanes)) {
+                auto image = image_of(lanes.front(), 0U);
+                image.count = rows;
+                check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), page_lane_scratch_,
+                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span()));
                 return;
             }
             if (decode_lanes || verify_lanes) {
@@ -1338,7 +1363,13 @@ private:
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }
-            if (lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
+            if (bind_paged_lanes(lanes)) {
+                auto image = image_of(lanes.front(), 0U);
+                image.count = rows;
+                check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, page_lane_scratch_, stream_, failure));
+                return;
+            }
+            if (lanes.front().state.kv.pages || lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
                 std::size_t base = 0;
                 for (const auto& group : lanes) {
                     check(launch_group(group, base));
@@ -1413,7 +1444,7 @@ private:
             // the image producer, so it keeps the image route.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            if (single && !adapter.null_applications && route_.attention_rows >= rows &&
+            if (single && !single->state.kv.pages && !adapter.null_applications && route_.attention_rows >= rows &&
                 mini_hip_bias_in_attention(rows, key_splits(image_of(*single, 0U)), device_position,
                                            work.relative_features, bias_weights)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
@@ -1435,7 +1466,7 @@ private:
             // preparation of q / k / v, with no second admission.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            bool projected_route = attention_projected_bias_ && single && !cohort && !adapter.null_applications &&
+            bool projected_route = attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !adapter.null_applications &&
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {
@@ -2192,6 +2223,7 @@ private:
     std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
 #endif
+    std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
 #if defined(__HIPCC__)
     exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{

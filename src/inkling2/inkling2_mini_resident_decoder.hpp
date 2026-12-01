@@ -145,7 +145,7 @@ public:
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
                         bool wide_verify = false, bool explicit_packed_cohort = false,
                         kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false,
-                        unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U)
+                        unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U, bool paged_kv = false)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -157,7 +157,8 @@ public:
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
                               wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows),
                               decode_rows_, mixed_verify_rows_})),
-          layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows), kv_host_tail_rows),
+          layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows, paged_kv),
+                  kv_host_tail_rows, paged_kv ? kHeadWidth : 0U),
           weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
           cold_storage_(weight_plan_.cold_bytes()),
@@ -314,6 +315,7 @@ public:
     [[nodiscard]] unsigned committed() { return slots_.front()->state().committed(); }
     // One visit's persistent state (session::visit_state_regions at the committed frontier) to / from host bytes.
     [[nodiscard]] std::uint64_t visit_state_bytes(unsigned visit, bool live_ring_only = true) {
+        if (layout_.paged() && !live_ring_only) throw std::invalid_argument("paged KV exports only live state");
         return session::visit_state_bytes(layout_, mini_schedule().at(visit), committed(), live_ring_only);
     }
     void export_visit_state(unsigned visit, std::span<std::byte> out, bool live_ring_only = true) {
@@ -325,6 +327,7 @@ public:
     // Self-cut identity: every KV slot of the visit (the whole ring / cache, not only the exported rows) and every
     // history row become NaN bf16 / FP32 images, so a read of a slot the relay does not carry shows as a difference.
     void poison_visit_state(unsigned visit) {
+        if (layout_.paged()) throw std::logic_error("full-cache poison requires linear KV");
         const auto& layout = layout_.visit(mini_schedule().at(visit));
         auto& slot = *slots_.front();
         const auto planes = slot.planes();
@@ -385,24 +388,36 @@ public:
     // `chunk` prefill rows and `decode_rows` lanes, before it is built (the served chunk ladder's host bound).
     [[nodiscard]] static std::uint64_t held_back_slot_bytes(unsigned max_positions, unsigned chunk,
                                                            unsigned decode_rows, kv::Form form = kv::Form::bf16,
-                                                           unsigned kv_host_tail_rows = 0U) {
+                                                           unsigned kv_host_tail_rows = 0U, bool paged_kv = false) {
         const auto rows = std::max(MiniResidentBackend::checked_chunk_rows(chunk),
                                    MiniResidentBackend::checked_chunk_rows(decode_rows));
-        const MiniSessionStatePlan layout(max_positions, rows, resident_kv_form(form, kv_host_tail_rows),
-                                          kv_host_tail_rows);
+        const MiniSessionStatePlan layout(max_positions, rows, resident_kv_form(form, kv_host_tail_rows, paged_kv),
+                                          kv_host_tail_rows, paged_kv ? kHeadWidth : 0U);
         return layout.device_kv_bytes() + layout.convolution_bytes();
     }
 
     void allocate_slots(unsigned slots) {
         if (slots == 0U || slots > slot_capacity_) throw std::invalid_argument("invalid Mini slot count");
         slots_.reserve(slots);
-        while (slots_.size() < slots) slots_.push_back(std::make_unique<Slot>(layout_));
+        Slot::PageUpload upload;
+        if (layout_.paged()) {
+            upload = [this](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
+                mini_gpu::copy(device.data(), host.data(), host.size_bytes(), mini_gpu::host_to_device, stream_.get());
+                mini_gpu::synchronize(stream_.get());
+            };
+        }
+        while (slots_.size() < slots) slots_.push_back(std::make_unique<Slot>(layout_, upload));
         while (cohort_tap_rows_ != 0U && slot_draft_taps_.size() + 1U < slots_.size())
             slot_draft_taps_.push_back(std::make_unique<mini_gpu::Buffer<std::uint16_t>>(
                 MiniDSparkTapPlan::elements(cohort_tap_rows_)));
         if (cohort_tap_rows_ != 0U) slot_sequences_.resize(slots_.size());
         bind_slot_tapes();
         if (!slot_directory_.span().empty()) publish_slot_directory();
+    }
+
+    void release_slot(unsigned slot) {
+        // The cohort calls this after retiring any pending window on the slot.
+        if (layout_.paged()) slots_.at(slot)->release_pages();
     }
 
     void set_cohort_draft_taps(unsigned rows, std::uint64_t drafter_bytes = 0U) {
@@ -1106,6 +1121,7 @@ public:
     [[nodiscard]] bool final_logits_supported() const {
         if (draft_taps_.span().empty()) return true;
 #if !defined(__HIPCC__)
+        if (layout_.paged()) return true;  // the eager grouped forward keeps its packed score rows
         for (unsigned lanes = 2; lanes <= decode_rows_; ++lanes)
             if (cohort_policy_.decode_width(lanes, decode_rows_) == 0U) return false;
         return true;
@@ -1358,13 +1374,15 @@ private:
     friend class MiniResidentDSpark;
     friend class MiniDFlashTarget;
     [[nodiscard]] bool eager_kv() const {
-        return layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;
+        return layout_.paged() || layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;
     }
 
-    static kv::Form resident_kv_form(kv::Form form, [[maybe_unused]] unsigned kv_host_tail_rows) {
+    static kv::Form resident_kv_form(kv::Form form, [[maybe_unused]] unsigned kv_host_tail_rows,
+                                     [[maybe_unused]] bool paged) {
 #if defined(__HIPCC__)
         require_mini_kv_host_tail(kv_host_tail_rows, "hip");
-        if (form != kv::Form::bf16) throw std::invalid_argument("Inkling HIP requires BF16 KV");
+        if ((!paged && form != kv::Form::bf16) || form == kv::Form::nvfp4_g16_row)
+            throw std::invalid_argument("Inkling HIP compact KV requires the paged FP8, INT8 or INT4 binding");
 #endif
         return form;
     }
@@ -2304,20 +2322,37 @@ private:
     }
 
     void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only) {
-        const auto regions = session::visit_state_regions(layout_, mini_schedule().at(visit), committed(), live_ring_only);
+        if (layout_.paged() && !live_ring_only) throw std::invalid_argument("paged KV transfers only live state");
+        const auto entry = mini_schedule().at(visit);
+        const auto regions = session::visit_state_regions(layout_, entry, committed(), live_ring_only);
         auto& slot = *slots_.front();
         const auto planes = slot.planes();
+        const auto kv = slot.state().visit(entry).kv;
         const auto history = slot.history();
         std::size_t at = 0;
-        for (const auto& r : regions) {
-            void* device = r.plane == session::VisitStatePlane::keys ? static_cast<void*>(planes.keys.data() + r.offset)
-                : r.plane == session::VisitStatePlane::values ? static_cast<void*>(planes.values.data() + r.offset)
-                : static_cast<void*>(history.data() + r.offset);
-            const auto n = static_cast<std::size_t>(r.bytes());
-            if (at + n > bytes) throw std::invalid_argument("Inkling 2 Mini: visit state buffer too small");
-            if (save) mini_gpu::copy(host + at, device, n, mini_gpu::device_to_host, stream_.get());
-            else mini_gpu::copy(device, host + at, n, mini_gpu::host_to_device, stream_.get());
+        const auto move = [&](std::span<std::byte> region) {
+            const auto n = region.size();
+            if (n > bytes - at) throw std::invalid_argument("Inkling 2 Mini: visit state buffer too small");
+            if (save) mini_gpu::copy(host + at, region.data(), n, mini_gpu::device_to_host, stream_.get());
+            else mini_gpu::copy(region.data(), host + at, n, mini_gpu::host_to_device, stream_.get());
             at += n;
+        };
+        for (const auto& region : regions) {
+            if (region.plane == session::VisitStatePlane::history) {
+                move(std::as_writable_bytes(history.subspan(region.offset, region.elements)));
+                continue;
+            }
+            const bool value = region.plane == session::VisitStatePlane::values;
+            if (kv.host_pages) {
+                const auto& layout = layout_.visit(entry);
+                const auto words = layout.kv_row_words();
+                const auto start = static_cast<unsigned>((region.offset - layout.kv_offset) / words);
+                session::visit_page_regions(kv.host_pages, start, region.elements / words, value,
+                                             words * sizeof(std::uint16_t), move);
+            } else {
+                const auto plane = value ? planes.values : planes.keys;
+                move(std::as_writable_bytes(plane.subspan(region.offset, region.elements)));
+            }
         }
         if (at != bytes) throw std::invalid_argument("Inkling 2 Mini: visit state bytes differ from the layout");
         mini_gpu::synchronize(stream_.get());
@@ -2698,7 +2733,7 @@ private:
 #if defined(__HIPCC__)
     // Cohort lane mode (EXACT: each lane keeps its one-row step bits), on by default for the served passes and the
     // incumbent cohort body; STRIX_INKLING_HIP_LANES=0 keeps one launch per lane for those stages.
-    const bool hip_eager_lanes_{strix::envcfg::flag("STRIX_INKLING_HIP_LANES", true)};
+    const bool hip_eager_lanes_{!layout_.paged() && strix::envcfg::flag("STRIX_INKLING_HIP_LANES", true)};
     const bool hip_cohort_graphs_{strix::envcfg::flag("STRIX_COHORT_GRAPHS", true)};
     mini_gpu::Buffer<state::SlotEntry> slot_directory_{(hip_eager_lanes_ || backend_.step_graphs()) ?
         std::size_t{kMiniLaneStates} * slot_capacity_ : 0U};

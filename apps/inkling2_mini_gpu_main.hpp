@@ -58,12 +58,12 @@ public:
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
                      MiniIntegerSelection integer = {}, profile::Name tier = profile::Name::standard,
                      unsigned dense_a4w4 = 0U, kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U,
-                     bool sp3_experts = false, bool route_prune = false)
+                     bool sp3_experts = false, bool route_prune = false, bool kv_paged = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
-                   kv_host_tail_rows, sp3_experts),
+                   kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         decoder_.set_integer_projection(integer, tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
@@ -131,7 +131,7 @@ public:
         // Off switch STRIX_INKLING_WINDOW_PROGRAMS=0. With a drafter every width is captured here, at load, so no capture
         // wall enters a timed decode (prewarm_window_programs; the line counts them, and the end line counts any later).
         const bool asked = mini_window_programs_requested();  // the server's rule too (inkling2_mini_weight_options.hpp)
-        const bool proven = !integer.active() && kv_form == kv::Form::bf16 && kv_host_tail_rows == 0U &&
+        const bool proven = !integer.active() && !kv_paged && kv_form == kv::Form::bf16 && kv_host_tail_rows == 0U &&
                             mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
                                                         controller_one_plane, moe_w4a4, attn_projected_bias, storage);
         if (asked && proven) decoder_.set_window_programs(true);
@@ -338,7 +338,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
             options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
-            options.kv_host_tail_rows, mini_experts_sp3(options.tier));
+            options.kv_host_tail_rows, mini_experts_sp3(options.tier), 0U, 0U, options.kv_paged);
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
@@ -524,7 +524,7 @@ int main(int argc, char** argv) {
 #endif
                      "\n"
                      "       MODEL.safetensors --tokenize FILE [--tokenizer FILE]\n"
-                     "       --profile exact|fast|turbo (default fast) [--kv native|bf16|fp8]"
+                     "       --profile exact|fast|turbo (default fast) [--kv native|bf16|fp8|int8|int4|nvfp4]"
                      " [--kv-host-tail ROWS] [--qualify-q8 | --no-weight-q8]\n"
                      "       --controller-planes 3|1 (default 3; 1 is a CUDA FAST/TURBO candidate)\n";
         return 2;
@@ -559,7 +559,8 @@ int main(int argc, char** argv) {
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
         strix::session::kv_precision::emit_receipt(options.kv);
-        if (options.kv.changes_output() || options.kv_host_tail_rows != 0U)
+        std::cerr << "kv_layout=" << (options.kv_paged ? "paged128" : "linear") << '\n';
+        if (options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U)
             std::cerr << "Inkling KV schedule=eager-resident\n";
         if (!cli::kMiniHipSchedule && mini_experts_sp3(options.tier))
             throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires HIP");
@@ -749,7 +750,7 @@ int main(int argc, char** argv) {
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
                     integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
-                    options.kv_host_tail_rows, sp3, route_prune);
+                    options.kv_host_tail_rows, sp3, route_prune, options.kv_paged);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

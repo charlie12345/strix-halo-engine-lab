@@ -439,6 +439,129 @@ void mapped_host_tail() {
     check(refused, "host tail must admit a device prefix");
 }
 
+struct PagedTraits : TailTraits {
+    static constexpr auto schedule() { return std::array{0U, 1U, 2U}; }
+    static constexpr bool valid(Visit visit) { return visit < 3U; }
+    static constexpr auto layout(Visit visit, unsigned context, unsigned chunk) {
+        return strix::session::make_visit_cache_layout(context, chunk, 32U, visit == 1U ? 129U : 0U,
+                                                       std::array{4U}, 2U);
+    }
+};
+
+template <class T>
+struct TestBuffer {
+    explicit TestBuffer(std::size_t count) : data(count) {}
+    auto span() { return std::span(data); }
+    std::vector<T> data;
+};
+
+struct TestAppendBackend {
+    template <class T> void copy(std::span<const T> input, std::span<T> output) {
+        std::ranges::copy(input, output.begin());
+    }
+    void finish() {}
+};
+
+void paged_resident_slots() {
+    namespace ss = strix::session;
+    namespace grouped = strix::attn::kv_grouped_rows;
+    using Form = strix::kv::Form;
+    using Plan = ss::VisitCachePlan<PagedTraits>;
+    using Slot = ss::ResidentRowSlot<Plan, TestBuffer>;
+    for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16, Form::nvfp4_g16_row}) {
+        const Plan plan(768U, 128U, form, 0U, 32U);
+        const auto row_bytes = grouped::dispatch(form, []<Form F>() { return grouped::Row<F>{1U, 32U}.bytes(); },
+                                                  std::size_t{0});
+        check(row_bytes == plan.visit(0U).kv_row_words() * sizeof(std::uint16_t), "row codec and admission agree");
+        check(plan.page_groups().size() == 2U && plan.page_entries() == 8U &&
+              plan.device_kv_bytes() == plan.page_entries() * sizeof(std::uintptr_t) +
+                  (2U * 768U + 256U) * row_bytes * 2U, "page geometry charges every visit and plane");
+
+        std::size_t uploaded = 0U;
+        Slot slot(plan, [&](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
+            uploaded += host.size();
+            std::ranges::copy(host, device.begin());
+        });
+        const auto reset = [&] { slot.reset([](std::span<float> h) { std::ranges::fill(h, 0.0F); }); };
+        reset();
+        auto& state = slot.state();
+        check(slot.planes().keys.empty() && uploaded == 0U, "empty paged slot has no payload");
+        std::vector<float> history(plan.convolution_elements());
+        std::vector<std::uint16_t> backup(plan.kv_checkpoint_elements());
+        TestAppendBackend backend;
+        const auto append = [&](unsigned first, unsigned count, bool staged) {
+            auto& current = slot.state();
+            current.append(backend, {first, count}, history, backup, [&] {
+                for (const auto visit : Plan::visits()) {
+                    auto rows = current.visit(visit);
+                    for (unsigned pos = first; pos < first + count; ++pos) {
+                        const unsigned index = rows.kv.wrapped ? pos % rows.kv.slots : pos;
+                        for (const bool value : {false, true})
+                            std::ranges::fill(std::span(rows.kv.pages.row(index, value, row_bytes), row_bytes),
+                                static_cast<std::uint8_t>(pos / 2U + 2U * visit + static_cast<unsigned>(value)));
+                    }
+                }
+            }, [] {}, nullptr, staged);
+        };
+        append(0U, 128U, false);
+        check(uploaded == 2U, "one device block for each geometry on first append");
+        append(128U, 128U, false);
+        check(uploaded == 4U, "grows only at a page boundary");
+        const auto dense = state.visit(0U).kv;
+        const auto ring = state.visit(1U).kv;
+        const auto second = state.visit(2U).kv;
+        check(dense.pages.blocks == second.pages.blocks && dense.pages.blocks != ring.pages.blocks &&
+                  dense.pages.key_offset != second.pages.key_offset, "visits share only compatible block tables");
+        const auto previous = *ring.pages.row(127U, true, row_bytes);
+        append(256U, 128U, true);
+        check(state.committed() == 256U && uploaded == 5U && *ring.pages.row(127U, true, row_bytes) != previous,
+              "staged append grows dense pages but wraps the existing ring");
+        state.commit_staged(backend, 0U, [](unsigned) {});
+        check(state.committed() == 256U && *ring.pages.row(127U, true, row_bytes) == previous,
+              "discard restores the overwritten committed ring row");
+        std::size_t checkpoint_bytes = 0U;
+        slot.visit_checkpoint_regions(state.committed(), [&](auto region) { checkpoint_bytes += region.size_bytes(); });
+        check(checkpoint_bytes == 129U * 2U * row_bytes + plan.convolution_bytes(),
+              "checkpoint contains live ring rows and histories across pages");
+        reset();
+        check(slot.state().committed() == 0U, "slot reset discards the frontier");
+        append(0U, 1U, false);
+        check(uploaded == 7U && slot.state().committed() == 1U, "new generation publishes its own blocks");
+    }
+}
+
+void paged_inkling_policy() {
+    using strix::inkling2::resolve_mini_kv;
+    using strix::profile::Name;
+    for (const std::string_view backend : {"cuda", "hip"}) {
+        for (const auto tier : {Name::standard, Name::fast, Name::turbo})
+            check(resolve_mini_kv(tier, {}, backend, true).precision == kvp::Precision::bf16,
+                  "unqualified paged forms do not change defaults");
+        for (const auto format : {kvp::Precision::fp8, kvp::Precision::int8, kvp::Precision::int4, kvp::Precision::nvfp4}) {
+            kvp::Request explicit_form;
+            kvp::set(explicit_form, kvp::word(format));
+            for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+                bool accepted = false;
+                try {
+                    const auto selected = resolve_mini_kv(tier, explicit_form, backend, true);
+                    accepted = selected.precision == format && selected.changes_output();
+                } catch (const kvp::RequestError&) {}
+                check(accepted == (tier != Name::standard && (backend == "cuda" || format != kvp::Precision::nvfp4)),
+                      "paged KV precision only widens the supported device's non-exact tiers");
+            }
+        }
+    }
+    kvp::Request int4;
+    kvp::set(int4, "int4");
+    bool refused = false;
+    try {
+        (void)resolve_mini_kv(Name::turbo, int4, "cuda");
+    } catch (const kvp::RequestError& error) {
+        refused = std::string_view(error.what()).find("STRIX_INK_KV_PAGED") != std::string_view::npos;
+    }
+    check(refused, "linear layout refuses a page-only form with the activation switch");
+}
+
 }  // namespace
 
 int main() {
@@ -450,6 +573,8 @@ int main() {
     inkling_fp8_policy();
     grouped_fp8_layout();
     mapped_host_tail();
+    paged_resident_slots();
+    paged_inkling_policy();
     if (failures != 0) {
         std::fprintf(stderr, "strix-kv-form-matrix-tests: %d failure(s)\n", failures);
         return 1;

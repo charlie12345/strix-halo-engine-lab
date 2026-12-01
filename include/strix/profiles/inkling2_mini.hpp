@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/spec/block_draft_policy.hpp"
@@ -18,24 +19,35 @@
 
 namespace strix::inkling2 {
 
+[[nodiscard]] inline kv::Form mini_kv_form(const session::kv_precision::Resolution& resolution) {
+    using enum session::kv_precision::Precision;
+    switch (resolution.precision) {
+        case fp8: return kv::Form::e4m3_e8m0_g32;
+        case int8: return kv::Form::int8_token;
+        case int4: return kv::Form::int4_g16;
+        case nvfp4: return kv::Form::nvfp4_g16_row;
+        default: return kv::Form::bf16;
+    }
+}
+
 [[nodiscard]] inline session::kv_precision::Resolution resolve_mini_kv(
-    profile::Name tier, const session::kv_precision::Request& request, std::string_view backend) {
+    profile::Name tier, const session::kv_precision::Request& request, std::string_view backend, bool pages = false) {
     namespace forms = session::kv_forms;
     namespace kvp = session::kv_precision;
-    const auto caps = backend.empty() ? kvp::Caps{"inkling2-cpu", kvp::Precision::bf16} :
-        forms::caps(forms::row(forms::Engine::inkling,
-            backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip));
-    if (!caps.supports(kvp::Precision::fp8)) {
-        if (backend == "hip") return forms::resolve(forms::Engine::inkling, forms::Backend::hip, tier, request);
-        return kvp::resolve(tier, request, caps);
+    if (backend.empty()) return kvp::resolve(tier, request, {"inkling2-cpu", kvp::Precision::bf16});
+    const auto device = backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip;
+    auto result = forms::resolve(forms::Engine::inkling, device, tier, request, pages);
+    if (device == forms::Backend::cuda && !pages) {
+        constexpr auto qualified = model_data::inkling2_mini::kv::cuda_fp8_turbo_default;
+        if (result.precision == kvp::Precision::fp8 && tier != profile::Name::turbo)
+            throw kvp::RequestError("--kv fp8 requires the turbo profile or STRIX_INK_KV_PAGED=1");
+        if (tier == profile::Name::turbo && !request.given()) {
+            if (qualified)
+                return kvp::resolve(tier, request, forms::caps(forms::row(forms::Engine::inkling, device)));
+            result.note = "FP8 default pending gate v2 and timing; use --kv fp8 for qualification";
+        }
     }
-    constexpr auto qualified = model_data::inkling2_mini::kv::cuda_fp8_turbo_default;
-    auto result = kvp::resolve(tier, request, caps, qualified
-        ? kvp::TierDefault::fp8_if_supported : kvp::TierDefault::resolved_by_levers);
-    if (result.precision == kvp::Precision::fp8 && tier != profile::Name::turbo)
-        throw kvp::RequestError("--kv fp8 requires the turbo profile");
-    if (tier == profile::Name::turbo && !qualified && !request.given())
-        result.note = "FP8 default pending gate v2 and timing; use --kv fp8 for qualification";
+    if (result.precision == kvp::Precision::int4) result.form = kv::name(mini_kv_form(result));
     return result;
 }
 
@@ -44,9 +56,16 @@ inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
         throw std::invalid_argument("Inkling --kv-host-tail requires CUDA mapped host memory");
 }
 
-[[nodiscard]] inline kv::Form mini_kv_form(const session::kv_precision::Resolution& resolution) {
-    return resolution.precision == session::kv_precision::Precision::fp8
-        ? attn::kv_grouped_rows::Fp8::form : kv::Form::bf16;
+[[nodiscard]] inline bool mini_kv_paged(std::string_view backend, profile::Name tier, unsigned host_tail_rows) {
+    if (backend.empty()) return false;
+    namespace forms = session::kv_forms;
+    const auto& row = forms::row(forms::Engine::inkling, backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip);
+    // Promotion is a gated capability-table row. An explicit layout switch
+    // remains authoritative over the promoted profile for same-build A/B.
+    const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", forms::tier_default(row, tier) != row.native);
+    if (paged && host_tail_rows != 0U)
+        throw std::invalid_argument("STRIX_INK_KV_PAGED=1 is exclusive with --kv-host-tail");
+    return paged;
 }
 
 // The resident binding supplies its consumer formats and complete-model receipts. The lever is the shared

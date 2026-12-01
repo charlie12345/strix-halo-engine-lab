@@ -58,6 +58,7 @@ struct MiniServeOptions {
     profile::Name tier = profile::Name::standard;
     session::kv_precision::Resolution kv;
     unsigned kv_host_tail_rows = 0U;
+    bool kv_paged = false;
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off): the served prefill runs
     // the class the profile line reports, as the CLI and the gate do.
     moe_core::grouped_w4a4::Activations moe_w4a4 = moe_core::grouped_w4a4::Activations::bf16;
@@ -107,10 +108,10 @@ inline const char* mini_served_speculation_name(const MiniServeOptions& opt) noe
 // head reports "full kv-slot". Same tokens either way.
 template <class Decoder>
 std::uint32_t mini_serve_kv_slots(Decoder& decoder, std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
-                                  std::uint64_t kv_limit, std::uint32_t rows) {
+                                  std::uint64_t kv_limit, std::uint32_t rows, bool first_slot_charged = true) {
     const auto plane = decoder.screen_device_bytes();
     const auto plan = ::strix::serve::resident_kv_slots_with_plane(free, total, device_limit, kv_limit,
-                                                                  decoder.slot_bytes(), rows, plane);
+                                                                  decoder.slot_bytes(), rows, plane, first_slot_charged);
     if (plane != 0U && !plan.keep_plane) decoder.release_screen();
     return plan.slots;
 }

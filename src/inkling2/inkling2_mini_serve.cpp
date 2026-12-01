@@ -143,7 +143,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
-    out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend);
+    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows);
+    out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
     require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
     if (out.kv_host_tail_rows >= out.context)
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
@@ -340,9 +341,12 @@ private:
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      weights = device_.weights, conversation_bytes = opt.conversation_cache_bytes,
+                                     kv = serve::parse_json(opt.kv.json()), paged = opt.kv_paged,
                                      speculation = std::string(mini_served_speculation_name(opt))](serve::Json& value) {
             cohort(value);
             value.set("profile", serve::Json(mini_profile_name(tier)));
+            value.set("kv", kv);
+            value.set("kv_layout", serve::Json(paged ? "paged128" : "linear"));
             if (conversation_bytes != 0U) value.set("conversation_cache_bytes", serve::Json(conversation_bytes));
             // The served route lever, only when requested (absent: the held-back route): what was requested, what this
             // backend admitted, and the qualification of the admitted route (the lever row's receipts, q44 / q45).
@@ -429,6 +433,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
             out << opt.kv.receipt() << '\n';
+            out << "kv_layout=" << (opt.kv_paged ? "paged128" : "linear") << '\n';
             if (opt.kv_host_tail_rows != 0U)
                 out << "kv_placement=device+mapped-host host_tail_rows=" << opt.kv_host_tail_rows << '\n';
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows

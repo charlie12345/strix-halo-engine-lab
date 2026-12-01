@@ -87,6 +87,31 @@ inline hipError_t enqueue_mini_hip_attention(
         device_position);
 }
 
+inline hipError_t enqueue_mini_hip_paged_attention(
+    LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
+    MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits) {
+    if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
+    namespace dense = attn_core::dense;
+    const auto launch = [&]<class Policy>() {
+        return dense::append_prepared_paged_rows<Policy>(
+            kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache,
+            kv.pages, kv.form, failure, stream, workspace, splits);
+    };
+    return detail::mini_hip_prefill_rows(rows.count, splits)
+        ? launch.template operator()<detail::MiniHipAttentionPrefillPolicy>()
+        : launch.template operator()<detail::MiniHipAttentionPolicy>();
+}
+
+inline hipError_t enqueue_mini_hip_paged_lanes(
+    LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
+    std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form, unsigned* failure,
+    hipStream_t stream, std::span<float> workspace) {
+    if (!valid_mini_visit(visit)) return hipErrorInvalidValue;
+    return attn_core::dense::append_prepared_paged_lanes<detail::MiniHipAttentionPolicy>(
+        kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, lanes, form,
+        failure, stream, workspace);
+}
+
 // Bind a staged resident BF16 visit. The caller pins the table and owns
 // copy-on-write, append retirement and the directory upload.
 [[nodiscard]] inline bool bind_mini_paged_hip_attention(

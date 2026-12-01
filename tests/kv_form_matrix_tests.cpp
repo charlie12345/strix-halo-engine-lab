@@ -626,6 +626,15 @@ void paged_inkling_policy() {
             }
         }
     }
+    kvp::Request int8;
+    kvp::set(int8, "int8");
+    bool refused_quality = false;
+    try {
+        (void)resolve_mini_kv(Name::quality, int8, "hip", true);
+    } catch (const kvp::RequestError& error) {
+        refused_quality = std::string_view(error.what()).find("requires --profile fast or --profile turbo") != std::string_view::npos;
+    }
+    check(refused_quality, "HIP paged INT8 requires FAST or TURBO");
     kvp::Request int4;
     kvp::set(int4, "int4");
     bool refused = false;

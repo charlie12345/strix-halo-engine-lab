@@ -185,15 +185,21 @@ public:
         device::native::synchronize(stream);
     }
 
-    void offer(std::size_t lane, unsigned depth, unsigned vocab, bool confidence, LaneDraftOffer& output) const {
+    [[nodiscard]] std::span<const Pick> checked_rows(std::size_t lane, unsigned depth, unsigned vocab) const {
         const auto rows = reply_.subspan(lane * stride_, depth);
+        for (const auto& row : rows)
+            if (row.failure != 0U || row.token >= vocab)
+                throw std::runtime_error("invalid block draft reply");
+        return rows;
+    }
+
+    void offer(std::size_t lane, unsigned depth, unsigned vocab, bool confidence, LaneDraftOffer& output) const {
+        const auto rows = checked_rows(lane, depth, vocab);
         output.ids.clear();
         output.probability.clear();
         output.ids.reserve(depth);
         if (confidence) output.probability.reserve(depth);
         for (const auto& row : rows) {
-            if (row.failure != 0U || row.token >= vocab)
-                throw std::runtime_error("invalid block draft reply");
             output.ids.push_back(row.token);
             if (confidence) output.probability.push_back(row.confidence);
         }

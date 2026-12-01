@@ -626,6 +626,7 @@ private:
         rings_ = make_rings();
         device_ops::gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         device_ops::gpu::synchronize(stream_);
+        reserve_solo_reply();
 #if defined(__HIPCC__)
         if (w6_options_.layers || w6_options_.selector)
             std::fprintf(stderr, "DFlash proposal projections %s selector %s\n",
@@ -641,6 +642,9 @@ public:
         }
         if (pending_lanes_ != 0U) discard_lane_drafts();
         if (!graph_trace_) return;
+        std::fprintf(stderr, "dflash solo readback pinned_replies=%llu pageable_replies=%llu\n",
+                     static_cast<unsigned long long>(pinned_replies_),
+                     static_cast<unsigned long long>(passes_ - pinned_replies_));
         std::fprintf(stderr, "dflash graph captures=%u launches=%llu lane_captures=%u lane_launches=%llu "
                              "staged_lane_captures=%u staged_lane_launches=%llu passes=%llu digest=%016llx\n",
                      graphs_.instantiations(), static_cast<unsigned long long>(graphs_.submissions().launches),
@@ -2124,6 +2128,17 @@ private:
         return false;
     }
 
+    void reserve_solo_reply() {
+        if (!envcfg::flag("STRIX_DFLASH_PINNED_REPLY", true, EnvFlagMatch::exact)) return;
+        try {
+            solo_reply_.emplace();
+            solo_reply_->start_device(1U, max_drafts(), 1U);
+            solo_reply_->reserve_pinned();
+        } catch (const std::runtime_error&) {
+            solo_reply_.reset();
+        }
+    }
+
     void submit_draft(const exec::StepBlock& step, std::span<exec::RowOut> picks, std::span<float> confidence) {
         const auto& anchor = step.row[0];
         const auto rows = std::span(step.row).first(step.h.rows);
@@ -2138,26 +2153,44 @@ private:
             enqueue_greedy_path(k);
         }
 
-        std::array<std::uint32_t, exec::kStepMaxRows> tokens{};
-        const auto proposals = std::span(tokens).first(k);
-        device_ops::gpu::copy(proposals.data(), picks_.data(), proposals.size_bytes(),
-                              device_ops::gpu::device_to_host, stream_);
         // Proposal j is read from row j + 1. Confidence is the selector's per-pick softmax.
         const auto scores = confidence.subspan(1U, k);
-        device_ops::gpu::copy(scores.data(), confidence_.data(), scores.size_bytes(),
-                              device_ops::gpu::device_to_host, stream_);
-        device_ops::gpu::copy(&completed_failure_, failure_.data(), sizeof(completed_failure_), device_ops::gpu::device_to_host,
-                              stream_);
-        device_ops::gpu::synchronize(stream_);
-        if (completed_failure_ || std::ranges::any_of(proposals, [&](std::uint32_t id) { return id >= vocab_out_; }))
-            throw std::runtime_error("DFlash rejected non-finite attention or proposal logits");
-        for (std::uint32_t i = 0; i < k; ++i)
-            picks[i + 1U] = {proposals[i], 0.0F, 0.0F, exec::RowStatus::picked};
+        if (solo_reply_) {
+            auto& reply = *solo_reply_;
+            reply.enqueue(0U, 1U, k, picks_.data(), confidence_.data(), failure_.data(), stream_);
+            try {
+                reply.read_pinned(stream_);
+            } catch (...) {
+                try { device_ops::gpu::synchronize(stream_); }
+                catch (...) { reply.abandon_pinned(); }
+                throw;
+            }
+            const auto proposals = reply.checked_rows(0U, k, vocab_out_);
+            for (std::uint32_t i = 0; i < k; ++i) {
+                picks[i + 1U] = {proposals[i].token, 0.0F, 0.0F, exec::RowStatus::picked};
+                scores[i] = proposals[i].confidence;
+            }
+        } else {
+            std::array<std::uint32_t, exec::kStepMaxRows> tokens{};
+            const auto proposals = std::span(tokens).first(k);
+            device_ops::gpu::copy(proposals.data(), picks_.data(), proposals.size_bytes(),
+                                  device_ops::gpu::device_to_host, stream_);
+            device_ops::gpu::copy(scores.data(), confidence_.data(), scores.size_bytes(),
+                                  device_ops::gpu::device_to_host, stream_);
+            device_ops::gpu::copy(&completed_failure_, failure_.data(), sizeof(completed_failure_),
+                                  device_ops::gpu::device_to_host, stream_);
+            device_ops::gpu::synchronize(stream_);
+            if (completed_failure_ || std::ranges::any_of(proposals, [&](std::uint32_t id) { return id >= vocab_out_; }))
+                throw std::runtime_error("DFlash rejected non-finite attention or proposal logits");
+            for (std::uint32_t i = 0; i < k; ++i)
+                picks[i + 1U] = {proposals[i], 0.0F, 0.0F, exec::RowStatus::picked};
+        }
         if (graph_trace_) {
             ++passes_;
+            pinned_replies_ += static_cast<std::uint64_t>(solo_reply_.has_value());
             speculation_rng_detail::hash_word(proposal_digest_, k);
             for (unsigned row = 0U; row < k; ++row) {
-                speculation_rng_detail::hash_word(proposal_digest_, proposals[row]);
+                speculation_rng_detail::hash_word(proposal_digest_, picks[row + 1U].id);
                 speculation_rng_detail::hash_word(proposal_digest_, std::bit_cast<std::uint32_t>(scores[row]));
             }
         }
@@ -2203,6 +2236,7 @@ private:
     std::vector<LaneTapRange> lane_tap_ranges_;
     std::vector<attn::lanes::PreparedBf16Lane> attention_lanes_;
     ResidentBlockReplies lane_replies_;
+    std::optional<ResidentBlockReplies> solo_reply_;
     std::vector<bool> used_lane_slots_;
     std::optional<resident_block_detail::PinnedRows<device_ops::LaneInput>> lane_input_host_;
     std::optional<device_ops::gpu::Buffer<device_ops::LaneInput>> lane_input_device_;
@@ -2229,6 +2263,7 @@ private:
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
     std::uint64_t passes_ = 0U;
+    std::uint64_t pinned_replies_ = 0U;
     const bool graph_enabled_ = serve::resolve_forward_graph_opt_in("STRIX_DFLASH_GRAPH");
     unsigned projected_ = 0U;
     unsigned completed_failure_ = 0U;

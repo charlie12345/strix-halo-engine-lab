@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace strix::serve {
@@ -74,5 +76,30 @@ void sample_device_windows(GetSampler get_sampler, std::span<CohortSampleWindow>
     get_sampler().decide_windows(windows, results, stream);
     for (std::size_t i = 0; i < indices.size(); ++i) requests[indices[i]].result = results[i];
 }
+
+// One serial owner per device workspace. Allocate only when a request uses
+// the device path, and address windows in the caller's physical score layout.
+template <class Sampler>
+class DeviceWindowSampler {
+public:
+    [[nodiscard]] Sampler& device(std::uint32_t vocabulary, std::uint32_t max_rows) {
+        if (!sampler_) sampler_ = std::make_unique<Sampler>(vocabulary, max_rows);
+        return *sampler_;
+    }
+
+    template <class Error = std::invalid_argument, class ScoreRow>
+    void sample(std::span<CohortSampleWindow> requests, std::uint32_t score_count, ScoreRow score_row,
+                std::size_t pitch, std::uint32_t vocabulary, std::uint32_t max_rows, bool allow_rejection,
+                void* stream, const char* invalid_window) {
+        sample_device_windows([&]() -> Sampler& { return device(vocabulary, max_rows); }, requests,
+            [&](std::uint32_t row, std::size_t count) {
+                if (row >= score_count || count > score_count - row) throw Error(invalid_window);
+                return score_row(row);
+            }, pitch, vocabulary, allow_rejection, stream);
+    }
+
+private:
+    std::unique_ptr<Sampler> sampler_;
+};
 
 }  // namespace strix::serve

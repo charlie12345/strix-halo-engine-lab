@@ -631,7 +631,7 @@ struct HipEngine::Impl {
     std::vector<Slot> slots;
     session::SlotBook book;
     HipRowsOut slot_out;
-    std::unique_ptr<HipTokenSamplerDevice> token_sampler;
+    serve::DeviceWindowSampler<HipTokenSamplerDevice> token_sampler;
     unsigned score_rows = 0, score_first = 0;
     std::array<unsigned, HipEngine::max_packed_slots()> score_prompt_ends{};
     unsigned score_prompt_count = 0;
@@ -734,10 +734,18 @@ struct HipEngine::Impl {
     } lp;
 
     struct FfnBinding {
+        std::uint64_t workspace_generation;
+        const float *x, *xn, *gu, *proj;
+        const _Float16* xh_pre;
+        std::array<const void*, 8> wide;
+        const _Float16* iu4_xh;
+        const float *iu4_gate, *iu4_up;
+        unsigned iu4_rows;
         unsigned rows, last_layer;
-        bool fused, prepared;
+        bool fused, iu4_reference;
         bool operator==(const FfnBinding&) const = default;
     };
+    std::uint64_t ffn_workspace_generation = 0;
     std::optional<::strix::serve::ForwardGraphs<FfnBinding, 16>> ffn_graphs;
 
     ~Impl() {
@@ -945,6 +953,9 @@ struct HipEngine::Impl {
                             requested, opt.prefill_rows, other->fmt);
         }
         const unsigned RS = scratch_rows();
+        // Captured FFN stages own addresses into this allocation and the layer
+        // weights from the same load. Slot growth only replaces sequence state.
+        ++ffn_workspace_generation;
         auto fm = [&](float** p, std::size_t n) { alloc0(p, n * RS * 4U); };
         fm(&x, H); fm(&xn, H); fm(&qkv, GC); fm(&z, GV); fm(&beta, GH); fm(&gate, GH); fm(&core, GV); fm(&proj, H);
         fm(&q_in, 2U * QW); fm(&kk, KW); fm(&vv, KW); fm(&qn, QW); fm(&ctx, QW); fm(&gu, I); alloc0(&logits, std::size_t(V) * opt.packed_rows * 4U);
@@ -2403,7 +2414,11 @@ struct HipEngine::Impl {
         const bool use_programs = ::strix::serve::forward_graphs_enabled() && !null_site && n <= kMaxRows &&
             !last_kv_only && (!packed.empty() || defer || n == 1U);
         if (use_programs && !ffn_graphs) ffn_graphs.emplace(cfg.layers);
-        auto* programs = use_programs ? ffn_graphs->programs({n, last, fuse, pre}) : nullptr;
+        auto* programs = use_programs ? ffn_graphs->programs({
+            ffn_workspace_generation, x, xn, gu, proj, xh_pre,
+            {wide.codes, wide.deltas, wide.g, wide.u, wide.xt, wide.a4.codes, wide.a4.u, wide.a4.base},
+            iu4.xh, iu4.g, iu4.u, iu4.rows, n, last, fuse, core::dense_iu4::reference_flag(),
+        }) : nullptr;
         unsigned attn_layer = 0;
         for (unsigned l = first; l < last; ++l) {
             auto& y = L[l];
@@ -2931,12 +2946,12 @@ bool HipEngine::sample_logits_rows(const HipRowsOut& out, TokenSampler& sampler,
     if (!device_token_sampling_enabled(sampler.policy())) return false;
     if (!out.logits || ids.empty() || ids.size() > HipEngine::max_rows())
         throw std::invalid_argument("invalid Qwen sample rows");
-    if (!p_->token_sampler) p_->token_sampler = std::make_unique<HipTokenSamplerDevice>(p_->V, HipEngine::max_rows());
     std::array<DeviceSampleRow, HipEngine::max_rows()> rows{};
     for (std::size_t row = 0; row < ids.size(); ++row)
         rows[row] = {{{}, reinterpret_cast<std::uintptr_t>(out.logits + row * p_->V),
                       std::uint64_t{p_->V} * sizeof(float), 0U}, first + row};
-    const auto decided = p_->token_sampler->decide(sampler, std::span(rows).first(ids.size()), p_->stream);
+    const auto decided = p_->token_sampler.device(p_->V, HipEngine::max_rows()).decide(
+        sampler, std::span(rows).first(ids.size()), p_->stream);
     for (std::size_t row = 0; row < ids.size(); ++row) ids[row] = decided[row].token;
     return true;
 }
@@ -2950,15 +2965,9 @@ bool HipEngine::sample_slot_window(std::uint32_t row, TokenSampler& sampler, std
 }
 void HipEngine::sample_slot_windows(std::span<serve::CohortSampleWindow> windows) {
     if (p_->score_prompt_count != 0U) return;
-    const auto sampler = [&]() -> HipTokenSamplerDevice& {
-        if (!p_->token_sampler) p_->token_sampler = std::make_unique<HipTokenSamplerDevice>(p_->V, HipEngine::max_rows());
-        return *p_->token_sampler;
-    };
-    serve::sample_device_windows(sampler, windows, [&](std::uint32_t row, std::size_t count) {
-        if (row >= p_->score_rows || count > p_->score_rows - row)
-            throw std::invalid_argument("invalid packed Qwen sample window");
+    p_->token_sampler.sample(windows, p_->score_rows, [&](std::uint32_t row) {
         return slot_logits_at(row);
-    }, p_->V, p_->V, false, p_->stream);
+    }, p_->V, p_->V, HipEngine::max_rows(), false, p_->stream, "invalid packed Qwen sample window");
 }
 std::uint32_t HipEngine::sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) {
     auto out = p_->slot_out;

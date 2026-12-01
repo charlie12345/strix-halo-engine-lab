@@ -306,7 +306,7 @@
 {"src/moe_core/int4_layer_policy.hpp", 0x907bf99b08c9a6d6ULL},
 {"src/moe_core/kquant_block_reads.hpp", 0x1f136c48af232f68ULL},
 {"src/moe_core/latent_experts_reference.hpp", 0x737fbf851cb58f91ULL},
-{"src/moe_core/microscaled_grouped_decode.hpp", 0x8fb9cac1296c0f53ULL},
+{"src/moe_core/microscaled_grouped_decode.hpp", 0x350d63fe25bb51b6ULL},
 {"src/moe_core/microscaled_r1.hpp", 0xd4d051527d099819ULL},
 {"src/moe_core/microscaled_r1_cuda_plan.hpp", 0xa86c92dcbee682c6ULL},
 {"src/moe_core/microscaled_r1_geometry.hpp", 0x711391f08ff8c9c5ULL},

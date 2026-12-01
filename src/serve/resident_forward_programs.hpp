@@ -57,7 +57,7 @@ public:
     [[nodiscard]] const auto* active_window_lanes() const noexcept { return window_lanes_; }
 
     void clear_paged_attention() noexcept { paged_attention_.clear(); }
-    [[nodiscard]] const auto& paged_attention() const noexcept { return paged_attention_; }
+    [[nodiscard]] auto& paged_attention() noexcept { return paged_attention_; }
 
     // Eager attention uses the current host-known page mapping. Captured
     // stages resolve slots and positions through their device descriptors.

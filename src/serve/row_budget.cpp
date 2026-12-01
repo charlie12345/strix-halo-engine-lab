@@ -1,5 +1,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/exec/descriptor.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/spec/arm_selector.hpp"
 
 #include <algorithm>
@@ -20,6 +22,37 @@ CohortStepLimits resolve_cohort_step_limits(bool enabled, CohortStepLimits defau
         envcfg::number<std::uint32_t>("STRIX_SERVE_MAX_NUM_BATCHED_TOKENS", defaults.tokens, 0U, UINT32_MAX),
         envcfg::number<std::uint32_t>("STRIX_SERVE_MAX_NUM_SEQS", defaults.sequences, 0U, UINT32_MAX),
     };
+}
+
+CohortRowPlan plan_cohort_rows(CohortRowGeometry geometry, CohortStepLimits step, bool reserve_wide_verify,
+                              const char* legacy_verify_override) {
+    const bool wide = geometry.wide_cohort_enabled && geometry.slots > kCohortServingSlots;
+    const bool split_backend = geometry.split_decode_rows != 0U;
+    const auto verify_limit = step.rows(geometry.wide_cohort_enabled ? geometry.native_verify_rows :
+                                        std::min(geometry.native_verify_rows, 512U));
+    std::uint32_t verify_override = 0U;
+    if (geometry.packed && (!split_backend || geometry.wide_rows)) {
+        constexpr auto primary = "STRIX_SERVE_MIXED_VERIFY_ROWS";
+        const auto* name = legacy_verify_override && !envcfg::lookup_unrecorded(primary) ? legacy_verify_override : primary;
+        verify_override = envcfg::number<std::uint32_t>(name, wide && reserve_wide_verify ? verify_limit : 0U, 0U, verify_limit);
+    }
+    const bool extend_mixed = geometry.wide_rows && verify_override == 0U;
+    return {
+        .decode_pass = split_backend && geometry.packed && !geometry.wide_rows
+            ? std::min(geometry.decode_rows, geometry.split_decode_rows) : geometry.decode_rows,
+        .verify_pass = split_backend ? geometry.decode_rows : std::max(std::min(geometry.decode_rows, exec::kStepMaskRows),
+                                                                      verify_override),
+        .mixed_capacity = std::max({geometry.short_verify_rows, verify_override, extend_mixed ? geometry.decode_rows : 0U}),
+        .round_limit = wide ? step.rows(exec::kCohortTableMaxRows) : UINT32_MAX,
+        .extend_mixed_to_chunk = extend_mixed,
+        .wide_cohort = wide,
+    };
+}
+
+std::uint32_t CohortRowPlan::mixed_rows(std::uint32_t chunk, std::uint32_t speculative_lanes,
+                                      std::uint32_t window) const noexcept {
+    const auto capacity = extend_mixed_to_chunk ? std::max(mixed_capacity, chunk) : mixed_capacity;
+    return speculative_lanes > 1U ? cohort_window_rows(speculative_lanes, window, capacity) : 0U;
 }
 
 std::uint32_t fixed_kv_slots(std::uint64_t budget, std::uint64_t slot_bytes, std::uint32_t rows, std::uint32_t cap) {
@@ -66,6 +99,14 @@ PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t tota
     const auto without = resident_kv_slots(free + std::min(plane_bytes, releasable), total, device_limit, kv_limit,
                                            slot, rows);
     return without > with_plane ? PlaneKvSlots{without, false} : PlaneKvSlots{with_plane, true};
+}
+
+std::uint32_t ResidentKvBudget::replacement_slots(std::uint64_t free, std::uint64_t total,
+    std::uint64_t incumbent_resident, ResidentSlotFootprint candidate, std::uint64_t plane) const {
+    if (free > total || incumbent_resident > total - free) return 0U;
+    const auto before_slot = free + incumbent_resident;
+    const auto candidate_free = before_slot > candidate.first_resident ? before_slot - candidate.first_resident : 0U;
+    return plan(candidate_free, total, candidate, plane).slots;
 }
 
 namespace {

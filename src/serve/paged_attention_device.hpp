@@ -22,6 +22,11 @@ static __global__ void upload(address::Lane* out, address::LaneBlock block) {
 
 class ResidentPagedAttention {
 public:
+    struct Lanes {
+        std::span<const attn::kv_grouped_rows::Lane> host;
+        attn::kv_grouped_rows::DeviceLaneBlock device{};
+    };
+
     void clear() noexcept { step_.clear(); uploaded_ = false; }
     [[nodiscard]] const PagedAttentionMetadata& step() const noexcept { return step_; }
 
@@ -62,15 +67,36 @@ public:
         uploaded_ = true;
     }
 
-    [[nodiscard]] const attn::kv_grouped_rows::Lane* device_rows(std::size_t cache, unsigned first) const noexcept {
-        if (!uploaded_) return nullptr;
-        return device_->data() + cache * step_.rows() + first;
+    // Both backends take the same lane sequence. When metadata could not be
+    // uploaded, assemble it from the visit's page binding for eager attention.
+    template <class Group, class PagesOf>
+    [[nodiscard]] Lanes lanes_for(std::span<const Group> groups, std::size_t cache, unsigned first,
+                                  unsigned rows, bool one_row_body, bool eager, PagesOf pages_of) {
+        if (rows < 2U || groups.empty()) return {};
+        const auto pages = pages_of(groups.front());
+        if (!pages) return {};
+        Lanes result{{}, {nullptr, pages.key_offset, pages.value_offset, 0U, rows}};
+        if (uploaded_ && cache < step_.write_slots().size() / step_.rows() &&
+            first <= step_.rows() && rows <= step_.rows() - first) {
+            result.host = step_.lanes(cache).subspan(first, rows);
+            result.device.lanes = device_->data() + cache * step_.rows() + first;
+            return result;
+        }
+        if (!eager || (!one_row_body && !std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows == 1U; })))
+            return {};
+        scratch_.clear();
+        for (const auto& group : groups)
+            for (unsigned row = 0; row < group.chunk.rows; ++row)
+                scratch_.push_back({pages_of(group), group.chunk.first_position + row});
+        result.host = scratch_;
+        return result;
     }
 
 private:
     bool enabled_ = env_flag_default_on("STRIX_PAGED_ATTN_METADATA");
     bool uploaded_ = false;
     PagedAttentionMetadata step_;
+    std::vector<attn::kv_grouped_rows::Lane> scratch_;
     std::optional<device::native::Buffer<attn::kv_grouped_rows::Lane>> device_;
 };
 

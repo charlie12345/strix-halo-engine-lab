@@ -108,28 +108,6 @@ inline const char* mini_served_speculation_name(const MiniServeOptions& opt) noe
     return opt.speculation ? "auto" : opt.speculation_requested ? "declined" : "off";
 }
 
-// Served KV slots of a resident decoder whose screened-head lever may have built a plane (screen_device_bytes; 0 on HIP,
-// whose own binding keeps its incumbent budget, and without the lever): the plane stays only when it costs no KV slot
-// (serve::resident_kv_slots_with_plane); otherwise the decoder releases it before the cohort commits its slots and its
-// head reports "full kv-slot". Same tokens either way.
-template <class Decoder>
-std::uint32_t mini_serve_kv_slots(Decoder& decoder, std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
-                                 std::uint64_t kv_limit, serve::ResidentSlotFootprint slot, std::uint32_t rows) {
-    const auto plane = decoder.screen_device_bytes();
-    const auto plan = ::strix::serve::resident_kv_slots_with_plane(free, total, device_limit, kv_limit,
-                                                                  slot, rows, plane);
-    if (plane != 0U && !plan.keep_plane) decoder.release_screen();
-    return plan.slots;
-}
-
-template <class Decoder>
-std::uint32_t mini_serve_kv_slots(Decoder& decoder, std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
-                                 std::uint64_t kv_limit, std::uint32_t rows, bool first_slot_charged = true) {
-    const auto bytes = decoder.slot_bytes();
-    return mini_serve_kv_slots(decoder, free, total, device_limit, kv_limit,
-                               {bytes, first_slot_charged ? bytes : 0U}, rows);
-}
-
 inline serve::CohortGeometry mini_serve_geometry(const MiniServeOptions& opt) noexcept {
     const auto offered = opt.lane_rows ? opt.lane_rows : opt.served_cli_route ? kMiniServeLaneRows : opt.prefill_rows;
     return serve::resolve_cohort_geometry(offered, opt.slots, opt.lane_target);

@@ -4,6 +4,8 @@
 #include "moe_core/microscaled_r1.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
+#include <optional>
+
 namespace strix::moe_core::microscaled_r1 {
 
 // CUDA keeps packed weights in shared memory for expert tiles spanning
@@ -179,4 +181,30 @@ inline VerifyUnionError launch_grouped_decode(const Args& args, unsigned rows, c
 }
 
 }  // namespace strix::moe_core::microscaled_r1
+
+namespace strix::moe_core::grouped_decode {
+
+template<unsigned Experts, unsigned TopK>
+[[nodiscard]] inline bool admit(weight::microscaled::MatrixFormat format, unsigned rows, const microscaled_r1::Args& args,
+                                const microscaled_r1::GroupedDecodeWorkspace& scratch) {
+    using enum weight::microscaled::MatrixFormat;
+    if (rows < kMinRows || rows > exec::kCohortTableMaxRows || !selected()) return false;
+    using microscaled_r1::fits_grouped_decode;
+    if (format == nvfp4) return fits_grouped_decode<nvfp4, Experts, TopK>(args, rows, scratch);
+    if (format == mxfp8) return fits_grouped_decode<mxfp8, Experts, TopK>(args, rows, scratch);
+    return false;
+}
+
+template<unsigned Experts, unsigned TopK>
+[[nodiscard]] inline std::optional<microscaled_r1::VerifyUnionError> try_launch(
+    weight::microscaled::MatrixFormat format, unsigned rows, const microscaled_r1::Args& args,
+    const microscaled_r1::GroupedDecodeWorkspace& scratch, microscaled_r1::VerifyUnionStream stream) {
+    if (!admit<Experts, TopK>(format, rows, args, scratch)) return std::nullopt;
+    using enum weight::microscaled::MatrixFormat;
+    using microscaled_r1::launch_grouped_decode;
+    if (format == nvfp4) return launch_grouped_decode<nvfp4, Experts, TopK>(args, rows, scratch, stream);
+    return launch_grouped_decode<mxfp8, Experts, TopK>(args, rows, scratch, stream);
+}
+
+}  // namespace strix::moe_core::grouped_decode
 #endif

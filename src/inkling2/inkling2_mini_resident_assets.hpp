@@ -1,18 +1,10 @@
 #pragma once
 
 #include "inkling2_mini_forward_backend.hpp"
-#include "core/weight_slice_loader.hpp"
-#include "strix/profile/decline.hpp"
+#include "weight/resident_expert_stager.hpp"
 
-#if defined(__HIPCC__)
-#include "core/hip_weight_uploader.hpp"
-#else
-#include "cuda/core/weight_uploader.hpp"
-#endif
-
-#include <chrono>
+#include <array>
 #include <filesystem>
-#include <optional>
 
 namespace strix::inkling2 {
 
@@ -26,11 +18,7 @@ namespace strix::inkling2 {
                                                                       [[maybe_unused]] mini_gpu::Stream stream,
                                                                       std::span<const std::uint8_t> cold = {},
                                                                       [[maybe_unused]] bool packed_attention = false) {
-#if defined(__HIPCC__)
-    core::HipWeightUploader uploader;
-#else
-    strix::cuda::core::WeightUploader uploader;
-#endif
+    weight::ResidentWeightUploader uploader;
     core::WeightSliceLoader loader(uploader, {});
     auto weights = MiniResidentWeights::bind(plan, storage, {}, cold);
     loader.load_resident(plan.slices(), storage);
@@ -46,8 +34,7 @@ namespace strix::inkling2 {
 class MiniResidentWeightStorage {
 public:
     explicit MiniResidentWeightStorage(const MiniResidentWeightPlan& plan)
-        : weight_plan_(plan), weight_storage_(plan.bytes()), narrow_storage_(plan.narrow_bytes()),
-          cold_storage_(plan.cold_bytes()) {}
+        : weight_plan_(plan), weight_storage_(plan.bytes()), experts_(plan.narrow_bytes(), plan.cold_bytes()) {}
 
     [[nodiscard]] static MiniResidentWeightPlan read_plan(const std::string& path, weight::RoleStorage storage,
                                                           const MiniLowBitRows& lowbit, bool narrow_experts,
@@ -94,43 +81,20 @@ private:
     }
 
 public:
-    void load_cold_experts([[maybe_unused]] mini_gpu::Stream stream, unsigned layer) {
-#if !defined(__HIPCC__)
-        const auto& plan = weight_plan_.cold_layer(layer);
-        if (!plan || cold_loaded_ == layer) return;
-        // All previous visits have finished reading the shared expert arena.
-        mini_gpu::synchronize(stream);
-        cold_loaded_.reset();
-        cuda::core::WeightUploader uploader;
-        core::WeightSliceLoader loader(uploader, {});
-        loader.load_resident(*plan, cold_storage_.span());
-        cold_loaded_ = layer;
-#else
-        static_cast<void>(layer);
-#endif
+    void load_cold_experts(mini_gpu::Stream stream, unsigned layer) {
+        experts_.load_cold(weight_plan_, stream, layer);
     }
 
     [[nodiscard]] MiniResidentWeights upload(mini_gpu::Stream stream, bool controller_one_plane, [[maybe_unused]] const MiniLowBitRows& lowbit,
                                                      bool packed_attention) {
-        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream, cold_storage_.span(), packed_attention);
+        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream, experts_.cold_storage(), packed_attention);
 #if defined(__HIPCC__)
         static_cast<void>(controller_one_plane);
-        const bool ladder_candidate = lowbit.timing && std::ranges::any_of(kMiniProfile.ladder, [](const auto& row) {
-            return row.lever == weight::kLowBitFoldedScaleLever.name &&
-                   row.value == weight::kLowBitFoldedScaleLever.target;
-        });
-        if (lowbit.arithmetic == core::LowBitArithmetic::f16_folded_scale || ladder_candidate) {
-            weights.certify_folded_scale([&](std::span<const std::uint8_t> staged, std::span<std::uint8_t> host) {
-                mini_gpu::copy(host.data(), staged.data(), staged.size_bytes(), mini_gpu::device_to_host, stream);
-                mini_gpu::synchronize(stream);
-            }, [](unsigned layer, unsigned role, std::string_view reason) {
-                const auto site = layer == kPhysicalLayers ? "head" : "layer=" + std::to_string(layer) +
+        weight::certify_resident_folded_scale(weights, lowbit.arithmetic, lowbit.timing.has_value(), kMiniProfile.ladder,
+            stream, [](unsigned layer, unsigned role) {
+                return layer == kPhysicalLayers ? "head" : "layer=" + std::to_string(layer) +
                     " projection=" + std::to_string(role);
-                profile::record_decline({std::string(weight::kLowBitFoldedScaleLever.name), "f16_folded_scale",
-                    "f16_group_scale", profile::DeclineOrigin::load, site, std::string(reason)}, std::cerr);
-                std::cerr << "strix-lowbit-folded-scale/v1 " << site << " declined: " << reason << "; f16_group_scale\n";
-            });
-        }
+            }, std::cerr);
 #else
         // CUDA certifies the staged controller weights rather than re-reading the checkpoint.
         if (controller_one_plane)
@@ -139,97 +103,17 @@ public:
                 mini_gpu::synchronize(stream);
             });
 #endif
-        if (weight_plan_.narrow_experts()) upload_narrow_experts(stream, weights);
-        if (weight_plan_.sp3_experts()) upload_sp3_experts(stream, weights);
-        if (weight_plan_.affine_experts()) upload_affine_experts(stream, weights);
+        experts_.upload(weight_plan_, weights, kExpertLayout, stream, std::cerr);
         return weights;
     }
 
 private:
-    // Narrow expert image: each MXFP8 slab of the checkpoint is transcoded to NVFP4 on the host (shared
-    // weight/formats/microscaled_encode.hpp), copied into narrow_storage_ and bound; the receipt line states the
-    // transcode error against the checkpoint values and its cost.
-    void upload_narrow_experts(mini_gpu::Stream stream, MiniResidentWeights& weights) {
-        namespace ms = weight::microscaled;
-        const auto start = std::chrono::steady_clock::now();
-        const char* cache = envcfg::text("STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR");
-        const std::filesystem::path cache_dir = cache ? cache : "";
-        ms::PackError total;
-        unsigned slabs = 0;
-        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
-            if (!MiniResidentWeightPlan::narrowed(layer)) continue;
-            for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
-                ms::Nvfp4Slab slab;
-                if (const auto status = weight_plan_.stage_narrow_cached(layer, projection, slab, cache_dir);
-                    !status)
-                    throw std::runtime_error("Inkling 2 Mini: narrow expert transcode: " + status.detail);
-                const auto range = weight_plan_.narrow_range(layer, projection);
-                auto* codes = narrow_storage_.data() + range.codes;
-                auto* scales = narrow_storage_.data() + range.scales;
-                mini_gpu::copy(codes, slab.codes.data(), slab.codes.size(), mini_gpu::host_to_device, stream);
-                mini_gpu::copy(scales, slab.scales.data(), slab.scales.size(), mini_gpu::host_to_device, stream);
-                mini_gpu::synchronize(stream);  // the host bytes end with this scope
-                weights.attach_narrow(layer, projection, slab, {codes, slab.codes.size()}, {scales, slab.scales.size()});
-                total.sse += slab.error.sse;
-                total.energy += slab.error.energy;
-                total.max_abs = std::max(total.max_abs, slab.error.max_abs);
-                ++slabs;
-            }
-        }
-        const auto ms_elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        std::cerr << "strix-experts-nvfp4 slabs " << slabs << " relative_rms " << total.relative() << " max_abs "
-                  << total.max_abs << " bytes " << weight_plan_.narrow_bytes() << " pack " << weight_plan_.narrow_pack_identity() << " transcode_ms " << ms_elapsed << '\n';
-    }
-
-    void upload_affine_experts(mini_gpu::Stream stream, MiniResidentWeights& weights) {
-        namespace ms = weight::microscaled;
-        unsigned slabs = 0U;
-        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
-            if (!MiniResidentWeightPlan::narrowed(layer)) continue;
-            for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
-                ms::Affine4Slab slab;
-                if (const auto status = weight_plan_.stage_affine(layer, projection, slab); !status)
-                    throw std::runtime_error("Inkling 2 Mini: affine4 expert bank: " + status.detail);
-                const auto range = weight_plan_.narrow_range(layer, projection);
-                auto* codes = narrow_storage_.data() + range.codes;
-                auto* aux = narrow_storage_.data() + range.scales;
-                mini_gpu::copy(codes, slab.codes.data(), slab.codes.size(), mini_gpu::host_to_device, stream);
-                mini_gpu::copy(aux, slab.aux.data(), slab.aux.size(), mini_gpu::host_to_device, stream);
-                mini_gpu::synchronize(stream);
-                weights.attach_affine(layer, projection, weight_plan_.affine_layout(layer, projection),
-                                       {codes, slab.codes.size()}, {aux, slab.aux.size()});
-                ++slabs;
-            }
-        }
-        std::cerr << "strix-experts-affine4 slabs " << slabs << " bytes " << weight_plan_.narrow_bytes()
-                  << " pack " << ms::kAffine4PackedIdentity << '\n';
-    }
-
-    void upload_sp3_experts(mini_gpu::Stream stream, MiniResidentWeights& weights) {
-        namespace sp = moe_core::grouped_strixpack;
-        const auto start = std::chrono::steady_clock::now();
-        unsigned sites = 0U;
-        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
-            for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
-                const auto& source = weight_plan_.expert_slab(layer, projection);
-                const auto slab = sp::repack_sp3_site(source);
-                auto resident = narrow_storage_.span().subspan(weight_plan_.narrow_range(layer, projection).codes,
-                                                                slab.site.bytes);
-                mini_gpu::copy(resident.data(), slab.bytes.data(), slab.bytes.size(), mini_gpu::host_to_device,
-                               stream);
-                mini_gpu::synchronize(stream);
-                weights.attach_sp3(layer, projection, slab.site, slab.bases, resident);
-                ++sites;
-            }
-        }
-        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        std::cerr << "strix-experts-sp3/v1 sites " << sites << " bytes " << weight_plan_.narrow_bytes()
-                  << " transcode_ms " << elapsed << '\n';
-    }
-
+    static constexpr std::array kExpertProjections{MiniExpertProjection::gate_up, MiniExpertProjection::down};
+    static constexpr weight::ResidentExpertLayout<MiniExpertProjection> kExpertLayout{
+        kPhysicalLayers, kExpertProjections, MiniResidentWeightPlan::narrowed, "Inkling 2 Mini"};
     const MiniResidentWeightPlan& weight_plan_;
-    mini_gpu::Buffer<std::uint8_t> weight_storage_, narrow_storage_, cold_storage_;
-    std::optional<unsigned> cold_loaded_;
+    mini_gpu::Buffer<std::uint8_t> weight_storage_;
+    weight::ResidentExpertStager experts_;
 };
 
 }  // namespace strix::inkling2

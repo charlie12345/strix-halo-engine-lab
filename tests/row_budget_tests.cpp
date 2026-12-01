@@ -454,6 +454,35 @@ void wide_reservation_tests() {
     check(resident_kv_slots(100U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 101U}, 4U) == 0U,
           "wide: invalid credit is rejected");
 }
+
+void resident_cohort_plan_tests() {
+    CohortRowGeometry geometry{64U, 32U, 1024U, 0U, 64U, true, true, true};
+    const auto cuda = plan_cohort_rows(geometry, {192U, 64U}, false);
+    check(cuda.decode_pass == 64U && cuda.verify_pass == 32U &&
+              cuda.mixed_rows(128U, 64U, 8U) == 128U && cuda.round_rows(384U) == 384U,
+          "resident CUDA C64 keeps the legacy physical caps and borrows chunk workspace");
+
+    geometry.decode_rows = 128U;
+    geometry.slots = 128U;
+    geometry.split_decode_rows = 16U;
+    const auto wide = plan_cohort_rows(geometry, {192U, 128U}, true);
+    check(wide.wide_cohort && wide.decode_pass == 128U && wide.verify_pass == 128U &&
+              wide.mixed_rows(384U, 128U, 8U) == 192U && wide.round_rows(384U) == 192U,
+          "resident HIP wide mode reserves verify separately and caps the combined round");
+    geometry.wide_rows = false;
+    const auto split = plan_cohort_rows(geometry, {192U, 128U}, true);
+    check(split.decode_pass == 16U && split.verify_pass == 128U &&
+              split.mixed_rows(384U, 128U, 8U) == 32U,
+          "resident HIP split decode and verify retain their independent pass widths");
+
+    const ResidentKvBudget budget{0U, 0U, 5U};
+    check(budget.replacement_slots(300U, 1000U, 100U, {150U, 150U}, 0U) ==
+          budget.plan(250U, 1000U, {150U, 150U}, 0U).slots,
+          "resident recount returns only the replaced slot's incumbent bytes");
+    check(budget.replacement_slots(300U, 1000U, 0U, {150U, 0U}, 50U) ==
+          budget.plan(300U, 1000U, {150U, 0U}, 50U).slots,
+          "resident recount preserves the lazy first slot and screen-plane decision");
+}
 }  // namespace
 
 int main() {
@@ -462,7 +491,7 @@ int main() {
     measured_depth_test();
     large_cohort_confidence_test();
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
-    plane_slot_tests(); wide_reservation_tests(); drafting_lane_tests();
+    plane_slot_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

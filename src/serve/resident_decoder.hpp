@@ -303,7 +303,7 @@ public:
     }
     [[nodiscard]] HeadSelection head() const noexcept { return head_; }
     // Device bytes of the plane the lever built (0: none; HIP's own binding is not the lever's and reports 0), for the
-    // served slot budget (mini_serve_kv_slots): the plane stays only when it costs no KV slot.
+    // The served slot budget keeps this plane when it costs no KV slot.
     [[nodiscard]] std::uint64_t screen_device_bytes() const noexcept {
         return head_.reason == HeadReason::lever && screen_ ? screen_->device_bytes() : 0U;
     }
@@ -454,14 +454,7 @@ public:
     }
 
     [[nodiscard]] std::uint64_t slot_host_kv_bytes() const { return layout_.host_kv_bytes(); }
-    // slot_bytes() of a decoder built for the held-back served route (no tail, no verify rows, so no slot tapes) at
-    // `chunk` prefill rows and `decode_rows` lanes, before it is built (the served chunk ladder's host bound).
-    [[nodiscard]] static std::uint64_t held_back_slot_bytes(unsigned max_positions, unsigned chunk,
-                                                           unsigned decode_rows, kv::Form form = kv::Form::bf16,
-                                                           unsigned kv_host_tail_rows = 0U, bool paged_kv = false) {
-        return held_back_slot_footprint(max_positions, chunk, decode_rows, form, kv_host_tail_rows, paged_kv, false).bytes;
-    }
-
+    // Predict the slot footprint of a held-back chunk before allocating its workspace or verify tapes.
     [[nodiscard]] static serve::ResidentSlotFootprint held_back_slot_footprint(
         unsigned max_positions, unsigned chunk, unsigned lane_rows, kv::Form form,
         unsigned kv_host_tail_rows, bool paged_kv, bool wide) {

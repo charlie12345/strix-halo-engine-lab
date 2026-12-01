@@ -180,22 +180,31 @@ void admission() {
         struct PlaneDecoder {
             std::uint64_t plane = 0;
             int releases = 0;
-            [[nodiscard]] std::uint64_t slot_bytes() const { return 100U; }
             [[nodiscard]] std::uint64_t screen_device_bytes() const { return plane; }
             void release_screen() { ++releases; plane = 0U; }
         };
+        const auto admit = [](PlaneDecoder& decoder, std::uint64_t device_limit, std::uint64_t expected_free) {
+            struct Memory {
+                std::uint64_t free, total;
+            } memory{300U, 1000U};
+            const auto reclaim = decoder.plane;
+            const auto slots = sv::admit_resident_kv_slots(decoder, memory,
+                [&] { return Memory{300U + reclaim, 1000U}; }, {device_limit, 0U, 5U}, {100U, 100U});
+            require(memory.free == expected_free, "free bytes are refreshed only after releasing the plane");
+            return slots;
+        };
         PlaneDecoder costly{50U};  // without it 350 free -> 4 slots
-        require(mini::mini_serve_kv_slots(costly, 300, 1000, 0, 0, 5) == 4U && costly.releases == 1,
+        require(admit(costly, 0U, 350U) == 4U && costly.releases == 1,
                 "a screened plane that costs a KV slot is released before the slots are committed");
         PlaneDecoder cheap{10U};  // without it 310 free -> 3 slots
-        require(mini::mini_serve_kv_slots(cheap, 300, 1000, 0, 0, 5) == 3U && cheap.releases == 0,
+        require(admit(cheap, 0U, 300U) == 3U && cheap.releases == 0,
                 "a screened plane that costs no KV slot stays");
         PlaneDecoder none{};  // lever off, or HIP's own binding: the incumbent budget, nothing released
-        require(mini::mini_serve_kv_slots(none, 300, 1000, 0, 0, 5) == sv::resident_kv_slots(300, 1000, 0, 0, 100, 5) &&
+        require(admit(none, 0U, 300U) == sv::resident_kv_slots(300, 1000, 0, 0, 100, 5) &&
                     none.releases == 0,
                 "without the lever's plane the served slot budget is the incumbent one");
         PlaneDecoder declared{100U};  // declared device cap 800: 1 slot with the plane, 2 without
-        require(mini::mini_serve_kv_slots(declared, 300, 1000, 800, 0, 5) == 2U && declared.releases == 1,
+        require(admit(declared, 800U, 400U) == 2U && declared.releases == 1,
                 "a declared device budget counts the plane too");
     }
     const auto slots = sv::fixed_kv_slots(250, 100, 3);

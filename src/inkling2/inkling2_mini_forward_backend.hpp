@@ -432,6 +432,9 @@ public:
                                          selection.moe(MiniAppendKind::decode) != MiniIntegerMode::off))
             throw std::invalid_argument("Inkling 2 Mini: affine4 expert banks cannot bind integer expert projections");
         if (selection.active()) integer_.emplace(selection, tier, weights_, matrices_.data(), max_rows_, stream_);
+#if defined(__HIPCC__)
+        force_wide_verify_ = core::fma_rows::wide_bf16_verify_candidate(tier);
+#endif
     }
 
     [[nodiscard]] bool integer_prefill() const {
@@ -675,16 +678,12 @@ public:
                mini_gpu::Stream stream) {
 #if defined(__HIPCC__)
         const bool wide_decode = wide_served_rows_ && chunk_kind_ != MiniAppendKind::prefill;
-        const bool wide_verify = route_.packed_moe && rows > core::gemv_rows::max_rows &&
-            (wide_decode || (rows <= core::rows::kWideVerifyRows && env_flag_default_off("STRIX_DENSE_WIDE_VERIFY")));
-        const auto purpose = core::fma_rows::Bf16RowsPurpose::verify;
-        const bool admitted = wide_verify && core::fma_rows::bf16_rows_input_aligned(input) &&
-            core::fma_rows::bf16_rows_path(width, rows, projections, kVocabulary, purpose) ==
-                core::fma_rows::Bf16RowsPath::tight_rows &&
-            core::image_routes_order_free(input, width, rows, projections, true);
-        if (wide_decode && wide_verify && !admitted)
+        const auto plan = core::fma_rows::plan_wide_bf16_verify(
+            input, width, rows, projections, kVocabulary, route_.packed_moe, wide_decode, force_wide_verify_);
+        using enum core::fma_rows::WideBf16Verify;
+        if (plan == refused)
             throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
-        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, admitted));
+        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight));
 #else
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream,
                                           cuda_core::DenseArith::mma3, dense_context(),
@@ -952,23 +951,9 @@ private:
                 attended + base * kQueryWidth, group.chunk.first_position, group.chunk.rows,
             };
         };
-        const auto& visit_pages = visits.front().state.kv.pages;
-        const unsigned paged_first = visits.front().paged_first_row;
-        const attn::kv_grouped_rows::DeviceLaneBlock metadata{
-            rows > 1U && visit_pages ? programs_.paged_attention().device_rows(paged_attention_group_, paged_first) : nullptr,
-            visit_pages.key_offset, visit_pages.value_offset, 0U, rows};
-        const auto bind_paged_lanes = [&](std::span<const MiniResidentAttentionGroup> lanes)
-            -> std::span<const attn::kv_grouped_rows::Lane> {
-            if (metadata.lanes)
-                return programs_.paged_attention().step().lanes(paged_attention_group_).subspan(paged_first, rows);
-            if (rows < 2U || !visit_pages ||
-                (route_.attention_rows != 1U &&
-                 !std::ranges::all_of(lanes, [](const auto& group) { return group.chunk.rows == 1U; }))) return {};
-            page_lane_scratch_.clear();
-            for (const auto& group : lanes)
-                for (unsigned row = 0U; row < group.chunk.rows; ++row)
-                    page_lane_scratch_.push_back({group.state.kv.pages, group.chunk.first_position + row});
-            return page_lane_scratch_;
+        const auto bind_paged_lanes = [&](std::span<const MiniResidentAttentionGroup> lanes, bool eager = true) {
+            return programs_.paged_attention().lanes_for(lanes, paged_attention_group_, lanes.front().paged_first_row,
+                rows, route_.attention_rows == 1U, eager, [](const auto& group) { return group.state.kv.pages; });
         };
 #if defined(__HIPCC__)
         const auto cache_of = [&](const MiniResidentAttentionGroup& group) {
@@ -1075,7 +1060,8 @@ private:
                 failure, stream_, attention_partials_.span());
         };
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
-            if (indirect && !metadata.lanes) {
+            const auto paged = bind_paged_lanes(lanes, !indirect);
+            if (indirect && !paged.device.lanes) {
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
@@ -1102,11 +1088,11 @@ private:
                      kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
                 return;
             }
-            if (const auto paged = bind_paged_lanes(lanes); !paged.empty()) {
+            if (!paged.host.empty()) {
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
-                check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), paged,
-                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span(), metadata));
+                check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), paged.host,
+                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span(), paged.device));
                 return;
             }
             if (decode_lanes || verify_lanes) {
@@ -1191,10 +1177,11 @@ private:
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }
-            if (const auto paged = bind_paged_lanes(lanes); !paged.empty()) {
+            if (const auto paged = bind_paged_lanes(lanes); !paged.host.empty()) {
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
-                check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, paged, stream_, failure, metadata));
+                check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, paged.host,
+                                                   stream_, failure, paged.device));
                 return;
             }
             if (lanes.front().state.kv.pages || lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
@@ -1982,19 +1969,10 @@ private:
                     batch, stream_, rows, moe_verify_union_.data()));
             return;
         }
-        if (chunk_kind_ != MiniAppendKind::prefill && rows >= moe_core::grouped_decode::kMinRows &&
-            rows <= exec::kCohortTableMaxRows && moe_core::grouped_decode::selected() &&
-            (format == MatrixFormat::nvfp4 || format == MatrixFormat::mxfp8)) {
-            const bool fits = launch([&]<MatrixFormat F>() {
-                return decode::fits_grouped_decode<F, kExperts, TopK>(batch, rows, grouped);
-            });
-            if (fits) {
-                check(launch([&]<MatrixFormat F>() {
-                    if constexpr (F == MatrixFormat::nvfp4 || F == MatrixFormat::mxfp8)
-                        return decode::launch_grouped_decode<F, kExperts, TopK>(batch, rows, grouped, stream_);
-                    else
-                        return decode::kVerifyUnionInvalid;
-                }));
+        if (chunk_kind_ != MiniAppendKind::prefill) {
+            if (const auto status = moe_core::grouped_decode::try_launch<kExperts, TopK>(
+                    format, rows, batch, grouped, stream_)) {
+                check(*status);
                 return;
             }
         }
@@ -2103,6 +2081,7 @@ private:
     std::vector<attn_core::PreparedGqaGroup> prep_groups_;
 #if defined(__HIPCC__)
     std::vector<attn_core::dense::PreparedBf16Lane> lanes_;
+    bool force_wide_verify_ = false;
     // Opt-in while native identity and workload qualification are pending.
     bool share_decode_kv_ = envcfg::flag("STRIX_INKLING_HIP_COHORT_KV", false);
     bool verify_lanes_{false};  // verify rows lever (set_verify_lanes): verify windows attend in one lanes launch set
@@ -2110,7 +2089,6 @@ private:
 #if !defined(__HIPCC__)
     std::vector<attn::lanes::PreparedBf16Lane> lane_scratch_;  // cohort attention lanes of one visit
 #endif
-    std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
     unsigned paged_attention_group_{};
     const MiniTargetTensorWeights* tensor_weights_{};
     const MiniResidentWeights& weights_;

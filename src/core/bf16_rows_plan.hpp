@@ -9,7 +9,9 @@
 #include "core/gemv_rows.hpp"
 #include "strix/core/rows.hpp"
 #include "strix/device/decode_geometry.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/fma_rows_policy.hpp"
+#include "strix/profile/all_on_tier.hpp"
 
 namespace strix::core::fma_rows {
 
@@ -111,6 +113,27 @@ inline bool bf16_wmma_few_rows(const float* input, unsigned width, unsigned rows
 
 inline bool bf16_rows_input_aligned(const float* input) noexcept {
     return input && reinterpret_cast<std::uintptr_t>(input) % 16U == 0U;
+}
+
+// Forcing the tight verify reduction on rows that normally use the automatic
+// route is a qualification arm. A width-invariant decode route needs no override.
+inline bool wide_bf16_verify_candidate(profile::all_on::Tier tier) {
+    using enum profile::all_on::Tier;
+    return (tier == fast || tier == turbo) && envcfg::flag("STRIX_DENSE_WIDE_VERIFY", false);
+}
+
+enum class WideBf16Verify { automatic, tight, refused };
+
+[[nodiscard]] inline WideBf16Verify plan_wide_bf16_verify(
+    const float* input, unsigned width, unsigned rows, std::span<const Bf16RowProjection> projections,
+    unsigned max_outputs, bool packed, bool wide_decode, bool force_verify) noexcept {
+    using enum WideBf16Verify;
+    if (!packed || rows <= gemv_rows::max_rows ||
+        (!wide_decode && (!force_verify || rows > rows::kWideVerifyRows))) return automatic;
+    if (bf16_rows_input_aligned(input) &&
+        bf16_rows_path(width, rows, projections, max_outputs, Bf16RowsPurpose::verify) == Bf16RowsPath::tight_rows &&
+        image_routes_order_free(input, width, rows, projections, true)) return tight;
+    return wide_decode ? refused : automatic;
 }
 
 inline bool bf16_rows_call_admitted(const float* input, unsigned width, unsigned rows,

@@ -59,20 +59,6 @@ inline constexpr unsigned kMaxUnionExperts = 1024U;
 inline constexpr unsigned kMaxUnionRows = 16U;
 inline constexpr unsigned kWideUnionRows = 32U;
 
-// A wide cohort builds the gate schedule once and reads it from device
-// memory. Its mask covers assignments, including duplicate replayed ids.
-inline constexpr unsigned kCohortGateRows = 64U;
-inline constexpr unsigned kCohortGateAssignments = 512U;
-inline constexpr unsigned kCohortGateWords = kCohortGateAssignments / 32U;
-struct CohortGateEntry {
-    unsigned expert;
-    unsigned mask[kCohortGateWords];
-};
-struct CohortGatePlan {
-    unsigned count;
-    CohortGateEntry entries[kMaxUnionExperts];
-};
-
 // Host statement of the expert union of a routed rows launch. Assignment a = row * top_k + slot participates when its
 // row is valid (row_valid empty or row_valid[row] != 0), its status word is zero (status empty = all routed) and
 // ids[a] < experts. Groups are ordered by ascending expert id; a group lists its assignments in ascending order.

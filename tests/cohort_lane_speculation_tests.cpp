@@ -23,6 +23,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <vector>
@@ -140,10 +141,13 @@ public:
         CohortBackend::draft_chains(jobs);
     }
     bool device_drafts() const override { return native_drafts; }
+    bool proposes_in_round() const override { return native_drafts; }
     void propose_round(std::span<const CohortProposal> lanes) override {
         std::vector<std::uint32_t> lane_ids;
+        auto& rooms = native_rooms.emplace_back();
         for (const auto& lane : lanes) {
             lane_ids.push_back(lane.lane);
+            rooms.push_back(lane.room);
             auto context = ctx_.at(lane.lane);
             context.push_back(lane.pending);
             auto& offered = offers_[lane.lane];
@@ -267,7 +271,7 @@ public:
     std::uint32_t physical_rows = 16, mixed_rows = 0;
     std::uint32_t split_rows = 0U;
     bool native_drafts = false;
-    std::vector<std::vector<std::uint32_t>> native_rounds;
+    std::vector<std::vector<std::uint32_t>> native_rounds, native_rooms;
     std::vector<std::size_t> batch_sizes;
     std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
     bool fail_next_verify = false;
@@ -818,6 +822,48 @@ void test_native_tail() {
     }), "the surviving nonzero slot continues using its native drafter");
 }
 
+void test_native_budget(unsigned width, bool packed) {
+    constexpr unsigned physical_rows = 16U;
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = physical_rows;
+    engine.mixed_rows = physical_rows;
+    engine.split_rows = packed ? physical_rows : width * 8U;
+    auto config = batch_config(8U);
+    config.lane_speculation.max_live = width;
+    config.lane_speculation.single_verify_pass = true;
+    config.lane_speculation.select_by_live = true;
+    if (packed) {
+        config.lane_speculation = {};
+        config.price_mixed_rows = true;
+    }
+    CohortDecoder decoder(engine, config);
+    std::map<std::uint64_t, std::vector<std::uint32_t>> expected;
+    for (unsigned i = 0U; i < width; ++i) {
+        const auto lane_request = request(i + 1U, {3U, i, 1U}, 24U);
+        expected.emplace(lane_request.id, solo(lane_request));
+        decoder.submit(lane_request);
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == width, "physical draft budget lets every lane finish");
+    for (const auto& done : results)
+        check(done.error.empty() && done.ids == expected.at(done.id), "physical draft budget preserves solo IDs");
+    check(!engine.group_rows.empty(), "physical draft budget runs the target");
+    const auto& first = engine.group_rows.front();
+    check(first.size() == width && std::accumulate(first.begin(), first.end(), 0U) <= physical_rows,
+          "first target round fits one physical pass");
+    if (width == physical_rows) {
+        check(first == std::vector<std::uint32_t>(width, 1U) && engine.native_rooms.empty(),
+              "a full target runs its anchors and skips the drafter");
+    } else {
+        check(!engine.native_rooms.empty() && engine.native_rooms.front() == std::vector<std::uint32_t>(width, 1U),
+              "the drafter receives one offer per lane before verification");
+    }
+    if (!packed)
+        check(decoder.round_arms_receipt(width).empty(), "a batched lane probe has no inner round selector");
+}
+
 void test_ragged_tap_batches() {
     const std::array ranges{spec::LaneTapRange{11U, 15U}, spec::LaneTapRange{2U, 2U},
                             spec::LaneTapRange{27U, 36U}, spec::LaneTapRange{101U, 102U}};
@@ -885,6 +931,9 @@ int main() {
     test_joint_round(8U, 64U, true);
     test_ragged_tap_batches();
     test_native_tail();
+    test_native_budget(8U, false);
+    test_native_budget(16U, false);
+    test_native_budget(8U, true);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

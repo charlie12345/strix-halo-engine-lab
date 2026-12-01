@@ -293,6 +293,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), mixed_rounds);
     config.lane_speculation.batch_verify = mixed_rounds;
+    config.lane_speculation.single_verify_pass =
+        envcfg::flag("STRIX_SERVE_MIXED_SINGLE_PASS", opt.weight_options.tier.backend == "hip");
     if (mixed_rounds) {
         config.context_draft = backend.device_drafts();
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

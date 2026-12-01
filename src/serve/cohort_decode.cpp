@@ -369,7 +369,7 @@ struct CohortDecoder::StepScratch {
     std::vector<LaneDemand> demands;
     std::vector<std::uint32_t> device;
     std::vector<double> device_p, acc, device_acc;
-    std::vector<std::uint32_t> rooms;       // each decoding lane's draft room this round
+    std::vector<std::uint32_t> rooms, bounded_rooms;       // each decoding lane's draft room this round
     std::vector<std::uint32_t> round_emitted;  // round arms: one entry per id the round emitted
     std::vector<CohortChainDraft> chain_jobs;
     std::vector<CohortProposal> proposals;  // the round's device proposal (CohortBackend::propose_round)
@@ -854,7 +854,9 @@ void CohortDecoder::observe_cost(std::uint32_t rows, std::uint32_t lanes, double
 void CohortDecoder::step(std::uint64_t external_queued) {
     using Clock = std::chrono::steady_clock;
     const bool receipt_on = cycle_receipt_enabled();
-    const auto stamp = [receipt_on] { return receipt_on ? Clock::now() : Clock::time_point{}; };
+    const auto stamp = [timed = receipt_on || config_.trace_steps] {
+        return timed ? Clock::now() : Clock::time_point{};
+    };
     const auto millis = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
     const auto admission_begin = stamp();
     const auto blocked_before = admission_blocked_;
@@ -1362,18 +1364,22 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool batch_policy = lane_speculation.enabled && lane_speculation.batch_verify &&
         (live_lanes > 1U || (plan.decode_lanes.size() == 1U && backend_.device_drafts() &&
                              !backend_.lane_speculation_ready(plan.decode_lanes.front())));
-    const auto joint_rows = batch_policy
+    auto joint_rows = batch_policy
         ? std::min(backend_.rows_per_round(), backend_.max_round_verify_rows()) : 0U;
+    if (batch_policy && lane_speculation.single_verify_pass)
+        joint_rows = std::min(joint_rows, backend_.max_batch_verify_rows());
     const bool batch_available = !any_ride && !plan.decode_lanes.empty() &&
                                  joint_rows > plan.decode_lanes.size();
     if (batch_policy && !batch_available) speculate = false;
-    // select_by_live: the regime of this live count chooses round or lanes; a step without prompt rows is a sample.
+    // Batched arms compare the same decoding width. Prompt-only slots still
+    // count against admission but do not change the target's row geometry.
+    const auto lane_select_width = batch_policy ? static_cast<std::uint32_t>(plan.decode_lanes.size()) : live_lanes;
     LaneRegime* lane_regime = nullptr;
     std::size_t lane_arm = spec::ArmSelector::kNone;
     std::size_t step_emitted = 0;  // ids emitted by this step's decode (speculator steps and round)
-    if (speculate && lane_speculation.select_by_live && live_lanes >= 2U) {
-        if (lane_regimes_.size() <= live_lanes) lane_regimes_.resize(live_lanes + 1U);
-        auto& slot = lane_regimes_[live_lanes];
+    if (speculate && lane_speculation.select_by_live && lane_select_width >= 2U) {
+        if (lane_regimes_.size() <= lane_select_width) lane_regimes_.resize(lane_select_width + 1U);
+        auto& slot = lane_regimes_[lane_select_width];
         if (!slot) slot = std::make_unique<LaneRegime>(lane_speculation);
         lane_regime = slot.get();
         if (prompt_rows == 0U && !any_ride) lane_arm = lane_regime->selector.begin_pass(0, ~0U);
@@ -1662,8 +1668,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     std::size_t round_kind = 0, round_arm = spec::ArmSelector::kNone;
     RoundRegime* regime = nullptr;
     RoundRegime::MixedCosts* mixed_costs = nullptr;
-    const bool select_arm = config_.round_arms.enabled && n >= std::max(config_.round_arms.min_lanes, 2U);
-    if ((price_mixed || select_arm) && draft_cap != 0U && (device_on || any_context)) {
+    // The batch selector owns these two arms. A nested source selector can
+    // turn its draft probe into a plain round or switch its incumbent midway.
+    const bool select_arm = config_.round_arms.enabled && n >= std::max(config_.round_arms.min_lanes, 2U) &&
+                            !(batch_policy && lane_speculation.select_by_live);
+    const bool observe_plain = price_mixed && batch_available;
+    if ((observe_plain || ((price_mixed || select_arm) && draft_cap != 0U)) && (device_on || any_context)) {
         const auto regime_index = round_regime_index(n);
         if (round_regimes_.size() <= regime_index) round_regimes_.resize(regime_index + 1U);
         auto& slot = round_regimes_[regime_index];
@@ -1705,14 +1715,23 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const std::uint64_t room_pos = backend_.max_positions() - l.position - 1U;
         const bool one_row = (l.request.selection && l.request.selection_reads_logits) ||
                              (batch_speculate && (l.sampler || l.request.selection));
-        const auto output = l.sampler ? CohortOutput::sampled : CohortOutput::greedy;
         const auto window = backend_.max_window(decode_ids[k]);
         const auto window_cap = batch_speculate
             ? std::min(window, backend_.max_batch_verify_rows()) : window;
-        rooms[k] = spec::append_round_proposal(
-            proposals, {decode_ids[k], 0, l.order + 1U, l.position, l.pending, output},
-            {left, room_pos, window_cap, draft_cap, one_row},
-            drafts_on_device && (!l.sampler || l.sampled_drafts));
+        rooms[k] = spec::round_proposal_room({left, room_pos, window_cap, draft_cap, one_row});
+    }
+    const auto verify_budget = uniform ? batch_rows : backend_rows - rider_rows;
+    if (batch_speculate || (price_mixed && drafts_on_device && backend_.proposes_in_round())) {
+        const auto extra = verify_budget > n ? verify_budget - static_cast<std::uint32_t>(n) : 0U;
+        spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, extra, decode_passes_ % n);
+    }
+    if (drafts_on_device) {
+        for (std::size_t k = 0; k < n; ++k) {
+            const Lane& l = *run[k];
+            if (rooms[k] == 0U || (l.sampler && !l.sampled_drafts)) continue;
+            proposals.push_back({decode_ids[k], rooms[k], l.order + 1U, l.position, l.pending,
+                l.sampler ? CohortOutput::sampled : CohortOutput::greedy});
+        }
     }
     auto& chain_jobs = round.chain_jobs;
     chain_jobs.clear();
@@ -1866,7 +1885,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
     }
     RowLimits row_limits;
-    row_limits.rows_per_forward = uniform ? batch_rows : backend_rows - rider_rows;
+    row_limits.rows_per_forward = verify_budget;
     if (config_.verify_first_device_draft && row_limits.rows_per_forward / 2U >= n) {
         for (std::size_t k = 0; k < n; ++k)
             if (round.decode[k].device_rows != 0U && demands[k].max_rows > 1U) demands[k].min_rows = 2U;
@@ -2161,6 +2180,23 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (lane_arm != spec::ArmSelector::kNone) {
         for (std::size_t k = 0; k < n; ++k) step_emitted += round.decode[k].chosen.size();
         end_lane_select(decode_ms + spec_ms);
+    }
+    if (config_.trace_steps && (batch_policy || price_mixed)) {
+        std::fprintf(stderr,
+                     "cohort lane round step=%llu lanes=%zu batch=%u budget=%u draft_jobs=%zu passes=%u rows=%u "
+                     "draft_ms=%.3f verify_ms=%.3f commit_ms=%.3f\n",
+                     static_cast<unsigned long long>(decode_passes_), n, batch_speculate ? 1U : 0U, verify_budget,
+                     proposals.size(), std::max(1U, work.passes),
+                     work.physical_rows != 0U ? work.physical_rows : total_rows,
+                     receipt.draft_ms, receipt.verify_ms, commit_ms);
+        for (std::size_t k = 0; k < n; ++k) {
+            std::fprintf(stderr,
+                         "cohort lane slot=%u generation=%llu room=%u offered=%zu model_prefix=%zu "
+                         "verified=%u accepted=%u\n",
+                         groups[k].lane, static_cast<unsigned long long>(groups[k].generation), rooms[k],
+                         round.decode[k].drafts.size(), round.decode[k].device_rows, groups[k].rows - 1U,
+                         keep[k] > 0U ? keep[k] - 1U : 0U);
+        }
     }
     if (config_.trace_steps) {  // the row plan's calibration: offered / bought rows, expected vs kept ids, priced ms
         std::uint32_t offered = 0, kept = 0;

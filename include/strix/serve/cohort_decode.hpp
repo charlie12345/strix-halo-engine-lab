@@ -651,8 +651,8 @@ struct CohortConfig {
         std::vector<std::uint32_t> max_draft_by_live{};  // empty uses the full verify width at every admitted lane count
         // Choice by live lanes from measured cost (the engine's data, off by default; STRIX_SERVE_LANE_SELECT_BY_LIVE=0/1
         // overrides it). With select_by_live, a step with
-        // 2 <= live() <= max_live does not always speculate: one spec::ArmSelector per live lane count (the regime)
-        // picks "round" (the cohort's one forward for every lane; the incumbent arm) or "lanes" (each greedy lane runs
+        // 2 <= live() <= max_live does not always speculate: one selector per width (live lanes, or decoding lanes
+        // for batch_verify) picks "round" (plain decode) or "lanes" (each greedy lane runs
         // its own speculator step) from each step's measured emitted ids per ms (speculator steps plus the round). A
         // backend whose windows run one lane per forward pays one forward per speculating lane, so lanes win at few live
         // lanes and lose to the round at many; where the crossing lies is measured, not declared. Steps with prompt rows
@@ -662,6 +662,9 @@ struct CohortConfig {
         // Put the lanes' greedy offers in one physical verify when the backend
         // advertises mixed windows. The ordinary arm keeps one row per lane.
         bool batch_verify = false;
+        // Prefer a single physical verify pass at widths that can leave room
+        // for drafts in it. The plain decode still has its ordinary round capacity.
+        bool single_verify_pass = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
@@ -782,7 +785,7 @@ public:
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
     // Lane speculation by live lanes (LaneSpeculation::select_by_live): steps run per arm (0 = "round", 1 = "lanes") over
-    // every regime, and the receipt of the regime of `live` lanes (empty when that regime never chose).
+    // every regime, and the receipt by width (decoding lanes for batch_verify, otherwise live lanes).
     [[nodiscard]] std::uint64_t lane_select_steps(std::size_t arm) const noexcept { return arm < 2 ? lane_select_steps_[arm] : 0U; }
     [[nodiscard]] std::string lane_select_receipt(std::uint32_t live) const;
     // Round arms (CohortConfig::round_arms): rounds run per arm ("drafts", "context", "off"; index order) over every

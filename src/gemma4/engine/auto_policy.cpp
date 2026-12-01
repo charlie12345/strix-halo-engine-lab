@@ -1,5 +1,6 @@
 #include "auto_policy.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/serve/cohort_decode.hpp"
 
 #include "strix/env_flags.hpp"
 #include <algorithm>
@@ -176,11 +177,12 @@ MultiStreamConfig MultiStreamConfig::from_environment() {
     c.max_k = std::uint32_t(k);
     c.max_draft_share = strix::env_number<double>("STRIX_G4_DRAFT_MULTI_COST",c.max_draft_share,0,1);
     c.min_gain = strix::env_number<double>("STRIX_G4_DRAFT_MULTI_GAIN",c.min_gain,1,4);
+    c.max_streams = std::min(c.max_streams, strix::serve::lane_spec_regime_max_live());
     return c;
 }
 strix::serve::Json MultiStreamConfig::json() const {
     return strix::serve::Json(strix::serve::Json::Object{{"enabled",enabled},{"shared_rows",shared_rows},{"max_k",std::uint64_t(max_k)},
-        {"max_draft_share",max_draft_share},{"min_gain",min_gain}});
+        {"max_draft_share",max_draft_share},{"min_gain",min_gain},{"max_streams",std::uint64_t(max_streams)}});
 }
 ConfidenceConfig ConfidenceConfig::from_environment() {
     ConfidenceConfig c;
@@ -325,7 +327,7 @@ BatchPlan MultiStreamPolicy::plan_shared(std::span<const StreamCandidate> stream
 
 BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams) const {
     const auto c = streams.size();
-    if (!config_.enabled || c < 2 || c > 8) return {};
+    if (!config_.enabled || c < 2 || c > std::min<std::size_t>(8, config_.max_streams)) return {};
     const auto& row = rows_[c-1];
     if (row.step[0].n < 3) return {};
     const double plain = row.step[0].bound(false);

@@ -80,6 +80,7 @@ struct MultiStreamConfig {
     double max_draft_share = 0.25; // STRIX_G4_DRAFT_MULTI_COST (0..1): a stream may draft only if its fitted k-window
                                    // draft cost <= share x (plain batch step / live streams): cheap per depth (MTP)
     double min_gain = 1.05;        // STRIX_G4_DRAFT_MULTI_GAIN (1..4): measured batch rate must beat plain by this
+    std::uint32_t max_streams = 8; // widest batch that drafts: the shared lane-speculation regime (<= 8 measured rows)
     [[nodiscard]] static MultiStreamConfig from_environment();
     [[nodiscard]] strix::serve::Json json() const;
 };

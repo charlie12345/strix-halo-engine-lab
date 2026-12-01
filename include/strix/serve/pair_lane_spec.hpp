@@ -29,6 +29,15 @@ enum class PairLaneSpec { legacy, plain, speculate };
     return pair_lane_spec(setting, envcfg::text(setting));
 }
 
+// The lane-speculation regime default (kLaneSpecRegimeMaxLive, cohort_decode.hpp): unset speculates when the engine
+// can draft (legacy otherwise); 0, plain and 1 stay explicit. The cohort decoder keeps rounds wider than the regime plain.
+[[nodiscard]] inline PairLaneSpec pair_lane_spec_default(const char* setting, bool drafts_available) {
+    const char* value = envcfg::text(setting);
+    if (!value || std::string_view(value).empty())
+        return drafts_available ? PairLaneSpec::speculate : PairLaneSpec::legacy;
+    return pair_lane_spec(setting, value);
+}
+
 [[nodiscard]] inline const char* pair_lane_spec_name(PairLaneSpec mode) {
     switch (mode) {
     case PairLaneSpec::legacy: return "legacy";

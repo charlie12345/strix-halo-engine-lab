@@ -1288,16 +1288,8 @@ int main(int argc, char** argv) {
         if (strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) serve_mtp = false;
         bool serve_g2 = true;
         if (const char* g = std::getenv("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
-        const auto lane_spec = sv::pair_lane_spec("STRIX_GLM_SERVE_LANE_SPEC");
-        const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;
-        if (wide_cohort) cohort_route = true;
-        const bool batch_mtp_catchup = lane_spec == sv::PairLaneSpec::speculate ||
-            strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_BATCH_CATCHUP");
         const bool sparse_g2 = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_SPARSE");
         if (mtp_cycles == 0 || mtp_cycles > gs::kMaxMtpCycles) throw std::invalid_argument("--mtp-cycles 1..64");
-        const auto slot_limit = wide_cohort ? sv::kPairLaneSpecSlots : gs::kMaxRows;
-        if (opt.slots == 0 || opt.slots > slot_limit)
-            throw std::invalid_argument("--slots must be 1.." + std::to_string(slot_limit));
         if (opt.capacity == 0 || opt.capacity % 4 != 0) throw std::invalid_argument("--capacity must be a positive multiple of 4");
         if (opt.world != 1 && opt.world != 2) throw std::invalid_argument("--world 1|2");
         if (opt.rank >= opt.world) throw std::invalid_argument("--rank must be < --world");
@@ -1333,6 +1325,18 @@ int main(int argc, char** argv) {
         // the shared default, as on main).
         const auto sampler_options = strix::validate_sampling_startup_environment(eff.sampled_mtp.acceptance());
         const bool mtp_on = eff.mtp_spec.value == "1" && (eff.prefill == "gemv" || eff.prefill == "ref");
+        // Lane speculation follows the shared regime (on while the cohort is at most kLaneSpecRegimeMaxLive wide) when
+        // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit.
+        const char* lane_spec_env = std::getenv("STRIX_GLM_SERVE_LANE_SPEC");
+        const bool lane_spec_explicit = lane_spec_env != nullptr && *lane_spec_env != '\0';
+        const auto lane_spec = sv::pair_lane_spec_default("STRIX_GLM_SERVE_LANE_SPEC", mtp_on && serve_g2);
+        const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;
+        if (wide_cohort) cohort_route = true;
+        const bool batch_mtp_catchup = lane_spec == sv::PairLaneSpec::speculate ||
+            strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_BATCH_CATCHUP");
+        const auto slot_limit = wide_cohort ? sv::kPairLaneSpecSlots : gs::kMaxRows;
+        if (opt.slots == 0 || opt.slots > slot_limit)
+            throw std::invalid_argument("--slots must be 1.." + std::to_string(slot_limit));
         if (!deployment.file.empty() || deployment.check) {
             opt.mtp = mtp_on; opt.spec = mtp_on;
             std::string refusal;
@@ -1525,7 +1529,10 @@ int main(int argc, char** argv) {
         hello.mtp_kmax = eff.kmax;
         const bool g2_on = mtp_on && serve_g2 && eng.verify_multi_supported();
         if (lane_spec == sv::PairLaneSpec::speculate && !g2_on)
-            throw std::invalid_argument("STRIX_GLM_SERVE_LANE_SPEC=1 requires served G2 MTP");
+            throw std::invalid_argument(lane_spec_explicit
+                ? "STRIX_GLM_SERVE_LANE_SPEC=1 requires served G2 MTP"
+                : "lane speculation (default on) requires served G2 MTP with multi-slot verify: "
+                  "set STRIX_GLM_SERVE_LANE_SPEC=0 for this attention path");
         if (mtp_on && serve_g2 && !g2_on)
             std::printf("rank %u: batched self-speculation off (the attention seam verifies one slot per call)\n", opt.rank);
         // Bit 3 identifies the packed MTP result frame. Older peers

@@ -706,6 +706,19 @@ struct CohortConfig {
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
 [[nodiscard]] std::uint32_t lane_speculation_max_live(std::uint32_t configured);
 
+// The lane-speculation regime: one rule for every engine (scheduling only, the ids stay the target's picks). Drafting
+// beside other live lanes wins while at most 4 lanes are live and loses from 8 up (integrated-build receipts 12-01, ids
+// identical on/off: Gemma 4 E4B C1 x2.71, C4 +15 %, C8 -17.8 %; GLM pair C1 +40 %, C4 +14 %, C8 -7.8 %; DS41 pair C1
+// +62 %, C8 -4.5 %). Engine switches default ON where the engine can draft; every wider round stays plain.
+inline constexpr std::uint32_t kLaneSpecRegimeMaxLive = 4;
+// The widest live cohort that drafts: STRIX_SERVE_LANE_SPEC_MAX_LIVE (the A/B switch, 1..4096) or the regime.
+[[nodiscard]] std::uint32_t lane_spec_regime_max_live();
+// An engine's lane-speculation switch with the regime default: unset = drafts_available, otherwise the explicit flag.
+[[nodiscard]] bool lane_spec_switch(const char* setting, bool drafts_available);
+// Caps a per-live draft table (spec::draft_depth_for_lanes: entry n-1 for n live lanes, the last entry covers every
+// wider width, empty = `cap` everywhere): widths 1..max_live keep their depth, every wider width gets 0.
+void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_live, std::uint32_t cap);
+
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE
 // (a number >= 0) replaces the share (the off switch of a policy's share), STRIX_SERVE_STEP_TRACE=1 sets trace_steps.

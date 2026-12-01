@@ -2,6 +2,7 @@
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
+#include "strix/spec/draft/draft_depth.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2038,7 +2039,35 @@ void test_cold_lookup() {
     check(prose.drafted > 0, "cold lookup: copy lanes keep drafting");
 }
 
+// The shared lane-speculation regime: widths 1..max_live keep the engine's per-live depth, every wider width drafts 0;
+// an empty table (the full cap everywhere) is spelled out; the switch default follows drafts_available.
+void test_lane_spec_regime() {
+    using strix::serve::cap_draft_by_live;
+    using strix::spec::draft_depth_for_lanes;
+    check(strix::serve::kLaneSpecRegimeMaxLive == 4U, "regime: measured width 4");
+    check(strix::serve::lane_spec_regime_max_live() == 4U, "regime: default without the A/B switch");
+    std::vector<std::uint32_t> empty;
+    cap_draft_by_live(empty, 4U, 6U);
+    check(empty == std::vector<std::uint32_t>{6U, 6U, 6U, 6U, 0U}, "regime: empty table");
+    std::vector<std::uint32_t> short_table{7U, 2U};
+    cap_draft_by_live(short_table, 4U, 7U);
+    check(short_table == std::vector<std::uint32_t>{7U, 2U, 2U, 2U, 0U}, "regime: last entry extends to the regime");
+    std::vector<std::uint32_t> wide{7U, 5U, 3U, 3U, 2U, 2U, 1U, 1U};
+    cap_draft_by_live(wide, 4U, 7U);
+    for (std::uint32_t live = 1U; live <= 64U; ++live) {
+        const auto want = live <= 4U ? std::vector<std::uint32_t>{7U, 5U, 3U, 3U}[live - 1U] : 0U;
+        check(draft_depth_for_lanes(wide, live, 7U) == want, "regime: depth at live " + std::to_string(live));
+    }
+    std::vector<std::uint32_t> ends_plain{3U, 0U};
+    cap_draft_by_live(ends_plain, 4U, 3U);
+    check(draft_depth_for_lanes(ends_plain, 3U, 3U) == 0U && draft_depth_for_lanes(ends_plain, 9U, 3U) == 0U,
+          "regime: a table that already ends plain stays plain");
+    check(strix::serve::lane_spec_switch("STRIX_TEST_UNSET_LANE_SPEC_SWITCH", true), "regime: default on with drafts");
+    check(!strix::serve::lane_spec_switch("STRIX_TEST_UNSET_LANE_SPEC_SWITCH", false), "regime: off without drafts");
+}
+
 int main() {
+    test_lane_spec_regime();
     test_sampled_resident_lane();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);

@@ -383,6 +383,19 @@ std::uint32_t lane_speculation_max_live(std::uint32_t configured) {
     return envcfg::number<std::uint32_t>("STRIX_SERVE_LANE_SPEC_MAX_LIVE", configured, 1U, 4096U);
 }
 
+std::uint32_t lane_spec_regime_max_live() { return lane_speculation_max_live(kLaneSpecRegimeMaxLive); }
+
+bool lane_spec_switch(const char* setting, bool drafts_available) {
+    return envcfg::flag(setting, drafts_available);
+}
+
+void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_live, std::uint32_t cap) {
+    if (max_live == 0U) throw std::invalid_argument("lane speculation regime: max_live must be at least 1");
+    if (by_live.empty()) by_live.assign(max_live, cap);
+    else by_live.resize(max_live, by_live.back());  // the last entry covered the widths it now spells out
+    by_live.push_back(0U);
+}
+
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
         config_.prompt_group.route_lookahead, 0U, 64U);
@@ -395,13 +408,17 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         throw std::invalid_argument("cohort decoder: page row count must be positive");
     validate_prompt_pieces(config_, backend_.prompt_piece_rule(),
                            config_.prompt_slice_decoding != 0U ? backend_.prompt_call_chunk(config_.prompt_slice) : 0U);
-    // STRIX_SERVE_LANE_SPEC_MAX_LIVE=<n>: lane speculation only while at most n lanes are live (unset keeps the
-    // engine's value). The A/B switch of the measured regime; scheduling only, the ids stay the target's choice.
-    if (const auto live = lane_speculation_max_live(config_.lane_speculation.max_live);
+    // The lane-speculation regime (kLaneSpecRegimeMaxLive): no lane drafts while more lanes are live, for the lone-lane
+    // speculator and for the round's per-live draft table alike. STRIX_SERVE_LANE_SPEC_MAX_LIVE=<n> replaces both the
+    // regime and the engine's max_live (the A/B switch). Scheduling only, the ids stay the target's choice.
+    const auto regime = lane_spec_regime_max_live();
+    if (const auto live = std::min(lane_speculation_max_live(config_.lane_speculation.max_live), regime);
         live != config_.lane_speculation.max_live) {
         config_.lane_speculation.max_live = live;
-        std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n", live);
+        std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (regime / STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n",
+                     live);
     }
+    if (config_.max_draft != 0U) cap_draft_by_live(config_.max_draft_by_live, regime, config_.max_draft);
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
     // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.burst_admission =

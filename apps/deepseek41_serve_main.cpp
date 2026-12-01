@@ -4988,7 +4988,9 @@ int main(int argc, char** argv) try {
         a.dspark.clear();
         a.no_spec = true;
     }
-    a.cohort_lane_spec = a.cohort && !a.dspark.empty() && strix::envcfg::flag("STRIX_DS41_LANE_SPEC", false);
+    // Lane speculation follows the shared regime (serve::lane_spec_switch): on by default on the cohort route with a
+    // drafter, rounds wider than kLaneSpecRegimeMaxLive stay plain; STRIX_DS41_LANE_SPEC=0 is the off switch.
+    a.cohort_lane_spec = a.cohort && !a.dspark.empty() && strix::serve::lane_spec_switch("STRIX_DS41_LANE_SPEC", true);
     if (a.cohort_lane_spec) {
         if (a.dspark_ranks < 1U || a.dspark_ranks > 2U) throw std::invalid_argument("--dspark-ranks is 1 or 2");
         if (a.dspark_window != "controller" &&

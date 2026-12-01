@@ -53,6 +53,8 @@
 #include "strix/cuda_core/norms.hpp"
 #endif
 
+#include "strix/serve/resident_tail.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -82,9 +84,11 @@ using namespace row_ops;
 
 inline void check(gpu::Status status, const char* what) { gpu::check(status, what); }
 
-template <class Transform>
+template <bool ResidentTail = false, class Transform>
 void transform(std::size_t count, Transform operation, gpu::Stream stream, const char* what) {
-    if (count) check(core::pointwise::elements(count, operation, stream), what);
+    if (count == 0U) return;
+    if constexpr (ResidentTail) check(core::pointwise::resident_elements(count, operation, stream), what);
+    else check(core::pointwise::elements(count, operation, stream), what);
 }
 
 inline void rms(const float* input, const std::uint16_t* gain, float* output, unsigned rows, unsigned width, float eps,
@@ -723,7 +727,7 @@ private:
     [[nodiscard]] ResidentProposals select_resident_path(const exec::ResidentDraftVerifyInput* device_input,
         unsigned count, const TokenSampler* sampler, ProposalStorage storage) {
         if (sampler) {
-            device_ops::transform(1U, device_ops::SamplePath{edges_.data(), cand_.data(), count, plan_.top_k, vocab_out_,
+            device_ops::transform<true>(1U, device_ops::SamplePath{path_scores(), cand_.data(), count, plan_.top_k, vocab_out_,
                 sampler->policy().temperature, sampler->coupled(),
                 sampler->coupled() && sampler->policy().temperature < sampler->options().argmax_draft_below,
                 device_input, picks_.data(), storage.tokens.data(), storage.probabilities.data(), storage.batch,
@@ -958,7 +962,7 @@ private:
         for_each_tap_batch(lane_tap_ranges_, context_chunk(), [&](auto slices, unsigned rows) {
             for (const auto& slice : slices) {
                 const auto* taps = lanes[slice.lane].taps.data() + std::size_t{slice.first} * tw;
-                device_ops::transform(std::size_t{slice.rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
+                device_ops::transform<true>(std::size_t{slice.rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
                     taps, wide_.data() + std::size_t{slice.offset} * tw, slice.rows * tw}, stream_, "widen DFlash lane taps");
             }
             project_context_rows(rows, [&](unsigned l, const std::uint16_t* gain) {
@@ -994,7 +998,7 @@ private:
         const auto tw = c_.tap_width();
         for (auto first = append.begin; first < append.end;) {
             const auto rows = std::min(context_chunk(), append.end - first);
-            device_ops::transform(std::size_t{rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
+            device_ops::transform<true>(std::size_t{rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
                 taps.data() + std::size_t{first} * tw, wide_.data(), rows * tw}, stream_, "widen DFlash taps");
             project_context_chunk(first, rows);
             first += rows;
@@ -1074,7 +1078,12 @@ private:
         const std::array down{LayerProjection{LayerLinear::down, c_.hidden, branch_.data()}};
         layer_dense(gate_.data(), c_.intermediate, R, l, down);
         if (c_.conv_taps) conv(l, "mlp_conv.", 1U, branch_.data(), blocks);
-        device_ops::transform(std::size_t{R} * c_.hidden, device_ops::AddRound{x_.data(), branch_.data()}, stream_, "DFlash residual");
+        const auto elements = std::size_t{R} * c_.hidden;
+        const device_ops::AddRound residual{x_.data(), branch_.data()};
+        if (l + 1U == c_.layers)
+            device_ops::transform<true>(elements, residual, stream_, "DFlash final residual");
+        else
+            device_ops::transform(elements, residual, stream_, "DFlash residual");
     }
 
     // Top-k of each proposal row's target logits (canonical order) -> cand_ / unary_.
@@ -1087,13 +1096,13 @@ private:
             device::native::check(cuda::core::dflash_top16::enqueue(k, chunks, stream_), "DFlash radix top-16 chunks");
         else
 #endif
-            transform(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
+            transform<true>(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
-        transform(std::size_t{k} * 64U, MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, 16U, K, mid_values_.data(),
+        transform<true>(std::size_t{k} * 64U, MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, 16U, K, mid_values_.data(),
                   mid_ids_.data()}, stream_, "DFlash top-k merge");
-        transform(std::size_t{k} * 4U, MergeTop{mid_values_.data(), mid_ids_.data(), 64U, 16U, K, top_values_.data(),
+        transform<true>(std::size_t{k} * 4U, MergeTop{mid_values_.data(), mid_ids_.data(), 64U, 16U, K, top_values_.data(),
                   top_ids_.data()}, stream_, "DFlash top-k merge");
-        transform(k, MergeTop{top_values_.data(), top_ids_.data(), 4U, 4U, K, unary_.data(), cand_.data()}, stream_,
+        transform<true>(k, MergeTop{top_values_.data(), top_ids_.data(), 4U, 4U, K, unary_.data(), cand_.data()}, stream_,
                   "DFlash top-k merge");
     }
 
@@ -1146,8 +1155,10 @@ private:
         }
         top_k(k);
         if (!c_.selector_rank) {
-            device_ops::gpu::copy(edges_.data(), unary_.data(), std::size_t{k} * sizeof(float),
-                                  device_ops::gpu::device_to_device, stream_);
+            // With one candidate the unary and edge rows have the same layout.
+            if (!serve::resident_tail_overlap_enabled())
+                device_ops::gpu::copy(edges_.data(), unary_.data(), std::size_t{k} * sizeof(float),
+                                      device_ops::gpu::device_to_device, stream_);
             return;
         }
         const std::array h{Projection{weights_.get("candidate_selector.hidden_projection.weight"), c_.selector_rank,
@@ -1167,9 +1178,9 @@ private:
             weights_.get("candidate_selector.successor_codebook"), token, c_.vocab, K,
             c_.selector_rank, c_.softcap, !c_.softcap_after_correction, edges_.data() + offset * K, failure_.data()};
         if (device_input)
-            device_ops::transform(count, device_ops::AtResidentAnchor{score, device_input}, stream_, "DFlash selector scores");
+            device_ops::transform<true>(count, device_ops::AtResidentAnchor{score, device_input}, stream_, "DFlash selector scores");
         else
-            device_ops::transform(count, score, stream_, "DFlash selector scores");
+            device_ops::transform<true>(count, score, stream_, "DFlash selector scores");
     }
 
     void forward_lane_blocks(std::span<const LaneRequest> lanes, unsigned depth,
@@ -1237,10 +1248,14 @@ private:
                               confidence_.data(), failure_.data(), stream_);
     }
 
+    [[nodiscard]] const float* path_scores() const {
+        return c_.selector_rank == 0U && serve::resident_tail_overlap_enabled() ? unary_.data() : edges_.data();
+    }
+
     void enqueue_greedy_path(unsigned count, unsigned first = 0U) {
         const auto K = plan_.top_k;
         const auto offset = std::size_t{first} * K;
-        device_ops::transform(1U, device_ops::GreedyPath{edges_.data() + offset * K, cand_.data() + offset,
+        device_ops::transform<true>(1U, device_ops::GreedyPath{path_scores() + offset * K, cand_.data() + offset,
             count, K, picks_.data() + first, confidence_.data() + first}, stream_, "DFlash selector path");
     }
 
@@ -1260,7 +1275,7 @@ private:
     }
 
     void project_captured_context(const exec::DraftGraphInput* input) {
-        device_ops::transform(std::size_t{c_.block} * c_.tap_width(),
+        device_ops::transform<true>(std::size_t{c_.block} * c_.tap_width(),
             device_ops::WidenGraphTaps{input, wide_.data(), c_.tap_width(), failure_.data()},
             stream_, "widen captured DFlash taps");
         project_context_chunk(0U, c_.block, input);

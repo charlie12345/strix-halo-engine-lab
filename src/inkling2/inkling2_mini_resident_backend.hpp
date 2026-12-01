@@ -1124,15 +1124,15 @@ public:
         namespace rows = core::row_transforms;
         if (const auto* position = capture_position()) {
             if (bounded) {
-                check(rows::elements(input.size(), rows::StoreBoundedBf16SliceAtRow{
+                check(core::pointwise::resident_elements(input.size(), rows::StoreBoundedBf16SliceAtRow{
                     {input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, output.size()}, stream_));
             } else {
-                check(rows::elements(input.size(), rows::StoreBf16SliceAtRow{
+                check(core::pointwise::resident_elements(input.size(), rows::StoreBf16SliceAtRow{
                     input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, stream_));
             }
             return;
         }
-        check(rows::elements(input.size(), rows::StoreBf16Slice{
+        check(core::pointwise::resident_elements(input.size(), rows::StoreBf16Slice{
             input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width}, stream_));
     }
 
@@ -1140,7 +1140,7 @@ public:
     void store_group_draft_tap(MiniConstRows input, unsigned column, const Groups& groups, ResolveTaps resolve) {
         namespace rows = core::row_transforms;
         if (cohort_lanes_) {
-            check(rows::elements(input.size(), rows::StoreLaneBf16Slice{
+            check(core::pointwise::resident_elements(input.size(), rows::StoreLaneBf16Slice{
                 input.data(), cohort_lanes_->lanes, kMiniLaneDraftTaps, kHiddenWidth,
                 MiniDSparkTapPlan::width, column}, stream_));
             return;

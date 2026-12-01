@@ -390,15 +390,13 @@ if(BUILD_TESTING)
         target_link_libraries(${_cc_mini_verify_target} PRIVATE
             strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core)
         # Serving cohort lanes vs each lane alone: bitwise logits, appended K/V rows, histories + build digests.
-        add_executable(strix-cuda-inkling2-mini-cohort-lanes-test ${_cc_root}/tests/inkling2/mini_cohort_lanes_cuda.cu
-            ${_cc_root}/src/serve/cohort_decode.cpp ${_cc_root}/src/serve/step_planner.cpp)
+        add_executable(strix-cuda-inkling2-mini-cohort-lanes-test ${_cc_root}/tests/inkling2/mini_cohort_lanes_cuda.cu)
         target_link_libraries(strix-cuda-inkling2-mini-cohort-lanes-test PRIVATE
             strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec)
         list(APPEND _cc_mini_verify_target strix-cuda-inkling2-mini-cohort-lanes-test)
         # Grouped prompt prefill (serve::FixedKvCohort::prefill_group) vs each member's solo prefill, bitwise; needs the
         # model checkpoint.
-        add_executable(strix-cuda-inkling2-mini-prompt-group-test ${_cc_root}/tests/inkling2/mini_prompt_group_cuda.cu
-            ${_cc_root}/src/serve/cohort_decode.cpp ${_cc_root}/src/serve/step_planner.cpp)
+        add_executable(strix-cuda-inkling2-mini-prompt-group-test ${_cc_root}/tests/inkling2/mini_prompt_group_cuda.cu)
         target_link_libraries(strix-cuda-inkling2-mini-prompt-group-test PRIVATE
             strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec)
         list(APPEND _cc_mini_verify_target strix-cuda-inkling2-mini-prompt-group-test)

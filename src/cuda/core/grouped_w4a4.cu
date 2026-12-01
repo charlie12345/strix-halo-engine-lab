@@ -1,5 +1,7 @@
 #include "grouped_w4a4.hpp"
 
+#include "core/streaming_weight_load.hpp"
+
 #include "arch/sm120/grouped_w4a4.cuh"
 #include "../arch/native_nvfp4.hpp"
 #include "strix/env_flags.hpp"
@@ -12,6 +14,7 @@ namespace contract = ::strix::moe_core::grouped_w4a4;
 
 namespace mx = ::strix::moe_core::grouped_mxfp8;
 namespace packed = ::strix::weight::microscaled;
+namespace step = ::strix::cuda_core::resident_tail;
 
 [[maybe_unused]] __device__ __forceinline__ unsigned quantize_four(const float* x, float inv) {
     const auto code = [inv](float a) {
@@ -22,7 +25,8 @@ namespace packed = ::strix::weight::microscaled;
 
 // Four warps share a 16-output weight panel and own disjoint groups of eight
 // routed rows. A quad packs one K32 activation group on the fly.
-__global__ void __launch_bounds__(128) mxfp8_projection(::strix::moe_core::grouped_microscaled::Args a) {
+__global__ void __launch_bounds__(128) mxfp8_projection(::strix::moe_core::grouped_microscaled::Args a, bool overlap) {
+    step::enter_if(overlap);
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     if ((a.failure && *a.failure != 0U) || (a.tile_count && blockIdx.z >= *a.tile_count)) return;
     const auto tile = a.tiles[blockIdx.z];
@@ -55,10 +59,10 @@ __global__ void __launch_bounds__(128) mxfp8_projection(::strix::moe_core::group
         const int exp = mx::activation_exponent(amax);
         const float inv = ::strix::weight::scalar_float::pow2f(-exp);
         const unsigned b0 = quantize_four(x, inv), b1 = quantize_four(x + 4, inv);
-        const unsigned a0 = *reinterpret_cast<const unsigned*>(code0 + k + 4U * t);
-        const unsigned a1 = *reinterpret_cast<const unsigned*>(code1 + k + 4U * t);
-        const unsigned a2 = *reinterpret_cast<const unsigned*>(code0 + k + 16U + 4U * t);
-        const unsigned a3 = *reinterpret_cast<const unsigned*>(code1 + k + 16U + 4U * t);
+        const unsigned a0 = ::strix::core::streaming_weight_load(reinterpret_cast<const unsigned*>(code0 + k + 4U * t), overlap);
+        const unsigned a1 = ::strix::core::streaming_weight_load(reinterpret_cast<const unsigned*>(code1 + k + 4U * t), overlap);
+        const unsigned a2 = ::strix::core::streaming_weight_load(reinterpret_cast<const unsigned*>(code0 + k + 16U + 4U * t), overlap);
+        const unsigned a3 = ::strix::core::streaming_weight_load(reinterpret_cast<const unsigned*>(code1 + k + 16U + 4U * t), overlap);
         // With selector {0,0}, the first two lanes of a quad supply the
         // row scales g and g+8. The first lane supplies column g's scale.
         const unsigned sa = (t & 1U) ? scale1[k / mx::kGroup] : scale0[k / mx::kGroup];
@@ -90,16 +94,10 @@ cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t st
         !contract::fits_quantize(args.output, args.width, args.terms))
         return cudaErrorInvalidValue;
     if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
-    if (args.terms == 2U) {
-        if (rule == contract::ScaleRule::mse)
-            sm120::quantize_rows<T, true, 2U><<<(args.rows + 7U) / 8U, 256, 0, stream>>>(args);
-        else
-            sm120::quantize_rows<T, false, 2U><<<(args.rows + 7U) / 8U, 256, 0, stream>>>(args);
-    } else if (rule == contract::ScaleRule::mse)
-        sm120::quantize_rows<T, true><<<(args.rows + 7U) / 8U, 256, 0, stream>>>(args);
-    else
-        sm120::quantize_rows<T><<<(args.rows + 7U) / 8U, 256, 0, stream>>>(args);
-    return cudaGetLastError();
+    const auto kernel = args.terms == 2U
+        ? (rule == contract::ScaleRule::mse ? sm120::quantize_rows<T, true, 2U> : sm120::quantize_rows<T, false, 2U>)
+        : (rule == contract::ScaleRule::mse ? sm120::quantize_rows<T, true> : sm120::quantize_rows<T>);
+    return step::launch_step(kernel, (args.rows + 7U) / 8U, 256, 0, stream, args);
 }
 
 template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages, bool MxFp8 = false, bool Activate = false>
@@ -115,8 +113,8 @@ cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
         const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
         if (attr != cudaSuccess) return attr;
-        sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate><<<grid, Layout::threads, smem, stream>>>(args);
-        return cudaGetLastError();
+        return step::launch_step(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
+                                 grid, Layout::threads, smem, stream, args);
     }
 }
 
@@ -173,8 +171,7 @@ cudaError_t launch_mxfp8(const ::strix::moe_core::grouped_microscaled::Args& a, 
     if (const auto status = arch::native_nvfp4_status(); status != cudaSuccess) return status;
     const unsigned slices = 1U + (a.max_tile_rows - 1U) / mx::kRows;
     if (slices > 65535U) return cudaErrorInvalidConfiguration;
-    mxfp8_projection<<<dim3(a.outputs / mx::kOutputs, slices, a.count), 128, 0, stream>>>(a);
-    return cudaGetLastError();
+    return step::launch_step(mxfp8_projection, dim3(a.outputs / mx::kOutputs, slices, a.count), 128, 0, stream, a);
 }
 
 cudaError_t quantize_mxfp8(const contract::QuantizeArgs<float>& args, cudaStream_t stream) {
@@ -183,8 +180,7 @@ cudaError_t quantize_mxfp8(const contract::QuantizeArgs<float>& args, cudaStream
         return cudaErrorInvalidValue;
     if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
     const dim3 grid((args.width / contract::kMxGroup + 7U) / 8U, args.rows);
-    sm120::quantize_mxfp8<<<grid, 256, 0, stream>>>(args);
-    return cudaGetLastError();
+    return step::launch_step(sm120::quantize_mxfp8, grid, 256, 0, stream, args);
 }
 
 cudaError_t launch_mxfp8_image(const contract::Args& args, cudaStream_t stream) {

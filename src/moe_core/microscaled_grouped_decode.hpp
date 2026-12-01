@@ -81,7 +81,11 @@ inline constexpr unsigned kGroupedCombineThreads = 128U;
 
 template<packed::MatrixFormat Format, unsigned TopK, bool Gate>
 __global__ __launch_bounds__(kThreads)
-void project_grouped_decode(Args args, grouped_decode::Routes routes, std::uint16_t* down_codes) {
+void project_grouped_decode(Args args, grouped_decode::Routes routes, std::uint16_t* down_codes,
+                            [[maybe_unused]] bool overlap) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    cuda_core::resident_tail::enter_if(overlap);
+#endif
     const unsigned index = blockIdx.y;
     if (index >= *routes.tile_count) return;
     const auto tile = grouped_decode::tile(routes, index);
@@ -116,7 +120,10 @@ void project_grouped_decode(Args args, grouped_decode::Routes routes, std::uint1
 #endif
 
 template<unsigned TopK>
-__global__ void finish_grouped_decode(Args args, const std::uint16_t* down_codes) {
+__global__ void finish_grouped_decode(Args args, const std::uint16_t* down_codes, [[maybe_unused]] bool overlap) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    cuda_core::resident_tail::enter_if(overlap);
+#endif
     static_assert(TopK <= kGroupedCombineThreads);
     const unsigned row = blockIdx.y;
     if (args.failure && args.failure[row] != 0U) return;
@@ -168,16 +175,27 @@ inline VerifyUnionError launch_grouped_decode(const Args& args, unsigned rows, c
     const auto gate = dim3(gate_blocks(args.intermediate, geometry.gate_columns), tiles);
     const auto down = dim3(gate_blocks(args.hidden, geometry.down_columns), tiles);
     auto* down_codes = reinterpret_cast<std::uint16_t*>(w.projection_scratch.data());
-    detail::project_grouped_decode<Format, TopK, true><<<gate, detail::kThreads, gate_stage, stream>>>(
-        args, routes, down_codes);
-    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
-    detail::project_grouped_decode<Format, TopK, false><<<down, detail::kThreads, down_stage, stream>>>(
-        args, routes, down_codes);
-    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
     constexpr unsigned threads = detail::kGroupedCombineThreads;
     const auto combine = dim3(1U + (args.hidden - 1U) / threads, rows);
-    detail::finish_grouped_decode<TopK><<<combine, threads, 0, stream>>>(args, down_codes);
+#if defined(__HIPCC__)
+    detail::project_grouped_decode<Format, TopK, true><<<gate, detail::kThreads, gate_stage, stream>>>(
+        args, routes, down_codes, false);
+    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+    detail::project_grouped_decode<Format, TopK, false><<<down, detail::kThreads, down_stage, stream>>>(
+        args, routes, down_codes, false);
+    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+    detail::finish_grouped_decode<TopK><<<combine, threads, 0, stream>>>(args, down_codes, false);
     return verify_union_last_error();
+#else
+    namespace step = cuda_core::resident_tail;
+    if (const auto status = step::launch_step(detail::project_grouped_decode<Format, TopK, true>,
+            gate, detail::kThreads, gate_stage, stream, args, routes, down_codes);
+        status != cudaSuccess) return status;
+    if (const auto status = step::launch_step(detail::project_grouped_decode<Format, TopK, false>,
+            down, detail::kThreads, down_stage, stream, args, routes, down_codes);
+        status != cudaSuccess) return status;
+    return step::launch_step(detail::finish_grouped_decode<TopK>, combine, threads, 0, stream, args, down_codes);
+#endif
 }
 
 }  // namespace strix::moe_core::microscaled_r1

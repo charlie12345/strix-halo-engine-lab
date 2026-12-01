@@ -14,6 +14,7 @@
 #include "attn_lanes.cuh"
 
 #include "common.cuh"
+#include "resident_tail.cuh"
 #include "attn_core/causal_prefill_order.hpp"
 #include "attn_core/masks.hpp"
 #include "attn_core/decode_lane_tile.hpp"
@@ -811,7 +812,8 @@ template <class LY, bool Bidirectional, bool LongestFirst = false, bool RowWindo
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                           const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos0,
-                          std::uint32_t rows, float* out, std::uint32_t tiles) {
+                          std::uint32_t rows, float* out, std::uint32_t tiles, bool overlap) {
+    resident_tail::enter_if(overlap);
     flash_body<LY, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false, LongestFirst, RowWindow>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, pos0, rows, out, tiles, tiles * d.heads, 8, prepared);
 }
@@ -820,7 +822,8 @@ template <bool Fp8>
 __global__ void __launch_bounds__(256, 1)
 flash_kv_view_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                      const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
-                     float* out, std::uint32_t tiles, const unsigned* failure, PreparedKvTail tail) {
+                     float* out, std::uint32_t tiles, const unsigned* failure, PreparedKvTail tail, bool overlap) {
+    resident_tail::enter_if(overlap);
     if (*failure != 0U) return;
     const FlashKvView<Fp8> view{static_cast<const std::uint8_t*>(keys), static_cast<const std::uint8_t*>(values),
                                d.max_positions, prepared.wrapped, tail};
@@ -834,7 +837,8 @@ __global__ void __launch_bounds__(256, 1)
 flash_paged_rows_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                         attn::kv_grouped_rows::Pages pages, std::uint32_t first, std::uint32_t rows,
                         float* out, std::uint32_t tiles, const unsigned* failure,
-                        const std::uint32_t* device_position) {
+                        const std::uint32_t* device_position, bool overlap) {
+    resident_tail::enter_if(overlap);
     if (*failure != 0U) return;
     if (device_position) first = *device_position;
     const FlashPagedRows<F> view{pages, d.max_positions, prepared.wrapped};
@@ -900,7 +904,8 @@ flash_paged_decode_lane_tiles(AttentionDims d, PreparedBf16Flash shape, Prepared
 template <kv::Form F, class Lanes>
 __global__ void __launch_bounds__(256, 1)
 flash_paged_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                         Lanes block, const unsigned* failure) {
+                         Lanes block, const unsigned* failure, bool overlap) {
+    resident_tail::enter_if(overlap);
     if (*failure != 0U) return;
     const auto row = std::size_t{block.first_row} + blockIdx.y;
     const auto offset = row * d.heads * d.head_dim;
@@ -926,7 +931,8 @@ __global__ void __launch_bounds__(256, 1)
 flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                                         const __nv_bfloat16* kc, const __nv_bfloat16* vc,
                                         const std::uint32_t* position, std::uint32_t rows, float* out,
-                                        std::uint32_t tiles) {
+                                        std::uint32_t tiles, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto first = *position;
     constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
     if (first > limit - rows) return;
@@ -941,7 +947,8 @@ template <bool RowWindow>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_block_split_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                                   const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos,
-                                  const std::uint32_t* position, unsigned rows, float* partial, float* out) {
+                                  const std::uint32_t* position, unsigned rows, float* partial, float* out, bool overlap) {
+    resident_tail::enter_if(overlap);
     if (position) pos = *position;
     if (pos > step_position_limit - rows) return;
     const auto plan = attn_core::dense::block_key_split_plan(pos, rows, prepared.window, RowWindow);
@@ -965,7 +972,8 @@ struct BlockSplitMath {
 
 __global__ void merge_prepared_block_split(AttentionDims d, PreparedBf16Flash prepared, std::uint32_t pos,
                                            const std::uint32_t* position, unsigned rows, const float* partial,
-                                           float* out) {
+                                           float* out, bool overlap) {
+    resident_tail::enter_if(overlap);
     if (position) pos = *position;
     if (pos > step_position_limit - rows) return;
     const auto plan = attn_core::dense::block_key_split_plan(pos, rows, prepared.window, prepared.row_window);
@@ -984,7 +992,8 @@ template <class LY, bool LongestFirst = false>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_projected_kernel(AttentionDims d, PreparedBf16Flash prepared, FlashProjection projection,
                                     const float* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos0,
-                                    std::uint32_t rows, float* out, std::uint32_t tiles) {
+                                    std::uint32_t rows, float* out, std::uint32_t tiles, bool overlap) {
+    resident_tail::enter_if(overlap);
     flash_body<LY, true, false, false, ContiguousFlashKeys, true, false, false, false, false, LongestFirst>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, pos0, rows, out, tiles, tiles * d.heads, 8, prepared,
         {}, projection);
@@ -1020,7 +1029,8 @@ template <class LY>
 __global__ __launch_bounds__(256, 1)
 void flash_prepared_step_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                                 const __nv_bfloat16* kc, const __nv_bfloat16* vc,
-                                const std::uint32_t* position, float* out) {
+                                const std::uint32_t* position, float* out, bool overlap) {
+    resident_tail::enter_if(overlap);
     flash_body<LY, true>(d, q, {1U, d.heads, d.head_dim}, nullptr, {}, kc, vc,
                          *position, 1U, out, 1U, d.heads, 8, prepared);
 }
@@ -1057,7 +1067,8 @@ cudaError_t launch_flash_prepared_f16x2_step(const AttentionDims& d, const Prepa
 }
 
 __global__ void merge_f16x2_splits(AttentionDims d, PreparedBf16Flash p, std::uint32_t pos,
-                                    const std::uint32_t* position, const float* partial, float* out) {
+                                    const std::uint32_t* position, const float* partial, float* out, bool overlap) {
+    resident_tail::enter_if(overlap);
     if (position) {
         const auto actual = *position;
         if (actual > pos) return;
@@ -1088,13 +1099,15 @@ template <class LY>
 __global__ __launch_bounds__(256, 1)
 void flash_prepared_step_bias_ahead_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                                            const __nv_bfloat16* kc, const __nv_bfloat16* vc,
-                                           const std::uint32_t* position, float* out) {
+                                           const std::uint32_t* position, float* out, bool overlap) {
+    resident_tail::enter_if(overlap);
     flash_body<LY, true, false, false, ContiguousFlashKeys, false, true>(d, q, {1U, d.heads, d.head_dim}, nullptr, {}, kc, vc,
                                                                  *position, 1U, out, 1U, d.heads, 8, prepared);
 }
 
 template <unsigned Rows, class LY, bool Fp16, bool QueryTwo>
-__global__ __launch_bounds__(256, 1) void flash_prepared_step_rows(attn_core::PreparedStepFlash args) {
+__global__ __launch_bounds__(256, 1) void flash_prepared_step_rows(attn_core::PreparedStepFlash args, bool overlap) {
+    resident_tail::enter_if(overlap);
     const unsigned r = blockIdx.y;
     if (r >= Rows || !exec::step_row_valid(*args.step, r)) return;
     const auto& row = args.step->row[r];
@@ -1128,17 +1141,16 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
             if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
                 e != cudaSuccess) return e;
             const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
-            kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream>>>(
+            return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
                 d, prepared, q, k_cache, v_cache, device_position, rows, out, tiles);
-            return cudaGetLastError();
         }
         const auto kernel = !Bidirectional && use_prepared_flash_bias_ahead(prepared) ? flash_prepared_step_bias_ahead_kernel<LY>
                                                                                    : flash_prepared_step_kernel<LY>;
         if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>()); e != cudaSuccess)
             return e;
         const device::LaunchGeometry geometry = device::decode_geometry::prepared_flash(d.heads, 1, smem_bytes<LY>());
-        kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream>>>(d, prepared, q, k_cache, v_cache, device_position, out);
-        return cudaGetLastError();
+        return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
+            d, prepared, q, k_cache, v_cache, device_position, out);
     }
     const auto tiles = (rows + QB - 1U) / QB;
     auto kernel = flash_prepared_kernel<LY, Bidirectional>;
@@ -1151,9 +1163,8 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
     if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
         e != cudaSuccess) return e;
     const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
-    kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream>>>(
+    return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
         d, prepared, q, k_cache, v_cache, pos0, rows, out, tiles);
-    return cudaGetLastError();
 }
 
 template <bool Bf16Gate>
@@ -1161,7 +1172,8 @@ __global__ void __launch_bounds__(256, 1)
 flash_planned_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                      const __nv_bfloat16* k, const __nv_bfloat16* v,
                      cuda::core::attn::detail::PlanPosition position,
-                     std::uint32_t rows, const float* gate, float* out) {
+                     std::uint32_t rows, const float* gate, float* out, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto first = position.device ? *position.device : position.host;
     if (first > position.last_start) return;
     // K4c plans admit at most 32 query rows, within a single Q tile.
@@ -1177,9 +1189,9 @@ cudaError_t launch_flash_planned(const AttentionDims& dims, const PreparedBf16Fl
     constexpr auto smem = smem_bytes<PadLayoutShape<128>>();
     if (auto status = cudaFuncSetAttribute(flash_planned_kernel<Bf16Gate>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem); status != cudaSuccess) return status;
-    flash_planned_kernel<Bf16Gate><<<dims.heads, 256, smem, stream>>>(dims, prepared, q, k, v,
+    return resident_tail::launch_step(flash_planned_kernel<Bf16Gate>, dims.heads, 256, smem, stream,
+        dims, prepared, q, k, v,
                                                                      position, rows, gate, out);
-    return cudaGetLastError();
 }
 
 __global__ void iota_kernel(std::uint32_t* p, std::uint32_t n, std::uint32_t base, std::uint32_t step) {
@@ -1198,8 +1210,8 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Fla
     if (const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
-    kernel<<<tiles * d.heads, 256U, bytes, stream>>>(d, prepared, q, keys, values, first, rows, out, tiles, failure, tail);
-    return cudaGetLastError();
+    return resident_tail::launch_step(kernel, tiles * d.heads, 256U, bytes, stream,
+        d, prepared, q, keys, values, first, rows, out, tiles, failure, tail);
 }
 
 cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
@@ -1212,8 +1224,8 @@ cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16
         const auto kernel = flash_paged_rows_kernel<F>;
         const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (status != cudaSuccess) return status;
-        kernel<<<tiles * d.heads, 256U, bytes, stream>>>(d, prepared, q, pages, first, rows, out, tiles, failure, device_position);
-        return cudaGetLastError();
+        return resident_tail::launch_step(kernel, tiles * d.heads, 256U, bytes, stream,
+            d, prepared, q, pages, first, rows, out, tiles, failure, device_position);
     }, cudaErrorNotSupported);
 }
 
@@ -1263,8 +1275,8 @@ static cudaError_t launch_paged_lanes(const AttentionDims& d, const PreparedBf16
         const auto kernel = flash_paged_lanes_kernel<F, Lanes>;
         const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (status != cudaSuccess) return status;
-        kernel<<<dim3(d.heads, block.count), 256U, bytes, stream>>>(d, shape, images, block, failure);
-        return cudaGetLastError();
+        return resident_tail::launch_step(kernel, dim3(d.heads, block.count), 256U, bytes, stream,
+            d, shape, images, block, failure);
     }, cudaErrorNotSupported);
 }
 
@@ -1410,12 +1422,11 @@ cudaError_t attention_prefill_prepared_bf16_split_block(
     const dim3 grid(d.heads, capacity);
     const auto kernel = prepared.row_window ? flash_prepared_block_split_kernel<true>
                                             : flash_prepared_block_split_kernel<false>;
-    kernel<<<grid, 256, smem_bytes<PadLayoutShape<128>>(), stream>>>(
-        d, prepared, q, k_cache, v_cache, pos0, device_position, rows, workspace.data(), out);
-    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    merge_prepared_block_split<<<dim3(d.heads, rows), d.head_dim, 0, stream>>>(
+    if (const auto status = resident_tail::launch_step(kernel, grid, 256, smem_bytes<PadLayoutShape<128>>(), stream,
+            d, prepared, q, k_cache, v_cache, pos0, device_position, rows, workspace.data(), out);
+        status != cudaSuccess) return status;
+    return resident_tail::launch_step(merge_prepared_block_split, dim3(d.heads, rows), d.head_dim, 0, stream,
         d, prepared, pos0, device_position, rows, workspace.data(), out);
-    return cudaGetLastError();
 }
 
 namespace {
@@ -1450,8 +1461,8 @@ cudaError_t attention_decode_prepared_f16x2_impl(const AttentionDims& d, const P
     };
     if (!partial) return submit.template operator()<false>(out);
     if (const auto status = submit.template operator()<true>(partial); status != cudaSuccess) return status;
-    merge_f16x2_splits<<<d.heads, 128, 0, stream>>>(d, prepared, pos, device_position, partial, out);
-    return cudaGetLastError();
+    return resident_tail::launch_step(merge_f16x2_splits, d.heads, 128, 0, stream,
+        d, prepared, pos, device_position, partial, out);
 }
 }  // namespace
 
@@ -1605,8 +1616,8 @@ cudaError_t launch_flash_projected(int smem, const AttentionDims& d, const Prepa
                                    cudaStream_t stream, bool longest_first) {
     const auto tiles = (rows + QB - 1U) / QB;
     const auto kernel = longest_first ? flash_prepared_projected_kernel<LY, true> : flash_prepared_projected_kernel<LY>;
-    kernel<<<tiles * d.heads, 256, smem, stream>>>(d, prepared, projection, q, k_cache, v_cache, pos0, rows, out, tiles);
-    return cudaGetLastError();
+    return resident_tail::launch_step(kernel, tiles * d.heads, 256, smem, stream,
+        d, prepared, projection, q, k_cache, v_cache, pos0, rows, out, tiles);
 }
 
 namespace {
@@ -1737,8 +1748,8 @@ cudaError_t prepared_step_flash(const attn_core::PreparedStepFlash& a, cudaStrea
                                      smem_bytes<Layout>()); e != cudaSuccess) return e;
     const auto geometry = device::decode_geometry::prepared_flash128(a.heads, Rows);
     static_assert(smem_bytes<Layout>() == device::decode_geometry::prepared_flash128(1, 1).shared_bytes);
-    kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream>>>(a);
-    return cudaGetLastError();
+    return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
+        a);
 }
 
 template cudaError_t prepared_step_flash<1>(const attn_core::PreparedStepFlash&, cudaStream_t);
@@ -1786,7 +1797,8 @@ flash_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Flash shape, Prepare
 template <class LY>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                                attn::lanes::LaneBlock block) {
+                                attn::lanes::LaneBlock block, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto b = lanes_detail::bind_lane(d, shape, images, block.lane[blockIdx.y],
                                            std::size_t{block.first_row} + blockIdx.y);
     flash_body<LY, true, false, false>(b.dims, b.q, {1U, d.heads, d.head_dim}, nullptr, {}, b.k_cache, b.v_cache,
@@ -1798,7 +1810,8 @@ template <bool RowWindow>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
                              attn::lanes::LaneBlock block, unsigned rows, unsigned tiles,
-                             attn::lanes::DeviceLanePositions positions) {
+                             attn::lanes::DeviceLanePositions positions, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto index = std::size_t{block.first_row} + blockIdx.y;
     auto b = lanes_detail::bind_lane(dims, shape, image, block.lane[blockIdx.y], index * rows);
     b.pos0 = positions.resolve(index, b.pos0);
@@ -1812,7 +1825,8 @@ flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, Prepar
 template <class LY>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_lanes_bias_ahead_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                                           attn::lanes::LaneBlock block) {
+                                           attn::lanes::LaneBlock block, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto b = lanes_detail::bind_lane(d, shape, images, block.lane[blockIdx.y],
                                            std::size_t{block.first_row} + blockIdx.y);
     flash_body<LY, true, false, false, ContiguousFlashKeys, false, true>(b.dims, b.q, {1U, d.heads, d.head_dim}, nullptr, {},
@@ -1841,8 +1855,8 @@ cudaError_t launch_flash_prepared_lanes(const AttentionDims& d, const PreparedBf
                                                         : flash_prepared_lanes_kernel<LY>;
     if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
         e != cudaSuccess) return e;
-    kernel<<<dim3(d.heads, block.count), 256, smem_bytes<LY>(), stream>>>(d, shape, images, block);
-    return cudaGetLastError();
+    return resident_tail::launch_step(kernel, dim3(d.heads, block.count), 256, smem_bytes<LY>(), stream,
+        d, shape, images, block);
 }
 
 // blockIdx.y = lane of a replayed step, resolved on the device; the body and its arguments are those of
@@ -1850,7 +1864,8 @@ cudaError_t launch_flash_prepared_lanes(const AttentionDims& d, const PreparedBf
 template <class LY>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_step_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                                     PreparedBf16StepLanes lanes) {
+                                     PreparedBf16StepLanes lanes, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto b = lanes_detail::bind_lane(d, shape, images, lanes_detail::resolve_step_lane(lanes, blockIdx.y),
                                            blockIdx.y);
     flash_body<LY, true, false, false>(b.dims, b.q, {1U, d.heads, d.head_dim}, nullptr, {}, b.k_cache, b.v_cache,
@@ -1860,7 +1875,8 @@ __global__ void __launch_bounds__(256, 1)
 template <class LY>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_step_lanes_bias_ahead_kernel(AttentionDims d, PreparedBf16Flash shape,
-                                                PreparedBf16LaneImages images, PreparedBf16StepLanes lanes) {
+                                                PreparedBf16LaneImages images, PreparedBf16StepLanes lanes, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto b = lanes_detail::bind_lane(d, shape, images, lanes_detail::resolve_step_lane(lanes, blockIdx.y),
                                            blockIdx.y);
     flash_body<LY, true, false, false, ContiguousFlashKeys, false, true>(b.dims, b.q, {1U, d.heads, d.head_dim}, nullptr, {},
@@ -1882,8 +1898,8 @@ cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const Prepa
                                                         : flash_prepared_step_lanes_kernel<LY>;
     if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
         e != cudaSuccess) return e;
-    kernel<<<dim3(d.heads, lanes.lanes.lanes), 256, smem_bytes<LY>(), stream>>>(d, shape, images, lanes);
-    return cudaGetLastError();
+    return resident_tail::launch_step(kernel, dim3(d.heads, lanes.lanes.lanes), 256, smem_bytes<LY>(), stream,
+        d, shape, images, lanes);
 }
 
 }  // namespace
@@ -1922,9 +1938,8 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
     const auto launches = attn::lanes::launch_count(lanes.size());
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
-        kernel<<<dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream>>>(
-            dims, shape, image, block, rows, tiles, positions);
-        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        if (const auto status = resident_tail::launch_step(kernel, dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream,
+            dims, shape, image, block, rows, tiles, positions); status != cudaSuccess) return status;
     }
     return cudaSuccess;
 }

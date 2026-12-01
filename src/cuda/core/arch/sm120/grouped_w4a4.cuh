@@ -11,6 +11,7 @@
 #include "nvfp4_mma.cuh"
 #include "nvfp4_quant.cuh"
 #include "../../ptx.cuh"
+#include "../../resident_tail.cuh"
 
 namespace strix::cuda::core::grouped_w4a4::sm120 {
 
@@ -26,7 +27,8 @@ static_assert(contract::kTileRows == kRows && contract::kTileOutputs == kOutputs
 // not compile. Terms 2 (two-term rule r2@1, moe_core/nvfp4_act_rule.hpp): the group's residual after term 1 is encoded with the
 // same rule and row scale into code bytes width / 2 + 8 q and scale byte width / 16 + q.
 template <class T, bool Mse = false, unsigned Terms = 1U>
-__global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArgs<T> a) {
+__global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArgs<T> a, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
     if (a.failure && *a.failure != 0U) return;
     const unsigned lane = threadIdx.x & 31U, row = blockIdx.x * 8U + (threadIdx.x >> 5U);
     if (row >= a.rows) return;
@@ -71,7 +73,8 @@ __device__ __forceinline__ std::uint16_t e4m3_pair(float lo, float hi) {
 
 // One warp per contiguous E4M3 block. Store canonical row-major code and
 // scale planes. The gate-up input is shared by every assignment of a token.
-static __global__ void quantize_mxfp8(const contract::QuantizeArgs<float> a) {
+static __global__ void quantize_mxfp8(const contract::QuantizeArgs<float> a, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
     if (a.failure && *a.failure != 0U) return;
     namespace mx = ::strix::core::mxfp8_quant;
     const unsigned lane = threadIdx.x & 31U;
@@ -163,7 +166,8 @@ __device__ __forceinline__ void store_mxfp8_activation(const contract::Args& a, 
 // (one FP32 chain per accumulator: block 0 q1, block 0 q2, block 1 q1, ...); same epilogue.
 template <unsigned Terms = 1U, unsigned Outputs = kOutputs, unsigned Rows = kRows,
           unsigned Stages = stage_count(Terms), bool MxFp8 = false, bool Activate = false>
-__global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Args a) {
+__global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Args a, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
     static_assert(Terms == 1U || Terms == 2U, "one or two terms");
     static_assert(!MxFp8 || Terms == 1U);
     static_assert(!Activate || MxFp8);
@@ -239,11 +243,18 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
         }
         scale_dst[j] = base + stage_offset<Outputs>(sc.activation, sc.row, kScaleOffset);
     }
+    const std::uint64_t weight_policy = overlap ? ptx::cp_async_streaming_policy() : 0U;
     const auto load = [&](unsigned stage, unsigned slot) {
 #pragma unroll
-        for (unsigned j = 0; j < kCodeChunksT; ++j)
-            if (code_issue[j])
-                ::strix::cuda::core::ptx::cp_async16_zfill(code_dst[j] + slot * kStageBytesT, code_src[j] + std::size_t{kCodeBytes} * stage, code_ok[j]);
+        for (unsigned j = 0; j < kCodeChunksT; ++j) {
+            if (!code_issue[j]) continue;
+            const auto dst = code_dst[j] + slot * kStageBytesT;
+            const auto* src = code_src[j] + std::size_t{kCodeBytes} * stage;
+            if (overlap && !code_chunk<Outputs>(thread, j).activation)
+                ptx::cp_async16_streaming(dst, src, weight_policy);
+            else
+                ptx::cp_async16_zfill(dst, src, code_ok[j]);
+        }
 #pragma unroll
         for (unsigned j = 0; j < kScaleChunksT; ++j) {
             if (!scale_issue[j]) continue;

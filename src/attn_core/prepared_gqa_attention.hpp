@@ -124,7 +124,7 @@ inline auto enqueue_validate_prepared_finite(const PreparedGqaAttentionRows& row
                                               unsigned* failure, Stream stream) {
     const auto scan = prepared_finite_scan(rows.count, heads, width, bias_extent);
     if (scan.elements == 0U) return core::pointwise::invalid;
-    return core::pointwise::elements(scan.elements,
+    return core::pointwise::resident_elements(scan.elements,
         detail::FiniteAttentionOperands{rows, heads, kv_heads, width, bias_extent, scan.stride, failure}, stream);
 }
 
@@ -137,7 +137,7 @@ inline core::pointwise::Status enqueue_prepared_step_finite(const PreparedStepFi
         !args.heads || !args.kv_heads || args.kv_heads > args.heads || !args.width ||
         !args.rows.queries || !args.rows.keys || !args.rows.values || !args.rows.output ||
         (args.relative_extent && !args.rows.relative_logits)) return core::pointwise::invalid;
-    return core::pointwise::elements(scan.elements, detail::FiniteStepOperands<Rows>{args.step,
+    return core::pointwise::resident_elements(scan.elements, detail::FiniteStepOperands<Rows>{args.step,
         {args.rows, args.heads, args.kv_heads, args.width, args.relative_extent, scan.stride, args.failure}}, stream);
 }
 #endif

@@ -79,9 +79,10 @@ __device__ __forceinline__ void dot_q8(const unsigned char* wrow, const float* x
 
 template <WeightFormat F, int R, int ORO>
 __device__ __forceinline__ void dot_any(const void* w, std::uint32_t o, const float* x, std::uint32_t in, std::uint32_t rows,
-                                        int lane, float (&acc)[ORO][R]) {
+                                        int lane, float (&acc)[ORO][R], bool stream_weights) {
     if constexpr (F == WeightFormat::bf16) {
-        dot_bf16<R, ORO>(static_cast<const std::uint16_t*>(w) + static_cast<std::size_t>(o) * in, in, x, in, rows, lane, acc);
+        dot_bf16<R, ORO>(static_cast<const std::uint16_t*>(w) + static_cast<std::size_t>(o) * in,
+                        in, x, in, rows, lane, acc, stream_weights);
     } else {
         static_assert(ORO == 1, "only bf16 has multi-row warps");
         float(&a1)[R] = acc[0];
@@ -102,6 +103,7 @@ struct MultiArgs {
     std::uint32_t out[kMaxMulti];
     std::uint32_t row_end[kMaxMulti];  // cumulative rows
     int n;
+    bool stream_weights;
 };
 
 
@@ -178,7 +180,7 @@ template <Bf16Fp32Store Store>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32)
     dense_bf16_fp32_r1_mapped(const std::uint16_t* weights, const float* x, float* ystore, const std::uint32_t* ids,
                               const std::uint32_t* count_ptr, std::uint32_t capacity, std::uint32_t head_rows,
-                              std::uint32_t in, float cap, MappedLaneStrides lanes) {
+                              std::uint32_t in, float cap, MappedLaneStrides lanes, bool overlap) {
     constexpr auto F = WeightFormat::bf16;
     constexpr int R = 1, ORO = 1;
     constexpr bool FUSED = false, RowGrid = false;
@@ -189,14 +191,14 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
     ystore += static_cast<std::size_t>(blockIdx.y) * lanes.y;
     ids += static_cast<std::size_t>(blockIdx.y) * lanes.ids;
     count_ptr += static_cast<std::size_t>(blockIdx.y) * lanes.count;
-    pdl_trigger();
-    pdl_wait();
+    resident_tail::enter_if(overlap);
     const std::uint32_t count = *count_ptr;
     const bool all = count > capacity;
     const std::uint32_t limit = all ? head_rows : count;
     MultiArgs ma{};
     ma.n = 1;
     ma.w[0] = weights;
+    ma.stream_weights = overlap;
     ma.y[0] = ystore;
     ma.out[0] = limit;
     for (auto& end : ma.row_end) end = limit;
@@ -218,8 +220,9 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 }
 
 template <WeightFormat F, int R, bool FUSED, int ORO, bool RowGrid = false>
-cudaError_t launch(const MultiArgs& ma, const void* w1, const float* x, const float* resid, std::uint32_t in, std::uint32_t rows,
+cudaError_t launch(MultiArgs ma, const void* w1, const float* x, const float* resid, std::uint32_t in, std::uint32_t rows,
                    cudaStream_t s) {
+    ma.stream_weights = F == WeightFormat::bf16 && serve::resident_tail_overlap_enabled();
     const std::uint32_t total = ma.row_end[kMaxMulti - 1];
     const device::LaunchGeometry geometry = device::decode_geometry::dense_fma(total, RowGrid ? (rows - 1) / R + 1 : 1U);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
@@ -337,6 +340,7 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
     if (!weights || !input || !output || out == 0 || in == 0 || in % 8U != 0)
         return cudaErrorInvalidValue;
     MultiArgs args{};
+    args.stream_weights = serve::resident_tail_overlap_enabled();
     args.n = 1;
     args.w[0] = weights;
     args.y[0] = output;
@@ -366,6 +370,7 @@ cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const flo
         rows == 0U || rows > 65535U * tile || !(cap > 0.0F) || !std::isfinite(cap))
         return cudaErrorInvalidValue;
     MultiArgs args{};
+    args.stream_weights = serve::resident_tail_overlap_enabled();
     args.n = 1;
     args.w[0] = weights;
     args.y[0] = output;
@@ -403,14 +408,14 @@ cudaError_t dense_bf16_fp32_r1_mapped_epilogue(const std::uint16_t* weights, con
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
     switch (store) {
     case Bf16Fp32Store::round:
-        dense_bf16_fp32_r1_mapped<Bf16Fp32Store::round><<<grid, block, 0, stream>>>(weights, input, output, ids, count,
-                                                                                    capacity, rows, in, 0.0F, lanes);
-        return cudaGetLastError();
+        return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::round>,
+            grid, block, 0, stream, weights, input, output, ids, count,
+            capacity, rows, in, 0.0F, lanes);
     case Bf16Fp32Store::softcap:
         if (!(cap > 0.0F) || !std::isfinite(cap)) return cudaErrorInvalidValue;
-        dense_bf16_fp32_r1_mapped<Bf16Fp32Store::softcap><<<grid, block, 0, stream>>>(weights, input, output, ids, count,
-                                                                                      capacity, rows, in, cap, lanes);
-        return cudaGetLastError();
+        return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::softcap>,
+            grid, block, 0, stream, weights, input, output, ids, count,
+            capacity, rows, in, cap, lanes);
     }
     return cudaErrorInvalidValue;
 }
@@ -486,6 +491,7 @@ cudaError_t dense_bf16_fp32_step(const float* input, unsigned in,
     std::span<const core::Bf16RowProjection> projections, const exec::StepBlock* descriptor,
     unsigned width, dim3 grid, cudaStream_t stream) {
     MultiArgs args{};
+    args.stream_weights = serve::resident_tail_overlap_enabled();
     unsigned total = 0;
     for (std::size_t i = 0; i < projections.size(); ++i) {
         const auto& p = projections[i];

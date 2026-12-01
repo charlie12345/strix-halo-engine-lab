@@ -18,6 +18,7 @@
 #include <string>
 
 #include "common.cuh"
+#include "resident_tail.cuh"
 #include "attn_core/masks.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
 #include "core/byte_range.hpp"
@@ -93,7 +94,8 @@ __global__ void kv_store_kernel(AttentionDims d, const float* k, const float* v,
 }
 
 __global__ void kv_store_prepared_kernel(AttentionDims d, const float* k, const float* v, __nv_bfloat16* kc,
-                                         __nv_bfloat16* vc, std::uint32_t pos0, std::uint32_t rows, bool wrapped) {
+                                         __nv_bfloat16* vc, std::uint32_t pos0, std::uint32_t rows, bool wrapped, bool overlap) {
+    resident_tail::enter_if(overlap);
     const std::uint32_t head = blockIdx.x;
     for (std::uint32_t row = blockIdx.y; row < rows; row += gridDim.y) {
         store_kv_head<true>(d, k, v, kc, vc, row, head, pos0 + row, {}, wrapped);
@@ -102,14 +104,16 @@ __global__ void kv_store_prepared_kernel(AttentionDims d, const float* k, const 
 
 __global__ void kv_store_prepared_step_kernel(AttentionDims d, const float* k, const float* v,
                                               __nv_bfloat16* kc, __nv_bfloat16* vc,
-                                              const std::uint32_t* position, bool wrapped) {
+                                              const std::uint32_t* position, bool wrapped, bool overlap) {
+    resident_tail::enter_if(overlap);
     store_kv_head<true>(d, k, v, kc, vc, 0U, blockIdx.x, *position, {}, wrapped);
 }
 
 __global__ void kv_store_prepared_block_kernel(AttentionDims d, const float* k, const float* v,
                                                __nv_bfloat16* kc, __nv_bfloat16* vc,
                                                const std::uint32_t* position, std::uint32_t rows,
-                                               bool wrapped, std::uint32_t window, bool row_window, unsigned* failure) {
+                                               bool wrapped, std::uint32_t window, bool row_window, unsigned* failure, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto first = *position;
     constexpr std::uint32_t limit = UINT32_MAX - 65535U;
     if (first > limit - rows) {
@@ -126,7 +130,8 @@ __global__ void kv_store_prepared_block_kernel(AttentionDims d, const float* k, 
 }
 
 template <unsigned Rows, class Operand>
-__global__ void kv_store_prepared_step_rows(const attn_core::PreparedStepKv args) {
+__global__ void kv_store_prepared_step_rows(const attn_core::PreparedStepKv args, bool overlap) {
+    resident_tail::enter_if(overlap);
     const unsigned row = blockIdx.y;
     if (row >= Rows || !exec::step_row_valid(*args.step, row)) return;
     const auto& step = args.step->row[row];
@@ -784,7 +789,8 @@ bool prepared_store_admits(const AttentionDims& d, const float* k, const float* 
 // blockIdx = (kv head, lane of the block): the one-row store of kv_store_prepared_kernel for that lane.
 // A store is a rounding copy, so the batched form writes the same bytes as the per-lane launches.
 __global__ void kv_store_prepared_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                                               attn::lanes::LaneBlock block) {
+                                               attn::lanes::LaneBlock block, bool overlap) {
+    resident_tail::enter_if(overlap);
     const auto lane = lanes_detail::bind_lane(d, shape, images, block.lane[blockIdx.y],
                                               std::size_t{block.first_row} + blockIdx.y);
     store_kv_head<true>(lane.dims, lane.k, lane.v, lane.k_cache, lane.v_cache, 0U, blockIdx.x, lane.pos0, {},
@@ -794,7 +800,8 @@ __global__ void kv_store_prepared_lanes_kernel(AttentionDims d, PreparedBf16Flas
 // blockIdx = (kv head, lane of a replayed step): the store of kv_store_prepared_lanes_kernel for a valid lane,
 // resolved on the device. A padded lane writes nothing.
 __global__ void kv_store_prepared_step_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                                                    PreparedBf16StepLanes lanes) {
+                                                    PreparedBf16StepLanes lanes, bool overlap) {
+    resident_tail::enter_if(overlap);
     if (!state::lane_writes(lanes.lanes, blockIdx.y)) return;
     const auto lane = lanes_detail::bind_lane(d, shape, images, lanes_detail::resolve_step_lane(lanes, blockIdx.y),
                                               blockIdx.y);
@@ -848,18 +855,15 @@ static cudaError_t kv_store_prepared_bf16_impl(const AttentionDims& d, const flo
     }
     const device::LaunchGeometry geometry = device::decode_geometry::prepared_kv(d.kv_heads, rows, d.head_dim);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
-    if (device_position) {
-        if (rows == 1U)
-            kv_store_prepared_step_kernel<<<grid, block, 0, stream>>>(d, k, v, k_cache, v_cache,
-                                                                    device_position, wrapped);
-        else
-            kv_store_prepared_block_kernel<<<grid, block, 0, stream>>>(d, k, v, k_cache, v_cache,
-                device_position, rows, wrapped, retained_window, row_window, failure);
-    } else {
-        kv_store_prepared_kernel<<<grid, block, 0, stream>>>(
-            d, k, v, k_cache, v_cache, pos0, rows, wrapped);
-    }
-    return cudaGetLastError();
+    if (!device_position)
+        return resident_tail::launch_step(kv_store_prepared_kernel, grid, block, 0, stream,
+                                          d, k, v, k_cache, v_cache, pos0, rows, wrapped);
+    if (rows == 1U)
+        return resident_tail::launch_step(kv_store_prepared_step_kernel, grid, block, 0, stream,
+                                          d, k, v, k_cache, v_cache, device_position, wrapped);
+    return resident_tail::launch_step(kv_store_prepared_block_kernel, grid, block, 0, stream,
+                                      d, k, v, k_cache, v_cache, device_position, rows, wrapped,
+                                      retained_window, row_window, failure);
 }
 
 cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const float* v,
@@ -877,11 +881,9 @@ cudaError_t prepared_step_kv(const attn_core::PreparedStepKv& a, cudaStream_t st
         a.width > 256U || !attn_core::valid_prepared_cache(a.cache, a.kv_heads, a.width)) return cudaErrorInvalidValue;
     const device::LaunchGeometry geometry = device::decode_geometry::prepared_kv(a.kv_heads, Rows, a.width);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
-    if (a.cache.operands != attn_core::PreparedOperands::bf16)
-        kv_store_prepared_step_rows<Rows, __half><<<grid, block, 0, stream>>>(a);
-    else
-        kv_store_prepared_step_rows<Rows, __nv_bfloat16><<<grid, block, 0, stream>>>(a);
-    return cudaGetLastError();
+    const auto kernel = a.cache.operands != attn_core::PreparedOperands::bf16
+        ? kv_store_prepared_step_rows<Rows, __half> : kv_store_prepared_step_rows<Rows, __nv_bfloat16>;
+    return resident_tail::launch_step(kernel, grid, block, 0, stream, a);
 }
 
 template cudaError_t prepared_step_kv<1>(const attn_core::PreparedStepKv&, cudaStream_t);
@@ -1173,8 +1175,8 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
     const auto launches = attn::lanes::launch_count(lanes.size());
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
-        kv_store_prepared_lanes_kernel<<<dim3(d.kv_heads, block.count), threads, 0, stream>>>(d, shape, images, block);
-        auto status = cudaGetLastError();
+        auto status = resident_tail::launch_step(kv_store_prepared_lanes_kernel, dim3(d.kv_heads, block.count), threads, 0, stream,
+            d, shape, images, block);
         if (status == cudaSuccess)
             status = lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe);
         if (status != cudaSuccess) return status;
@@ -1215,9 +1217,8 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
                                                       FlashPipe pipe, unsigned* failure) {
     if (!can_launch_prepared_bf16_step_lanes(d, shape, images, lanes, pipe)) return cudaErrorInvalidValue;
     const auto threads = d.head_dim < 256U ? d.head_dim : 256U;
-    kv_store_prepared_step_lanes_kernel<<<dim3(d.kv_heads, lanes.lanes.lanes), threads, 0, stream>>>(
+    auto status = resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, dim3(d.kv_heads, lanes.lanes.lanes), threads, 0, stream,
         d, shape, images, lanes);
-    auto status = cudaGetLastError();
     if (status == cudaSuccess)
         status = lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe);
     if (status != cudaSuccess || !failure) return status;

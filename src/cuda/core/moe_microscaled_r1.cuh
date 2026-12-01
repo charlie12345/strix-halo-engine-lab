@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/gemv_rows.hpp"
+#include "core/streaming_weight_load.hpp"
 #include "moe_core/microscaled_r1_cuda_plan.hpp"
 #include "strix/weight/formats/microscaled.hpp"
 
@@ -141,7 +142,7 @@ template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsign
 __device__ __forceinline__ void dot_masked_inputs(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                                   unsigned live, const Input* const (&inputs)[Inputs], unsigned mask,
                                                   unsigned width, unsigned lane, float (*out)[Outputs],
-                                                  bool shared_weights = false, bool allow_aligned = true) {
+                                                  bool shared_weights = false, bool allow_aligned = true, bool stream_weights = false) {
     using Operand = packed::PackedOperand<Format>;
     using Run = CudaRun<Operand::kNvfp4 ? 1U : 2U, Operand::kBlockColumns>;
     constexpr unsigned values_per_byte = Operand::kNvfp4 ? 2U : 1U;
@@ -169,7 +170,9 @@ __device__ __forceinline__ void dot_masked_inputs(const packed::PackedMatrix& ma
         for (unsigned i = 0; i < Outputs; ++i) {
             const auto* code = reinterpret_cast<const unsigned*>(rows[i].codes + base / values_per_byte) + lane;
             const auto* scale = rows[i].scale_code + base / Operand::kBlockColumns + (lane & (Run::kScales - 1U));
-            codes[i] = shared_weights ? *code : __ldg(code);
+            if (shared_weights) codes[i] = *code;
+            else if (stream_weights) codes[i] = core::streaming_weight_load(code, true);
+            else codes[i] = __ldg(code);
             scales[i] = shared_weights ? *scale : __ldg(scale);
         }
     };
@@ -294,10 +297,11 @@ __device__ __forceinline__ void dot_step_rows(const packed::PackedMatrix& matrix
 template <packed::MatrixFormat Format, unsigned Columns, unsigned Outputs, class Input>
 __device__ __forceinline__ void dot_rows(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                          unsigned live, const Input* input, unsigned width, unsigned lane,
-                                         float (&out)[Outputs]) {
+                                         float (&out)[Outputs], bool stream_weights = false) {
     const Input* const inputs[1] = {input};
     float one[1][Outputs];
-    dot_inputs<Format, Columns>(matrix, col, stride, live, inputs, 1U, width, lane, one);
+    dot_masked_inputs<Format, Columns>(matrix, col, stride, live, inputs, 1U, width, lane, one,
+                                       false, true, stream_weights);
 #pragma unroll
     for (unsigned i = 0; i < Outputs; ++i) out[i] = one[0][i];
 }

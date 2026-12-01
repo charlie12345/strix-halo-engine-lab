@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda/core/dense/row_dot.cuh"
+#include "cuda/core/resident_tail.cuh"
 #include "moe_core/route_wave_kernel.hpp"
 #include "strix/device/decode_geometry.hpp"
 
@@ -28,16 +29,15 @@ namespace detail {
 // or requirement that the grid fit concurrently on the device.
 template <class Policy, class Math, class Traits>
 __global__ void bf16_route_topk(Bf16RouteProjection projection, const float* bias,
-                                unsigned* ids, float* weights, unsigned* failure) {
+                                unsigned* ids, float* weights, unsigned* failure, bool overlap) {
     constexpr unsigned warps = device::decode_geometry::dense_warps;
     constexpr unsigned experts = Policy::value.experts;
     const unsigned expert = blockIdx.x * warps + threadIdx.x / 32U;
     const unsigned lane = threadIdx.x % 32U;
 
-    if (expert < experts)
+    if (overlap && expert < experts)
         row_dot::prefetch_row<WeightFormat::bf16>(projection.weight, expert, projection.hidden, static_cast<int>(lane));
-    (void)pdl_wait();
-    pdl_trigger();
+    resident_tail::enter_if(overlap);
 
     if (expert < experts) {
         float acc[1][1]{{0.0F}};
@@ -74,9 +74,8 @@ cudaError_t enqueue_route_topk(const Bf16RouteProjection& projection, const floa
                                unsigned* ids, float* weights, unsigned* failure, cudaStream_t stream) {
     static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
     constexpr auto shape = route_topk_launch<Policy>();
-    detail::bf16_route_topk<Policy, Math, Traits><<<shape.template grid<dim3>(), shape.template block<dim3>(), 0, stream>>>(
-        projection, bias, ids, weights, failure);
-    return cudaGetLastError();
+    return resident_tail::launch_step(detail::bf16_route_topk<Policy, Math, Traits>,
+        shape.template grid<dim3>(), shape.template block<dim3>(), 0, stream, projection, bias, ids, weights, failure);
 }
 
 }  // namespace strix::cuda_core

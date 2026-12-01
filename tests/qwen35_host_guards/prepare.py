@@ -28,7 +28,10 @@ def body(path, marker):
     body("src/cuda/core/dense/dense.cu", marker)
     for marker in ("cudaError_t dense_rows(", "cudaError_t dense_rows_multi(")
 ))
-(out / "mma_support.inc").write_text(extract("src/cuda/core/dense/dense_mma.cu", "static bool dense_mma_supported_up_to(", "cudaError_t dense_mma_launch("))
+# The support predicates only: the SP4 MMA1 row launch between them is a device launch the host guard does not model.
+(out / "mma_support.inc").write_text(
+    body("src/cuda/core/dense/dense_mma.cu", "static bool dense_mma_supported_up_to(") + "\n" +
+    extract("src/cuda/core/dense/dense_mma.cu", "bool dense_mma_supported(const MmaCall& c)", "cudaError_t dense_mma_launch("))
 text = (root / "src/cuda/core/dense/nvfp4.cu").read_text()
 parts = []
 for begin, end in [("using WorkspaceKey", "template <"), ("cudaError_t ensure_ws(", "__global__ void amax_kernel_bf16"), ("cudaError_t nvfp4_reserve_workspace(", "namespace {")]:
@@ -142,6 +145,10 @@ for view in ("Linear", "Tree", "FedRows"):
 (out / "window.inc").write_text(r'''
     StepUpload step_storage{};
     StepUpload* d_step = &step_storage;
+    // forward() refuses a tree window when the KV reader cannot read indexed leaf keys
+    // (cuda_core::attention_decode_kv_supports_tree). The mock e4m3 reader has no indexed capacity, so a tree window
+    // under decode_attn8 is refused before any launch, as is one under the packed four-bit reader.
+    [[nodiscard]] bool supports_tree_kv() const { return !q4_on() && !decode8_on(); }
 
     void upload_step(StepUpload* dst, const StepUpload& in, std::size_t bytes = sizeof(exec::StepBlock)) {
         check(!capturing, "step upload must run outside graph capture");

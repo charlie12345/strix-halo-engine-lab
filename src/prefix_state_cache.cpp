@@ -483,7 +483,8 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
     decltype(entries_) pending_directory;
     std::map<std::string, NamedView> pending_view;
     pending_lru.push_back(value->digest);
-    pending_directory.emplace(value->digest, Entry{retained, pending_lru.begin(), serial, 0, {}, !value->keep.empty()});
+    pending_directory.emplace(value->digest, Entry{retained, pending_lru.begin(), serial, 0, {},
+                                                         /*intermediate_mark=*/false, !value->keep.empty()});
     if (value->encoded) pending_view.emplace(value->name, NamedView{*value->encoded, serial});
     const auto credited = credit && credit->ledger_ == ledger_ ? std::min(needed, credit->bytes_) : 0;
     const auto incremental = needed - credited;

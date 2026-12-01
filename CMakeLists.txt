@@ -2690,6 +2690,7 @@ if(BUILD_TESTING)
     add_executable(strix-session-mark-plan-tests tests/session_mark_plan_tests.cpp)
     target_include_directories(strix-session-mark-plan-tests PRIVATE include)
     strix_target_warnings(strix-session-mark-plan-tests)
+    target_compile_features(strix-session-mark-plan-tests PRIVATE cxx_std_20)
     add_test(NAME strix-session-mark-plan-tests COMMAND strix-session-mark-plan-tests)
     set_tests_properties(strix-session-mark-plan-tests PROPERTIES LABELS "cpu" TIMEOUT 300)
     # Pending verify windows: a kept prefix commits by publication (no checkpoint, no replay), equal to serial append.
@@ -3388,6 +3389,7 @@ if(BUILD_TESTING)
     target_include_directories(strix-moe-prefill-profile-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     strix_target_warnings(strix-moe-prefill-profile-tests)
+    target_compile_features(strix-moe-prefill-profile-tests PRIVATE cxx_std_20)
     add_test(NAME strix-moe-prefill-profile-tests COMMAND strix-moe-prefill-profile-tests)
     set_tests_properties(strix-moe-prefill-profile-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 30)
 

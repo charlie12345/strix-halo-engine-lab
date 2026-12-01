@@ -180,6 +180,15 @@ NATIVE_HEADERS = {
     "src/xport/tp_join_bf16_hip.hpp",
     "src/xport/tp_join_exec_hip.hpp",
     "src/xport/tp_join_map_hip.hpp",
+    # Native launch headers added by the integ/next-20 folds (HIP/CUDA bodies and launches).
+    "src/attn_core/index_score_decode_hip.hpp",
+    "src/attn_core/prepared_bf16_cohort.hpp",
+    "src/attn_core/prepared_bf16_long_context.hpp",
+    "src/core/hip_tile_resources.hpp",
+    "src/core/resident_q8_rows.hpp",  # Per-backend resident Q8 row launches; its CUDA branch binds the SP4 MMA1 rows.
+    "src/core/wmma_tiled_panel_hip.hpp",
+    "src/moe_core/slot_owner_join.hpp",  # HIP slot owner join of the split-weight pair pass.
+    "src/xport/tp_rows_join_hip.hpp",
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""

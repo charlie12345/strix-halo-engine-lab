@@ -218,7 +218,7 @@ void test_draft_graph_metadata() {
 
         std::array<float, steps * candidates * candidates> scores{}, eager_scores{};
         const EdgeScores edge{unary.data(), ids.data(), hidden.data(), codebook.data(), codebook.data(), 0U,
-                              static_cast<unsigned>(codebook.size()), candidates, 1U, 30.0F, false, scores.data()};
+                              static_cast<unsigned>(codebook.size()), candidates, 1U, 30.0F, false, scores.data(), &failure};
         run(scores.size(), AtResidentAnchor{edge, &input});
         auto eager_edge = edge;
         eager_edge.anchor = input.anchor;

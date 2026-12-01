@@ -483,7 +483,7 @@ class LiveLoopback(unittest.TestCase):
                 self.assertGreater(three["client"]["end_to_end_tok_s"], 0.0)
                 self.assertGreaterEqual(three["client"]["ttft_p95_s"], three["client"]["ttft_p50_s"])
                 self.assertTrue(any("2 active + 1 queued" in note for note in result["notes"]))
-                self.assertIn("| 3 | 6 | 2+1 | 250.0 |", stdout.getvalue())
+                self.assertIn("| 3 | 6 | 2+1 | 2 | 0 × 3 | 250.0 |", stdout.getvalue())  # peak lanes, arrival offsets
                 # The same load again, compared with the first run: identical ids, same aggregate.
                 compared = io.StringIO()
                 with contextlib.redirect_stdout(compared):

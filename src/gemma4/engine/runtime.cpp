@@ -230,7 +230,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--bind") o.bind = value();
         else if (arg == "--port") o.port = std::uint16_t(number(65535));
         else if (arg == "--threads") o.threads = std::uint32_t(number(16));
-        else if (arg == "--streams" || arg == "--slots") o.streams = std::uint32_t(number(8)); // --slots: the name every server takes
+        else if (arg == "--streams" || arg == "--slots") o.streams = std::uint32_t(number(coordinator_slots())); // --slots: the name every server takes
         else if (arg == "--context") {
             // The shared serving name for the context capacity: positions of KV one request may hold (the native limit when absent).
             o.deployment_context = std::uint32_t(number(UINT32_MAX));
@@ -569,7 +569,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
         if (streams_given) prepared.deployment_slots = options.streams;
         else if (options.backend == "cuda" && !strix::envcfg::lookup_unrecorded("STRIX_G4_SERVE_SLOTS"))
             prepared.deployment_slots = 1;  // explicit opt-in for unmeasured packed widths
-        if (options.backend == "cuda") options.streams = static_cast<std::uint32_t>(serve_slots(prepared.deployment_slots));
+        if (options.backend == "cuda") options.streams = static_cast<std::uint32_t>(serve_slots(prepared.deployment_slots, true));
         if (options.help) {
             report << "strix-gemma4-serve MODEL --rope-tables TABLE_DIR --tokenizer tokenizer.json [--backend host|device|intel|cuda] [--bind 127.0.0.1 --port 8080] [--dflash on|off|auto] [--draft-mtp DIR | --draft DRAFT.gguf --draft-rope TABLE.g4dr | --draft-eagle FILE] [--threads 1..16]\n"
                 "drafters: --draft-mtp DIR (Gemma-4-E4B-it MTP assistant: a drafter-mtp/ package or a model dir containing one; recommended),\n"
@@ -579,6 +579,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
                 "profiles: --profile exact|fast|turbo|quality (default: exact; explicit options and env win); the MTP drafter is found at\n"
                 "  <model dir>/drafter-mtp unless --draft-mtp DIR is given; --draft off or STRIX_G4_DRAFT=0 disables it\n"
                 "common: --slots N (alias of --streams, 1..8), --context N (context capacity in positions, default the native limit)\n"
+                "  STRIX_G4_LANE_SPEC=1 admits up to 64 MTP serving slots through bounded passes\n"
                 "deployment: --deploy FILE|auto [--deploy-check] [--deploy-node INDEX for replica inventory]\n"
                 "  a spec pinning topology pipeline|disaggregated runs the two-node prompt pipeline: --rank 0|1 --peer HOST\n"
                 "  [--transport usb4auto|usb4gpu|tcp]; rank 1 serves (one slot), rank 0 runs the prompt stage\n";

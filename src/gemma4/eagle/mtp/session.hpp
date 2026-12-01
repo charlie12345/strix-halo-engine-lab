@@ -58,6 +58,8 @@ public:
     // Cost grows per depth from a small base (~0.56 ms/depth on E4B): eligible for multi-stream auto,
     // still admitted only on its measured draft cost and the measured batch step.
     [[nodiscard]] bool multi_stream_candidate() const STRIX_G4_MTP_MULTI { return true; }
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override;
+    engine::DraftSession::RoundProposal finish_proposal() override;
 #if defined(STRIX_G4_DRAFT_CONFIDENCE_API)
     // Drafter-confidence-gated window (engine::ConfidenceConfig): draft config.first depths, extend by config.step
     // (Drafter::extend, no recomputation on device) while the cumulative top-1 probability >= tau and depth < kmax;

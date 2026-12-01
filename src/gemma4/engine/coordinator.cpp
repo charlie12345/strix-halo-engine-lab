@@ -1,4 +1,5 @@
 #include "coordinator.hpp"
+#include "strix/serve/cohort_decode.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/model_content_hash.hpp"
@@ -153,10 +154,13 @@ Json effective_config(const Backend& backend, const Request& request, bool draft
     switches.set("STRIX_G4_DRAFT_MULTI",multi.enabled);
     if (!switches.find("STRIX_G4_TOKENIZER_HEAP")) switches.set("STRIX_G4_TOKENIZER_HEAP",strix::env_flag_default_on("STRIX_G4_TOKENIZER_HEAP"));
     j.set("off_switches",switches);
-    j.set("auto_policy",multi.enabled ?
-        "stream-survival-cost-v1; C1 length bins; Beta(1,2) minus one posterior SD; decay 0.98; measured cycle upper/plain lower; >=5% gain; bounded calibration probes; "
-        "C2..C8 multi-stream-batch-v1: window <= max_k for per-depth-cost drafters (MTP; DFlash C1-only) under max_draft_share, measured batch step upper/plain lower per (C, draft rows), >= min_gain" :
-        "stream-survival-cost-v1; C1 length bins; Beta(1,2) minus one posterior SD; decay 0.98; measured cycle upper/plain lower; >=5% gain; bounded calibration probes; C2..C8 plain");
+    const std::string serial_policy = "stream-survival-cost-v1; C1 length bins; Beta(1,2) minus one posterior SD; "
+        "decay 0.98; measured cycle upper/plain lower; >=5% gain; bounded calibration probes; ";
+    const char* batch_policy = !multi.enabled ? "C2..C8 plain" : multi.shared_rows
+        ? "MTP shared row planner: measured cost and accepted depth per physical pass"
+        : "C2..C8 multi-stream-batch-v1: window <= max_k for per-depth-cost drafters (MTP; DFlash C1-only) under "
+          "max_draft_share, measured batch step upper/plain lower per (C, draft rows), >= min_gain";
+    j.set("auto_policy", serial_policy + batch_policy);
     if (multi.enabled) j.set("multi_stream_policy",multi.json());
     // Only when enabled: OFF receipts stay byte-identical.
     const auto confidence = ConfidenceConfig::from_environment();
@@ -314,7 +318,7 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
     if(prefix && prefix->purpose==PrefixSnapshot::Purpose::complete_turn)
         require(backend_.input_continuation_supported() && !drafts_ && r.dflash!=DraftMode::on &&
             prefix->identity==backend_.identity().dump(),"unsupported complete-turn restore identity/drafter");
-    require(slot < 8 && slot <= slots_.size(), "invalid explicit stream slot");
+    require(slot < coordinator_slots() && slot <= slots_.size(), "invalid explicit stream slot");
     require(slot == slots_.size() || slots_[slot]->out.status != Status::running, "cannot replace a live stream lease");
     auto s = std::make_unique<Slot>();
     s->request = std::move(r);
@@ -382,7 +386,7 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
 }
 void Coordinator::submit_input_at(std::size_t slot) {
     require(backend_.input_continuation_supported() && !drafts_, "input continuation requires qualified backend without drafter assets");
-    require(slot < 8, "invalid input stream slot");
+    require(slot < kDecodePassRows, "invalid input stream slot");
     while (slots_.size() <= slot) {
         auto empty=std::make_unique<Slot>(); empty->out.status=Status::cancelled;
         slots_.push_back(std::move(empty));
@@ -629,6 +633,25 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
     }
     for(std::size_t i=0;i<slots_.size();++i)
         require(subset || slots_[i]->out.status!=Status::running || seen[i],"group omits live lane");
+    if (multi_.config().shared_rows && lanes.size() >= kDecodePassRows &&
+        std::ranges::none_of(lanes, [&](const auto& lane) { return slots_[lane.slot]->input_mode; })) {
+        // Balance bounded passes so every live stream keeps an anchor and a
+        // drafting pass has spare rows even at a multiple of the native width.
+        const std::size_t width = kDecodePassRows - (multi_.config().enabled ? 1U : 0U);
+        const std::size_t passes = (lanes.size() + width - 1U) / width;
+        if (passes > 1U) {
+            std::size_t begin = 0;
+            bool progressed = false;
+            for (std::size_t pass = 0; pass < passes; ++pass) {
+                const auto count = lanes.size() / passes + (pass < lanes.size() % passes ? 1U : 0U);
+                progressed = advance(lanes.subspan(begin, count), true) || progressed;
+                begin += count;
+            }
+            for (const auto& lane : lanes)
+                slots_[lane.slot]->out.peak_streams = std::max(slots_[lane.slot]->out.peak_streams, lanes.size());
+            return progressed;
+        }
+    }
     // Complete copies are rollback protection, never shared-prefix capability.
     // Reserve/copy every attempted continuation lane before cancellation or writes.
     std::vector<std::unique_ptr<Slot>> rollback;
@@ -870,7 +893,27 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             if(seen[i] && s.out.status==Status::running && !prefilled[i]) ++rowed;
         }
         if(!rowed) return true;
-        std::size_t remaining = 8, pending = rowed, index = 0;
+        const auto anchor_of = [](const Slot& s) {
+            return s.out.ids.empty() ? s.request.prompt.back() : s.out.ids.back();
+        };
+        std::array<std::optional<DraftSession::RoundProposal>, kDecodePassRows> round_proposals;
+        if (batch && multi_.config().shared_rows && plan.extra != 0U && rowed == live) {
+            std::array<DraftSession*, kDecodePassRows> pending_offers{};
+            std::size_t candidate = 0;
+            for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
+                auto& s = *slots_[slot];
+                if (!seen[slot] || s.out.status != Status::running) continue;
+                const auto depth = plan.k[candidate];
+                if (depth != 0U && s.draft && s.draft->enqueue_proposal(
+                        {static_cast<std::uint32_t>(slot), depth, s.generation, s.state->frontier(),
+                         anchor_of(s), strix::serve::CohortOutput::greedy}))
+                    pending_offers[candidate] = s.draft.get();
+                ++candidate;
+            }
+            for (std::size_t offer = 0; offer < candidate; ++offer)
+                if (pending_offers[offer]) round_proposals[offer] = pending_offers[offer]->finish_proposal();
+        }
+        std::size_t remaining = kDecodePassRows, pending = rowed, index = 0;
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             auto& s = *slots_[i];
             if (!seen[i] || s.out.status != Status::running || prefilled[i]) continue;
@@ -909,9 +952,16 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 w.k = k; w.rows = k+1;
                 if (k) {
                     const auto begin = Clock::now();
-                    const auto anchor = s.out.ids.empty() ? s.request.prompt.back() : s.out.ids.back();
+                    const auto anchor = anchor_of(s);
                     try {
-                        if (w.confident) {
+                        if (const auto& queued = round_proposals[index]) {
+                            const auto& draft = queued->draft;
+                            require(draft.window <= draft.drafted && draft.drafted <= k, "invalid round proposal window");
+                            w.proposals = draft.tokens;
+                            w.k = draft.window;
+                            w.rows = w.k + 1U;
+                            w.draft_ms = queued->draft_ms;
+                        } else if (w.confident) {
                             // Exactness: the window only selects how many drafted tokens are verified; the greedy
                             // verdict decides every emitted token. No probes, no plain refresh on this path.
                             // Cost-aware long-context rule: this stream's measured draft cost per depth against its
@@ -938,7 +988,8 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                         }
                     }
                     catch (...) { s.out.draft_ms += elapsed(begin); throw; }
-                    w.draft_ms = elapsed(begin); s.out.draft_ms += w.draft_ms;
+                    if (!round_proposals[index]) w.draft_ms = elapsed(begin);
+                    s.out.draft_ms += w.draft_ms;
                     for (const auto id : std::span(w.proposals).first(w.k))
                         require(id < backend_.config().vocab, "draft token outside vocabulary");
                 }

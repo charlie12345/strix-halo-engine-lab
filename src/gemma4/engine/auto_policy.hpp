@@ -68,7 +68,13 @@ private:
 
 // multi-stream drafting. All tuning knobs live here; env overrides are read once per
 // Coordinator. Default cap k=1: one-node C4 EN forced-k aggregate OFF 131.0 / k1 144.0 / k2 127.4 / k3 113.3 tok/s.
+// Logical serving width is independent of the decode forward's physical width.
+inline constexpr std::size_t kDecodePassRows = 8U;
+[[nodiscard]] bool wide_lane_speculation();
+[[nodiscard]] std::size_t coordinator_slots();
+
 struct MultiStreamConfig {
+    bool shared_rows = false;
     bool enabled = true;           // STRIX_G4_DRAFT_MULTI=0 -> the previous behaviour: auto stays k=0 whenever >1 stream is live
     std::uint32_t max_k = 1;       // STRIX_G4_DRAFT_MULTI_K (integer 1..7): window cap while >1 stream is live
     double max_draft_share = 0.25; // STRIX_G4_DRAFT_MULTI_COST (0..1): a stream may draft only if its fitted k-window
@@ -194,6 +200,8 @@ private:
         std::uint32_t pending_probe = 0;
     };
     [[nodiscard]] BatchPlan plan(std::span<const StreamCandidate> streams, double plain_ms, bool include_unmeasured) const;
+    [[nodiscard]] BatchPlan plan_shared(std::span<const StreamCandidate> streams, const Row& evidence,
+                                       double plain_ms, bool probe) const;
     MultiStreamConfig config_;
     std::array<Row,8> rows_{};
 };

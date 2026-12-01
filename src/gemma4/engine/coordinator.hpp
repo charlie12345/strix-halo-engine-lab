@@ -24,6 +24,8 @@
 
 namespace strix::serve { struct SamplingParameters; }
 
+namespace strix::serve { struct CohortProposal; }
+
 namespace strix::gemma4::engine {
 
 // Backends own cache allocation and transaction type. Scheduling knows only the frozen
@@ -199,6 +201,14 @@ public:
         (void)forced;
         return {propose_window(anchor, position, k), k, k, false};
     }
+    // A native drafter can submit a lane's proposal before another lane
+    // waits for its result. Returning false keeps the existing scalar offer.
+    struct RoundProposal {
+        Confident draft;
+        double draft_ms = 0.0;
+    };
+    virtual bool enqueue_proposal(const strix::serve::CohortProposal&) { return false; }
+    virtual RoundProposal finish_proposal() { throw std::logic_error("Gemma4: no pending draft offer"); }
     [[nodiscard]] virtual bool confidence_capable() const { return false; }
     // The window configuration this session runs with: an env-explicit config as is, a per-drafter (default ON) one
     // resolved from the drafter's config file / builtin default. Non-capable sessions never run the window.

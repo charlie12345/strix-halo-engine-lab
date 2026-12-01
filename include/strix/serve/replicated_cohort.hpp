@@ -108,6 +108,21 @@ public:
     // (the prefill's greedy id is the forward's own result on both ranks, as verify's top is). A restore that
     // found rows and a capture ride on the next message like commit / release; rank 1 must restore the same rows (its
     // retained store is a replica: the same captures in the same order), else ProtocolError. A group pass is a call.
+    // Lone-lane hooks are rank 0 queries. A binding that drafts on both
+    // ranks enters the follower via this replica's collective proposal calls.
+    [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
+                                                         std::uint64_t position) override {
+        return local_.lane_chain_drafter(lane, anchor, position);
+    }
+    [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
+                                                              std::uint64_t position) override {
+        return local_.lane_chain_arms(lane, anchor, position);
+    }
+    void tune_lane_speculation(spec::BlockConfig& config) const override { local_.tune_lane_speculation(config); }
+    void seed_lane_speculation(spec::BlockDrafter& drafter) const override { local_.seed_lane_speculation(drafter); }
+    [[nodiscard]] bool lane_speculation_ready(std::uint32_t lane) const override {
+        return local_.lane_speculation_ready(lane);
+    }
     [[nodiscard]] bool device_drafts() const override;
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override;

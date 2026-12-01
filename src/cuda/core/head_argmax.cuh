@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "common.cuh"
+#include "resident_tail.cuh"
 #include "step_rows.cuh"
 #include "../../core/head_argmax_plan.hpp"
 
@@ -21,14 +21,23 @@ namespace strix::cuda::core::head_argmax {
 // plain: both kernels launched with <<<>>> (stream order). pdl: both launched with launch_pdl (programmatic dependent
 // launch when pdl_enabled()); the partial kernel triggers its dependents and waits before reading the logits, the
 // final kernel waits before reading the partial picks and does not trigger early, so a dependent kernel's own pdl_wait
-// covers the emitted words.
+// covers the emitted words. Resident launches honor the shared tail switch and release after waiting, including
+// the final pick so device verification can start behind it.
 // Pick type is a trait too: ha::Pick (top-1, every engine's head pick) or ha::Pick2 (runner-up trait: the same top-1 plus
 // the second in the same order; used where a drafter asks for runner-ups). The Pick instantiations are the top-1 bodies
 // unchanged.
-enum class Launch { plain, pdl };
+enum class Launch { plain, pdl, resident };
 
 namespace detail {
 inline constexpr unsigned kThreads = device::decode_geometry::row_threads;
+
+template <Launch L, class Kernel, class... Args>
+cudaError_t launch_pick(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+    if constexpr (L == Launch::resident)
+        return ::strix::cuda_core::resident_tail::launch(kernel, grid, block, stream, args...);
+    else
+        return ::strix::cuda_core::launch_pdl(kernel, grid, block, stream, args...);
+}
 
 __device__ __forceinline__ ha::Pick2 shfl_xor(const ha::Pick2& p, unsigned d) {
     ha::Pick2 o;
@@ -80,7 +89,9 @@ __device__ __forceinline__ ha::Pick block_merge(ha::Pick p) {
 
 template <Launch L, class P = ha::Pick>
 __global__ __launch_bounds__(kThreads) void partial_kernel(View v) {
-    if constexpr (L == Launch::pdl) {
+    if constexpr (L == Launch::resident) {
+        ::strix::cuda_core::resident_tail::enter();
+    } else if constexpr (L == Launch::pdl) {
         ::strix::cuda_core::pdl_trigger();
         (void)::strix::cuda_core::pdl_wait();  // the logits are the predecessor's output
     }
@@ -91,19 +102,22 @@ __global__ __launch_bounds__(kThreads) void partial_kernel(View v) {
 
 template <Launch L, class Emit, class P = ha::Pick>
 __global__ __launch_bounds__(kThreads) void final_kernel(View v, Emit emit) {
-    if constexpr (L == Launch::pdl) (void)::strix::cuda_core::pdl_wait();  // partial picks of the partial kernel
+    if constexpr (L == Launch::resident) ::strix::cuda_core::resident_tail::enter();
+    else if constexpr (L == Launch::pdl) (void)::strix::cuda_core::pdl_wait();
     constexpr bool Masked = false;
     [[maybe_unused]] const StepRows<1> binding{};
 #include "head_argmax_final.inc"
 }
 template <unsigned Width, class P = ha::Pick2>
-__global__ __launch_bounds__(kThreads) void partial_step_kernel(View v, StepRows<Width> binding) {
+__global__ __launch_bounds__(kThreads) void partial_step_kernel(View v, StepRows<Width> binding, bool early) {
+    if (early) ::strix::cuda_core::resident_tail::enter();
     constexpr bool Masked = true;
 #include "head_argmax_partial.inc"
 }
 
 template <unsigned Width, class Emit, class P = ha::Pick2>
-__global__ __launch_bounds__(kThreads) void final_step_kernel(View v, Emit emit, StepRows<Width> binding) {
+__global__ __launch_bounds__(kThreads) void final_step_kernel(View v, Emit emit, StepRows<Width> binding, bool early) {
+    if (early) ::strix::cuda_core::resident_tail::enter();
     constexpr bool Masked = true;
 #include "head_argmax_final.inc"
 }
@@ -117,8 +131,8 @@ cudaError_t pick_partial(View v, cudaStream_t stream) {
     if (!detail::prepare_split_view(v)) return cudaErrorInvalidValue;
     const auto geometry = device::decode_geometry::row_groups(v.chunks, v.rows);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
-    if constexpr (L == Launch::pdl) {
-        return ::strix::cuda_core::launch_pdl(detail::partial_kernel<L, P>, grid, block, stream, v);
+    if constexpr (L != Launch::plain) {
+        return detail::launch_pick<L>(detail::partial_kernel<L, P>, grid, block, stream, v);
     } else {
         detail::partial_kernel<L, P><<<grid, block, 0, stream>>>(v);
         return cudaGetLastError();
@@ -131,8 +145,8 @@ cudaError_t pick_final(View v, Emit emit, cudaStream_t stream) {
     if (!detail::prepare_split_view(v)) return cudaErrorInvalidValue;
     const auto geometry = device::decode_geometry::row_groups(v.rows);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
-    if constexpr (L == Launch::pdl) {
-        return ::strix::cuda_core::launch_pdl(detail::final_kernel<L, Emit, P>, grid, block, stream, v, emit);
+    if constexpr (L != Launch::plain) {
+        return detail::launch_pick<L>(detail::final_kernel<L, Emit, P>, grid, block, stream, v, emit);
     } else {
         detail::final_kernel<L, Emit, P><<<grid, block, 0, stream>>>(v, emit);
         return cudaGetLastError();
@@ -145,10 +159,10 @@ cudaError_t pick_rows(View v, Emit emit, cudaStream_t stream) {
     if (v.rows == 0U) return cudaSuccess;
     if (!detail::prepare_split_view(v)) return cudaErrorInvalidValue;
     const dim3 partial_grid(v.chunks, v.rows), block(detail::kThreads);
-    if constexpr (L == Launch::pdl) {
-        namespace cc = ::strix::cuda_core;
-        if (auto e = cc::launch_pdl(detail::partial_kernel<L, P>, partial_grid, block, stream, v); e != cudaSuccess) return e;
-        return cc::launch_pdl(detail::final_kernel<L, Emit, P>, dim3(v.rows), block, stream, v, emit);
+    if constexpr (L != Launch::plain) {
+        const auto status = detail::launch_pick<L>(detail::partial_kernel<L, P>, partial_grid, block, stream, v);
+        if (status != cudaSuccess) return status;
+        return detail::launch_pick<L>(detail::final_kernel<L, Emit, P>, dim3(v.rows), block, stream, v, emit);
     } else {
         detail::partial_kernel<L, P><<<partial_grid, block, 0, stream>>>(v);
         detail::final_kernel<L, Emit, P><<<v.rows, block, 0, stream>>>(v, emit);

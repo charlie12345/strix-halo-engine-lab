@@ -68,9 +68,13 @@ void thunk(std::span<const std::byte> bytes, const Grid& shape, void* stream_han
     } else if constexpr (Which == Leaf::greedy_partial || Which == Leaf::greedy_final) {
         const argmax::View view{a.logits, a.count, a.count, Width, 0U, a.chunks,
                                 reinterpret_cast<head_argmax::Pick*>(a.partial)};
+        const bool early = serve::resident_tail_overlap_enabled();
         if constexpr (Which == Leaf::greedy_partial)
-            argmax::detail::partial_step_kernel<<<grid, block, 0, stream>>>(view, rows);
-        else argmax::detail::final_step_kernel<<<grid, block, 0, stream>>>(view, EmitGreedy{a.output}, rows);
+            status = cuda_core::resident_tail::launch(argmax::detail::partial_step_kernel<Width>,
+                grid, block, stream, view, rows, early);
+        else
+            status = cuda_core::resident_tail::launch(argmax::detail::final_step_kernel<Width, EmitGreedy>,
+                grid, block, stream, view, EmitGreedy{a.output}, rows, early);
     } else {
         const auto enqueue = [&](auto transform) {
             step::pointwise_kernel<<<grid, block, 0, stream>>>(rows, a.elements, transform);

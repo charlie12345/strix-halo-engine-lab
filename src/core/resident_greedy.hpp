@@ -193,9 +193,12 @@ public:
         submitted_rows_ = 0;
         if (rows > capacity_ || !::strix::head_argmax::strided_rows_fit(logits.size(), rows, row_stride, vocabulary_))
             throw std::invalid_argument("invalid resident CUDA greedy logits shape");
-        device::native::check(argmax::pick_rows(
-            {logits.data(), row_stride, vocabulary_, rows, 0U, chunks_, partials_.data()},
-            argmax::EmitIndexOrNone{device_tokens_.data()}, stream), "enqueue resident CUDA greedy pick");
+        const argmax::View view{logits.data(), row_stride, vocabulary_, rows, 0U, chunks_, partials_.data()};
+        const argmax::EmitIndexOrNone emit{device_tokens_.data()};
+        const auto status = serve::resident_tail_overlap_enabled()
+            ? argmax::pick_rows<argmax::Launch::resident>(view, emit, stream)
+            : argmax::pick_rows(view, emit, stream);
+        device::native::check(status, "enqueue resident CUDA greedy pick");
         if (readback) device::native::copy(replies_.get(), device_tokens_.data(), rows * sizeof(std::uint32_t),
                                           device::native::device_to_host, stream);
         submitted_rows_ = rows;

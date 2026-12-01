@@ -202,12 +202,17 @@ argmax::View greedy_view(const GreedyPartial& a) {
 }
 
 cudaError_t enqueue(const GreedyPartial& a, cudaStream_t stream) {
-    return argmax::pick_partial(greedy_view(a), stream);
+    const auto view = greedy_view(a);
+    if (serve::resident_tail_overlap_enabled()) return argmax::pick_partial<argmax::Launch::resident>(view, stream);
+    return argmax::pick_partial(view, stream);
 }
 
 cudaError_t enqueue(const GreedyFinal& a, cudaStream_t stream) {
     if (!a.output) return cudaErrorInvalidValue;
-    return argmax::pick_final(greedy_view(a.reduction), argmax::EmitIndexOrNone{a.output}, stream);
+    const auto view = greedy_view(a.reduction);
+    const argmax::EmitIndexOrNone emit{a.output};
+    if (serve::resident_tail_overlap_enabled()) return argmax::pick_final<argmax::Launch::resident>(view, emit, stream);
+    return argmax::pick_final(view, emit, stream);
 }
 
 namespace screened = ::strix::cuda::core::head_screened;
@@ -662,6 +667,12 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case slice_store:
         bound.pdl.wait = PdlWait::before_step_io;
         break;
+    case greedy_part:
+    case greedy_final:
+        bound.pdl = serve::resident_tail_overlap_enabled()
+            ? PdlLeaf{PdlWait::before_step_io, PdlOptOut::none}
+            : PdlLeaf{PdlWait::absent, PdlOptOut::kernel_without_wait};
+        break;
     case kv_store:
     case flash:
     case finite_check:
@@ -670,8 +681,6 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case bank_norm:
     case bank_mix:
     case controller_pair:
-    case greedy_part:
-    case greedy_final:
     case kv_store_host:
     case flash_host:
     case group_gather:

@@ -5,7 +5,7 @@
 #include "strix/cuda_core/nvfp4.hpp"
 #include "strix/env_flags.hpp"
 
-#include "../common.cuh"
+#include "../resident_tail.cuh"
 #include "../step_rows.cuh"
 #include "dense_mma.hpp"
 #include "row_dot.cuh"
@@ -288,6 +288,7 @@ cudaError_t dispatch(MultiArgs ma, const DenseWeight& a, const void* w1, const f
         case WeightFormat::bf16: return by_rows<WeightFormat::bf16, FUSED>(ma, oro, w1, x, resid, a.in, rows, s);
         case WeightFormat::q8_0: return by_rows<WeightFormat::q8_0, FUSED>(ma, 1, w1, x, resid, a.in, rows, s);
         case WeightFormat::f32: return by_rows<WeightFormat::f32, FUSED>(ma, 1, w1, x, resid, a.in, rows, s);
+        case WeightFormat::nvfp4: break;  // handled by nvfp4_dense_rows before dispatch
     }
     return cudaErrorInvalidValue;
 }
@@ -484,9 +485,8 @@ cudaError_t dense_bf16_fp32_step(const float* input, unsigned in,
     for (std::size_t i = projections.size(); i < kMaxMulti; ++i) args.row_end[i] = total;
     return cuda::core::dispatch_step_rows(width, [&]<unsigned Width> {
         if (grid.y != Width / ::strix::core::dense_step_row_tile(Width)) return cudaErrorInvalidValue;
-        dense_step_kernel<Width><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-            args, input, in, cuda::core::StepRows<Width>{descriptor});
-        return cudaGetLastError();
+        return resident_tail::launch(dense_step_kernel<Width>, grid, dim3(kWarpsPerBlock * 32), stream,
+                                     args, input, in, cuda::core::StepRows<Width>{descriptor});
     });
 }
 

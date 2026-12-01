@@ -93,8 +93,8 @@ bool pdl_enabled_for(Kernel kernel) {
 }
 
 template <class... KArgs, class... Args>
-cudaError_t launch_pdl_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, std::size_t smem, cudaStream_t stream,
-                            Args... args) {
+cudaError_t launch_pdl_smem_if(bool requested, void (*kernel)(KArgs...), dim3 grid, dim3 block, std::size_t smem,
+                              cudaStream_t stream, Args... args) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -104,8 +104,14 @@ cudaError_t launch_pdl_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, std
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = at;
-    cfg.numAttrs = pdl_enabled_for(kernel) ? 1 : 0;
+    cfg.numAttrs = requested && pdl_enabled_for(kernel) ? 1 : 0;
     return cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
+}
+
+template <class... KArgs, class... Args>
+cudaError_t launch_pdl_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, std::size_t smem, cudaStream_t stream,
+                            Args... args) {
+    return launch_pdl_smem_if(true, kernel, grid, block, smem, stream, args...);
 }
 
 // launch_pdl with a thread block cluster of `cluster_x` blocks along x (compute capability 9.0+; gridDim.x must be a

@@ -119,7 +119,7 @@
 {"src/core/embed_splice.hip", 0xb0c33481b5592cceULL},
 {"src/core/fma_rows_chunked.hpp", 0x7a92765c72dd3443ULL},
 {"src/core/fma_rows_chunked_view.hpp", 0xe1df83df5cb83b83ULL},
-{"src/core/pointwise.hpp", 0xb2376d93abf9084cULL},
+{"src/core/pointwise.hpp", 0x661d6caa4da9a719ULL},
 {"src/core/trellis_tile_policy.hpp", 0xed693f92d5e2db06ULL},
 {"src/core/trellis_wmma_tile.hpp", 0xec0f93162bb7dc13ULL},
 {"src/core/trellis_wmma_tile_scope.hpp", 0xc6186fd9259d9c39ULL},

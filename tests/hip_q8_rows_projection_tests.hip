@@ -216,9 +216,10 @@ void exact_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t widt
 // unregistered fallback cannot pass.
 // Q6P32 copy registered and the Q8_0 tensor poisoned: every launch that reads the copy (a registry hit)
 // must give the Q8_0 bits of its mode (exact or dense A8); launches that keep the Q8_0 tensor (exact VOPD
-// forms) count in `kept`.
+// forms) count in `kept`. lossy: the copy is registered as a lossy replacement (decode_q6): no launch may keep the
+// Q8_0 tensor (the VOPD forms read the copy through VopdProducer Q6), and the bits stay the Q8_0 ones (same values).
 void q6_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, std::uint32_t outputs, unsigned flavors,
-    std::uint32_t& cases, Mode mode = Mode::rows, std::uint32_t* kept = nullptr) {
+    std::uint32_t& cases, Mode mode = Mode::rows, std::uint32_t* kept = nullptr, bool lossy = false) {
     Fixture f(site, rows, width, outputs);
     Buffer q6(q6p::q6p32_bytes(outputs, width));
     for (unsigned flavor = 0; flavor < flavors; ++flavor) {
@@ -232,7 +233,7 @@ void q6_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, 
         q6.upload(packed);
         f.weights.poison(stream);
         q6p::register_tensor(reinterpret_cast<const void*>(f.weights.address),
-            {reinterpret_cast<const unsigned char*>(q6.address), outputs, width, q6p::Kind::q6p32});
+            {reinterpret_cast<const unsigned char*>(q6.address), outputs, width, q6p::Kind::q6p32, lossy, lossy});
         const auto before = q6p::hits();
         const auto actual = f.run(mode, stream);
         const bool read = q6p::hits() != before;
@@ -699,6 +700,19 @@ int main() try {
         }
     std::cout << "q8_rows Q6P32 payloads equal their Q8_0 tensors bitwise: " << q6_cases << " exact cases (" << q6_kept
               << " launches kept the Q8_0 tensor), " << q6_a8 << " dense A8 cases\n";
+    // Lossy copies (decode_q6): every window of <= 8 rows reads the copy, the 4/6/7/8-row VOPD forms included (no kept
+    // launch is admitted), with the bits of the Q8_0 form over the same values.
+    std::uint32_t q6_lossy = 0;
+    for (const auto site : sites)
+        for (const unsigned rows : {1U, 4U, 6U, 7U, 8U}) {
+            // 6/7-row windows: the GDN fixtures only (the other diagnostics take 1/2/4/8/... rows).
+            if ((rows == 6U || rows == 7U) && site != Site::gdn_input && site != Site::gdn_output) continue;
+            const auto [width, outputs] = model_shape(site);
+            q6_case(stream, site, rows, width, outputs, 2U, q6_lossy, Mode::rows, nullptr, true);
+            for (const std::uint32_t w : {1024U, 2560U}) for (const std::uint32_t o : {7U, 33U})
+                q6_case(stream, site, rows, w, o, 2U, q6_lossy, Mode::rows, nullptr, true);
+        }
+    std::cout << "q8_rows lossy Q6P32 copies read in every <= 8-row window, Q8_0 bits: " << q6_lossy << " cases\n";
     for (const auto site : sites)
         for (const unsigned rows : {1U, 2U, 4U, 8U}) {
             const auto [width, outputs] = model_shape(site);

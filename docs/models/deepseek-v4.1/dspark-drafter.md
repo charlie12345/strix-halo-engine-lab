@@ -1,8 +1,7 @@
 # deepseek41 DSpark drafter
 
 Status: host reference and device kernels of the draft model's own layers, bitwise equal on the real
-weights; greedy verify protocol and window choice; not yet wired to the target model (the target's
-hidden states and verify windows come with the target runtime). Files: `include/strix/deepseek41/dspark/ds41_dspark.hpp`,
+weights. The pair serve and CLI routes supply target taps and greedy verification. Files: `include/strix/deepseek41/dspark/ds41_dspark.hpp`,
 `src/deepseek41/dspark/ds41_dspark.cpp` (host), `include/strix/deepseek41/dspark/hip_ds41_dspark.hpp`, `src/deepseek41/dspark/hip_ds41_dspark.hip` (device),
 fixtures `tests/ds41_dspark_tests.cpp` (CPU) and `tests/hip_ds41_dspark_tests.hip` (GPU). The routed and
 shared experts are the MoE window of `moe.md`.
@@ -70,6 +69,22 @@ target-only steps (no draft) are appended the same way, and can be batched until
 
 `choose_drafts(confidence, cost, min)` picks k by expected tokens per cost, with the survival
 `prod sigmoid(confidence)`: the confidence head is an input to the window choice, never the acceptor.
+
+## Shared pair serving
+
+Text serving uses the shared text-greedy scheduler (the cohort route) by default. With a
+discovered or explicitly specified DSpark asset the model drafter runs by the shared
+lane-speculation regime: drafts while at most four requests are live, plain rounds above
+(`STRIX_DS41_LANE_SPEC=0` turns it off, `=1` drafts at every width up to
+`--dspark-max-inflight`; set the same value on both ranks). A single live request uses the
+shared lane speculator. Concurrent requests use the shared row planner to verify several lane
+windows in one target pass on both ranks. A drafter on each rank proposes for the slots it owns.
+
+Use `--no-dspark` or `STRIX_MTP=0` to disable all speculation, including context lookup.
+The default cohort has a 16-row physical forward budget on both arms
+(`STRIX_DS41_BATCH_ROWS16=0` limits it to eight rows).
+`--dspark-max-inflight` bounds model-draft concurrency and `--dspark-window fixed:R` caps the
+shared planner's window at R rows. The target decides every committed token.
 
 ## Device path (round 2)
 

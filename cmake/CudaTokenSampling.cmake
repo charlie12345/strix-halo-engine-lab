@@ -15,7 +15,9 @@ endif()
 
 if(BUILD_TESTING)
     add_executable(strix-cuda-token-sampling-device-tests "${_strix_sampling_root}/tests/cuda_token_sampling_device_tests.cu")
+    target_include_directories(strix-cuda-token-sampling-device-tests PRIVATE "${_strix_sampling_root}/src")
     target_link_libraries(strix-cuda-token-sampling-device-tests PRIVATE strix_cuda_token_sampling)
+    target_compile_options(strix-cuda-token-sampling-device-tests PRIVATE --expt-relaxed-constexpr)
     set_target_properties(strix-cuda-token-sampling-device-tests PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     if(MSVC)
         target_compile_options(strix-cuda-token-sampling-device-tests PRIVATE

@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/device/decode_geometry.hpp"
 #include "strix/attn/fp8_plan.hpp"
+#include "strix/attn/kv_grouped_rows.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -249,6 +250,13 @@ cudaError_t append_attention_prepared_fp8(const AttentionDims& dims, const Prepa
                                          std::uint32_t first, std::uint32_t rows, float* out,
                                          cudaStream_t stream, unsigned* failure, PreparedKvTail tail = {});
 
+// Same prepared flash tile family, with page-addressed BF16 or compact K/V.
+cudaError_t append_attention_prepared_paged(const AttentionDims& dims, const PreparedBf16Flash& prepared,
+                                           const float* q, const float* k, const float* v,
+                                           attn::kv_grouped_rows::Pages pages, kv::Form form,
+                                           std::uint32_t first, std::uint32_t rows, float* out,
+                                           cudaStream_t stream, unsigned* failure);
+
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.
 // Keys are cut by strix/attention_split_plan.hpp (chunks counted from the first visible key; the plan depends only on
@@ -432,6 +440,11 @@ struct PreparedBf16LaneImages {
     const float* sinks = nullptr;
     float* out = nullptr;
 };
+cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
+                                                 const PreparedBf16LaneImages& images,
+                                                 std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
+                                                 cudaStream_t stream, unsigned* failure);
+
 // Lane-batched prepared append + attend: for every lane, the result of append_attention_prepared_bf16
 // on that lane's row alone (rows = 1 at its first_position, its cache_slots and wrapped), issued as one
 // cache store and one flash grid (second dimension = lane) per launch block, then one finite check over

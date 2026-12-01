@@ -68,6 +68,13 @@ if(STRIX_FAMILY_GEMMA4 AND BUILD_TESTING)
         add_test(NAME gemma4-features-http COMMAND strix-gemma4-features-tests --tokenizer "${STRIX_GEMMA4_TOKENIZER_JSON}")
         set_tests_properties(gemma4-features-http PROPERTIES TIMEOUT 60)
     endif()
+    # Cohort route adapter (Gemma4CohortDecoder over FixedKvCohort + CohortDecoder) over a fake backend: every lane's
+    # ids at 1/2/4/8 concurrent requests == the same request alone through the Coordinator.
+    add_executable(strix-gemma4-cohort-tests tests/gemma4_cohort_tests.cpp)
+    target_link_libraries(strix-gemma4-cohort-tests PRIVATE strix_gemma4_engine)
+    strix_target_warnings(strix-gemma4-cohort-tests)
+    add_test(NAME gemma4-cohort-host COMMAND strix-gemma4-cohort-tests)
+    set_tests_properties(gemma4-cohort-host PROPERTIES LABELS "cpu;gemma4;session" TIMEOUT 120)
     add_executable(strix-gemma4-serve-batch-tests tests/gemma4_serve_batch/serve_batch_tests.cpp)
     target_link_libraries(strix-gemma4-serve-batch-tests PRIVATE strix_gemma4_session_service)
     target_compile_definitions(strix-gemma4-serve-batch-tests PRIVATE STRIX_G4_TEST_COHORT=1)

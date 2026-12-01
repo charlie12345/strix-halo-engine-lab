@@ -7,7 +7,12 @@ if(TARGET strix-deepseek41-serve AND TARGET strix_cohort_session)
 endif()
 strix_servespec_host_test(NAME strix-deepseek41-cohort-tests
     SOURCES tests/deepseek41_cohort_tests.cpp
-    LIBS strix_cohort_session strix_serve)
+    LIBS strix_cohort_session strix_serve strix_ds41_dspark)
 if(TARGET strix-deepseek41-cohort-tests)
     target_include_directories(strix-deepseek41-cohort-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
+endif()
+if(TARGET strix-deepseek41-cohort-tests AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(strix-deepseek41-cohort-tests PRIVATE src/dist_communicator.cpp)
+    target_include_directories(strix-deepseek41-cohort-tests PRIVATE tests/stubs/dist_communicator src)
+    target_compile_definitions(strix-deepseek41-cohort-tests PRIVATE STRIX_DS41_TEST_PAIR)
 endif()

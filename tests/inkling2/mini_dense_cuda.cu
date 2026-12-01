@@ -1,3 +1,4 @@
+#include "cuda/core/dense/rows_bf16_epilogue.cuh"
 #include "inkling2/inkling2_mini_attention_prepare_cuda.hpp"
 #include "mini_dense_cuda_support.hpp"
 #include "strix/attn/group_indexer.hpp"
@@ -399,13 +400,90 @@ bool check_resident_producers(unsigned rows) {
     return producer && output;
 }
 
-int main() {
+bool check_pitched_head(bool bench) {
+    constexpr unsigned width = mini::kHiddenWidth;
+    constexpr unsigned max_rows = 64U;
+    const unsigned outputs = bench ? mini::kOutputVocabulary : 258U;  // unaligned vocabulary takes the FP32 chain
+    const unsigned pitch = outputs + 6U;
+    constexpr float sentinel = -1234.5F;
+    Buffer<std::uint16_t> matrix(std::size_t{outputs} * width);
+    Buffer<float> input(std::size_t{max_rows} * width);
+    Buffer<float> expected(std::size_t{max_rows} * pitch, sentinel), actual(expected.size, sentinel);
+    std::uint32_t seed = 0xDECADACEU;
+    fill_bf16_weights(matrix, seed);
+    for (std::size_t i = 0; i < input.size; ++i) {
+        seed = 1664525U * seed + 1013904223U;
+        input.data[i] = static_cast<float>(static_cast<int>(seed >> 8U) - 8388608) * 0x1p-22F;
+    }
+    cudaStream_t stream{};
+    require(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    bool equal = true;
+    for (const unsigned rows : {1U, 5U, 8U, 32U, max_rows}) {
+        std::fill_n(expected.data, expected.size, sentinel);
+        std::fill_n(actual.data, actual.size, sentinel);
+        const auto enqueue = [&](bool batched) {
+            if (batched) {
+                require(cc::dense_bf16_fp32_softcap_rows(matrix.data, input.data, actual.data, width, outputs, rows,
+                                                         pitch, mini::kLogitSoftcap, stream));
+                return;
+            }
+            for (unsigned row = 0; row < rows; ++row) {
+                require(strix::core::enqueue_bf16_softcap_head(1U,
+                    {matrix.data, outputs, expected.data + std::size_t{row} * pitch}, mini::kLogitSoftcap, stream,
+                    [&](std::span<const mini::MiniCudaDenseProjection> projections) {
+                        return mini::enqueue_mini_cuda_dense_rows(input.data + std::size_t{row} * width, width, 1U,
+                                                                  projections, stream);
+                    }));
+            }
+        };
+        enqueue(false);
+        enqueue(true);
+        require(cudaStreamSynchronize(stream));
+        equal = same_floats(expected.data, actual.data, expected.size);
+        std::cout << "CUDA pitched head R=" << rows << " bits=" << (equal ? "EQUAL" : "DIFF") << '\n';
+        if (!equal) break;
+        if (bench) {
+            enqueue(false);
+            enqueue(true);
+            require(cudaStreamSynchronize(stream));
+            cudaEvent_t start{}, end{};
+            require(cudaEventCreate(&start));
+            require(cudaEventCreate(&end));
+            const auto time = [&](bool batched) {
+                constexpr unsigned repeats = 4U;
+                require(cudaEventRecord(start, stream));
+                for (unsigned r = 0; r < repeats; ++r) enqueue(batched);
+                require(cudaEventRecord(end, stream));
+                require(cudaEventSynchronize(end));
+                float ms = 0.0F;
+                require(cudaEventElapsedTime(&ms, start, end));
+                return ms / repeats;
+            };
+            const auto a1 = time(false), b1 = time(true), a2 = time(false), b2 = time(true);
+            std::cout << "TIME COHORT_HEAD R=" << rows << " A1_ms=" << a1 << " B1_ms=" << b1
+                      << " A2_ms=" << a2 << " B2_ms=" << b2 << '\n';
+            require(cudaEventDestroy(end));
+            require(cudaEventDestroy(start));
+        }
+    }
+    require(cudaStreamDestroy(stream));
+    return equal;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-bench") return check_pitched_head(true) ? 0 : 1;
+    if (argc != 1) return 2;
     // One flushed line per check, so a run that ends abnormally still shows the last check it entered.
     const std::pair<const char*, bool (*)()> checks[] = {
+        {"pitched cohort head", [] { return check_pitched_head(false); }},
         {"norm and embedding", check_norm_and_embedding},
         {"attention prepare and output", check_attention_prepare_and_output},
         {"wide short projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U, true); }},
         {"wide short projection bits, 64 rows", [] { return check_tall_attention_projection_bits(64U, true); }},
+        {"striped short projection bits, 65 rows", [] { return check_tall_attention_projection_bits(65U, true); }},
+        {"striped short projection bits, 128 rows", [] { return check_tall_attention_projection_bits(128U, true); }},
+        {"striped short projection bits, 256 rows", [] { return check_tall_attention_projection_bits(256U, true); }},
+        {"striped short projection bits, 512 rows", [] { return check_tall_attention_projection_bits(512U, true); }},
         {"tall projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U); }},
         {"tall projection bits, 2048 rows", [] { return check_tall_attention_projection_bits(2048U); }},
         {"declared operand, 2048 rows", [] { return check_declared_operand(2048U); }},

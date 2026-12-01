@@ -1,9 +1,11 @@
 #include "strix/serve/row_budget.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/arm_selector.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <utility>
 
 namespace strix::serve {
@@ -15,27 +17,28 @@ std::uint32_t fixed_kv_slots(std::uint64_t budget, std::uint64_t slot_bytes, std
 }
 
 std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
-                               std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows) {
-    if (free > total || slot_bytes > total - free) return 0;
+                               std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
+                               bool first_slot_charged) {
+    if (free > total || (first_slot_charged && slot_bytes > total - free)) return 0;
     if (device_limit != 0U && device_limit < total) {
         const auto used = total - free;
         if (used > device_limit) return 0;
         free = device_limit - used;
     }
-    // The first slot was already charged in 'used', so add it back for the
-    // total slot count. The explicit KV cap includes that first slot.
-    const auto slot_budget = free - free / 8U + slot_bytes;
+    // Include the first slot in the returned capacity. Its bytes may already
+    // be charged in 'used'. The explicit KV cap covers every admitted slot.
+    const auto slot_budget = free - free / 8U + (first_slot_charged ? slot_bytes : 0U);
     return fixed_kv_slots(kv_limit == 0U ? slot_budget : std::min(kv_limit, slot_budget), slot_bytes, rows);
 }
 
 PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
                                           std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
-                                          std::uint64_t plane_bytes) {
-    const auto with_plane = resident_kv_slots(free, total, device_limit, kv_limit, slot_bytes, rows);
+                                          std::uint64_t plane_bytes, bool first_slot_charged) {
+    const auto with_plane = resident_kv_slots(free, total, device_limit, kv_limit, slot_bytes, rows, first_slot_charged);
     if (plane_bytes == 0U) return {with_plane, false};
     const auto used = total - std::min(free, total);
     const auto without = resident_kv_slots(free + std::min(plane_bytes, used), total, device_limit, kv_limit,
-                                           slot_bytes, rows);
+                                           slot_bytes, rows, first_slot_charged);
     return without > with_plane ? PlaneKvSlots{without, false} : PlaneKvSlots{with_plane, true};
 }
 
@@ -189,6 +192,32 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
                                double accept_prior) {
     result_.rows.assign(demands.size(), 0u);
     result_.expected_tokens = result_.expected_ms = 0.0;
+    const double prior = clamp01(accept_prior, 0.8);
+    const Solver solver{demands,
+                        {clean(cost.fixed_ms), clean(cost.row_ms), clean(cost.lane_ms), clean(cost.draft_row_ms),
+                         clean(cost.draft_fixed_ms), cost.measured_verify_ms},
+                        limits, prior};
+
+    // When every lane offers only its certain row and all fit, their priority
+    // order cannot affect the allocation or the expected token count.
+    static const bool plain_round = envcfg::flag("STRIX_SERVE_PLAIN_ROW_PLAN", false, EnvFlagMatch::exact);
+    if (plain_round && !demands.empty() && demands.size() <= std::numeric_limits<std::uint32_t>::max() &&
+        (limits.max_lanes == 0U || demands.size() <= limits.max_lanes)) {
+        const auto rows = static_cast<std::uint32_t>(demands.size());
+        if (qualified(rows, limits) && std::ranges::all_of(demands, [](const LaneDemand& demand) {
+                return demand.remaining_tokens != 0U && demand.min_rows <= 1U && demand.max_rows <= 1U &&
+                       (demand.accept.empty() || demand.accept.front() == 1.0F);
+            })) {
+            const double ms = solver.cycle_ms(rows, rows);
+            if (!(limits.max_cycle_ms > 0.0 && std::max(ms, 1e-9) > limits.max_cycle_ms)) {
+                std::ranges::fill(result_.rows, 1U);
+                result_.expected_tokens = rows;
+                result_.expected_ms = ms;
+                return result_;
+            }
+        }
+    }
+
     waiting_.clear();
     waiting_.reserve(demands.size());
     for (std::size_t i = 0; i < demands.size(); ++i) {
@@ -205,7 +234,6 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
         if (limits.rows_per_forward != 0 && lane.min_rows > limits.rows_per_forward) continue;
         waiting_.push_back(lane);
     }
-    const double prior = clamp01(accept_prior, 0.8);
     if (limits.drain) pace_drain(demands, waiting_, prior);
     std::sort(waiting_.begin(), waiting_.end(), [](const Lane& a, const Lane& b) {
         if (a.waited_ms != b.waited_ms) return a.waited_ms > b.waited_ms;
@@ -223,10 +251,6 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
     }
     if (admitted_.empty()) return result_;
 
-    const Solver solver{demands,
-                        {clean(cost.fixed_ms), clean(cost.row_ms), clean(cost.lane_ms), clean(cost.draft_row_ms),
-                         clean(cost.draft_fixed_ms), cost.measured_verify_ms},
-                        limits, prior};
     while (!solver.solve(admitted_, false, result_, growth_)) {
         if (admitted_.size() == 1) {
             solver.solve(admitted_, true, result_, growth_);

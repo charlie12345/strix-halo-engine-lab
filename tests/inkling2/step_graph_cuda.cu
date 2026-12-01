@@ -1,7 +1,9 @@
 #include "strix/device/runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -72,6 +74,25 @@ int main() {
         device::copy(actual.data(), captured.data(), sizeof(actual), device::device_to_host, stream.get());
         device::synchronize(stream.get());
         if (captures != 2U || graph.instantiations() != 1U || expected != actual) return 1;
+
+        // Capture both transfers around the kernels, then overwrite the pinned
+        // input on each submission and only read the output after completion.
+        void* host{};
+        device::check(cudaMallocHost(&host, sizeof(actual)), "allocate fixture reply");
+        const std::unique_ptr<unsigned, decltype(&cudaFreeHost)> reply(static_cast<unsigned*>(host), &cudaFreeHost);
+        device::StepGraph with_io;
+        for (unsigned scalar = 1U; scalar <= 4U; ++scalar) {
+            enqueue(eager, scalar, 64U - scalar, stream.get());
+            if (!with_io.try_launch_bound(stream.get(), 1U, {scalar, 64U - scalar}, [&] {
+                enqueue(captured, 0U, 0U, stream.get(), with_io.capture_descriptor());
+                device::copy(reply.get(), captured.data(), sizeof(actual), device::device_to_host, stream.get());
+            }, device::StepDescriptorUpload::captured)) return 1;
+            device::copy(expected.data(), eager.data(), sizeof(expected), device::device_to_host, stream.get());
+            device::synchronize(stream.get());
+            if (!std::equal(expected.begin(), expected.end(), reply.get())) return 1;
+        }
+        if (with_io.instantiations() != 1U || with_io.submissions().launches != 4U ||
+            with_io.submissions().nodes != 24U) return 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

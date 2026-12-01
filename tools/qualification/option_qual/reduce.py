@@ -42,6 +42,7 @@ def reduce_pair(ref_path, cand_path, fmt="steps", **reader_kw):
     read = reader(fmt)
     rows, labels, identical, vocab = [], [], True, None
     unscored_nonfinite = {}
+    first_position = None
     h_ref, h_cand = hashlib.sha256(), hashlib.sha256()     # digests of the bytes actually reduced
     ref_iter, cand_iter = read(ref_path, h_ref, **reader_kw), read(cand_path, h_cand, **reader_kw)
     while True:
@@ -56,6 +57,8 @@ def reduce_pair(ref_path, cand_path, fmt="steps", **reader_kw):
                                   f"{(a.step, a.position, a.label, a.logits.size)} vs "
                                   f"{(b.step, b.position, b.label, b.logits.size)}")
         vocab = a.logits.size
+        if first_position is None:
+            first_position = a.position
         if fmt == "head" and a.label == -1:
             unscored_nonfinite = {"ref_unscored_nonfinite": not bool(np.isfinite(a.logits).all()),
                                   "cand_unscored_nonfinite": not bool(np.isfinite(b.logits).all())}
@@ -67,7 +70,8 @@ def reduce_pair(ref_path, cand_path, fmt="steps", **reader_kw):
         raise HistoryMismatch("no rows")
     arrays = _arrays(rows, FIELDS)
     arrays["label"] = np.asarray(labels, dtype=np.int64)
-    info = {"rows": len(rows), "vocab": vocab, "format": fmt, "ref_sha256": h_ref.hexdigest(),
+    info = {"rows": len(rows), "vocab": vocab, "format": fmt, "first_position": first_position,
+            "ref_sha256": h_ref.hexdigest(),
             "cand_sha256": h_cand.hexdigest(), "bitwise_identical": bool(identical), **unscored_nonfinite}
     return arrays, info
 

@@ -55,6 +55,22 @@ inline std::size_t check_slot_windows(std::string_view who, std::span<const sess
     return rows;
 }
 
+// Keep each lane's window intact and in order when one logical round
+// needs several physical forwards. The caller validates the whole round first.
+template <class Run>
+void for_each_slot_pass(std::span<const session::SlotRows> windows, std::uint32_t physical_rows, Run&& run) {
+    std::size_t first = 0, offset = 0;
+    while (first < windows.size()) {
+        std::size_t end = first, rows = 0;
+        while (end < windows.size() && rows + windows[end].rows <= physical_rows)
+            rows += windows[end++].rows;
+        if (end == first) throw std::logic_error("slot window exceeds the physical pass");
+        run(first, end - first, offset, rows);
+        first = end;
+        offset += rows;
+    }
+}
+
 // One decode row per lane.
 inline void check_slot_decode(std::string_view who, std::span<const std::uint32_t> slots, std::size_t tokens,
                               std::size_t top, SlotWindowLimits limits) {

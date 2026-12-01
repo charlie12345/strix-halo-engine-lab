@@ -33,6 +33,17 @@ private:
 };
 
 constexpr std::uint32_t winner = 2065;
+class Draft final : public e::DraftSession {
+public:
+    std::array<std::uint32_t,7> propose(std::uint32_t, std::uint64_t) override {
+        std::array<std::uint32_t,7> result;
+        result.fill(winner);
+        return result;
+    }
+    bool wants_taps() const override { return false; }
+    void append(std::span<const float>, std::span<const std::uint64_t>) override {}
+};
+
 class Backend final : public e::Backend {
 public:
     Backend() {
@@ -103,7 +114,7 @@ std::vector<std::uint32_t> ids(const sv::Json& receipt) {
 
 void verify(const char* tokenizer_path) {
     Backend backend;
-    const auto drafts = []() -> std::unique_ptr<e::DraftSession> { throw std::runtime_error("sampled request opened a drafter"); };
+    const auto drafts = [] { return std::make_unique<Draft>(); };
     auto tokenizer = g::serve::Tokenizer::load(tokenizer_path);
     e::Api api(backend,tokenizer,drafts,e::DraftMode::off,"model");
 
@@ -155,6 +166,9 @@ void verify(const char* tokenizer_path) {
     const auto sampled = run(body);
     check(sampled.find("sampling")->as_string() == "sampling-v1","sampling receipt identity missing");
     check(ids(sampled) == expected && ids(run(body)) == expected,"HTTP sampling differs from shared absolute-position decisions");
+    body.set("dflash","off");
+    check(ids(run(body)) == expected,"disabling HTTP DFlash changed sampled IDs");
+    body.set("dflash","on");
     body.set("seed",37);
     const auto different = ids(run(body));
     check(different != expected,"different seeds produced identical IDs");
@@ -175,8 +189,11 @@ void verify(const char* tokenizer_path) {
     check(mixed.result(first).ids == expected && mixed.result(second).ids == different && mixed.result(plain).ids == greedy,
           "mixed cohort changed token IDs");
     check(mixed.result(first).rng_draws == 7+steps && mixed.result(plain).rng_draws == 0,"session progress cursor changed");
-    check(backend.exports == 5*steps,"sampled decode did not export exactly one capped row per token");
-    std::cout << "sampling-v1 matched the shared policy and absolute positions; same seed IDs match, different seeds differ, drafts off\n";
+    const auto& acceptance = mixed.result(first).acceptance;
+    check(acceptance.accepted > 0 && acceptance.eligible > acceptance.accepted,
+          "sampled windows must exercise both accepted and rejected proposals");
+    check(backend.exports > 6*steps,"sampled verification did not export speculative logits");
+    std::cout << "sampled DFlash matched the serial IDs and exercised acceptance and rollback\n";
 
     body.set("logit_bias",sv::parse_json("{\"2065\": 1}"));
     const auto invalid = request(api,"/v1/completions",body);

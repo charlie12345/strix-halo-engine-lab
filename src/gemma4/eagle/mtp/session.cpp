@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "strix/serve/cohort_decode.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -36,6 +37,7 @@ Drafter& Session::acquire_drafter() {
     return *drafter_;
 }
 Session::~Session() {
+    discard();
     if (release_ && drafter_) release_(std::move(drafter_));
 }
 std::array<std::uint32_t, 7> Session::propose(std::uint32_t anchor, std::uint64_t position) {
@@ -60,6 +62,20 @@ std::array<std::uint32_t, 7> Session::propose_window(std::uint32_t anchor, std::
     last_ = drafter.draft(in, k);
     for (std::uint32_t i = 0; i < k; ++i) out[i] = last_.tokens[i];
     return out;
+}
+bool Session::enqueue_proposal(const strix::serve::CohortProposal& lane) {
+    Inputs in;
+    if (lane.output != strix::serve::CohortOutput::greedy || lane.room == 0U ||
+        !inputs(lane.pending, lane.position, in))
+        return false;
+    auto& drafter = acquire_drafter();
+    drafter.set_statistics(0);
+    return drafter.enqueue_draft(in, std::min(lane.room, max_depth));
+}
+engine::DraftSession::RoundProposal Session::finish_proposal() {
+    auto& drafter = acquire_drafter();
+    last_ = drafter.finish_draft();
+    return {{last_.tokens, last_.depth, last_.depth, false}, drafter.timings().draft_ms};
 }
 #if defined(STRIX_G4_DRAFT_CONFIDENCE_API)
 engine::DraftSession::Confident Session::propose_confident(std::uint32_t anchor, std::uint64_t position, std::uint32_t kmax,
@@ -124,7 +140,10 @@ void Session::publish() {
     have_ = true;
     staged_ = false;
 }
-void Session::discard() noexcept { staged_ = false; }
+void Session::discard() noexcept {
+    if (drafter_) drafter_->discard_draft();
+    staged_ = false;
+}
 
 #if defined(STRIX_G4_DRAFT_KV_API)
 void Session::attach(engine::StreamState& state) {

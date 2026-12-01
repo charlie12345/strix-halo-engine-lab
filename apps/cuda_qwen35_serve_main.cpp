@@ -38,7 +38,7 @@ std::uint32_t number(std::string_view text, std::string_view flag) {
 
 Options parse(int argc, char** argv) {
     Options o;
-    o.engine.turbo_weights = q::TurboWeights::off;
+    o.engine.turbo_weights = q::TurboWeights::automatic;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         const auto next = [&]() -> std::string_view {
@@ -78,6 +78,7 @@ sv::CohortConfig schedule(q::CudaCohortBackend& backend, const Options& options)
     config.forward_prompts = options.mixed;
     config.context_draft = options.draft;
     if (!options.draft) config.max_draft = 0;
+    config.price_mixed_rows = options.draft && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
     config.trace_steps = options.trace;
     return config;
 }
@@ -126,12 +127,14 @@ private:
         config.request_timings = true;
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = options.mixed,
-                                     draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity()](sv::Json& value) {
+                                     draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity(),
+                                     lane_spec = options.draft && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)](sv::Json& value) {
             cohort(value);
             value.set("mixed_prefill", mixed);
             value.set("row_limit", std::uint64_t(q::CudaCohortSlots::max_rows));
             value.set("identity", identity);
             value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
+            value.set("lane_speculation", lane_spec);
         };
         return config;
     }
@@ -152,7 +155,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-cuda-qwen35-serve --model FILE [--slots N] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp] [--no-graphs] [--separate-prefill] [--trace-steps]"
-                         " [--devices FILE] [--device-id ID]\n";
+                         " [--devices FILE] [--device-id ID]\n"
+                         "Accepts native GGUF and converted Strix NVFP4 GGUF models.\n";
             return 0;
         }
         const auto options = parse(argc, argv);

@@ -58,6 +58,28 @@ struct Int8Symmetric {
     static constexpr int qmax = 127, qmin = -127;
 };
 
+// FP32 normalization can only move the rounded code by one. Recheck
+// against the adjacent exact FP64 midpoints to preserve scaled RN-even.
+inline std::uint8_t e4m3_scaled(double magnitude, double scale, double inverse) {
+    namespace sf = weight::scalar_float;
+    constexpr std::uint8_t last = 0x7eU;
+    auto code = sf::e4m3_encode(static_cast<float>(std::min(magnitude * inverse, 448.0)));
+    const auto midpoint = [&](unsigned lo) {
+        return 0.5 * (double{sf::e4m3(static_cast<std::uint8_t>(lo))} +
+                      double{sf::e4m3(static_cast<std::uint8_t>(lo + 1U))}) * scale;
+    };
+    const bool odd = (code & 1U) != 0U;
+    if (code > 0U) {
+        const double lower = midpoint(code - 1U);
+        if (magnitude < lower || (magnitude == lower && odd)) return static_cast<std::uint8_t>(code - 1U);
+    }
+    if (code < last) {
+        const double upper = midpoint(code);
+        if (magnitude > upper || (magnitude == upper && odd)) return static_cast<std::uint8_t>(code + 1U);
+    }
+    return code;
+}
+
 template <class T>
 float row_weight_value(T x) {
     if constexpr (std::is_same_v<T, float>) return x;
@@ -96,9 +118,7 @@ float encode_row_weight(Operand operand, std::span<const T> source, std::span<st
             codes[k] = static_cast<std::uint8_t>(weight::lowbit::detail::quantise<detail::Int8Symmetric>(
                 x, double{scale}, inverse));
         } else {
-            const auto magnitude =
-                weight::microscaled::detail::nearest_scaled_code<weight::scalar_float::e4m3, 0x7e>(
-                    std::fabs(double{x}), scale);
+            const auto magnitude = detail::e4m3_scaled(std::fabs(double{x}), scale, inverse);
             codes[k] = static_cast<std::uint8_t>(magnitude | (std::signbit(x) ? 0x80U : 0U));
         }
     }

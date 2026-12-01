@@ -17,6 +17,9 @@ vocabulary=200058
 # within its receipt caps. decode-arm (the low-bit default) uses --qualify-decode-weights to collect evidence on
 # BF16 prefill plus compact decode without a decision row. arm uses --qualify-weights (one image for all chunks).
 # STRIX_INKLING_GATE_ROUTE=route-prune qualifies the TURBO route cap with BF16 weights in decode mode.
+# STRIX_INKLING_GATE_ROUTE=hip-iu4 qualifies rotated IU4A4 on HIP prefill with the checkpoint's experts.
+# STRIX_INKLING_GATE_ROUTE=kv, STRIX_INKLING_GATE_KV=fp8|int8|int4|nvfp4 qualify paged KV
+# against paged BF16 with the same weights and route-tap protocol.
 # Each candidate process must report its route and the full identity of the opened pack, if used.
 # "resolved" checks a load-time image fingerprint supplied in STRIX_INKLING_GATE_PACK_IDENTITY.
 weight_policy=${STRIX_INKLING_GATE_WEIGHTS:-weights.attention_head.q8_0@1}
@@ -29,8 +32,22 @@ lowbit_candidate=0
 [[ $weight_policy == *q4_g64* || $weight_policy == *q6_g64* || $weight_policy == *sp4t* ]] && lowbit_candidate=1
 cand_route=${STRIX_INKLING_GATE_ROUTE:-$([[ $lowbit_candidate == 1 ]] && echo decode-arm || echo arm)}
 pack_identity=${STRIX_INKLING_GATE_PACK_IDENTITY:-}
+cand_kv=${STRIX_INKLING_GATE_KV:-}
 case "$cand_route" in
     arm) ;;
+    kv)
+        case "$cand_kv" in
+            fp8|int8|int4|nvfp4) ;;
+            *) echo "kv route requires STRIX_INKLING_GATE_KV=fp8|int8|int4|nvfp4" >&2; exit 2 ;;
+        esac
+        weight_policy=$default_policy
+        cand_storage=plain.bf16@1
+        lowbit_candidate=0
+        export STRIX_INK_KV_PAGED=1 STRIX_MOE_EXPERTS_NVFP4=0 STRIX_MOE_EXPERTS_SP3=0
+        export STRIX_INK_LOWBIT_HEAD=0 STRIX_INK_LOWBIT_TURBO=0 STRIX_INK_CUDA_SP4=0
+        export STRIX_INK_MOE_W4A4=0 STRIX_INKLING_DECODE_SPLIT=0 STRIX_INK_PREFILL_FP8=0 STRIX_INK_VERIFY_ROWS=0
+        export STRIX_INK_DENSE_A4W4=0
+        ;;
     route-prune)
         cand_tier=${STRIX_INKLING_GATE_TIER:-turbo}
         [[ $cand_tier == turbo ]] || { echo "route-prune requires the turbo tier" >&2; exit 2; }
@@ -38,14 +55,28 @@ case "$cand_route" in
         cand_storage=plain.bf16@1
         lowbit_candidate=0
         ;;
+    hip-iu4)
+        cand_tier=${STRIX_INKLING_GATE_TIER:-turbo}
+        [[ $cand_tier == turbo ]] || { echo "hip-iu4 requires the turbo tier" >&2; exit 2; }
+        weight_policy=$default_policy
+        cand_storage=plain.bf16@1
+        lowbit_candidate=0
+        unset STRIX_LOWBIT_PACK
+        export STRIX_INK_MOE_W4A4=0 STRIX_INK_PREFILL_BATCH=0 STRIX_INK_PREFILL_FP8=0 STRIX_INK_DENSE_A4W4=0
+        export STRIX_INK_KV_PAGED=0 STRIX_MOE_EXPERTS_NVFP4=0 STRIX_MOE_EXPERTS_SP3=0 STRIX_MOE_EXPERTS_C1=0
+        export STRIX_INK_INTEGER_PREFILL_DENSE=0 STRIX_INK_INTEGER_PREFILL_MOE=0
+        export STRIX_INK_LOWBIT_HEAD=0 STRIX_INK_LOWBIT_TURBO=0 STRIX_INK_CUDA_SP4=0
+        export STRIX_INK_TENSOR_HEAD=0 STRIX_INK_TENSOR_ATTENTION=0 STRIX_INK_TENSOR_DRAFT=0
+        ;;
     row|decode-arm) [[ $lowbit_candidate == 1 ]] || { echo "$cand_route needs a low-bit candidate policy" >&2; exit 2; } ;;
     resolved)
         [[ $pack_identity =~ ^[0-9a-f]{64}$ ]] || { echo "resolved route needs a complete pack fingerprint" >&2; exit 2; }
         ;;
-    *) echo "STRIX_INKLING_GATE_ROUTE must be row, decode-arm, arm or resolved" >&2; exit 2 ;;
+    *) echo "STRIX_INKLING_GATE_ROUTE must be row, decode-arm, arm, resolved, route-prune, hip-iu4 or kv" >&2; exit 2 ;;
 esac
 ticket_settings="tier=$cand_tier policy=$weight_policy storage=$cand_storage route=$cand_route"
 if [[ $cand_route == resolved ]]; then ticket_settings+=" pack=$pack_identity"; fi
+if [[ $cand_route == kv ]]; then ticket_settings+=" layout=paged128 kv=$cand_kv"; fi
 
 usage() {
     echo "usage: $0 arm BIN MODEL MANIFEST OUT REF|REF2|NULL|CAND|CANDF|NULLF prefill|decode [--case NAME ...] [ENGINE_ARGS...]" >&2
@@ -58,6 +89,7 @@ fail() { echo "$*" >&2; exit 2; }
 
 read_windows() {
     case "$mode" in prefill|decode) ;; *) usage ;; esac
+    if [[ $cand_route == hip-iu4 && $mode != prefill ]]; then fail "hip-iu4 requires prefill mode"; fi
     manifest=$(realpath -- "$manifest")
     out=$(realpath -m -- "$out")
     local evidence
@@ -213,9 +245,12 @@ case "$action" in
         fi
         tier=exact
         weight_args=(--no-weight-q8)
+        kv_args=()
+        if [[ $cand_route == kv || $cand_route == hip-iu4 ]]; then kv_args=(--kv bf16); fi
         for option in "$@"; do
             case "$option" in
                 --case|--profile|--qualify-q8|--qualify-weights|--qualify-decode-weights|--no-weight-q8|--gate-*) fail "the gate kit controls $option" ;;
+                --kv|--kv=*) if [[ ${#kv_args[@]} != 0 ]]; then fail "the $cand_route gate controls $option"; fi ;;
             esac
         done
         case "$arm" in
@@ -237,7 +272,9 @@ case "$action" in
                         weight_args=(--qualify-decode-weights "$weight_policy")
                         ;;
                     arm) weight_args=(--qualify-weights "$weight_policy") ;;
+                    kv) kv_args=(--kv "$cand_kv") ;;
                     route-prune) export STRIX_INK_ROUTE_PRUNE=1 ;;
+                    hip-iu4) export STRIX_INK_MOE_W4A4=iu4 ;;
                     resolved) weight_args=() ;;
                 esac
                 ;;
@@ -269,15 +306,31 @@ case "$action" in
         mkdir -p -- "$out/log"
         process_log="$out/log/$arm.$(date +%s).$$.process.stderr"
         status=0
-        timeout -k 2s "${STRIX_INKLING_GATE_TIMEOUT:-110s}" "$binary" "$model" "$@" --profile "$tier" "${weight_args[@]}" \
+        timeout -k 2s "${STRIX_INKLING_GATE_TIMEOUT:-110s}" "$binary" "$model" "$@" --profile "$tier" "${weight_args[@]}" "${kv_args[@]}" \
             --gate-manifest "$capture_manifest" --gate-out "$out" --gate-arm "$arm" --gate-rows "$rows" --gate-mode "$mode" \
             2> "$process_log" || status=$?
         cat -- "$process_log" >&2
         (( status == 0 )) || exit "$status"
         check_outputs "$arm" "${selected[@]}"
+        if [[ $cand_route == kv ]]; then
+            grep -Fxq 'kv_layout=paged128' "$process_log" &&
+                grep -Fq "strix-kv: {\"precision\":\"${kv_args[1]}\"" "$process_log" ||
+                fail "the $arm process did not execute paged ${kv_args[1]} KV"
+        fi
         if [[ $cand_route == route-prune && ( $arm == CAND || $arm == CANDF ) ]]; then
             grep -Fxq 'Inkling route_prune inkling2-mini-route-prune@1' "$process_log" ||
                 fail "the candidate did not bind the route-prune policy: $arm ${selected[*]}"
+        fi
+        if [[ $cand_route == hip-iu4 ]]; then
+            case "$arm" in
+                CAND|CANDF)
+                    grep -Eq '^strix-moe-iu4a4 grouped-iu4a4-rot-v1 layers [1-9][0-9]*/[1-9][0-9]* ' "$process_log" ||
+                        fail "the candidate did not load rotated IU4A4 expert images: $arm ${selected[*]}"
+                    ;;
+                *)
+                    if grep -Fq 'strix-moe-iu4a4 ' "$process_log"; then fail "unexpected IU4A4 in the $arm arm"; fi
+                    ;;
+            esac
         fi
         if [[ -n $pack_line ]]; then
             # The pack this process opened (full identity) and the route it admitted: the decision row keeps the BF16
@@ -335,6 +388,7 @@ case "$action" in
         receipt="$out/qual-$mode.receipt"
         {
             echo "strix-gate-qual/v1 mode $mode tier $cand_tier policy $weight_policy storage $cand_storage route $cand_route inputs $inputs"
+            if [[ $cand_route == kv ]]; then echo "layout paged128 kv $cand_kv"; fi
             echo "reducer $(sha256sum < "$repo/tools/strix-gate/gate_v2.py" | cut -d' ' -f1) ${reducer_args[*]}"
             if [[ -f "$out/candidate.pack" ]]; then cat -- "$out/candidate.pack"; else echo "pack none"; fi
         } > "$receipt"

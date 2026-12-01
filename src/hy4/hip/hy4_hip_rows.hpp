@@ -9,6 +9,7 @@
 // k rows (position p0 + k, token history cut); the device rows of the rejected positions are rewritten by the next pass
 // before any read, which holds when every ring is sized for the verify rows (check_rewind below replays it).
 // Home: src/hy4 (binding: Hy4 positions / rings data); the controller, proposer and Arbiter are shared (strix::spec).
+#include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/env_flags.hpp"
@@ -41,6 +42,11 @@ namespace strix::hy4::hipbind::rows {
 // Rows of one verify pass: the q8_rows direct / stepped forms keep the single-row arithmetic up to 8 rows and the shared
 // device greedy selects 1..8 rows (strix::hip_greedy_rows_max).
 inline constexpr std::uint32_t kMaxVerifyRows = 8;
+inline constexpr std::uint32_t kMaxServeSlots = 32;
+// Keep at least one full window beyond the live anchors.
+[[nodiscard]] constexpr std::uint32_t serve_verify_rows(std::uint32_t slots) {
+    return std::max(kMaxVerifyRows, slots + kMaxVerifyRows - 1U);
+}
 // Seeds of the speculative decode (the record route, strix-hy4-rows --mtp): the verify-pass byte model's bandwidth (GB/s)
 // and the chain's stated confidence, the host oracle's prose conditionals P(run >= k) .714 .452 .197 .133 .034 .017.
 inline constexpr double kVerifySeedGbps = 207.0;
@@ -238,6 +244,17 @@ public:
         std::copy_n(greedy.begin(), n, host);
     }
     [[nodiscard]] bool has_mtp() const { return f_.has_nextn(); }
+    using MtpSlotRow = Forward::MtpSlotRow;
+    static constexpr std::uint32_t kMtpRoundFeed = Forward::kMtpRoundFeed;
+    void mtp_slot_rows(const MtpSlotRow* input, std::uint32_t count, bool post)
+        requires requires(Fwd& f) { f.mtp_slot_rows(std::span(input, count), post); } {
+        f_.mtp_slot_rows(std::span(input, count), post);
+    }
+    std::uint32_t* mtp_round_feed() requires requires(Fwd& f) { f.mtp_round_feed(); } { return f_.mtp_round_feed(); }
+    void mtp_round_read(std::uint32_t count, std::uint32_t* host)
+        requires requires(Fwd& f) { f.mtp_round_read(count, host); } {
+        f_.mtp_round_read(count, host);
+    }
     void select_mtp_slot(std::uint32_t slot) { f_.bind_slot(slot); }
     MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows, std::uint32_t pos0, bool want_top) {
         return mtp_.mtp_forward(next, hidden, rows, pos0, want_top);
@@ -465,9 +482,29 @@ template <class Fwd>
 class RowsTarget final : public spec::VerifyTarget {
 public:
     explicit RowsTarget(Fwd& f, MtpDrafter<Fwd>* chain = nullptr) : f_(f), chain_(chain) {}
+    [[nodiscard]] bool supports_row_rule(bool sampled) const override { return !sampled || kScores; }
+    void set_row_rule(const spec::RowRule& rule) override {
+        rule_ = rule;
+        if constexpr (kDeviceSampling) {
+            if (rule_.sampled()) sampler_.emplace(rule_.make_sampler());
+            else sampler_.reset();
+        }
+    }
+    void set_first_position(std::uint64_t position) override { first_position_ = position; }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
+        verify_rows(tokens, greedy, false);
+        if (rule_.sampled()) {
+            if constexpr (kDeviceSampling) {
+                if (f_.sample_verify_rows(0U, *sampler_, first_position_, greedy)) return;
+            }
+            spec::select_linear_rows(tokens.subspan(1), greedy, [&](std::uint32_t row) {
+                return rule_.row_token(logits(row), first_position_ + row);
+            });
+        }
+    }
+    void verify_rows(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy, bool scores) {
         const auto t0 = std::chrono::steady_clock::now();
-        f_.forward_rows(tokens, false);  // synchronises
+        f_.forward_rows(tokens, scores);  // synchronises
         verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const auto g = f_.rows_greedy();
         const auto R = static_cast<std::uint32_t>(tokens.size());
@@ -476,16 +513,36 @@ public:
         if constexpr (requires { f_.rows_hidden(); })
             if (chain_) chain_->observe_verify(typename MtpEngine<Fwd>::Rows{nullptr, nullptr, f_.rows_hidden()}, R);
     }
+    std::span<const float> logits(std::uint32_t row) {
+        if constexpr (kScores) {
+            logits_.resize(f_.config().vocab);
+            f_.read_f32(f_.rows_logits_device() + std::size_t(row) * logits_.size(), logits_.size(), logits_.data());
+            return logits_;
+        }
+        throw std::logic_error("Hy4 target cannot read verification logits");
+    }
     void commit(std::uint32_t k) override { f_.commit_rows(k); }
     [[nodiscard]] double verify_ms() const noexcept { return verify_ms_; }  // wall of the verify passes (receipt)
 
 private:
+    static constexpr bool kDeviceSampling = requires(Fwd& f, TokenSampler& sampler, std::span<std::uint32_t> ids) {
+        f.sample_verify_rows(0U, sampler, std::uint64_t{}, ids);
+    };
+    static constexpr bool kScores = requires(Fwd& f, float* host) {
+        f.read_f32(f.rows_logits_device(), std::size_t{}, host);
+        f.config().vocab;
+    };
     Fwd& f_;
     MtpDrafter<Fwd>* chain_;
+    spec::RowRule rule_;
+    std::optional<TokenSampler> sampler_;
+    std::uint64_t first_position_ = 0;
+    std::vector<float> logits_;
     double verify_ms_ = 0.0;
 };
 
 struct SpecOptions {
+    spec::RowRule row_rule;
     std::uint32_t max_rows = kMaxVerifyRows;  // anchor + drafts per pass
     std::vector<double> verify_ms;            // seeds ms[R - 1], R = 1 .. max_rows (fixed costs: the Arbiter's model)
     std::uint32_t trace = 0;                  // first steps printed by the caller from SpecResult::steps
@@ -692,7 +749,7 @@ inline SpecResult spec_run(std::uint64_t position, std::span<const std::uint32_t
         position + n, n, no_eos};
     const auto start = std::chrono::steady_clock::now();
     result.ids = spec::execute_block_token_continuation(
-        request, prompt, selector, target, options.max_rows, {}, {}, &result).generated_tokens;
+        request, prompt, selector, target, options.max_rows, {}, options.row_rule, &result).generated_tokens;
     result.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     // Receipt slots by name (mtp first) whatever the start order (ordered_arms).
     result.selector = arms.size() == 2U && (arms[0].name == "mtp" || arms[1].name == "mtp");

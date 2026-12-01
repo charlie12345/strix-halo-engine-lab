@@ -453,19 +453,18 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto one=resolve_http_bridge_capacity(10,cost,10,30,0,0);
         const auto two=resolve_http_bridge_capacity(10,cost,30,30,0,0);
         expect(one.slots==1 && two.slots==2 && !startup.http_batch_explicit,"Qwen HTTP: exercise measured auto capacity");
-        // An omitted policy follows the admitted route, as before the policy existed: the automatic cohort samples at
-        // two slots and one-slot pressure starts the single runner, which runs a positive temperature greedy ("downgrade").
+        // Both admitted runners honor the default sampling policy.
         auto auto_two=startup;
         expect(admit_http_batch_slots(auto_two,two.slots,false)==2 && auto_two.http_sampling_policy=="sample",
             "Qwen HTTP: automatic startup with two admitted slots samples");
         auto auto_one=startup;
-        expect(admit_http_batch_slots(auto_one,one.slots,false)==0 && auto_one.http_sampling_policy=="greedy",
+        expect(admit_http_batch_slots(auto_one,one.slots,false)==0 && auto_one.http_sampling_policy=="sample",
             "Qwen HTTP: automatic startup under one-slot pressure starts the single runner");
         auto pinned=parse(args); // --http-batch 2, --http-sampling omitted
         expect(admit_http_batch_slots(pinned,two.slots,false)==2 && pinned.http_sampling_policy=="sample",
             "Qwen HTTP: a fixed cohort with an omitted policy samples");
         pinned=parse(args);
-        expect(admit_http_batch_slots(pinned,one.slots,false)==0 && pinned.http_sampling_policy=="greedy",
+        expect(admit_http_batch_slots(pinned,one.slots,false)==0 && pinned.http_sampling_policy=="sample",
             "Qwen HTTP: a fixed cap under one-slot pressure falls back to the single runner");
         auto one_cohort=args;
         *(std::find(one_cohort.begin(),one_cohort.end(),"--http-batch")+1)="1";
@@ -494,24 +493,20 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         auto route_single=route;route_single.http_batch=0;
         expect(!serve_route_cohort(route_session) && !serve_route_cohort(route_live) && !serve_route_cohort(route_build) &&
                !serve_route_cohort(route_single),"Qwen HTTP: auto keeps the private route for session control, slot build and the single runner");
-        // Only an explicit --http-sampling sample is a startup requirement; it runs on AUTO too.
+        // Explicit sampling applies at either admitted capacity.
         auto explicit_sample=automatic;
         explicit_sample.insert(explicit_sample.end(),{"--http-sampling","sample"});
         auto sampling=parse(explicit_sample);
         expect(sampling.http_sampling_policy=="sample" && admit_http_batch_slots(sampling,two.slots,false)==2,
             "Qwen HTTP: --http-sampling sample alone admits the automatic cohort");
-        bool refused=false;
         sampling=parse(explicit_sample);
-        try { (void)admit_http_batch_slots(sampling,one.slots,false); }
-        catch(const std::runtime_error& e) { refused=std::string_view(e.what()).find("HTTP sampling capability")!=std::string_view::npos; }
-        expect(refused,"Qwen HTTP: explicit sampling refuses startup when capacity selects the single route");
+        expect(admit_http_batch_slots(sampling,one.slots,false)==0 && sampling.http_sampling_policy=="sample",
+            "Qwen HTTP: explicit sampling applies under one-slot pressure");
         auto capped=args;
         capped.insert(capped.end(),{"--http-sampling","sample"});
         auto capped_sampling=parse(capped);
-        refused=false;
-        try { (void)admit_http_batch_slots(capped_sampling,one.slots,false); }
-        catch(const std::runtime_error& e) { refused=std::string_view(e.what()).find("HTTP sampling capability")!=std::string_view::npos; }
-        expect(refused,"Qwen HTTP: explicit sampling with a cap refuses instead of changing its policy");
+        expect(admit_http_batch_slots(capped_sampling,one.slots,false)==0 && capped_sampling.http_sampling_policy=="sample",
+            "Qwen HTTP: explicit sampling with a cap survives fallback to the single runner");
         automatic.insert(automatic.end(),{"--http-sampling","reject"});
         auto rejecting=parse(automatic);
         expect(admit_http_batch_slots(rejecting,two.slots,false)==2 && rejecting.http_sampling_policy=="reject",
@@ -581,7 +576,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         setenv("STRIX_MTP_SAMPLED_ACCEPT","rejection",1);
         expect(parse(sampled).mtp.sampler_options.acceptance==SampledAcceptance::rejection,
             "Qwen CLI: explicit rejection reaches the sampler options");
-        refused=false;
+        bool refused=false;
         try { (void)parse(args); }
         catch(const std::invalid_argument& e) { refused=std::string_view(e.what()).find("by coupled acceptance")!=std::string_view::npos; }
         expect(refused,"Qwen HTTP: explicit rejection is refused during startup");
@@ -953,6 +948,45 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     }
     // Synthetic verified-asset/owner evidence, deliberately far below ceilings.
     memory.serving=[](const Options&) { return HttpServingMemory{gib_bytes,gib_bytes,gib_bytes,gib_bytes}; };
+    {
+        auto automatic = request;
+        automatic.options.context_explicit = false;
+        automatic.options.unqualified_context = false;
+        automatic.options.supplied_options.erase("--context");
+        automatic.options.supplied_options.erase("--unqualified-context");
+        auto observed = memory;
+        observed.available = 120U * gib_bytes;
+        const auto enough = resolve(automatic, observed);
+        validate_effective_startup(enough);
+        expect(enough.options.context_tokens == 36864U &&
+               enough.options.context_tokens == prompt_context_capacity(model, 32768U, 4096U) &&
+               enough.options.unqualified_context && enough.sources.at("--context") == OptionSource::automatic,
+            "omitted HTTP context reserves a 32K prompt plus generation using the CLI sizing rule");
+        auto short_model = model;
+        short_model.max_position_embeddings = 16384U;
+        const auto capped = resolve_effective_config(automatic, short_model, {}, manifest,
+            validated_model_content_identity, {true,true,true}, observed);
+        expect(capped.options.context_tokens == 16384U && capped.options.known_prefix_prefill_rows,
+            "automatic HTTP capacity honours the native model bound");
+
+        const auto estimate = observed.estimate;
+        observed.estimate = [&](const Options& trial) {
+            auto required = estimate(trial);
+            if (trial.context_tokens > 8192U) required.state_d1 += 32U * gib_bytes;
+            return required;
+        };
+        const auto pressure = resolve(automatic, observed);
+        validate_effective_startup(pressure);
+        expect(pressure.options.context_tokens == 8192U &&
+               pressure.serve_prefill_notice.find("context=36864 declined: ") != std::string::npos,
+            "HTTP memory pressure retries the complete plan at smaller context");
+        auto pinned = automatic;
+        pinned.options.context_explicit = pinned.options.unqualified_context = true;
+        pinned.options.context_tokens = 36864U;
+        const auto refused = resolve(pinned, observed);
+        expect(refused.options.context_tokens == 36864U && !refused.options.known_prefix_prefill_rows,
+            "an explicit HTTP context stays pinned even when it cannot fit");
+    }
     {
         // The serving guide uses one dense-A8 target organization for the tiled golden dump and HTTP replay.
         const auto recipe=read_mtp_bundle(STRIX_QWEN_MTP_RECIPE);

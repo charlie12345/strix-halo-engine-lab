@@ -10,7 +10,7 @@
 // glm/serve/glm_serve_control.hpp) over the Communicator's host path (control tag) and echoes its tokens, so a
 // cross-rank disagreement aborts both ranks.
 // Options (both ranks must pass the same engine options; hello refuses a mismatch):
-//   --slots S (default 8, <= 8 rows per step) --capacity C (positions per slot, default 8192)
+//   --slots S (default 8) --capacity C (positions per slot, default 8192)
 //   --serial or STRIX_GLM_SERVE_BATCH=0: serial admission (one request at a time; the OFF switch of batching)
 //   --vision MMPROJ.gguf (rank 0; off by default): image parts of chat requests through the model's projector file
 //   (clip.projector_type = glm5v). The tower runs on the host CPU; the rows reach rank 1 in an embed frame. Needs a
@@ -1288,10 +1288,8 @@ int main(int argc, char** argv) {
         if (strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) serve_mtp = false;
         bool serve_g2 = true;
         if (const char* g = std::getenv("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
-        const bool batch_mtp_catchup = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_BATCH_CATCHUP");
         const bool sparse_g2 = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_SPARSE");
         if (mtp_cycles == 0 || mtp_cycles > gs::kMaxMtpCycles) throw std::invalid_argument("--mtp-cycles 1..64");
-        if (opt.slots == 0 || opt.slots > gs::kMaxRows) throw std::invalid_argument("--slots must be 1..8 (rows per step)");
         if (opt.capacity == 0 || opt.capacity % 4 != 0) throw std::invalid_argument("--capacity must be a positive multiple of 4");
         if (opt.world != 1 && opt.world != 2) throw std::invalid_argument("--world 1|2");
         if (opt.rank >= opt.world) throw std::invalid_argument("--rank must be < --world");
@@ -1327,6 +1325,18 @@ int main(int argc, char** argv) {
         // the shared default, as on main).
         const auto sampler_options = strix::validate_sampling_startup_environment(eff.sampled_mtp.acceptance());
         const bool mtp_on = eff.mtp_spec.value == "1" && (eff.prefill == "gemv" || eff.prefill == "ref");
+        // Lane speculation follows the shared regime (on while the cohort is at most kLaneSpecRegimeMaxLive wide) when
+        // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit.
+        const char* lane_spec_env = strix::envcfg::text("STRIX_GLM_SERVE_LANE_SPEC");
+        const bool lane_spec_explicit = lane_spec_env != nullptr && *lane_spec_env != '\0';
+        const auto lane_spec = sv::pair_lane_spec_default("STRIX_GLM_SERVE_LANE_SPEC", mtp_on && serve_g2);
+        const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;
+        if (wide_cohort) cohort_route = true;
+        const bool batch_mtp_catchup = lane_spec == sv::PairLaneSpec::speculate ||
+            strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_BATCH_CATCHUP");
+        const auto slot_limit = wide_cohort ? sv::kPairLaneSpecSlots : gs::kMaxRows;
+        if (opt.slots == 0 || opt.slots > slot_limit)
+            throw std::invalid_argument("--slots must be 1.." + std::to_string(slot_limit));
         if (!deployment.file.empty() || deployment.check) {
             opt.mtp = mtp_on; opt.spec = mtp_on;
             std::string refusal;
@@ -1357,7 +1367,7 @@ int main(int argc, char** argv) {
                         mtp_on ? "on" : "off", eff.kmax, eff.adaptive ? 1 : 0, mtp_cycles);
             std::printf("serve route=%s packed-mtp=%s (STRIX_GLM_SERVE_G2_BATCH_CATCHUP, requires G2)\n",
                         cohort_route ? "cohort" : "lead", batch_mtp_catchup && serve_g2 && mtp_on ? "requested" : "off");
-            // Sampled requests through MTP at C1 (resolved row serve_sampled_mtp; opt-in until its pair gates pass).
+            // Sampled requests through MTP at C1 use the resolved acceptance rule.
             std::printf("serve sampled-mtp=%s (STRIX_GLM_SERVE_SAMPLED_MTP, identity %s) sampled-accept=%s\n",
                         eff.sampled_mtp.on() ? (mtp_on ? eff.sampled_mtp.name() : "off (MTP off)") : "off",
                         eff.sampled_mtp.identity(),
@@ -1417,7 +1427,8 @@ int main(int argc, char** argv) {
             const std::uint64_t serving_contract = (serial ? 1U : 0U) | (serve_g2 ? 2U : 0U) |
                 (prefill_chunk_mtp ? 4U : 0U) | (!import_listen.empty() ? 8U : 0U) |
                 (import_dsa_once ? 16U : 0U) | (import_index_tail ? 32U : 0U) | (cohort_route ? 64U : 0U) |
-                (batch_mtp_catchup ? 128U : 0U) | (sparse_g2 ? 256U : 0U) | (std::uint64_t{mtp_cycles} << 32U);
+                (batch_mtp_catchup ? 128U : 0U) | (sparse_g2 ? 256U : 0U) |
+                (static_cast<std::uint64_t>(lane_spec) << 9U) | (std::uint64_t{mtp_cycles} << 32U);
             turbo_prefill_device = rd::agree_glm_pair(*transport, opt, eff, true, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, 0U, serving_contract, turbo_prefill_device);
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
@@ -1477,7 +1488,9 @@ int main(int argc, char** argv) {
                 comm->transport().note_peer_response();
             };
         }
-        gs::Channel ch(std::move(wire), opt.rank);
+        gs::Channel ch(std::move(wire), opt.rank, [&](const char* reason) {
+            if (comm) comm->cancel_pending(reason);
+        });
         gs::Hello hello;
         hello.prefix_cache_bytes = prefix_cache_bytes;
         hello.model_hash = model_hash(opt.model_dir);
@@ -1515,6 +1528,11 @@ int main(int argc, char** argv) {
         hello.mtp = mtp_on ? 1U : 0U;
         hello.mtp_kmax = eff.kmax;
         const bool g2_on = mtp_on && serve_g2 && eng.verify_multi_supported();
+        if (lane_spec == sv::PairLaneSpec::speculate && !g2_on)
+            throw std::invalid_argument(lane_spec_explicit
+                ? "STRIX_GLM_SERVE_LANE_SPEC=1 requires served G2 MTP"
+                : "lane speculation (default on) requires served G2 MTP with multi-slot verify: "
+                  "set STRIX_GLM_SERVE_LANE_SPEC=0 for this attention path");
         if (mtp_on && serve_g2 && !g2_on)
             std::printf("rank %u: batched self-speculation off (the attention seam verifies one slot per call)\n", opt.rank);
         // Bit 3 identifies the packed MTP result frame. Older peers
@@ -1680,7 +1698,9 @@ int main(int argc, char** argv) {
             cc.slots = opt.slots;
             cc.capacity = opt.capacity;
             cc.mtp = g2_on;  // drafts need the multi-slot verify (Engine::verify_multi)
-            cc.kmax = g2_on ? eff.kmax : 0U;
+            cc.kmax = g2_on && lane_spec != sv::PairLaneSpec::plain ? eff.kmax : 0U;
+            cc.lane_spec = lane_spec;
+            cc.lane_spec_regime = !lane_spec_explicit;
             cc.sparse_drafts = sparse_g2;
             cc.batch_mtp = batch_mtp_catchup;
             cc.prefill_chunk = prefill_chunk;
@@ -1696,6 +1716,9 @@ int main(int argc, char** argv) {
             std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s\n",
                         opt.rank, cc.slots, cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0,
                         g2_on && cc.batch_mtp ? "on" : "off");
+            if (wide_cohort)
+                std::printf("rank %u: GLM lane-spec=%s round-rows=%u verify-pass-rows=%u\n", opt.rank,
+                            sv::pair_lane_spec_name(lane_spec), local->rows_per_round(), local->rows_per_forward());
             if (opt.rank != 0) {
                 if (!comm) throw std::logic_error("--cohort: rank 1 without a link");
                 const auto rounds = sv::follow_cohort(*local, comm->transport(), replica);
@@ -1732,6 +1755,10 @@ int main(int argc, char** argv) {
             std::printf("rank %u: %s", opt.rank, scheduling.prompt_group.describe().c_str());
             // STRIX_GLM_SERVE_COHORT_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
             scheduling.trace_steps = strix::envcfg::flag("STRIX_GLM_SERVE_COHORT_TRACE", false, strix::EnvFlagMatch::exact);
+            if (wide_cohort && scheduling.trace_steps)
+                hooks.finished = [](const sv::GenerationJob& job, const sv::CohortResult& result) {
+                    sv::trace_pair_lane_ids(job.prompt, result);
+                };
             sv::CohortSession cohort(queue, *served, std::move(scheduling), std::move(hooks));
             sv::ApiConfig config;
             config.model_id = model_id;

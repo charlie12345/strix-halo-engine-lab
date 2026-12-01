@@ -41,11 +41,12 @@ inline constexpr std::uint32_t kCohortServingSlots = 64U;
 [[nodiscard]] std::uint32_t fixed_kv_slots(std::uint64_t budget, std::uint64_t slot_bytes,
                                           std::uint32_t rows, std::uint32_t cap = 0);
 
-// Admit fixed resident slots after the decoder has allocated one slot, its
-// weights and workspace. Cap the free capacity by declared total device memory
-// and leave one eighth of the remaining bytes for runtime headroom.
+// Admit resident slots after weights and workspace. Linear slots already
+// paid for slot zero. Lazy slots reserve the full worst case from remaining
+// memory. Leave one eighth of that memory for runtime headroom.
 [[nodiscard]] std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total,
-    std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows);
+    std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
+    bool first_slot_charged = true);
 
 // resident_kv_slots beside an optional resident plane (`plane_bytes`, already allocated when `free` was read) that only
 // speeds a path whose result is the same without it (e.g. an EXACT screened greedy head plane): the plane stays only
@@ -58,7 +59,7 @@ struct PlaneKvSlots {
 };
 [[nodiscard]] PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total,
     std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
-    std::uint64_t plane_bytes);
+    std::uint64_t plane_bytes, bool first_slot_charged = true);
 
 // Cycle time model: fixed_ms + row_ms * rows + lane_ms * running lanes + draft_row_ms * drafted rows,
 // plus draft_fixed_ms when any extra row is bought. A lane with r rows drafts r - 1 of them.

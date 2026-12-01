@@ -30,8 +30,8 @@
 #include "glm/serve/glm_serve_import.hpp"
 #include "glm/serve/glm_serve_prefix_cache.hpp"
 #include "strix/pair/embed_frame.hpp"
+#include "strix/pair/control_channel.hpp"
 #include "strix/pair/handshake.hpp"
-#include "strix/pair/lockstep.hpp"
 
 namespace strix::glm::serve {
 
@@ -220,28 +220,21 @@ inline std::uint64_t fnv1a64(const std::string& text, std::uint64_t h = ::strix:
 
 using strix::pair::ProtocolError;
 
-using Block = std::array<std::byte, kControlBytes>;
+using ControlFrame = strix::pair::ControlFrame<kControlBytes>;
+using Block = ControlFrame::Block;
 
-inline Block encode(const Control& c) {
-    Block b{};
-    std::memcpy(b.data(), &c, sizeof(Control));
-    return b;
-}
+inline Block encode(const Control& c) { return ControlFrame::encode<sizeof(Control)>(c); }
 
 // Structural validation of a received block (independent of the round state).
 inline Control decode(const Block& b) {
-    Control c;
-    std::memcpy(&c, b.data(), sizeof(Control));
-    if (c.magic != kControlMagic) throw ProtocolError("control channel: bad magic from the peer");
-    if (c.version != kControlVersion)
-        throw ProtocolError("control channel: protocol version " + std::to_string(c.version) + " from the peer, expected " +
-                            std::to_string(kControlVersion));
+    const auto c = ControlFrame::decode<Control>(b);
+    strix::pair::check_control_magic(kControlMagic, c.magic);
+    strix::pair::check_control_version(kControlVersion, c.version);
     if (c.cmd > static_cast<std::uint32_t>(Cmd::prefix_pressure)) throw ProtocolError("control channel: unknown command");
     if (c.cycles > kMaxMtpCycles) throw ProtocolError("control channel: too many MTP cycles");
     if (c.nrows > kMaxRows) throw ProtocolError("control channel: more than 8 rows");
     if (c.pslot >= 32) throw ProtocolError("control channel: prefill slot out of range");
-    for (std::size_t b2 = sizeof(Control); b2 < kControlBytes; ++b2)
-        if (b[b2] != std::byte{0}) throw ProtocolError("control channel: non-zero padding");
+    ControlFrame::check_padding(b, sizeof(Control));
     return c;
 }
 
@@ -323,42 +316,49 @@ inline bool consecutive_slots(std::span<const WireRow> rows) {
 class Channel {
 public:
     using Wire = std::function<void(std::span<const std::byte>, std::span<std::byte>, std::uint32_t layer, std::uint64_t request)>;
-    Channel(Wire wire, std::uint32_t rank) : wire_(std::move(wire)), lock_(rank) {}
+    using FailureNotice = std::function<void(const char*)>;
+    Channel(Wire wire, std::uint32_t rank, FailureNotice notify = {})
+        : wire_(std::move(wire)), notify_(std::move(notify)), lock_(rank) {}
 
     // One round: fills the bookkeeping fields of `mine` and returns the peer's block after every check.
-    Control exchange(Control mine) {
-        mine.magic = kControlMagic;
-        mine.version = kControlVersion;
-        const strix::pair::LockstepHeader head = lock_.header();
-        mine.round = head.round;
-        mine.ack_round = head.ack_round;
-        mine.rank = head.rank;
-        mine.echo_round = echo_round_;
-        mine.echo_count = echo_count_;
-        mine.echo_token = echo_token_;
-        mine.echo_hash = echo_hash_;
-        Control peer;
-        if (!wire_) {
-            peer = mine;
-            peer.rank = head.rank ^ 1U;
-        } else {
-            const Block out = encode(mine);
-            Block in{};
-            wire_(out, in, 0, head.round);
-            peer = decode(in);
-        }
-        lock_.check({peer.round, peer.ack_round, peer.rank});
-        if (peer.echo_round != echo_round_ || peer.echo_count != echo_count_ || peer.echo_token != echo_token_ ||
-            peer.echo_hash != echo_hash_)
-            throw ProtocolError("cross-rank token mismatch: round " + std::to_string(echo_round_) + " local count " +
-                                std::to_string(echo_count_) + " last " + std::to_string(echo_token_) + " hash " +
-                                std::to_string(echo_hash_) + ", peer round " + std::to_string(peer.echo_round) + " count " +
-                                std::to_string(peer.echo_count) + " last " + std::to_string(peer.echo_token) + " hash " +
-                                std::to_string(peer.echo_hash));
-        lock_.accept({peer.round, peer.ack_round, peer.rank});
-        return peer;
+    Control exchange(Control mine) { return exchange_checked(mine, [](const Control&) {}); }
+
+private:
+    template<class Validate>
+    Control exchange_checked(Control mine, Validate&& validate) {
+        using PairControl = strix::pair::ControlChannel;
+        return PairControl::with_failure_notice([&] {
+            mine.magic = kControlMagic;
+            mine.version = kControlVersion;
+            const auto head = lock_.header();
+            PairControl::stamp(mine, head);
+            mine.echo_round = echo_round_;
+            mine.echo_count = echo_count_;
+            mine.echo_token = echo_token_;
+            mine.echo_hash = echo_hash_;
+            Control peer = mine;
+            if (wire_) {
+                peer = decode(ControlFrame::exchange(encode(mine), [&](auto out, auto in) {
+                    wire_(out, in, 0, head.round);
+                }));
+            } else {
+                peer.rank ^= 1U;
+            }
+            PairControl::accept(lock_, PairControl::header(peer), [&] {
+                if (peer.echo_round != echo_round_ || peer.echo_count != echo_count_ || peer.echo_token != echo_token_ ||
+                    peer.echo_hash != echo_hash_)
+                    throw ProtocolError("cross-rank token mismatch: round " + std::to_string(echo_round_) + " local count " +
+                                        std::to_string(echo_count_) + " last " + std::to_string(echo_token_) + " hash " +
+                                        std::to_string(echo_hash_) + ", peer round " + std::to_string(peer.echo_round) + " count " +
+                                        std::to_string(peer.echo_count) + " last " + std::to_string(peer.echo_token) + " hash " +
+                                        std::to_string(peer.echo_hash));
+                validate(peer);
+            });
+            return peer;
+        }, [&](const char* reason) { if (notify_) notify_(reason); });
     }
 
+public:
     // Prompt tokens after a prefill block: the lead sends `tokens`, the follower receives `n` of them.
     // k0: index of the first message inside the round (a second transfer of one round takes its own range).
     void tokens(std::vector<std::uint32_t>& tokens, std::size_t n, bool sender, std::size_t k0 = 0) {
@@ -392,10 +392,12 @@ public:
         c.hello = mine;
         c.pflags = (sampling ? kHelloSamplingVote : 0U) |
             (turbo_prefill && *turbo_prefill ? kHelloTurboPrefillVote : 0U);
-        const Control peer = exchange(c);
-        if (peer.cmd != static_cast<std::uint32_t>(Cmd::hello)) throw ProtocolError("control channel: peer did not open with hello");
-        const std::string m = hello_mismatch(mine, peer.hello);
-        if (!m.empty()) throw ProtocolError("hello mismatch between the ranks: " + m);
+        const Control peer = exchange_checked(c, [&](const Control& message) {
+            if (message.cmd != static_cast<std::uint32_t>(Cmd::hello))
+                throw ProtocolError("control channel: peer did not open with hello");
+            const std::string m = hello_mismatch(mine, message.hello);
+            if (!m.empty()) throw ProtocolError("hello mismatch between the ranks: " + m);
+        });
         if (turbo_prefill) *turbo_prefill = (c.pflags & peer.pflags & kHelloTurboPrefillVote) != 0;
         return (c.pflags & peer.pflags & kHelloSamplingVote) != 0;
     }
@@ -422,6 +424,7 @@ public:
 
 private:
     Wire wire_;
+    FailureNotice notify_;
     strix::pair::Lockstep lock_;
     std::uint64_t echo_round_ = kNoRound;
     std::uint32_t echo_count_ = 0, echo_token_ = 0, echo_hash_ = ::strix::serve::resident::kFnv32Offset;

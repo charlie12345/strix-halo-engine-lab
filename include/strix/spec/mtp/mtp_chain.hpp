@@ -262,8 +262,8 @@ public:
     }
     [[nodiscard]] std::uint64_t prelaunched() const { return prelaunched_; }  // draft_prelaunch() drafts
     // One decode round of drafts over several chains (MtpRoundEngine): chains[i] (slot slots[i]) drafts k[i] ids (0 =
-    // none) into out[i]. Catch-up rows of every chain share passes of up to rows_max rows, then depth step j runs one row
-    // per chain still drafting; the ids are read once. Same inputs, positions and caches as each chain's own draft()
+    // none) into out[i]. Catch-up and each depth step share passes of up to rows_max rows. Each depth step runs one row
+    // per chain still drafting, and the ids are read once. Same inputs, positions and caches as each chain's own draft()
     // (no prefix), so a chain's state after the round is the state its own draft would leave. Returns false (nothing
     // run) when the engine has no round hook, a chain drafts sampled (host logits) or the ids would not fit the feed.
     static bool draft_round(Engine& e, std::span<MtpChain* const> chains, std::span<const std::uint32_t> slots,
@@ -333,6 +333,7 @@ public:
                     rows.push_back(row);
                     ++c.calls_;
                     ++c.rows_;
+                    if (rows.size() == rows_max) run(post);
                 }
                 run(post);
             }

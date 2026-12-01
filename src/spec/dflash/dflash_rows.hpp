@@ -15,7 +15,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_DFLASH_HD __host__ __device__
@@ -27,6 +26,10 @@ namespace strix::spec::dflash::row_ops {
 
 inline constexpr unsigned kMaxTopK = resident_draft_max_support;
 inline constexpr unsigned kTopChunks = 1024U;  // first top-k stage: interleaved chunks per row (coalesced reads)
+
+STRIX_DFLASH_HD inline float negative_infinity() {
+    return weight::scalar_float::u2f(0xff800000U);
+}
 
 STRIX_DFLASH_HD inline bool finite(float value) {
     return value - value == 0.0F;
@@ -44,7 +47,9 @@ struct WidenGraphTaps {
     const exec::DraftGraphInput* input;
     float* output;
     unsigned width;
+    unsigned* failure;
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        if (i == 0U && input->clear_failure) *failure = 0U;
         const auto row = i / width;
         output[i] = row < input->tap_rows
             ? row_ops::decode_bf16(input->taps[std::size_t{input->tap_begin} * width + i]) : 0.0F;
@@ -116,7 +121,7 @@ STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
 }
 
 STRIX_DFLASH_HD inline float rank_value(std::uint64_t key) {
-    if (key == 0U) return -std::numeric_limits<float>::infinity();
+    if (key == 0U) return negative_infinity();
     const auto ordered = static_cast<std::uint32_t>(key >> 32U);
     return weight::scalar_float::u2f((ordered & 0x80000000U) != 0U ? ordered ^ 0x80000000U : ~ordered);
 }
@@ -127,7 +132,7 @@ struct TopList {
     std::uint32_t id[K];
     STRIX_DFLASH_HD void clear() {
         for (unsigned i = 0; i < K; ++i) {
-            value[i] = -std::numeric_limits<float>::infinity();
+            value[i] = negative_infinity();
             id[i] = 0xffffffffU;
         }
     }
@@ -228,7 +233,7 @@ struct EdgeScores {
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
         const auto c = static_cast<unsigned>(i % K), p = static_cast<unsigned>((i / K) % K), j = static_cast<unsigned>(i / (K * K));
         if (j == 0U && p != 0U) {
-            scores[i] = -std::numeric_limits<float>::infinity();
+            scores[i] = negative_infinity();
             return;
         }
         const std::uint32_t prev = j == 0U ? (anchor < vocab ? anchor : vocab - 1U) : cand[std::size_t{j - 1U} * K + p];
@@ -237,7 +242,7 @@ struct EdgeScores {
         // sentinel id (or an invalid predecessor) to address the codebooks.
         if (prev >= vocab || next >= vocab) {
             reject(failure);
-            scores[i] = -std::numeric_limits<float>::infinity();
+            scores[i] = negative_infinity();
             return;
         }
         const std::uint16_t* a = pred + std::size_t{prev} * rank;
@@ -296,7 +301,7 @@ struct SamplePath {
         *batch = {};
         if (*failure != 0U) return;
         if (steps == 0U || steps >= exec::kResidentDraftVerifyRows || steps >= exec::resident_draft_verify_room(*input) ||
-            K == 0U || K > kMaxTopK || !(temperature > 0.0 && temperature <= std::numeric_limits<double>::max())) {
+            K == 0U || K > kMaxTopK || !(temperature > 0.0 && temperature - temperature == 0.0)) {
             *failure = 1U;
             return;
         }
@@ -304,57 +309,16 @@ struct SamplePath {
         for (unsigned row = 0U; row < steps; ++row) {
             const auto begin = std::size_t{row} * K;
             const float* edge = scores + (begin + previous) * K;
-            double mass[kMaxTopK];
-            double maximum = -std::numeric_limits<double>::infinity();
-            unsigned best = 0U;
-            for (unsigned col = 0U; col < K; ++col) {
-                const double scaled = static_cast<double>(edge[col]) / temperature;
-                if (!(scaled - scaled == 0.0)) {
-                    *failure = 1U;
-                    return;
-                }
-                if (scaled > maximum) {
-                    maximum = scaled;
-                    best = col;
-                }
-                mass[col] = scaled;
-            }
-            double sum = 0.0;
-            for (unsigned col = 0U; col < K; ++col) {
-                mass[col] = argmax ? static_cast<double>(col == best) : std::exp(mass[col] - maximum);
-                sum += mass[col];
-            }
             const auto position = std::uint64_t{input->frontier} + row + 1U;
             const auto draw = speculation_rng_detail::uniform(input->rng_key, position, coupled ?
                 SpeculationRandomDrawClass::serial_target : SpeculationRandomDrawClass::draft_proposal);
-            double cumulative = 0.0;
-            unsigned chosen = K;
-            unsigned last = best;
-            for (unsigned col = 0U; col < K; ++col) {
-                mass[col] /= sum;
-                if (mass[col] > 0.0) last = col;
-                cumulative += mass[col];
-                if (chosen == K && draw < cumulative) chosen = col;
-
-                const auto id = candidates[begin + col];
-                unsigned at = col;
-                while (at > 0U && tokens[begin + at - 1U] > id) {
-                    tokens[begin + at] = tokens[begin + at - 1U];
-                    probabilities[begin + at] = probabilities[begin + at - 1U];
-                    --at;
-                }
-                tokens[begin + at] = id;
-                probabilities[begin + at] = mass[col];
-            }
-            previous = chosen != K ? chosen : last;
-            const auto token = candidates[begin + previous];
-            auto& draft = batch->rows[row];
-            draft = {position, token, {tokens + begin, probabilities + begin, K}};
-            if (!valid_resident_token_draft(draft, position, vocabulary)) {
+            previous = sample_compact_draft_row(edge, candidates + begin, K, vocabulary, temperature, argmax, draw,
+                position, tokens + begin, probabilities + begin, batch->rows[row]);
+            if (previous == K) {
                 *failure = 1U;
                 return;
             }
-            picks[row] = token;
+            picks[row] = batch->rows[row].token;
         }
         batch->lease = input->lease;
         batch->count = steps;

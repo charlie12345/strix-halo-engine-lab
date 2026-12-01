@@ -7,6 +7,7 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -76,8 +77,10 @@ struct FakeExchanger {
         send_wire(bytes, tag);
     }
     // The engine's own framing code (xport/framed_exchange.hpp), as Exchanger::process() calls it.
-    strix::xport::FramedExchange<px::Header> frame{64};
+    strix::xport::BulkChannel<px::Header> frame{64};
     bool joined = false;
+    bool corrupt_crc = false;
+    bool bad_identity = false;
     strix::xport::FrameResult<px::Header> last;
     std::vector<std::size_t> landed_chunks;
     unsigned crc_waits = 0;
@@ -94,11 +97,17 @@ struct FakeExchanger {
             slab_published = upto;
         };
         const auto tx_crcs = [&] { ++crc_waits; return static_cast<const std::uint32_t*>(crcs.data()); };
+        const auto rx_crcs = [&] { return crcs.data() + (corrupt_crc ? 1 : 0); };
+        const auto agrees = [&](px::Header mine, px::Header peer) {
+            mine.magic = peer.magic;
+            return !bad_identity && std::memcmp(&mine, &peer, sizeof(peer)) == 0;
+        };
         landed_chunks.clear(); crc_waits = 0; slab_published = 0; slab_log.clear();
-        if (joined) last = frame.joined(wire, identity, px::kTrailerMagic, tx_slot.data(), rx_slot.data(), bytes, settings.chunk,
-            settings.crc, landed, tx_crcs);
-        else last = frame.rendezvous(wire, identity, px::kTrailerMagic, tx_slot.data(), rx_slot.data(), bytes, settings.chunk,
-            settings.crc, [&](const px::Header& peer) { require(std::memcmp(&peer, &identity, sizeof(peer)) == 0); }, landed, tx_crcs);
+        bool rx_started = false;
+        last = frame.exchange(wire, joined ? strix::xport::frame_joined : strix::xport::frame_rendezvous,
+            identity, px::kTrailerMagic, tx_slot, rx_slot, bytes, settings.chunk,
+            settings.crc, agrees, [&] { rx_started = true; }, landed, tx_crcs, rx_crcs);
+        require(rx_started == settings.crc);
         require(std::memcmp(&last.first, &identity, 8) != 0 || last.first_magic == px::kHeaderMagic);
         require(last.first.magic == last.first_magic && last.first.sequence == identity.sequence && last.first.bytes == bytes);
     }
@@ -207,7 +216,7 @@ void check_slab_route(bool joined, bool crc) {
     runtime.tx_slot = payload;
     runtime.rx_slot.assign(bytes, std::byte{0});
     if (joined) {
-        runtime.tx_slot.resize(bytes + strix::xport::FramedExchange<px::Header>::tail_bytes(count));
+        runtime.tx_slot.resize(bytes + strix::xport::BulkChannel<px::Header>::tail_bytes(count));
         runtime.rx_slot.resize(runtime.tx_slot.size());
     }
     for (std::size_t i = 0; i < count; ++i) runtime.crcs.push_back(static_cast<std::uint32_t>(i) ^ 0x1badcafeU);
@@ -255,7 +264,7 @@ void check_joined(std::size_t bytes, bool crc) {
     runtime.settings.crc = crc;
     const auto chunk = runtime.settings.chunk;
     const auto count = (bytes + chunk - 1) / chunk;
-    const auto tail = strix::xport::FramedExchange<px::Header>::tail_bytes(count);
+    const auto tail = strix::xport::BulkChannel<px::Header>::tail_bytes(count);
     Message payload(bytes);
     for (std::size_t i = 0; i < bytes; ++i) payload[i] = static_cast<std::byte>((i * 7U + 3U) % 253);
     runtime.tx_slot = payload; runtime.tx_slot.resize(bytes + tail);
@@ -308,6 +317,9 @@ void check_hello() {
         FrameHello peer; peer.forms = frame_rendezvous; std::memcpy(in.data(), &peer, sizeof(peer));
     };
     require(negotiate_frame_forms(legacy, frame_rendezvous | frame_joined) == frame_rendezvous);
+    bool incompatible = false;
+    try { (void)negotiate_frame_forms(legacy, frame_joined); } catch (const std::runtime_error&) { incompatible = true; }
+    require(incompatible);
     const auto old = [&](std::span<const std::byte>, std::span<std::byte> in) {
         px::Header header; std::memcpy(in.data(), &header, sizeof(header));
     };
@@ -323,13 +335,41 @@ void check_hello() {
     require(refused);
     require(negotiate_frame_forms(other, frame_rendezvous | frame_joined, 4194304) == (frame_rendezvous | frame_joined));
 }
+
+void check_prepublication_failures(bool joined) {
+    FakeExchanger runtime;
+    runtime.joined = joined;
+    constexpr std::size_t bytes = 128;
+    const auto tail = strix::xport::BulkChannel<px::Header>::tail_bytes(1U);
+    runtime.tx_slot.resize(bytes + tail);
+    runtime.rx_slot.resize(bytes + tail);
+    runtime.crcs = {0x12345678U, 0x87654321U};
+    const px::Tag tag{2, 5, 41};
+    const auto failure = [&](std::size_t size) {
+        try { runtime.send_wire(size, tag); }
+        catch (const std::exception& e) { return std::string(e.what()); }
+        return std::string{};
+    };
+    require(failure(0U).find("empty payload") != std::string::npos);
+    require(failure(65U * runtime.settings.chunk).find("reserved chunks") != std::string::npos);
+    require(failure(bytes + tail + 1U).find("slot capacity") != std::string::npos);
+    if (joined) require(failure(bytes + tail).find("slot capacity") != std::string::npos);
+    require(runtime.transport.messages.empty());
+    runtime.bad_identity = true;
+    require(failure(bytes).find("header differs") != std::string::npos);
+    require(joined || runtime.landed_chunks.empty());
+    runtime.bad_identity = false;
+    runtime.corrupt_crc = true;
+    require(failure(bytes).find("CRC mismatch") != std::string::npos);
+    require(runtime.last.first.sequence == 0U);
+}
 } // namespace
 int main() {
     for (const auto rows : std::array<std::size_t, 7>{1, 8, 32, 1024, 4096, 8192, 32768})
         for (const bool crc : {false, true})
             for (const std::uint32_t rank : {0U, 1U})
                 for (const bool inplace : {false, true}) check(rows, 8, crc, rank, inplace);
-    check(3, 6144, true, 0, false); // full hidden rows and a partial final wire chunk
+    for (std::size_t rows = 1; rows <= 16; ++rows) check(rows, 6144, true, 0, false);
     for (const std::size_t bytes : {std::size_t{4}, std::size_t{4096}, std::size_t{65536}, std::size_t{65540},
              std::size_t{3 * 65536}, std::size_t{3 * 65536 + 100}, std::size_t{16 * 65536}})
         for (const bool crc : {false, true}) check_joined(bytes, crc);
@@ -338,4 +378,5 @@ int main() {
     check_slab_identity();
     for (const bool joined : {false, true})
         for (const bool crc : {false, true}) check_slab_route(joined, crc);
+    for (const bool joined : {false, true}) check_prepublication_failures(joined);
 }

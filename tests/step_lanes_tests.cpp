@@ -180,6 +180,49 @@ void wide_table() {
     CHECK(ex::cohort_table_width(513U, 1024U, W::exact) == 0U);
 }
 
+void wide_decode_table() {
+    auto policy = ex::CohortProgramPolicy{};
+    CHECK(policy.width(64U, 512U) == 0U);
+    CHECK(policy.decode_width(33U, 512U) == 33U);
+    CHECK(policy.decode_width(512U, 512U) == 512U);
+    CHECK(policy.decode_width(513U, 1024U) == 0U);
+    policy.widths = ex::CohortWidths::classes;
+    CHECK(policy.decode_width(33U, 512U) == 64U);
+    CHECK(policy.decode_width(65U, 512U) == 96U);
+    CHECK(policy.decode_width(97U, 512U) == 128U);
+    CHECK(policy.decode_width(129U, 512U) == 256U);
+    CHECK(policy.decode_width(257U, 512U) == 512U);
+    CHECK(policy.decode_width(33U, 63U) == 0U);
+    policy.enabled = false;
+    CHECK(policy.decode_width(64U, 512U) == 0U);
+
+    const auto split = ex::cohort_decode_capacity(64U, 32U, true);
+    CHECK(split.rows == 32U && split.slots == 64U);
+    const auto automatic = ex::cohort_decode_capacity(64U, 32U, false);
+    CHECK(automatic.rows == 32U && automatic.slots == 32U);
+    const auto wide = ex::cohort_decode_capacity(1024U, 512U, true);
+    CHECK(wide.rows == 512U && wide.slots == 512U);
+
+    for (const auto width : {64U, 128U, 256U, 512U}) {
+        std::vector<ex::CohortTableRow> table(width);
+        std::vector<ex::CohortLane> lanes;
+        for (std::uint32_t i = 0; i + 1U < width; ++i)
+            lanes.push_back({width - 1U - i, i, 1000U + i});
+        const auto submission = ex::fill_cohort_decode_table(table, lanes, width, width);
+        CHECK(submission.header.width == width && submission.header.active_rows == width - 1U &&
+              submission.header.windows == width - 1U && submission.rows.data() == table.data());
+        const auto view = ex::cohort_table_lane_view(table.data(), nullptr, width, width);
+        for (std::uint32_t row = 0; row + 1U < width; ++row) {
+            CHECK(st::lane_writes(view, row) && st::lane_slot(view, row) == lanes[row].slot &&
+                  st::lane_position(view, row) == row && table[row].token == lanes[row].token);
+        }
+        CHECK(!st::lane_writes(view, width - 1U) && st::lane_slot(view, width - 1U) == lanes.front().slot);
+        lanes.back().slot = lanes.front().slot;
+        CHECK(throws([&] { (void)ex::fill_cohort_decode_table(table, lanes, width, width); }));
+        CHECK(table[width - 2U].slot == 1U && st::lane_writes(view, width - 2U));
+    }
+}
+
 void width_policy() {
     ex::WidthReplayPolicy policy;
     static_assert(ex::WidthReplayPolicy::kWidths == 32U);
@@ -261,6 +304,7 @@ int main() {
     lane_resolution();
     width_policy();
     wide_table();
+    wide_decode_table();
     window_step();
     if (failures != 0) {
         std::fprintf(stderr, "step-lanes-tests: %d failure(s)\n", failures);

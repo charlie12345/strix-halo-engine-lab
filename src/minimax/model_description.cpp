@@ -193,6 +193,26 @@ void validate(const Model& model) {
     integer("dims.index_heads", c::kIdxQ / 128); integer("dims.vocab", c::kVocab); integer("dims.vocab_rank_pad", c::kVocabPad);
     integer("moe.first_layer", c::kFirstMoe); integer("moe.experts", c::kExperts); integer("moe.top_k", c::kTopE);
     integer("moe.intermediate", c::kExpertI);
+    // Older packs omit the operand bands. When present, they describe the same
+    // qualification data as the compiled model and must match it exactly.
+    constexpr auto* operand_bands_key = "moe.prefill_operands";
+    if (const auto* actual = model.find(operand_bands_key)) {
+        fields.insert(operand_bands_key);
+        namespace rows = c::toml::moe::prefill_operands;
+        Value::Array bands;
+        for (std::size_t i = 0; i < rows::count; ++i) {
+            bands.push_back(Value{Value::Table{
+                {"id", Value{std::string(rows::id[i])}},
+                {"device", Value{std::string(rows::device[i])}},
+                {"operand", Value{std::string(rows::operand[i])}},
+                {"first", Value{rows::first[i]}},
+                {"last", Value{rows::last[i]}},
+            }});
+        }
+        const Value expected{std::move(bands)};
+        if (*actual != expected)
+            check.errors.push_back(std::string(operand_bands_key) + ": expected " + repr(&expected) + ", actual " + repr(actual));
+    }
     for (const auto& [key, expected] : std::vector<std::pair<std::string, float>>{
              {"math.eps", c::kEps}, {"math.alpha", c::kAlpha}, {"math.limit", c::kLimit}}) {
         fields.insert(key);

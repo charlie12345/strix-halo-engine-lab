@@ -221,6 +221,34 @@ struct FlashKvView {
     }
 };
 
+template <kv::Form F>
+struct FlashPagedRows {
+    static constexpr bool step = true;
+    attn::kv_grouped_rows::Pages pages;
+    unsigned slots;
+    bool wrapped;
+
+    __device__ __forceinline__ bool visible(unsigned) const { return true; }
+
+    __device__ __forceinline__ void load(unsigned smem_k, unsigned smem_v, unsigned position,
+                                         unsigned column, unsigned width) const {
+        constexpr unsigned dim = 128U;
+        const attn::kv_grouped_rows::Row<F> layout{width / dim, dim};
+        const auto slot = wrapped ? position % slots : position;
+        const auto* key = pages.row(slot, false, layout.bytes());
+        const auto* value = pages.row(slot, true, layout.bytes());
+        if constexpr (F == kv::Form::bf16) {
+            cp16(smem_k, key + 2U * column);
+            cp16(smem_v, value + 2U * column);
+        } else {
+            const auto head = column / dim;
+            const auto col = column % dim;
+            FlashKvView<false>::store(smem_k, attn::kv_grouped_rows::read_piece<uint4>(layout, key, head, col));
+            FlashKvView<false>::store(smem_v, attn::kv_grouped_rows::read_piece<uint4>(layout, value, head, col));
+        }
+    }
+};
+
 template <class LY, bool Prepared, class Keys, class Cache>
 __device__ __forceinline__ void load_kv_tile(std::uint32_t smem_stage, const Cache* kbase, const Cache* vbase,
                                              std::uint32_t key0, std::uint32_t nkeys_total, std::uint32_t first_key,
@@ -726,6 +754,34 @@ flash_kv_view_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q
         first, rows, out, tiles, tiles * d.heads, 8U, prepared, view);
 }
 
+template <kv::Form F>
+__global__ void __launch_bounds__(256, 1)
+flash_paged_rows_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
+                        attn::kv_grouped_rows::Pages pages, std::uint32_t first, std::uint32_t rows,
+                        float* out, std::uint32_t tiles, const unsigned* failure) {
+    if (*failure != 0U) return;
+    const FlashPagedRows<F> view{pages, d.max_positions, prepared.wrapped};
+    flash_body<PadLayoutShape<128>, true, false, false, FlashPagedRows<F>>(
+        d, q, {rows, d.heads, d.head_dim}, nullptr, {}, nullptr, nullptr,
+        first, rows, out, tiles, tiles * d.heads, 8U, prepared, view);
+}
+
+template <kv::Form F>
+__global__ void __launch_bounds__(256, 1)
+flash_paged_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
+                         attn::kv_grouped_rows::LaneBlock block, const unsigned* failure) {
+    if (*failure != 0U) return;
+    const auto lane = block.lanes[blockIdx.y];
+    const auto row = std::size_t{block.first_row} + blockIdx.y;
+    const auto offset = row * d.heads * d.head_dim;
+    if (images.relative_bias) shape.relative_bias = images.relative_bias + row * d.heads * shape.relative_extent;
+    if (images.sinks) shape.sinks = images.sinks + row * d.heads;
+    const FlashPagedRows<F> view{lane.pages, d.max_positions, shape.wrapped};
+    flash_body<PadLayoutShape<128>, true, false, false, FlashPagedRows<F>>(
+        d, images.q + offset, {1U, d.heads, d.head_dim}, nullptr, {}, nullptr, nullptr,
+        lane.position, 1U, images.out + offset, 1U, d.heads, 8U, shape, view);
+}
+
 template <class LY, bool RowWindow>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
@@ -1007,6 +1063,34 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Fla
     return cudaGetLastError();
 }
 
+cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+                                      attn::kv_grouped_rows::Pages pages, kv::Form form, std::uint32_t first,
+                                      std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream) {
+    constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
+    const auto tiles = (rows + QB - 1U) / QB;
+    return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
+        const auto kernel = flash_paged_rows_kernel<F>;
+        const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (status != cudaSuccess) return status;
+        kernel<<<tiles * d.heads, 256U, bytes, stream>>>(d, prepared, q, pages, first, rows, out, tiles, failure);
+        return cudaGetLastError();
+    }, cudaErrorNotSupported);
+}
+
+cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images,
+                                       const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,
+                                       const unsigned* failure, cudaStream_t stream) {
+    constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
+    return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
+        const auto kernel = flash_paged_lanes_kernel<F>;
+        const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (status != cudaSuccess) return status;
+        kernel<<<dim3(d.heads, block.count), 256U, bytes, stream>>>(d, shape, images, block, failure);
+        return cudaGetLastError();
+    }, cudaErrorNotSupported);
+}
+
 cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate, const GroupedView& gv,
                                     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
                                     float* out, cudaStream_t stream, FlashPipe pipe, FlashTail tail, std::uint32_t tail_warps) {
@@ -1038,9 +1122,9 @@ cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, cons
     return cudaGetLastError();
 }
 
-bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Flash& prepared,
-                                    const float* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
-                                    std::uint32_t pos0, std::uint32_t rows, float* out, FlashPipe pipe) {
+bool can_launch_prepared_flash_geometry(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                         const float* q, std::uint32_t pos0, std::uint32_t rows,
+                                         float* out, FlashPipe pipe) {
     constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
     constexpr auto grid_limit = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
     constexpr auto max_floats = std::numeric_limits<std::size_t>::max() / sizeof(float);
@@ -1049,7 +1133,7 @@ bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Fl
     if (d.head_dim != 128 || rows == 0 || d.heads == 0 || d.kv_heads == 0 || d.heads % d.kv_heads != 0 ||
         d.heads / d.kv_heads > 8 || !std::isfinite(d.scale) || d.heads > limit / d.head_dim ||
         pos0 > limit || rows > limit - pos0 || d.heads > grid_limit / ((rows + QB - 1U) / QB) ||
-        !aligned(q) || !aligned(k_cache) || !aligned(v_cache) || !aligned(out) || q == out || k_cache == v_cache ||
+        !aligned(q) || !aligned(out) || q == out ||
         (pipe != FlashPipe::pad2 && pipe != FlashPipe::swz3) || d.max_positions == 0 ||
         d.heads > max_floats / rows / d.head_dim || d.kv_heads > max_bf16 / d.max_positions / d.head_dim ||
         (prepared.relative_extent != 0 &&
@@ -1062,6 +1146,14 @@ bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Fl
         ? attn_core::mask::block_tile_range(pos0, rows, prepared.window, prepared.row_window).begin
         : attn_core::mask::window_lo(pos0, prepared.window);
     return prepared.wrapped ? prepared.window != 0 && d.max_positions >= end - begin : d.max_positions >= end;
+}
+
+bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                    const float* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                    std::uint32_t pos0, std::uint32_t rows, float* out, FlashPipe pipe) {
+    const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0U; };
+    return aligned(k_cache) && aligned(v_cache) && k_cache != v_cache &&
+           can_launch_prepared_flash_geometry(d, prepared, q, pos0, rows, out, pipe);
 }
 
 cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,

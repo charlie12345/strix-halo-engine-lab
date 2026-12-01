@@ -155,8 +155,11 @@ void test_equivalence() {
         const auto r = w.run(rc.app, plain(rc));
         check_notices(rc.app, r, {}, "route not yet GPU-qualified: tp2-http-batch-dspark", name + ": plain invocation notices");
         check(r.unset_env.empty(), name + ": nothing unset");
-        check(env_of(r) == env_of(rc.env), name + ": environment == receipt EXTRA_ENV\n" + pd::describe(rc.app, r));
+        auto expected_env = env_of(rc.env);
+        if (rc.app == pd::App::serve) expected_env["STRIX_DS41_BATCH_ROWS16"] = "1";
+        check(env_of(r) == expected_env, name + ": environment == receipt EXTRA_ENV plus serving width\n" + pd::describe(rc.app, r));
         auto want = flags(words(MODEL + " --rank 0 --transport " + rc.transport + " --connect-timeout 60 " + rc.args));
+        if (rc.app == pd::App::serve) want["--serve-route"] = "cohort";
         auto got = flags(r.args);
         for (const auto& [k, v] : code_defaults(rc.app)) {
             if (want.count(k) && want[k] == v && !got.count(k)) want.erase(k);
@@ -164,6 +167,27 @@ void test_equivalence() {
         check(got == want, name + ": arguments == receipt argv (modulo unchanged code defaults)\n" + pd::describe(rc.app, r));
         check(r.args.front() == MODEL, name + ": MODEL stays the first argument");
     }
+}
+
+void test_serve_route() {
+    World w;
+    const auto run = [&](std::initializer_list<std::string> extra) {
+        auto args = plain(receipts.back());
+        args.insert(args.end(), extra);
+        return w.run(pd::App::serve, args);
+    };
+    const auto cohort = run({"--session-cache", "off"});
+    check(flags(cohort.args).at("--serve-route") == "cohort" &&
+          cohort.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,
+          "inspection resolves the default grouped prompt geometry");
+    const auto native = run({"--serve-route", "native"});
+    check(!env_of(native).contains("STRIX_DS41_BATCH_ROWS16") &&
+          flags(native.args).at("--serve-route") == "native", "explicit native uses the original step admission");
+    const auto legacy = run({"--prefill-path", "rows"});
+    check(!has_arg(legacy, "--serve-route") && !env_of(legacy).contains("STRIX_DS41_BATCH_ROWS16"),
+          "the explicit rows prefill stays on the native route");
+    w.env["STRIX_DS41_BATCH_ROWS16"] = "0";
+    check(!env_of(run({})).contains("STRIX_DS41_BATCH_ROWS16"), "an explicit width override wins");
 }
 
 void test_off_switches() {
@@ -404,8 +428,14 @@ void test_session_off_settings() {
             auto print_args = args;
             print_args.push_back("--print-effective-config");
             const auto off = w.run(rc.app, print_args);
-            check(off.print_only && off.args == original.args && off.set_env == original.set_env && !off.session.enabled,
-                  "off-path settings preserve execution and inspection");
+            auto expected = original;
+            if (rc.app == pd::App::serve && pd::serve_sessions_requested({}, value)) {
+                const auto route = std::find(expected.args.begin(), expected.args.end(), "--serve-route");
+                expected.args.erase(route, route + 2);
+                std::erase_if(expected.set_env, [](const auto& entry) { return entry.first == "STRIX_DS41_BATCH_ROWS16"; });
+            }
+            check(off.print_only && off.args == expected.args && off.set_env == expected.set_env && !off.session.enabled,
+                  "explicit session requests keep the native producer; other session controls preserve execution");
             w.env["STRIX_DS41_BASELINE"] = "1";
             const auto baseline = w.run(rc.app, print_args);
             const std::string baseline_lines = "session cache off\nsession ram_bytes 6871947673\nsession max_parked 8\n"
@@ -1005,6 +1035,7 @@ int main(int argc, char** argv) {
     test_pending_weights_inspection();
     test_decode_xport();
     test_equivalence();
+    test_serve_route();
     test_off_switches();
     test_fallbacks();
     test_session_defaults();

@@ -12,7 +12,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -59,6 +61,15 @@ constexpr std::uint64_t add_cache_bytes(std::uint64_t a, std::uint64_t b) {
     return a + b;
 }
 
+struct RowPageGroup {
+    unsigned slots{};
+    std::size_t directory_offset{};
+    std::uint64_t block_bytes{};
+    constexpr unsigned blocks() const {
+        return 1U + (slots - 1U) / attn::kv_grouped_rows::page_rows;
+    }
+};
+
 template <std::size_t Streams>
 struct VisitCacheLayout {
     static constexpr auto stream_count = Streams;
@@ -72,8 +83,13 @@ struct VisitCacheLayout {
     strix::kv::Form kv_form = strix::kv::Form::bf16;
     KvTailRows placement{};
     std::uint64_t host_kv_offset{};
+    unsigned head_dim{};
+    unsigned page_group{};
+    std::uint64_t page_key_offset{};
 
     constexpr std::size_t kv_row_words() const {
+        if (head_dim != 0U)
+            return attn::kv_grouped_rows::stride(kv_form, kv.width, head_dim) / sizeof(std::uint16_t);
         return kv_form == strix::kv::Form::bf16 ? kv.width
             : attn::kv_grouped_rows::Fp8{kv.width}.stride() / sizeof(std::uint16_t);
     }
@@ -115,18 +131,38 @@ public:
     using Layout = decltype(Traits::layout(Visit{}, 0U, 0U));
 
     constexpr VisitCachePlan(unsigned context, unsigned max_chunk, kv::Form form = kv::Form::bf16,
-                             unsigned host_tail_rows = 0U)
+                             unsigned host_tail_rows = 0U, unsigned paged_head_dim = 0U)
         : context_(context), max_chunk_(max_chunk), form_(form) {
         if (context == 0U || max_chunk == 0U || max_chunk > context)
             throw std::invalid_argument("invalid session cache context or chunk size");
-        if (form != kv::Form::bf16 && form != attn::kv_grouped_rows::Fp8::form)
-            throw std::invalid_argument("unsupported resident visit cache form");
+        if (paged_head_dim != 0U ? (!attn::kv_grouped_rows::supported(form) || host_tail_rows != 0U ||
+                                     paged_head_dim % attn::kv_grouped_rows::Fp8::group != 0U)
+                                 : (form != kv::Form::bf16 && form != attn::kv_grouped_rows::Fp8::form))
+            throw std::invalid_argument("unsupported resident visit cache form or placement");
         for (const auto visit : visits()) {
             auto layout = Traits::layout(visit, context_, max_chunk_);
             if (form == attn::kv_grouped_rows::Fp8::form &&
                 layout.kv.width % attn::kv_grouped_rows::Fp8::group != 0U)
                 throw std::invalid_argument("FP8 KV width must be a multiple of the group size");
             layout.kv_form = form;
+            layout.head_dim = paged_head_dim;
+            if (paged_head_dim != 0U) {
+                if (layout.kv.width == 0U || layout.kv.width % paged_head_dim != 0U)
+                    throw std::invalid_argument("invalid paged KV head geometry");
+                unsigned group = 0U;
+                while (group < page_groups_ && pages_[group].slots != layout.kv_rows) ++group;
+                auto& page = pages_[group];
+                if (group == page_groups_) {
+                    page.slots = layout.kv_rows;
+                    page.directory_offset = page_entries_;
+                    page_entries_ += page.blocks();
+                    ++page_groups_;
+                }
+                layout.page_group = group;
+                layout.page_key_offset = page.block_bytes;
+                page.block_bytes = add_cache_bytes(page.block_bytes, checked_cache_bytes(
+                    attn::kv_grouped_rows::page_rows, layout.kv_row_words() * 2U * sizeof(std::uint16_t)));
+            }
             layout.placement = plan_kv_host_tail(layout.kv_rows, host_tail_rows, layout.window != 0U);
             layout.kv_offset = kv_elements_;
             layout.host_kv_offset = host_kv_elements_;
@@ -160,7 +196,17 @@ public:
     constexpr kv::Form kv_form() const { return form_; }
     constexpr std::uint64_t kv_elements_per_plane() const { return kv_elements_; }
     constexpr std::uint64_t host_kv_elements_per_plane() const { return host_kv_elements_; }
+    constexpr bool paged() const { return page_groups_ != 0U; }
+    constexpr std::size_t page_entries() const { return page_entries_; }
+    constexpr auto page_groups() const { return std::span(pages_).first(page_groups_); }
+
     constexpr std::uint64_t device_kv_bytes() const {
+        if (paged()) {
+            auto bytes = checked_cache_bytes(page_entries_, sizeof(std::uintptr_t));
+            for (const auto& group : page_groups())
+                bytes = add_cache_bytes(bytes, checked_cache_bytes(group.blocks(), group.block_bytes));
+            return bytes;
+        }
         return checked_cache_bytes(kv_elements_, 2U * sizeof(std::uint16_t));
     }
     constexpr std::uint64_t host_kv_bytes() const {
@@ -193,6 +239,9 @@ private:
     std::uint64_t host_kv_elements_ = 0;
     std::uint64_t convolution_elements_ = 0;
     std::array<Layout, Traits::schedule().size()> layouts_{};
+    std::array<RowPageGroup, Traits::schedule().size()> pages_{};
+    std::size_t page_entries_ = 0U;
+    unsigned page_groups_ = 0U;
 };
 
 struct KvRowPlanes {
@@ -200,6 +249,10 @@ struct KvRowPlanes {
     std::span<std::uint16_t> values;
     std::span<std::uint16_t> host_keys{};
     std::span<std::uint16_t> host_values{};
+    const std::uintptr_t* page_table{};
+    const std::uintptr_t* host_page_table{};
+    void* page_owner{};
+    void (*ensure_pages)(void*, unsigned){};
 };
 
 struct VisitKvRows {
@@ -210,13 +263,27 @@ struct VisitKvRows {
     kv::Form form = kv::Form::bf16;
     std::uint16_t* host_keys{};
     std::uint16_t* host_values{};
-    unsigned device_slots{};  // only used when this visit has a host tail
+    unsigned device_slots{};
+    attn::kv_grouped_rows::Pages pages{};
+    attn::kv_grouped_rows::Pages host_pages{};  // host mirror of the paged visit's directory
 };
 
 template <class Plan>
 VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPlanes planes) {
+    if (!plan.valid(visit)) return {};
+    if (plan.paged()) {
+        if (!planes.page_table || !planes.host_page_table || !planes.ensure_pages) return {};
+        const auto& layout = plan.visit(visit);
+        const auto group = plan.page_groups()[layout.page_group];
+        const auto key = static_cast<std::size_t>(layout.page_key_offset);
+        const auto value = key + attn::kv_grouped_rows::page_rows * layout.kv_row_words() * sizeof(std::uint16_t);
+        return {nullptr, nullptr, layout.kv_rows, layout.kv.ring != 0U, layout.kv_form,
+                nullptr, nullptr, layout.kv_rows,
+                {planes.page_table + group.directory_offset, key, value},
+                {planes.host_page_table + group.directory_offset, key, value}};
+    }
     const auto host_words = plan.host_kv_elements_per_plane();
-    if (!plan.valid(visit) || planes.keys.size() < plan.kv_elements_per_plane() ||
+    if (planes.keys.size() < plan.kv_elements_per_plane() ||
         planes.values.size() < plan.kv_elements_per_plane() || planes.keys.data() == planes.values.data() ||
         planes.host_keys.size() < host_words || planes.host_values.size() < host_words ||
         (host_words != 0U && planes.host_keys.data() == planes.host_values.data()))
@@ -227,6 +294,20 @@ VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPl
             layout.placement.host ? planes.host_keys.data() + layout.host_kv_offset : nullptr,
             layout.placement.host ? planes.host_values.data() + layout.host_kv_offset : nullptr,
             layout.placement.device};
+}
+
+// Host-side transfers split a logical row span at physical block boundaries.
+template <class Region>
+void visit_page_regions(attn::kv_grouped_rows::Pages pages, unsigned start, std::uint64_t rows,
+                         bool value, std::size_t stride, Region region) {
+    constexpr auto block = attn::kv_grouped_rows::page_rows;
+    while (rows != 0U) {
+        const auto count = std::min<std::uint64_t>(rows, block - start % block);
+        region(std::span(reinterpret_cast<std::byte*>(pages.row(start, value, stride)),
+                         cache_buffer_elements<std::byte>(count * stride)));
+        rows -= count;
+        if (rows != 0U) start += static_cast<unsigned>(count);
+    }
 }
 
 // The persistent state of one visit as element ranges of the session planes, for moving it between devices (the
@@ -251,7 +332,7 @@ std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Pla
     if (!plan.valid(visit)) throw std::invalid_argument("visit state regions: invalid visit");
     const auto& layout = plan.visit(visit);
     std::vector<VisitStateRegion> out;
-    const std::uint64_t width = layout.kv.width;
+    const std::uint64_t width = plan.paged() ? layout.kv_row_words() : layout.kv.width;
     const bool ring = layout.kv.ring != 0U;
     const std::uint64_t p1 = ring ? (live_ring_only ? committed : layout.kv_rows)
                                   : std::min<std::uint64_t>(committed, layout.kv_rows);
@@ -355,6 +436,7 @@ public:
     template <class Finish, class Work, class Validate>
     static void append_batch(std::span<const AppendGroup> groups, Finish finish, Work work, Validate validate) {
         require_batch(groups);
+        for (const auto& group : groups) group.state->ensure_pages(group.chunk);
         bool completed = false;
         try {
             work();
@@ -420,6 +502,7 @@ public:
                     throw std::invalid_argument("staged batch lanes share a checkpoint workspace");
             }
         }
+        for (const auto& group : groups) group.state->ensure_pages(group.chunk);
         struct Taken {
             std::span<const float> history;
             KvBackups kv;
@@ -470,7 +553,8 @@ public:
 
     RowAppendState(Plan plan, KvRowPlanes kv, std::span<float> history)
         : plan_(std::move(plan)), kv_(kv), history_(history) {
-        if (!slice_kv_visit(plan_, Plan::visits().front(), kv_).keys ||
+        const auto first = slice_kv_visit(plan_, Plan::visits().front(), kv_);
+        if ((!first.keys && !first.pages) ||
             history_.size() < plan_.convolution_elements())
             throw std::invalid_argument("incomplete resident session storage");
         history_ = history_.first(static_cast<std::size_t>(plan_.convolution_elements()));
@@ -593,6 +677,7 @@ public:
         require_append(chunk);
         if (history_checkpoint.size() < history_.size())
             throw std::invalid_argument("incomplete resident history checkpoint workspace");
+        ensure_pages(chunk);
         const auto finish = [&] { backend.finish(); };
         const auto abandon_capture = [&] {
             if constexpr (requires { backend.abandon_capture(); }) return backend.abandon_capture();
@@ -622,8 +707,16 @@ public:
 
         const auto histories = history_checkpoint.first(history_.size());
         const auto backups = make_kv_backups(chunk, kv_checkpoint);
+        // A tape covers only a staged append whose KV writes cannot evict
+        // committed rows. In this case the history checkpoint has fixed addresses.
+        const bool tape = stage && chunk.rows <= tape_rows_ && backups.front().saved.empty() &&
+                          !spans_overlap(tape_, histories) && !spans_overlap(tape_, kv_checkpoint);
+        const auto checkpoint_history = [&] { backend.copy(std::span<const float>(history_), histories); };
+        bool graph_checkpoint = false;
+        if constexpr (requires { backend.captures_window_checkpoint(); })
+            graph_checkpoint = tape && backend.captures_window_checkpoint();
         try {
-            backend.copy(std::span<const float>(history_), histories);
+            if (!graph_checkpoint) checkpoint_history();
             for (const auto& backup : backups) {
                 if (backup.saved.empty()) break;
                 backend.copy(std::span<const std::uint16_t>(backup.target), backup.saved);
@@ -634,20 +727,22 @@ public:
             drain_or_poison(finish);
             throw;
         }
-        // A staged chunk records its convolution inputs when a tape covers it, no ring row needed saving and the
-        // tape is disjoint from both checkpoint workspaces (recording would otherwise overwrite the base the
-        // partial commit rebuilds from); any other staged chunk keeps the replay.
-        const bool tape = stage && chunk.rows <= tape_rows_ && backups.front().saved.empty() &&
-                          !spans_overlap(tape_, histories) && !spans_overlap(tape_, kv_checkpoint);
         try {
             taping_ = tape ? chunk.rows : 0U;
-            // Window replay starts after the checkpoints. The binding receives the tape mode so its program
-            // writes exactly the state required by this append and the subsequent commit or rollback.
             bool graphed = false;
             if constexpr (requires { backend.try_window_graph(chunk, work, tape); }) {
-                if (stage) graphed = backend.try_window_graph(chunk, work, tape);
+                if (graph_checkpoint) {
+                    auto checkpointed_work = [&] {
+                        checkpoint_history();
+                        work();
+                    };
+                    graphed = backend.try_window_graph(chunk, checkpointed_work, tape);
+                } else if (stage) {
+                    graphed = backend.try_window_graph(chunk, work, tape);
+                }
             }
             if (!graphed) {
+                if (graph_checkpoint) checkpoint_history();
                 if constexpr (requires { backend.submit_eager_step(chunk, work); }) {
                     if (stage || !backend.submit_eager_step(chunk, work)) work();
                 } else {
@@ -657,7 +752,15 @@ public:
             taping_ = 0U;
         } catch (...) {
             taping_ = 0U;
-            if (abandon_capture()) {
+            const bool abandoned = abandon_capture();
+            if (graph_checkpoint) {
+                // The checkpoint may have been part of an uncertain submission.
+                // Its bytes cannot be used to restore this session.
+                poison();
+                drain_or_poison(finish);
+                throw;
+            }
+            if (abandoned) {
                 // Neither the checkpoints nor the mutations were submitted.
                 drain_or_poison(finish);
                 throw;
@@ -685,45 +788,111 @@ public:
         else committed_ += chunk.rows;
     }
 
+    [[nodiscard]] bool admits_resident_tape(KvAppendChunk chunk, std::span<const float> checkpoint,
+        std::span<const std::uint16_t> kv_checkpoint) const {
+        if (chunk.rows > tape_rows_ || checkpoint.size() < history_.size() ||
+            spans_overlap(tape_, checkpoint) || spans_overlap(tape_, kv_checkpoint)) return false;
+        for (const auto visit : Plan::visits())
+            if (overwrites_committed_row(plan_.visit(visit), chunk)) return false;
+        return true;
+    }
+
+    // Describe the ordered device rebuild of the convolution histories.
+    template <class Stream>
+    void visit_resident_history(std::span<const float> checkpoint, Stream stream) const {
+        for (const auto visit : Plan::visits()) {
+            const auto& layout = plan_.visit(visit);
+            const auto rows = layout.history_rows;
+            for (std::size_t channel = 0U; channel < layout.convolution_widths.size(); ++channel) {
+                const auto width = layout.convolution_widths[channel];
+                if (rows == 0U || width == 0U) continue;
+                const auto offset = static_cast<std::size_t>(layout.convolution_offsets[channel]);
+                stream(history_.data() + offset, checkpoint.data() + offset, tape_.data() + tape_offset(visit, channel),
+                       rows, width);
+            }
+        }
+    }
+
+    // The device work already rebuilt a shorter prefix from the tape and the
+    // checkpoint. The caller checked the completion and the reply's lease.
+    void publish_resident_tape(unsigned keep) {
+        if (poisoned_ || !pending_ || !pending_->taped || pending_->external || keep == 0U || keep > pending_->rows)
+            throw std::invalid_argument("invalid resident taped prefix");
+        committed_ += keep;
+        pending_.reset();
+    }
+
     // Full acceptance publishes the existing append. Partial acceptance of a
-    // taped chunk rebuilds the convolution histories from the checkpoint and the
-    // tape (copies only, no forward). Otherwise it restores the base convolution
-    // and endangered ring rows, then replays the requested prefix. Dense KV bytes
-    // beyond the frontier are invisible. A zero prefix discards the entire staged
-    // append without replay.
+    // taped chunk rebuilds convolution history from the checkpoint and tape.
+    // An untaped chunk restores its checkpoint and replays the kept rows.
     template <class Backend, class Replay>
     void commit_staged(Backend& backend, unsigned keep, Replay replay) {
-        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows)
-            throw std::invalid_argument("invalid resident staged prefix");
-        if (keep == pending_->rows) {
-            committed_ += keep;
-            pending_.reset();
-            return;
-        }
+        validate_staged_prefix(keep);
         const auto first = committed_;
-        if (pending_->taped) {
-            try {
-                advance_histories(backend, pending_->history, keep);
-                backend.finish();
-                pending_.reset();
-                committed_ = first + keep;
-            } catch (...) {
-                poison();
-                drain_or_poison([&] { backend.finish(); });
-                throw;
-            }
-            return;
-        }
+        const bool replay_prefix = staged_prefix_needs_replay(keep);
         try {
-            restore(backend, pending_->history, pending_->kv);
-            backend.finish();
+            if (copy_staged_prefix(backend, keep)) backend.finish();
             pending_.reset();
-            if (keep != 0U) replay(keep);
-            if (committed_ != first + keep || staged())
-                throw std::logic_error("resident replay did not publish the requested prefix");
+            if (replay_prefix) {
+                replay(keep);
+                if (committed_ != first + keep || staged())
+                    throw std::logic_error("resident replay did not publish the requested prefix");
+            } else {
+                committed_ = first + keep;
+            }
         } catch (...) {
             poison();
             drain_or_poison([&] { backend.finish(); });
+            throw;
+        }
+    }
+
+    struct StagedPrefix {
+        RowAppendState* state;
+        std::span<const std::uint32_t> tokens;
+        unsigned keep;
+    };
+
+    // Independent slots share the copy completion fence. Validate the whole
+    // batch before touching resident state and publish copy-only frontiers
+    // after completion. Replay uses the existing per-slot append contract.
+    template <class Backend, class Replay>
+    static void commit_staged_batch(Backend& backend, std::span<const StagedPrefix> prefixes, Replay replay) {
+        for (std::size_t i = 0; i < prefixes.size(); ++i) {
+            const auto& prefix = prefixes[i];
+            if (!prefix.state || std::ranges::any_of(prefixes.first(i), [&](const auto& prior) {
+                    return prior.state == prefix.state;
+                }))
+                throw std::invalid_argument("invalid or duplicate resident staged prefix");
+            prefix.state->validate_staged_prefix(prefix.keep);
+            if (prefix.tokens.size() != prefix.state->pending_->rows)
+                throw std::invalid_argument("resident staged prefix tokens do not match its window");
+        }
+        try {
+            bool copied = false;
+            for (const auto& prefix : prefixes) {
+                auto& state = *prefix.state;
+                if (!state.staged_prefix_needs_replay(prefix.keep))
+                    copied |= state.copy_staged_prefix(backend, prefix.keep);
+            }
+            if (copied) backend.finish();
+            for (const auto& prefix : prefixes) {
+                auto& state = *prefix.state;
+                if (state.staged_prefix_needs_replay(prefix.keep)) {
+                    state.commit_staged(backend, prefix.keep, [&](unsigned kept) {
+                        replay(state, prefix.tokens.first(kept));
+                    });
+                } else {
+                    state.committed_ += prefix.keep;
+                    state.pending_.reset();
+                }
+            }
+        } catch (...) {
+            for (const auto& prefix : prefixes) {
+                prefix.state->poison();
+                prefix.state->pending_.reset();
+            }
+            try { backend.finish(); } catch (...) {}
             throw;
         }
     }
@@ -738,6 +907,7 @@ public:
     template <class Backend, class Work, class Validate>
     void append_pending(Backend& backend, KvAppendChunk chunk, Work work, Validate validate) {
         require_append(chunk);
+        ensure_pages(chunk);
         try {
             bool graphed = false;
             if constexpr (requires { backend.try_step_graph(chunk, work); }) {
@@ -790,6 +960,23 @@ private:
         bool external;  // pending window: nothing to restore, commit by publication
         bool taped;
     };
+
+    void validate_staged_prefix(unsigned keep) const {
+        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows)
+            throw std::invalid_argument("invalid resident staged prefix");
+    }
+
+    [[nodiscard]] bool staged_prefix_needs_replay(unsigned keep) const {
+        return keep != 0U && keep < pending_->rows && !pending_->taped;
+    }
+
+    template <class Backend>
+    bool copy_staged_prefix(Backend& backend, unsigned keep) {
+        if (keep == pending_->rows) return false;
+        if (pending_->taped) advance_histories(backend, pending_->history, keep);
+        else restore(backend, pending_->history, pending_->kv);
+        return true;
+    }
 
     // Element offset of (visit, stream) in the tape: streams of visits in schedule order, tape_rows_ rows each.
     std::uint64_t tape_offset(Visit target, std::size_t target_stream) const {
@@ -844,6 +1031,10 @@ private:
         }
     }
 
+    void ensure_pages(KvAppendChunk chunk) const {
+        if (kv_.ensure_pages) kv_.ensure_pages(kv_.page_owner, chunk.first_position + chunk.rows);
+    }
+
     KvBackups make_kv_backups(KvAppendChunk chunk, std::span<std::uint16_t> scratch) const {
         KvBackups backups{};
         std::size_t count = 0;
@@ -856,8 +1047,13 @@ private:
             const auto position = chunk.first_position - std::min(layout.window, chunk.first_position);
             const auto slot = attn::cache_rows::slot(layout.kv, position);
             const auto offset = static_cast<std::size_t>(layout.kv_offset + slot * width);
-            for (auto plane : {kv_.keys, kv_.values}) {
-                backups[count++] = {plane.subspan(offset, width), scratch.first(width)};
+            const auto view = slice_kv_visit(plan_, visit, kv_);
+            for (const bool value : {false, true}) {
+                const auto plane = value ? kv_.values : kv_.keys;
+                const auto row = view.host_pages ? std::span(reinterpret_cast<std::uint16_t*>(
+                    view.host_pages.row(static_cast<unsigned>(slot), value, width * sizeof(std::uint16_t))), width)
+                    : plane.subspan(offset, width);
+                backups[count++] = {row, scratch.first(width)};
                 scratch = scratch.subspan(width);
             }
         }
@@ -875,6 +1071,80 @@ private:
     bool poisoned_ = false;
 };
 
+// A slot owns a stable device table and commits backing memory in append-sized
+// batches. The upload callback copies a range to the table and completes that
+// copy before returning. Only the logical frontier exposes rows to attention.
+template <class Plan, template <class> class Buffer>
+class ResidentRowPages {
+public:
+    using Upload = std::function<void(std::span<const std::uintptr_t>, std::span<std::uintptr_t>)>;
+
+    ResidentRowPages(const Plan& plan, Upload upload)
+        : plan_(plan), upload_(std::move(upload)), directory_(plan.page_entries()),
+          host_(plan.page_entries()), groups_(plan.page_groups().size()) {
+        if (!upload_) throw std::invalid_argument("missing resident KV table upload");
+    }
+
+    void reset() {
+        for (auto& group : groups_) {
+            group.allocations.clear();
+            group.mapped = 0U;
+        }
+        mapped_through_page_ = 0U;
+        // Every used entry is republished before any read of the new slot.
+    }
+
+    void ensure(unsigned end) {
+        if (end == 0U) return;
+        constexpr auto page_rows = attn::kv_grouped_rows::page_rows;
+        const unsigned needed = 1U + (end - 1U) / page_rows;
+        if (needed <= mapped_through_page_) return;
+        const auto layout = plan_.page_groups();
+        for (std::size_t i = 0; i < layout.size(); ++i) {
+            const auto group = layout[i];
+            auto& state = groups_[i];
+            const unsigned last = std::min(needed, group.blocks());
+            if (last <= state.mapped) continue;
+            const auto bytes = cache_buffer_elements<std::uint8_t>(
+                checked_cache_bytes(last - state.mapped, group.block_bytes));
+            auto allocation = std::make_unique<Buffer<std::uint8_t>>(bytes);
+            auto* const base = allocation->span().data();
+            const auto count = last - state.mapped;
+            const auto offset = group.directory_offset + state.mapped;
+            const auto table = std::span(host_).subspan(offset, count);
+            for (unsigned j = 0; j < count; ++j)
+                table[j] = reinterpret_cast<std::uintptr_t>(base + j * group.block_bytes);
+            // Retain the allocation if an upload reports a device error after
+            // submission. The next attempt publishes a new valid range.
+            state.allocations.push_back(std::move(allocation));
+            upload_(table, directory_.span().subspan(offset, count));
+            state.mapped = last;
+        }
+        mapped_through_page_ = needed;
+    }
+
+    KvRowPlanes planes() {
+        KvRowPlanes out{};
+        out.page_table = directory_.span().data();
+        out.host_page_table = host_.data();
+        out.page_owner = this;
+        out.ensure_pages = [](void* owner, unsigned end) { static_cast<ResidentRowPages*>(owner)->ensure(end); };
+        return out;
+    }
+
+private:
+    struct Group {
+        unsigned mapped{};
+        std::vector<std::unique_ptr<Buffer<std::uint8_t>>> allocations;
+    };
+    const Plan& plan_;
+    Upload upload_;
+    Buffer<std::uintptr_t> directory_;
+    std::vector<std::uintptr_t> host_;
+    std::vector<Group> groups_;
+    unsigned mapped_through_page_ = 0U;
+};
+
 // Storage binding for a resident lane. Buffer<T> allocates a typed span. Reset
 // clears recurrent histories and renews the state frontier; append only reads
 // KV rows visible from that frontier, so the old KV planes need no clear.
@@ -890,16 +1160,27 @@ public:
 template <class Plan, template <class> class Buffer, template <class> class HostBuffer = NoMappedKvBuffer>
 class ResidentRowSlot {
 public:
-    explicit ResidentRowSlot(const Plan& plan)
-        : plan_(plan), keys_(cache_buffer_elements<std::uint16_t>(plan.kv_elements_per_plane())),
+    using PageUpload = typename ResidentRowPages<Plan, Buffer>::Upload;
+
+    explicit ResidentRowSlot(const Plan& plan, PageUpload upload = {})
+        : plan_(plan), keys_(plan.paged() ? 0U : cache_buffer_elements<std::uint16_t>(plan.kv_elements_per_plane())),
           values_(keys_.span().size()),
           host_keys_(cache_buffer_elements<std::uint16_t>(plan.host_kv_elements_per_plane())),
           host_values_(host_keys_.span().size()),
-          histories_(cache_buffer_elements<float>(plan.convolution_elements())) {}
+          histories_(cache_buffer_elements<float>(plan.convolution_elements())) {
+        if (plan_.paged()) pages_.emplace(plan_, std::move(upload));
+    }
+
+    void release_pages() {
+        if (!pages_) return;
+        state_.reset();
+        pages_->reset();
+    }
 
     template <class Clear>
     void reset(Clear clear) {
-        state_.reset();
+        if (pages_) release_pages();
+        else state_.reset();
         clear(histories_.span());
         state_.emplace(plan_, planes(), histories_.span());
         if (tape_rows_ != 0U) state_->bind_convolution_tape(tape_, tape_rows_);
@@ -916,7 +1197,10 @@ public:
     }
 
     [[nodiscard]] std::uint64_t convolution_row_elements() const { return plan_.convolution_row_elements(); }
-    [[nodiscard]] KvRowPlanes planes() { return {keys_.span(), values_.span(), host_keys_.span(), host_values_.span()}; }
+    [[nodiscard]] KvRowPlanes planes() {
+        if (pages_) return pages_->planes();
+        return {keys_.span(), values_.span(), host_keys_.span(), host_values_.span()};
+    }
     [[nodiscard]] std::span<float> history() { return histories_.span(); }
 
     // The ring can overwrite live rows between capture and restore. Dense
@@ -931,10 +1215,19 @@ public:
             const auto spans = attn::cache_rows::checkpoint_spans(layout.kv, frontier, layout.window);
             for (unsigned part = 0; part < spans.count; ++part) {
                 const auto [slot, rows] = spans.span[part];
-                const auto offset = cache_buffer_elements<std::uint16_t>(layout.kv_offset + slot * layout.kv.width);
-                const auto elems = cache_buffer_elements<std::uint16_t>(rows * layout.kv.width);
-                region(std::as_writable_bytes(kv.keys.subspan(offset, elems)));
-                region(std::as_writable_bytes(kv.values.subspan(offset, elems)));
+                const auto words = layout.kv_row_words();
+                const auto view = slice_kv_visit(plan_, visit, kv);
+                for (const bool value : {false, true}) {
+                    if (!view.host_pages) {
+                        const auto plane = value ? kv.values : kv.keys;
+                        region(std::as_writable_bytes(plane.subspan(
+                            cache_buffer_elements<std::uint16_t>(layout.kv_offset + slot * words),
+                            cache_buffer_elements<std::uint16_t>(rows * words))));
+                        continue;
+                    }
+                    const auto stride = words * sizeof(std::uint16_t);
+                    visit_page_regions(view.host_pages, static_cast<unsigned>(slot), rows, value, stride, region);
+                }
             }
         }
         region(std::as_writable_bytes(history()));
@@ -954,6 +1247,7 @@ private:
     Buffer<std::uint16_t> keys_, values_;
     HostBuffer<std::uint16_t> host_keys_, host_values_;
     Buffer<float> histories_;
+    std::optional<ResidentRowPages<Plan, Buffer>> pages_;
     std::optional<KvStore::RowAppendState<Plan>> state_;
     std::span<float> tape_;
     unsigned tape_rows_ = 0;

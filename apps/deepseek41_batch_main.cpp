@@ -1,3 +1,5 @@
+#include "strix/serve/batch_sampling.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/deepseek41_batch_dspark.hpp"
@@ -88,6 +90,7 @@ struct Args {
     const strix::deepseek41::AttentionState* context = nullptr;  // loaded --context-state
     std::string draft, vocab = "full", window = "controller";      // --mode spec
     bool spec_only = false;
+    strix::TokenSamplingPolicy sampling;
     std::uint32_t draft_ranks = 2;  // 2 (default since P17.2): drafts on both ranks (a request's context on rank slot % 2); 1: rank 0
     // --aba K [--aba-flags filter,direct,seghpw,fold,f16,live,engtp] (--mode batch): each N run 2K times from the same start, the listed
     // attention flags (STRIX_DS41_IDX_CAND_FILTER, STRIX_DS41_IDX_DIRECT, STRIX_DS41_ATTN_SEG_HPW,
@@ -102,6 +105,20 @@ struct Args {
     std::uint32_t hetero_cut = 22, hetero_groups = 0;
     bool hetero_local = false, hetero_alone_split = false;
     [[nodiscard]] bool hetero() const { return hetero_local || !hetero_listen.empty(); }
+};
+
+struct BatchSamplers {
+    BatchSamplers(const strix::TokenSamplingPolicy& policy, std::size_t slots) : views(slots) {
+        if (!strix::token_sampling_enabled(policy)) return;
+        owners.reserve(slots);
+        for (auto& view : views) {
+            owners.emplace_back(policy, strix::TokenSamplerOptions{.acceptance = strix::SampledAcceptance::coupled});
+            view = &owners.back();
+        }
+    }
+
+    std::vector<strix::TokenSampler> owners;
+    std::vector<strix::TokenSampler*> views;
 };
 
 std::uint64_t fnv(std::span<const float> v) {
@@ -169,6 +186,7 @@ void claim(BatchForward& fwd, const Args& a, std::uint32_t slot, std::uint64_t p
 RunResult run(BatchForward& fwd, const Args& a, const std::vector<std::vector<std::uint32_t>>& prompts, std::uint32_t n,
               std::uint32_t template_slot, bool filled, bool print) {
     std::vector<BatchSequence> seqs(n);
+    BatchSamplers samplers(a.sampling, n);
     RunResult res;
     res.traces.resize(n);
     for (std::uint32_t i = 0; i < n; ++i) {
@@ -210,7 +228,8 @@ RunResult run(BatchForward& fwd, const Args& a, const std::vector<std::vector<st
                 (void)fresh;
             }
         }
-        const auto& tokens = fwd.step(plan.rows);
+        const auto sampled = strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views);
+        const auto& tokens = fwd.step(plan.rows, sampled, samplers.views);
         const auto& st = fwd.last_stats();
         bool decode_only = plan.rows.size() == n;
         for (std::size_t r = 0; r < plan.rows.size(); ++r) {
@@ -495,7 +514,7 @@ bool windows_gate(BatchForward& fwd, const Args& a, const std::vector<std::vecto
 // for the widest step (extended_max_rows): a step of 9..16 rows carries all its rows.
 struct SpecPacket {
     static constexpr std::uint32_t capacity = BatchForward::extended_max_rows;
-    std::uint32_t magic = 0x53504b31U, done = 0, rows = 0, commits = 0;
+    std::uint32_t magic = 0x53504b32U, done = 0, rows = 0, commits = 0, sampled_rows = 0;
     std::uint32_t row[capacity][2]{};     // slot, token
     std::uint32_t commit[capacity][2]{};  // slot, kept
 };
@@ -557,8 +576,9 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
         seqs[i].prompt = prompts[i];
     }
     // the TAIL step of `rows`: the whole forward, or a split decode's (its rows submitted to the FRONT first)
-    const auto step_rows = [&](std::span<const BatchRow> rows) -> const std::vector<std::uint32_t>& {
-        if (!stage) return fwd.step(rows);
+    BatchSamplers samplers(a.sampling, n);
+    const auto step_rows = [&](std::span<const BatchRow> rows, std::uint32_t sampled = 0U) -> const std::vector<std::uint32_t>& {
+        if (!stage) return fwd.step(rows, sampled, samplers.views);
         return stage->step(rows);
     };
     std::vector<Trace> traces(n);
@@ -606,7 +626,7 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
             if (pk.done) break;
             last.assign(pk.rows, BatchRow{});
             for (std::uint32_t r = 0; r < pk.rows; ++r) last[r] = {pk.row[r][0], pk.row[r][1]};
-            last_tokens = step_rows(last);
+            last_tokens = step_rows(last, pk.sampled_rows);
             check.step(fwd, last, last_tokens, a.check);
             ++step;
         }
@@ -625,7 +645,7 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
             if (pk.done) break;
             std::vector<BatchRow> rows(pk.rows);
             for (std::uint32_t r = 0; r < pk.rows; ++r) rows[r] = {pk.row[r][0], pk.row[r][1]};
-            const auto& tokens = step_rows(rows);
+            const auto& tokens = step_rows(rows, pk.sampled_rows);
             check.step(fwd, rows, tokens, a.check);
         }
         return a.spec_only || check.report(fwd, a, n, alone, alone_state);
@@ -763,8 +783,9 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
         put_commits();
         pk.rows = static_cast<std::uint32_t>(plan.rows.size());
         for (std::size_t r = 0; r < plan.rows.size(); ++r) pk.row[r][0] = plan.rows[r].slot, pk.row[r][1] = plan.rows[r].token;
+        pk.sampled_rows = strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views);
         send(pk);
-        const auto& tokens = fwd.step(plan.rows);
+        const auto& tokens = step_rows(plan.rows, pk.sampled_rows);
         // the rows' records before finish() moves the positions; a window keeps its first rows (filtered below)
         std::vector<std::uint32_t> base(n);
         for (std::uint32_t i = 0; i < n; ++i) base[i] = seqs[i].position;
@@ -874,6 +895,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.world = comm ? 2U : 1U;
     o.communicator = comm.get();
     o.tp_attention = a.tp;
+    o.sampling = strix::token_sampling_enabled(a.sampling);
     o.engram_direct_io = a.engram_direct;
     o.slice_logits = a.check && !a.gather;
     o.gather_logits = a.check && a.gather;
@@ -1138,6 +1160,7 @@ int main(int argc, char** argv) try {
     strix::device::bind_hip_main(argc, argv);
     const strix::deepseek41::pair_defaults::Effective production_defaults(strix::deepseek41::pair_defaults::App::batch, argc, argv, strix::deepseek41::pair_defaults::this_build());  // before any option or env read
     Args a;
+    strix::serve::SamplingCli sampling;
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
         const auto next = [&] {
@@ -1145,6 +1168,7 @@ int main(int argc, char** argv) try {
             return std::string(argv[++i]);
         };
         const auto u32 = [&] { return static_cast<std::uint32_t>(std::stoul(next())); };
+        if (sampling.read(s, next)) continue;
         if (s == "--rank") a.rank = u32();
         else if (s == "--transport") a.transport = next();
         else if (s == "--layers") a.layers = u32();
@@ -1188,6 +1212,9 @@ int main(int argc, char** argv) try {
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
     }
+    a.sampling = sampling.policy();
+    if (strix::token_sampling_enabled(a.sampling) && (a.hetero() || a.mode == "windows"))
+        throw std::invalid_argument("sampling requires the unsplit batch or DSpark decode route");
     if (a.model.empty() || a.prompts.empty()) throw std::invalid_argument("usage: strix-deepseek41-batch MODEL.gguf --prompts a.ids,b.ids --n 1,2,4,8 ...");
     if (a.mode != "batch" && a.mode != "alone" && a.mode != "both" && a.mode != "windows" && a.mode != "spec")
         throw std::invalid_argument("--mode is batch, alone, both, windows or spec");

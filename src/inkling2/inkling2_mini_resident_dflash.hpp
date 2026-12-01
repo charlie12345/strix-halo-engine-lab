@@ -15,6 +15,7 @@ class MiniDFlashTarget {
 public:
     explicit MiniDFlashTarget(MiniResidentDecoder& target) : target_(&target) {}
 
+    [[nodiscard]] lowprec::TensorWeight draft_tensor_format() const { return target_->tensor_formats_.drafter; }
     [[nodiscard]] mini_gpu::Stream stream() const { return target_->stream_.get(); }
     [[nodiscard]] unsigned max_rows() const { return target_->max_rows_; }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections) {
@@ -28,6 +29,10 @@ public:
     }
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor prepare_selector_w6() {
+        if (target_->has_tensor_head()) {
+            const auto view = target_->tensor_weights_->head->w6_weights();
+            if (view.base) return view;
+        }
         auto& packed = target_->selector_w6_head_;
         if (!packed) {
             using Image = lowprec::hip_backend::w6::ResidentImage;
@@ -47,6 +52,13 @@ public:
     [[nodiscard]] static unsigned vocab_out() { return kOutputVocabulary; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return target_->committed_taps(); }
 
+    [[nodiscard]] std::span<const std::uint16_t> lane_taps(unsigned slot, unsigned position) const {
+        return target_->cohort_committed_taps(slot, position);
+    }
+    [[nodiscard]] std::uint64_t lane_sequence(unsigned slot) const {
+        return target_->cohort_tap_sequence(slot);
+    }
+
     // Both small-row dense bindings keep a rounded projection's arithmetic
     // per live row. Cap the graph's padding at the backend's short-row limit.
     [[nodiscard]] static constexpr unsigned graph_context_rows() {
@@ -56,10 +68,7 @@ public:
         return cuda_core::kMaxRows;
 #endif
     }
-    [[nodiscard]] std::uint64_t graph_identity() const {
-        return (static_cast<std::uint64_t>(target_->backend_.lowbit_arithmetic()) << 1U) |
-               static_cast<std::uint64_t>(target_->backend_.lowbit_chunk());
-    }
+    [[nodiscard]] std::uint64_t graph_identity() const { return target_->resident_draft_identity(); }
 
 private:
     MiniResidentDecoder* target_;

@@ -57,6 +57,8 @@ __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contrac
     float value = __fmul_rn(dot, scale);
     if (epilogue == lp::RowWeightEpilogue::bf16_softcap)
         value = ::strix::core::row_transforms::bf16_softcap(value, softcap);
+    else if (epilogue == lp::RowWeightEpilogue::bf16)
+        value = ::strix::core::row_transforms::bf16_round(value);
     store_output(args.output, contract.output, row, col, value);
 }
 
@@ -132,6 +134,14 @@ cudaError_t dispatch_mixed(bool pdl, void (*kernel)(KArgs...), unsigned blocks, 
 
 } // namespace detail
 
+struct RowWeightScalarMatrix {
+    lp::operand::Bound weights;
+
+    __device__ float load(std::size_t row, unsigned column) const {
+        return lp::operand::value(weights, row, column);
+    }
+};
+
 struct RowWeightLaunch {
     using Producer = void (*)(lp::GemmQArgs, lp::GemmQContract, std::size_t, std::size_t, std::size_t, float*,
                               lp::RowWeightEpilogue, float);
@@ -150,7 +160,8 @@ inline std::string row_weight_execution_identity(const RowWeightLaunch& launch, 
     const std::string_view w = contract.b.format == int8 ? "int8" : "e4m3";
     const std::string_view a = lp::format_info(contract.a.format).name;
     const std::string_view out = lp::format_info(contract.output).name;
-    const std::string_view tail = epilogue == lp::RowWeightEpilogue::bf16_softcap ? "bf16-softcap" : "raw";
+    const std::string_view tail = epilogue == lp::RowWeightEpilogue::bf16_softcap ? "bf16-softcap" :
+        epilogue == lp::RowWeightEpilogue::bf16 ? "bf16" : "raw";
     return "row-mma-splitk@1/" + std::string(w) + "/" + std::string(a) + "/" + std::string(out) +
            "/" + std::string(tail) + "/" + std::to_string(launch.plan.k) + "/" + std::to_string(launch.plan.splits);
 }
@@ -205,7 +216,9 @@ inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::R
     if (epilogue == lp::RowWeightEpilogue::bf16_softcap) {
         if (launch.contract.output != lp::Format::fp32 || !(softcap > 0.0F) || !std::isfinite(softcap))
             return cudaErrorInvalidValue;
-    } else if (epilogue != lp::RowWeightEpilogue::raw) return cudaErrorInvalidValue;
+    } else if (epilogue != lp::RowWeightEpilogue::raw && epilogue != lp::RowWeightEpilogue::bf16) {
+        return cudaErrorInvalidValue;
+    }
     constexpr std::size_t max_grid = 0x7fffffffU;
     constexpr unsigned reduce_threads = 256U;
     const auto n_tiles = detail::ceil_div(args.n, detail::kTileN);

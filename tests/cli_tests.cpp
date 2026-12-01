@@ -78,6 +78,9 @@ void parsing() {
     refuses([] { (void)parse({"plan", "fixture-qwen", "--context", "4096extra", "--json"}); }, "integer");
     refuses([] { (void)parse({"serve", "fixture-qwen", "--port", "65536"}); }, "--port");
     refuses([] { (void)parse({"run", "fixture-qwen", "--generate", "1"}); }, "unexpected");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--kv"}); }, "requires a value");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--kv=fp5"}); }, "expects native|");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--kv=native", "--kv", "fp8"}); }, "already set");
     refuses([] { (void)parse({"inspect", "--json"}); }, "requires MODEL");
     refuses([] { (void)parse({"support", "--state", "unknown"}); }, "unknown support state");
     refuses([] { (void)parse({"support", "--backend"}); }, "requires a value");
@@ -203,6 +206,13 @@ void launch(const fs::path& data, const ExecutableExists& exists) {
     require(pair.executable.stem() == "strix-deepseek41-serve" && pair.args[0] == "pair.gguf", "pair production route");
     const auto follower = resolve_args({"serve", "fixture_pair", "--", "pair.gguf", "--rank", "1", "--transport", "usb4auto"});
     require(follower.args == pair.args, "follower uses the pair command");
+    const auto run_kv = resolve_args({"run", "fixture_pair", "--kv=native", "--", "pair.gguf",
+                                      "--rank", "1", "--transport", "usb4auto"});
+    const auto serve_kv = resolve_args({"serve", "fixture_pair", "--kv", "native", "--", "pair.gguf",
+                                        "--rank", "1", "--transport", "usb4auto"});
+    auto expected_kv = pair.args;
+    expected_kv.insert(expected_kv.end(), {"--kv", "native"});
+    require(run_kv.args == expected_kv && serve_kv.args == expected_kv, "same KV request reaches both native parsers");
     const auto leader = resolve_args({"serve", "fixture_pair", "--", "pair.gguf", "--rank", "0", "--transport", "usb4auto"});
     require(leader.args[1] == "--http-port", "leader starts HTTP");
     refuses([&] { (void)resolve_args({"run", "fixture-pair", "--", "pair.gguf"}); }, "--rank");
@@ -459,7 +469,12 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
 
     req.profile = Name::fast;
     req.args = {"--kv=fp8"};
-    refuses([&] { (void)resolve(req, entries, matrix, probes, "bin", exists, &dense); }, "requires the turbo preset");
+    const auto fast_kv = resolve(req, entries, matrix, probes, "bin", exists, &dense);
+    require(std::ranges::count(fast_kv.args, "--kv=fp8") == 1, "FAST forwards KV for native admission");
+    const auto native_kv = native_qwen({"run", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
+                                        "--profile", "turbo", "--kv", "native"});
+    require(std::ranges::count(native_kv.args, "--kv") == 1 &&
+            std::ranges::find(native_kv.args, "native") != native_kv.args.end(), "explicit KV overrides the TURBO preset");
     req.profile = Name::standard;
     req.print_effective_config = false;
     const auto exact_preset = resolve(req, entries, matrix, probes, "bin", exists, &dense);

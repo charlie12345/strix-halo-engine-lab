@@ -1,5 +1,7 @@
 #include "cuda/core/lowprec/row_weight.cuh"
 
+#include "../lowprec_tensor_projection_device.hpp"
+
 #include <array>
 #include <bit>
 #include <cmath>
@@ -166,6 +168,12 @@ int main() try {
     lp::DeviceCaps caps{};
     check(gpu::gemm_q_device(caps));
     if (!caps.supports(lp::MatrixClass::bf16)) return 77;
+    if (caps.device == lp::Device::sm_120) {
+        const Graph fixture;
+        strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
+        std::cout << "TENSOR_PROJECTION CUDA PASS\n";
+    }
     exercise(lp::Format::bf16, lp::int8_row_weight, true);
     exercise(lp::Format::bf16, lp::e4m3_row_weight, false);
     exercise(lp::Format::fp16, lp::int8_row_weight, false);

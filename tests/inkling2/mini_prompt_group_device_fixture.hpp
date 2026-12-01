@@ -7,11 +7,12 @@
 // kMiniGroupSoloRows rows: the scheduler's plan refuses it into a solo prefill and the decoder refuses it when a group
 // carries it. Needs the model checkpoint; HIP and CUDA (one decoder rule, mini_group_refusal).
 //
-//   strix-hip-inkling2-mini-prompt-group-test | strix-cuda-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST] [--screened]
+//   strix-hip-inkling2-mini-prompt-group-test | strix-cuda-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST] [--screened] [--sliced]
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
-// member).
+// member). --sliced exercises the experimental shared projection passes with the same BF16 operands and checks
+// whether their state and scores are bitwise identical to the solo reference.
 
 #include "inkling2/inkling2_mini_resident_decoder.hpp"
 #include "inkling2/inkling2_mini_serve_options.hpp"
@@ -130,7 +131,7 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
 }
 
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
-                         bool screened_head = false) {
+                         bool screened_head = false, bool sliced = false) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
     chunk = std::min(chunk, context);
@@ -147,6 +148,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     auto& decoder = *owned;
     // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
     if (screened_head) (void)decoder.set_screened_head(true);
+    decoder.set_sliced_prefill_group(sliced);
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
     const auto capacity = cohort.prompt_group_capacity();
@@ -166,7 +168,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     }
 
     // The scheduler's plan over the arrival-ordered prompts: the oldest candidate is the head; what it refuses runs alone.
-    const auto policy = mini_serve_prompt_group(chunk);
+    const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     std::vector<serve::GroupCandidate> candidates;
     for (unsigned i = 0; i < n; ++i) {
         serve::GroupCandidate c;
@@ -267,20 +269,21 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 int main(int argc, char** argv) {
     try {
         if (argc < 2)
-            throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST] [--screened]");
+            throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST] [--screened] [--sliced]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
-        bool screened = false;
+        bool screened = false, sliced = false;
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
             if (option == "--chunk" && i + 1 < argc) chunk = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--context" && i + 1 < argc) context = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--screened") screened = true;
+            else if (option == "--sliced") sliced = true;
             else if (option == "--prompts" && i + 1 < argc)
                 lengths = strix::inkling2::test::parse_prompt_list(argv[++i]);
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
-        return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened);
+        return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

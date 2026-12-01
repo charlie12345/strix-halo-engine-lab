@@ -20,7 +20,7 @@ constexpr std::string_view usage =
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement single|replica|layers|tensor|speculation]\n"
-    "             [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
+    "             [--kv PRECISION] [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
     "       strix update | rollback\n";
 
@@ -212,6 +212,7 @@ Request parse(const std::vector<std::string>& args) {
         }
         else if (launch && (arg == "--profile" || arg.starts_with("--profile=")) && !r.profile)
             r.profile = profile::parse_tier(arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10));
+        else if (launch && session::kv_precision::take(arg, value, r.kv)) {}
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
         else if (launch && arg == "--backend" && r.backend.empty()) {
             r.backend = value();
@@ -292,6 +293,12 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                 invalid("model '" + entry.name + "' requires an asset path as the first argument after --");
             asset = rest.front();
             rest.erase(rest.begin());
+        }
+        // Insert after the model asset and engine operands: positional pair
+        // arguments keep their layout. The selected engine admits the format.
+        if (req.kv.given()) {
+            rest.emplace_back(session::kv_precision::kOption);
+            rest.emplace_back(req.kv.native ? "native" : session::kv_precision::word(*req.kv.value));
         }
         if (!req.print_effective_config) check_route(route, rest);
         const bool hy4_rank = route.binary == "strix-hy4-rank";
@@ -377,6 +384,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (req.print_effective_config && !req.dry_run && description && req.asset.empty() &&
         req.args.empty() && alias(entry, req.model)) {
         if (req.native_profile) invalid("--native-profile inspection requires an engine asset");
+        if (req.kv.given()) invalid("--kv inspection requires an engine asset");
         auto config = profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
                                                     placement_query(req)).config;
         if (const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit); loop.reported())

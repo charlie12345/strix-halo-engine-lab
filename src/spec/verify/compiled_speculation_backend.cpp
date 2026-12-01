@@ -229,33 +229,19 @@ template <class Commit>
 SerialGreedyRequestResult run_block_continuation(const SerialTokenContinuationRequest& request,
     std::span<const std::uint32_t> prompt, BlockSpeculator& speculator, std::uint32_t max_rows,
     const std::function<void(std::uint32_t)>& emit, Commit&& commit) {
-    std::vector<std::uint32_t> ready;
-    std::size_t cursor{};
     bool started = false;
     const auto eos = request.stop_on_eos ? std::optional(request.eos_token_id) : std::nullopt;
-    // Reuse the serial request's budget, EOS and output contract. A verified
-    // block queues only outputs the serial driver can consume in this request.
-    return execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
-        if (!started) {
-            ready.reserve(static_cast<std::size_t>(std::min({request.max_new_tokens - 1U,
-                request.context_capacity - position, std::uint64_t{max_rows}})));
-            commit(prompt);
-            commit(std::span<const std::uint32_t>(&input, 1U));
-            speculator.start(input);
-            started = true;
-        }
-        if (cursor == ready.size()) {
-            const auto emitted = position - request.start_position + 1U;
-            const auto room = static_cast<std::uint32_t>(std::min({request.max_new_tokens - emitted,
-                request.context_capacity - position, std::uint64_t{max_rows}}));
-            ready.clear();
-            cursor = 0;
+    return execute_window_token_continuation(request, max_rows,
+        [&](std::uint32_t input, std::uint64_t position, std::uint32_t room, std::vector<std::uint32_t>& ready) {
+            if (!started) {
+                commit(prompt);
+                commit(std::span<const std::uint32_t>(&input, 1U));
+                speculator.start(input);
+                started = true;
+            }
             const auto record = speculator.step(ready, {room, room, position, 0U, eos});
-            if (record.emitted == 0U || ready.size() > room)
-                throw std::logic_error("block continuation produced an invalid window");
-        }
-        return ready[cursor++];
-    }, emit);
+            if (record.emitted == 0U) throw std::logic_error("block continuation produced an empty window");
+        }, emit);
 }
 
 void check_block_continuation(const SerialTokenContinuationRequest& request, std::span<const std::uint32_t> prompt,

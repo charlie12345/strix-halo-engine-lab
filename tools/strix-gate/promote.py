@@ -302,41 +302,52 @@ def recorded_point(reference):
     return int(m[1]), int(m[2])
 
 
-def time_once(command, prompt, lanes, pattern):
+def time_once(command, prompt, lanes, pattern, accepted_pattern=None):
     started = time.perf_counter()
     done = subprocess.run(command.format(prompt=prompt, lanes=lanes), shell=True, capture_output=True, check=False)
     wall_ms = (time.perf_counter() - started) * 1000.0
     check(done.returncode == 0, f"timing command failed rc {done.returncode}: {done.stderr[-400:]!r}")
-    if not pattern:
-        return wall_ms
-    found = re.findall(pattern, done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace"))
-    check(len(found) == 1, f"timing pattern matched {len(found)} times (one expected)")
-    return float(found[0])
+    output = done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace")
+    def capture(field, regex, convert):
+        found = re.findall(regex, output)
+        check(len(found) == 1, f"{field} pattern matched {len(found)} times (one expected)")
+        return convert(found[0])
+    return (capture("timing", pattern, float) if pattern else wall_ms,
+            capture("accepted tokens", accepted_pattern, int) if accepted_pattern else None)
 
 
 def abba(band, samples_path=None):
     draft = json.loads(band.draft_path.read_text(encoding="utf-8"))
     binary, pack, ref_config, cand_config = execution_identities(band)
     points = required_samples(band, recorded_point(draft["reference"]))
+    scope = cpm.SCOPE.fullmatch(draft["reference"])
+    check(scope, "incomplete execution reference")
+    drafter = cpm.settings_fields(scope[8]).get("drafter")
+    decode = draft["phase"] == "decode"
+    check(not decode or drafter == "off" or cpm.sha(drafter), "decode requires a resolved drafter identity")
+    speculative = decode and drafter != "off"
     if samples_path:
         samples = json.loads(pathlib.Path(samples_path).read_text(encoding="utf-8"))
     else:
         timing = band.spec["timing"]
+        check(not speculative or timing.get("accepted"), "speculative decode timing needs an accepted-token pattern")
         samples = []
         for prompt, lanes in points:
-            a = time_once(timing["reference"], prompt, lanes, timing.get("ms"))
-            b = time_once(timing["candidate"], prompt, lanes, timing.get("ms"))
-            c = time_once(timing["candidate"], prompt, lanes, timing.get("ms"))
-            d = time_once(timing["reference"], prompt, lanes, timing.get("ms"))
-            samples.append({"prompt": prompt, "lanes": lanes, "abba_ms": [a, b, c, d]})
+            measurements = [time_once(timing[arm], prompt, lanes, timing.get("ms"),
+                                      timing.get("accepted") if speculative else None)
+                            for arm in ("reference", "candidate", "candidate", "reference")]
+            sample = {"prompt": prompt, "lanes": lanes, "abba_ms": [ms for ms, _ in measurements]}
+            if speculative:
+                sample["abba_accepted"] = [accepted for _, accepted in measurements]
+            samples.append(sample)
     have = {(s["prompt"], s["lanes"]) for s in samples}
     check(set(points) <= have, f"ABBA samples miss {sorted(set(points) - have)}")
     doc = {"schema": ABBA_SCHEMA, "binary_sha256": binary, "candidate_pack_sha256": pack,
            "reference_config_sha256": ref_config, "candidate_config_sha256": cand_config,
            "reference": draft["reference"], "revision": draft["revision"], "samples": samples}
+    speedups = {(s["prompt"], s["lanes"]): cpm.sample_speedup(s, speculative, band.spec["id"]) for s in samples}
     write_json(band.abba_path, doc)
-    return {(s["prompt"], s["lanes"]): (s["abba_ms"][0] + s["abba_ms"][3]) / (s["abba_ms"][1] + s["abba_ms"][2])
-            for s in samples}
+    return speedups
 
 
 def draft(band, receipt_path):
@@ -415,7 +426,7 @@ def main(argv=None):
         if name in ("band", "draft"):
             p.add_argument("--receipt", help="log or JSON with the candidate run's profile receipt")
         if name in ("band", "abba"):
-            p.add_argument("--samples", help="JSON list of {prompt, lanes, abba_ms} measured by an external harness")
+            p.add_argument("--samples", help="JSON list of {prompt, lanes, abba_ms[, abba_accepted]}")
         if name in ("band", "seal"):
             p.add_argument("--manifest", help="append the sealed entry to this promotion manifest")
     a = parser.parse_args(argv)

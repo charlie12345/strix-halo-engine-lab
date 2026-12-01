@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <optional>
+#include <vector>
 
 namespace strix::ernie::device {
 
@@ -26,7 +26,9 @@ class RankDsparkBinding {
     static constexpr auto kWindow = model::narrow<unsigned>(draft_data::attention::sliding_window);
 
 public:
-    RankDsparkBinding(Rank& rank, std::string_view mode) : rank_(rank) {
+    using Binding = spec::dspark::BlockForwardBinding<DsparkDevice>;
+
+    RankDsparkBinding(Rank& rank, std::string_view mode, unsigned slots = 1U) : rank_(rank) {
         if (rank.head() == nullptr || (mode != "auto" && mode != dspark_declaration.id)) return;
         const auto& missing = rank.weights().inventory().missing_known;
         if (!rank.weights().has(std::string(dspark_declaration.tensors) + "feature_projection.weight") ||
@@ -40,49 +42,53 @@ public:
         device_ = std::make_unique<DsparkDevice>(rank.weights(), [this](std::uint32_t id, std::span<float> out) {
             const auto row = id == dspark_declaration.noise_token ? std::span<const float>(noise_) : embedding_;
             std::ranges::copy(row, out.begin());
-        }, kPositions, dspark_declaration.noise_token, rank.stream());
-        binding_.emplace(*device_, dspark_block_policy, kPositions);
+        }, kPositions, dspark_declaration.noise_token, rank.stream(), slots);
+        lanes_.reserve(slots);
+        for (unsigned lane = 0; lane < slots; ++lane)
+            lanes_.emplace_back(*device_);
         check(hipStreamSynchronize(rank.stream()), "draft load sync");
     }
-    ~RankDsparkBinding() { rank_.observe_draft({}); }
-
-    // The lead's arm choice (pair protocol): false retires DSpark for the rest of the request (observer detached).
-    void set_live(bool live) {
-        if (live || !binding_) return;
-        detach();
+    ~RankDsparkBinding() {
+        clear_observer();
     }
 
-    pair::FollowerDraft hooks() {
-        if (!binding_) return {};
+    pair::FollowerDraft hooks(unsigned lane = 0U) {
+        if (lane >= lanes_.size()) return {};
         return {
-            [this](std::uint32_t prompt) {
-                // the drafter attends its sliding window only: prompt rows before the last window never enter its rings
-                first_ = prompt > kWindow ? prompt - kWindow : 0U;
-                binding_->reset(first_);
-                write_ = 0;
-                live_ = prompt != 0U && binding_->can_draft(prompt);
-                if (live_) attach();
-                else rank_.observe_draft({});
-                return live_;
+            [this, lane](std::uint32_t prompt) {
+                auto& state = lanes_[lane];
+                state.first = prompt > kWindow ? prompt - kWindow : 0U;
+                state.binding.reset(state.first);
+                state.write = 0;
+                state.live = prompt != 0U && state.binding.can_draft(prompt);
+                if (state.live) attach();
+                else detach(lane);
+                return state.live;
             },
-            [this](std::uint32_t position, std::uint32_t keep) {
-                if (!live_ || keep == 0U) return;
-                if (binding_->can_draft(std::uint64_t{position} + keep)) {
-                    const auto end = position + keep, from = std::max(position, binding_->committed_rows());
-                    if (end > from) binding_->committed(end - from, from);
-                    // bounded tap ring: project before the slots of pending rows could be rewritten
-                    if (binding_->pending_rows() >= DsparkDevice::kTapRing / 2U) binding_->flush();
-                    write_ = end;  // the next window starts at the frontier (rejected slots are rewritten)
-                } else {
-                    detach();
+            [this, lane](std::uint32_t position, std::uint32_t keep) {
+                auto& state = lanes_[lane];
+                if (!state.live || keep == 0U) return;
+                if (!state.binding.can_draft(std::uint64_t{position} + keep)) {
+                    detach(lane);
+                    return;
                 }
+                const auto end = position + keep, from = std::max(position, state.binding.committed_rows());
+                if (end > from) state.binding.committed(end - from, from);
+                // Project the pending rows before a later window can overwrite their tap slots.
+                if (state.binding.pending_rows() >= DsparkDevice::kTapRing / 2U) {
+                    device_->select_slot(lane);
+                    state.binding.flush();
+                }
+                state.write = end;
             },
-            [this](std::span<const float> embedding, std::uint32_t anchor, std::uint32_t position,
-                   std::span<std::uint32_t> ids) {
-                if (!live_) throw std::logic_error("ernie draft: proposal after the drafter was retired");
+            [this, lane](std::span<const float> embedding, std::uint32_t anchor, std::uint32_t position,
+                         std::span<std::uint32_t> ids) {
+                auto& state = lanes_[lane];
+                if (!state.live) throw std::logic_error("ernie draft: proposal after the drafter was retired");
+                device_->select_slot(lane);
                 embedding_ = embedding.first(kHidden);
                 if (embedding.size() == 2U * kHidden) std::ranges::copy(embedding.last(kHidden), noise_.begin());
-                spec::ParallelBlockDrafter drafter(dspark_block_policy, *binding_);
+                spec::ParallelBlockDrafter drafter(dspark_block_policy, state.binding);
                 drafter.start(anchor, position);
                 std::vector<std::uint32_t> proposals;
                 drafter.draft({}, static_cast<std::uint32_t>(ids.size()), proposals);
@@ -90,46 +96,79 @@ public:
                 std::ranges::copy(proposals, ids.begin());
                 embedding_ = {};
             },
-            [this](bool live) { set_live(live); },  // the lead retired the model arm (WindowOp::live)
+            [this, lane](bool live) { if (!live) detach(lane); },
         };
     }
 
-private:
-    void attach() {
-        rank_.observe_draft([this](unsigned layer, const float*, const float* block, unsigned rows) {
-            const auto tap = std::ranges::find(dspark_taps, static_cast<std::int32_t>(layer));
-            if (tap == dspark_taps.end()) return;
-            if (std::uint64_t{write_} + rows > kPositions) return;  // no slot: the commit that reaches it detaches
-            const unsigned skip = first_ > write_ ? std::min(rows, first_ - write_) : 0U;  // prompt rows before the window
-            const auto index = static_cast<unsigned>(tap - dspark_taps.begin());
-            if (skip < rows && host_taps_) {  // diagnostic: the CPU reference of the tap mean (download, mean, upload)
-                const unsigned n = rows - skip;
-                streams_.resize(std::size_t{n} * kFlat);
-                host_.resize(std::size_t{n} * kHidden);
-                check(hipMemcpyAsync(streams_.data(), block + std::size_t{skip} * kFlat, streams_.size() * sizeof(float),
-                                     hipMemcpyDeviceToHost, rank_.stream()), "draft tap download");
-                check(hipStreamSynchronize(rank_.stream()), "draft tap sync");
-                for (unsigned r = 0; r < n; ++r)
-                    spec::dspark::tap_mean_bf16(std::span<const float>(streams_).subspan(std::size_t{r} * kFlat, kFlat),
-                                                kStreams, std::span<float>(host_).subspan(std::size_t{r} * kHidden, kHidden));
-                device_->upload_taps(index, host_, n, write_ + skip);
-            } else if (skip < rows) {
-                device_->write_taps(index, block + std::size_t{skip} * kFlat, rows - skip, write_ + skip);
-            }
-            if (layer == static_cast<unsigned>(dspark_taps.back())) write_ += rows;  // prompt windows follow each other
-        });
+    std::vector<pair::FollowerDraft> slot_hooks() {
+        std::vector<pair::FollowerDraft> drafts;
+        drafts.reserve(lanes_.size());
+        for (unsigned i = 0; i < lanes_.size(); ++i) drafts.push_back(hooks(i));
+        return drafts;
     }
-    void detach() {
+
+private:
+    struct Lane {
+        explicit Lane(DsparkDevice& device) : binding(device, dspark_block_policy, kPositions) {}
+        Binding binding;
+        unsigned write = 0, first = 0;
+        bool live = false;
+    };
+
+    void write_taps(unsigned lane, unsigned layer, const float* block, unsigned rows) {
+        auto& state = lanes_[lane];
+        if (!state.live || std::uint64_t{state.write} + rows > kPositions) return;
+        const auto tap = std::ranges::find(dspark_taps, static_cast<std::int32_t>(layer));
+        if (tap == dspark_taps.end()) return;
+        const unsigned skip = state.first > state.write ? std::min(rows, state.first - state.write) : 0U;
+        const auto index = static_cast<unsigned>(tap - dspark_taps.begin());
+        if (skip < rows && host_taps_) {
+            const unsigned n = rows - skip;
+            streams_.resize(std::size_t{n} * kFlat);
+            host_.resize(std::size_t{n} * kHidden);
+            check(hipMemcpyAsync(streams_.data(), block + std::size_t{skip} * kFlat, streams_.size() * sizeof(float),
+                                 hipMemcpyDeviceToHost, rank_.stream()), "draft tap download");
+            check(hipStreamSynchronize(rank_.stream()), "draft tap sync");
+            for (unsigned r = 0; r < n; ++r)
+                spec::dspark::tap_mean_bf16(std::span<const float>(streams_).subspan(std::size_t{r} * kFlat, kFlat),
+                                            kStreams, std::span<float>(host_).subspan(std::size_t{r} * kHidden, kHidden));
+            device_->upload_taps(index, host_, n, state.write + skip, lane);
+        } else if (skip < rows) {
+            device_->write_taps(index, block + std::size_t{skip} * kFlat, rows - skip, state.write + skip, lane);
+        }
+        if (layer == static_cast<unsigned>(dspark_taps.back())) state.write += rows;
+    }
+    void attach() {
+        if (observing_) return;
+        if constexpr (requires { rank_.observe_slot_drafts(RankForward::SlotObserver{}); }) {
+            if (lanes_.size() > 1U) {
+                rank_.observe_slot_drafts([this](unsigned lane, unsigned layer, const float*, const float* block,
+                                                 unsigned rows) { write_taps(lane, layer, block, rows); });
+                observing_ = true;
+                return;
+            }
+        }
+        rank_.observe_draft([this](unsigned layer, const float*, const float* block, unsigned rows) {
+            write_taps(0U, layer, block, rows);
+        });
+        observing_ = true;
+    }
+    void clear_observer() {
+        if (!observing_) return;
+        if constexpr (requires { rank_.observe_slot_drafts(RankForward::SlotObserver{}); })
+            rank_.observe_slot_drafts({});
         rank_.observe_draft({});
-        live_ = false;
+        observing_ = false;
+    }
+    void detach(unsigned lane) {
+        lanes_[lane].live = false;
+        if (std::ranges::none_of(lanes_, &Lane::live)) clear_observer();
     }
 
     Rank& rank_;
     std::unique_ptr<DsparkDevice> device_;
-    std::optional<spec::dspark::BlockForwardBinding<DsparkDevice>> binding_;
-    unsigned write_ = 0;  // position of the next target row the observer sees
-    unsigned first_ = 0;  // first position that enters the drafter context (prompt tail)
-    bool live_ = false;
+    std::vector<Lane> lanes_;
+    bool observing_ = false;
     std::span<const float> embedding_;
     std::vector<float> noise_, streams_, host_;
     bool host_taps_ = ::strix::envcfg::flag("STRIX_ERNIE_DSPARK_HOST_TAPS", false);

@@ -12,6 +12,7 @@
 #include "strix/cuda_core/dense.hpp"
 #include "row_plan.hpp"
 #include "strix/attn/group_indexer.hpp"
+#include "strix/lowprec/prefill_gemm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -539,8 +540,9 @@ bool dense_big_fast8_supported() {
 #if defined(STRIX_CUDA_FAST8_SM120A)
     int device = -1;
     cudaDeviceProp prop{};
-    return cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
-           prop.major == 12 && prop.minor == 0;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
+    const auto arch = lowprec::device_for_sm(static_cast<unsigned>(prop.major), static_cast<unsigned>(prop.minor));
+    return prop.minor == 0 && lowprec::has_prefill_gemm(lowprec::PrefillGemm::row_e4m3, lowprec::capabilities(arch));
 #else
     return false;
 #endif

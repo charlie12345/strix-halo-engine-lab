@@ -1,0 +1,70 @@
+#pragma once
+
+#include "core/lowprec_resident_projection.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+namespace strix::test {
+
+inline void tensor_projection_fixture(lowprec::TensorWeight format, device::native::Stream stream) {
+    namespace lp = lowprec;
+    namespace rp = lp::resident_projection;
+    namespace gpu = device::native;
+    constexpr unsigned n = 71U, k = 1152U, pitch = 76U, m = 65U;
+    constexpr float canary = -999.0F, cap = 4.0F;
+    const auto weight_for_row = [](unsigned col) { return static_cast<int>(col % 3U) - 1; };
+    std::vector<weight::Byte> source(std::size_t{n} * k * 2U);
+    for (unsigned col = 0U; col < n; ++col) {
+        const auto bits = weight::scalar_float::bf16_encode(static_cast<float>(weight_for_row(col)));
+        for (unsigned j = 0U; j < k; ++j) {
+            const auto offset = (std::size_t{col} * k + j) * 2U;
+            source[offset] = static_cast<weight::Byte>(bits & 0xffU);
+            source[offset + 1U] = static_cast<weight::Byte>(bits >> 8U);
+        }
+    }
+    const weight::Slice slice{weight::memory_source(source), {0U, source.size()}};
+    const auto device = rp::Device::current();
+    if (!lp::tensor_projection_capability(format, device.caps, k)) return;
+    auto image = rp::Image::load(format, device, slice, n, k, stream);
+    if (device.units > 3U && image->splits() <= 1U)
+        throw std::runtime_error("tensor projection fixture did not bind split-K");
+    rp::WorkspaceShape shape;
+    image->include_workspace(shape, m);
+    rp::Workspace work(shape);
+    std::vector<float> input(std::size_t{m} * k), output(std::size_t{m} * pitch);
+    for (unsigned row = 0U; row < m; ++row)
+        std::fill_n(input.data() + std::size_t{row} * k, k, static_cast<float>(1U + row % 13U) / 2048.0F);
+    const gpu::Buffer<float> x(input.size()), y(output.size());
+    gpu::copy(x.data(), input.data(), input.size() * sizeof(float), gpu::host_to_device, stream);
+    gpu::synchronize(stream);
+    for (const unsigned rows : {1U, 9U, m}) {
+        for (const auto epilogue : {lp::TensorEpilogue::raw, lp::TensorEpilogue::bf16, lp::TensorEpilogue::bf16_softcap}) {
+            std::ranges::fill(output, canary);
+            gpu::copy(y.data(), output.data(), output.size() * sizeof(float), gpu::host_to_device, stream);
+            gpu::check(image->project(x.data(), rows, y.data(), pitch, epilogue, work, stream, cap),
+                       "run tensor projection fixture");
+            gpu::copy(output.data(), y.data(), output.size() * sizeof(float), gpu::device_to_host, stream);
+            gpu::synchronize(stream);
+            for (unsigned row = 0U; row < m; ++row) {
+                for (unsigned col = 0U; col < pitch; ++col) {
+                    const auto value = output[std::size_t{row} * pitch + col];
+                    if (row >= rows || col >= n) {
+                        if (value != canary) throw std::runtime_error("tensor projection wrote outside live scores");
+                        continue;
+                    }
+                    const float raw = input[std::size_t{row} * k] * static_cast<float>(k) *
+                                      static_cast<float>(weight_for_row(col));
+                    const float expected = epilogue == lp::TensorEpilogue::bf16_softcap ? cap * std::tanh(raw / cap) : raw;
+                    if (!(std::fabs(value - expected) < 1e-5F))
+                        throw std::runtime_error("incorrect tensor projection or epilogue");
+                }
+            }
+        }
+    }
+}
+
+} // namespace strix::test

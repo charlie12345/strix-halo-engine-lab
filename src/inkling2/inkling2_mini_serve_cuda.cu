@@ -11,8 +11,13 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     const int requested = strix::envcfg::integer("STRIX_INKLING_COLD_LAYERS", 0);
     const auto cold_layers = !bound->visible.integrated && requested > 0 ? static_cast<unsigned>(requested) : 0U;
     if (cold_layers) std::cerr << "Inkling cold expert layers " << cold_layers << '\n';
-    // Stay within one shared dense decode window for the entire cohort.
-    return make_mini_device_cohort(opt, budget, "CUDA", cuda_core::kMaxRows, cold_layers);
+    const auto& arch = bound->visible.arch;
+    const auto device = arch == "sm_120" || arch == "sm_121" ? lowprec::Device::sm_120 : lowprec::Device::unknown;
+    const auto grouped = lowprec::grouped_decode_capability(lowprec::capabilities(device));
+    if (opt.wide_grouped_moe && grouped.min_rows == 0U)
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires a CUDA SM120 device");
+    return make_mini_device_cohort(opt, budget, "CUDA", cold_layers,
+                                  opt.wide_grouped_moe ? grouped : lowprec::GroupedDecodeCapability{});
 }
 
 } // namespace strix::inkling2

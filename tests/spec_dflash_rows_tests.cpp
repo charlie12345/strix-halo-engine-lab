@@ -195,16 +195,20 @@ void test_draft_graph_metadata() {
     for (unsigned i = 0; i < ids.size(); ++i) ids[i] = 1U + i;
     const std::array<float, steps> hidden{1.0F, 2.0F, -1.0F, -2.0F, 2.0F, 0.5F, 1.0F};
     for (const unsigned delta : {0U, 1U, 3U, 7U, block}) {
-        const exec::DraftGraphInput input{tap_storage.data() + (delta % 2U) * pitch, 11U, delta, 11U + delta, delta};
+        exec::DraftGraphInput input{tap_storage.data() + (delta % 2U) * pitch, 11U, delta, 11U + delta, delta};
         const exec::DraftGraphShape current{steps, block, 15U};
         expect(captured == current && capture.select_bound(current.proposals) == StepReplayAction::replay,
                "tap pointer, delta and frontier reuse the captured program");
         expect(!(captured == exec::DraftGraphShape{steps - 1U, block, 15U}), "proposal shape changes capture identity");
 
         std::array<float, block * pitch> wide{};
-        run(wide.size(), WidenGraphTaps{&input, wide.data(), pitch});
+        unsigned failure = 1U;
+        run(wide.size(), WidenGraphTaps{&input, wide.data(), pitch, &failure});
+        expect(failure == 1U, "captured widening preserves an eager context failure");
+        input.clear_failure = true;
+        run(wide.size(), WidenGraphTaps{&input, wide.data(), pitch, &failure});
+        expect(failure == 0U, "warm captured widening clears the draft failure");
         std::array<std::uint16_t, ring_slots * pitch> ring_k{}, ring_v{};
-        unsigned failure = 0U;
         run(wide.size(), StoreIndirectKv{wide.data(), wide.data(), ring_k.data(), ring_v.data(),
             &input.tap_begin, &input.tap_rows, pitch, ring_slots, &failure});
         std::array<std::uint16_t, ring_slots * pitch> eager_ring{};

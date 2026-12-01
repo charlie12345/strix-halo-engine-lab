@@ -220,7 +220,7 @@ public:
         : assets_(std::move(assets)), settings_(p),
           stops_{assets_.tokenizer->find("<eos>"), assets_.tokenizer->find("<turn|>")},
           backend_(std::make_unique<Slots>(*assets_.backend), assets_.backend->config().max_positions, kRows,
-                   static_cast<std::uint32_t>(serve_slots(p.deployment_slots)),
+                   static_cast<std::uint32_t>(serve_slots(p.deployment_slots, true)),
                    [](Slots& slots, const sv::CohortPrefillScope& scope, bool) { slots.prefill_scope(scope); }),
           session_(queue_, backend_, schedule(backend_.max_positions()), request_hooks(assets_.backend->config().vocab)),
           api_(configure(), sv::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)), queue_,

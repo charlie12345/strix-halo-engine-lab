@@ -83,6 +83,11 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "include/strix/pair/control_channel.hpp",
+    "include/strix/serve/fixed_kv_cohort.hpp",
+    "include/strix/serve/pair_lane_spec.hpp",
+    "include/strix/serve/replicated_cohort.hpp",
+    "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",
     "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
     "include/strix/spec/draft/drafter_discovery.hpp",
@@ -436,6 +441,19 @@ void config_receipts() {
     const Lookup baseline_env = [](const char* key) -> const char* {
         return std::string_view(key) == kBaselineEnv ? "1" : nullptr;
     };
+    const auto wide_serve = parse_cli("serve", {"MODEL", "--slots", "32", "--dspark-mode", "on"});
+    for (const char* arm : {"1", "plain"}) {
+        const Lookup wide_env = [arm](const char* key) -> const char* {
+            if (std::string_view(key) == "STRIX_MM_SERVE_LANE_SPEC") return arm;
+            if (std::string_view(key) == "STRIX_MM_SERVE_DSPARK_INFLIGHT") return "32";
+            return nullptr;
+        };
+        const auto config = effective_config(wide_serve, wide_env);
+        const bool plain = std::string_view(arm) == "plain";
+        require(config.find(plain ? "serve.lane_spec=plain\n" : "serve.lane_spec=on\n") != std::string::npos &&
+                    config.find(plain ? "serve.dspark_inflight=0\n" : "serve.dspark_inflight=32\n") != std::string::npos,
+                "32-slot serve prints the same DSpark admission policy as runtime");
+    }
     for (const char* asked : {static_cast<const char*>(nullptr), "", "adaptive", "invariant"}) {
         const Lookup order_env = [asked](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_MMX_PF_ORDER" ? asked : nullptr;
@@ -565,7 +583,7 @@ void refreshed_selector_proofs() {
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},
         // Both pair entry points agree through the shared pair hello, which carries the route and profile fingerprints.
-        {"route-receipt", "apps/minimax_rank_main.cpp", "eng.agree_pair(pair_model_identity, false, shared_tail"},
+        {"route-receipt", "apps/minimax_rank_main.cpp", "eng.agree_pair(pair_model_identity, false, decode_protocol)"},
         {"route-receipt", "src/minimax/serve/serve_runtime.cpp", "eng.agree_pair(pair_model_identity, true, dspark_config)"},
         {"route-receipt", "src/minimax/engine/engine.hip", "hello.route = strix::route::fingerprint();"},
         {"route-receipt", "src/minimax/engine/engine.hip", "hello.profile = defaults::profile_resolution(strix::envcfg::text).fingerprint();"},

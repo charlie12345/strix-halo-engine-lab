@@ -97,6 +97,18 @@ void resident_decode_tests() {
                 const auto scalar = strix::execute_serial_token_continuation(request, [&](auto token, auto position) {
                     return position == stop ? eos : synthetic_pick(token, position);
                 });
+                const auto window = strix::execute_window_token_continuation(request, 8U,
+                    [&](std::uint32_t token, std::uint64_t position, std::uint32_t count,
+                        std::vector<std::uint32_t>& ready) {
+                        for (std::uint32_t i = 0U; i < count; ++i) {
+                            token = position + i == stop ? eos : synthetic_pick(token, position + i);
+                            ready.push_back(token);
+                            if (token == eos) break;
+                        }
+                    });
+                expect(window.generated_tokens == scalar.generated_tokens && window.final_position == scalar.final_position &&
+                       window.stop_reason == scalar.stop_reason && window.steps_executed == scalar.steps_executed,
+                       "verified window continuation preserves serial budget, EOS and frontier");
                 std::vector<std::uint32_t> emitted;
                 const auto resident = strix::execute_resident_decode(request, fake, [&](auto ids) {
                     emitted.insert(emitted.end(), ids.begin(), ids.end());

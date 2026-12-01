@@ -46,7 +46,11 @@ int main() {
     const auto stream = Hip::create_stream();
     const bool sp3 = fixture::run_r1_dot<Hip, format, float, columns, 2U>(stream, fixture::kHiddenWidth) &&
                      fixture::run_r1_dot<Hip, format, std::uint16_t, 1U, 1U>(stream, fixture::kExpertWidth);
+    constexpr auto affine4 = strix::weight::microscaled::MatrixFormat::affine4;
+    const bool affine = fixture::run_r1_dot<Hip, affine4, float, columns, 2U>(stream, fixture::kHiddenWidth) &&
+                        fixture::run_r1_dot<Hip, affine4, std::uint16_t, 1U, 1U>(stream, fixture::kExpertWidth);
     Hip::destroy_stream(stream);
     std::cout << "SP3 R1 gate_up/down " << (sp3 ? "PASS" : "FAIL") << '\n';
-    return sp3 ? fixture::verify<Hip>() : 1;
+    std::cout << "Affine4 R1 gate_up/down " << (affine ? "PASS" : "FAIL") << '\n';
+    return sp3 && affine ? fixture::verify<Hip>() : 1;
 }

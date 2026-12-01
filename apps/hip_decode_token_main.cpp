@@ -5680,6 +5680,18 @@ static int run_decode_entry(
             generation_eos;
         bitcalc.prepare(model.vocab_size, options.tokens.size(), options.generate_tokens);
         request.emission_hook = bitcalc.hook();
+        const auto plain_sampler = strix::decode_cli::mtp_sampling(options.mtp)
+            ? strix::decode_cli::make_mtp_sampler(strix::decode_cli::mtp_sampling_policy(options.mtp), options.mtp)
+            : nullptr;
+        if (plain_sampler) {
+            if (request.emission_hook || !options.logprob_token_ids.empty() || options.teacher_forced_score)
+                throw std::invalid_argument("sampling is unavailable with quality capture or scoring");
+            request.emission_hook = [plain_sampler](std::uint64_t, std::uint64_t row,
+                std::uint32_t, std::span<const float> logits) {
+                return plain_sampler->decide(logits, row + 1U, nullptr).token;
+            };
+            std::cerr << "sampling-v1: serial target rows\n";
+        }
 
         std::unique_ptr<RequestedLogprobBackend> requested_logprobs;
         if (!options.logprob_token_ids.empty() || options.teacher_forced_score)
@@ -6475,7 +6487,7 @@ static int run_decode_entry(
                 return run_session_suffix(std::span<const std::uint32_t>(options.tokens).subspan(
                     static_cast<std::size_t>(restored)));
             }
-            if (!known_prefix_backend) return options.gpu_greedy_token
+            if (!known_prefix_backend) return options.gpu_greedy_token && !plain_sampler
                 ? strix::execute_serial_greedy_token_request(request, *generation_backend)
                 : strix::execute_serial_greedy_request(request, *generation_backend);
             return run_known_prompt(options.tokens);

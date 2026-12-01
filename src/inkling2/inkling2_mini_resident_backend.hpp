@@ -1,10 +1,13 @@
 #pragma once
 
+#include "strix/lowprec/moe_projection.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "inkling2_mini_row_weights.hpp"
+#include "strix/lowprec/prefill_gemm.hpp"
 #include "inkling2_mini_calibration.hpp"
 #include "inkling2_mini_integer_device.hpp"
 #include "inkling2_mini_controller_device.hpp"
@@ -46,7 +49,7 @@
 
 namespace strix::inkling2 {
 
-// Slot directory states of the cohort decode programs (strix/exec/step_lanes.hpp): every slot's K plane,
+// Slot directory states of the cohort decode programs: every slot's K plane (or its KV page table),
 // V plane, convolution histories and convolution tape (staged windows of a mixed step), in that order.
 inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneTape = 3U,
                                kMiniLaneDraftTaps = 4U, kMiniLaneStates = 5U;
@@ -102,6 +105,8 @@ struct MiniResidentGqaBackend : Base {
     std::uint64_t* null_applications{};
     core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic;
     MiniIntegerDenseBinding integer_dense{};
+    const MiniTargetTensorWeights::Layer* tensor_layer{};
+    tensor_projection::Workspace* tensor_workspace{};
 
     Status linear(const float* input, unsigned width, unsigned rows,
                   std::span<const MiniAttentionLinear> views) const {
@@ -118,6 +123,14 @@ struct MiniResidentGqaBackend : Base {
 
     Status linear(const float* input, unsigned width, unsigned rows,
                   std::span<const core::ResidentRowProjection> views) const {
+        if (tensor_layer)
+            return tensor_projection::dispatch<MiniProjectionWeights::role_count>(input, width, rows, views,
+                [layer = tensor_layer](const weight::ResidentMatrixView& matrix) {
+                    return MiniTargetTensorWeights::find(*layer, matrix);
+                }, *tensor_workspace, this->stream,
+                [this, input, width, rows](std::span<const MiniAttentionLinear> group) {
+                    return Base::linear(input, width, rows, group);
+                });
         return core::dispatch_resident_rows<MiniProjectionWeights::role_count>(input, width, rows, views, success, invalid,
             [&](std::span<const MiniAttentionLinear> group) {
                 return Base::linear(input, width, rows, group);
@@ -142,20 +155,20 @@ struct MiniResidentGqaBackend : Base {
 #if defined(__HIPCC__)
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<MiniAttentionLinear>> members) const {
-        if (integer_dense) return std::nullopt;
+        if (integer_dense || tensor_layer) return std::nullopt;
         return Base::try_grouped_linear(width, members);
     }
 
     auto output_image_plan(unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views,
                            const float* input, const float* logits) const
         requires requires(const Base& base) { base.output_image_plan(width, rows, views, input, logits); } {
-        return Base::output_image_plan(width, rows, integer_dense ? std::span<const MiniAttentionLinear>{} : views,
+        return Base::output_image_plan(width, rows, (integer_dense || tensor_layer) ? std::span<const MiniAttentionLinear>{} : views,
                                        input, logits);
     }
 
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<core::ResidentRowProjection>> members) const {
-        if (integer_dense || !Base::grouped_linear_enabled()) return std::nullopt;
+        if (integer_dense || tensor_layer || !Base::grouped_linear_enabled()) return std::nullopt;
         std::array<core::InputRowProjection<MiniAttentionLinear>, core::dense_linear::kWideTightGroupMax> bf16{};
         if (members.size() > bf16.size()) return std::nullopt;
         for (std::size_t i = 0; i < members.size(); ++i) {
@@ -171,7 +184,7 @@ struct MiniResidentGqaBackend : Base {
 
     // The grouped glue computes the logits in the forward order only: the null-order count keeps the separate stages.
     bool decode_glue_admitted() const requires requires(const Base& base) { base.decode_glue_admitted(); } {
-        return !null_applications && !integer_dense && Base::decode_glue_admitted();
+        return !null_applications && !integer_dense && !tensor_layer && Base::decode_glue_admitted();
     }
 
     Status relative_logits(const float* input, const std::uint16_t* weights, float* output, unsigned rows,
@@ -271,6 +284,10 @@ public:
           moe_fp32_(mini_moe_workspace_elements(max_rows_)),
           moe_verify_union_(packed_decode && max_rows_ > 1U && moe_core::microscaled_r1::verify_union_selected()
                                 ? 1U : 0U),
+#if !defined(__HIPCC__)
+          moe_cohort_gate_(packed_decode && max_rows_ >= moe_core::microscaled_r1::kUnionMinRows &&
+                           env_flag_default_off("STRIX_MOE_R1_COHORT_UNION") ? 1U : 0U),
+#endif
 #if defined(__HIPCC__)
           moe_activation_(mini_moe_activation_elements(max_rows_)),
 #endif
@@ -319,6 +336,7 @@ public:
         }
     }
 
+    void bind_tensor_weights(const MiniTargetTensorWeights& images) { tensor_weights_ = &images; }
     [[nodiscard]] mini_gpu::Stream stream() const { return stream_; }
 #if !defined(__HIPCC__)
     // The attention linears' backend (what attention() prepares with): the operand class the staged attention weights'
@@ -449,11 +467,28 @@ public:
     // whose experts pass admission gets a rotated image of both projections here (load time; ~13 GB at Inkling 2 Mini
     // shapes) and multi-row prefill chunks run it; the NVFP4 classes are CUDA values (ignored). CUDA declines iu4_rot.
     void set_integer_projection(MiniIntegerSelection selection, lowprec::Tier tier) {
+        if (weights_.affine_experts() && (selection.moe(MiniAppendKind::prefill) != MiniIntegerMode::off ||
+                                         selection.moe(MiniAppendKind::decode) != MiniIntegerMode::off))
+            throw std::invalid_argument("Inkling 2 Mini: affine4 expert banks cannot bind integer expert projections");
         if (selection.active()) integer_.emplace(selection, tier, weights_, matrices_.data(), max_rows_, stream_);
     }
 
     [[nodiscard]] bool integer_prefill() const {
         return integer_ && (integer_->dense_active(MiniAppendKind::prefill) || integer_->moe_active(MiniAppendKind::prefill));
+    }
+
+    void set_prompt_fp8_attention(bool selected) {
+#if defined(__HIPCC__)
+        if (selected) throw std::invalid_argument("STRIX_INK_PREFILL_FP8=attn requires CUDA sm120");
+#else
+        if (selected && !prompt_fp8_attention_) {
+            require_prompt_fp8_attention();
+            if (integer_ && integer_->dense_active(MiniAppendKind::prefill))
+                throw std::invalid_argument("FP8 attention and integer dense prefill are exclusive");
+            if (!prompt_fp8_ || !prompt_fp8_->full_attention) build_prompt_fp8(true);
+        }
+        prompt_fp8_attention_ = selected;
+#endif
     }
 
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) {
@@ -465,24 +500,44 @@ public:
         // Images are built on the first iu4 selection and kept; each selection (per prompt under the ladder) turns the
         // class on or off for the chunks that follow. Narrow (NVFP4-transcoded) experts keep the BF16 tile: the images
         // are built from the checkpoint's own matrices.
-        const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts() && !weights_.sp3_experts();
-        if (iu4 && !moe_iu4_) build_iu4_images();
+        const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts() && !weights_.sp3_experts() && !weights_.affine_experts();
+        if (iu4 && !moe_iu4_) {
+            hipDeviceProp_t properties{};
+            check(hipGetDeviceProperties(&properties, mini_gpu::current_device()));
+            const auto caps = lowprec::capabilities(lowprec::device_for_gfx(properties.gcnArchName));
+            if (!lowprec::has_prefill_gemm(lowprec::PrefillGemm::grouped_iu4a4, caps))
+                throw std::invalid_argument("no native grouped IU4A4 prefill body on this device");
+            build_iu4_images();
+        }
         iu4_on_ = iu4 && moe_iu4_;
 #else
         namespace grouped = moe_core::grouped_w4a4;
         const bool mx = grouped::uses_mxfp8(activations);
-        if (mx && (!cuda_core::dense_big_fast8_supported() || weights_.narrow_experts() || weights_.compact() ||
-                   weights_.attention_certificate().route(core::Bf16Operand::bf16_exact) != core::Bf16Operand::bf16_exact))
-            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires sm120, checkpoint experts and BF16 attention weights");
+        if (mx) {
+            require_prompt_fp8_attention();
+            if (activations == grouped::Activations::mxfp8 && weights_.narrow_experts())
+                throw std::invalid_argument("MXFP8 activation requires checkpoint experts or the NVFP4 r2 arm");
+        }
         const bool enabled = mx || moe_core::grouped_w4a4::w4a4_gate_up(activations);
         if (enabled) {
+            const auto caps = mini_integer::device_caps();
+            if (!mini_grouped::CudaBackend::native_mxfp8_supported())
+                throw std::invalid_argument("Inkling 2 Mini: block-scaled expert projection requires native SM120 support");
+            const auto body = mx ? lowprec::PrefillGemm::grouped_mxfp8 : lowprec::PrefillGemm::grouped_nvfp4;
+            if (!lowprec::has_prefill_gemm(body, caps))
+                throw std::invalid_argument("no native grouped low-precision prefill body on this CUDA device");
             std::array<bool, kPhysicalLayers> admitted{};
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
                 const auto experts = weights_.experts(layer);
-                const auto kind = grouped::for_weight_format(activations, weights_.expert_format(layer));
+                const auto format = weights_.expert_format(layer);
+                const auto kind = grouped::for_weight_format(activations, format);
                 const bool mx_layer = kind == grouped::Activations::mxfp8;
-                admitted[layer] = mx_layer ? mini_grouped::admit_mxfp8<MiniMoeConfig>(layer, experts)
-                    : grouped::w4a4_gate_up(kind) && mini_grouped::admit_w4a4<MiniMoeConfig>(layer, experts);
+                const bool supported = lowprec::supports_moe_projection(caps, {format, lowprec::MoeProjectionBody::block_scaled});
+                const bool fits_nvfp4 = grouped::w4a4_gate_up(kind) && (weights_.narrow_experts()
+                    ? mini_grouped::admit_w4a4<MiniMoeNarrowConfig>(layer, experts)
+                    : mini_grouped::admit_w4a4<MiniMoeConfig>(layer, experts));
+                admitted[layer] = supported && (mx_layer ? mini_grouped::admit_mxfp8<MiniMoeConfig>(layer, experts)
+                                                         : fits_nvfp4);
                 if (mx_layer && !admitted[layer])
                     throw std::invalid_argument("Inkling 2 Mini: MXFP8 expert bank does not fit the prefill tile");
             }
@@ -490,7 +545,7 @@ public:
             std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> image;
             if (!moe_nvfp4_ || moe_nvfp4_->span().size() < bytes)
                 image = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
-            if (mx && !prompt_fp8_) build_prompt_fp8();
+            if (mx && !prompt_fp8_) build_prompt_fp8(false);
             if (image) moe_nvfp4_ = std::move(image);
             moe_w4a4_layer_ = admitted;
         }
@@ -618,6 +673,7 @@ public:
         window_graphs_.reset();
 #if !defined(__HIPCC__)
         mixed_graphs_.reset();
+        if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
 #endif
     }
 
@@ -626,6 +682,7 @@ public:
         window_graphs_.invalidate();
 #if !defined(__HIPCC__)
         mixed_graphs_.invalidate();
+        if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
 #endif
     }
 
@@ -662,10 +719,10 @@ public:
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
-    template <class MakeLanes, class Work>
-    bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
-                          const exec::CohortProgramKey& key) {
-        return cohort_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
+    template <class Graphs, class Submission, class MakeLanes, class Work>
+    bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
+                                Work& work, const exec::CohortProgramKey& key) {
+        return graphs.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
             [&] {
                 struct Leave {
                     std::optional<MiniCohortLanes>& active;
@@ -677,7 +734,20 @@ public:
             }, key);
     }
 
+    template <class MakeLanes, class Work>
+    bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
+                          const exec::CohortProgramKey& key) {
+        return try_bound_cohort_graph(cohort_graphs_, enabled, block, make_lanes, work, key);
+    }
+
 #if !defined(__HIPCC__)
+    [[nodiscard]] auto& decode_cohort_graphs() noexcept { return cohort_graphs_; }
+
+    [[nodiscard]] auto& wide_cohort_graphs(unsigned capacity) {
+        if (!wide_cohort_graphs_) wide_cohort_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+        return *wide_cohort_graphs_;
+    }
+
     // Mixed cohort programs (several rows of one slot: the staged windows of a mixed verify step, exec::
     // make_cohort_window_step): one captured graph per program width over their own device step block, so the decode
     // cohort programs of the same width stay installed. Lane mode as above; the lane kernels read the windows from
@@ -731,16 +801,27 @@ public:
         bool compact{};
         bool operator==(const WindowBinding&) const = default;
     };
+    [[nodiscard]] bool admits_resident_window() const noexcept { return host_taps_off(); }
+    using ResidentWindowSubmit = std::function<void(const std::function<void()>&)>;
     struct WindowProgram {
         WindowBinding binding;
         exec::StepBlock block;
         MiniCohortLanes lanes;
+        exec::StepBlock* resident_block = nullptr;
+        const ResidentWindowSubmit* resident_submit = nullptr;
+        const std::function<void()>* resident_finish = nullptr;
+        bool resident_checkpoint = false;
     };
     void set_window_program(const WindowProgram* program) noexcept {
         window_program_ = program;
         window_replayed_ = false;
     }
-    [[nodiscard]] exec::StepBlock* window_block() { return window_graphs_.block(); }
+    [[nodiscard]] exec::StepBlock* window_block() {
+        return window_program_ && window_program_->resident_block ? window_program_->resident_block : window_graphs_.block();
+    }
+    [[nodiscard]] bool captures_window_checkpoint() const noexcept {
+        return window_program_ && window_program_->resident_checkpoint;
+    }
     [[nodiscard]] bool window_capturing() const noexcept { return window_lanes_ != nullptr; }
     [[nodiscard]] bool window_replayed() const noexcept { return window_replayed_; }
     // Window programs that ran so far (monotonic): window_replayed() is cleared with the program when the append ends,
@@ -753,7 +834,8 @@ public:
     template <class Work>
     bool try_window_graph(MiniResidentChunk chunk, Work& work, bool taped) {
         window_replayed_ = false;
-        if (!window_program_ || !step_graphs_ || window_program_->block.h.rows != chunk.rows) return false;
+        if (!window_program_ || (!step_graphs_ && !window_program_->resident_submit) ||
+            window_program_->block.h.rows != chunk.rows) return false;
 #if defined(__HIPCC__)
         if (chunk.rows > 1U && (!taped || !verify_lanes_ || chunk.rows > attn_core::dense::kMaxPreparedBf16Lanes))
             return false;
@@ -763,9 +845,7 @@ public:
         const auto& program = *window_program_;
         // The host route of the replayed window (finish reads its flags); the capture's start_chunk sets the same one.
         prepare_route(chunk.rows, MiniAppendKind::verify);
-        auto binding = program.binding;
-        binding.taped = taped;
-        const bool ran = window_graphs_.try_launch(stream_, true, host_taps_off(), program.block, [&] {
+        const auto enqueue = [&] {
             auto lanes = program.lanes;
             auto* block = window_block();
             lanes.lanes = exec::step_lane_view(block, lanes.lanes.entries, lanes.lanes.slots, chunk.rows);
@@ -777,7 +857,14 @@ public:
             window_lanes_ = &lanes;
             clear_flags();
             work();
-        }, binding);
+        };
+        if (program.resident_submit) {
+            (*program.resident_submit)(enqueue);
+            return true;
+        }
+        auto binding = program.binding;
+        binding.taped = taped;
+        const bool ran = window_graphs_.try_launch(stream_, true, host_taps_off(), program.block, enqueue, binding);
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
         return ran;
@@ -839,6 +926,11 @@ public:
     }
 
     // Decode expert form this backend was built with (packed one-row form or the grouped tile kernel).
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) {
+        wide_grouped_decode_ = caps;
+        invalidate_width_graphs();
+    }
+
     [[nodiscard]] bool packed_decode() const noexcept { return packed_decode_; }
     [[nodiscard]] bool step_graphs() const noexcept { return step_graphs_; }
 
@@ -856,7 +948,13 @@ public:
 #endif
     }
 
+    [[nodiscard]] std::span<const unsigned> resident_verify_flags() { return active_flags(); }
+
     void finish() {
+        if (window_program_ && window_program_->resident_finish) {
+            (*window_program_->resident_finish)();
+            return;
+        }
         std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
         const auto active = active_flags().size();
         // Packed cohort rows (served route lever) can route more rows than the verify window: a host copy that grows
@@ -1059,12 +1157,14 @@ public:
         attention_grouped(visit, &group, {}, query, key, value, output);
     }
 
+    void set_packed_prompt_projections(bool selected) noexcept { packed_prompt_projections_ = selected; }
+
     void attention_batch(LayerVisit visit, std::span<const MiniResidentAttentionGroup> groups,
                          MiniConstRows query, MiniConstRows key, MiniConstRows value, MiniMutableRows output) {
         if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: empty attention batch");
         if (groups.size() == 1U) {
             attention_grouped(visit, &groups.front(), {}, query, key, value, output);
-        } else if (!cohort_lanes_ &&
+        } else if (!cohort_lanes_ && !packed_prompt_projections_ &&
                    std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows > kMiniGroupSoloRows; })) {
             // Grouped prompt members: each runs the attention stage of its own solo chunk (the same single-chunk route,
             // flash geometry and projected-bias form), on its rows of the packed images.
@@ -1132,12 +1232,24 @@ private:
         const std::span<const MiniResidentAttentionGroup> visits =
             single ? std::span<const MiniResidentAttentionGroup>(single, 1U) : groups;
         const auto integer_dense = integer_ ? integer_->dense(integer_kind_, visit.physical_layer) : MiniIntegerDenseBinding{};
+        const auto* tensor_layer = tensor_weights_ ? &tensor_weights_->layers[visit.physical_layer] : nullptr;
+        auto* tensor_workspace = tensor_weights_ ? tensor_weights_->workspace.get() : nullptr;
         const auto image_of = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             return attn_core::PreparedGqaAttentionRows{
                 prep.query + base * kQueryWidth, prep.key + base * kKvWidth, prep.value + base * kKvWidth,
                 prep.relative_logits + base * kQueryHeads * kRelativeExtent, prep.sinks + base * kQueryHeads,
                 attended + base * kQueryWidth, group.chunk.first_position, group.chunk.rows,
             };
+        };
+        const auto bind_paged_lanes = [&](std::span<const MiniResidentAttentionGroup> lanes) {
+            if (rows < 2U || !lanes.front().state.kv.pages ||
+                (route_.attention_rows != 1U &&
+                 !std::ranges::all_of(lanes, [](const auto& group) { return group.chunk.rows == 1U; }))) return false;
+            page_lane_scratch_.clear();
+            for (const auto& group : lanes)
+                for (unsigned row = 0U; row < group.chunk.rows; ++row)
+                    page_lane_scratch_.push_back({group.state.kv.pages, group.chunk.first_position + row});
+            return true;
         };
 #if defined(__HIPCC__)
         const auto cache_of = [&](const MiniResidentAttentionGroup& group) {
@@ -1152,8 +1264,13 @@ private:
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
         namespace dense = attn_core::dense;
+        const auto& front_kv = visits.front().state.kv;
+        const bool cohort_capture = cohort_graphs_.capturing();
+        const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
+        const auto* indirect = window_lanes_ ? window_lanes_ :
+            (cohort_lanes_ && (cohort_capture || paged_bf16) ? &*cohort_lanes_ : nullptr);
         const auto host_attention_positions = [&] {
-            return !step && !device_position && !window_lanes_ && !cohort_graphs_.capturing();
+            return !step && !device_position && !window_lanes_ && !cohort_capture;
         };
         const auto share_kv = [&](const MiniResidentAttentionGroup& group) {
             return share_decode_kv_ && host_attention_positions() && route_.attention_rows == 1U &&
@@ -1162,6 +1279,12 @@ private:
         // Admit every lane before any preparation writes.
         const auto admit = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto attention = image_of(group, base);
+            if (group.state.kv.pages) {
+                const bool replay = group.state.kv.form == kv::Form::bf16 && (indirect || (step && device_position));
+                if ((!replay && !host_attention_positions()) || !valid_mini_hip_attention_rows(visit, attention))
+                    check(hipErrorInvalidValue);
+                return;
+            }
             if (group.kv_pages) {
                 const auto& kv = group.state.kv;
                 const auto window = mini_prepared_gqa_window(visit);
@@ -1180,7 +1303,8 @@ private:
         };
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
             {{{{stream_}, prepared_round_fold_}, operand_image}, chunk_a4w4_ ? &a4w4_ : nullptr},
-            gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense};
+            gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
+            tensor_layer, tensor_workspace};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -1189,12 +1313,15 @@ private:
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
                     failure, stream_, attention_partials_.span(), {cache.keys, cache.values, *group.kv_pages});
-            if (share_kv(group))
+            if (!group.state.kv.pages && share_kv(group))
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
                     failure, stream_, attention_partials_.span());
             const auto launch = [&](const auto& window) {
                 const auto window_splits = key_splits(window);
+                if (group.state.kv.pages)
+                    return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
+                        failure, stream_, workspace(window_splits), window_splits, device_position);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
                                                         workspace(window_splits), window_splits, device_position);
             };
@@ -1206,11 +1333,11 @@ private:
         // Keep the decode attention geometry for every query in a mixed
         // window. The shared lane launcher validates the ring for each slot.
         const bool decode_lanes = !single && !step && std::ranges::all_of(groups, [](const auto& group) {
-            return group.chunk.rows == 1U && !group.kv_pages;
+            return group.chunk.rows == 1U && !group.kv_pages && !group.state.kv.pages;
         });
         const bool verify_lanes = !step && route_.attention_rows == 1U &&
             rows > 1U && rows <= attn_core::dense::kMaxPreparedBf16Lanes && (!single || verify_lanes_) &&
-            std::ranges::none_of(visits, [&](const auto& group) { return group.kv_pages || share_kv(group); });
+            std::ranges::none_of(visits, [&](const auto& group) { return group.kv_pages || group.state.kv.pages || share_kv(group); });
         const auto launch_lanes = [&] {
             lanes_.clear();
             for (const auto& group : visits) {
@@ -1226,16 +1353,38 @@ private:
                 failure, stream_, attention_partials_.span());
         };
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
-            const auto* indirect = window_lanes_ ? window_lanes_ :
-                (cohort_graphs_.capturing() && cohort_lanes_ ? &*cohort_lanes_ : nullptr);
             if (indirect) {
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
+                if (kv.pages) {
+                    using Policy = dense::PreparedPagedRowPolicy<detail::MiniHipAttentionPolicy, strix::kv::Form::bf16>;
+                    const unsigned window = mini_prepared_gqa_window(visit);
+                    unsigned eager_splits = 0U;
+                    if (host_attention_positions()) {
+                        for (const auto& group : lanes) {
+                            const auto last = group.chunk.first_position + group.chunk.rows - 1U;
+                            eager_splits = std::max(eager_splits, dense::lane_key_splits(last, window));
+                        }
+                    }
+                    check(dense::append_prepared_bf16_step_lanes<Policy>(
+                        kKvHeads, window, kRelativeExtent, packed,
+                        dense::PreparedPagedStepLanes{indirect->lanes, indirect->plane(kMiniLaneKeys, kv.pages.blocks),
+                            kv.pages.key_offset, kv.pages.value_offset, kv.slots, kv.wrapped},
+                        zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits));
+                    return;
+                }
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kMiniLaneKeys, kv.keys), indirect->plane(kMiniLaneValues, kv.values),
                      kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
+                return;
+            }
+            if (bind_paged_lanes(lanes)) {
+                auto image = image_of(lanes.front(), 0U);
+                image.count = rows;
+                check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), page_lane_scratch_,
+                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span()));
                 return;
             }
             if (decode_lanes || verify_lanes) {
@@ -1261,17 +1410,19 @@ private:
             if (integer_dense)
                 throw std::invalid_argument("Inkling 2 Mini: the prompt FP8 and integer dense projection measurements are exclusive");
             fp8_plan.emplace(detail::MiniE4m3Prefill{
-                attn_core::kPromptFp8Qualification, prompt_fp8_->bindings[visit.physical_layer], prompt_fp8_->activation,
-                2U, max_rows_, prompt_fp8_->max_width});
+                attn_core::kPromptFp8Qualification,
+                std::span(prompt_fp8_->bindings[visit.physical_layer]).first(
+                    prompt_fp8_attention_ ? attn_core::kPromptFp8AttentionRoles.size() : attn_core::kPromptFp8Roles.size()),
+                prompt_fp8_->activation, 2U, max_rows_, prompt_fp8_->max_width});
             native.e4m3 = &*fp8_plan;
         }
         const detail::MiniResidentGqaBackend<> adapter{native, gate_order_null_ ? &null_applications_ : nullptr,
-                                                       kMiniLowBitArithmetic, integer_dense};
+                                                       kMiniLowBitArithmetic, integer_dense, tensor_layer, tensor_workspace};
         // One-row decode over native BF16 weights with a rows profile issues the
         // projection groups as one grouped rows call at the first round (the
         // incumbent CUDA prepare); resident Q8_0 weights keep the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !lowbit_chunk_ && !integer_dense) {
+            if (rows_profile_ && rows == 1U && !lowbit_chunk_ && !integer_dense && !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     {native, rows, *rows_profile_,
                      rows_split_scratch_ ? rows_split_scratch_->span() : std::span<float>{}}, adapter.null_applications};
@@ -1318,7 +1469,13 @@ private:
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }
-            if (lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
+            if (bind_paged_lanes(lanes)) {
+                auto image = image_of(lanes.front(), 0U);
+                image.count = rows;
+                check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, page_lane_scratch_, stream_, failure));
+                return;
+            }
+            if (lanes.front().state.kv.pages || lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
                 std::size_t base = 0;
                 for (const auto& group : lanes) {
                     check(launch_group(group, base));
@@ -1387,21 +1544,45 @@ private:
                     rows, inputs, weights, work, prep, operand_failure, device_position, prep_groups_, prep_lanes);
             };
 #if defined(__HIPCC__)
-            // A single prefill chunk in one window (the route mini_hip_bias_in_attention admits) projects the relative
-            // bias inside the flash: the prepare stage skips the [row][head][distance] image and its producer, the
-            // flash computes the same logits and flags (shared DenseProjectedBias trait). The null-order count needs
-            // the image producer, so it keeps the image route.
+            // Both solo and grouped prefill can skip the relative-bias image.
+            // Admit every sequence before dropping the image producer.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            if (single && !adapter.null_applications && route_.attention_rows >= rows &&
-                mini_hip_bias_in_attention(rows, key_splits(image_of(*single, 0U)), device_position,
-                                           work.relative_features, bias_weights)) {
+            // The single route keeps paged BF16 KV (the flash reads the pages); the grouped batch needs linear KV.
+            const auto can_project = [&](const auto& group) {
+                return group.state.kv.form == kv::Form::bf16 && route_.attention_rows >= group.chunk.rows &&
+                    mini_hip_bias_in_attention(group.chunk.rows, key_splits(image_of(group, 0U)), device_position,
+                                               work.relative_features, bias_weights);
+            };
+            const bool projected_group = !single && packed_prompt_projections_ && host_attention_positions() &&
+                                         std::ranges::all_of(groups, [&](const auto& group) {
+                                             return !group.kv_pages && !group.state.kv.pages && can_project(group);
+                                         });
+            if (!adapter.null_applications && ((single && can_project(*single)) || projected_group)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
                     projected{{{{{{stream_}, prepared_round_fold_}, operand_image}}, chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
-                              lowbit_arithmetic_, integer_dense};
+                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace};
                 check(prepare(projected));
-                check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
-                                                                 work.relative_features, bias_weights, failure, stream_));
+                if (single) {
+                    check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
+                        work.relative_features, bias_weights, failure, stream_, single->state.kv.pages));
+                } else {
+                    std::array<dense::PreparedBf16PrefillGroup, dense::kMaxPreparedBf16Lanes> batch;
+                    std::size_t base = 0U, count = 0U;
+                    const auto launch = [&] {
+                        check(dense::append_prepared_bf16_projected_groups<detail::MiniHipAttentionProjectedPolicy, true>(
+                            kKvHeads, mini_prepared_gqa_window(visit), std::span(batch).first(count), failure, stream_));
+                        count = 0U;
+                    };
+                    for (const auto& group : groups) {
+                        const auto* features = work.relative_features + base * kQueryHeads * kRelativeWidth;
+                        batch[count++] = {image_of(group, base), cache_of(group),
+                            {features, bias_weights, kQueryHeads, kRelativeExtent}};
+                        base += group.chunk.rows;
+                        if (count == batch.size()) launch();
+                    }
+                    if (count != 0U) launch();
+                }
             } else
 #else
             // A single multi-row prompt chunk in one window projects the relative bias inside the CUDA flash (lever
@@ -1415,7 +1596,7 @@ private:
             // preparation of q / k / v, with no second admission.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            bool projected_route = attention_projected_bias_ && single && !cohort && !adapter.null_applications &&
+            bool projected_route = attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !adapter.null_applications &&
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {
@@ -1424,7 +1605,7 @@ private:
                     visit, image_of(*single, 0U), single->state.kv, work.relative_features, bias_weights, failure, stream_,
                     [&] {
                         const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectedBackend> projected{
-                            {native}, nullptr, kMiniLowBitArithmetic, integer_dense};
+                            {native}, nullptr, kMiniLowBitArithmetic, integer_dense, tensor_layer, tensor_workspace};
                         return prepare(projected);
                     },
                     [&] {
@@ -1463,7 +1644,7 @@ private:
             // attention_tail(): the output stage, its round, the post convolution and the residual add as one launch
             // where enqueue_prepared_gqa_output_tail admits the call; otherwise the incumbent stage below.
             std::optional<hipError_t> tailed;
-            if (attention_tail_ && single && rows == 1U)
+            if (attention_tail_ && single && rows == 1U && !tensor_layer)
                 tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
                     gated, output.data(), weights.output_row_bytes, *attention_tail_);
@@ -1481,7 +1662,9 @@ private:
                 capture_calibration(gated, rows, std::span(&target, 1U));
             }
         };
-        if (weights_.compact() && lowbit_chunk_ && !integer_dense) {
+        if (tensor_layer) {
+            enqueue(tensor_weights_->attention(weights_, visit, lag));
+        } else if (weights_.compact() && lowbit_chunk_ && !integer_dense) {
             auto weights = weights_.compact_attention(visit.physical_layer);
             weights.key_convolution = lag;
             weights.value_convolution = lag + kKvWidth * kConvTaps;
@@ -1680,7 +1863,9 @@ private:
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
         const auto matrices = matrices_.span().subspan(std::size_t{layer} * kExperts, kExperts);
-        if (route_.packed_moe) {
+        const bool grouped_decode = chunk_kind_ == MiniAppendKind::decode &&
+            wide_grouped_decode_.admits(rows, weights_.expert_format(layer));
+        if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             // These grouped-plan arrays are idle on the packed path and disjoint from the full router output.
             enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
@@ -1693,6 +1878,10 @@ private:
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
                                                                       gate_route_tap_));
+        else if (weights_.expert_format(layer) == weight::microscaled::MatrixFormat::affine4)
+            check(enqueue_mini_hip_resident_moe_for<MiniMoeAffine4Config>(layer, rows, input, logits, bias, output,
+                                                                        buffers, matrices, csr, planned, workspace,
+                                                                        stream_, gate_route_tap_));
         else if (weights_.narrow_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
@@ -1723,20 +1912,29 @@ private:
     }
 
 #if !defined(__HIPCC__)
+    void require_prompt_fp8_attention() const {
+        if (tensor_weights_)
+            throw std::invalid_argument("choose one attention projection format");
+        if (!cuda_core::dense_big_fast8_supported() || weights_.compact() ||
+            weights_.attention_certificate().route(core::Bf16Operand::bf16_exact) != core::Bf16Operand::bf16_exact)
+            throw std::invalid_argument("STRIX_INK_PREFILL_FP8 requires sm120 and BF16 attention weights");
+    }
+
     [[nodiscard]] bool prompt_fp8_chunk() const noexcept {
-        return chunk_rows_ > 1U && chunk_w4a4_ && moe_core::grouped_w4a4::uses_mxfp8(moe_w4a4_class_);
+        return prompt_fp8_ && chunk_kind_ == MiniAppendKind::prefill && chunk_rows_ > 1U &&
+               (prompt_fp8_attention_ || (chunk_w4a4_ && moe_core::grouped_w4a4::uses_mxfp8(moe_w4a4_class_)));
     }
 
     struct PromptFp8Weights {
         using Binding = core::PreparedBf16Projection<cuda_core::DenseE4m3Image>;
-        static constexpr auto kRoles = attn_core::kPromptFp8Roles.size();
-        static constexpr auto kWeightFlags = kPhysicalLayers * kRoles;
+        static constexpr auto kRoles = attn_core::kPromptFp8AttentionRoles.size();
 
-        PromptFp8Weights(std::size_t code_count, std::size_t scale_count, unsigned rows, unsigned width)
-            : weight_codes(code_count), weight_scales(scale_count), weight_failures(kWeightFlags),
+        PromptFp8Weights(std::size_t code_count, std::size_t scale_count, unsigned rows, unsigned width,
+                         std::size_t role_count, bool full)
+            : weight_codes(code_count), weight_scales(scale_count), weight_failures(kPhysicalLayers * role_count),
               activation_codes(std::size_t{rows} * width), activation_scales(rows), activation_failures(2U),
               activation{activation_codes.data(), activation_scales.data(), activation_failures.data(), width, sizeof(float),
-                         activation_failures.data() + 1U}, max_width(width) {}
+                         activation_failures.data() + 1U}, max_width(width), full_attention(full) {}
 
         mini_gpu::Buffer<std::uint8_t> weight_codes;
         mini_gpu::Buffer<float> weight_scales;
@@ -1746,14 +1944,18 @@ private:
         mini_gpu::Buffer<unsigned> activation_failures;
         cuda_core::DenseE4m3Image activation;
         unsigned max_width;
+        bool full_attention;
         std::array<std::array<Binding, kRoles>, kPhysicalLayers> bindings{};
     };
 
-    void build_prompt_fp8() {
+    void build_prompt_fp8(bool full_attention) {
         namespace fp8 = core::dense_prefill;
+        const std::span<const MiniAttentionProjection> roles = full_attention
+            ? std::span<const MiniAttentionProjection>(attn_core::kPromptFp8AttentionRoles)
+            : std::span<const MiniAttentionProjection>(attn_core::kPromptFp8Roles);
         std::size_t code_count = 0U, scale_count = 0U;
         unsigned widest = 0U;
-        for (const auto role : attn_core::kPromptFp8Roles) {
+        for (const auto role : roles) {
             const auto spec = mini_attention_projection_spec(role);
             const auto pitch = fp8::row_e4m3_padded_k(spec.input_width);
             code_count += pitch * spec.output_width;
@@ -1761,15 +1963,15 @@ private:
             widest = std::max(widest, static_cast<unsigned>(pitch));
         }
         auto packed = std::make_unique<PromptFp8Weights>(code_count * kPhysicalLayers, scale_count * kPhysicalLayers,
-                                                         max_rows_, widest);
+                                                         max_rows_, widest, roles.size(), full_attention);
         auto* codes = packed->weight_codes.data();
         auto* scales = packed->weight_scales.data();
         auto* weight_failure = packed->weight_failures.data();
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
             const auto prefix = "layers." + std::to_string(layer) + ".";
             auto& bindings = packed->bindings[layer];
-            for (std::size_t i = 0; i < bindings.size(); ++i) {
-                const auto spec = mini_attention_projection_spec(attn_core::kPromptFp8Roles[i]);
+            for (std::size_t i = 0; i < roles.size(); ++i) {
+                const auto spec = mini_attention_projection_spec(roles[i]);
                 const auto matrix = weights_.bf16(prefix + std::string(spec.tensor_suffix));
                 if (matrix.size() != std::size_t{spec.input_width} * spec.output_width)
                     throw std::invalid_argument("Inkling 2 Mini: invalid FP8 attention source extent");
@@ -1782,8 +1984,9 @@ private:
                 scales += spec.output_width;
             }
         }
-        std::array<unsigned, PromptFp8Weights::kWeightFlags> failures{};
-        mini_gpu::copy(failures.data(), packed->weight_failures.data(), sizeof(failures), mini_gpu::device_to_host, stream_);
+        std::vector<unsigned> failures(packed->weight_failures.span().size());
+        mini_gpu::copy(failures.data(), packed->weight_failures.data(), failures.size() * sizeof(unsigned),
+                       mini_gpu::device_to_host, stream_);
         mini_gpu::synchronize(stream_);
         if (std::ranges::any_of(failures, [](unsigned flag) { return flag != 0U; }))
             throw std::invalid_argument("Inkling 2 Mini: nonfinite FP8 attention weights");
@@ -1791,6 +1994,7 @@ private:
     }
 
     std::unique_ptr<PromptFp8Weights> prompt_fp8_;
+    bool prompt_fp8_attention_ = false;
 #endif
 #if defined(__HIPCC__)
     // Rotated images of the covered attention calls of every layer (one image per call: its selected projections in
@@ -2019,6 +2223,7 @@ private:
         const auto launch = [&]<class Fn>(const Fn& run) {
 #if defined(__HIPCC__)
             if (format == MatrixFormat::sp3) return run.template operator()<MatrixFormat::sp3>();
+            if (format == MatrixFormat::affine4) return run.template operator()<MatrixFormat::affine4>();
 #endif
             if (format == MatrixFormat::nvfp4) return run.template operator()<MatrixFormat::nvfp4>();
             return run.template operator()<MatrixFormat::mxfp8>();
@@ -2041,7 +2246,8 @@ private:
             return;
         }
 #endif
-        if (verify_union_chunk_ && format != MatrixFormat::sp3 && !moe_verify_union_.span().empty() &&
+        if (verify_union_chunk_ && (format == MatrixFormat::nvfp4 || format == MatrixFormat::mxfp8) &&
+            !moe_verify_union_.span().empty() &&
             moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
             if (format == MatrixFormat::nvfp4)
                 check(decode::launch_verify_union<MatrixFormat::nvfp4, TopK>(
@@ -2062,6 +2268,18 @@ private:
             };
             check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(args, stream_, rows); }));
             return;
+        }
+#endif
+#if !defined(__HIPCC__)
+        if (chunk_kind_ != MiniAppendKind::prefill && !moe_cohort_gate_.span().empty() &&
+            moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
+            const bool fits = launch([&]<MatrixFormat F>() { return decode::fits_cohort_gate<F, TopK>(batch, rows); });
+            if (fits) {
+                check(launch([&]<MatrixFormat F>() {
+                    return decode::launch_cohort_gate<F, TopK>(batch, rows, moe_cohort_gate_.data(), stream_);
+                }));
+                return;
+            }
         }
 #endif
         // Packed cohort rows (the HIP served route lever; every packed CUDA decoder, mini_packed_cohort_rows):
@@ -2167,8 +2385,10 @@ private:
     exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
 #else
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
+    std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
 #endif
+    std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
 #if defined(__HIPCC__)
     exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{
@@ -2181,6 +2401,7 @@ private:
     const std::uint32_t* window_position_{};       // device position of the window's first row
     bool window_replayed_{};
     std::uint64_t window_runs_{};
+    const MiniTargetTensorWeights* tensor_weights_{};
     const MiniResidentWeights& weights_;
     mini_gpu::Stream stream_;
     unsigned max_rows_;
@@ -2242,7 +2463,9 @@ private:
 #endif
     MiniResidentRoute route_{};
     MiniAppendKind chunk_kind_ = MiniAppendKind::prefill;
+    bool packed_prompt_projections_ = false;
     bool route_prune_ = false;
+    lowprec::GroupedDecodeCapability wide_grouped_decode_{};
     bool gate_order_null_{};
     bool prepared_round_fold_{};
     std::uint64_t null_applications_{};
@@ -2268,6 +2491,9 @@ private:
     mini_gpu::Buffer<std::uint16_t> moe_bf16_;
     mini_gpu::Buffer<float> moe_fp32_;
     mini_gpu::Buffer<moe::expert_union::Plan> moe_verify_union_;
+#if !defined(__HIPCC__)
+    mini_gpu::Buffer<moe_core::r1_route::CohortGatePlan> moe_cohort_gate_;
+#endif
     bool verify_union_chunk_{};
 #if defined(__HIPCC__)
     mini_gpu::Buffer<std::uint16_t> moe_activation_;  // gate-up epilogue activations (grouped_dispatch)

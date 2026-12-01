@@ -82,9 +82,10 @@ struct PreviousEmbedding {
     unsigned vocabulary;
     unsigned width;
     float* output;
+    const std::uint32_t* device_anchor = nullptr;
 
     __device__ void operator()(std::size_t i) const {
-        const auto id = previous ? *previous : anchor;
+        const auto id = previous ? *previous : (device_anchor ? *device_anchor : anchor);
         output[i] = id < vocabulary ? attn::cache_rows::decode(table[std::size_t{id} * width + i]) : 0.0F;
     }
 };

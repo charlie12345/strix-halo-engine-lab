@@ -1,10 +1,12 @@
 #pragma once
 
+#include "spec/lane/resident_block_replies.hpp"
 #include "core/markov_head_device.hpp"
 #include "core/resident_greedy.hpp"
 #include "inkling2_mini_dspark_context.hpp"
 #include "inkling2_mini_resident_decoder.hpp"
 #include "ops/glu/swiglu_rows.hpp"
+#include "spec/draft/compact_picker_device.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 
@@ -27,16 +29,28 @@ struct HipAttentionPolicy
 
 inline void attend(unsigned window, bool row_window, unsigned anchor, session::VisitKvRows cache,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros, unsigned* failure,
-                   mini_gpu::Stream stream) {
+                   mini_gpu::Stream stream, const std::uint32_t* device_anchor = nullptr) {
     constexpr auto block = MiniDSparkCheckpoint::block;
 #if defined(__HIPCC__)
+    namespace dense = attn_core::dense;
     const attn_core::PreparedGqaAttentionRows rows{q, k, v, nullptr, nullptr, output, anchor, block};
-    const attn_core::dense::PreparedBf16Cache view{cache.keys, cache.values, zeros, cache.slots, cache.wrapped};
+    const dense::PreparedBf16Cache view{cache.keys, cache.values, zeros, cache.slots, cache.wrapped};
+    if (device_anchor) {
+        const auto enqueue = [&]<bool RowWindow> {
+            using Policy = HipAttentionPolicy<RowWindow>;
+            const auto args = dense::bind_prepared_bf16<Policy>(kKvHeads, window, 0U, rows, view, failure);
+            return dense::launch_prepared_bf16_block_replay<Policy, RowWindow>(args, device_anchor, stream);
+        };
+        mini_gpu::check(core::pointwise::elements(std::size_t{block} * kKvWidth,
+            spec::dflash::row_ops::StoreIndirectKv{k, v, cache.keys, cache.values, device_anchor, nullptr,
+                kKvWidth, cache.wrapped ? cache.slots : 0U, failure}, stream), "store replayed DSpark block");
+        mini_gpu::check(row_window ? enqueue.template operator()<true>() : enqueue.template operator()<false>(),
+                        "attend replayed DSpark block");
+        return;
+    }
     const auto status = row_window
-        ? attn_core::dense::append_prepared_bf16<HipAttentionPolicy<true>, true>(
-            kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U)
-        : attn_core::dense::append_prepared_bf16<HipAttentionPolicy<false>, true>(
-            kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U);
+        ? dense::append_prepared_bf16<HipAttentionPolicy<true>, true>(kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U)
+        : dense::append_prepared_bf16<HipAttentionPolicy<false>, true>(kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U);
     mini_gpu::check(status, "attend DSpark block");
 #else
     (void)zeros;
@@ -44,7 +58,7 @@ inline void attend(unsigned window, bool row_window, unsigned anchor, session::V
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, cache.wrapped, true, row_window};
     mini_gpu::check(cuda_core::append_attention_prepared_bf16(dims, policy, q, k, v,
         reinterpret_cast<__nv_bfloat16*>(cache.keys), reinterpret_cast<__nv_bfloat16*>(cache.values),
-        anchor, block, output, stream, cuda_core::FlashPipe::pad2, failure), "attend DSpark block");
+        anchor, block, output, stream, cuda_core::FlashPipe::pad2, failure, device_anchor), "attend DSpark block");
 #endif
 }
 
@@ -61,25 +75,33 @@ class MiniResidentDSpark final : public spec::ChainDrafter {
     static constexpr unsigned affine_outputs = 3U * rank;
     static constexpr unsigned max_drafts = D::block - 1U;
 
+    struct LaneJob {
+        unsigned slot, anchor, position, count;
+        MiniDSparkDeviceContext* context;
+        std::span<const std::uint16_t> taps;
+    };
+
 public:
-    MiniResidentDSpark(MiniResidentDecoder& target, unsigned positions, const std::string& path)
-        : target_(target), stream_(target.stream_.get()), weights_(path, stream_), context_(positions, weights_), active_context_(&context_),
-          forward_binding_(*this), controller_(D::policy(), forward_binding_), hidden_(D::block * kHiddenWidth),
+    MiniResidentDSpark(MiniResidentDecoder& target, unsigned positions, const std::string& path, unsigned lane_slots = 1U)
+        : target_(target), stream_(target.stream_.get()), weights_(path, stream_), context_(positions, weights_),
+          batch_lanes_(spec::block_batch_capacity(lane_slots, target.max_rows_, D::block)),
+          forward_binding_(*this), controller_(D::policy(), forward_binding_), hidden_(block_rows() * kHiddenWidth),
           normalized_(hidden_.span().size()),
-          branch_(hidden_.span().size()), query_(D::block * kQueryWidth), attended_(query_.span().size()),
-          key_(D::block * kKvWidth), value_(key_.span().size()), gate_(D::block * D::intermediate),
-          up_(gate_.span().size()), zero_(kHeadWidth), failure_(1U), features_(max_drafts * context_width),
-          context_affine_(max_drafts * affine_outputs), recurrent_affine_(affine_outputs), recurrent_(recurrent_width),
-          latent_(rank), context_matrix_(affine_outputs * context_width), recurrent_matrix_(affine_outputs * recurrent_width),
-          folded_(std::size_t{kOutputVocabulary} * rank), bias_(kOutputVocabulary), scores_(std::size_t{max_drafts} * kOutputVocabulary),
-          correction_(kOutputVocabulary),
+          branch_(hidden_.span().size()), query_(block_rows() * kQueryWidth), attended_(query_.span().size()),
+          key_(block_rows() * kKvWidth), value_(key_.span().size()), gate_(block_rows() * D::intermediate),
+          up_(gate_.span().size()), zero_(kHeadWidth), failure_(1U), features_(proposal_rows() * context_width),
+          context_affine_(proposal_rows() * affine_outputs), recurrent_affine_(std::size_t{batch_lanes_} * affine_outputs),
+          recurrent_(std::size_t{batch_lanes_} * recurrent_width), latent_(std::size_t{batch_lanes_} * rank),
+          context_matrix_(affine_outputs * context_width), recurrent_matrix_(affine_outputs * recurrent_width),
+          folded_(std::size_t{kOutputVocabulary} * rank), bias_(kOutputVocabulary),
+          scores_(proposal_rows() * kOutputVocabulary), correction_(std::size_t{batch_lanes_} * kOutputVocabulary),
 #if defined(__HIPCC__)
           pick_scratch_(static_cast<std::size_t>(hip_greedy_rows_scratch_bytes(1U, kOutputVocabulary))),
           pick_reply_(1U),
 #else
           pick_scratch_(head_argmax::default_chunks(kOutputVocabulary)),
 #endif
-          picks_(max_drafts) {
+          picks_(proposal_rows()), pick_confidence_(proposal_rows()) {
         mini_gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         const auto* affine = weights_.get("markov_head.rnn_proj.weight");
         transform(context_matrix_.span().size(),
@@ -101,96 +123,79 @@ public:
         const auto sequence = target_.slot0_sequence();
         if (sequence != slot0_sequence_) context_.reset();
         slot0_sequence_ = sequence;
-        active_context_ = &context_;
-        active_taps_ = {};
         controller_.start(anchor, position);
     }
 
-    bool start_slot(unsigned slot, std::uint32_t anchor, std::uint32_t position) {
-        const auto taps = target_.cohort_committed_taps(slot, position);
-        if (taps.empty()) return false;
-        if (slot == 0U) {
-            start(anchor, position);
-            return true;
-        }
-        const auto sequence = target_.cohort_tap_sequence(slot);
-        if (slot_contexts_.size() < slot) slot_contexts_.resize(slot);
-        auto& context = slot_contexts_[slot - 1U];
-        if (!context.state)
-            context.state = std::make_unique<MiniDSparkDeviceContext>(target_.cohort_draft_tap_rows(), weights_);
-        if (context.sequence != sequence) context.state->reset();
-        context.sequence = sequence;
-        active_context_ = context.state.get();
-        active_taps_ = taps;
-        controller_.start(anchor, position);
-        return true;
+    using RoundOffer = spec::LaneDraftOffer;
+
+    [[nodiscard]] static constexpr unsigned resident_block() { return D::block; }
+    [[nodiscard]] static constexpr unsigned resident_context_window() { return 0U; }
+    [[nodiscard]] unsigned projected_tap_frontier() const {
+        return slot0_sequence_ == target_.slot0_sequence() ? context_.projected() : 0U;
     }
 
-    struct RoundOffer {
-        std::vector<std::uint32_t> ids;
-        std::vector<double> probability;
-    };
+    [[nodiscard]] exec::DraftGraphInput stage_resident_context(
+        const exec::ResidentDraftVerifyInput& input, unsigned, const TokenSampler* sampler, bool /*graph_io*/) {
+        if (input.frontier == 0U || input.tap_frontier != projected_tap_frontier() ||
+            input.lease.generation != target_.slot0_sequence() || input.lease.slot != 0U)
+            throw std::invalid_argument("invalid resident DSpark context binding");
+        if (sampler && !compact_picker_) compact_picker_ = std::make_unique<spec::CompactDraftPicker>();
+        start(input.anchor, input.frontier);
+        mini_gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+        return context_.stage(target_.committed_taps(), target_.backend_, target_.max_rows_, failure_.data(), stream_);
+    }
 
-    // The round uses the same slot-specific block forwards and greedy heads as
-    // the single-slot drafter. Queue their compact replies on the shared stream
-    // and read the lane-ordered packet once after the final block.
+    void publish_resident_context(const exec::DraftGraphInput& input) { context_.publish(input); }
+
+    [[nodiscard]] spec::ResidentBlockProposals enqueue_block_proposals(const exec::ResidentDraftVerifyInput* input,
+        const exec::DraftGraphInput* context, unsigned count, const TokenSampler* sampler,
+        spec::ResidentBlockProposalStorage storage) {
+        const auto entries = std::size_t{count} * spec::CompactDraftPicker::support_size;
+        if (!input || !context || count == 0U || count > max_drafts || (sampler &&
+            (!compact_picker_ || !storage.batch || storage.tokens.size() < entries || storage.probabilities.size() < entries)))
+            throw std::invalid_argument("invalid resident DSpark proposal binding");
+        context_.enqueue(context, target_.backend_, failure_.data(), stream_);
+        enqueue_block_rows(0U, 0U, input);
+        enqueue_proposals(count, 0U, false, {}, input, sampler, storage);
+        if (sampler) transform(1U, spec::PublishCompactDraft{input, failure_.data(), storage.batch, count});
+        return {picks_.data(), failure_.data(), storage.batch};
+    }
+
     void draft_slots(std::span<const serve::CohortProposal> lanes,
                      std::vector<RoundOffer>& proposals, bool confidence) {
-        round_offsets_.clear();
-        round_offsets_.reserve(lanes.size());
-        const unsigned words_per_pick = confidence ? 2U : 1U;
-        const std::size_t max_words = (max_drafts * words_per_pick + 1U) * lanes.size();
-        if (!round_reply_ || round_reply_->span().size() < max_words) {
-            round_reply_ = std::make_unique<mini_gpu::Buffer<unsigned>>(max_words);
+        round_jobs_.clear();
+        const auto context_rows = target_.cohort_draft_tap_rows();
+        for (const auto& lane : lanes) {
+            const auto count = std::min(lane.room, spec::max_drafts(controller_.policy(), 0U));
+            if (count == 0U || lane.output != serve::CohortOutput::greedy || lane.pending >= kVocabulary ||
+                lane.position > std::min(context_rows, kMaxContext - D::block)) continue;
+            const auto position = static_cast<unsigned>(lane.position);
+            const auto taps = target_.cohort_committed_taps(lane.lane, position);
+            if (taps.empty()) continue;
+            auto& context = lane_context(lane.lane, context_rows);
+            round_jobs_.push_back({lane.lane, lane.pending, position, count, &context, taps});
+            if (proposals.size() <= lane.lane) proposals.resize(std::size_t{lane.lane} + 1U);
         }
-        const auto& policy = controller_.policy();
-        std::size_t words = 0;
+
+        if (round_jobs_.empty()) return;
         try {
-            for (const auto& lane : lanes) {
-                const auto count = std::min(lane.room, spec::max_drafts(policy, 0U));
-                if (count == 0U || lane.output != serve::CohortOutput::greedy ||
-                    lane.position > kMaxContext - D::block ||
-                    !start_slot(lane.lane, lane.pending, static_cast<std::uint32_t>(lane.position))) continue;
-                if (proposals.size() <= lane.lane) proposals.resize(std::size_t{lane.lane} + 1U);
-                spec::block_ids(policy, lane.pending, {}, count, round_ids_);
-                enqueue_block({round_ids_, lane.position, 0U, count}, confidence);
-                auto* const reply = round_reply_->data() + words;
-                mini_gpu::copy(reply, failure_.data(), sizeof(unsigned), mini_gpu::device_to_device, stream_);
-                mini_gpu::copy(reply + 1, picks_.data(), count * sizeof(std::uint32_t),
-                               mini_gpu::device_to_device, stream_);
-                if (confidence)
-                    mini_gpu::copy(reply + 1U + count, pick_confidence_.data(), count * sizeof(float),
-                                   mini_gpu::device_to_device, stream_);
-                round_offsets_.push_back({lane.lane, count, words});
-                words += 1U + count * words_per_pick;
-            }
-            if (words == 0U) return;
-            round_host_.resize(words);
-            mini_gpu::copy(round_host_.data(), round_reply_->data(), words * sizeof(unsigned),
-                           mini_gpu::device_to_host, stream_);
-            mini_gpu::synchronize(stream_);
-            for (const auto& reply : round_offsets_) {
-                const auto ids = std::span(round_host_).subspan(reply.offset + 1U, reply.count);
-                if (round_host_[reply.offset] != 0U ||
-                    std::ranges::any_of(ids, [](unsigned id) { return id >= kOutputVocabulary; }))
-                    throw std::runtime_error("DSpark rejected non-finite round attention or proposal logits");
-            }
-            for (const auto& reply : round_offsets_) {
-                const auto ids = std::span(round_host_).subspan(reply.offset + 1U, reply.count);
-                auto& offer = proposals[reply.slot];
-                offer.ids.assign(ids.begin(), ids.end());
-                if (confidence) {
-                    const auto bits = std::span(round_host_).subspan(reply.offset + 1U + reply.count, reply.count);
-                    offer.probability.reserve(reply.count);
-                    for (auto word : bits) offer.probability.push_back(std::bit_cast<float>(word));
-                }
+            round_replies_.start(round_jobs_.size(), max_drafts);
+            spec::for_each_block_batch(std::span<const LaneJob>(round_jobs_), batch_lanes_,
+                [&](auto batch, std::size_t first) { draft_lane_pass(batch, first, confidence); });
+            round_replies_.read(stream_);
+            for (std::size_t i = 0; i < round_jobs_.size(); ++i) {
+                const auto& job = round_jobs_[i];
+                round_replies_.offer(i, job.count, kOutputVocabulary, confidence, proposals[job.slot]);
             }
         } catch (...) {
+            for (const auto& job : round_jobs_) proposals[job.slot] = {};
             failed_ = true;
             try { mini_gpu::synchronize(stream_); } catch (...) {}
             throw;
         }
     }
+
+    [[nodiscard]] unsigned batch_lanes() const noexcept { return batch_lanes_; }
 
     [[nodiscard]] bool failed() const noexcept { return failed_; }
     [[nodiscard]] std::span<const float> last_confidence() const noexcept { return controller_.last_confidence(); }
@@ -242,38 +247,70 @@ private:
         target_.backend_.dense(input, width, rows, view);
     }
 
-    void residual_norm(const std::uint16_t* gain) {
-        transform(hidden_.span().size(), core::pointwise::Add{hidden_.data(), branch_.data(), normalized_.data()});
-        transform(hidden_.span().size(), core::row_transforms::CopyBf16Round{normalized_.data(), hidden_.data()});
-        mini_dspark_device::rms(normalized_.data(), gain, normalized_.data(), D::block, kHiddenWidth, stream_);
+    [[nodiscard]] std::size_t block_rows() const { return std::size_t{batch_lanes_} * D::block; }
+    [[nodiscard]] std::size_t proposal_rows() const { return std::size_t{batch_lanes_} * max_drafts; }
+
+    MiniDSparkDeviceContext& lane_context(unsigned slot, unsigned context_rows) {
+        const auto sequence = target_.cohort_tap_sequence(slot);
+        if (slot == 0U) {
+            if (sequence != slot0_sequence_) context_.reset();
+            slot0_sequence_ = sequence;
+            return context_;
+        }
+        if (slot_contexts_.size() < slot) slot_contexts_.resize(slot);
+        auto& context = slot_contexts_[slot - 1U];
+        if (!context.state) context.state = std::make_unique<MiniDSparkDeviceContext>(context_rows, weights_);
+        if (context.sequence != sequence) context.state->reset();
+        context.sequence = sequence;
+        return *context.state;
     }
 
-    void run_layer(unsigned layer, unsigned anchor) {
+    void residual_norm(const std::uint16_t* gain, unsigned rows) {
+        const auto elements = std::size_t{rows} * kHiddenWidth;
+        transform(elements, core::pointwise::Add{hidden_.data(), branch_.data(), normalized_.data()});
+        transform(elements, core::row_transforms::CopyBf16Round{normalized_.data(), hidden_.data()});
+        mini_dspark_device::rms(normalized_.data(), gain, normalized_.data(), rows, kHiddenWidth, stream_);
+    }
+
+    void run_layer(unsigned layer, unsigned anchor, std::span<const LaneJob> lanes = {},
+                   const std::uint32_t* device_anchor = nullptr) {
+        const auto blocks = lanes.empty() ? 1U : static_cast<unsigned>(lanes.size());
+        const auto rows = blocks * D::block;
         const auto prefix = "layers." + std::to_string(layer) + ".";
         const auto get = [&](std::string_view suffix) { return weights_.get(prefix + std::string(suffix)); };
         const std::array qkv{
             core::Bf16RowProjection{get("self_attn.q_proj.weight"), kQueryWidth, query_.data(), true},
             core::Bf16RowProjection{get("self_attn.k_proj.weight"), kKvWidth, key_.data(), true},
             core::Bf16RowProjection{get("self_attn.v_proj.weight"), kKvWidth, value_.data(), true}};
-        target_.backend_.dense(normalized_.data(), kHiddenWidth, D::block, qkv);
-        mini_dspark_device::norm_rotary(query_.data(), get("self_attn.q_norm.weight"), D::block, kQueryHeads, anchor, stream_);
-        mini_dspark_device::norm_rotary(key_.data(), get("self_attn.k_norm.weight"), D::block, kKvHeads, anchor, stream_);
+        target_.backend_.dense(normalized_.data(), kHiddenWidth, rows, qkv);
         const auto window = D::window(layer);
-        mini_dspark_device::attend(window, row_window_ && window != 0U, anchor, active_context_->cache(layer),
-                                  query_.data(), key_.data(), value_.data(), attended_.data(), zero_.data(), failure_.data(),
-                                  stream_);
-        transform(attended_.span().size(), core::row_transforms::Bf16Round{attended_.data()});
-        project(attended_.data(), kQueryWidth, D::block, get("self_attn.o_proj.weight"), kHiddenWidth, branch_.data());
-        residual_norm(get("post_attention_layernorm.weight"));
+        const auto* q_gain = get("self_attn.q_norm.weight");
+        const auto* k_gain = get("self_attn.k_norm.weight");
+        // A device anchor (resident capture) binds the single-slot block only.
+        const auto* anchor_ptr = lanes.empty() ? device_anchor : nullptr;
+        for (unsigned block = 0U; block < blocks; ++block) {
+            const auto row = std::size_t{block} * D::block;
+            const auto q = row * kQueryWidth, kv = row * kKvWidth;
+            const auto position = lanes.empty() ? anchor : lanes[block].position;
+            auto& context = lanes.empty() ? context_ : *lanes[block].context;
+            mini_dspark_device::norm_rotary(query_.data() + q, q_gain, D::block, kQueryHeads, position, stream_, anchor_ptr);
+            mini_dspark_device::norm_rotary(key_.data() + kv, k_gain, D::block, kKvHeads, position, stream_, anchor_ptr);
+            mini_dspark_device::attend(window, row_window_ && window != 0U, position, context.cache(layer),
+                query_.data() + q, key_.data() + kv, value_.data() + kv, attended_.data() + q, zero_.data(),
+                failure_.data(), stream_, anchor_ptr);
+        }
+        transform(std::size_t{rows} * kQueryWidth, core::row_transforms::Bf16Round{attended_.data()});
+        project(attended_.data(), kQueryWidth, rows, get("self_attn.o_proj.weight"), kHiddenWidth, branch_.data());
+        residual_norm(get("post_attention_layernorm.weight"), rows);
         const std::array gate_up{
             core::Bf16RowProjection{get("mlp.gate_proj.weight"), D::intermediate, gate_.data(), true},
             core::Bf16RowProjection{get("mlp.up_proj.weight"), D::intermediate, up_.data(), true}};
-        target_.backend_.dense(normalized_.data(), kHiddenWidth, D::block, gate_up);
-        transform(gate_.span().size(), ops::glu::Bf16SwiGluProduct{gate_.data(), up_.data()});
-        project(gate_.data(), D::intermediate, D::block, get("mlp.down_proj.weight"), kHiddenWidth, branch_.data());
+        target_.backend_.dense(normalized_.data(), kHiddenWidth, rows, gate_up);
+        transform(std::size_t{rows} * D::intermediate, ops::glu::Bf16SwiGluProduct{gate_.data(), up_.data()});
+        project(gate_.data(), D::intermediate, rows, get("mlp.down_proj.weight"), kHiddenWidth, branch_.data());
         const auto* next = layer + 1U < D::layers
             ? weights_.get("layers." + std::to_string(layer + 1U) + ".input_layernorm.weight") : weights_.get("norm.weight");
-        residual_norm(next);
+        residual_norm(next, rows);
     }
 
     void fold() {
@@ -284,6 +321,16 @@ private:
             transform(std::size_t{kOutputVocabulary} * (rank + 1U),
                 Fold{head, weight, bias, folded_.data(), bias_.data(), kHiddenWidth, rank});
         };
+        if (target_.has_tensor_head()) {
+#if defined(__HIPCC__)
+            const auto view = target_.tensor_weights_->head->w6_weights();
+            if (!view.base) throw std::invalid_argument("DSpark tensor head fold requires Q6P32");
+            run(lowprec::hip_backend::w6::ScalarMatrix{view});
+#else
+            run(target_.tensor_weights_->head->scalar_weights());
+#endif
+            return;
+        }
         if (target_.weights_.compact_head_bound() && !target_.weights_.bf16_bound()) {
             const auto& head = target_.weights_.compact_head();
             const auto stride = static_cast<std::size_t>(head.row_bytes);
@@ -315,64 +362,123 @@ private:
 #endif
     }
 
-    void enqueue_proposals(unsigned count, std::uint32_t anchor, bool confidence) {
+    void enqueue_proposals(unsigned depth, std::uint32_t anchor, bool confidence,
+                           std::span<const LaneJob> lanes = {}, const exec::ResidentDraftVerifyInput* input = nullptr,
+                           const TokenSampler* sampler = nullptr, spec::ResidentBlockProposalStorage storage = {}) {
+        if ((input || sampler) && !lanes.empty()) throw std::invalid_argument("resident DSpark capture binds one slot");
         using namespace core::markov_device;
         constexpr auto hidden_bytes = kHiddenWidth * sizeof(float);
-        for (unsigned j = 0; j < count; ++j) {
-            auto* feature_row = features_.data() + j * context_width;
-            mini_gpu::copy(feature_row, normalized_.data() + (j + 1U) * kHiddenWidth,
-                           hidden_bytes, mini_gpu::device_to_device, stream_);
-            mini_gpu::copy(feature_row + kHiddenWidth, active_context_->markov(), hidden_bytes, mini_gpu::device_to_device, stream_);
+        const auto blocks = lanes.empty() ? 1U : static_cast<unsigned>(lanes.size());
+        for (unsigned lane = 0; lane < blocks; ++lane) {
+            const auto* hidden = normalized_.data() + (std::size_t{lane} * D::block + 1U) * kHiddenWidth;
+            const auto* markov = lanes.empty() ? context_.markov() : lanes[lane].context->markov();
+            for (unsigned j = 0; j < depth; ++j) {
+                auto* feature_row = features_.data() + (std::size_t{lane} * depth + j) * context_width;
+                mini_gpu::copy(feature_row, hidden + j * kHiddenWidth, hidden_bytes,
+                               mini_gpu::device_to_device, stream_);
+                mini_gpu::copy(feature_row + kHiddenWidth, markov, hidden_bytes, mini_gpu::device_to_device, stream_);
+            }
+            if (blocks > 1U)
+                mini_gpu::copy(branch_.data() + std::size_t{lane} * depth * kHiddenWidth, hidden,
+                               depth * hidden_bytes, mini_gpu::device_to_device, stream_);
         }
-        project(features_.data(), context_width, count, context_matrix_.data(), affine_outputs, context_affine_.data(), false);
-        // The target head reads only the draft rows, not the picks: one multi-row pass reads the head once for all
-        // candidates instead of once per candidate inside the serial Markov chain.
-        target_.project_head(normalized_.data() + kHiddenWidth, scores_.span(), false, count);
-        mini_gpu::clear(recurrent_.data(), recurrent_.span().size_bytes(), stream_);
+        const auto k = blocks * depth;
+        project(features_.data(), context_width, k, context_matrix_.data(), affine_outputs, context_affine_.data(), false);
+        const auto* head_rows = blocks > 1U ? branch_.data() : normalized_.data() + kHiddenWidth;
+        target_.project_head(head_rows, scores_.span(), false, k);
+        mini_gpu::clear(recurrent_.data(), std::size_t{blocks} * recurrent_width * sizeof(float), stream_);
+
         const auto* table = weights_.get("markov_head.markov_w1.weight");
         const auto* affine_bias = weights_.get("markov_head.rnn_proj.bias");
-        for (unsigned j = 0; j < count; ++j) {
-            auto* next = picks_.data() + j;
-            transform(rank, PreviousEmbedding{table, j == 0U ? nullptr : next - 1U, anchor,
-                                              kVocabulary, rank, recurrent_.data() + rank});
-            project(recurrent_.data(), recurrent_width, 1U, recurrent_matrix_.data(),
+        // Steps within a lane are causal. Each recurrent and folded-head
+        // projection takes the same step from all lanes in this pass.
+        for (unsigned j = 0; j < depth; ++j) {
+            for (unsigned lane = 0; lane < blocks; ++lane) {
+                auto* next = picks_.data() + std::size_t{lane} * depth + j;
+                const auto token = lanes.empty() ? anchor : lanes[lane].anchor;
+                transform(rank, PreviousEmbedding{table, j == 0U ? nullptr : next - 1U, token,
+                    kVocabulary, rank, recurrent_.data() + std::size_t{lane} * recurrent_width + rank,
+                    input ? &input->anchor : nullptr});
+            }
+            project(recurrent_.data(), recurrent_width, blocks, recurrent_matrix_.data(),
                     affine_outputs, recurrent_affine_.data(), false);
-            transform(rank, Gate{context_affine_.data() + j * affine_outputs, recurrent_affine_.data(), affine_bias,
-                                 recurrent_.data(), latent_.data(), rank});
-            auto* scores = scores_.data() + std::size_t{j} * kOutputVocabulary;
-            project(latent_.data(), rank, 1U, folded_.data(), kOutputVocabulary, correction_.data(), false);
-            transform(kOutputVocabulary, ComposeHead{scores, correction_.data(), bias_.data(), kLogitSoftcap});
-            pick(scores, next);
-            if (confidence) {
-                // The pick's probability over its softcapped row: the confidence of the shared row prior.
-                transform(kConfidenceChunks, spec::pick_confidence::PickConfidencePartials{
-                    scores, kOutputVocabulary, spec::pick_confidence::kChunk, pick_partials_.data()});
-                transform(1U, spec::pick_confidence::PickConfidence{scores, next, pick_partials_.data(),
-                    kOutputVocabulary, kConfidenceChunks, pick_confidence_.data() + j});
+            for (unsigned lane = 0; lane < blocks; ++lane) {
+                const auto row = std::size_t{lane} * depth + j;
+                transform(rank, Gate{context_affine_.data() + row * affine_outputs,
+                    recurrent_affine_.data() + std::size_t{lane} * affine_outputs, affine_bias,
+                    recurrent_.data() + std::size_t{lane} * recurrent_width, latent_.data() + std::size_t{lane} * rank, rank});
+            }
+            project(latent_.data(), rank, blocks, folded_.data(), kOutputVocabulary, correction_.data(), false);
+            for (unsigned lane = 0; lane < blocks; ++lane) {
+                const auto row = std::size_t{lane} * depth + j;
+                auto* next = picks_.data() + row;
+                auto* scores = scores_.data() + row * kOutputVocabulary;
+                transform(kOutputVocabulary, ComposeHead{scores, correction_.data() + std::size_t{lane} * kOutputVocabulary,
+                                                          bias_.data(), kLogitSoftcap});
+                if (sampler)
+                    compact_picker_->enqueue(scores, kOutputVocabulary, j, next, input, *sampler, storage.batch,
+                                             storage.tokens.data(), storage.probabilities.data(), failure_.data(), stream_);
+                else pick(scores, next);
+                if (confidence) {
+                    transform(kConfidenceChunks, spec::pick_confidence::PickConfidencePartials{
+                        scores, kOutputVocabulary, spec::pick_confidence::kChunk, pick_partials_.data()});
+                    transform(1U, spec::pick_confidence::PickConfidence{scores, next, pick_partials_.data(),
+                        kOutputVocabulary, kConfidenceChunks, pick_confidence_.data() + row});
+                }
             }
         }
     }
 
+    void embed_block(unsigned token, float* output, const exec::ResidentDraftVerifyInput* input = nullptr) {
+        const auto embed = target_.weights_.bf16("embed.weight");
+        if (input) {
+            const spec::dflash::row_ops::EmbedBlock row{embed.data(), 0U, 0U, kHiddenWidth, output};
+            transform(kHiddenWidth, spec::dflash::row_ops::AtResidentAnchor{row, input});
+        } else {
+            transform(kHiddenWidth, core::row_transforms::WidenRepeatedBf16Row{
+                embed.data() + std::size_t{token} * kHiddenWidth, output, kHiddenWidth});
+        }
+        transform(max_drafts * kHiddenWidth, core::row_transforms::WidenRepeatedBf16Row{
+            weights_.get("mask_embed"), output + kHiddenWidth, kHiddenWidth});
+        mini_dspark_device::rms(output, target_.weights_.bf16("embed_norm.weight").data(), output,
+                                1U, kHiddenWidth, stream_);
+    }
+
+    void draft_lane_pass(std::span<const LaneJob> lanes, std::size_t first_lane, bool confidence) {
+        tap_lanes_.clear();
+        for (const auto& lane : lanes) tap_lanes_.push_back({lane.context, lane.taps});
+        mini_gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+        MiniDSparkDeviceContext::refresh_batch(tap_lanes_, target_.backend_, target_.max_rows_, failure_.data(), stream_);
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            embed_block(lanes[i].anchor, hidden_.data() + i * D::block * kHiddenWidth);
+        const auto depth = std::ranges::max(lanes, {}, &LaneJob::count).count;
+        const auto blocks = static_cast<unsigned>(lanes.size());
+        mini_dspark_device::rms(hidden_.data(), weights_.get("layers.0.input_layernorm.weight"), normalized_.data(),
+                                blocks * D::block, kHiddenWidth, stream_);
+        for (unsigned layer = 0; layer < D::layers; ++layer) run_layer(layer, 0U, lanes);
+        enqueue_proposals(depth, 0U, confidence, lanes);
+
+        round_replies_.enqueue(first_lane, blocks, depth, picks_.data(),
+                               confidence ? pick_confidence_.data() : nullptr, failure_.data(), stream_);
+    }
+
+    void enqueue_block_rows(unsigned token, unsigned anchor, const exec::ResidentDraftVerifyInput* input = nullptr) {
+        embed_block(token, hidden_.data(), input);
+        mini_dspark_device::rms(hidden_.data(), weights_.get("layers.0.input_layernorm.weight"), normalized_.data(),
+                                D::block, kHiddenWidth, stream_);
+        for (unsigned layer = 0; layer < D::layers; ++layer) run_layer(layer, anchor, {}, input ? &input->frontier : nullptr);
+    }
+
     void enqueue_block(const spec::BlockRequest& request, bool confidence) {
-        const auto taps = active_taps_.empty() ? target_.committed_taps() : active_taps_;
+        const auto taps = target_.committed_taps();
         if (request.anchor_pos == 0U || request.anchor_pos != taps.size() / MiniDSparkTapPlan::width ||
             request.anchor_pos > kMaxContext - D::block || request.ids.size() != D::block || request.prefix != 0U ||
             request.k == 0U || request.k > max_drafts || request.ids.front() >= kVocabulary)
             throw std::invalid_argument("invalid resident DSpark block");
-        const auto anchor = static_cast<unsigned>(request.anchor_pos);
         mini_gpu::clear(failure_.data(), sizeof(unsigned), stream_);
-        active_context_->refresh(taps, target_.backend_, target_.max_rows_, failure_.data(), stream_);
+        context_.refresh(taps, target_.backend_, target_.max_rows_, failure_.data(), stream_);
         const auto token = request.ids.front();
-        const auto embed = target_.weights_.bf16("embed.weight");
-        transform(kHiddenWidth, core::row_transforms::WidenRepeatedBf16Row{
-            embed.data() + std::size_t{token} * kHiddenWidth, hidden_.data(), kHiddenWidth});
-        transform(max_drafts * kHiddenWidth, core::row_transforms::WidenRepeatedBf16Row{
-            weights_.get("mask_embed"), hidden_.data() + kHiddenWidth, kHiddenWidth});
-        mini_dspark_device::rms(hidden_.data(), target_.weights_.bf16("embed_norm.weight").data(), hidden_.data(),
-                                1U, kHiddenWidth, stream_);
-        mini_dspark_device::rms(hidden_.data(), weights_.get("layers.0.input_layernorm.weight"), normalized_.data(),
-                                D::block, kHiddenWidth, stream_);
-        for (unsigned layer = 0; layer < D::layers; ++layer) run_layer(layer, anchor);
+        enqueue_block_rows(token, static_cast<unsigned>(request.anchor_pos));
         enqueue_proposals(request.k, token, confidence);
     }
 
@@ -392,21 +498,16 @@ private:
     MiniResidentDecoder& target_;
     mini_gpu::Stream stream_;
     MiniDSparkDeviceWeights weights_;
+    std::unique_ptr<spec::CompactDraftPicker> compact_picker_;
     MiniDSparkDeviceContext context_;
-    MiniDSparkDeviceContext* active_context_;
-    std::span<const std::uint16_t> active_taps_;
+    unsigned batch_lanes_;
+    std::vector<LaneJob> round_jobs_;
+    std::vector<MiniDSparkDeviceContext::TapLane> tap_lanes_;
+    spec::ResidentBlockReplies round_replies_;
     struct SlotContext {
         std::unique_ptr<MiniDSparkDeviceContext> state;
         std::uint64_t sequence = 0U;
     };
-    struct RoundReply {
-        unsigned slot, count;
-        std::size_t offset;
-    };
-    std::unique_ptr<mini_gpu::Buffer<unsigned>> round_reply_;
-    std::vector<unsigned> round_host_;
-    std::vector<RoundReply> round_offsets_;
-    std::vector<std::uint32_t> round_ids_;
     std::vector<SlotContext> slot_contexts_;
     std::uint64_t slot0_sequence_ = 0U;
     // The checkpoint's local layers use a block-anchored context window by default.
@@ -427,7 +528,7 @@ private:
 #endif
     mini_gpu::Buffer<std::uint32_t> picks_;
     static constexpr unsigned kConfidenceChunks = spec::pick_confidence::chunks(kOutputVocabulary);
-    mini_gpu::Buffer<float> pick_partials_{std::size_t{2U} * kConfidenceChunks}, pick_confidence_{std::size_t{max_drafts}};
+    mini_gpu::Buffer<float> pick_partials_{std::size_t{2U} * kConfidenceChunks}, pick_confidence_;
     unsigned completed_failure_{};
     bool failed_{};
 };

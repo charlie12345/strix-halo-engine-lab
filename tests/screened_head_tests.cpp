@@ -250,6 +250,16 @@ void rescore_plan_tests() {
            "rescore blocks");
     constexpr unsigned huge = std::numeric_limits<unsigned>::max();
     expect(plan::rescore_blocks(huge) == 128U, "histogram grid rounds without wrap");
+    // Resident binding defaults: a valid k / capacity pair of the launch contract; at a 200k-row head the scratch of
+    // every lane fits (~0.8 MB each) and the cleared prefix is the state + two digit histograms per lane.
+    static_assert(plan::kRescoreResidentK >= 1U && plan::kRescoreResidentK <= plan::kRescoreMaxK);
+    static_assert(plan::kRescoreResidentCapacity >= plan::kRescoreResidentK &&
+                  plan::kRescoreResidentCapacity <= plan::kCapacity);
+    const auto resident = plan::rescore_layout(200064U, plan::kRescoreResidentCapacity, plan::kMaxLanes);
+    expect(resident.bytes != 0U && resident.bytes < (std::size_t{32} << 20U), "resident scratch of 32 lanes < 32 MiB");
+    expect(resident.cleared == resident.ids &&
+               resident.cleared - resident.hist == std::size_t{plan::kMaxLanes} * 2U * plan::kRescoreBins * 4U,
+           "resident rescore cleared prefix");
     // Host storage stands in for device ranges. Put lane 1 at a scratch-aligned address.
     alignas(256) static std::uint8_t scratch[plan::rescore_layout(32U, 16U, 2U).bytes];
     alignas(256) static std::uint16_t weights[32U * 16U];

@@ -261,10 +261,10 @@ void DraftLinears::run_group(unsigned layer, const std::uint32_t* kinds, unsigne
     mmoe::enqueue_linears_scheduled(j, count, static_cast<unsigned>(rows), opt_ws_, stream, /*draft_block=*/true);
 }
 
-void DraftLinears::warm_up() {
+void DraftLinears::warm_up(bool packed_blocks) {
     for (unsigned s = 0; s < kBlock; ++s) {
         if (lib_has(s)) lib_mm(s, sx_, sy_, 7, nullptr);
-        if (s % kKinds == kK || s % kKinds == kV) lib_mm(s, sx_, sy_, 32, nullptr);
+        if (packed_blocks || s % kKinds == kK || s % kKinds == kV) lib_mm(s, sx_, sy_, 32, nullptr);
     }
     if (has_fc_) {
         lib_mm(kFcSlot, sx_, sy_, 32, nullptr);

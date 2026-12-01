@@ -11,6 +11,7 @@
 #include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/job_sampling.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/weight_pack.hpp"
 
@@ -51,7 +52,34 @@ public:
     std::uint32_t rows_per_forward() const override { return speculative_ ? rows::kMaxVerifyRows : 1U; }
     std::uint32_t max_positions() const override { return options_.context; }
     bool prefill_emits_first() const override { return true; }
+    bool supports_final_logits() const override { return true; }
+    bool reads_window_rows() const override { return true; }
+    bool samples_on_device() const override { return true; }
     std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
+    void bind_sampler(std::uint32_t, const std::shared_ptr<TokenSampler>& sampler) override { sampler_ = sampler; }
+    std::span<const float> read_final_logits(std::uint32_t) override {
+        return verified_ ? target_->logits(last_row_) : std::span<const float>(prompt_logits_);
+    }
+    std::span<const float> read_row_logits(std::uint32_t, std::uint32_t row) override {
+        return target_->logits(row);
+    }
+
+    std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
+        if (verified_) return sample_row(lane, last_row_, sampler, position);
+        return sampler.decide(read_final_logits(lane), position, nullptr).token;
+    }
+    std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
+                             std::uint64_t position) override {
+        std::uint32_t id{};
+        if (!forward_.sample_verify_rows(row, sampler, position, std::span(&id, 1)))
+            return sampler.decide(read_row_logits(lane, row), position, nullptr).token;
+        sampler.count(TokenDecision{id});
+        return id;
+    }
+    bool sample_window(std::uint32_t, TokenSampler& sampler, std::uint64_t first,
+                       std::span<std::uint32_t> ids) override {
+        return forward_.sample_verify_rows(0U, sampler, first, ids);
+    }
 
     void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
         if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
@@ -65,7 +93,11 @@ public:
         const auto* logits = &exact;
         if (options_.prompt_rows != 0U) logits = &forward_.prefill({tokens.begin(), tokens.end()});
         else exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
-        anchor_ = static_cast<std::uint32_t>(std::ranges::max_element(*logits) - logits->begin());
+        verified_ = false;
+        if (sampler_) {
+            prompt_logits_.assign(logits->begin(), logits->end());
+            anchor_ = sample_token_row(prompt_logits_, {}, sampler_->policy(), sampler_->uniforms(tokens.size(), false).plain);
+        } else anchor_ = static_cast<std::uint32_t>(std::ranges::max_element(*logits) - logits->begin());
         if (feed) feed->finish_prompt(anchor_);
     }
 
@@ -73,8 +105,10 @@ public:
                 std::span<std::uint32_t> top) override {
         if (groups.size() != 1U || groups.front().lane != 0U)
             throw std::logic_error("Hy4 forward requires one verify group");
-        if (speculative_) {
-            target_->verify(tokens, greedy_);
+        verified_ = speculative_ || groups.front().reads_scores;
+        if (verified_) {
+            last_row_ = static_cast<std::uint32_t>(tokens.size() - 1U);
+            target_->verify_rows(tokens, greedy_, false);
             std::ranges::copy(greedy_, top.begin());
         } else {
             top.front() = forward_.step_greedy(tokens.front());
@@ -82,7 +116,8 @@ public:
     }
 
     void commit(std::span<const std::uint32_t> keep) override {
-        if (speculative_) target_->commit(keep.front());
+        if (verified_) target_->commit(keep.front());
+        verified_ = false;
     }
     void release(std::uint32_t) override {}
 
@@ -127,6 +162,10 @@ private:
     std::optional<rows::RowsTarget<hb::Forward>> target_;
     rows::SpecOptions prices_;
     std::vector<std::uint32_t> greedy_;
+    std::shared_ptr<TokenSampler> sampler_;
+    std::vector<float> prompt_logits_;
+    bool verified_ = false;
+    std::uint32_t last_row_ = 0;
     std::uint64_t prompt_tokens_ = 0;
     std::uint32_t anchor_ = 0;
 };
@@ -143,6 +182,7 @@ public:
           block_source_(std::move(block_source)) {}
 
     std::uint64_t context_tokens() const override { return options_.context; }
+    bool supports_sampling() const override { return true; }
 
     sv::GenerationStats generate(sv::GenerationJob& job) override {
         sv::GenerationStats stats;
@@ -160,10 +200,13 @@ public:
         config.max_draft = 0;
         config.prompt_slice = options_.context;
         config.lane_speculation.enabled = speculative;
+        config.sampled_drafts = speculative;
         sv::CohortDecoder decoder(lane, config);
 
         sv::CohortRequest request;
         request.prompt = job.prompt;
+        request.sampling = sv::job_sampling_policy(job.sampling);
+        request.sampler_options.acceptance = SampledAcceptance::coupled;
         request.max_tokens = job.max_tokens;
         if (available < job.max_tokens) request.context_tokens = available;
         request.stop = job.stop_tokens;
@@ -181,6 +224,9 @@ public:
         stats.cycles = result.steps;
         stats.proposed = result.drafted;
         stats.accepted = result.accepted;
+        stats.sampling = result.sampling;
+        if (!result.sampling_receipt.empty())
+            stats.engine_extra.emplace_back("sampling_receipt", result.sampling_receipt);
         stats.engine_extra.emplace_back("hy4_speculation", speculative ? "true" : "false");
         const char* arms = "none";
         if (speculative) arms = options_.nextn ? (forward_.has_dfly() ? "mtp+dfly+lookup" : "mtp+lookup")
@@ -198,7 +244,7 @@ struct SlotService {
     hb::Forward forward;
     hb::HipCohortBackend backend;
     SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows, bool group_prompts)
-        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows, group_prompts) {}
+        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows, group_prompts, options.wide_cohort) {}
 };
 class PairStage {
 public:
@@ -350,6 +396,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
     native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));
     native.decode_iu4 = load_profile.decode_iu4;
+    native.decode_q6 = load_profile.decode_q6;
     native.prefill_expert_a8 = resolved->prefill_expert_a8;
     if (options.pair_cut != 0U) {
         ::strix::profile::apply(resolved->resolution);
@@ -371,6 +418,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     ::strix::profile::apply(resolved->resolution);
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
+        native.wide_cohort = options.lane_speculation;
+        if (native.wide_cohort) native.verify_rows = rows::serve_verify_rows(options.slots);
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
         const std::uint32_t prefill_rows = native.context;
         const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
@@ -385,7 +434,12 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         assets.cohort_config.context_draft = enabled && draft_data::lookup;
         assets.cohort_config.lane_speculation.enabled = enabled;
         // round (one rows pass for every lane) or lanes (each lane's own speculator step) per live count, measured
-        assets.cohort_config.lane_speculation.select_by_live = enabled && slots->backend.select_by_live();
+        assets.cohort_config.lane_speculation.select_by_live =
+            enabled && !options.lane_speculation && slots->backend.select_by_live();
+        if (options.lane_speculation) {
+            assets.cohort_config.max_draft = enabled ? rows::kMaxVerifyRows - 1U : 0U;
+            assets.cohort_config.price_mixed_rows = true;
+        }
         assets.cohort_config.prompt_slice = prefill_rows;
         assets.cohort_config.prompt_group = grouping;
         assets.cohort_config.burst_admission = assets.cohort->prompt_group_capacity().members > 1U;

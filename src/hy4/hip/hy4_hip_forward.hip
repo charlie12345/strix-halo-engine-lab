@@ -12,6 +12,7 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/ref/hy4_dfly_pack.hpp"
 #include "strix/hy4/tp_layout.hpp"
+#include "strix/hip_token_sampling_device.hpp"
 
 #include "attn_core/cache_rows.hpp"
 #include "attn_core/dense_flash_prefill.hpp"
@@ -43,6 +44,12 @@
 #include "strix/hip_lowbit_iu4_copies.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/numeric/f16_bits.hpp"
+#include "strix/weight/calib_moments.hpp"
+#include "strix/weight/host_lowbit_gptq.hpp"
+
+#include <cstdio>
+#include <fstream>
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
 #include "strix/hip_embedding_launcher.hpp"
@@ -403,6 +410,7 @@ struct Forward::Impl {
     std::uint32_t *flag = nullptr, *dpos = nullptr, *iota = nullptr, *list_n = nullptr;
     std::uint8_t* erows = nullptr;
     float *e = nullptr, *kvout = nullptr, *logits_d = nullptr;
+    std::unique_ptr<HipTokenSamplerDevice> token_sampler;
     std::vector<float> logits, empty;
     std::uint8_t* greedy_partials = nullptr;  // shared device greedy (strix/hip_generation_output.hpp) scratch, one row
     std::uint64_t greedy_bytes = 0;
@@ -460,6 +468,26 @@ struct Forward::Impl {
                 strix::q6p::iu4::unregister_tensor(source, static_cast<const unsigned char*>(copy.get()));
         }
     } iu4;
+    // FAST decode_q6 (strix/profiles/hy4.hpp): lossy 6-bit copies of the admitted Q8_0 classes, made at load by the shared
+    // q6p::requantize_q8_0_q6p32 and registered in the shared q6p registry. Every q8_rows launch of at most 8 rows (decode
+    // step, drafter, verify rows: kMaxVerifyRows = 8) reads them (q6_site: same copy for every row count); prompt windows
+    // (q8a8 rows) keep Q8_0, like decode_iu4. A tensor with an IU4 copy takes no Q6 copy.
+    std::string q6_set;  // options.decode_q6: "" off, else '+'-separated classes
+    struct Q6Copies {
+        std::vector<std::pair<const void*, void*>> copies;  // (Q8_0 source, device Q6P32 copy)
+        std::set<const void*> sources;
+        Q6Copies() = default;
+        Q6Copies(const Q6Copies&) = delete;
+        Q6Copies& operator=(const Q6Copies&) = delete;
+        ~Q6Copies() {
+            if (copies.empty()) return;
+            static_cast<void>(hipDeviceSynchronize());
+            for (const auto& [source, copy] : copies) {
+                strix::q6p::unregister_tensor(source, static_cast<const unsigned char*>(copy));
+                static_cast<void>(hipFree(copy));
+            }
+        }
+    } q6;
     std::vector<std::filesystem::path> part_paths;  // the GGUF parts (decode_iu4: one pack beside each)
     float* seam = nullptr;  // [rmax][4][hidden] X rows of a layer-pipeline window (stage of a layer split only)
     struct PromptRows {
@@ -511,6 +539,8 @@ struct Forward::Impl {
 
     // next-token (MTP) block, block id c.layers (ForwardOptions::nextn): output rows, its workspace, the prompt sink
     struct Nextn {
+        std::uint32_t* round_feed = nullptr;
+        strix::HipGreedyRowsReply* round_picks = nullptr;
         bool on = false;
         std::uint32_t* top = nullptr;              // pinned host [kNextnRows]: the greedy id of a want_top row
         float *pre = nullptr, *post = nullptr;     // device [kNextnRows][hidden]
@@ -989,6 +1019,177 @@ struct Forward::Impl {
                              std::to_string(static_cast<double>(source_bytes) / 1073741824.0) + " copy_GiB=" +
                              std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " s=" + std::to_string(sec) + "\n";
     }
+    void build_q6() {
+        namespace hp = strix::hy4::profile;
+        if (q6_set.empty()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::uint8_t> source, copy;
+        std::uint64_t copy_bytes = 0, source_bytes = 0, other = 0, blocks = 0, exact = 0, calibrated = 0;
+        double error = 0.0, energy = 0.0;
+        const auto qs = hp::decode_q6_set(q6_set);
+        // ":gptq": one layer's moments at a time (w is name-ordered, so a layer's tensors are contiguous); one inverse
+        // factor per input, shared by the classes that read it, computed only on a cache miss. Cache: the coder is
+        // deterministic, so a copy is stored content-addressed (FNV-1a 64 of the coder tag, the moments file bytes and
+        // the damping and the source Q8_0 bytes) in <calib dir>/q6p32/ and reused by later loads of the same inputs.
+        namespace calib = strix::weight::calib;
+        namespace gq = strix::weight::lowbit::gptq;
+        struct Calib {
+            const calib::InputMoments* in = nullptr;
+            std::vector<float> factor, importance;
+            std::vector<std::uint8_t> dead;
+        };
+        const auto fnv = [](std::uint64_t h, const void* p, std::size_t n) {
+            const auto* b = static_cast<const unsigned char*>(p);
+            for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ULL;
+            return h;
+        };
+        const std::string calib_dir = part_paths.at(0).string() + std::string(hp::decode_q6_calib_suffix);
+        // stats of a calibrated copy over the source values (same sums as the requantizer's, from the stored bytes)
+        const auto q6_stats = [](const std::vector<std::uint8_t>& src, const std::vector<std::uint8_t>& coded, std::uint32_t N,
+                                 std::uint32_t K) {
+            namespace fb = strix::numeric::f16_bits;
+            std::vector<std::uint8_t> back(src.size());
+            strix::q6p::to_q8_0(coded.data(), N, K, back.data());
+            strix::q6p::RequantStats st;
+            st.blocks = std::uint64_t{N} * (K / 32U);
+            const auto half = [](const std::uint8_t* p) {
+                return static_cast<double>(fb::f16_bits_to_f32(static_cast<std::uint16_t>(p[0] | p[1] << 8)));
+            };
+            for (std::uint64_t b = 0; b < st.blocks; ++b) {
+                const double d8 = half(src.data() + b * 34U), d6 = half(back.data() + b * 34U);
+                for (unsigned i = 0; i < 32U; ++i) {
+                    const double v = static_cast<double>(static_cast<float>(d8) *
+                                                         static_cast<float>(static_cast<signed char>(src[b * 34U + 2U + i])));
+                    const double diff = v - d6 * static_cast<double>(static_cast<signed char>(back[b * 34U + 2U + i]));
+                    st.error += diff * diff;
+                    st.energy += v * v;
+                }
+            }
+            return st;
+        };
+        std::optional<calib::MomentSet> moments;
+        std::map<std::string, Calib> factors;
+        std::string moments_layer;
+        std::uint64_t moments_digest = 0, cache_hits = 0;
+        const auto calibration = [&](const std::string& name, std::uint32_t K) -> Calib* {
+            const auto cls = hp::decode_iu4_class(name);
+            const auto layer = name.substr(4U, name.find('.', 4U) - 4U);
+            if (layer != moments_layer) {
+                moments_layer = layer;
+                moments.reset();
+                factors.clear();
+                const auto path = hp::decode_q6_moments(part_paths.at(0).string(), static_cast<unsigned>(std::stoul(layer)));
+                if (std::filesystem::exists(path)) {
+                    moments.emplace(calib::MomentSet::read(path));
+                    std::ifstream fin(path, std::ios::binary);
+                    std::vector<char> chunk(1U << 20);
+                    moments_digest = fnv(0xcbf29ce484222325ULL, "q6p32-gptq-v2", 13U);
+                    while (fin.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) || fin.gcount() > 0)
+                        moments_digest = fnv(moments_digest, chunk.data(), static_cast<std::size_t>(fin.gcount()));
+                }
+            }
+            if (!moments) return nullptr;
+            const bool sibling = std::ranges::find(hp::decode_q6_shared_input, cls) != std::end(hp::decode_q6_shared_input);
+            for (const auto& in : moments->inputs()) {
+                const bool feeds = std::ranges::any_of(in.consumers, [&](const std::string& consumer) {
+                    if (consumer == name) return true;
+                    return sibling && std::ranges::any_of(hp::decode_q6_shared_input, [&](std::string_view s) {
+                               return consumer == "blk." + layer + "." + std::string(s) + ".weight";
+                           });
+                });
+                if (!feeds) continue;
+                if (in.layout != calib::MomentLayout::full || in.width != K)
+                    throw std::invalid_argument("hy4 decode_q6 gptq: moments of " + in.name + " do not fit " + name);
+                auto& entry = factors[in.name];
+                entry.in = &in;
+                return &entry;
+            }
+            return nullptr;
+        };
+        for (const auto& [name, tw] : w) {
+            if (!hp::set_admits(qs.classes, hp::decode_iu4_class(name)) || iu4.sources.count(tw.p) != 0U) continue;
+            if (tw.type != 8U) {  // another format: not a Q8_0 q8_rows site, keeps its own path
+                ++other;
+                continue;
+            }
+            if (tw.dims.size() != 2U || tw.dims[0] % 32U != 0U || tw.bytes != row_bytes(8U, static_cast<std::uint32_t>(tw.dims[0])) * tw.dims[1])
+                throw std::invalid_argument("hy4 decode_q6: " + name + " is not a Q8_0 matrix of 32-wide blocks");
+            const auto K = static_cast<std::uint32_t>(tw.dims[0]), N = static_cast<std::uint32_t>(tw.dims[1]);
+            source.resize(tw.bytes);
+            check(hipMemcpy(source.data(), tw.p, tw.bytes, hipMemcpyDeviceToHost), "q6 source read");
+            copy.resize(strix::q6p::q6p32_bytes(N, K));
+            Calib* cal = qs.gptq ? calibration(name, K) : nullptr;
+            strix::q6p::RequantStats stats;
+            if (cal) {
+                const double damp = strix::q6p::calibrated_damp(cal->in->rows, K);
+                char hex[17];
+                std::snprintf(hex, sizeof hex, "%016llx",
+                              static_cast<unsigned long long>(fnv(fnv(moments_digest, &damp, sizeof damp), source.data(), source.size())));
+                const auto cached = std::filesystem::path(calib_dir) / "q6p32" / (name + "." + hex + ".bin");
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(cached, ec);
+                if (!ec && size == copy.size()) {
+                    std::ifstream fin(cached, std::ios::binary);
+                    fin.read(reinterpret_cast<char*>(copy.data()), static_cast<std::streamsize>(copy.size()));
+                    if (!fin) throw std::runtime_error("hy4 decode_q6 gptq: cannot read " + cached.string());
+                    ++cache_hits;
+                } else {
+                    if (cal->factor.empty()) {
+                        cal->factor = gq::inverse_factor(cal->in->h, K, damp, cal->dead, 16U);
+                        cal->importance.resize(K);
+                        for (std::uint32_t j = 0; j < K; ++j) cal->importance[j] = static_cast<float>(cal->in->diagonal(j));
+                    }
+                    static_cast<void>(strix::q6p::requantize_q8_0_q6p32(source.data(), N, K, copy.data(),
+                                                                        {cal->factor.data(), cal->dead.data(), cal->importance.data()}));
+                    std::filesystem::create_directories(cached.parent_path(), ec);
+                    const auto tmp = cached.string() + ".tmp";
+                    std::ofstream fout(tmp, std::ios::binary);
+                    fout.write(reinterpret_cast<const char*>(copy.data()), static_cast<std::streamsize>(copy.size()));
+                    fout.close();
+                    if (fout) std::filesystem::rename(tmp, cached, ec);  // a failed write leaves no cache entry
+                }
+                stats = q6_stats(source, copy, N, K);
+                ++calibrated;
+            } else {
+                stats = strix::q6p::requantize_q8_0_q6p32(source.data(), N, K, copy.data());
+            }
+            void* d = nullptr;
+            check(hipMalloc(&d, copy.size()), "q6 copy allocation");
+            q6.copies.emplace_back(tw.p, d);  // owned before the upload can throw
+            check(hipMemcpy(d, copy.data(), copy.size(), hipMemcpyHostToDevice), "q6 copy upload");
+            // lossy: the copy replaces the Q8_0 tensor in every <= 8-row window (step, drafter and verify rows read it)
+            strix::q6p::register_tensor(tw.p, {static_cast<const unsigned char*>(d), N, K, strix::q6p::Kind::q6p32, true, true});
+            q6.sources.insert(tw.p);
+            copy_bytes += copy.size();
+            source_bytes += tw.bytes;
+            blocks += stats.blocks;
+            exact += stats.exact_blocks;
+            error += stats.error;
+            energy += stats.energy;
+        }
+        if (q6.copies.empty()) throw std::invalid_argument("hy4 decode_q6: no Q8_0 matrix of the classes " + q6_set);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        report.queue_line += "decode q6 set=" + q6_set + " tensors=" + std::to_string(q6.copies.size()) + " other_format=" +
+                             std::to_string(other) + " source_GiB=" + std::to_string(static_cast<double>(source_bytes) / 1073741824.0) +
+                             " copy_GiB=" + std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " exact_blocks=" +
+                             std::to_string(exact) + "/" + std::to_string(blocks) + " rel_sq_error=" +
+                             std::to_string(energy > 0.0 ? error / energy : 0.0) +
+                             (qs.gptq ? " coder=gptq calibrated=" + std::to_string(calibrated) + " cache_hits=" +
+                                            std::to_string(cache_hits)
+                                      : std::string(" coder=rtn")) +
+                             " s=" + std::to_string(sec) + "\n";
+    }
+    // One grouped q8_rows launch reads one copy kind for all its parts (q8_rows q6_site: every segment or none; an IU4
+    // copy runs alone): group only when no part has an IU4 copy and either all or none have a Q6 copy.
+    [[nodiscard]] bool groupable(std::initializer_list<std::string> names) const {
+        std::size_t with_q6 = 0;
+        for (const auto& name : names) {
+            const auto it = w.find(name);
+            if (it == w.end() || iu4.sources.count(it->second.p) != 0U) return false;
+            with_q6 += q6.sources.count(it->second.p);
+        }
+        return with_q6 == 0U || with_q6 == names.size();
+    }
     void linear(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, float* y, bool round = true,
                 const float* bias = nullptr) {
         const auto& tw = t(name);
@@ -1235,9 +1436,13 @@ struct Forward::Impl {
         const auto h0 = static_cast<std::uint32_t>(hs.first), Hs = static_cast<std::uint32_t>(hs.count);
         const htp::Range gate_rows{std::size_t{h0} * vd, std::size_t{Hs} * vd};
         bool grouped = false;
-        // decode_iu4: an attn_gate with an IU4 copy runs alone (linear_rows -> the stock site reads the copy), so the
-        // grouped Q8_0 launch, whose parts must all be Q8_0, is not formed.
-        if (attn_group && iu4.sources.count(t(blk(l, "attn_gate.weight")).p) == 0U) {
+        // decode_iu4 / decode_q6: a part with an IU4 copy runs alone (linear_rows -> the stock site reads the copy), and the
+        // grouped launch is formed only when all its parts read the same weights kind (groupable).
+        const bool same_kind =
+            idx ? groupable({blk(l, "attn_gate.weight"), blk(l, "attn_q_a.weight"), blk(l, "attn_kv_a_mqa.weight"),
+                             blk(l, "indexer.attn_k.weight")})
+                : groupable({blk(l, "attn_gate.weight"), blk(l, "attn_q_a.weight"), blk(l, "attn_kv_a_mqa.weight")});
+        if (attn_group && same_kind) {
             const GroupPart gate_part{blk(l, "attn_gate.weight"), H * vd, gate_rows, gate};
             const GroupPart qa_part{blk(l, "attn_q_a.weight"), c.q_lora, {0U, c.q_lora}, qa};
             const GroupPart kv_part{blk(l, "attn_kv_a_mqa.weight"), row, {0U, row}, ckv};
@@ -2209,7 +2414,7 @@ struct Forward::Impl {
     // ---- next-token (MTP) block (Forward::nextn_rows; host oracle HostRef::nextn_step) ----------------------------------
     // Its caches at index c.layers of the per-layer arrays (the plan's layout of an indexed / sliding block), its output
     // rows and workspace. Called after allocate() / allocate_prompt() / allocate_verify() (ring sizes from rmax / vr.max).
-    void allocate_nextn() {
+    void allocate_nextn(bool round) {
         const std::uint32_t L = c.layers;
         const std::size_t h = c.hidden;
         if (c.nextn != 1U) throw std::runtime_error("hy4 hip forward: the pack has no next-token block");
@@ -2233,6 +2438,11 @@ struct Forward::Impl {
             seq_bytes[gkeys[L]] = std::size_t{group_cap} * kIdxDim * 2U;
         }
         seq_bytes[latent[L]] = std::size_t{k.latent_rows} * k.latent.width * 2U;
+        if (round) {
+            nx.round_feed = alloc<std::uint32_t>(Forward::kMtpRoundFeed);
+            nx.round_picks = alloc<strix::HipGreedyRowsReply>(vr.max);
+            check(hipMemsetAsync(nx.round_feed, 0, Forward::kMtpRoundFeed * sizeof(std::uint32_t), s), "MTP feed clear");
+        }
         nx.pre = alloc<float>(kNextnRows * h);
         nx.post = alloc<float>(kNextnRows * h);
         nx.x = alloc<float>(h);
@@ -2271,8 +2481,7 @@ struct Forward::Impl {
     // are left as they were and their top is 0.
     void nextn_chunk_rows(const std::uint32_t* toks, const float* hid, std::uint32_t off, std::uint32_t rows_n, std::uint32_t p0,
                           bool kv_only) {
-        const std::uint32_t L = c.layers;
-        const std::size_t h = c.hidden, nh = std::size_t{rows_n} * h;
+        const std::size_t h = c.hidden;
         vr.p0 = p0 + off;
         std::uint32_t* const words = nx.words + 4U * std::size_t{off};  // the rows' own pinned slots: no sync inside a call
         for (std::uint32_t r = 0; r < rows_n; ++r) {
@@ -2283,18 +2492,26 @@ struct Forward::Impl {
         const auto& te = t("token_embd.weight");
         launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32,
                                   std::span<const std::uint32_t>(toks + off, rows_n), nx.xr, c.hidden, s);
+        nextn_loaded_rows(rows_n, off, kv_only, [&](std::uint32_t r) { return hid + (off + r) * h; });
+        std::fill(nx.top + off, nx.top + off + rows_n, 0U);
+    }
+
+    // Same MTP block for contiguous and independently addressed rows.
+    template <class Hidden>
+    void nextn_loaded_rows(std::uint32_t rows_n, std::uint32_t off, bool kv_only, Hidden&& hidden) {
+        const std::uint32_t L = c.layers;
+        const std::size_t h = c.hidden, nh = std::size_t{rows_n} * h;
         glu::launch_epilogue<glu::Round::bf16>(nx.xr, nullptr, nh, nh, nx.xr, s);  // e: BF16 values
         const float* const en = t(blk(L, "nextn.enorm.weight")).f();
         const float* const hn = t(blk(L, "nextn.hnorm.weight")).f();
         for (std::uint32_t r = 0; r < rows_n; ++r) {
             norm(nx.xr + r * h, en, c.hidden, c.rms_eps, nx.catr + 2U * r * h);
-            norm(hid + (off + r) * h, hn, c.hidden, c.rms_eps, nx.catr + 2U * r * h + h);
+            norm(hidden(r), hn, c.hidden, c.rms_eps, nx.catr + 2U * r * h + h);
         }
         linear_vrows(blk(L, "nextn.eh_proj.weight"), nx.catr, 2U * c.hidden, c.hidden, rows_n, nx.xr);
         norm_rows(nx.xr, t(blk(L, "attn_norm.weight")).f(), c.hidden, rows_n, vr.xn);
         if (kv_only) {
             cache_vrows(L, rows_n);
-            std::fill(nx.top + off, nx.top + off + rows_n, 0U);
             return;
         }
         // the drafter under TP (Forward::set_nextn_tp, both ranks in the draft rounds): this rank's heads / slots, joined
@@ -2307,7 +2524,112 @@ struct Forward::Impl {
         glu::launch_epilogue<glu::Round::bf16>(nx.xr, vr.f, nh, nh, nx.xr, s);    // x = bf(x + ffn)
         check(hipMemcpyAsync(nx.pre + off * h, nx.xr, nh * 4U, hipMemcpyDeviceToDevice, s), "next-token hidden rows copy");
         norm_rows(nx.xr, t(blk(L, "nextn.shared_head_norm.weight")).f(), c.hidden, rows_n, nx.post + off * h);
-        std::fill(nx.top + off, nx.top + off + rows_n, 0U);
+    }
+
+    [[nodiscard]] bool supports_mtp_round() const {
+        return nx.on && nx.round_feed && !nx.row_loop && tp.world == 1U;
+    }
+
+    void mtp_slot_rows(std::span<const Forward::MtpSlotRow> input, bool post) {
+        if (!supports_mtp_round() || !post || input.empty() || input.size() > std::min(vr.max, kNextnRows) ||
+            vr.rows != 0U || !book.pending().empty())
+            throw std::logic_error("hy4 HIP: invalid MTP round state");
+        const auto count = static_cast<std::uint32_t>(input.size());
+        const auto saved_slot = bound;
+        const auto saved_p0 = vr.p0;
+        const std::size_t h = c.hidden;
+        vr.grp.clear();
+        // Catch-up rows arrive as a contiguous interval per slot. Every depth
+        // pass then contains one row for each of the slots still drafting.
+        for (std::uint32_t r = 0; r < count; ++r) {
+            const auto& row = input[r];
+            if (row.slot >= book.slots() || row.pos >= context || !row.hidden ||
+                (!row.dev_id && row.host_id >= c.vocab))
+                throw std::invalid_argument("hy4 HIP: invalid MTP slot row");
+            if (vr.grp.empty() || vr.grp.back().slot != row.slot) {
+                if (std::ranges::any_of(vr.grp, [&](const auto& group) { return group.slot == row.slot; }))
+                    throw std::invalid_argument("hy4 HIP: repeated MTP slot interval");
+                vr.grp.push_back({row.slot, 1U, r, row.pos});
+            } else {
+                auto& group = vr.grp.back();
+                if (row.pos != group.pos0 + group.rows)
+                    throw std::invalid_argument("hy4 HIP: non-contiguous MTP slot interval");
+                ++group.rows;
+            }
+        }
+        const bool read_top = std::ranges::any_of(input, [](const auto& row) { return row.top_out != nullptr; });
+        const bool read_hidden = std::ranges::any_of(input, [](const auto& row) { return row.hidden_out != nullptr; });
+        const auto restore = [&] {
+            vr.ng = 1U;
+            vr.p0 = saved_p0;
+            bind_slot(saved_slot);
+        };
+        try {
+            vr.ng = static_cast<std::uint32_t>(vr.grp.size());
+            vr.p0 = vr.grp.front().pos0;
+            if (vr.ng == 1U) bind_slot(vr.grp.front().slot);
+            auto* positions = vr.pos_host + 4U * vr.max;
+            const auto& te = t("token_embd.weight");
+            const HipEmbeddingTable table{te.p, te.type, c.hidden, c.vocab};
+            for (std::uint32_t r = 0; r < count; ++r) {
+                const auto& row = input[r];
+                vr.rpos[r] = positions[r] = row.pos;
+                const auto words = rows::position_words(row.pos, kIdxRatio);
+                std::copy(words.begin(), words.end(), vr.pos_host + 4U * r);
+                if (row.dev_id)
+                    launch_hip_embedding_device_row(table, HipActivationStorage::fp32, row.dev_id, nx.xr + r * h, s);
+                else
+                    launch_hip_embedding_rows(table, HipActivationStorage::fp32, std::span(&row.host_id, 1U),
+                                              nx.xr + r * h, h, s);
+            }
+            check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * count, hipMemcpyHostToDevice, s), "MTP round positions");
+            if (vr.ng > 1U)
+                check(hipMemcpyAsync(vr.rpos_dev, positions, 4U * count, hipMemcpyHostToDevice, s), "MTP round positions");
+            nextn_loaded_rows(count, 0U, !read_top && !read_hidden, [&](std::uint32_t r) { return input[r].hidden; });
+            strix::HipMtpDraftHead* compact_head = nullptr;
+            if (read_top) {
+                if (nx.head == NextnHead::full) {
+                    linear_vrows("output.weight", nx.post, c.hidden, c.vocab, count, vr.logits, false);
+                    enqueue_vrows_greedy(count, nx.round_picks);
+                    check(hipMemcpyAsync(vr.replies, nx.round_picks, count * sizeof(*nx.round_picks),
+                                         hipMemcpyDeviceToHost, s), "MTP round result status");
+                } else {
+                    compact_head = &draft_head();
+                    compact_head->begin_chain();
+                }
+            }
+            std::uint32_t picked = 0;
+            for (std::uint32_t r = 0; r < count; ++r) {
+                if (input[r].hidden_out)
+                    check(hipMemcpyAsync(input[r].hidden_out, nx.post + r * h, h * sizeof(float),
+                                         hipMemcpyDeviceToDevice, s), "MTP round hidden");
+                if (input[r].top_out) {
+                    const auto* token = &nx.round_picks[r].token;
+                    if (compact_head) {
+                        compact_head->launch(nx.post + r * h, picked, s);
+                        token = compact_head->device_token(picked++);
+                    }
+                    check(hipMemcpyAsync(input[r].top_out, token, sizeof(std::uint32_t),
+                                         hipMemcpyDeviceToDevice, s), "MTP round pick");
+                }
+            }
+            std::uint32_t bad = 0;
+            check(hipMemcpyAsync(&bad, flag, sizeof(bad), hipMemcpyDeviceToHost, s), "MTP round status");
+            // Position words reuse the target's pinned row staging. Complete
+            // this pass before the next depth can replace those words.
+            check(hipStreamSynchronize(s), "MTP round sync");
+            if (bad) throw std::runtime_error("hy4 HIP: non-finite MTP round row");
+            if (compact_head) (void)compact_head->read(picked);
+            else if (read_top)
+                for (std::uint32_t r = 0; r < count; ++r)
+                    if (input[r].top_out && vr.replies[r].status != 0U)
+                        throw std::runtime_error("hy4 HIP: non-finite MTP round pick");
+        } catch (...) {
+            (void)hipStreamSynchronize(s);
+            restore();
+            throw;
+        }
+        restore();
     }
 
     Forward::NextnOut nextn_rows(const std::uint32_t* toks, const float* hid, std::uint32_t R, std::uint32_t p0, bool want_top,
@@ -2332,9 +2654,10 @@ struct Forward::Impl {
         try {
             if (rows_form) {  // KV-only rows [0, R - outputs), then the output rows: each range in chunks of vr.max
                 const std::uint32_t kv_end = R - outputs;
-                for (std::uint32_t off = 0, rows_n = 0; (rows_n = rows::nextn_chunk(off, kv_end, vr.max)) != 0U; off += rows_n)
+                const auto width = std::min(vr.max, rows::kMaxVerifyRows);
+                for (std::uint32_t off = 0, rows_n = 0; (rows_n = rows::nextn_chunk(off, kv_end, width)) != 0U; off += rows_n)
                     nextn_chunk_rows(toks, hid, off, rows_n, p0, true);
-                for (std::uint32_t off = kv_end, rows_n = 0; (rows_n = rows::nextn_chunk(off, R, vr.max)) != 0U; off += rows_n)
+                for (std::uint32_t off = kv_end, rows_n = 0; (rows_n = rows::nextn_chunk(off, R, width)) != 0U; off += rows_n)
                     nextn_chunk_rows(toks, hid, off, rows_n, p0, false);
             }
             for (std::uint32_t r = 0; !rows_form && r < R; ++r) {
@@ -2422,7 +2745,7 @@ struct Forward::Impl {
             strix::HipMtpDraftHeadConfig cfg;
             cfg.hidden_size = c.hidden;
             cfg.vocab_size = c.vocab;
-            cfg.max_depth = 1U;  // one selection per call (begin_chain per call)
+            cfg.max_depth = nx.round_feed ? std::min(vr.max, Forward::kMtpPassRows) : 1U;
             cfg.full = false;
             cfg.source = strix::HipMtpDraftHeadSource::bf16;
             cfg.q4 = nx.head == NextnHead::q4;
@@ -2690,11 +3013,14 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
         throw std::invalid_argument("hy4 hip forward: layer range / context");
     if (o.prompt_rows != 0U && !prompt_window_ok(o.prompt_rows))
         throw std::invalid_argument("hy4 hip forward: prompt rows must be a multiple of 8, at least 16");
-    if (o.verify_rows > rows::kMaxVerifyRows) throw std::invalid_argument("hy4 hip forward: verify rows outside 0..8");
+    const auto verify_limit = o.wide_cohort && impl_->first == 0U && impl_->last == impl_->c.layers
+        ? rows::serve_verify_rows(rows::kMaxServeSlots) : rows::kMaxVerifyRows;
+    if (o.verify_rows > verify_limit) throw std::invalid_argument("hy4 hip forward: verify rows exceed the arena");
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
+    impl_->q6_set = o.decode_q6;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;
     if (o.nextn && (impl_->first != 0U || impl_->last != impl_->c.layers || impl_->c.nextn != 1U))
@@ -2704,13 +3030,32 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->allocate();
     impl_->build_head_q8();
     impl_->build_iu4();
+    impl_->build_q6();
     if (impl_->rmax) impl_->allocate_prompt();
     if (impl_->vr.max) impl_->allocate_verify();
-    if (impl_->nx.on) impl_->allocate_nextn();
+    if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
 void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits) { impl_->forward_rows(tokens, logits); }
 const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
+bool Forward::sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
+                                 std::span<std::uint32_t> ids) {
+    if (!device_token_sampling_enabled(sampler.policy())) return false;
+    const auto& vr = impl_->vr;
+    if (!has_head() || ids.empty() || row >= vr.rows || ids.size() > vr.rows - row ||
+        ids.size() > device_sample_max_rows)
+        throw std::invalid_argument("invalid Hy4 sample rows");
+    const auto vocab = impl_->c.vocab;
+    if (!impl_->token_sampler)
+        impl_->token_sampler = std::make_unique<HipTokenSamplerDevice>(vocab, std::min(vr.max, device_sample_max_rows));
+    std::array<DeviceSampleRow, device_sample_max_rows> rows{};
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        rows[i] = {{{}, reinterpret_cast<std::uintptr_t>(vr.logits + (row + i) * vocab),
+                    std::uint64_t{vocab} * sizeof(float), 0U}, first + i};
+    const auto decided = impl_->token_sampler->decide(sampler, std::span(rows).first(ids.size()), impl_->s);
+    for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = decided[i].token;
+    return true;
+}
 std::uint32_t Forward::max_positions() const noexcept { return impl_->context; }
 void Forward::configure_slots(std::uint32_t n, std::uint32_t prefill_cap) { impl_->configure_slots(n, prefill_cap); }
 std::uint32_t Forward::slot_count() const noexcept { return static_cast<std::uint32_t>(impl_->seqs.size()); }
@@ -2776,6 +3121,18 @@ void Forward::import_slot_state(std::uint32_t lane, std::uint32_t rows, std::spa
     m.book.set_committed(lane, rows);
 }
 
+bool Forward::supports_mtp_round() const { return impl_->supports_mtp_round(); }
+void Forward::mtp_slot_rows(std::span<const MtpSlotRow> input, bool post) {
+    for (std::size_t base = 0; base < input.size(); base += kMtpPassRows)
+        impl_->mtp_slot_rows(input.subspan(base, std::min<std::size_t>(kMtpPassRows, input.size() - base)), post);
+}
+std::uint32_t* Forward::mtp_round_feed() { return impl_->nx.round_feed; }
+void Forward::mtp_round_read(std::uint32_t count, std::uint32_t* host) {
+    const auto* feed = impl_->nx.round_feed;
+    if (!feed || !host || count > kMtpRoundFeed) throw std::invalid_argument("hy4 HIP: invalid MTP round read");
+    check(hipMemcpyAsync(host, feed, count * sizeof(std::uint32_t), hipMemcpyDeviceToHost, impl_->s), "MTP feed read");
+    check(hipStreamSynchronize(impl_->s), "MTP feed sync");
+}
 bool Forward::slot_prefill_uses_verify_rows() const noexcept { return impl_->rmax == 0U; }
 void Forward::commit_slots(const std::uint32_t* accept) { impl_->commit_slots(accept); }
 const std::vector<float>& Forward::slot_prompt_logits() const noexcept { return impl_->slot_last; }
@@ -2794,6 +3151,8 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     if (im.first != 0U || im.last != c.layers) throw std::logic_error("hy4 hip forward: tensor parallelism needs a whole-model rank");
     if (!im.iu4.copies.empty())  // the rank's row shares are not the registered whole tensors: they would read Q8_0 silently
         throw std::logic_error("hy4 hip forward: decode_iu4 copies are one node / layer split only (tensor-parallel rows unbound)");
+    if (!im.q6.copies.empty())  // same rule as decode_iu4: a row share is not a registered whole tensor
+        throw std::logic_error("hy4 hip forward: decode_q6 copies are one node / layer split only (tensor-parallel rows unbound)");
     // the joins assume the flash presets (32 indexed / 64 sliding heads), the combine's 16 x 1536 slot rows and even
     // split dimensions (tp::half refuses odd ones)
     for (std::uint32_t l = 0; l < c.layers; ++l)

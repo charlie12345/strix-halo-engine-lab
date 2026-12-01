@@ -83,12 +83,6 @@ void pin(std::thread& t, int cpu) {
     pthread_setaffinity_np(t.native_handle(), sizeof(set), &set);
 }
 
-std::string describe(const Header& h) {
-    return "seq " + std::to_string(h.sequence) + " request " + std::to_string(h.request) + " kind " + std::to_string(h.kind) + " layer " +
-           std::to_string(h.layer) + " bytes " + std::to_string(h.bytes) + " slab rows " + std::to_string(h.rank >> 16U) +
-           " chunk " + std::to_string(h.chunk) + " rank " + std::to_string(h.rank & 0xffffU);
-}
-
 }  // namespace
 
 void Options::from_env() {
@@ -119,7 +113,7 @@ Exchanger::Exchanger(dist::Transport& borrowed, Options options)
         throw std::invalid_argument("mmpfx: chunk must be a multiple of 64 in [64 KiB, 64 MiB]");
     max_chunks_ = (options_.capacity + options_.chunk - 1) / options_.chunk;
     // The joined form writes its record (identity, CRC list) behind the payload of the slot.
-    const std::size_t tail = options_.joined ? xport::FramedExchange<Header>::tail_bytes(max_chunks_) : 0;
+    const std::size_t tail = options_.joined ? xport::BulkChannel<Header>::tail_bytes(max_chunks_) : 0;
     stride_ = (options_.capacity + tail + 4095) & ~std::size_t{4095};
     const std::size_t total = stride_ * options_.depth;
     const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
@@ -501,48 +495,24 @@ void Exchanger::process(const Job& job) {
         if (options_.crc) rx_lane_.ready.store(chunks, std::memory_order_release);
     };
     const auto tx_crcs = [&] { wait_lane(tx_lane_, deadline); return static_cast<const std::uint32_t*>(tx_lane_.crcs.data()); };
-    const auto differs = [&](const Header& peer) {
-        fail("mmpfx: peer header differs: mine " + describe(mine) + " / peer " + describe(peer));
-    };
+    const auto start_rx = [&] { post_lane(rx_lane_, rx, job.bytes, 0, deadline); };
+    const auto rx_crcs = [&] { wait_lane(rx_lane_, deadline); return rx_lane_.crcs.data(); };
     xport::FrameResult<Header> peer;
     try {
         if (!negotiated_) {
-            // Once per connection, before the first exchange: both ranks offer their forms and use the common ones.
-            // mine.chunk = the wire chunk size | the CRC bit: the two values that fix every later part size.
+            // The chunk size and CRC bit fix the message sizes of the joined form.
             if (options_.joined)
                 forms_ = xport::negotiate_frame_forms(wire, xport::frame_rendezvous | xport::frame_joined, mine.chunk);
             negotiated_ = true;
         }
-        if ((forms_ & xport::frame_joined) != 0) {
-            if (options_.crc) post_lane(rx_lane_, rx, job.bytes, 0, deadline);
-            peer = frame_.joined(wire, mine, kTrailerMagic, tx, rx, job.bytes, options_.chunk, options_.crc, landed, tx_crcs);
-        } else {
-            // The ranks agree on the identity and the size before any payload moves (a mismatch cannot desynchronise
-            // the streams' part sizes).
-            peer = frame_.rendezvous(wire, mine, kTrailerMagic, tx, rx, job.bytes, options_.chunk, options_.crc,
-                [&](const Header& theirs) {
-                    if (theirs.magic != kHeaderMagic || !same_identity(mine, theirs)) differs(theirs);
-                    if (options_.crc) post_lane(rx_lane_, rx, job.bytes, 0, deadline);
-                }, landed, tx_crcs);
-        }
+        peer = frame_.exchange(wire, forms_, mine, kTrailerMagic, std::span(tx, stride_), std::span(rx, stride_),
+                               job.bytes, options_.chunk, options_.crc,
+                               same_identity, start_rx, landed, tx_crcs, rx_crcs);
     } catch (const std::exception& e) {
         if (failed_.load()) throw;
-        fail(std::string("mmpfx: transport: ") + e.what());
+        fail(std::string("mmpfx: ") + e.what());
     }
-    if (peer.first.magic != peer.first_magic || !same_identity(mine, peer.first)) differs(peer.first);
     const auto t2 = peer.landed;
-    if (options_.crc) {
-        // The identity again + the peer's per-chunk TX CRCs: the list must equal our RX CRCs.
-        if (peer.trailer.magic != kTrailerMagic || !same_identity(mine, peer.trailer))
-            fail("mmpfx: peer trailer differs: " + describe(peer.trailer));
-        wait_lane(rx_lane_, deadline);
-        if (std::memcmp(peer.crcs, rx_lane_.crcs.data(), count * 4) != 0) {
-            std::size_t k = 0;
-            while (k < count && std::memcmp(peer.crcs + k * 4, &rx_lane_.crcs[k], 4) == 0) ++k;
-            fail("mmpfx: payload CRC mismatch at sequence " + std::to_string(job.sequence) + " chunk " + std::to_string(k) + " of " +
-                 std::to_string(count));
-        }
-    }
     auto previous = __atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_RELAXED);
     if (previous == ~std::uint64_t{0} ||
         !__atomic_compare_exchange_n(&flags_host_[kRxFlag], &previous, job.sequence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))

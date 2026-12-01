@@ -2,7 +2,10 @@
 #include "strix/exec/descriptor.hpp"
 #include "strix/execution_memory.hpp"
 #include "strix/token_sampling.hpp"
+#include "strix/session/linear_verify_step.hpp"
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -58,6 +61,47 @@ struct ResidentTokenDraftBatch {
     std::uint32_t count = 0;
 };
 
+namespace spec {
+
+struct ResidentBlockProposals {
+    const std::uint32_t* ids;
+    const unsigned* failure;
+    const ResidentTokenDraftBatch* batch;
+};
+
+struct ResidentBlockProposalStorage {
+    std::span<std::uint32_t> tokens;
+    std::span<double> probabilities;
+    ResidentTokenDraftBatch* batch = nullptr;
+};
+
+}  // namespace spec
+
+// All addresses are device-resident and stable across replays. The source
+// contains either a greedy prefix or its sampled proposal batch.
+struct ResidentVerify {
+    const exec::ResidentDraftVerifyInput* input = nullptr;
+    const std::uint32_t* greedy_proposals = nullptr;
+    const ResidentTokenDraftBatch* sampled_proposals = nullptr;
+    const unsigned* draft_failure = nullptr;
+    session::ResidentVerifyMetadata* metadata = nullptr;
+    exec::StepBlock* target_step = nullptr;
+    std::uint32_t width = 0;
+    std::uint32_t draft_block = 0;
+    std::uint32_t greedy_count = 0;
+    session::LinearVerifyRows rows = session::LinearVerifyRows::inclusive_valid;
+};
+
+struct ResidentSampleRows {
+    const exec::ResidentDraftVerifyInput* input = nullptr;
+    const session::ResidentVerifyMetadata* metadata = nullptr;
+    const ResidentTokenDraftBatch* proposals = nullptr;
+    const float* logits = nullptr;
+    std::size_t stride = 0;  // FP32 elements between physical rows
+    std::uint32_t width = 0;
+    exec::ResidentDraftVerifyOutput* output = nullptr;
+};
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRIX_RESIDENT_SAMPLE_HD __host__ __device__
 #else
@@ -80,6 +124,54 @@ struct ResidentTokenDraftBatch {
         sum += probability;
     }
     return picked > 0.0 && sum >= 1.0 - 1e-12 && sum <= 1.0 + 1e-12;
+}
+
+// Draw in the proposal's scoring order. Store the complete normalized q
+// in ascending token order so the target can compute the residual.
+[[nodiscard]] STRIX_RESIDENT_SAMPLE_HD inline unsigned sample_compact_draft_row(
+    const float* logits, const std::uint32_t* candidates, unsigned count, unsigned vocabulary,
+    double temperature, bool argmax, double uniform, std::uint64_t position,
+    std::uint32_t* tokens, double* probabilities, ResidentTokenDraft& draft) {
+    if (count == 0U || count > resident_draft_max_support ||
+        !(temperature > 0.0 && temperature - temperature == 0.0)) return count;
+    double mass[resident_draft_max_support];
+    double maximum = 0.0;
+    unsigned best = 0U;
+    for (unsigned col = 0U; col < count; ++col) {
+        const double scaled = static_cast<double>(logits[col]) / temperature;
+        if (!(scaled - scaled == 0.0)) return count;
+        if (col == 0U || scaled > maximum) {
+            maximum = scaled;
+            best = col;
+        }
+        mass[col] = scaled;
+    }
+    double sum = 0.0;
+    for (unsigned col = 0U; col < count; ++col) {
+        mass[col] = argmax ? static_cast<double>(col == best) : std::exp(mass[col] - maximum);
+        sum += mass[col];
+    }
+    double cumulative = 0.0;
+    unsigned chosen = count;
+    unsigned last = best;
+    for (unsigned col = 0U; col < count; ++col) {
+        mass[col] /= sum;
+        if (mass[col] > 0.0) last = col;
+        cumulative += mass[col];
+        if (chosen == count && uniform < cumulative) chosen = col;
+        const auto id = candidates[col];
+        unsigned at = col;
+        while (at > 0U && tokens[at - 1U] > id) {
+            tokens[at] = tokens[at - 1U];
+            probabilities[at] = probabilities[at - 1U];
+            --at;
+        }
+        tokens[at] = id;
+        probabilities[at] = mass[col];
+    }
+    if (chosen == count) chosen = last;
+    draft = {position, candidates[chosen], {tokens, probabilities, count}};
+    return valid_resident_token_draft(draft, position, vocabulary) ? chosen : count;
 }
 
 [[nodiscard]] STRIX_RESIDENT_SAMPLE_HD constexpr TokenSampler::Uniforms resident_token_uniforms(

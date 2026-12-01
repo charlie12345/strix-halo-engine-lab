@@ -19,7 +19,7 @@ V, N, R = 32, 80, 64
 PRODUCT = "gfx1151|Radeon 8060S|cu40|mem131072|clk2900000|hip60342|drv1"
 
 
-def promotion_reference(pack, prompt=1024):
+def promotion_reference(pack, prompt=N):
     # The spelling profile::LadderArms::promotion_over() emits (tests/profile_ladder_tests.cpp promotion_key()).
     return (f"ladder-arm/v4;exec/v1 backend=hip device={PRODUCT} prompt={prompt} context=8192 lanes=1 chunk=512 "
             f"prefill_rows=0 decode_rows=0 verify_rows=0 generated=0 settings=pack={pack}|route=cli|ranks=1|tp2;"
@@ -52,7 +52,7 @@ class Promote(unittest.TestCase):
         self.spec = {
             "schema": "strix-promotion-band/v1", "id": "fixture-band", "source": "include/strix/profiles/fixture.hpp",
             "lever": "fixture-w4a4@1", "tier": "fast", "phase": "prefill", "device": "gfx1151",
-            "contexts": [1024, 2048], "lanes": [1, 1], "noise": 0.02, "revision": "a" * 40, "out": ".",
+            "contexts": [N, N+1], "lanes": [1, 1], "noise": 0.02, "revision": "a" * 40, "out": ".",
             "capture": {"format": "head", "manifest": "m.tsv", "head_rows": R, "cases": self.cases,
                         "classes": {c: "prose" for c in self.cases},
                         "arms": {"ref": "exact", "cand": "fast", "null": ["n0"]}},
@@ -143,7 +143,7 @@ class Promote(unittest.TestCase):
         draft = promote.draft(band, receipt)
         self.assertEqual((draft["value"], draft["identity"]), ("a8", "v1"))
         samples = self.d / "samples.json"
-        corners = [(1024, 1), (2048, 1)]
+        corners = [(N, 1), (N+1, 1)]
         samples.write_text(json.dumps([{"prompt": p, "lanes": n, "abba_ms": [100, 80, 82, 101]} for p, n in corners[:1]]))
         with self.assertRaisesRegex(promote.PromotionError, "miss"):
             promote.abba(band, samples)

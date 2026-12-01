@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from check_promotion_manifest import DESIGNATED_PROMOTION, GATE_FIELDS, header, seal, validate, validate_legacy_limits, validate_sources
 
@@ -21,7 +22,7 @@ class PromotionTests(unittest.TestCase):
         self.proof = dict.fromkeys(GATE_FIELDS, "b" * 64)
         self.gate = {"schema": "strix-fast-gate-v2/v1", "pooled": {"state": "PASS", "pass": True,
                      "frozen_qualification": {"sha256": self.proof["plan_sha256"]}},
-                     "promotion": {"schema": "strix-gate-promotion/v1", **self.proof}}
+                     "promotion": {"schema": "strix-gate-promotion/v1", "prompt_lengths": [1024, 2048], **self.proof}}
         self.timing = {"schema": "strix-profile-abba/v1", "candidate_pack_sha256": "b" * 64,
                        "binary_sha256": "b" * 64, "reference_config_sha256": "b" * 64,
                        "candidate_config_sha256": "b" * 64, "reference": self.draft["reference"], "revision": "a" * 40,
@@ -52,9 +53,13 @@ class PromotionTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "timing capture differs"):
                         seal(self.draft, gate, timing)
 
+    def entry(self, **fields):
+        return {**self.draft, "gate": {**self.proof, "prompt_lengths": [1024, 2048], "receipt_sha256": "c" * 64},
+                "timing": {"samples": copy.deepcopy(self.timing["samples"]), "receipt_sha256": "d" * 64,
+                           "binary_sha256": self.timing["binary_sha256"]}, **fields}
+
     def test_rejects_poor_coverage_and_scope(self):
-        entry = {**self.draft, "gate": {**self.proof, "receipt_sha256": "c" * 64},
-                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        entry = self.entry()
         self.assertGreater(validate(entry), 1.02)
         for old, new, error in (("|ranks=1", "", "rank count"), ("|cu40", "", "full device"),
                                 ("candidate=rows=512{v2}", "candidate=rows=512{v1}", "candidate"),
@@ -79,8 +84,7 @@ class PromotionTests(unittest.TestCase):
 
     def test_prompt_sized_capacity_requires_matching_prefill_fields(self):
         key = self.draft["reference"].replace("context=8192", "context=prompt").replace("prefill_rows=512", "prefill_rows=prompt")
-        entry = {**self.draft, "reference": key, "gate": {**self.proof, "receipt_sha256": "c" * 64},
-                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        entry = self.entry(reference=key)
         self.assertGreater(validate(entry), 1.02)
         for field in ("context", "prefill_rows"):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "both capacities"):
@@ -90,26 +94,62 @@ class PromotionTests(unittest.TestCase):
 
     def test_request_sized_capacity_keeps_numeric_prefill_rows(self):
         key = self.draft["reference"].replace("context=8192", "context=request")
-        entry = {**self.draft, "reference": key, "gate": {**self.proof, "receipt_sha256": "c" * 64},
-                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        entry = self.entry(reference=key)
         for phase in ("prefill", "decode"):
+            reference = key if phase == "prefill" else key.replace("|ranks=1;", "|ranks=1|drafter=off;")
             with self.subTest(phase=phase):
-                self.assertGreater(validate({**entry, "phase": phase}), 1.02)
+                self.assertGreater(validate({**entry, "phase": phase, "reference": reference}), 1.02)
         with self.assertRaisesRegex(ValueError, "both capacities"):
             validate({**entry, "reference": key.replace("prefill_rows=512", "prefill_rows=prompt")})
 
     def test_request_sized_chunk_only_in_a_request_sized_decode_band(self):
         key = self.draft["reference"].replace("context=8192", "context=request").replace(
             "chunk=512 prefill_rows=512", "chunk=request prefill_rows=0")
-        entry = {**self.draft, "reference": key, "phase": "decode",
-                 "gate": {**self.proof, "receipt_sha256": "c" * 64},
-                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        key = key.replace("|ranks=1;", "|ranks=1|drafter=off;")
+        entry = self.entry(reference=key, phase="decode")
         self.assertGreater(validate(entry), 1.02)
         for bad in ({**entry, "phase": "prefill"}, {**entry, "reference": key.replace("context=request", "context=8192")},
                     {**entry, "reference": key.replace("prefill_rows=0", "prefill_rows=512")}):
             with self.subTest(bad=bad["phase"] + bad["reference"][60:120]), \
                     self.assertRaisesRegex(ValueError, "request-sized decode band"):
                 validate(bad)
+
+    def test_pre_scope_band_keeps_the_older_checks_until_resealed(self):
+        old = self.entry()
+        del old["gate"]["prompt_lengths"], old["timing"]["binary_sha256"]
+        with self.assertRaisesRegex(ValueError, "v2 promotion evidence"):
+            validate(old)
+        with mock.patch("check_promotion_manifest.PRE_SCOPE_BANDS", frozenset({old["id"]})):
+            self.assertGreater(validate(old), 1.02)
+            with self.assertRaisesRegex(ValueError, "binary differs|requires paired"):
+                validate({**old, "gate": {**old["gate"], "prompt_lengths": [1024, 2048]}})
+
+    def test_gate_length_and_timed_binary_are_bound(self):
+        for lengths in ([512], [1024], [1024, 2032], [1024, 2048, 4096]):
+            entry = self.entry()
+            entry["gate"]["prompt_lengths"] = lengths
+            with self.subTest(lengths=lengths), self.assertRaisesRegex(ValueError, "held-out prompt lengths"):
+                validate(entry)
+        entry = self.entry()
+        entry["timing"]["binary_sha256"] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "binary differs"):
+            validate(entry)
+
+    def test_speculative_decode_uses_time_per_accepted_token(self):
+        reference = self.draft["reference"]
+        with self.assertRaisesRegex(ValueError, "requires drafter"):
+            validate(self.entry(phase="decode"))
+        reference = reference.replace("|ranks=1;", "|ranks=1|drafter=" + "d" * 64 + ";")
+        entry = self.entry(phase="decode", reference=reference)
+        with self.assertRaisesRegex(ValueError, "accepted tokens"):
+            validate(entry)
+        for sample in entry["timing"]["samples"]:
+            sample["abba_accepted"] = [32, 16, 16, 32]
+        with self.assertRaisesRegex(ValueError, "gain beyond noise"):
+            validate(entry)
+        for sample in entry["timing"]["samples"]:
+            sample["abba_accepted"] = [32, 32, 32, 32]
+        self.assertGreater(validate(entry), 1.02)
 
     def test_historical_allowances_only_shrink(self):
         validate_legacy_limits({"file": {"band": 1}}, {"file": {"band": 2}})

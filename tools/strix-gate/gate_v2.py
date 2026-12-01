@@ -1639,6 +1639,7 @@ def qual(a):
     if diag and manifest is None:
         raise GateError("--trace-diag needs --manifest (flip slots = prompt rows x traced layers)")
     windows, flips, replay, traced = [], [], {}, 0
+    promotion_lengths = set()
     nonfinite_candidate = []
     free_windows, nonfinite_free = [], []
     for case in cases:
@@ -1694,6 +1695,12 @@ def qual(a):
             if promotion:
                 baseline = records[a.ref]
                 candidate = verify_promotion_pair(records, case, a.cand, ra_info, baseline, labels_sha)
+                # Head dumps bind the full prompt through the frozen IDs. A step capture
+                # starts with the last prompt position and binds it through the logit bytes.
+                if head:
+                    promotion_lengths.add(len(manifest[case]))
+                elif a.format == "steps":
+                    promotion_lengths.add(ra_info["first_position"] + 1)
                 if tier == "fast" and candidate[1] != baseline["model_sha256"]:
                     raise GateError(f"{case}: FAST promotion must use the same reference and candidate pack")
                 execution_pairs.add((baseline["binary_sha256"], baseline["model_sha256"],
@@ -1889,7 +1896,8 @@ def qual(a):
                                 "witness_sha256": promotion_sha, "reference_binary_sha256": ref_binary,
                                 "reference_pack_sha256": ref_pack, "candidate_binary_sha256": cand_binary,
                                 "candidate_pack_sha256": cand_pack, "reference_config_sha256": ref_config,
-                                "candidate_config_sha256": cand_config}
+                                "candidate_config_sha256": cand_config,
+                                "prompt_lengths": sorted(promotion_lengths)}
         if replay:
             doc.update(cand_free=a.cand_free, null_free=a.null_free)
         with open(a.json, "w", encoding="utf-8", opener=opener) as f:

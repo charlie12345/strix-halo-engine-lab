@@ -50,6 +50,8 @@ struct ReplicaOptions {
     // idle work at that boundary, e.g. a GPU-direct transport retiring its preposted receives. Empty = nothing (the
     // default; plain flushes never call it).
     std::function<void()> on_keepalive;
+    // Sample on both ranks while drafting entirely on the lead.
+    bool local_proposals = false;
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.
@@ -62,6 +64,7 @@ public:
 
     [[nodiscard]] std::uint32_t lanes() const override;
     [[nodiscard]] std::uint32_t rows_per_forward() const override;
+    [[nodiscard]] std::uint32_t rows_per_round() const override { return local_.rows_per_round(); }
     [[nodiscard]] std::uint32_t max_positions() const override;
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override;
     // A call: rank 1 runs prefill_scoped with the same prompt length (a route chosen by it is the same on both ranks).
@@ -72,6 +75,8 @@ public:
     [[nodiscard]] PromptPieceRule prompt_piece_rule() const override;
     [[nodiscard]] std::uint64_t prompt_call_chunk(std::uint64_t rows) const override;
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override;
+    [[nodiscard]] std::uint32_t max_round_verify_rows() const override { return local_.max_round_verify_rows(); }
+    [[nodiscard]] CohortVerifyWork verify_work() const override { return local_.verify_work(); }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override;
     [[nodiscard]] bool supports_final_logits() const override;
@@ -93,6 +98,7 @@ public:
     // with collective_reads read_row_logits and sample_row are calls (rank 1 makes the same read or decision and
     // discards it), else rank 0 queries.
     [[nodiscard]] bool reads_window_rows() const override;
+    [[nodiscard]] bool reads_mixed_window_rows() const override;
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override;
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override;
@@ -105,11 +111,27 @@ public:
     // (the prefill's greedy id is the forward's own result on both ranks, as verify's top is). A restore that
     // found rows and a capture ride on the next message like commit / release; rank 1 must restore the same rows (its
     // retained store is a replica: the same captures in the same order), else ProtocolError. A group pass is a call.
+    // Lone-lane hooks are rank 0 queries. A binding that drafts on both
+    // ranks enters the follower via this replica's collective proposal calls.
+    [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
+                                                         std::uint64_t position) override {
+        return local_.lane_chain_drafter(lane, anchor, position);
+    }
+    [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
+                                                              std::uint64_t position) override {
+        return local_.lane_chain_arms(lane, anchor, position);
+    }
+    void tune_lane_speculation(spec::BlockConfig& config) const override { local_.tune_lane_speculation(config); }
+    void seed_lane_speculation(spec::BlockDrafter& drafter) const override { local_.seed_lane_speculation(drafter); }
+    [[nodiscard]] bool lane_speculation_ready(std::uint32_t lane) const override {
+        return local_.lane_speculation_ready(lane);
+    }
     [[nodiscard]] bool device_drafts() const override;
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override;
-    // The round's drafter pass follows propose: with collective_reads ONE call carrying every (lane, room), else a rank
-    // 0 query.
+    void propose(const CohortProposal& lane, std::vector<std::uint32_t>& tokens,
+                 std::vector<double>& probability) override;
+    // The round's drafter pass follows propose: one call for the lanes on a collective backend.
     void propose_round(std::span<const CohortProposal> lanes) override;
     [[nodiscard]] bool proposes_in_round() const override;
     [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override;
@@ -145,6 +167,9 @@ public:
     void prefill_group(std::span<const CohortPrompt> members) override;
     // Prompt rows inside the decode forward: the limits are rank 0's backend's; the mixed forward runs on both ranks.
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override;
+    [[nodiscard]] bool co_forward_prompt_eligible(const CohortPrefillScope& scope) const override {
+        return local_.co_forward_prompt_eligible(scope);
+    }
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override;
     [[nodiscard]] bool prefill_emits_first() const override;

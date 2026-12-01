@@ -1,6 +1,8 @@
 // Host-only tests for the shared prefill grouping rule (several short prompts in one device prefill pass).
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/prefill_group_rows.hpp"
 
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -28,6 +30,64 @@ std::vector<std::uint64_t> ids(std::initializer_list<std::uint64_t> v) { return 
 }  // namespace
 
 int main() {
+    {
+        const std::vector<unsigned> lengths(8U, 4096U);
+        const auto passes = plan_prefill_group_rows(lengths, 6144U, 64U);
+        check(passes.size() == 6U, "large prompts fill the pass budget");
+        std::size_t slices = 0U;
+        std::array<unsigned, 8> committed{};
+        for (const auto& pass : passes) {
+            unsigned physical_rows = 0U;
+            for (const auto& slice : pass) {
+                check(slice.offset == committed[slice.member] && slice.offset % 64U == 0U,
+                      "long-prompt cuts start on a query tile");
+                committed[slice.member] += slice.rows;
+                physical_rows += slice.rows;
+                ++slices;
+            }
+            check(physical_rows == (&pass == &passes.back() ? 2048U : 6144U), "shared passes use real rows");
+        }
+        check(slices == 11U && std::ranges::equal(committed, lengths), "only prompts crossing a budget are sliced");
+        const auto solo = plan_prefill_group_rows(lengths, 4096U, 64U);
+        check(solo.size() == lengths.size(), "one full chunk per pass when it fills the budget");
+        for (const auto& pass : solo)
+            check(pass.size() == 1U && pass.front().rows == 4096U, "full-table prompts keep their standalone geometry");
+    }
+    {
+        constexpr std::array lengths{7U, 1U, 10U, 3U, 5U};
+        constexpr unsigned kBudget = 7U;
+        std::array<unsigned, lengths.size()> committed{};
+        const auto passes = plan_prefill_group_rows(lengths, kBudget);
+        check(passes.size() == 4U, "ragged members fill all but the last pass");
+        for (const auto& pass : passes) {
+            unsigned physical_rows = 0U;
+            std::size_t next_member = 0U;
+            for (const auto& slice : pass) {
+                check(slice.member >= next_member && slice.offset == committed[slice.member] && slice.rows > 0U &&
+                          slice.rows <= lengths[slice.member] - slice.offset, "ragged pass appends one contiguous slice per lane");
+                next_member = slice.member + 1U;
+                committed[slice.member] += slice.rows;
+                physical_rows += slice.rows;
+            }
+            check(physical_rows == kBudget || &pass == &passes.back(), "spare rows fill the current pass");
+            check(physical_rows <= kBudget, "physical row budget");
+        }
+        check(committed == lengths, "all ragged prompt rows execute once");
+        bool invalid = false;
+        try { (void)plan_prefill_group_rows(lengths, 4U, 5U); } catch (const std::invalid_argument&) { invalid = true; }
+        check(invalid, "the alignment must fit the budget");
+    }
+    {
+        constexpr std::array lengths{63U, 129U, 65U};
+        const auto passes = plan_prefill_group_rows(lengths, 128U, 64U);
+        check(passes.size() == 3U, "an unaligned remainder can leave unused budget");
+        if (passes.size() == 3U) {
+            check(passes[0].size() == 2U && passes[0].back().rows == 64U, "a cut uses only whole tiles");
+            check(passes[1].size() == 1U && passes[1].front().offset == 64U && passes[1].front().rows == 65U,
+                  "a final tail keeps its exact length");
+            check(passes[2].size() == 1U && passes[2].front().member == 2U, "a blocked member runs in the next pass");
+        }
+    }
     const PrefillGroupPolicy def;
     // The C8 burst of the DS41 receipt: eight prompts of 17-46 tokens, 191 rows, nothing decoding yet.
     const auto c8 = burst({20, 17, 23, 21, 46, 22, 19, 23});

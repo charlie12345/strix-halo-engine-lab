@@ -341,7 +341,7 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
 template <packed::MatrixFormat Format>
 inline hipError_t launch(const Args& args, hipStream_t stream) {
     if (!fits(args)) return hipErrorInvalidValue;
-    if constexpr (Format == packed::MatrixFormat::sp3) {
+    if constexpr (Format == packed::MatrixFormat::sp3 || Format == packed::MatrixFormat::affine4) {
         if (args.form != Form::bf16_tile || args.inputs % packed::PackedOperand<Format>::kBlockColumns != 0U)
             return hipErrorInvalidValue;
     } else if (args.form == Form::small_f16) {
@@ -375,7 +375,7 @@ inline hipError_t launch_activated(const Args& args, hipStream_t stream) {
 template <packed::MatrixFormat Format>
 inline hipError_t launch_indirect(const IndirectArgs& args, hipStream_t stream) {
     if (!fits_indirect(args)) return hipErrorInvalidValue;
-    if constexpr (Format == packed::MatrixFormat::sp3) {
+    if constexpr (Format == packed::MatrixFormat::sp3 || Format == packed::MatrixFormat::affine4) {
         if (args.form != Form::bf16_tile || args.inputs % packed::PackedOperand<Format>::kBlockColumns != 0U)
             return hipErrorInvalidValue;
     } else if (args.form == Form::small_f16) {

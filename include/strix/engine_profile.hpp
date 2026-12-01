@@ -159,6 +159,7 @@ struct JointWorkload {
 struct LadderScope {
     std::string_view pack_sha256{}, route{};
     std::uint32_t ranks = 0;
+    std::string_view drafter{};  // decode: off, or SHA-256 of the resolved drafter and its policy
 };
 struct LadderExecution {
     std::string_view backend, device;
@@ -231,13 +232,17 @@ namespace detail {
 }
 // First defect of a run scope; empty: complete (pack 64 lowercase hex, route a token, at least one rank).
 [[nodiscard]] constexpr std::string_view ladder_scope_defect(const LadderScope& scope) noexcept {
-    if (scope.pack_sha256.size() != 64U ||
-        !std::all_of(scope.pack_sha256.begin(), scope.pack_sha256.end(),
-                     [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+    const auto sha256 = [](std::string_view text) {
+        return text.size() == 64U && std::all_of(text.begin(), text.end(),
+            [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    };
+    if (!sha256(scope.pack_sha256))
         return "pack is not a SHA-256 content identity";
     if (scope.route.empty() || scope.route.find_first_of("{},;|= \t\n") != scope.route.npos)
         return "route is not a token";
     if (scope.ranks == 0U) return "rank count is not known";
+    if (!scope.drafter.empty() && scope.drafter != "off" && !sha256(scope.drafter))
+        return "drafter is not off or a SHA-256 execution identity";
     return {};
 }
 // True when `settings` already names a scope field (a "pack=", "route=" or "ranks=" item between '|' / ','): the
@@ -249,7 +254,7 @@ namespace detail {
         const auto eq = item.find('=');
         if (eq != item.npos) {
             const auto name = item.substr(0, eq);
-            if (name == "pack" || name == "route" || name == "ranks") return true;
+            if (name == "pack" || name == "route" || name == "ranks" || name == "drafter") return true;
         }
         if (end == settings.npos) break;
         start = end + 1U;
@@ -271,6 +276,7 @@ namespace detail {
         return {};
     std::string settings = "pack=" + std::string(execution.scope.pack_sha256) + "|route=" +
         std::string(execution.scope.route) + "|ranks=" + std::to_string(execution.scope.ranks);
+    if (!execution.scope.drafter.empty()) settings.append("|drafter=").append(execution.scope.drafter);
     if (!execution.settings.empty()) settings.append("|").append(execution.settings);
     auto scoped = execution;
     scoped.settings = settings;
@@ -894,16 +900,25 @@ struct Resolution {
     // adds it to the process log and to this receipt.
     void decline(Decline row, std::ostream& out) {
         if (row.regime.empty()) row.regime = decision_regime;
-        record_decline(row, out);
-        for (const auto& recorded : adapter_declines)
-            if (recorded == row) return;
-        adapter_declines.push_back(std::move(row));
+        add_decline(row);
+        record_decline(std::move(row), out);
     }
     [[nodiscard]] std::vector<std::string> decline_lines() const {
         std::vector<std::string> out;
         for (const auto& row : declines()) out.push_back(decline_line(row));
         return out;
     }
+    // Pure resolution can be inspected before startup commits to a route.
+    void add_decline(Decline row) {
+        if (row.regime.empty()) row.regime = decision_regime;
+        require_recordable(row);
+        if (std::find(adapter_declines.begin(), adapter_declines.end(), row) == adapter_declines.end())
+            adapter_declines.push_back(std::move(row));
+    }
+    void publish_declines(std::ostream& out) const {
+        for (auto& row : declines()) record_decline(std::move(row), out);
+    }
+    [[nodiscard]] std::string declined_levers_json() const { return declines_json(declines()); }
     // Identity variants resolve() admitted, in declaration order; each points into engine->variants.
     [[nodiscard]] const std::vector<const IdentityVariant*>& identity_variants() const {
         if (!admitted_.empty() && (engine != admitted_engine_ || profile != admitted_profile_))
@@ -1207,6 +1222,7 @@ using Lookup = std::function<const char*(const char*)>;
 inline const char* environment(const Lookup& env, std::string_view key);
 
 // Shared defaults row; adapters retain application-specific admission and exports.
+enum class DefaultEvidence { unspecified, incumbent, policy, pending };
 struct DefaultItem {
     const char* name;
     const char* env;
@@ -1215,6 +1231,7 @@ struct DefaultItem {
     const char* receipt;
     bool app_sets = true;
     bool in_baseline = true;
+    DefaultEvidence evidence = DefaultEvidence::unspecified;
 };
 enum class DefaultSource { on, baseline, env, cli };
 struct DefaultValue {

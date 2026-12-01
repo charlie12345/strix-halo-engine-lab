@@ -1,6 +1,7 @@
 // Native ABI doubles in this translation unit are host control evidence only.
 #include "strix/deepseek41_batch_dspark.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
 #include "strix/deepseek41_serve_observe.hpp"
@@ -9,6 +10,9 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/pair/failure.hpp"
 #include "strix/pair/lockstep.hpp"
+#if __has_include("strix/deepseek41_serve_control.hpp")
+#include "strix/deepseek41_serve_control.hpp"
+#endif
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"

@@ -2,6 +2,8 @@
 // (1) NVFP4-representable rows round-trip bitwise in value; (2) the mse@2 block scale is never worse than the amax rule
 // alone and visits its neighbors; (3) finite scale limits and midpoint rounding; (4) MXFP8 matrix error matches a
 // recomputation; (5) slab layout, validation and worker failure handling.
+#include "strix/lowprec/moe_projection.hpp"
+#include "strix/weight/formats/affine4_slab.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
 #include "strix/weight/formats/microscaled_pack.hpp"
 
@@ -9,9 +11,12 @@
 #include <array>
 #include <atomic>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <random>
@@ -114,6 +119,100 @@ void fixed_mse_rule() {
     block[0] = 5.8125F;  // Exactly halfway between 6 * 0.9375 and 6 * 1.0.
     ms::encode_nvfp4_row(block, 1.0F, codes, scale);
     expect(scale[0] == 0x37 && codes == std::array<std::uint8_t, 8>{0x07}, "equal SSE selects the lower scale byte");
+}
+
+void optimal21_rule() {
+    using Search = ms::Nvfp4ScaleSearch;
+    std::array<float, 16> block;
+    block.fill(2.25F);
+    block[0] = 6.0F;
+    // The center is E4M3 1.0 (0x38). This block is represented exactly
+    // at 1.5 (0x3c), outside the legacy radius, with E2M1 4 and 1.5.
+    std::array<std::uint8_t, 8> codes{};
+    std::array<std::uint8_t, 1> scale{};
+    ms::encode_nvfp4_row(block, 1.0F, codes, scale, Search::mse_optimal21);
+    expect(ms::nvfp4_block_error(block.data(), 1.0F, scale[0], nullptr) == 0.0 && scale[0] > 0x3aU,
+           "optimal21 considers scale codes beyond the legacy neighborhood");
+
+    // Independent scalar oracle for the search window and nearest-code ties.
+    std::mt19937 rng(31U);
+    for (unsigned trial = 0; trial < 400U; ++trial) {
+        for (auto& x : block) x = static_cast<float>(static_cast<int>(rng() % 1601U) - 800) / 128.0F;
+        const float peak = std::fabs(*std::max_element(block.begin(), block.end(),
+            [](float a, float b) { return std::fabs(a) < std::fabs(b); }));
+        constexpr float outer = 1.0F;
+        const int center = sf::e4m3_encode(peak / 6.0F);
+        double best = std::numeric_limits<double>::infinity();
+        std::uint8_t code = 0U;
+        for (int candidate = std::max(0, center - 4); candidate <= std::min(126, center + 16); ++candidate) {
+            const float step = sf::e4m3(static_cast<std::uint8_t>(candidate));
+            double sse = 0.0;
+            for (float x : block) {
+                double nearest = std::numeric_limits<double>::infinity();
+                for (float level : {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F}) {
+                    const double error = std::fabs(double{x}) - double{level} * step;
+                    nearest = std::min(nearest, error * error);
+                }
+                sse += nearest;
+            }
+            if (sse < best) {
+                best = sse;
+                code = static_cast<std::uint8_t>(candidate);
+            }
+        }
+        ms::encode_nvfp4_row(block, outer, codes, scale, Search::mse_optimal21);
+        expect(scale[0] == code, "21-code search matches the ascending SSE oracle");
+    }
+    const std::array<std::uint8_t, 32> zero{};
+    const auto empty = ms::transcode_mxfp8_to_nvfp4(zero, std::array<std::uint8_t, 1>{127U},
+                                                   1U, zero.size(), Search::mse_optimal21);
+    expect(empty.outer == 1.0e-6F / 2688.0F && empty.error.sse == 0.0 &&
+           empty.scales == std::vector<std::uint8_t>{0, 0}, "optimal21 all-zero matrix uses the amax floor");
+}
+
+void affine4_banks() {
+    using namespace strix::lowprec;
+    constexpr MoeProjectionContract native{ms::MatrixFormat::nvfp4, MoeProjectionBody::block_scaled};
+    constexpr MoeProjectionContract affine{ms::MatrixFormat::affine4, MoeProjectionBody::packed_bf16};
+    static_assert(supports_moe_projection(capabilities(Device::sm_120), native));
+    static_assert(!supports_moe_projection(capabilities(Device::sm_100), native));
+    static_assert(!supports_moe_projection(capabilities(Device::gfx1151), native));
+    static_assert(supports_moe_projection(capabilities(Device::gfx1151), affine));
+    static_assert(!supports_moe_projection(capabilities(Device::sm_120), affine));
+
+    const auto layout = ms::Affine4SlabLayout::make(2U, 4U, 16U, ms::RowOrder::interleaved_halves);
+    std::vector<std::uint8_t> codes(layout.code_bytes(), 0x32U), tags(layout.experts * layout.tags, 1U);
+    std::vector<std::uint8_t> scales(layout.experts * layout.row_scales), table(layout.experts * ms::kAffine4TableBytes);
+    scales[3U] = 0x3cU;  // expert 0 physical row 1: FP16 1.0
+    scales[layout.row_scales + 3U] = 0x40U;  // expert 1 physical row 1: FP16 2.0
+    for (std::size_t expert = 0; expert < layout.experts; ++expert) {
+        table[expert * ms::kAffine4TableBytes + 5U] = 0x40U; // step 2
+        table[expert * ms::kAffine4TableBytes + 7U] = 0xbcU; // offset -1
+    }
+    const auto slice = [](const auto& data) -> w::Slice {
+        return {w::memory_source(std::as_bytes(std::span(data))), {0U, data.size()}};
+    };
+    ms::Affine4SlabSource source{slice(codes), slice(tags), slice(scales), slice(table)};
+    ms::Affine4Slab packed;
+    expect(static_cast<bool>(ms::read_affine4_slab(layout, source, packed)), "load affine4 planes");
+    std::array<ms::PackedMatrix, 2> matrices{};
+    expect(static_cast<bool>(layout.bind(packed.codes, packed.aux, matrices)), "bind affine4 contiguous expert views");
+    if (!matrices[0].codes || !matrices[1].codes) return;
+    for (unsigned expert = 0; expert < matrices.size(); ++expert) {
+        const ms::PackedOperand<ms::MatrixFormat::affine4> operand{matrices[expert]};
+        std::uint32_t pair[8]{};
+        operand.decode_bf16(operand.load_tile16(2U, 0U), pair);
+        const auto outer = static_cast<float>(expert + 1U);
+        const auto expected = sf::bf16_encode(3.0F * outer) |
+                              (std::uint32_t{sf::bf16_encode(5.0F * outer)} << 16U);
+        expect(std::ranges::all_of(pair, [expected](auto got) { return got == expected; }),
+               "affine4 decodes tag, row scale and low-first nibbles per expert");
+    }
+    table[5] = 0x7cU; // Inf in FP16 table.
+    source.table = slice(table);
+    const auto before = packed.aux;
+    expect(!ms::read_affine4_slab(layout, source, packed) && packed.aux == before,
+           "non-finite affine4 factor leaves the published slab intact");
 }
 
 void finite_edges() {
@@ -425,6 +524,28 @@ void scale_search_and_cache() {
     std::stringstream damaged(corrupt);
     expect(!ms::read_nvfp4_slab(damaged, view, identity, mse_radius10, reopened) && reopened.codes == wide.codes,
            "reject corrupt payload atomically");
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto directory = std::filesystem::temp_directory_path() / ("strix-nvfp4-cache-" + std::to_string(stamp));
+    const auto file = directory / "slab.nvfp4";
+    ms::Nvfp4Slab prepared, cached;
+    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, prepared, true)),
+           "prepare an optimal21 cache file");
+    expect(std::filesystem::is_regular_file(file), "cache publication leaves a complete file");
+    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, cached, true)) &&
+           cached.codes == prepared.codes && cached.scales == prepared.scales &&
+           cached.policy == mse_optimal21, "reopen the published optimal21 image");
+    {
+        std::ofstream corrupt_file(file, std::ios::binary | std::ios::app);
+        corrupt_file.put('!');
+    }
+    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, cached, true)) &&
+           cached.codes == prepared.codes && cached.error.sse == prepared.error.sse,
+           "corrupt file is replaced with matching source and policy bytes");
+    std::error_code cleanup;
+    std::filesystem::remove(file, cleanup);
+    std::filesystem::remove(directory, cleanup);
+
 }
 
 }  // namespace
@@ -434,6 +555,8 @@ int main() {
     representable(rng);
     mse_rule(rng);
     fixed_mse_rule();
+    optimal21_rule();
+    affine4_banks();
     finite_edges();
     transcode(rng);
     malformed();

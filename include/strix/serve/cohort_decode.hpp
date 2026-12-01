@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/exec/descriptor.hpp"
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -39,9 +40,9 @@
 // with its slowest lane, so plan_rows paces the lanes (RowLimits::drain): a lane that ends first anyway buys no drafts.
 //
 // Greedy requests verify shared context drafts (merged with the backend's device drafts when it has a drafter)
-// against the target's greedy choice; a per-lane selection transaction (JSON, thinking budget) may cut the window. Sampled requests use a single
-// row per lane per step, or, with coupled acceptance and a backend that decides every window row, the device drafts
-// (CohortConfig::sampled_drafts). Every request's ids equal its solo run under the backend's batch invariance contract.
+// against the target's greedy choice; a per-lane selection transaction (JSON, thinking budget) may cut the window.
+// Sampled requests can verify drafts when the backend exposes scored rows or a native verifier
+// (CohortConfig::sampled_drafts). Coupled acceptance preserves solo IDs under the backend's batch invariance contract.
 //
 // Lone-lane speculation (CohortConfig::lane_speculation, off by default): while at most max_live requests are live,
 // each greedy decoding lane runs the command line's speculator step instead of the round (spec::BlockSpeculator over a
@@ -86,6 +87,7 @@ struct CohortPrompt {
     std::span<const std::uint32_t> tokens = {};
     bool first = true;
     std::uint64_t positions = 0;  // prompt plus generation budget
+    bool final = true;          // this piece contains the final prompt row
 };
 
 struct CohortPrefillScope {
@@ -105,6 +107,11 @@ struct ForwardPromptRows {
     std::uint32_t lane_rows = 0;
     std::uint32_t first_rows = 0;
     std::uint64_t prompt_rows = 0;
+    // Nonzero opts into chunked scheduling, including partially read and prompt-only batches.
+    // This is the total physical width of a mixed pass. It can exceed the decode-only width.
+    std::uint32_t co_forward_rows = 0;
+    std::uint32_t members = 0;  // combined prompt and decode lanes (0 = all admitted lanes)
+    bool decode_windows = true; // false admits only the pending row per decoding lane
     [[nodiscard]] constexpr bool enabled() const noexcept { return rows != 0U && prompt_rows != 0U; }
     [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
@@ -172,6 +179,11 @@ public:
     // Positive only when verify() can run a rectangle of consecutive rows
     // per lane in one physical pass and commit its window prefixes independently.
     [[nodiscard]] virtual std::uint32_t max_batch_verify_rows() const { return 0U; }
+    // Logical verify budget. A split implementation stages each lane's complete
+    // window in one pass and commits all kept prefixes in one transaction.
+    [[nodiscard]] virtual std::uint32_t max_round_verify_rows() const {
+        return std::min(rows_per_forward(), max_batch_verify_rows());
+    }
     [[nodiscard]] virtual std::uint32_t max_positions() const = 0;     // positions one lane can hold
     // Starts or continues the lane's prompt: appends `tokens` to the lane's committed state (no logits needed).
     // first = true resets the lane before the rows.
@@ -236,6 +248,10 @@ public:
     [[nodiscard]] virtual bool device_drafts() const { return false; }
     virtual void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                          std::vector<double>& probability);
+    virtual void propose(const CohortProposal& lane, std::vector<std::uint32_t>& tokens,
+                         std::vector<double>& probability) {
+        propose(lane.lane, lane.room, tokens, probability);
+    }
     // Round proposal: a drafter that serves N lanes in one pass (one draft forward per round instead of one per lane).
     // When device_drafts() is true and the round asks at least one lane, the decoder calls propose_round ONCE per
     // decode round, before that round's propose calls, with every lane it will ask (greedy lanes with room > 0, in
@@ -259,13 +275,17 @@ public:
     // sample_final per entry in order.
     [[nodiscard]] virtual bool samples_in_round() const { return false; }
     virtual void sample_round(std::span<CohortSample> lanes);
-    // Sampled-lane drafts (CohortConfig::sampled_drafts, coupled acceptance only): true when any row of a sampled
+    // Sampled-lane drafts (CohortConfig::sampled_drafts): true when any row of a sampled
     // lane's pending window can be decided, not only its last: read_row_logits(lane, row) returns the final logits of
     // row `row` (0-based in the lane's group of the last verify; valid until the next backend call), and with
     // samples_on_device sample_row(lane, row, sampler, position) returns the id sample_final would return for that row
     // (same draws and count). A lane's rows after the first are asked only in order and only while the draft row before
     // them was kept. Default false: never called.
     [[nodiscard]] virtual bool reads_window_rows() const { return false; }
+    [[nodiscard]] virtual bool reads_mixed_window_rows() const { return reads_window_rows(); }
+    // Decide all rows in a single native call when the last window's scores remain resident.
+    // The caller publishes only the accepted prefix and counts only the rows it uses.
+    virtual bool sample_window(std::uint32_t, TokenSampler&, std::uint64_t, std::span<std::uint32_t>) { return false; }
     virtual std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row);
     virtual std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                                      std::uint64_t position);
@@ -304,6 +324,8 @@ public:
     // after the call, before commit. Default: the prefills, then the verify (no shared pass; a prefill_emits_first
     // backend that declares limits overrides it).
     [[nodiscard]] virtual ForwardPromptRows forward_prompt_rows() const { return {}; }
+    // A backend may decline a prompt whose scoped numerical route cannot share the current forward.
+    [[nodiscard]] virtual bool co_forward_prompt_eligible(const CohortPrefillScope&) const { return true; }
     virtual void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                      std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top);
     // First token from the prefill. Default false: the last prompt token is the lane's first decode row. True: the
@@ -393,6 +415,12 @@ public:
     // lane took the round). Asked before every lane_chain_drafter call; false = the lane speculates lookup-only for the
     // rest of its request. Default true.
     [[nodiscard]] virtual bool lane_speculation_ready(std::uint32_t /*lane*/) const { return true; }
+    // A native slot can draft, verify and commit on its own ordered stream.
+    // An empty result declines before submission. A nonempty reply is the
+    // already-committed prefix for this request, including a stop draw.
+    [[nodiscard]] virtual bool resident_draft_available(bool /*sampled*/) const { return false; }
+    [[nodiscard]] virtual exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t, std::uint32_t,
+        std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // (Appended last.) Lane state for the shared KV home (CohortConfig::lane_home, serve/cohort_lane_store.hpp): the
     // named-session capture / restore / view of one lane. Only lane_state_supported() == true backends are asked.
     // capture_lane freezes the lane's committed rows [0, rows) and every recurrent / conv / draft piece the next row
@@ -607,11 +635,13 @@ struct CohortConfig {
     // Use the backend's shared verify pass and price equal-width windows.
     // STRIX_SERVE_UNIFORM_VERIFY_WINDOWS=0/1 overrides the engine value for backends with batched verify.
     bool uniform_verify_windows = false;
-    // Drafts on sampled lanes (default on; false = the off switch): a sampled request whose sampler uses COUPLED
-    // acceptance (TokenSamplerOptions::acceptance) takes the backend's device drafts when the backend has a drafter
-    // and can decide every row of its window (CohortBackend::reads_window_rows). Row r is decided as without a draft
-    // at its position and a draft row is kept while it equals the id before it, so the lane's ids equal its run
-    // without drafts; rows after a rejected draft or a stop id are not decided. Rejection acceptance keeps one row.
+    // Explicit speculative arm of a split-round A/B. Verify the first device
+    // proposal per eligible lane when the budget holds a depth-one round.
+    bool verify_first_device_draft = false;
+    // Drafts on sampled lanes (default on; false = the off switch). A resident owner supplies its proposal
+    // distributions and commits the window. In the round, coupled acceptance uses the backend's per-row sampler.
+    // Rejection acceptance can verify round proposals on host-readable rows, treating each offered ID as a point
+    // mass. Round offers for that route must be independent of the target acceptance and residual draws.
     bool sampled_drafts = true;
     // Lone-lane speculation (off by default: every engine keeps the round). While live() <= max_live, a greedy decoding
     // lane (no sampler, no selection policy) runs one spec::BlockSpeculator step per scheduler step instead of the round:
@@ -629,8 +659,8 @@ struct CohortConfig {
         std::vector<std::uint32_t> max_draft_by_live{};  // empty uses the full verify width at every admitted lane count
         // Choice by live lanes from measured cost (the engine's data, off by default; STRIX_SERVE_LANE_SELECT_BY_LIVE=0/1
         // overrides it). With select_by_live, a step with
-        // 2 <= live() <= max_live does not always speculate: one spec::ArmSelector per live lane count (the regime)
-        // picks "round" (the cohort's one forward for every lane; the incumbent arm) or "lanes" (each greedy lane runs
+        // 2 <= live() <= max_live does not always speculate: one selector per width (live lanes, or decoding lanes
+        // for batch_verify) picks "round" (plain decode) or "lanes" (each greedy lane runs
         // its own speculator step) from each step's measured emitted ids per ms (speculator steps plus the round). A
         // backend whose windows run one lane per forward pays one forward per speculating lane, so lanes win at few live
         // lanes and lose to the round at many; where the crossing lies is measured, not declared. Steps with prompt rows
@@ -640,6 +670,9 @@ struct CohortConfig {
         // Put the lanes' greedy offers in one physical verify when the backend
         // advertises mixed windows. The ordinary arm keeps one row per lane.
         bool batch_verify = false;
+        // Prefer a single physical verify pass at widths that can leave room
+        // for drafts in it. The plain decode still has its ordinary round capacity.
+        bool single_verify_pass = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
@@ -673,13 +706,32 @@ struct CohortConfig {
     CohortLaneHome* lane_home = nullptr;
     // Owner-thread diagnostic sink. The callback receives no token IDs and failures in it are isolated.
     std::function<void(const CohortTimelineEvent&)> timeline = {};
-    // Price no-rider packed draft rounds by physical rows and context. Those rounds use the full
-    // admitted draft room instead of max_draft_by_live. Other rounds keep their ordinary budget.
+    // Price no-rider packed draft rounds by physical rows and context: the rows bought stay inside
+    // max_draft_by_live and the packed verify capacity (pricing never reopens a declined depth).
     bool price_mixed_rows = false;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
 [[nodiscard]] std::uint32_t lane_speculation_max_live(std::uint32_t configured);
+
+// The lane-speculation regime: one rule for every engine (scheduling only, the ids stay the target's picks). Drafting
+// beside other live lanes wins while at most 4 lanes are live and loses from 8 up (integrated-build receipts 12-01, ids
+// identical on/off: Gemma 4 E4B C1 x2.71, C4 +15 %, C8 -17.8 %; GLM pair C1 +40 %, C4 +14 %, C8 -7.8 %; DS41 pair C1
+// +62 %, C8 -4.5 %). It is the DEFAULT: an engine switch left unset turns lane speculation on where the engine can
+// draft and keeps every wider round plain (apply_lane_spec_regime); an explicit switch (=1) is the full-width arm.
+inline constexpr std::uint32_t kLaneSpecRegimeMaxLive = 4;
+// The widest live cohort that drafts: STRIX_SERVE_LANE_SPEC_MAX_LIVE (the A/B switch, 1..4096) or the regime.
+[[nodiscard]] std::uint32_t lane_spec_regime_max_live();
+// An engine's lane-speculation switch with the regime default: unset = drafts_available, otherwise the explicit flag.
+[[nodiscard]] bool lane_spec_switch(const char* setting, bool drafts_available);
+// True when the switch is unset (empty counts as unset): the engine runs the regime default, not an explicit arm.
+[[nodiscard]] bool lane_spec_by_regime(const char* setting);
+// Caps a per-live draft table (spec::draft_depth_for_lanes: entry n-1 for n live lanes, the last entry covers every
+// wider width, empty = `cap` everywhere): widths 1..max_live keep their depth, every wider width gets 0.
+void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_live, std::uint32_t cap);
+// The regime on a cohort configuration: the per-live draft table and the lone-lane speculator stop above
+// lane_spec_regime_max_live(). Engines call it only on their regime-default path.
+void apply_lane_spec_regime(CohortConfig& config);
 
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE
@@ -760,7 +812,7 @@ public:
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
     // Lane speculation by live lanes (LaneSpeculation::select_by_live): steps run per arm (0 = "round", 1 = "lanes") over
-    // every regime, and the receipt of the regime of `live` lanes (empty when that regime never chose).
+    // every regime, and the receipt by width (decoding lanes for batch_verify, otherwise live lanes).
     [[nodiscard]] std::uint64_t lane_select_steps(std::size_t arm) const noexcept { return arm < 2 ? lane_select_steps_[arm] : 0U; }
     [[nodiscard]] std::string lane_select_receipt(std::uint32_t live) const;
     // Round arms (CohortConfig::round_arms): rounds run per arm ("drafts", "context", "off"; index order) over every

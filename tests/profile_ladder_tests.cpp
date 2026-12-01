@@ -1122,7 +1122,7 @@ void hy4_measured_window_schedule() {
                                 "fixture-q4_k_m", 8192, 8384, 64, 2};
     const auto execution = h::rank_execution(rank, in);
     const std::string reference = "ladder-arm/v4;" + execution +
-        ";prompt_rows=4096{v1},head_q8=1{v1},pf_mha=1{v1},decode_iu4=off{v1},pf_a8_producer=1{v1},"
+        ";prompt_rows=4096{v1},head_q8=1{v1},pf_mha=1{v1},decode_iu4=off{v1},decode_q6=off{v1},pf_a8_producer=1{v1},"
         "q8_store_epilogue=1{v1},pf_store_epilogue=1{v1},prompt_window_schedule=4096{v1};"
         "candidate=prompt_window_schedule=2048{v1};tier=fast";
     h::Measured receipt{h::Topology::one_node,

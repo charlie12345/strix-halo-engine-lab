@@ -125,6 +125,8 @@ public:
     }
     // Called after each layer with the attention-site and block outputs (device rows [rows][4][4096]).
     using Observer = std::function<void(unsigned layer, const float* attention, const float* block, unsigned rows)>;
+    using SlotObserver = std::function<void(unsigned slot, unsigned layer, const float* attention, const float* block,
+                                            unsigned rows)>;
     // Runs the rank's layers on rows [rows][4][4096] at `position`, in place in streams().
     void layers(unsigned rows, unsigned position, hipStream_t s, const Observer& observe = {}) {
         for (unsigned i = 0; i < last_ - first_; ++i) {
@@ -173,8 +175,7 @@ public:
         step_end(clock_, s);
     }
     void grouped_layers(std::span<const session::SlotBook::Group> groups, unsigned rows, bool separate_ffn,
-                        hipStream_t stream, const Observer& draft) {
-        const auto tapped = std::ranges::find(groups, 0U, &session::SlotBook::Group::slot);
+                        hipStream_t stream, const SlotObserver& draft) {
         for (unsigned i = 0; i < last_ - first_; ++i) {
             for (const auto& group : groups) {
                 attention_[i]->select_slot(group.slot);
@@ -185,9 +186,9 @@ public:
             } else {
                 ffn_site(i, rows, stream);
             }
-            if (draft && tapped != groups.end()) {
-                const auto offset = std::size_t{tapped->row0} * kFlat;
-                draft(first_ + i, next_ + offset, streams_ + offset, tapped->rows);
+            if (draft) for (const auto& group : groups) {
+                const auto offset = std::size_t{group.row0} * kFlat;
+                draft(group.slot, first_ + i, next_ + offset, streams_ + offset, group.rows);
             }
         }
     }
@@ -245,7 +246,7 @@ public:
     void local_groups(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
                       std::span<const std::uint32_t> ids, bool prompt, bool final, pair::ServeReply& reply) {
         embed_upload(ids);
-        forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), separate_ffn_, stream_, draft_observer_);
+        forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), separate_ffn_, stream_, slot_draft_observer_);
         serve_head(plan, groups, prompt, final, reply);
     }
     std::span<const float> lead_group(std::span<const session::SlotBook::Group> plan,
@@ -257,10 +258,11 @@ public:
     }
     void follow_group(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
                       std::span<const float> seam, pair::ServeReply& reply) {
-        const auto rows = static_cast<unsigned>(plan.size());
+        const auto rows = plan.back().row0 + plan.back().rows;
+        if (seam.size() != std::size_t{rows} * kFlat) throw std::invalid_argument("ernie rank: grouped seam extent");
         check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(rows), hipMemcpyHostToDevice, stream_),
               "decode round seam upload");
-        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, draft_observer_);
+        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, slot_draft_observer_);
         serve_head(plan, groups, false, true, reply);
     }
     std::size_t image_bytes(unsigned rows) const { return forward_.image_bytes(rows); }
@@ -283,7 +285,14 @@ public:
         active_slot_ = lane;
     }
     void rewind(unsigned position) { forward_.rewind(position); }
-    void observe_draft(RankForward::Observer observer) { draft_observer_ = std::move(observer); }
+    void observe_draft(RankForward::Observer observer) {
+        slot_draft_observer_ = {};
+        if (observer) slot_draft_observer_ = [observer = std::move(observer)](
+            unsigned slot, unsigned layer, const float* attention, const float* block, unsigned rows) {
+            if (slot == 0U) observer(layer, attention, block, rows);
+        };
+    }
+    void observe_slot_drafts(RankForward::SlotObserver observer) { slot_draft_observer_ = std::move(observer); }
     void read_embedding(std::uint32_t id, std::span<float> row) {
         w_.host().read(draft_tensors::embedding, row, std::size_t{id} * kHidden);
     }
@@ -405,8 +414,9 @@ private:
             reply.ids[row] = pair::first_argmax(std::span<const float>(id_logits_).subspan(std::size_t{row} * vocab, vocab));
         for (std::size_t i = 0; i < groups.size(); ++i) {
             if (groups[i].scores == 0U) continue;
-            const auto row = prompt ? i : plan[i].row0 + plan[i].rows - 1U;
-            const auto logits = std::span<const float>(id_logits_).subspan(row * vocab, vocab);
+            const auto score_rows = !prompt && groups[i].scores == 2U ? plan[i].rows : 1U;
+            const auto row = prompt ? i : plan[i].row0 + plan[i].rows - score_rows;
+            const auto logits = std::span<const float>(id_logits_).subspan(row * vocab, score_rows * vocab);
             reply.scores[i].assign(logits.begin(), logits.end());
         }
     }
@@ -440,11 +450,11 @@ private:
     }
     void run_layers(const pair::StepInfo& info, unsigned rows) {
         if (probe_.begin) probe_.begin(info);
-        if (active_slot_ == 0U && draft_observer_) {
+        if (slot_draft_observer_) {
             forward_.layers(rows, info.position, stream_, [&](unsigned layer, const float* attention, const float* block,
                                                              unsigned count) {
                 if (probe_.observer) probe_.observer(layer, attention, block, count);
-                draft_observer_(layer, attention, block, count);
+                slot_draft_observer_(active_slot_, layer, attention, block, count);
             });
         } else {
             forward_.layers(rows, info.position, stream_, probe_.observer);
@@ -458,7 +468,7 @@ private:
     bool separate_ffn_;
     RankForward forward_;
     Probe probe_;
-    RankForward::Observer draft_observer_;
+    RankForward::SlotObserver slot_draft_observer_;
     std::unique_ptr<Head> head_;
     hipStream_t stream_ = nullptr;
     float* head_input_ = nullptr;

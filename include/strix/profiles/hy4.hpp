@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,6 +63,29 @@ inline constexpr sp::Lever table[] = {
      .target = "calibrated IU4 attn_gate copies (strix-lowbit-calib-pack strix.q4_g64)", .off = "off",
      .source = "shared q8_rows IU4 rows over the pack beside each part (decode_iu4_pack); TURBO bar pending",
      .omit_builtin_fingerprint = true, .identity = {{{"off", "v1"}, {"attn_gate", "hy4-iu4-attn-gate-v1"}}}},
+    // FAST decode weights: lossy 6-bit copies (shared q6p::requantize_q8_0_q6p32, Q6P32 26 B per 32 weights vs Q8_0 34 B)
+    // of these Q8_0 classes, made at load, read by the shared q8_rows Q6P32 rows (decode step, drafter and verify rows,
+    // <= 8 rows; prompt windows keep Q8_0). Sets: attention gate + output (-0.91 GB per pass), all attention (-1.25 GB),
+    // + shared expert and latent (-1.49 GB). One node or layer split (tensor-parallel row shares: refused). Until the FAST
+    // gate v2 receipt and a timing row admit a cell, it runs only when named explicitly (STRIX_HY4_DECODE_Q6=CLASSES).
+    {.name = "decode_q6", .env = "STRIX_HY4_DECODE_Q6", .option = "", .value = {"", "", "", ""}, .builtin = "off",
+     .kind = sp::Kind::pack, .target = "lossy 6-bit Q6P32 copies of the attention Q8_0 projections", .off = "off",
+     .source = "shared q6p::requantize_q8_0_q6p32 at load + shared q8_rows Q6P32 rows; FAST gate v2 pending",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"off", "v1"}, {"attn_gate+attn_output", "hy4-q6-attn-go-v1"},
+                   {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b", "hy4-q6-attn-v1"},
+                   {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b+ffn_gate_shexp+"
+                    "ffn_up_shexp+ffn_down_shexp+ffn_routed_up+ffn_routed_down",
+                    "hy4-q6-attn-shexp-latent-v1"},
+                   // hy4_strata: set C without attn_q_a (8.5x the output error per tensor of its siblings, 33 MB of
+                   // the 1.49 GB) and without the indexer classes (the context-1024 gate windows never select, so
+                   // they are ungated); ":gptq" = the calibrated coder (decode_q6_set below).
+                   {"attn_gate+attn_output+attn_q_b+attn_kv_a_mqa+ffn_gate_shexp+ffn_up_shexp+ffn_down_shexp+"
+                    "ffn_routed_up+ffn_routed_down",
+                    "hy4-q6-d-v1"},
+                   {"attn_gate+attn_output+attn_q_b+attn_kv_a_mqa+ffn_gate_shexp+ffn_up_shexp+ffn_down_shexp+"
+                    "ffn_routed_up+ffn_routed_down:gptq",
+                    "hy4-q6-d-gptq-v1"}}}},
     {.name = "pf_a8_producer", .env = "STRIX_HY4_PF_A8_PRODUCER", .option = "", .value = {}, .builtin = "1",
      .kind = sp::Kind::exact, .target = "", .off = "0", .source = "produce identical A8 rows in the prefill epilogue",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
@@ -94,6 +118,27 @@ inline constexpr std::string_view decode_iu4_pack_suffix = ".decode-iu4.lowbit-p
         set.remove_prefix(plus + 1U);
     }
     return false;
+}
+
+// decode_q6 data. A set may end in ":gptq": the copies of the classes whose input has calibration moments are coded by
+// the shared calibrated requantizer (q6p::requantize_q8_0_q6p32 with GPTQ feedback) from the strix-calib-moments files
+// "<part 1>.decode-q6-calib/fit.L<layer>.moments" (full layout); a class without moments keeps the uncalibrated rule.
+// Naming map (model data): an input that a moments file lists for one consumer feeds these sibling classes too (Hy4
+// attention reads one normed hidden into attn_gate, attn_q_a and attn_kv_a_mqa, one grouped launch).
+inline constexpr std::string_view decode_q6_calib_suffix = ".decode-q6-calib";
+inline constexpr std::string_view decode_q6_shared_input[] = {"attn_gate", "attn_q_a", "attn_kv_a_mqa"};
+struct DecodeQ6Set {
+    std::string_view classes;
+    bool gptq = false;
+};
+[[nodiscard]] inline DecodeQ6Set decode_q6_set(std::string_view value) {
+    const auto colon = value.find(':');
+    if (colon == std::string_view::npos) return {value, false};
+    if (value.substr(colon + 1U) != "gptq") throw std::invalid_argument("hy4 decode_q6: unknown coder suffix in " + std::string(value));
+    return {value.substr(0, colon), true};
+}
+[[nodiscard]] inline std::string decode_q6_moments(std::string_view part, unsigned layer) {
+    return std::string(part) + std::string(decode_q6_calib_suffix) + "/fit.L" + std::to_string(layer) + ".moments";
 }
 
 // Regime of a run, known before the forward loads. An unknown device resolves every FAST cell to pending.
@@ -295,7 +340,6 @@ struct Resolved {
     Resolved& operator=(const Resolved&) = delete;
     [[nodiscard]] const sp::Entry* find(std::string_view lever) const { return resolution.find(lever); }
 };
-
 // The CLI and the server call this one function with the same Inputs and Regime (ONE RESOLVER).
 [[nodiscard]] inline std::unique_ptr<Resolved> resolve(const Regime& regime, const sp::Inputs& inputs,
                                                        std::span<const Qualified> rows = qualified,

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@
 // Product profile (every app): '--profile exact|fast|turbo' (strix/engine_profile.hpp). Both ranks must agree
 // on the tier and its explicit switches. Prefill admission waits for an eligible request and rank agreement.
 namespace strix::deepseek41 { struct PrefillOptions; }
+namespace strix::serve { struct PrefillGroupPolicy; }
 
 namespace strix::deepseek41::pair_defaults {
 // KV precision (--kv, strix/session/kv_precision.hpp): the model defines its KV numerics (FP8 sliding-window ring, FP4
@@ -103,10 +105,16 @@ struct Resolved {
     // STRIX_DS41_DECODE_XPORT as BatchForward resolves it (strix/ds41_decode_xport.hpp): "communicator" / "channel",
     // then the origin ("default" / "explicit"). One rule for CLI, serve and engine; both ranks also agree at load.
     std::string decode_xport;
+    std::string serve_prefill_group;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
 };
 
 using Getenv = std::function<const char*(const char*)>;
+
+// Explicit session requests use the native server until the cohort supports
+// the same persisted state contract.
+[[nodiscard]] bool serve_sessions_requested(std::span<const std::string> args, const char* setting);
+[[nodiscard]] strix::serve::PrefillGroupPolicy serve_prefill_group_policy(bool cohort, const Getenv& env);
 
 const char* app_name(App app);
 // The product-profile table of the pair apps (deepseek41_pair_profile_table.hpp).

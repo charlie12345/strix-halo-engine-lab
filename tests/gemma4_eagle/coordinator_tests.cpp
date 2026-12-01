@@ -1,6 +1,7 @@
 // e4b-eagle through the real engine::Coordinator (needs the staged-rows draft API). A row-invariant mock backend decodes the
 // same prompts OFF and with e4b-eagle sessions (oracle drafter for acceptance, host reference drafter for the real
 // code path), single and concurrent streams, DraftMode::on with k = 1..7; ids must equal OFF exactly.
+#include "strix/serve/cohort_decode.hpp"
 #include "common.hpp"
 
 #include <array>
@@ -70,10 +71,26 @@ void set_env(const char* name, const char* value) {
 }
 // Multi-stream: forwards every hook to an eagle::Session and declares (or not) a per-depth-cost drafter, as the MTP session
 // does (candidate) and DFlash does not (default false).
+struct RoundOffers {
+    std::size_t active = 0, peak = 0;
+};
 struct MultiCandidate final : en::DraftSession {
     std::unique_ptr<en::DraftSession> inner;
     bool candidate;
-    MultiCandidate(std::unique_ptr<en::DraftSession> s, bool c) : inner(std::move(s)), candidate(c) {}
+    RoundOffers* round = nullptr;
+    RoundProposal pending;
+    MultiCandidate(std::unique_ptr<en::DraftSession> s, bool c, RoundOffers* offers = nullptr)
+        : inner(std::move(s)), candidate(c), round(offers) {}
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override {
+        if (!round) return false;
+        pending = {propose_admitted(lane.pending, lane.position, lane.room, false), 0.1};
+        round->peak = std::max(round->peak, ++round->active);
+        return true;
+    }
+    RoundProposal finish_proposal() override {
+        --round->active;
+        return pending;
+    }
     std::array<std::uint32_t, 7> propose(std::uint32_t a, std::uint64_t p) override { return inner->propose(a, p); }
     std::array<std::uint32_t, 7> propose_window(std::uint32_t a, std::uint64_t p, std::uint32_t k) override {
         return inner->propose_window(a, p, k);
@@ -351,6 +368,37 @@ int main() {
                             int(candidate), env ? env : "unset", (unsigned long long)proposals, (unsigned long long)cycles);
             }
         set_env("STRIX_G4_DRAFT_MULTI", nullptr);
+        set_env("STRIX_G4_LANE_SPEC", "1");
+        for (const std::size_t width : {1U, 2U, 4U, 8U, 16U, 32U}) {
+            Backend target;
+            RoundOffers offers;
+            en::DraftFactory draft = [&]() -> std::unique_ptr<en::DraftSession> {
+                return std::make_unique<MultiCandidate>(
+                    std::make_unique<eg::Session>(std::make_unique<Oracle>(target.target, target.last->s, small_config())),
+                    true, &offers);
+            };
+            en::Coordinator cohort(target, draft);
+            for (std::size_t lane = 0; lane < width; ++lane) {
+                en::Request req;
+                req.prompt = prompts[lane % prompts.size()];
+                req.max_tokens = 150U;
+                req.dflash = en::DraftMode::automatic;
+                EAGLE_CHECK(cohort.submit(req) == lane, "wide MTP lane admitted (%zu/%zu)", lane, width);
+            }
+            cohort.run();
+            std::uint64_t proposed = 0;
+            for (std::size_t lane = 0; lane < width; ++lane) {
+                const auto& result = cohort.result(lane);
+                EAGLE_CHECK(result.ids == off[lane % prompts.size()], "wide MTP C%zu lane %zu != solo", width, lane);
+                EAGLE_CHECK(result.peak_streams == width, "wide MTP reports the logical width");
+                proposed += result.multistream_auto_proposals;
+            }
+            if (width > 1U) {
+                EAGLE_CHECK(proposed > 0U && offers.peak > 0U && offers.active == 0U,
+                            "wide MTP C%zu dispatched and settled batch offers", width);
+            }
+        }
+        set_env("STRIX_G4_LANE_SPEC", nullptr);
 #endif
 #if defined(STRIX_G4_DRAFT_CONFIDENCE_API) && defined(STRIX_G4_DRAFT_MULTI_API)
         // Drafter-confidence-gated C1 window through the real coordinator and mtp::Session (chunked draft/extend).

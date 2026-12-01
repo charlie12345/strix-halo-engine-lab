@@ -500,6 +500,23 @@ void retry_test() {
     std::puts("PASS B1 failed catch-up leaves both frontiers ready to retry");
 }
 
+void resident_history_test() {
+    constexpr unsigned channels = 3U, history = 4U, window = 8U;
+    std::array<float, channels * (history + window)> tape{};
+    for (unsigned i = 0U; i < tape.size(); ++i) tape[i] = static_cast<float>(i) - 8.0F;
+    tape[6] = -0.0F;
+    const auto* checkpoint = tape.data();
+    const auto* output_rows = checkpoint + history * channels;
+    for (unsigned keep = 0U; keep <= window; ++keep) {
+        const auto expected = std::span(tape).subspan(keep * channels, history * channels);
+        for (unsigned i = 0U; i < expected.size(); ++i) {
+            const auto value = se::resident_history_value(checkpoint, output_rows, expected.size(), channels, keep, i);
+            check(std::bit_cast<std::uint32_t>(value) == std::bit_cast<std::uint32_t>(expected[i]),
+                  "resident prefix history keeps scalar tape bits");
+        }
+    }
+}
+
 void resident_transaction_test() {
     const ex::ResidentDraftVerifyInput input{
         .lease = {3U, 4U, 1U}, .frontier = 15U, .anchor = 9U, .context = 23U,
@@ -565,6 +582,7 @@ int main() {
         proposal_parity();
         retry_test();
         resident_transaction_test();
+        resident_history_test();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL B1 draft verify runner: %s\n", error.what());
         return 1;

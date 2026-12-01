@@ -41,6 +41,8 @@ struct Tensor {
     // Load-time requantised copy (FAST decode, core/q6p_onfly.hpp) whose values differ from the Q8_0 original: hidden
     // from find()/registered() inside an iu4::SuspendScope (the exact MTP golden replay), like the onfly INT4 copies.
     bool lossy = false;
+    // Opt in to using this image in all decode windows of at most eight rows, including VOPD.
+    bool replace_decode_windows = false;
 };
 
 constexpr std::uint64_t q6p32_bytes(std::uint64_t rows, std::uint64_t cols) noexcept { return rows * (cols / 32U) * 26U; }
@@ -83,6 +85,8 @@ void clear() noexcept;
 const Tensor* find(const void* original_address) noexcept;
 // Whether find() would return a copy, without counting a hit (launch eligibility checks).
 bool registered(const void* original_address) noexcept;
+// Whether every tensor has an admitted lossy decode-window replacement, without counting a hit.
+bool decode_window_copies(const void* const* original_addresses, unsigned count) noexcept;
 // STRIX_Q6P=0 keeps every launcher on its original kernel (A/B on one checkpoint).
 bool kernels_enabled() noexcept;
 std::uint64_t registered_count() noexcept;
@@ -116,6 +120,29 @@ RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, 
 // per-block scale search. Returns false for invalid geometry or nonfinite weights.
 [[nodiscard]] bool quantize_bf16_q6p32(std::span<const std::uint16_t> bf16, std::size_t rows, std::size_t cols,
                                        std::span<unsigned char> out, unsigned threads = 0U);
+
+// Calibrated form of the same copy: the shared calibrated row coder (strix/weight/host_lowbit_gptq.hpp
+// encode_rows_with) on the Q6P32 grid. The source values d * q are coded in ascending column order with GPTQ error
+// feedback through factor (U with H^-1 = U^T U, from lowbit::gptq::inverse_factor of the second moments of the matrix's
+// INPUT rows, cols x cols), so the copy minimises the output error over the calibration rows instead of the weight
+// error. A 32-block's FP16 scale is chosen when its first column is reached, from the error-updated values, among
+// amax / k for k in requant_steps, by the squared error weighted by importance (the H diagonal, cols entries; null =
+// unweighted); codes round-half-away, clamped to [-32, 31]. No block is kept exact. dead (cols flags from
+// inverse_factor) columns code as zero. stats are over the source values. Same bytes for every thread count.
+// Damping for the factor (lowbit::gptq::inverse_factor damp, times the mean diagonal): 0.01 when the moments hold at least
+// 2 rows per input column, else 0.3 (rank-deficient H). Evidence (hy4_strata 12-01, CPU proxy on Hy4 attention, 2048 fit
+// rows for width 3072, 768 held-out rows): damp 0.01 left the layer-39 copies of attn_gate / attn_q_a / attn_kv_a_mqa
+// WORSE than the uncalibrated rule (+8 / +20 / +22 % output error); 0.3 gave attn_gate -45 % (L39) and -54 % (L30).
+[[nodiscard]] constexpr double calibrated_damp(std::uint64_t rows, std::uint64_t width) noexcept {
+    return rows >= 2U * width ? 0.01 : 0.3;
+}
+struct Q6P32Calibration {
+    const float* factor = nullptr;       // required: cols x cols U
+    const std::uint8_t* dead = nullptr;  // optional: cols flags
+    const float* importance = nullptr;   // optional: cols weights
+};
+RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out,
+                                   const Q6P32Calibration& calibration, unsigned threads = 0U);
 
 // TURBO+ onfly INT4 g64 copies (core/iu4_onfly.hpp) of Q8_0 dense tensors, kept beside the Q6P32 map so a tensor can
 // hold both (a Q6P32 copy still serves the sites that are not INT4-eligible). base = packed nibbles

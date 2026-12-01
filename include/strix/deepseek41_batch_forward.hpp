@@ -101,6 +101,7 @@ struct BatchStepStats {
     double engram_seconds = 0.0;    // Engram row reads
     double engram_wait_seconds = 0.0;  // the step blocked on its Engram rows (asynchronous reads not there yet)
     double exchange_seconds = 0.0;  // inside the communicator (world 2)
+    std::uint64_t exchanges = 0, exchange_bytes = 0;
     // per layer: the routed experts of this rank used by the step's rows (the union), and the most rows one of them
     // served; filled every step (copied asynchronously, read after the step)
     std::vector<std::uint32_t> union_experts, max_rows_per_expert;
@@ -169,6 +170,8 @@ public:
                                           std::span<TokenSampler* const> samplers = {});
     // Both ranks call after prefill with their local slice in vocabulary order. Only rank 0 owns the sampler.
     std::uint32_t sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler);
+    // Both ranks sample the named row of the latest step. The leader owns the sampler.
+    std::uint32_t sample_decode_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler);
     // Pipeline TAIL of several requests (strix/ds41-pipeline-v1, ds41_pipeline_wire.hpp): a step whose layers
     // [0, first_layer) ran elsewhere (a FRONT stage). boundaries[i] is the cut after layer first_layer - 1 of the step's
     // i-th segment (the runs of equal slots of `rows`, in order): its position, rows, tokens, the stream after that
@@ -254,6 +257,7 @@ public:
     struct Impl;
 
 private:
+    std::uint32_t sample_resident_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler);
     const std::vector<std::uint32_t>& run_step(std::span<const BatchRow> rows, std::uint32_t first_layer,
                                                std::span<const ds41::pipe::Boundary> boundaries, std::uint32_t front_cut,
                                                std::vector<ds41::pipe::Boundary>* front_out, std::uint32_t sampled_rows = 0,

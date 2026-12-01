@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+namespace strix { class TokenSampler; }
+
 namespace strix::hy4::hipbind {
 
 // Head of the next-token block's drafts (want_top). full: the pack's BF16 output.weight through the shared device greedy
@@ -43,7 +45,9 @@ struct ForwardOptions {
     bool prefill_expert_a8 = false;           // Explicit FAST/TURBO routed gate/up on the shared IU8 tile
     bool head_q8 = false;                      // FAST weights.head.q8_0@1: Q8_0 copy of the BF16 head for the decode head
     std::string decode_iu4;                    // TURBO decode_iu4 classes ("" off): calibrated IU4 copies from the packs beside the parts
-    std::uint32_t verify_rows = 0;             // rows of a verify pass (forward_rows, 1..8); rings sized for them; 0 = none
+    std::string decode_q6;                     // FAST decode_q6 classes ("" off): lossy 6-bit Q6P32 copies made at load (q6p requantizer)
+    std::uint32_t verify_rows = 0;             // rows of a verify pass; rings sized for them; 0 = none
+    bool wide_cohort = false;                 // larger shared verify arena, used by whole-model serving only
     bool nextn = false;                        // also load the pack's next-token (MTP) block: nextn_rows() (whole-model rank)
     NextnHead nextn_head = NextnHead::q4;      // the drafts' head (want_top of nextn_rows)
     // DFly2 block drafter shard (safetensors, model.dfly_layers.*; whole-model rank, verify_rows >= 2): dfly_block()
@@ -163,6 +167,8 @@ public:
     void forward_rows(std::span<const std::uint32_t> tokens, bool logits);
     [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept;
     [[nodiscard]] const std::vector<float>& rows_logits() const noexcept;
+    bool sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
+                            std::span<std::uint32_t> ids);
     void commit_rows(std::uint32_t k);
     void set_rows_expert_union(bool on) noexcept;  // routed experts of a window read once (bitwise); A/B aid of the bench
     // Device [R][hidden] rows of output_norm(hidden) (the head's input) of the last forward_rows pass; valid until the next
@@ -255,6 +261,20 @@ public:
     static constexpr std::uint32_t kAllRows = ~0U;
     NextnOut nextn_rows(const std::uint32_t* tokens, const float* hidden, std::uint32_t rows, std::uint32_t pos0, bool want_top,
                         std::uint32_t outputs = kAllRows);
+    // Shared MtpRoundEngine hook: rows can refer to distinct slot histories.
+    struct MtpSlotRow {
+        std::uint32_t slot = 0, pos = 0, host_id = 0;
+        const std::uint32_t* dev_id = nullptr;
+        const float* hidden = nullptr;
+        float* hidden_out = nullptr;
+        std::uint32_t* top_out = nullptr;
+    };
+    static constexpr std::uint32_t kMtpPassRows = 16U;  // shared compact draft head result slots
+    static constexpr std::uint32_t kMtpRoundFeed = 32U * 8U;
+    [[nodiscard]] bool supports_mtp_round() const;
+    void mtp_slot_rows(std::span<const MtpSlotRow> rows, bool post);
+    std::uint32_t* mtp_round_feed();
+    void mtp_round_read(std::uint32_t count, std::uint32_t* host);
     // Logits of the last nextn_rows row (host copy; want_top must have been set): the device-vs-oracle check. Always the
     // full BF16 head's logits (recomputed from the row when the drafts use a q8 / q4 head).
     [[nodiscard]] const std::vector<float>& nextn_logits();

@@ -155,10 +155,14 @@ void check_factory(const std::string& root) {
     auto start = select;
     start.push_back("--");
     start.insert(start.end(), family.begin(), family.end());
-    auto unsupported = start;
-    unsupported.insert(unsupported.end(), {"--http-batch", "0", "--http-sampling", "sample"});
-    const auto refused = invoke(unsupported, factories);
-    CHECK(refused.code == 2 && refused.error.find("sample runs on the batched route") != std::string::npos);
+    // The serial route samples too (shared HIP sampling controls): --http-batch 0 --http-sampling sample now
+    // resolves at inspection instead of being refused before launch.
+    auto serial_sampling = select;
+    serial_sampling.insert(serial_sampling.end(), {"--family-inspect", "--"});
+    serial_sampling.insert(serial_sampling.end(), family.begin(), family.end());
+    serial_sampling.insert(serial_sampling.end(), {"--http-batch", "0", "--http-sampling", "sample"});
+    const auto serial = invoke(serial_sampling, factories);
+    CHECK(serial.code == 0 && serial.out.find("pending startup") != std::string::npos);
     CHECK(launched == 0);
 
     sv::ServeShell shell;

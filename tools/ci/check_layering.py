@@ -23,6 +23,7 @@ to-do list of private families to bind and delete. Lower it with --write (review
   check_layering.py            check against the allow-list (exit 1 on a violation)
   check_layering.py --write    rewrite the allow-list from the tree
   check_layering.py --report   print the per-rule totals and the per-model share
+  check_layering.py --families list each family's exception paths
 Standard library only.
 """
 import argparse
@@ -195,9 +196,11 @@ def scan(files, read):
     return counts
 
 
-def read_allowlist(path):
+def read_allowlist(path, lines=None):
     allowed = {}
-    for no, line in enumerate(pathlib.Path(path).read_text(encoding="utf-8").splitlines(), 1):
+    if lines is None:
+        lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    for no, line in enumerate(lines, 1):
         line = line.split("#", 1)[0].strip()
         if not line:
             continue
@@ -225,6 +228,27 @@ def compare(counts, allowed):
     return msgs
 
 
+def growth(counts, allowed):
+    proposed = allowed | {key: count for key, count in counts.items() if count > allowed.get(key, 0)}
+    return compare(proposed, allowed)
+
+
+def base_allowlist(revision, path):
+    subprocess.run(["git", "rev-parse", "--verify", revision], check=True, capture_output=True)
+    raw = subprocess.run(["git", "show", f"{revision}:{path}"], check=True, capture_output=True).stdout
+    return read_allowlist(path, raw.decode("utf-8").splitlines())
+
+
+def report_families(counts):
+    families = {}
+    for (rule, path), count in sorted(counts.items()):
+        families.setdefault(model_of(path) or "shared", []).append((rule, path, count))
+    for family, rows in sorted(families.items()):
+        totals = ", ".join(f"{rule} {sum(n for r, _, n in rows if r == rule)}" for rule in RULES)
+        yield f"{family}: {totals}"
+        yield from (f"  {rule} {path} {count}" for rule, path, count in rows)
+
+
 def format_allowlist(counts):
     head = ["# Ratchet of tools/ci/check_layering.py: `rule path count`. Counts may only go down; this list is the",
             "# to-do list of private families, cross-model includes, raw getenv and unbounded spin waits.",
@@ -249,12 +273,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--write", action="store_true", help="rewrite the allow-list from the tree")
     ap.add_argument("--report", action="store_true", help="print per-rule totals and the per-model share")
+    ap.add_argument("--families", action="store_true", help="list exception paths grouped by owning family")
+    ap.add_argument("--base", help="revision against which the allow-list may only shrink")
     ap.add_argument("--allowlist", default=ALLOWLIST)
     a = ap.parse_args(argv)
     counts = scan(git_files(), read_file)
-    if a.write:
-        pathlib.Path(a.allowlist).write_text(format_allowlist(counts), encoding="utf-8", newline="\n")
-        print(f"wrote {a.allowlist}: {len(counts)} entries")
+    if a.families:
+        print("\n".join(report_families(counts)))
         return 0
     if a.report:
         for rule in RULES:
@@ -268,10 +293,21 @@ def main(argv=None):
         return 0
     try:
         allowed = read_allowlist(a.allowlist)
-    except (OSError, ValueError) as e:
+        previous = base_allowlist(a.base, a.allowlist) if a.base else allowed
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
         print(f"check_layering: {e}")
         return 2
+    if a.write:
+        blocked = growth(counts, allowed) + (growth(allowed, previous) if a.base else [])
+        if blocked:
+            print("\n".join(blocked))
+            return 1
+        pathlib.Path(a.allowlist).write_text(format_allowlist(counts), encoding="utf-8", newline="\n")
+        print(f"wrote {a.allowlist}: {len(counts)} entries")
+        return 0
     msgs = compare(counts, allowed)
+    if a.base:
+        msgs.extend(growth(allowed, previous))
     for m in msgs:
         print(m)
     print(f"check_layering: {len(counts)} counted entries, {len(msgs)} differences from {a.allowlist}")

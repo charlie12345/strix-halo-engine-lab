@@ -205,6 +205,8 @@ inline bool fits_rows(const TileRows& tile, unsigned inputs, unsigned outputs, u
                w.outer_scale == static_cast<float>(static_cast<int>(w.outer_scale));
     } else if constexpr (Format == packed::MatrixFormat::nvfp4) {
         return std::isfinite(w.outer_scale) && w.outer_scale >= 0.0F;
+    } else if constexpr (Format == packed::MatrixFormat::affine4) {
+        return inputs % packed::kAffine4BlockColumns == 0U;
     } else {
         return true;
     }

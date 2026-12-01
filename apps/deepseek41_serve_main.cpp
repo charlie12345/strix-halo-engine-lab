@@ -110,6 +110,7 @@
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_state_frames.hpp"
 #include "strix/handoff.hpp"
+#include "strix/deepseek41_serve_control.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/deepseek41_batch_dspark.hpp"
 
@@ -119,9 +120,11 @@
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "strix/ds41_dspark_files.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/hip_ds41_dspark.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/batch_sampling.hpp"
@@ -258,8 +261,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     bool deploy_check = false;
     // --serve-route native|cohort (both ranks): cohort = the shared multi-request decoder (CohortSession over
     // CohortDecoder, ReplicatedCohort on the pair, the shared KV home when --prefix-cache-mb is set) instead of the
-    // native lead / follow scheduler. Text requests, greedy.
+    // native lead / follow scheduler. Text requests.
     bool cohort = false;
+    bool cohort_lane_spec = false;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
 };
@@ -356,51 +360,9 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
 }
 
 // ---- the control channel: one fixed-size block per round, rank 0 -> rank 1 (rank 1 answers with its own) ----
-enum class Command : std::uint32_t { step = 2, heartbeat = 3, shutdown = 4, prefill = 5, import_state = 6, prefill_unit = 7, quiesce = 8,
-    session = 9,
-    prefill_group = 10  // several short prompts as ONE group pass (STRIX_SERVE_PREFILL_GROUP): see device_prefill_group
-};
-struct Control {
-    std::uint32_t magic = 0x32425344U;  // "DSB2"
-    std::uint32_t command = 0;
-    std::uint64_t round = 0;
-    std::uint32_t rows = 0, resets = 0;  // resets: bit s = reset slot s before the step
-    BatchRow row[BatchForward::max_rows]{};
-    // The previous protocol used this space for the startup hello; preserve the operation offsets.
-    std::uint64_t ack_round = strix::pair::kNoRound;
-    std::uint32_t rank = 0;
-    std::uint32_t reserved_hello[9]{};
-    // KV pool: rank 0's reserve/release operations since the last step, in order (op = kind << 30 | slot << 24 |
-    // positions; kind 1 release, 2 reserve), replayed by rank 1 before the step
-    std::uint32_t reserved_pool = 0, ops = 0;
-    std::uint32_t op[63]{};  // 63: the block keeps 512 bytes with the scheduler fields
-    // prefill: slot, prompt tokens (they follow in exchanges of kTokensPerMessage), the cache's resume boundary, shared
-    // boundary and key as rank 0 found them, flags (bit 0: insert the boundaries)
-    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: pflags is the sampled row mask
-    std::uint32_t commits = 0;  // DSpark windows: the count of commit[] below
-    std::uint32_t pbudget = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit budget
-    std::uint64_t pkey = 0;
-    std::uint32_t reserved_prefill[3]{};
-    std::uint32_t pend = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit end row; step: prompt-lookup window slots
-    std::uint64_t prefix_bytes = 0;  // prefill_group: sampled members by index
-    // Session snapshots (step/prefill/heartbeat: snaps = slots whose state at a
-    // block boundary rank 0 inserted after the last step, inserted by rank 1 before anything else)
-    std::uint64_t reserved_disk = 0;
-    std::uint32_t reserved_prefix_flags = 0, snaps = 0;
-    std::uint64_t reserved_prefix_ns = 0;
-    // import_state: the slot in pslot, the state's byte count in prefix_bytes, its digest in pkey (the bytes follow in
-    // messages of kImportChunk bytes; the pool operations come first). Rank 1's reply of the next round carries the
-    // digest it imported in pkey.
-    // DSpark windows: the commits of rank 0's last step that dropped rows (slot << 16 | kept), applied by rank 1 before
-    // anything else of this round (their count, commits, sits above)
-    std::uint32_t commit[BatchForward::max_rows]{};
-    // STRIX_DS41_SERVE_SCHED=interleave (pend, pbudget above): a prefill command with pflags bit 2 starts a PrefillTask;
-    // prefill_unit runs its next unit up to row pend with budget pbudget (pflags bit 3: abort the task instead; bit 4:
-    // completion in the boundary acknowledgement, with rows in presume and unit position in pbudget).
-    // Extension only exchanged for steps with >8 rows; the original 512-byte block
-    // and all of its field offsets are retained for smaller steps.
-    BatchRow extra_rows[BatchForward::extended_max_rows - BatchForward::max_rows]{};
-};
+namespace ds_control = strix::deepseek41::serve_control;
+using ds_control::Command;
+using ds_control::Control;
 constexpr std::uint32_t kPrefillTask = 4U, kPrefillAbort = 8U, kPrefillDone = 16U;
 // prefill command: the prompt holds virtual ids (an embed frame follows) or needs to sample its first output.
 constexpr std::uint32_t kPrefillEmbeds = 32U, kPrefillSample = 64U;
@@ -415,35 +377,23 @@ constexpr std::uint32_t kTokensPerMessage = 16384U;  // 64 KiB per exchange_host
 constexpr std::uint32_t kPoolRelease = 1U, kPoolReserve = 2U;
 constexpr std::uint32_t kImportPairCommit = 1U;  // import_state only: plen = frontier, presume = KV reservation
 constexpr std::size_t kImportChunk = std::size_t{64} << 10U;  // BatchForward::exchange_host's message limit
-static_assert(offsetof(Control, extra_rows) <= 512U);
 
 // Lockstep round of this rank's Control channel. Each rank runs its whole Control conversation on one thread (lead() /
 // follow(); the --emulate peer is a second thread in the same process), so the counter is per thread.
 thread_local strix::pair::Lockstep control_lock(0);
 
-void stamp_control(Control& c) {
-    const auto head = control_lock.header();
-    c.round = head.round;
-    c.ack_round = head.ack_round;
-    c.rank = head.rank;
+ds_control::Frame::Block exchange_control_frame(BatchForward& fwd, const Control& out) {
+    return ds_control::exchange_frame(out, control_lock,
+                                      [&](auto sent, auto received) { fwd.exchange_host(sent, received); });
 }
 
-Control exchange(BatchForward& fwd, Control out) {
-    stamp_control(out);
-    std::array<std::byte, 512> o{}, i{};
-    std::memcpy(o.data(), &out, offsetof(Control, extra_rows));
-    fwd.exchange_host(o, i);
-    Control in;
-    std::copy_n(i.begin(), offsetof(Control, extra_rows), std::as_writable_bytes(std::span(&in, 1)).begin());
-    if (in.magic != out.magic) throw std::runtime_error("control channel: bad magic from the peer");
-    const strix::pair::LockstepHeader peer{in.round, in.ack_round, in.rank};
-    control_lock.check(peer);
-    if (std::max(out.rows, in.rows) > BatchForward::max_rows) {
-        if (std::max(out.rows, in.rows) > fwd.row_limit()) throw std::runtime_error("control channel: step row limit differs");
-        fwd.exchange_host(std::as_bytes(std::span(out.extra_rows)), std::as_writable_bytes(std::span(in.extra_rows)));
-    }
-    control_lock.accept(peer);
-    return in;
+Control accept_control_frame(BatchForward& fwd, const Control& out, const ds_control::Frame::Block& received) {
+    return ds_control::accept_frame(out, received, fwd.row_limit(), control_lock,
+                                    [&](auto sent, auto in) { fwd.exchange_host(sent, in); });
+}
+
+Control exchange(BatchForward& fwd, const Control& out) {
+    return accept_control_frame(fwd, out, exchange_control_frame(fwd, out));
 }
 
 // Both workers are drained here; agree before finish() or the next unit can enter collectives.
@@ -517,7 +467,8 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
     const std::uint64_t flags = (a.tp ? 1U : 0U) | (dspark_coop_on() ? 2U : 0U) | (a.device_prefill ? 4U : 0U) |
         (a.engram_direct ? 8U : 0U) | (direct ? 16U : 0U) | (a.prefix_before_tail ? 32U : 0U) |
         (a.prefix_session ? 64U : 0U) | (a.prefix_inrun ? 128U : 0U) | (a.prefix_dir.empty() ? 0U : 256U) |
-        (!a.hetero_listen.empty() ? 512U : 0U);
+        (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort ? 1024U : 0U) |
+        (a.cohort && a.no_spec ? 2048U : 0U) | (a.cohort_lane_spec ? 4096U : 0U);
     c.contract = {fnv(a.deployment_plan ? a.group_id + "/" + a.deployment_plan->hash() : a.group_id), a.epoch,
                   (std::uint64_t{a.layers} << 32U) | a.pool, flags, a.prefix_cache_mb, a.prefix_disk_mb,
                   (std::uint64_t{a.prefix_block} << 32U) | (a.prefix_inrun ? a.prefix_inrun_reach : 0U),
@@ -625,19 +576,10 @@ std::uint64_t fnv_state_bytes(const strix::deepseek41::AttentionState& state) {
     return h;
 }
 
-// Resolve once before Effective's inspection exit. These serving-only controls are
-// not changed by the production profile; all reads use the governed registry.
+// The runtime reads the same group policy as effective-config inspection.
 const serve::PrefillGroupPolicy& prefill_group_policy() {
-    static const auto policy = [] {
-        const auto env = [](const char* k) -> std::string {
-            const char* v = strix::envcfg::text(k);
-            return v ? std::string(v) : std::string();
-        };
-        const auto limit = env("STRIX_DS41_SERVE_SCHED_MIN_ROWS");
-        const auto short_rows = limit.empty() ? strix::deepseek41::sched::Options{}.min_rows :
-            static_cast<std::uint32_t>(std::stoul(limit));
-        return serve::PrefillGroupPolicy::from_env(env, serve::PrefillGroupPolicy::Mode::automatic, short_rows);
-    }();
+    static const auto policy = strix::deepseek41::pair_defaults::serve_prefill_group_policy(
+        false, [](const char* key) { return strix::envcfg::text(key); });
     return policy;
 }
 
@@ -646,7 +588,8 @@ const serve::PrefillGroupPolicy& prefill_group_policy() {
 // whole-prefill threshold above (sched min_rows): the meas15 C8 burst of eight ~347-row prompts shares passes two by
 // two instead of eight solo passes. The native lead groups only below its min_rows and keeps the short storage.
 const serve::PrefillGroupPolicy& route_group_policy(const Args& a) {
-    static const auto sized = prefill_group_policy().sized_to_pass(strix::deepseek41::PrefillOptions{}.chunk_rows);
+    static const auto sized = strix::deepseek41::pair_defaults::serve_prefill_group_policy(
+        true, [](const char* key) { return strix::envcfg::text(key); });
     return a.cohort ? sized : prefill_group_policy();
 }
 
@@ -695,9 +638,11 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     // The options the object will run with come from the device prefill's own resolver (FAST shared / MoE FP16 /
     // Engram and FP16 dense included), not a partial copy of it.
     const auto resolved = strix::deepseek41::DevicePrefill::resolved_options(o);
-    if (const auto& gp = route_group_policy(a);
-        gp.storage_rows(a.context) >= kMinRows && strix::deepseek41::DevicePrefill::group_options_supported(resolved)) {
-        o.group_members = gp.max_members;
+    const auto& gp = route_group_policy(a);
+    const auto members = std::min(gp.max_members, a.slots);
+    if (members >= 2U && gp.storage_rows(a.context) >= kMinRows &&
+        strix::deepseek41::DevicePrefill::group_options_supported(resolved)) {
+        o.group_members = members;
         o.group_rows = gp.storage_rows(a.context);
     }
     return o;
@@ -1159,7 +1104,7 @@ public:
             return vocab_;
         }
         // after the last unit: the state into the slot
-        PrefillOutcome finish() {
+        PrefillOutcome finish(std::vector<float>* scores = nullptr) {
             if (!done()) throw std::runtime_error("prefill task: finish before the last unit");
             const auto t2 = Clock::now();
             double final_insert = 0.0;
@@ -1179,6 +1124,7 @@ public:
             if (prefill_log_enabled()) out_.state_fnv = fnv_state_bytes(state_);
             sp_.fwd_.import_state(slot_, state_);
             if (sample_) out_.next_token = sp_.fwd_.sample_prefill_token(r_.logits, total(), sampler_);
+            if (scores) *scores = std::move(r_.logits);
             out_.handoff_seconds = std::chrono::duration<double>(Clock::now() - t2).count() - final_insert;
             out_.seconds = std::chrono::duration<double>(Clock::now() - t0_).count();
             return out_;
@@ -1222,18 +1168,23 @@ public:
     // --serve-route cohort: the prompt rows `tokens` after the state `slot` holds (positions [0, history.size()), a
     // multiple of the window rows): the slot's state continues in the device prefill (import + extend, every row and the
     // final state those of one run of the whole prompt) and goes back into the slot. Returns the greedy id of the last row.
-    std::uint32_t continue_slot(std::uint32_t slot, const std::vector<std::uint32_t>& history, std::span<const std::uint32_t> tokens) {
+    PrefillOutcome continue_slot(std::uint32_t slot, const std::vector<std::uint32_t>& history,
+                                 std::span<const std::uint32_t> tokens, std::vector<float>& scores) {
         auto st = fwd_.export_state(slot);
         if (st.position != history.size()) throw std::logic_error("cohort prefill: slot history out of step");
         st.tokens = history;
         prefill_->import_state(st);
-        const auto r = prefill_->extend(tokens);
+        auto r = prefill_->extend(tokens);
         auto out = prefill_->export_state();
         out.tokens = history;
         out.tokens.insert(out.tokens.end(), tokens.begin(), tokens.end());
         out.next_token = r.next_token;
         fwd_.import_state(slot, out);
-        return r.next_token;
+        PrefillOutcome result;
+        result.next_token = r.next_token;
+        result.seed = prefill_->draft_seed();
+        scores = std::move(r.logits);
+        return result;
     }
     // One dummy prompt through the device prefill on both ranks (first launches, scratch first touch). Nothing enters
     // the prefix cache or a slot; the next run is a fresh sequence.
@@ -1244,10 +1195,10 @@ public:
     }
     PrefillOutcome run(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, bool insert,
                        std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
-                       bool sample = false, strix::TokenSampler* sampler = nullptr) {
+                       bool sample = false, strix::TokenSampler* sampler = nullptr, std::vector<float>* scores = nullptr) {
         auto t = begin(slot, prompt, hit, insert, stable, std::move(embeds), sample, sampler);
         while (!t->done()) (void)t->step(strix::deepseek41::sched::next_unit_end(t->rows(), t->default_ends(), 0U, kMinRows), 0U);
-        return t->finish();
+        return t->finish(scores);
     }
     struct GroupMember {
         std::uint32_t slot = 0;
@@ -1263,13 +1214,15 @@ public:
     // (a member's TTFT really includes the whole pass); handoff_seconds is the member's own export/insert/import.
     // The shared counters (state.prefill_seconds) therefore count the pass once per member: the log says
     // "group k/n" so readers can divide. insert[i] is the caller's per-member capture decision (as in the solo path).
-    std::vector<PrefillOutcome> run_group(const std::vector<GroupMember>& members, const std::vector<bool>& insert) {
-        if (members.size() < 2U || insert.size() != members.size()) throw std::invalid_argument("run_group: members and insert flags");
+    std::vector<PrefillOutcome> run_group(const std::vector<GroupMember>& members, const std::vector<bool>& insert,
+                                          std::span<std::vector<float>> scores = {}) {
+        if (members.size() < 2U || insert.size() != members.size() || (!scores.empty() && scores.size() != members.size()))
+            throw std::invalid_argument("run_group: inconsistent member inputs");
         const auto t0 = Clock::now();
         std::vector<strix::deepseek41::PrefillSegment> segments;
         segments.reserve(members.size());
         for (const auto& m : members) segments.push_back({std::span<const std::uint32_t>(*m.prompt)});
-        const auto results = prefill_->run_group(segments);
+        auto results = prefill_->run_group(segments);
         if (results.size() != members.size()) throw std::runtime_error("run_group: result count differs from the members");
         const double pass = std::chrono::duration<double>(Clock::now() - t0).count();
         std::vector<PrefillOutcome> outs(members.size());
@@ -1297,6 +1250,7 @@ public:
             if (prefill_log_enabled()) o.state_fnv = fnv_state_bytes(state);
             fwd_.import_state(members[i].slot, state);
             if (members[i].sample) o.next_token = fwd_.sample_prefill_token(results[i].logits, prompt.size(), members[i].sampler);
+            if (!scores.empty()) scores[i] = std::move(results[i].logits);
             o.handoff_seconds = std::chrono::duration<double>(Clock::now() - t2).count() - ins;
             o.group_k = static_cast<std::uint32_t>(i + 1U);
             o.group_n = static_cast<std::uint32_t>(members.size());
@@ -1533,6 +1487,7 @@ struct StepTokenDigest {
 struct StepProfile {
     struct Bin {
         std::uint64_t steps = 0, unions = 0, layers = 0, expert_bytes = 0;
+        std::uint64_t exchanges = 0, exchange_bytes = 0;
         double seconds = 0.0, exchange = 0.0, engram_read = 0.0, engram_wait = 0.0;
     };
     std::array<Bin, BatchForward::extended_max_rows + 1U> bins{};
@@ -1542,6 +1497,8 @@ struct StepProfile {
         ++b.steps;
         b.seconds += s.seconds;
         b.exchange += s.exchange_seconds;
+        b.exchanges += s.exchanges;
+        b.exchange_bytes += s.exchange_bytes;
         b.engram_read += s.engram_seconds;
         b.engram_wait += s.engram_wait_seconds;
         for (const auto u : s.union_experts) b.unions += u;
@@ -1551,14 +1508,16 @@ struct StepProfile {
     void print(std::uint32_t rank) const {
         for (std::size_t r = 1; r < bins.size(); ++r) {
             const auto& b = bins[r];
-            if (b.steps < 16U) continue;
+            if (b.steps == 0U) continue;
             const double n = static_cast<double>(b.steps);
             std::fprintf(stderr,
                          "rank %u: step profile rows %zu steps %llu step_ms %.2f exchange_ms %.2f engram_read_ms %.2f engram_wait_ms %.2f "
-                         "experts_per_layer %.2f expert_mb_per_step %.1f expert_mb_per_row %.1f\n",
+                         "experts_per_layer %.2f expert_mb_per_step %.1f expert_mb_per_row %.1f exchanges_per_step %.1f "
+                         "exchange_kib_per_step %.1f\n",
                          rank, r, static_cast<unsigned long long>(b.steps), 1e3 * b.seconds / n, 1e3 * b.exchange / n, 1e3 * b.engram_read / n,
                          1e3 * b.engram_wait / n, b.layers ? static_cast<double>(b.unions) / static_cast<double>(b.layers) : 0.0,
-                         static_cast<double>(b.expert_bytes) / n / 1e6, static_cast<double>(b.expert_bytes) / n / 1e6 / static_cast<double>(r));
+                         static_cast<double>(b.expert_bytes) / n / 1e6, static_cast<double>(b.expert_bytes) / n / 1e6 / static_cast<double>(r),
+                         static_cast<double>(b.exchanges) / n, static_cast<double>(b.exchange_bytes) / n / 1024.0);
         }
     }
 };
@@ -1738,10 +1697,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         }
     };
     for (;;) {
-        stamp_control(reply);
-        std::array<std::byte, 512> out{}, in{};
-        std::memcpy(out.data(), &reply, offsetof(Control, extra_rows));
-        fwd.exchange_host(out, in);
+        const auto in = exchange_control_frame(fwd, reply);
         reply.pkey = 0;  // the import digest echo goes out once
         dog.progress();
         std::uint32_t magic = 0;
@@ -1751,17 +1707,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                                       last_tokens, spec_step, &round_commits);
             continue;
         }
-        Control c;
-        std::copy_n(in.begin(), offsetof(Control, extra_rows), std::as_writable_bytes(std::span(&c, 1)).begin());
-        if (c.magic != reply.magic) throw std::runtime_error("control channel: bad magic from the peer");
-        const strix::pair::LockstepHeader peer_head{c.round, c.ack_round, c.rank};
-        control_lock.check(peer_head);  // draft packets above neither check nor advance the round
-        if (std::max(reply.rows, c.rows) > BatchForward::max_rows) {  // as exchange(): the rows past 8 follow
-            if (std::max(reply.rows, c.rows) > fwd.row_limit()) throw std::runtime_error("control channel: step row limit differs");
-            fwd.exchange_host(std::as_bytes(std::span(reply.extra_rows)), std::as_writable_bytes(std::span(c.extra_rows)));
-        }
-        control_lock.accept(peer_head);
-        if (c.commits > std::size(c.commit)) throw std::runtime_error("control channel: too many commits");
+        const auto c = accept_control_frame(fwd, reply, in);
         std::array<std::uint32_t, 64> kept{};
         kept.fill(0xFFFFFFFFU);
         for (std::uint32_t i = 0; i < c.commits; ++i) {
@@ -4288,23 +4234,118 @@ std::uint32_t auto_prefill_rows(Args& a, BatchForward& fwd, strix::dist::Communi
 
 #include "deepseek41_deploy.inc"
 
+// Device-side DSpark binding. The shared cohort buys and verifies the rows;
+// this object only maintains the drafter's own context from target taps.
+namespace cohort_dspark = strix::ds41::dspark;
+
+struct CohortDspark {
+    CohortDspark(BatchForward& fwd, const Args& a, const cohort_dspark::Weights& weights)
+        : device(weights), taps(device, a.slots, tap_width(fwd), fwd.stream()), vocabulary(a.dspark_vocab),
+          vocab_at(a.slots) {
+        device.set_sequences(a.slots);
+    }
+
+    static std::size_t tap_width(const BatchForward& fwd) {
+        const auto& c = fwd.model().config;
+        return std::size_t{c.hc_mult} * c.hidden_size;
+    }
+    void seed(std::uint32_t slot, std::span<const std::uint32_t> history,
+              const strix::deepseek41::DevicePrefill::DraftSeed& rows, void* stream) {
+        device.select(slot);
+        device.reset();
+        device.set_vocabulary(cohort_dspark::choose_vocabulary(vocabulary, history).vocabulary);
+        vocab_at.at(slot) = 0U;
+        taps.reset(slot);
+        const auto keep = std::min(rows.rows, cohort_dspark::DeviceTapStaging::capacity);
+        if (keep != 0U && std::uint64_t{rows.first} + rows.rows != history.size())
+            throw std::logic_error("cohort DSpark: prefill tap positions do not reach the slot frontier");
+        device.skip_to(history.size() - keep);
+        taps.stage(slot, rows.streams, rows.rows - keep, keep, stream);
+        taps.flush(slot);
+    }
+    cohort_dspark::Draft draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor,
+                              std::uint32_t depth) {
+        taps.flush(slot);
+        device.select(slot);
+        if (device.next() != history.size()) throw std::logic_error("cohort DSpark: tap rows do not reach the slot frontier");
+        auto& at = vocab_at.at(slot);
+        (void)device.add_vocabulary(history.subspan(at));
+        (void)device.add_vocabulary(std::span(&anchor, 1));
+        at = history.size();
+        return device.draft(anchor, false, nullptr, depth);
+    }
+
+    cohort_dspark::DeviceDrafter device;
+    cohort_dspark::DeviceTapStaging taps;
+    const std::string vocabulary;
+    std::vector<std::size_t> vocab_at;
+};
+
 // --serve-route cohort: the shared serving path. The engine operations of the DeepSeek cohort decoder
 // (src/deepseek41/serve/ds41_cohort.hpp) over this rank's batch forward and device prefill; every call is collective on
 // the pair (rank 0's ReplicatedCohort sends each call before making it, rank 1's follow_cohort makes the same call).
 struct CohortEngineOps {
+    CohortEngineOps(BatchForward& forward, SlotPrefill& prefill, Watchdog& watchdog, const Args& a,
+                    CohortDspark* local_drafter, std::uint32_t rank_id, std::uint32_t ranks)
+        : fwd(forward), device(prefill), dog(watchdog), context(a.context), hist(a.slots),
+          drafter(local_drafter), rank(rank_id), draft_ranks(ranks) {
+        step_rows.reserve(fwd.row_limit());
+        sample_rows.reserve(a.slots);
+        prefill_logits.reserve(a.slots);
+    }
+
     BatchForward& fwd;
     SlotPrefill& device;
     Watchdog& dog;
     std::uint32_t context = 0;
     std::vector<std::vector<std::uint32_t>> hist;  // the ids each slot's state holds, positions [0, position)
     std::vector<BatchRow> step_rows;
-    std::vector<std::uint32_t> ids;
     StepProfile profile{};  // the native route's per-row-count step profile (printed at stop)
     // host time between consecutive steps while busy (gaps under 1 s): the shared scheduler's cost per step
     double between_s = 0.0;
     std::uint64_t between_n = 0;
     std::chrono::steady_clock::time_point last_end{};
-    std::vector<std::vector<std::uint32_t>> group_prompts;  // the members of the last grouped prompt pass
+    std::vector<std::uint32_t> sample_rows;  // first target row of each segment in the last step
+    std::vector<std::vector<float>> prefill_logits;  // local vocabulary slices in prompt member order
+    CohortDspark* drafter = nullptr;  // this rank's slots only
+    std::uint32_t rank = 0;
+    std::uint32_t draft_ranks = 0;
+    std::uint64_t draft_calls = 0, draft_exchanges = 0;
+    double draft_seconds = 0.0, draft_exchange_seconds = 0.0;
+
+    [[nodiscard]] bool owns_draft(std::uint32_t slot) const {
+        return drafter && strix::spec::pair_round::slot_drafter_rank(slot, draft_ranks) == rank;
+    }
+    void seed(std::uint32_t slot, const strix::deepseek41::DevicePrefill::DraftSeed& seed_rows) {
+        if (owns_draft(slot)) drafter->seed(slot, hist.at(slot), seed_rows, fwd.stream());
+    }
+    void keep_rows(std::uint32_t slot, std::uint32_t first, std::uint32_t count, std::uint32_t) {
+        if (owns_draft(slot)) drafter->taps.stage(slot, fwd.captured_streams(), first, count, fwd.stream());
+    }
+    cohort_dspark::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position,
+                               std::uint32_t depth) {
+        if (!owns_draft(slot) || hist.at(slot).size() != position)
+            throw std::logic_error("cohort DSpark: draft without local committed target rows");
+        const auto start = Clock::now();
+        auto out = drafter->draft(slot, hist[slot], anchor, depth);
+        draft_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+        ++draft_calls;
+        return out;
+    }
+    void exchange_drafts(std::span<const std::byte> out, std::span<std::byte> in) {
+        const auto start = Clock::now();
+        fwd.exchange_host(out, in);
+        draft_exchange_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+        ++draft_exchanges;
+    }
+    std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        auto* lead_sampler = rank == 0U ? &sampler : nullptr;
+        if (!prefill_logits.empty()) return fwd.sample_prefill_token(prefill_logits.at(row), position, lead_sampler);
+        return sample_window_row(sample_rows.at(row), sampler, position);
+    }
+    std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        return fwd.sample_decode_token(row, position, rank == 0U ? &sampler : nullptr);
+    }
 
     void reserve(std::uint32_t slot) {
         if (!fwd.reserve(slot, context)) throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
@@ -4316,7 +4357,11 @@ struct CohortEngineOps {
     }
     std::span<const std::uint32_t> step(std::span<const strix::deepseek41::serve::CohortRow> r) {
         step_rows.clear();
+        sample_rows.clear();
+        prefill_logits.clear();
         for (const auto& row : r) {
+            if (step_rows.empty() || step_rows.back().slot != row.slot)
+                sample_rows.push_back(static_cast<std::uint32_t>(step_rows.size()));
             step_rows.push_back(BatchRow{row.slot, row.token});
             hist.at(row.slot).push_back(row.token);
         }
@@ -4329,8 +4374,7 @@ struct CohortEngineOps {
         last_end = std::chrono::steady_clock::now();
         profile.add(fwd.last_stats());
         dog.progress();
-        ids.assign(t.begin(), t.end());
-        return ids;
+        return t;
     }
     void commit(std::uint32_t slot, std::uint32_t kept) {
         fwd.commit(slot, kept);
@@ -4342,17 +4386,18 @@ struct CohortEngineOps {
     // Grouped whole prompts into fresh reserved slots: ONE DevicePrefill::run_group pass (the private lead's group).
     void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
                        std::span<std::uint32_t> firsts) {
-        group_prompts.assign(prompts.size(), {});
         std::vector<SlotPrefill::GroupMember> members(slots.size());
         for (std::size_t i = 0; i < slots.size(); ++i) {
-            group_prompts[i].assign(prompts[i].begin(), prompts[i].end());
+            auto& history = hist.at(slots[i]);
+            history.assign(prompts[i].begin(), prompts[i].end());
             members[i].slot = slots[i];
-            members[i].prompt = &group_prompts[i];
+            members[i].prompt = &history;
         }
-        const auto outs = device.run_group(members, std::vector<bool>(slots.size(), false));
+        prefill_logits.resize(slots.size());
+        const auto outs = device.run_group(members, std::vector<bool>(slots.size(), false), prefill_logits);
         for (std::size_t i = 0; i < slots.size(); ++i) {
             firsts[i] = outs.at(i).next_token;
-            hist.at(slots[i]) = group_prompts[i];
+            seed(slots[i], outs[i].seed);
         }
         dog.progress();
     }
@@ -4361,8 +4406,11 @@ struct CohortEngineOps {
         if (h.size() != at) throw std::logic_error("cohort route: prefill out of step with the slot");
         if (at == 0U) {  // a fresh prompt: the device prefill in its default pieces (no prefix cache on this route)
             const std::vector<std::uint32_t> prompt(tokens.begin(), tokens.end());
-            const auto out = device.run(slot, prompt, strix::deepseek41::PrefixLookup{}, false);
+            prefill_logits.resize(1U);
+            const auto out = device.run(slot, prompt, strix::deepseek41::PrefixLookup{}, false, 0U, {}, false, nullptr,
+                                        &prefill_logits.front());
             h = prompt;
+            seed(slot, out.seed);
             dog.progress();
             return out.next_token;
         }
@@ -4370,6 +4418,7 @@ struct CohortEngineOps {
         // there), then the device prefill continues the slot's state with the rest
         constexpr std::uint32_t window = BatchForward::max_rows;
         std::uint32_t next = 0;
+        strix::deepseek41::DevicePrefill::DraftSeed tail;
         std::size_t used = 0;
         const auto lead = static_cast<std::size_t>((window - at % window) % window);
         if (lead != 0U) {
@@ -4378,13 +4427,20 @@ struct CohortEngineOps {
             for (std::size_t i = 0; i < used; ++i) seg.push_back({slot, tokens[i]});
             const auto t = step(seg);
             next = t.back();
+            sample_rows.front() = static_cast<std::uint32_t>(used - 1U);
+            if (owns_draft(slot) && used == tokens.size())
+                tail = {fwd.captured_streams(), static_cast<std::uint32_t>(used), static_cast<std::uint32_t>(at)};
         }
         if (used < tokens.size()) {
             const auto rest = tokens.subspan(used);
-            next = device.continue_slot(slot, h, rest);
+            prefill_logits.resize(1U);
+            const auto out = device.continue_slot(slot, h, rest, prefill_logits.front());
+            next = out.next_token;
+            tail = out.seed;
             h.insert(h.end(), rest.begin(), rest.end());
             dog.progress();
         }
+        seed(slot, tail);
         return next;
     }
     // The slot's whole attention state at its position (the shared KV home's lane state on this rank).
@@ -4409,10 +4465,16 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     if (!a.device_prefill || !a.vision.empty() || !a.hetero_listen.empty() || a.import_frames_port != 0U || a.session_explicit)
         throw std::invalid_argument("--serve-route cohort serves text requests on the device prefill path: no --vision, "
                                     "--hetero-listen, --import-frames or session options on this route");
-    if (!a.dspark.empty())
-        std::fprintf(stderr, "rank %u: cohort route: DSpark windows are not bound to the shared decoder yet; drafts are the "
-                             "lanes' context copies\n", rank);
-    auto prefill = make_prefill(a.prefill_rows);  // both ranks at the same point, as lead() / follow()
+    const auto draft_ranks = a.cohort_lane_spec ? a.dspark_ranks : 0U;
+    if (draft_ranks != 0U) dog.pause(true);
+    std::unique_ptr<CohortDspark> drafter;
+    if (rank < draft_ranks) {
+        const auto weights = cohort_dspark::load_weights(a.model, a.dspark);
+        const auto free_before = fwd.device_memory().first;
+        drafter = std::make_unique<CohortDspark>(fwd, a, weights->weights);
+        log_dspark_memory(rank, weights->weights, a, free_before, fwd.device_memory().first);
+    }
+    auto prefill = make_prefill(a.prefill_rows);
     if (!prefill) throw std::logic_error("cohort route: no device prefill");
     // grouped prompts (limits sized to one device pass, route_group_policy): both ranks agree the pair minimum at the
     // same point as lead() / follow() (before warm-up)
@@ -4421,12 +4483,15 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
                                                  serve::qualify_fast(prefill->group_capacity(), group_policy,
                                                                      strix::ds41::kGroupFastQualified));
     warm_up(a, fwd, prefill.get(), nullptr, dog, rank);
-    CohortEngineOps ops{fwd, *prefill, dog, a.context, std::vector<std::vector<std::uint32_t>>(a.slots), {}, {}, {}, 0.0, 0U, {}, {}};
+    CohortEngineOps ops(fwd, *prefill, dog, a, drafter.get(), rank, draft_ranks);
     const auto print_profile = [&ops, rank] {
         ops.profile.print(rank);
         std::fprintf(stderr, "rank %u: cohort route between steps %.2f ms over %llu busy gaps\n", rank,
                      ops.between_n ? 1e3 * ops.between_s / static_cast<double>(ops.between_n) : 0.0,
                      static_cast<unsigned long long>(ops.between_n));
+        std::fprintf(stderr, "rank %u: cohort DSpark calls %llu total_ms %.2f pair_exchanges %llu pair_ms %.2f\n", rank,
+                     static_cast<unsigned long long>(ops.draft_calls), 1e3 * ops.draft_seconds,
+                     static_cast<unsigned long long>(ops.draft_exchanges), 1e3 * ops.draft_exchange_seconds);
     };
     dsv::CohortDecoderConfig cc;
     cc.slots = a.slots;
@@ -4434,6 +4499,13 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.row_limit = fwd.row_limit();
     cc.window_rows = BatchForward::max_rows;
     cc.max_draft = a.no_spec ? 0U : BatchForward::max_rows - 1U;
+    cc.rank = rank;
+    cc.draft_ranks = draft_ranks;
+    cc.draft_live = draft_ranks != 0U ? a.dspark_max_inflight : 0U;
+    cc.context_draft = !a.no_spec && strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
+    cc.price_mixed_rows = draft_ranks != 0U && strix::serve::mixed_row_cost_enabled(true);
+    if (draft_ranks != 0U && a.dspark_window.starts_with("fixed:"))
+        cc.max_draft = static_cast<std::uint32_t>(a.dspark_window.back() - '1');
     if (a.prefix_cache_mb != 0U && a.prefix_block % BatchForward::max_rows == 0U) cc.prefix_block = a.prefix_block;
     if (group_pair.policy.groups()) {
         cc.group = group_pair.capacity;
@@ -4442,7 +4514,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     auto local = dsv::make_ds41_cohort(ops, cc);
     serve::ReplicaOptions replica;
     replica.local_ops = true;          // commit and release touch rank-local state only (positions, slot room)
-    replica.collective_reads = false;  // greedy picks come from the forward on both ranks; no score reads, no drafter
+    replica.collective_reads = true;  // sampling and split-owner DSpark proposals use both ranks
+    replica.local_proposals = draft_ranks != 2U;
     // GPU-direct: a receive posted early for a guessed next exchange must not outlive an idle period (the driver's DMA
     // deadline resets the host interface): both ranks quiesce at each idle keepalive and after the last message, as the
     // native lead's quiesce command does when it goes idle.
@@ -4453,6 +4526,10 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
                  cc.slots, cc.row_limit, cc.window_rows, cc.max_draft, static_cast<unsigned long long>(a.prefix_cache_mb),
                  cc.group.members >= 2U ? "auto" : "off", static_cast<unsigned long long>(cc.group.members),
                  static_cast<unsigned long long>(cc.group.rows), cc.group_policy.short_rows);
+    const char* const draft_mode = draft_ranks != 0U ? "dspark" :
+        (cc.max_draft != 0U && cc.context_draft ? "lookup" : "off");
+    std::fprintf(stderr, "rank %u: cohort speculation %s (drafter ranks %u, live limit %u, mixed row pricing %u)\n",
+                 rank, draft_mode, draft_ranks, cc.draft_live, cc.price_mixed_rows ? 1U : 0U);
     if (rank != 0U) {
         dog.pause(true);  // idle waits for rank 0 are not rounds; the forward's own exchanges keep their deadlines
         serve::Json ready = serve::Json::object();
@@ -4472,9 +4549,11 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
     serve::GenerationQueue queue(a.max_queue);
     serve::CohortSessionHooks hooks;
-    hooks.validate = [](const serve::GenerationJob& job) {
-        if (job.sampling.temperature > 0.0) throw std::invalid_argument("the DeepSeek cohort route serves greedy requests");
+    hooks.prepare = [options = a.sampler_options](const serve::GenerationJob&, serve::CohortRequest& request) {
+        request.sampler_options = options;
     };
+    hooks.scheduler_admin = true;
+    hooks.scheduler_metrics = true;
     hooks.idle = [&pair, &fwd, comm_direct] {
         pair.keepalive();
         if (comm_direct) fwd.quiesce();  // rank 1 quiesces at the same point (ReplicaOptions::on_keepalive)
@@ -4487,19 +4566,20 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         hooks.retention.policy.max_bytes = a.prefix_cache_mb << 20U;
     }
     auto scheduling = dsv::ds41_cohort_scheduling(cc);
+    if (scheduling.lane_speculation.enabled) local->bind_lanes(std::make_unique<dsv::Ds41LaneDraft>(pair, scheduling));
     serve::CohortSession cohort(queue, pair, std::move(scheduling), std::move(hooks));
     serve::ApiConfig config;
     config.model_id = a.model_id;
     config.default_max_tokens = a.default_max_tokens;
     config.default_thinking = a.default_thinking;
-    config.sampling_policy = "greedy";
+    config.sampling_policy = "sampling-v1";
     config.responses = a.http_responses;
     config.capabilities = a.http_capabilities;
     config.stream_receipts = a.http_stream_receipts;
     config.sse_keepalive_seconds = a.http_sse_keepalive;
     config.sse_progress_seconds = a.http_sse_progress_interval;
     config.engine_description = "deepseek41 engine group (2 ranks, EP experts" + std::string(a.tp ? " + TP attention" : "") + "), " +
-                                std::to_string(a.slots) + " slots, shared multi-request decoder, greedy, exact per request";
+                                std::to_string(a.slots) + " slots, shared multi-request decoder, greedy or seeded sampling";
     config.stop_tokens = {tokenizer->eos_token()};
     config.chat_renderer = [](const serve::ChatTemplateInput& in) { return serve::render_deepseek_v41_chat(in); };
     config.output_parser = [](const std::string& t, bool thinking, const serve::Json& tools) { return serve::parse_deepseek_v41_output(t, thinking, tools); };
@@ -4512,9 +4592,17 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     }
     cohort.configure_api(config);
     config.capabilities_extra = [existing = std::move(config.capabilities_extra),
-                                 admission = a.prefill_admission](serve::Json& out) {
+                                 admission = a.prefill_admission, draft_mode, cc](serve::Json& out) {
         if (existing) existing(out);
         admission.record_decline(out, "whole_prompt_prefill");
+        auto draft = serve::Json::object();
+        draft.set("mode", serve::Json(draft_mode));
+        draft.set("ranks", serve::Json(static_cast<std::uint64_t>(cc.draft_ranks)));
+        draft.set("rows_per_forward", serve::Json(static_cast<std::uint64_t>(cc.row_limit)));
+        draft.set("max_draft", serve::Json(static_cast<std::uint64_t>(cc.max_draft)));
+        draft.set("max_inflight", serve::Json(static_cast<std::uint64_t>(cc.draft_live)));
+        draft.set("mixed_row_pricing", serve::Json(cc.price_mixed_rows));
+        out.set("cohort_speculation", std::move(draft));
     };
     serve::ApiService api(config, tokenizer, queue, a.context, false);
     serve::HttpServerConfig http;
@@ -4767,14 +4855,13 @@ int main(int argc, char** argv) try {
     // acceptance is refused on every rank here, before protocol work, never replaced after admission.
     const auto sampler_options = strix::validate_sampling_startup_environment_only(strix::SampledAcceptance::coupled,
         "the DeepSeek pair verifier");
-    bool session_explicit = std::getenv("STRIX_SESSION_CACHE") && std::string_view(std::getenv("STRIX_SESSION_CACHE")) != "0";
-    for (int i = 1; i < argc; ++i)
-        if (std::string_view(argv[i]).starts_with("--session-")) session_explicit = true;
-    const auto& resolved_group_policy = prefill_group_policy();
+    const std::vector<std::string> user_args(argv + 1, argv + argc);
+    const bool session_explicit = strix::deepseek41::pair_defaults::serve_sessions_requested(
+        user_args, std::getenv("STRIX_SESSION_CACHE"));
+    const bool route_explicit = std::ranges::find(user_args, "--serve-route") != user_args.end();
     const bool pair_import_commit = strix::envcfg::flag("STRIX_HANDOFF_PAIR_COMMIT", true);
     for (int i = 1; i < argc; ++i)
         if (std::string_view(argv[i]) == "--print-effective-config") {
-            std::cout << resolved_group_policy.describe();
             std::cout << "handoff pair_commit " << (pair_import_commit ? "on" : "off") << '\n';
             break;
         }
@@ -4896,9 +4983,26 @@ int main(int argc, char** argv) try {
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
+    if (a.cohort && !route_explicit && a.pool != 0U) {
+        a.cohort = false;
+        std::fprintf(stderr, "serve route: native (manifest KV pool)\n");
+    }
     if (a.no_spec || strix::session::speculation_environment_requested_off()) {
         a.dspark.clear();
         a.no_spec = true;
+    }
+    // Lane speculation follows the shared regime (serve::lane_spec_switch): on by default on the cohort route with a
+    // drafter, rounds wider than kLaneSpecRegimeMaxLive stay plain; STRIX_DS41_LANE_SPEC=0 is the off switch.
+    a.cohort_lane_spec = a.cohort && !a.dspark.empty() && strix::serve::lane_spec_switch("STRIX_DS41_LANE_SPEC", true);
+    if (a.cohort_lane_spec && strix::serve::lane_spec_by_regime("STRIX_DS41_LANE_SPEC") &&
+        a.dspark_max_inflight == UINT32_MAX)
+        a.dspark_max_inflight = strix::serve::lane_spec_regime_max_live();
+    if (a.cohort_lane_spec) {
+        if (a.dspark_ranks < 1U || a.dspark_ranks > 2U) throw std::invalid_argument("--dspark-ranks is 1 or 2");
+        if (a.dspark_window != "controller" &&
+            (a.dspark_window.size() != 7U || !a.dspark_window.starts_with("fixed:") ||
+             a.dspark_window.back() < '2' || a.dspark_window.back() > '6'))
+            throw std::invalid_argument("--dspark-window is controller or fixed:2..6 on the cohort route");
     }
     if (a.deploy_check && a.deploy.empty()) a.deploy = "auto";
     // Vision's retained host data and lazy device peaks are not in either admission estimate yet.

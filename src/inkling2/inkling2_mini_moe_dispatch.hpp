@@ -39,6 +39,15 @@ struct MiniMoeNarrowConfig : MiniMoeConfig {
     static constexpr auto format = mini_narrow_expert_format;
 };
 
+struct MiniMoeAffine4Config : MiniMoeConfig {
+    static constexpr bool supports_affine4 = true;
+    static constexpr auto format = [](unsigned layer) {
+        using weight::microscaled::MatrixFormat;
+        const auto checkpoint = mini_expert_format(layer);
+        return checkpoint == MatrixFormat::mxfp8 ? MatrixFormat::affine4 : checkpoint;
+    };
+};
+
 struct MiniMoeSp3Config : MiniMoeConfig {
     static constexpr bool supports_sp3 = true;
     static constexpr auto format = [](unsigned) { return weight::microscaled::MatrixFormat::sp3; };

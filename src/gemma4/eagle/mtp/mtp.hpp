@@ -23,6 +23,7 @@
 #include <array>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -143,6 +144,11 @@ public:
     [[nodiscard]] virtual const Config& config() const = 0;
     [[nodiscard]] virtual const Timings& timings() const = 0;
     virtual Draft draft(const Inputs& inputs, std::uint32_t k) = 0;
+    // Optional split launch/read for several independent assistant streams.
+    // The input hidden and KV views must stay alive until finish or discard.
+    virtual bool enqueue_draft(const Inputs&, std::uint32_t) { return false; }
+    virtual Draft finish_draft() { throw std::logic_error("MTP assistant: no pending draft"); }
+    virtual void discard_draft() noexcept {}
     // Continue the most recent draft() call to total depth k (its depth < k <= max_depth). Result (tokens, prob,
     // margin of every depth) is bit-identical to draft(inputs, k) from scratch: the chain is deterministic. The target
     // KV views passed to draft() must be unchanged. Default: re-runs draft() on the inputs saved by remember().

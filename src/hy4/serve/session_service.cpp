@@ -117,6 +117,7 @@ public:
 
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
+    o.lane_speculation = envcfg::flag("STRIX_HY4_LANE_SPEC", false);
     std::vector<std::string> args(arguments.begin(), arguments.end());
     const auto overrides = take_profile_options(args, o.profile);
     o.prompt_rows = overrides.prompt_rows;
@@ -147,8 +148,9 @@ Options parse_options(std::span<const std::string> arguments) {
             if (o.dfly.empty()) throw std::invalid_argument("--dfly takes FILE, beside or off");
         } else if (a == "--slots") {
             o.slots = number<std::uint32_t>(a, value());
-            if (o.slots == 0U || o.slots > hipbind::rows::kMaxVerifyRows)
-                throw std::invalid_argument("--slots must be 1.." + std::to_string(hipbind::rows::kMaxVerifyRows));
+            const auto maximum = o.lane_speculation ? hipbind::rows::kMaxServeSlots : hipbind::rows::kMaxVerifyRows;
+            if (o.slots == 0U || o.slots > maximum)
+                throw std::invalid_argument("--slots must be 1.." + std::to_string(maximum));
             o.slots_given = true;
         } else if (a == "--pair-cut") {
             o.pair_cut = number<std::uint32_t>(a, value());
@@ -172,7 +174,7 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
     if (o.pair_cut != 0U) {
-        if (!o.pair_rank || o.slots < 2U || o.prompt_rows.value_or(0U) != 0U)
+        if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows || o.prompt_rows.value_or(0U) != 0U)
             throw std::invalid_argument("Hy4 pair requires --rank 0|1, --slots 2..8 and verify-row prefill");
         if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
             o.head_q8.value_or(false))
@@ -250,17 +252,14 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     request.set("tool_grammar", sv::Json("shared chat_kit key/value parser with the dialect's spellings (parse_hy4_output)"));
     auto sampling = sv::Json::object();
     sampling.set("default", sv::Json("greedy (exact)"));
-    sampling.set("policy", sv::Json("greedy"));
-    sampling.set("engine_samples", sv::Json(options.pair_cut != 0U));
+    sampling.set("policy", sv::Json("sampling-v1"));
+    sampling.set("engine_samples", sv::Json(options.pair_cut == 0U));
     auto card = sv::Json::object();
     card.set("temperature", sv::Json(pack.card_temperature));
     card.set("top_p", sv::Json(pack.card_top_p));
     card.set("top_k", sv::Json(pack.card_top_k));
     sampling.set("card", entry(std::move(card), pack.card_from_pack ? "pack general.sampling" : "builtin generation_config.json"));
-    sampling.set("rule", sv::Json(options.pair_cut != 0U
-        ? "the shared HTTP sampler uses the layer pair's final logits"
-        : "the card values are the model's generation_config; they apply only when the client sends them and the engine "
-          "samples; until then a request with temperature > 0 runs greedy and the response says so (shared api.cpp)"));
+    sampling.set("rule", sv::Json("temperature 0 selects the first maximum; temperature > 0 uses the shared sampler"));
     request.set("sampling", std::move(sampling));
 
     auto serve_only = sv::Json::array();
@@ -293,6 +292,10 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("enabled", sv::Json(decision.enabled));
     speculation.set("source", sv::Json(std::string(decision.source)));
     speculation.set("exact", sv::Json(true));
+    const bool wide = options.lane_speculation && options.slots > 1U && options.pair_cut == 0U;
+    speculation.set("shared_row_cost", sv::Json(wide));
+    speculation.set("verify_round_rows", sv::Json(std::uint64_t{
+        wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows}));
     const auto block = ::strix::hy4::resolve_block_drafter(
         options.slots > 1U ? "off" : options.dfly, options.gguf, decision.enabled);
     speculation.set("mtp", sv::Json(decision.enabled && pack.next_token_block && draft_data::mtp));
@@ -312,7 +315,7 @@ void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pa
     config.default_max_tokens = options.max_tokens;
     config.default_thinking = true;  // the generation prompt opens the reasoning block (effort high)
     config.thinking_off_efforts = thinking_off(pack.dialect);
-    config.sampling_policy = "greedy";
+    config.sampling_policy = "reject";
     const auto dialect = pack.dialect;
     config.chat_renderer = [dialect](const sv::ChatTemplateInput& in) { return sv::render_hy4_chat(in, dialect); };
     config.output_parser = [dialect](const std::string& text, bool thinking, const sv::Json& tools) {
@@ -333,6 +336,7 @@ const char* usage() {
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
            "  --slots N                 concurrent requests on one forward (default 1; N > 1: MTP chain per lane, no DFly2)\n"
+           "  STRIX_HY4_LANE_SPEC=1     up to 32 slots with shared MTP and verify rows on one node\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --pair-cut L --rank 0|1   exact layer pair with 2..8 slots and verify-row prefill\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"

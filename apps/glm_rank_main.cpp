@@ -1,4 +1,7 @@
 #include "strix/token_sampling.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/pair_sampling.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "device/hip_cost_identity.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -187,6 +190,7 @@ int main(int argc, char** argv) {
         namespace rd = strix::glm::rank_defaults;
         std::vector<std::string> args(argv + 2, argv + argc);
         strix::profile::Inputs product_inputs;
+        strix::serve::SamplingCli sampling;
         strix::profile::take_options(rd::product_profile_engine, args, product_inputs);
         for (std::size_t i = 0; i < args.size(); ++i) {
             const std::string a = args[i];
@@ -194,6 +198,7 @@ int main(int argc, char** argv) {
                 if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
                 return args[++i];
             };
+            if (sampling.read(a, next)) continue;
             if (a == "--deploy") { deployment.file = next(); continue; }
             if (a == "--deploy-check") { deployment.check = true; continue; }
             if (a == "--ab" || a == "--aba" || a == "--g3-sweep" || a == "--aba-attn3" || a == "--aba-xch" ||
@@ -402,6 +407,21 @@ int main(int argc, char** argv) {
             }
             for (unsigned byte = 0; byte < 4; ++byte)
                 prompt_hash = (prompt_hash ^ ((static_cast<std::uint32_t>(decode_prompts.size()) >> (8 * byte)) & 255U)) * 16777619U;
+        }
+        const auto sampling_policy = sampling.policy();
+        const bool sampling_requested = strix::token_sampling_enabled(sampling_policy);
+        const auto sampler_options = strix::validate_sampling_startup_environment(eff.sampled_mtp.acceptance());
+        const bool sampled_mtp = sampling_requested && mtp_spec_on && eff.sampled_mtp.on();
+        if (sampling_requested && (decode_prompts.empty() || reference_gate || xch_kind == "xfer"))
+            throw std::invalid_argument("sampling requires ordinary --decode with the communicator route");
+        const auto sampling_vocab = sampling_requested
+            ? strix::serve::BpeTokenizer::load_hf_json(opt.model_dir + "/tokenizer.json")->vocab_size()
+            : 0U;
+        if (sampling_requested) {
+            for (const auto word : {strix::token_sampling_policy_identity(sampling_policy), sampling_policy.seed,
+                                 std::uint64_t{sampling_vocab}})
+                for (unsigned byte = 0; byte < sizeof(word); ++byte)
+                    prompt_hash = (prompt_hash ^ static_cast<std::uint32_t>((word >> (8U * byte)) & 255U)) * 16777619U;
         }
         // --embed-rows: the rows files of the prompt's image spans, in prompt order. Their content is part of the
         // prompt agreement, so two ranks given different rows refuse each other before any forward.
@@ -1092,6 +1112,7 @@ int main(int argc, char** argv) {
             if (bitcalc_cases.size() != decode_prompts.size())
                 throw std::invalid_argument("STRIX_GLM_BITCALC_CASES: one line per --prompt entry required");
         }
+        std::uint64_t sampling_chunk = 0U;
         for (const auto& toks : decode_prompts) {
             eng.reset(0);
             strix::moe::route_tap_sequence(pi);  // FAST gate v2: a "{seq}" route path gives each prompt its own segment
@@ -1121,14 +1142,80 @@ int main(int argc, char** argv) {
             const auto t0 = Clock::now();
             auto& control = decode_control;
             sp::Seed seed;
+            const bool sampling_lead = opt.rank == 0U;
+            std::optional<strix::TokenSampler> token_sampler;
+            if (sampling_requested && sampling_lead) token_sampler.emplace(sampling_policy, sampler_options);
+            auto* const sample = token_sampler ? &*token_sampler : nullptr;
+            const std::size_t follower_width = comm ? eng.vocab_slice() : 0U;
+            std::vector<float> logits;
+            const auto read_row = [&](std::size_t row) -> std::span<const float> {
+                logits.resize(eng.vocab_slice());
+                if (hipMemcpy(logits.data(), eng.last_logits() + row * logits.size(),
+                              logits.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+                    throw std::runtime_error("sampling logits copy");
+                return logits;
+            };
+            const auto sample_exchange = [&](auto send, auto receive) {
+                if (!comm) throw std::logic_error("sampling exchange without a peer");
+                comm->exchange_host(std::as_bytes(send), std::as_writable_bytes(receive),
+                    strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x9E01U, sampling_chunk++});
+            };
+            std::vector<strix::TokenDraft> proposal_rows;
+            const bool keep_distributions = sampler_options.acceptance == strix::SampledAcceptance::rejection;
+            const bool draw_drafts = keep_distributions || sampling_policy.temperature >= sampler_options.argmax_draft_below;
+            const auto pick_draft = [&](unsigned row, std::uint64_t position, unsigned index) {
+                strix::TokenDraft draft;
+                const auto token = strix::serve::pick_pair_draft(sampling_lead, follower_width, sampling_vocab,
+                    sample, position, [&] { return read_row(row); }, sample_exchange, sample_exchange,
+                    sampling_lead && keep_distributions ? &draft : nullptr);
+                if (sampling_lead && keep_distributions) {
+                    proposal_rows.resize(index);
+                    proposal_rows.push_back(std::move(draft));
+                }
+                return token;
+            };
+            const auto pick_window = [&](std::span<const std::uint32_t> drafts, unsigned rows,
+                                          std::uint64_t first, std::span<std::uint32_t> ids) {
+                std::vector<strix::TokenDraft> proposals(drafts.size());
+                for (std::size_t i = 0; i < drafts.size(); ++i) {
+                    if (sampling_lead && keep_distributions) proposals[i] = proposal_rows.at(i);
+                    else {
+                        proposals[i].position = first + i;
+                        proposals[i].token = drafts[i];
+                    }
+                }
+                const auto picked = strix::serve::decide_pair_window(sampling_lead, follower_width, sampling_vocab,
+                    sample, first, proposals, rows, {}, read_row, sample_exchange, sample_exchange);
+                std::ranges::copy(picked.tokens, ids.begin());
+                return sp::DecodePolicy::Picked{picked.accepted};
+            };
+            const auto pick_plain = [&](std::uint64_t position) {
+                std::uint32_t id{};
+                (void)pick_window({}, 1U, position, std::span(&id, 1));
+                return id;
+            };
             std::uint32_t next = 0;
             {
                 const strix::glm::pf::wmma_x::ProfileScope scope(turbo);
-                if (mtp_spec_on) {
+                if (mtp_spec_on && !sampling_requested) {
                     seed = sp::bootstrap(eng, 0, toks, prefill_mode == "gemv" ? sp::BootstrapPolicy::Chunked :
                                                                              sp::BootstrapPolicy::Reference, control);
                     next = seed.y0;
-                } else next = eng.prefill(0, toks, 0);
+                } else {
+                    next = eng.prefill(0, toks, 0);
+                    if (sampling_requested) next = pick_plain(toks.size());
+                    if (sampled_mtp && decode_n > 1U) {
+                        control.calibration = {};
+                        control.cycle = control.step = 0;
+                        eng.save_trunk_logits();
+                        auto ctl = control.next(2U);
+                        const auto draft = eng.mtp(0, eng.last_hidden(), std::span(&next, 1), toks.size() - 1U, ctl);
+                        control.consume(ctl);
+                        const auto id = draw_drafts && !draft.flagged ? pick_draft(0U, toks.size() + 1U, 0U) : draft.id.at(0);
+                        seed = {next, id, draft.confidence, eng.mtp_hidden(), draft.flagged, toks.size()};
+                        eng.restore_trunk_logits();
+                    }
+                }
             }
             const auto t1 = Clock::now();
             if (hipMemGetInfo(&free1, &total) != hipSuccess) throw std::runtime_error("mem info");
@@ -1197,6 +1284,7 @@ int main(int argc, char** argv) {
             // merged greedy token, emitted the forced one, which both ranks feed back. Step 0 = the prefill's last row.
             strix::decode_cli::BitcalcMeasurement bitcalc;
             if (bitcalc.enabled()) {
+                if (sampling_requested) throw std::invalid_argument("sampling cannot be combined with forced capture");
                 if (mtp_spec_on) throw std::invalid_argument("STRIX_BITCALC capture needs plain decode (--mtp 0)");
                 if (decode_prompts.size() != 1 && bitcalc_cases.empty())
                     throw std::invalid_argument("STRIX_BITCALC capture takes one prompt (STRIX_GLM_BITCALC_CASES for a list)");
@@ -1219,15 +1307,20 @@ int main(int argc, char** argv) {
                             opt.rank, pi - 1U, static_cast<unsigned long long>(bitcalc.forced_steps()), bitcalc.force_tokens_sha256().c_str(),
                             opt.rank * eng.vocab_slice(), eng.vocab_slice());
                 std::fflush(stdout);
-            } else if (mtp_spec_on) {
+            } else if ((mtp_spec_on && !sampling_requested) || (sampled_mtp && decode_n > 1U)) {
                 sp::DecodePolicy policy{eff.kmax, eff.adaptive, eff.kmax, opt.capacity};
-                policy.spec_arbiter = eff.spec_arbiter;
+                policy.spec_arbiter = eff.spec_arbiter && (!sampling_requested || !keep_distributions);
                 policy.context = &toks;
+                if (sampling_requested) {
+                    policy.pick_targets = pick_window;
+                    if (draw_drafts) policy.pick_draft = pick_draft;
+                }
                 result = sp::decode_greedy(eng, 0, seed, policy, decode_n, control);
                 out = result.tokens;
             } else for (unsigned i = 1; i < decode_n; ++i) {
                 const ge::Row r{0, next, pos++};
                 next = eng.step({&r, 1})[0];
+                if (sampling_requested) next = pick_plain(pos);
                 out.push_back(next);
             }
             const auto t2 = Clock::now();

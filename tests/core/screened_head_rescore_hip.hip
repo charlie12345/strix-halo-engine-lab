@@ -267,6 +267,54 @@ void bench() {
     check(hipFree(scratch), "free");
 }
 
+// ResidentRescore (the resident binding): lanes beyond max_lanes run as consecutive enqueues, each lane's scores the
+// bits of one direct enqueue_rescore_rows over all lanes (lanes are independent); admission refuses unusable bindings.
+void resident(std::mt19937& rng) {
+    constexpr unsigned rows = 30011U, width = 2304U, lanes = 5U, stride = width, pitch = rows + 64U;
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> x(std::size_t{lanes} * stride), approx(std::size_t{lanes} * pitch);
+    std::vector<std::uint16_t> w(std::size_t{rows} * width);
+    for (auto& v : x) v = normal(rng);
+    for (auto& v : w) v = to_bf16(0.05F * normal(rng));
+    for (auto& v : approx) v = normal(rng);
+    auto* dw = device_alloc<std::uint16_t>(w.size());
+    auto* dx = device_alloc<float>(x.size());
+    auto* direct = device_alloc<float>(approx.size());
+    auto* bound = device_alloc<float>(approx.size());
+    check(hipMemcpy(dw, w.data(), w.size() * 2U, hipMemcpyHostToDevice), "upload w");
+    check(hipMemcpy(dx, x.data(), x.size() * 4U, hipMemcpyHostToDevice), "upload x");
+    check(hipMemcpy(direct, approx.data(), approx.size() * 4U, hipMemcpyHostToDevice), "upload direct");
+    check(hipMemcpy(bound, approx.data(), approx.size() * 4U, hipMemcpyHostToDevice), "upload bound");
+    const auto layout = plan::rescore_layout(rows, plan::kRescoreResidentCapacity, lanes);
+    auto* scratch = device_alloc<std::uint8_t>(layout.bytes);
+    const plan::RescoreLaunch launch{{dw, rows, width, kCap}, dx, direct, scratch, lanes, stride, pitch,
+                                     plan::kRescoreResidentK, plan::kRescoreResidentCapacity, 1024U, layout.bytes};
+    check(hs::enqueue_rescore_rows(launch, nullptr), "direct rescore");
+    const hs::ResidentRescore rescore(dw, rows, width, kCap, 2U);
+    expect(rescore.usable() && rescore.max_lanes() == 2U, "resident rescore usable with 2 lanes");
+    check(rescore.enqueue(dx, lanes, stride, bound, pitch, nullptr), "resident rescore 2+2+1 lanes");
+    check(hipDeviceSynchronize(), "sync");
+    std::vector<float> a(approx.size()), b(approx.size());
+    check(hipMemcpy(a.data(), direct, a.size() * 4U, hipMemcpyDeviceToHost), "copy direct");
+    check(hipMemcpy(b.data(), bound, b.size() * 4U, hipMemcpyDeviceToHost), "copy bound");
+    expect(std::memcmp(a.data(), b.data(), a.size() * 4U) == 0, "chunked resident lanes == one direct launch");
+    unsigned changed = 0U;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        changed += std::bit_cast<std::uint32_t>(a[i]) != std::bit_cast<std::uint32_t>(approx[i]) ? 1U : 0U;
+    expect(changed >= lanes * plan::kRescoreResidentK, "every lane rescored at least k rows", changed);
+    expect(!hs::ResidentRescore(dw, rows, width, kCap, 0U).usable(), "0 lanes refused");
+    expect(!hs::ResidentRescore(dw, rows, width, kCap, plan::kMaxLanes + 1U).usable(), "too many lanes refused");
+    expect(!hs::ResidentRescore(dw, rows, width, 0.0F, 1U).usable(), "no post-transform refused");
+    expect(!hs::ResidentRescore(dw, rows, 2300U, kCap, 1U).usable(), "width not a multiple of 16 refused");
+    expect(!hs::ResidentRescore(dw, rows, width, kCap, 1U, 64U, 32U).usable(), "capacity < k refused");
+    expect(!hs::ResidentRescore(nullptr, rows, width, kCap, 1U).usable(), "no weights refused");
+    std::printf("resident rescore rows %u lanes %u (max 2) k %u: changed %u\n", rows, lanes, plan::kRescoreResidentK,
+                changed);
+    for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx), static_cast<void*>(direct),
+                    static_cast<void*>(bound), static_cast<void*>(scratch)})
+        check(hipFree(p), "free");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -284,6 +332,7 @@ int main(int argc, char** argv) {
     run(40U, 512U, 2U, 64U, Noise::gaussian, rng);      // fewer rows than k: every row exact
     run(20000U, 512U, 2U, 1U, Noise::mixed_nan, rng);
     run(40U, 16U, 2U, 1U, Noise::mixed_nan, rng, 2U);  // three NaNs exceed capacity
+    resident(rng);
     std::printf(failures == 0 ? "screened head rescore: PASS\n" : "screened head rescore: FAIL (%d)\n", failures);
     return failures == 0 ? 0 : 1;
 }

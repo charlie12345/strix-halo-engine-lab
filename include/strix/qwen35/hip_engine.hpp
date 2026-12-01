@@ -8,6 +8,7 @@
 //   from the saved raw inputs; k == 0 restores only. Rows are bitwise equal to row-by-row decode (every reduction order is
 //   independent of the row count).
 // Home: specific (model layer composition: qwen35 GDN/attention interleave); every kernel is shared (backend core).
+#include "strix/token_sampling.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -79,7 +80,7 @@ struct HipEngineOptions {
     std::optional<unsigned> kv_bf16_tail{};  // unset follows the recorded policy and its legacy environment override
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;
-    std::uint32_t packed_rows = 16;  // opt in to 32 rows of shared cohort attention and dense projections
+    std::uint32_t packed_rows = 16;  // opt in to a wider packed verify pass (32 or 64 rows)
     // Prompt-only schedule, shared by the decode, speculative and serving engines.
     bool prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", true);
 };
@@ -123,6 +124,10 @@ public:
     [[nodiscard]] std::uint32_t vocab() const;
     [[nodiscard]] pair::PairHello pair_hello(std::uint32_t protocol, std::uint32_t rank) const;
     [[nodiscard]] static constexpr std::uint32_t max_rows() { return 16U; }
+    [[nodiscard]] static constexpr std::uint32_t max_packed_slots() { return 32U; }
+    [[nodiscard]] static constexpr bool supports_packed_rows(std::uint32_t rows) {
+        return rows == max_rows() || rows == 32U || rows == 64U;
+    }
     [[nodiscard]] std::uint32_t prefill_rows() const;  // widest forward_commit window (options)
     [[nodiscard]] std::uint32_t committed() const;
     [[nodiscard]] std::uint64_t weight_bytes() const;          // bytes read per pass (all weights but the embedding table)
@@ -211,6 +216,9 @@ public:
                        std::uint32_t eager, std::span<std::uint32_t> top);
     void commit_slots(std::span<const std::uint32_t> keep);
     void read_slot_logits(std::uint32_t row, std::span<float> logits) const;
+    std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position);
+    bool sample_logits_rows(const HipRowsOut&, TokenSampler&, std::uint64_t first, std::span<std::uint32_t> ids);
+    bool sample_slot_window(std::uint32_t row, TokenSampler&, std::uint64_t first, std::span<std::uint32_t> ids);
     // Device rows of the last forward_slots in packed row order (hidden_pre / hidden_post with load_mtp; valid until the
     // next forward or MTP call).
     [[nodiscard]] HipRowsOut slot_rows() const;
@@ -298,6 +306,7 @@ public:
 
 private:
     HipEngine();
+    const float* slot_logits_at(std::uint32_t row) const;
     struct Impl;
     std::unique_ptr<Impl> p_;
 };

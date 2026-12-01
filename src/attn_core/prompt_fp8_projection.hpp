@@ -10,6 +10,10 @@ namespace strix::attn_core {
 inline constexpr std::array kPromptFp8Roles{
     PreparedGqaProjection::query, PreparedGqaProjection::key,
     PreparedGqaProjection::value, PreparedGqaProjection::output};
+inline constexpr std::array kPromptFp8AttentionRoles{
+    PreparedGqaProjection::query, PreparedGqaProjection::key, PreparedGqaProjection::value,
+    PreparedGqaProjection::output, PreparedGqaProjection::relative, PreparedGqaProjection::output_gate,
+    PreparedGqaProjection::sink};
 
 // The prepared projection reuses its native tall GEMM and row-scale contract.
 // An explicit prompt qualification arm can materialize this body before it

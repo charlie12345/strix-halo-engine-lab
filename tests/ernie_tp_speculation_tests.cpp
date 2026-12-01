@@ -5,6 +5,7 @@
 // a second request on the same devices starts from a reset.
 #include "strix/ernie/checkpoint.hpp"
 #include "strix/ernie/tp_speculation.hpp"
+#include "strix/spec/dspark/dspark_block_forward.hpp"
 
 #include <array>
 #include <condition_variable>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace pr = strix::ernie::pair;
@@ -86,6 +88,49 @@ struct FakeTp {
     }
     void read_embedding(std::uint32_t, std::span<float> row) { std::fill(row.begin(), row.end(), 0.0F); }
 };
+
+void draft_after_prefill(std::uint32_t prompt_rows) {
+    namespace ernie = strix::ernie;
+    constexpr auto window = static_cast<std::uint32_t>(ernie::draft_data::attention::sliding_window);
+    const auto first = prompt_rows - std::min(prompt_rows, window);
+    const std::vector<std::uint32_t> prompt(prompt_rows, 3U);
+    FakeTp target;
+    struct DraftDevice {
+        std::pair<unsigned, unsigned> projected;
+        void append_context(unsigned first_row, unsigned rows) { projected = {first_row, rows}; }
+        void run_block(std::span<const std::uint32_t>, unsigned position) {
+            check(position == projected.first + projected.second, "draft block follows the projected context");
+        }
+        std::uint32_t select(unsigned, std::uint32_t prev) { return next_of(prev); }
+    } device{};
+    const auto& policy = ernie::dspark_block_policy;
+    strix::spec::dspark::BlockForwardBinding binding(
+        device, policy, static_cast<unsigned>(ernie::draft_data::drafter::policy::context_positions));
+    pr::FollowerDraft hooks;
+    hooks.start = [&](std::uint32_t rows) {
+        check(rows == prompt_rows && target.rows.empty(), "attach the drafter before prefill");
+        binding.reset(first);
+        return true;
+    };
+    hooks.keep = [&](std::uint32_t position, std::uint32_t rows) {
+        check(position == 0U && rows == prompt_rows && target.rows == prompt, "commit after the target prefills");
+        binding.committed(position + rows - first, first);
+    };
+    hooks.propose = [&](std::span<const float>, std::uint32_t anchor, std::uint32_t position, std::span<std::uint32_t> ids) {
+        check(position == prompt_rows && anchor == next_of(prompt.back()), "the first greedy id anchors the next row");
+        strix::spec::ParallelBlockDrafter drafter(policy, binding);
+        drafter.start(anchor, position);
+        std::vector<std::uint32_t> out;
+        drafter.draft({}, static_cast<std::uint32_t>(ids.size()), out);
+        std::ranges::copy(out, ids.begin());
+    };
+    pr::TpSlot slot(target, {}, std::move(hooks), true);
+    const auto anchor = slot.prefill_slot_first(0U, prompt, true);
+    std::vector<std::uint32_t> ids;
+    slot.propose(anchor, 1U, ids);
+    check(ids == std::vector{next_of(anchor)}, "first DSpark proposal after TP prefill");
+    check(device.projected == std::pair{first, prompt_rows - first}, "project exactly the retained prompt taps");
+}
 
 // The symmetric swap of two in-process ranks.
 struct Swap {
@@ -165,7 +210,7 @@ void drafted_equals_plain() {
     FakeTp b0, b1;
     const auto drafted = run(b0, b1, prompt, tokens, std::move(hooks), strix::ernie::dspark_declaration.id);
     check(drafted.ids == want, "drafted TP decode emits the plain greedy ids");
-    check(proposals > 0U && kept > 0U, "the drafter proposed and its taps were kept");
+    check(proposals > 0U && kept == b0.rows.size(), "the drafter kept the prompt and all accepted verify rows");
     check(b0.rows == b1.rows, "drafted: both ranks hold the same rows");
     check(b0.passes == b1.passes && b0.rewinds == b1.rewinds && b0.rewinds > 0U,
           "drafted: rank 1 ran the same passes and rewinds as rank 0");
@@ -182,6 +227,8 @@ void drafted_equals_plain() {
 int main() {
     try {
         checkpoint_consumer_coverage();
+        draft_after_prefill(56U);
+        draft_after_prefill(2048U);
         drafted_equals_plain();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

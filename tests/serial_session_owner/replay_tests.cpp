@@ -1,5 +1,6 @@
 #include "strix/serve/api.hpp"
 #include "strix/serve/health.hpp"
+#include "strix/serve/job_sampling.hpp"
 #ifndef SERIAL_ENTRY
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/serve/session_api.hpp"
@@ -21,6 +22,7 @@ struct HttpConstraintRequests { std::shared_ptr<MtpConstraintRow> make(const std
 struct MtpServeRequest {
  serve::BackendProbeSlot* backend_probe=nullptr;
  std::shared_ptr<MtpConstraintRow> constraint;
+ std::shared_ptr<TokenSampler> sampler;
  std::function<void()> on_admitted;
  std::string session_id,session_operation,session_durability;
  serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
@@ -140,6 +142,22 @@ static serve::Json bridge(unsigned mode) {
  if(mode==4)j.constraint=std::make_shared<serve::ConstraintSpec>();
  auto a=queue.submit(j);auto b=queue.submit(j);unsigned count=0;execute(queue,engine,[&](const auto&){if(++count==2)queue.shutdown();});
  auto out=serve::Json::array();for(auto t:{a,b}){auto v=stats_json(t->stats());v.set("error",t->error());out.push(v);}out.push(engine.failed());return out;
+}
+static void bridge_sampling() {
+ using namespace decode_cli;
+ HttpConstraintRequests constraints;
+ const MtpServeRunner native=[](const MtpServeRequest& r) {
+  CHECK(r.sampler && r.sampler->coupled());
+  const auto& policy=r.sampler->policy();
+  CHECK(policy.temperature==0.6F && policy.top_k==4 && policy.top_p==0.9F && policy.min_p==0.1F && policy.seed==37);
+  return MtpServeResult{};
+ };
+ MtpBridgeEngine engine(native,64,constraints,false,false,false,nullptr,{},true,
+     TokenSamplerOptions{.acceptance=SampledAcceptance::coupled});
+ serve::GenerationJob job;
+ job.prompt={1,2};
+ job.sampling={0.6,0.9,4,0.1,37,true};
+ CHECK(engine.supports_sampling() && engine.generate(job).sampling=="sampling-v1");
 }
 struct ByteTokenizer final : strix::serve::ApiTokenizer {
     std::vector<std::uint32_t> encode(std::string_view s,bool) const override {return {s.begin(),s.end()};}
@@ -285,6 +303,7 @@ int main(int argc,char** argv)try {
  submitted=std::chrono::steady_clock::now()-std::chrono::milliseconds(120);
  auto all=serve::Json::array();for(unsigned m=0;m<10;++m)for(bool observed:{false,true})all.push(scenario(m,observed));
  for(unsigned m=0;m<5;++m)all.push(bridge(m));for(unsigned m=0;m<3;++m)all.push(http(m));wake_and_throw();
+ bridge_sampling();
  auto bytes=all.dump()+"\n";
 #ifndef SERIAL_ENTRY
  leases_and_expiry();http_refusals();native_control_routes();native_policy_receipts();sampling_capabilities();

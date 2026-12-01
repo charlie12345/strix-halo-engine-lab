@@ -2777,9 +2777,10 @@ if(BUILD_TESTING)
     target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec strix_core)
     strix_target_warnings(strix-hy4-rows-tests)
     add_test(NAME strix-hy4-rows-tests COMMAND strix-hy4-rows-tests ${STRIX_HY4_GGUF})
-    # Hy4 slot binding (host): rows::SlotEngine + the shared packed slot cohort (prompt passes, MTP drafts) + decoder, ids == greedy reference at C1/C4/C8.
+    # Hy4 slot binding over a synthetic forward, with the shared MTP and cohort schedulers.
     add_executable(strix-hy4-slot-engine-tests tests/hy4_slot_engine_tests.cpp)
-    target_link_libraries(strix-hy4-slot-engine-tests PRIVATE strix_hy4_ref strix_spec strix_serve)
+    target_include_directories(strix-hy4-slot-engine-tests PRIVATE src)
+    target_link_libraries(strix-hy4-slot-engine-tests PRIVATE strix_spec strix_serve)
     strix_target_warnings(strix-hy4-slot-engine-tests)
     add_test(NAME strix-hy4-slot-engine-tests COMMAND strix-hy4-slot-engine-tests)
     # Rows tile of the head-family dense kernel: tile map and tree map (bits of the single-row reduction).
@@ -4672,7 +4673,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
 
     add_executable(strix-inkling2-mini-hip apps/inkling2_mini_hip.hip)
     target_link_libraries(strix-inkling2-mini-hip PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip
-        strix_spec_dflash strix_draft_runner)  # a low-bit load binds its declared device
+        strix_spec_dflash strix_draft_runner strix_hip_token_sampling)  # a low-bit load binds its declared device
     strix_target_warnings(strix-inkling2-mini-hip)
     target_compile_options(strix-inkling2-mini-hip PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
         -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
@@ -4955,7 +4956,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix-hip-screened-head-test PRIVATE strix_hip_runtime)
         # lanes form of the screened head: several activation rows against one head (verify rows, cohort lanes)
         add_executable(strix-hip-screened-head-lanes-test tests/core/screened_head_lanes_hip.hip)
-        target_link_libraries(strix-hip-screened-head-lanes-test PRIVATE strix_tiled_core)
+        target_link_libraries(strix-hip-screened-head-lanes-test PRIVATE strix_tiled_core strix_hip_runtime)
         strix_target_warnings(strix-hip-screened-head-lanes-test)
         target_compile_options(strix-hip-screened-head-lanes-test PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
             -fno-fast-math)
@@ -5519,7 +5520,7 @@ int main() { return 0; }"
         # decode attention tests use this one variable, so a test compares against the bits the engine build computes.
         set(STRIX_HIP_EXACT_FP_OPTIONS "-ffp-contract=off")
         set_source_files_properties(src/qwen35/hip/engine.hip PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
-        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core)
+        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling)
         target_include_directories(strix_qwen35_hip_engine PRIVATE src)  # attn_core headers include "attn_core/..."
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -6226,6 +6227,7 @@ int main() { return 0; }"
         set_tests_properties(strix-hip-qwen-router-bf16-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
             ENVIRONMENT "STRIX_Q6P=1;STRIX_QWEN_ROUTER_BF16=1")
         add_executable(strix-hip-token-sampling-device-tests tests/hip_token_sampling_device_tests.hip)
+        target_include_directories(strix-hip-token-sampling-device-tests PRIVATE src)
         set_target_properties(strix-hip-token-sampling-device-tests PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-token-sampling-device-tests PRIVATE strix_hip_runtime)
@@ -8816,7 +8818,7 @@ if(STRIX_FAMILY_GLM5)
             target_compile_definitions(strix-hip-idx-wmma-glm-tests PRIVATE IDXW_GLM)
             list(APPEND strix_glm5_hip_targets strix-hip-idx-wmma-glm-tests)
             add_executable(strix-glm5-rank apps/glm_rank_main.cpp src/glm/spec/glm_spec_run.cpp)
-            target_link_libraries(strix-glm5-rank PRIVATE strix_state_cache strix_spec strix_glm5_engine strix_device_profile strix_device_hip)
+            target_link_libraries(strix-glm5-rank PRIVATE strix_state_cache strix_spec strix_serve strix_glm5_engine strix_device_profile strix_device_hip)
             target_include_directories(strix-glm5-rank PRIVATE "${STRIX_GLM5_TRELLIS_DIR}/include")
             target_compile_features(strix-glm5-rank PRIVATE cxx_std_20)
             strix_target_warnings(strix-glm5-rank)
@@ -9299,7 +9301,8 @@ if(STRIX_FAMILY_HY4)
         -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
     target_link_libraries(strix_hy4_hip PUBLIC strix_hy4_ref strix_hip_runtime strix_q4k_a8_hip_probe strix_engram strix_ds41_hip)
     target_link_libraries(strix_hy4_hip PRIVATE strix_state_cache strix_tiled_core)  # state image files; head Q8_0 transcode
-    target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec)  # DFly2 drafter pack (host) + its block preset
+    target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec strix_hip_token_sampling)  # DFly2 drafter pack (host) + its block preset
+    target_link_libraries(strix_hy4_hip PRIVATE strix-weight)  # decode_q6 ":gptq": calibration moments (calib provenance)
     strix_target_warnings(strix_hy4_hip)
     add_executable(strix-hy4-rank apps/hy4_rank_main.cpp)
     target_link_libraries(strix-hy4-rank PRIVATE strix_state_cache strix_hy4_hip strix_dist strix_device strix_spec strix_tp_xport strix_core)

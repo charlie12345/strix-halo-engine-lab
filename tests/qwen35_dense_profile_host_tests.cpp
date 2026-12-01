@@ -4,6 +4,7 @@
 // prints their identities; `--split-k exact` under fast gives back the EXACT options; explicit options override; the
 // decode and the spec CLI resolve split_k identically except the one named fast-tier case; turbo is refused.
 #include "strix/profiles/qwen_dense_cuda.hpp"
+#include "strix/qwen35/cuda_weight_source.hpp"
 #include "strix/core/dense_activation.hpp"
 #include "strix/spec/block_drafter.hpp"
 
@@ -175,6 +176,27 @@ void promotion_key() {
 }
 
 int main() {
+    {
+        using WeightSource = strix::qwen35::TurboWeights;
+        strix::gguf::FileInfo file;
+        file.tensors.push_back({"matrix.weight", {256, 256}, strix::gguf::kGgmlF8E4M3});
+        check(strix::qwen35::resolve_file_weights(WeightSource::automatic, file) == WeightSource::off,
+              "unmarked GGUF type 43 does not select Strix NVFP4");
+        file.strix_nvfp4_tile_pack = true;
+        check(strix::qwen35::resolve_file_weights(WeightSource::automatic, file) == WeightSource::converted,
+              "marked Strix pack selects converted weights without a CLI flag");
+        check(strix::qwen35::resolve_file_weights(WeightSource::converted, file) == WeightSource::converted,
+              "explicit converted source still works");
+        bool refused = false;
+        try { (void)strix::qwen35::resolve_file_weights(WeightSource::off, file); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "explicit off refuses a converted pack");
+        file.strix_nvfp4_tile_pack = false;
+        refused = false;
+        try { (void)strix::qwen35::resolve_file_weights(WeightSource::converted, file); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "explicit converted mode requires the pack marker");
+    }
     promotion_key();
     const TurboWeights all_w[] = {TurboWeights::off, TurboWeights::native, TurboWeights::onfly, TurboWeights::converted};
     const qp::Route all_r[] = {qp::Route::large_prefill, qp::Route::windows};

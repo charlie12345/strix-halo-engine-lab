@@ -1,8 +1,12 @@
 """Check the public evidence bound by the profile receipt constants."""
 
+import argparse
 import re
 from pathlib import Path
 from statistics import mean
+from subprocess import CalledProcessError
+
+from check_promotion_manifest import check_manifest
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,14 +99,52 @@ def check_inkling():
         reject_unless(doc + value in q4, f"Inkling q4 quality drift: {cpp}={value}")
 
 
+def check_minimax():
+    source = read("include/strix/profiles/minimax_pair_defaults.hpp")
+    rows = re.findall(r'^    \{"([^"]+)",\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)".*?DefaultEvidence::(\w+)\},',
+                      source, re.M | re.S)
+    names, switches = set(), set()
+    expected = {}
+    for name, switch, on, off, evidence in rows:
+        reject_unless(name not in names and switch not in switches and on != off,
+                      f"MiniMax ambiguous product default: {switch}")
+        reject_unless(evidence in ("incumbent", "policy", "pending"),
+                      f"MiniMax default missing evidence class: {switch}")
+        names.add(name)
+        switches.add(switch)
+        if evidence != "pending":
+            expected[switch] = on
+    reject_unless(rows and len(rows) == len(re.findall(r'^    \{"', source, re.M)),
+                  "MiniMax defaults must declare their evidence class")
+    arms = {}
+    for line in read("tests/fixtures/minimax_production_receipt.txt").splitlines():
+        if line.startswith("receipt "):
+            arm = line.split()[1]
+            reject_unless(arm not in arms, f"MiniMax duplicate receipt: {arm}")
+            arms[arm] = {}
+        elif line.startswith("env "):
+            key, sep, value = line[4:].partition("=")
+            reject_unless(sep and arms and key not in arms[arm], f"MiniMax ambiguous receipt field: {key}")
+            arms[arm][key] = value
+    reject_unless(set(arms) == {"rank", "serve"}, "MiniMax requires rank and serve receipts")
+    for arm, values in arms.items():
+        drift = sorted(key for key in expected.keys() | values.keys() if expected.get(key) != values.get(key))
+        reject_unless(not drift, f"MiniMax {arm} production defaults drift: {', '.join(drift)}")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", help="revision for the historical promotion ratchet")
+    args = parser.parse_args()
     try:
         check_doc_links()
         check_qwen()
         check_inkling()
-    except (OSError, ValueError, IndexError) as error:
+        check_minimax()
+        promotions = check_manifest(args.base)
+    except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError, OverflowError, CalledProcessError) as error:
         raise SystemExit(f"profile receipts: {error}") from error
-    print("profile receipts: public links and recorded fields agree")
+    print(f"profile receipts: public links and recorded fields agree ({promotions} sealed bands)")
 
 
 if __name__ == "__main__":

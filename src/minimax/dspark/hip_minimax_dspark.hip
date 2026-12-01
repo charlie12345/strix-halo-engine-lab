@@ -716,22 +716,24 @@ DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(option
         staged_pos_.push_back(0);
     }
     constexpr std::size_t chunk = 32;  // context rows per launch
-    r_ = alloc<float>(block * hidden);
-    x_ = alloc<float>(block * hidden);
-    q_ = alloc<float>(block * q_width);
-    kb_ = alloc<float>(block * kv_width);
-    vb_ = alloc<float>(block * kv_width);
-    att_ = alloc<float>(block * q_width);
-    o_ = alloc<float>(block * hidden);
-    gate_ = alloc<float>(block * inter);
-    up_ = alloc<float>(block * inter);
-    y_ = alloc<float>(block * hidden);
+    const std::size_t block_rows = opt_.packed_blocks ? 32U : block;
+    r_ = alloc<float>(block_rows * hidden);
+    x_ = alloc<float>(block_rows * hidden);
+    q_ = alloc<float>(block_rows * q_width);
+    kb_ = alloc<float>(block_rows * kv_width);
+    vb_ = alloc<float>(block_rows * kv_width);
+    att_ = alloc<float>(block_rows * q_width);
+    o_ = alloc<float>(block_rows * hidden);
+    gate_ = alloc<float>(block_rows * inter);
+    up_ = alloc<float>(block_rows * inter);
+    y_ = alloc<float>(block_rows * hidden);
     ctx_fc_ = alloc<float>(chunk * hidden);
     ctx_c_ = alloc<float>(chunk * hidden);
     ctx_k_ = alloc<float>(chunk * kv_width);
     ctx_v_ = alloc<float>(chunk * kv_width);
-    kb16_ = alloc<std::uint16_t>(std::max<std::size_t>(block, chunk) * kv_width);
-    vb16_ = alloc<std::uint16_t>(block * kv_width);
+    kb16_ = alloc<std::uint16_t>(std::max(block_rows, static_cast<std::size_t>(chunk)) * kv_width);
+    vb16_ = alloc<std::uint16_t>(block_rows * kv_width);
+    if (opt_.packed_blocks) batch_logits_ = alloc<float>(kBatchBlocks * block * vocab);
     if (opt_.attn_chunk != 0 && opt_.attn_chunk != kChunk) throw std::invalid_argument("dspark: attn_chunk must be 0 or 64");
     const std::size_t max_chunks = (kKeysMax + kChunk - 1) / kChunk;
     att_s_ = alloc<float>(static_cast<std::size_t>(block) * heads * kKeysMax);
@@ -964,71 +966,112 @@ void DeviceDrafter::append_now(std::uint32_t slot, const float* taps_rows, std::
 
 void DeviceDrafter::forward_block(std::uint32_t slot, const std::uint16_t* anchor_row, const std::uint16_t* noise_row, std::uint64_t position,
                           hipStream_t st) {
-    if (slot >= opt_.slots) throw std::invalid_argument("dspark: block slot");
-    flush(slot, st);
-    if (position + block > opt_.capacity) throw std::out_of_range("dspark: block beyond capacity");
-    const std::uint64_t first = position > context_keys ? position - context_keys : 0;
-    const auto ctx = static_cast<std::uint32_t>(position - first);
-    for (std::uint64_t p = first; p < position; ++p)
-        if (ring_pos_[slot][p % window] != static_cast<std::int64_t>(p))
-            throw std::runtime_error("dspark block: context position " + std::to_string(p) + " missing from the ring");
-    const std::size_t nr = static_cast<std::size_t>(block) * hidden;
-    hipLaunchKernelGGL(embed_block_kernel, dim3(block), dim3(256), 0, st, anchor_row, noise_row, r_);
+    const BlockInput lane{slot, anchor_row, position};
+    forward_blocks(std::span(&lane, 1), noise_row, st);
+}
+
+void DeviceDrafter::forward_blocks(std::span<const BlockInput> lanes, const std::uint16_t* noise_row, hipStream_t st) {
+    if (lanes.empty() || lanes.size() > (opt_.packed_blocks ? kBatchBlocks : 1U))
+        throw std::invalid_argument("dspark: invalid block batch width");
+    std::array<std::uint64_t, kBatchBlocks> firsts{};
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const auto [slot, anchor, position] = lanes[i];
+        if (slot >= opt_.slots) throw std::invalid_argument("dspark: block slot");
+        flush(slot, st);
+        if (position + block > opt_.capacity) throw std::out_of_range("dspark: block beyond capacity");
+        auto& first = firsts[i];
+        first = position > context_keys ? position - context_keys : 0U;
+        for (std::uint64_t p = first; p < position; ++p)
+            if (ring_pos_[slot][p % window] != static_cast<std::int64_t>(p))
+                throw std::runtime_error("dspark block: context position " + std::to_string(p) + " missing from the ring");
+        hipLaunchKernelGGL(embed_block_kernel, dim3(block), dim3(256), 0, st, anchor, noise_row, r_ + i * block * hidden);
+    }
+    const std::size_t live_rows = lanes.size() * block;
+    const std::size_t rows = lanes.size() == 1U ? block : 32U;
+    if (rows > live_rows)
+        hip_ok(hipMemsetAsync(r_ + live_rows * hidden, 0, (rows - live_rows) * hidden * sizeof(float), st), "block padding");
+    const std::size_t nr = rows * hidden;
     for (std::uint32_t L = 0; L < layers; ++L) {
         const LayerWeights& w = dev_.layer[L];
-        rms_norm(r_, w.input_norm, block, x_, st);
-        linear_group(L, {lin_q, lin_k, lin_v}, x_, block, {q_, kb_, vb_}, st);
-        head_norm_rope(q_, block, heads, w.q_norm, position, st);
-        hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(block * kv_heads, 8)), dim3(256), 0, st, kb_, block, kv_heads,
-                           w.k_norm, rope_cos_, rope_sin_, position, kb16_);
-        hipLaunchKernelGGL(to_bf16_kernel, dim3(blocks_of(block * kv_width, 256)), dim3(256), 0, st, vb_, vb16_,
-                           static_cast<std::size_t>(block) * kv_width);
-        const std::size_t off = static_cast<std::size_t>(L) * window * kv_width;
-        if (opt_.attn_chunk == 0 || ctx + block <= kChunk) {  // one chunk is the v1 order: the single-kernel path, same bits
-            hipLaunchKernelGGL(attention_kernel, dim3(block * heads), dim3(128), (ctx + block) * sizeof(float), st, q_,
-                               ring_k_[slot] + off, ring_v_[slot] + off, kb16_, vb16_, first, ctx, att_);
-        } else {
-            const std::uint32_t keys = ctx + block, chunks = (keys + kChunk - 1) / kChunk;
-            if (opt_.attn_variant == 1)
-                hipLaunchKernelGGL(attn_scores2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, q_, ring_k_[slot] + off, kb16_, first, ctx,
-                                   att_s_);
-            else if (opt_.attn_variant == 2 || opt_.attn_variant == 3)
-                hipLaunchKernelGGL((attn_scores3_kernel<0>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q_, ring_k_[slot] + off,
-                                   kb16_, first, ctx, att_s_);
-            else if (opt_.attn_variant == 4)
-                hipLaunchKernelGGL((attn_scores3_kernel<8>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q_, ring_k_[slot] + off,
-                                   kb16_, first, ctx, att_s_);
-            else if (opt_.attn_variant == 5)
-                hipLaunchKernelGGL((attn_scores3_kernel<12>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q_, ring_k_[slot] + off,
-                                   kb16_, first, ctx, att_s_);
-            else
-                hipLaunchKernelGGL(attn_scores_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, q_, ring_k_[slot] + off, kb16_, first,
-                                   ctx, att_s_);
-            hipLaunchKernelGGL(attn_exp_kernel, dim3(block * heads), dim3(256), 0, st, att_s_, keys);
-            if (opt_.attn_variant == 1)
-                hipLaunchKernelGGL(attn_pv2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, att_s_, ring_v_[slot] + off, vb16_, first, ctx,
-                                   att_po_, att_ps_);
-            else if (opt_.attn_variant >= 3)
-                hipLaunchKernelGGL(attn_pv3_kernel, dim3(kv_heads, chunks, block), dim3(128), 0, st, att_s_, ring_v_[slot] + off, vb16_, first,
-                                   ctx, att_po_, att_ps_);
-            else
-                hipLaunchKernelGGL(attn_pv_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, att_s_, ring_v_[slot] + off, vb16_, first,
-                                   ctx, att_po_, att_ps_);
-            hipLaunchKernelGGL(attn_combine_kernel, dim3(block * heads), dim3(head_dim), 0, st, att_po_, att_ps_, chunks, att_);
+        rms_norm(r_, w.input_norm, rows, x_, st);
+        linear_group(L, {lin_q, lin_k, lin_v}, x_, rows, {q_, kb_, vb_}, st);
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto slot = lanes[i].slot;
+            const auto position = lanes[i].position;
+            const auto first = firsts[i];
+            const auto ctx = static_cast<std::uint32_t>(position - first);
+            auto* q = q_ + i * block * q_width;
+            auto* k = kb_ + i * block * kv_width;
+            auto* v = vb_ + i * block * kv_width;
+            auto* k16 = kb16_ + i * block * kv_width;
+            auto* v16 = vb16_ + i * block * kv_width;
+            auto* att = att_ + i * block * q_width;
+            head_norm_rope(q, block, heads, w.q_norm, position, st);
+            hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(block * kv_heads, 8)), dim3(256), 0, st, k, block,
+                               kv_heads, w.k_norm, rope_cos_, rope_sin_, position, k16);
+            hipLaunchKernelGGL(to_bf16_kernel, dim3(blocks_of(block * kv_width, 256)), dim3(256), 0, st, v, v16,
+                               static_cast<std::size_t>(block) * kv_width);
+            const std::size_t off = static_cast<std::size_t>(L) * window * kv_width;
+            if (opt_.attn_chunk == 0 || ctx + block <= kChunk) {  // one chunk is the v1 order: the single-kernel path, same bits
+                hipLaunchKernelGGL(attention_kernel, dim3(block * heads), dim3(128), (ctx + block) * sizeof(float), st, q,
+                                   ring_k_[slot] + off, ring_v_[slot] + off, k16, v16, first, ctx, att);
+            } else {
+                const std::uint32_t keys = ctx + block, chunks = (keys + kChunk - 1) / kChunk;
+                if (opt_.attn_variant == 1)
+                    hipLaunchKernelGGL(attn_scores2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, q, ring_k_[slot] + off, k16, first, ctx,
+                                       att_s_);
+                else if (opt_.attn_variant == 2 || opt_.attn_variant == 3)
+                    hipLaunchKernelGGL((attn_scores3_kernel<0>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q, ring_k_[slot] + off,
+                                       k16, first, ctx, att_s_);
+                else if (opt_.attn_variant == 4)
+                    hipLaunchKernelGGL((attn_scores3_kernel<8>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q, ring_k_[slot] + off,
+                                       k16, first, ctx, att_s_);
+                else if (opt_.attn_variant == 5)
+                    hipLaunchKernelGGL((attn_scores3_kernel<12>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q, ring_k_[slot] + off,
+                                       k16, first, ctx, att_s_);
+                else
+                    hipLaunchKernelGGL(attn_scores_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, q, ring_k_[slot] + off, k16, first,
+                                       ctx, att_s_);
+                hipLaunchKernelGGL(attn_exp_kernel, dim3(block * heads), dim3(256), 0, st, att_s_, keys);
+                if (opt_.attn_variant == 1)
+                    hipLaunchKernelGGL(attn_pv2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, att_s_, ring_v_[slot] + off, v16, first, ctx,
+                                       att_po_, att_ps_);
+                else if (opt_.attn_variant >= 3)
+                    hipLaunchKernelGGL(attn_pv3_kernel, dim3(kv_heads, chunks, block), dim3(128), 0, st, att_s_, ring_v_[slot] + off, v16, first,
+                                       ctx, att_po_, att_ps_);
+                else
+                    hipLaunchKernelGGL(attn_pv_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, att_s_, ring_v_[slot] + off, v16, first,
+                                       ctx, att_po_, att_ps_);
+                hipLaunchKernelGGL(attn_combine_kernel, dim3(block * heads), dim3(head_dim), 0, st, att_po_, att_ps_, chunks, att);
+            }
         }
-        linear(L, lin_o, att_, block, o_, st);
+        if (rows > live_rows)
+            hip_ok(hipMemsetAsync(att_ + live_rows * q_width, 0, (rows - live_rows) * q_width * sizeof(float), st),
+                   "block attention padding");
+        linear(L, lin_o, att_, rows, o_, st);
         hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
                            nr, core::pointwise::NativeAdd{r_, o_, r_});
-        rms_norm(r_, w.post_norm, block, x_, st);
-        linear_group(L, {lin_gate, lin_up}, x_, block, {gate_, up_}, st);
-        hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(static_cast<std::size_t>(block) * inter, 256)), dim3(256), 0, st, gate_, up_,
-                           static_cast<std::size_t>(block) * inter);
-        linear(L, lin_down, gate_, block, o_, st);
+        rms_norm(r_, w.post_norm, rows, x_, st);
+        linear_group(L, {lin_gate, lin_up}, x_, rows, {gate_, up_}, st);
+        hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(rows * inter, 256)), dim3(256), 0, st, gate_, up_,
+                           rows * inter);
+        linear(L, lin_down, gate_, rows, o_, st);
         hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
                            nr, core::pointwise::NativeAdd{r_, o_, r_});
     }
-    rms_norm(r_, dev_.final_norm, block, y_, st);
+    rms_norm(r_, dev_.final_norm, rows, y_, st);
     hip_ok(hipGetLastError(), "block");
+}
+
+void DeviceDrafter::save_block_logits(std::size_t index, const float* logits, std::size_t width, hipStream_t st) {
+    if (!batch_logits_ || index >= kBatchBlocks || width == 0U || width > vocab)
+        throw std::invalid_argument("dspark: invalid batch logits extent");
+    hip_ok(hipMemcpyAsync(batch_logits_ + index * block * width, logits, block * width * sizeof(float),
+                          hipMemcpyDeviceToDevice, st), "save block logits");
+}
+
+const float* DeviceDrafter::block_logits_row(std::size_t index, std::size_t row, std::size_t width) const {
+    return batch_logits_ + (index * block + row) * width;
 }
 
 void DeviceDrafter::markov_step(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out,

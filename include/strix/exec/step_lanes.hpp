@@ -12,6 +12,7 @@
 // Padding: a program of width W serves R <= W requests. Rows [R, W) repeat row 0's slot, position and id
 // with every flag clear: they are never picked and every kernel that WRITES session state skips them.
 
+#include "strix/exec/cohort_limits.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/state/lane_view.hpp"
 
@@ -162,7 +163,6 @@ struct CohortWindow {
 
 // The table descriptor has its own layout version. It leaves StepBlock and its 32-row mask intact.
 inline constexpr std::uint32_t kCohortTableVersion = 1U;
-inline constexpr std::uint32_t kCohortTableMaxRows = 512U;
 inline constexpr std::array<std::uint32_t, 11> kCohortTableWidths{1U, 2U, 4U, 8U, 16U, 32U, 64U, 96U, 128U, 256U, 512U};
 
 enum class CohortStepClass : std::uint8_t { decode, verify, mixed };
@@ -208,6 +208,30 @@ struct CohortTableSubmission {
     CohortTableHeader header;
     std::span<const CohortTableRow> rows;
 };
+
+// A synchronous decode owner supplies the currently leased slots. There is one
+// row per slot and no deferred generation check. Validate before writing any rows.
+[[nodiscard]] inline CohortTableSubmission fill_cohort_decode_table(
+    std::span<CohortTableRow> table, std::span<const CohortLane> lanes,
+    std::uint32_t slots, std::uint32_t context) {
+    if (lanes.empty() || lanes.size() > table.size() || table.size() > kCohortTableMaxRows)
+        throw std::invalid_argument("invalid cohort decode table width");
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        const auto& lane = lanes[row];
+        if (lane.slot >= slots || lane.position >= context)
+            throw std::out_of_range("cohort decode lane outside the slot directory or the context");
+        if (std::ranges::find(lanes.first(row), lane.slot, &CohortLane::slot) != lanes.first(row).end())
+            throw std::invalid_argument("two cohort decode lanes share a slot");
+    }
+    const auto active = static_cast<std::uint32_t>(lanes.size());
+    const auto& first = lanes.front();
+    std::ranges::fill(table.subspan(active), CohortTableRow{0U, first.position, first.slot, 0U, 0U, 0U, 0U});
+    for (std::uint32_t row = 0; row < active; ++row) {
+        const auto& lane = lanes[row];
+        table[row] = {lane.token, lane.position, lane.slot, step_valid | step_sample, row, 0U, 0U};
+    }
+    return {{kCohortTableVersion, static_cast<std::uint32_t>(table.size()), active, active}, table};
+}
 
 [[nodiscard]] constexpr std::uint32_t cohort_table_width(
     std::uint32_t rows, std::uint32_t capacity, CohortWidths strategy,

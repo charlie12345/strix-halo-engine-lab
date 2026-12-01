@@ -151,7 +151,7 @@ serve C1 43.58 -> 48.00 tok/s; every run exact):
 | rank / batch `--tp-attention --engram-direct` | on (TP attention with two ranks) | `--no-tp-attention`, `--engram-mapped` |
 | prefill `STRIX_DS41_EXPERT_TP=0` (EP prefill) | on | an explicit value |
 | serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens); FAST / TURBO: a 32,768-row capacity first when it fits, so a fresh in-band prompt without cache capture can run as one D1 piece with the same replay admission as the pair CLI (default pieces stay 16384), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
-| serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft (and the vocabulary's `core48k.bin` / `core32k.bin`) are found; off with `STRIX_DS41_BATCH_ROWS16=1` or `--prefix-session-snapshots` | `--no-dspark`, `--dspark-vocab full` |
+| serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft is found; the restricted vocabulary also requires `core48k.bin` and `core32k.bin`; explicit prefix session snapshots use the plain target | `--no-dspark`, `--dspark-vocab full` |
 
 `<packs>` is `STRIX_DS41_PACKS` when set, else `<model dir>/packs`, else the model's directory (`STRIX_DS41_PACKS=0`:
 no packs). An argument on the command line wins over the default, a variable already in the environment is never changed,
@@ -169,6 +169,15 @@ session reason OFF_REASON
 ```
 
 All four apps print these session lines, including under `STRIX_DS41_BASELINE=1`.
+The default text server uses the shared cohort scheduler. It can group eligible
+prompts in one device prefill pass and verify up to 16 target rows in one
+forward. Each request still has an eight-row window limit. When the discovered
+DSpark asset is present, the scheduler budgets its proposals against those
+same target rows. Use `--no-dspark` to compare plain decode at the same width.
+The native route is available through `--serve-route native` and is selected
+automatically for explicit native-only startup features such as vision, a KV
+pool or frame imports. Use the native route for HTTP state imports.
+
 Serve also reports `session cache: off (OFF_REASON)` on stderr when sessions are
 not admitted, including a plain invocation. With the current empty qualification
 table, the reason is `route not yet GPU-qualified: tp2-http-target` or

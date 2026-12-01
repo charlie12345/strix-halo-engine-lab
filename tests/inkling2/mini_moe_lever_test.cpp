@@ -114,10 +114,37 @@ void test_controller_planes() {
 }
 
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
+void test_wide_grouped_decode() {
+    namespace lp = strix::lowprec;
+    using enum strix::weight::microscaled::MatrixFormat;
+    const auto capability = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120));
+    require(!capability.admits(32U, nvfp4) && capability.admits(33U, nvfp4) &&
+            capability.admits(512U, mxfp8) && !capability.admits(513U, mxfp8) && !capability.admits(64U, sp3),
+            "grouped BF16 decode only admits the implemented widths and weight storage");
+    require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151)).admits(64U, nvfp4) &&
+            !lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
+            "unbound grouped decode devices decline the candidate");
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto args = inputs(name);
+        auto baseline = profile::resolve(mini::kMiniProfile, args);
+        require(!mini::mini_wide_grouped_moe(baseline), "wide grouped MoE defaults to off before qualification");
+        args.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "1" : nullptr;
+        };
+        bool admitted = false;
+        try {
+            admitted = mini::mini_wide_grouped_moe(profile::resolve(mini::kMiniProfile, args));
+        } catch (const std::invalid_argument&) {
+            require(name == profile::Name::standard, "FAST and TURBO expose the candidate for qualification");
+        }
+        require(admitted == (name != profile::Name::standard), "EXACT cannot select grouped MoE by the candidate switch");
+    }
+}
+
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 28U,
-            "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
+    require(mini::kMiniProfile.table.size() == 29U + 3U + 1U + 1U,
+            "W4A4, down image, prepared round fold, narrow experts, affine experts, controller planes, projected-bias, served route, "
             "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows and the dense A4W4 row");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
@@ -497,6 +524,8 @@ struct FakeDecoder {
     void set_route_prune(bool selected) { prune = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
     bool set_prepared_round_fold(bool selected) { fold = selected; return selected && folds; }
+    bool fp8_attention = false;
+    void set_prompt_fp8_attention(bool selected) { fp8_attention = selected; }
     void set_moe_w4a4(strix::moe_core::grouped_w4a4::Activations a) { w4a4 = a; }
     bool set_combine_image(bool selected) { ++image_calls; image = selected; return selected && runs; }
     mini::MiniHead set_screened_head(bool selected) {
@@ -506,6 +535,40 @@ struct FakeDecoder {
     unsigned dense = 0xFFU;
     bool set_dense_a4w4(unsigned roles) { dense = roles; return roles != 0U && runs; }
 };
+
+void test_prefill_measurement_options() {
+    using A = strix::moe_core::grouped_w4a4::Activations;
+    for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto in = inputs(tier);
+        const auto off = profile::resolve(mini::kMiniProfile, in);
+        require(!mini::mini_prompt_fp8_attention(off) && !mini::mini_prompt_batch(off), "new prompt arms default off");
+        in.env = [](const char* key) -> const char* {
+            if (std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0) return "attn";
+            if (std::strcmp(key, "STRIX_INK_PREFILL_BATCH") == 0) return "1";
+            return nullptr;
+        };
+        bool rejected = false;
+        try {
+            const auto candidate = profile::resolve(mini::kMiniProfile, in);
+            FakeDecoder decoder;
+            static_cast<void>(mini::configure_mini_decoder(decoder, candidate));
+            require(decoder.fp8_attention && decoder.w4a4 == A::bf16, "FP8 attention can be measured with BF16 experts");
+            require(mini::mini_prompt_batch(candidate) && candidate.fingerprint() != off.fingerprint(),
+                    "batch and attention carry an experimental profile identity");
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected == (tier == profile::Name::standard), "EXACT refuses bit-changing prefill candidates");
+    }
+    auto in = inputs(profile::Name::fast);
+    in.env = [](const char* key) -> const char* {
+        if (std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0) return "attn";
+        return std::strcmp(key, "STRIX_INK_MOE_W4A4") == 0 ? "r2" : nullptr;
+    };
+    FakeDecoder decoder;
+    static_cast<void>(mini::configure_mini_decoder(decoder, profile::resolve(mini::kMiniProfile, in)));
+    require(decoder.fp8_attention && decoder.w4a4 == A::nvfp4_r2, "FP8 attention preserves selected W4A4 experts");
+}
 
 // The dense A4W4 measurement is explicit and can select a subset of the projections.
 void test_dense_a4w4() {
@@ -930,8 +993,9 @@ void test_narrow_experts() {
     const auto& lever = mini::kMiniProfile.table[3];
     require(lever.name == mini::kMiniExpertsNvfp4 && lever.name == "moe.experts.mxfp8-nvfp4@1", "narrow identity");
     require(lever.env == "STRIX_MOE_EXPERTS_NVFP4" && lever.off == "0" && lever.builtin == "0", "narrow off switch");
-    require(lever.kind == profile::Kind::bit_changing && lever.value[0].empty() && lever.value[3] == "1",
-            "narrow: exact off, turbo target on");
+    require(lever.kind == profile::Kind::bit_changing && lever.value[0].empty() &&
+            lever.value[1] == "optimal21" && lever.value[3] == "optimal21",
+            "narrow: exact off, optimal21 is the pending FAST/TURBO target");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
         require(!lever.ready[column] && !lever.provisional[column], "narrow row stays opt-in until measured");
     require(!mini::mini_experts_nvfp4(profile::resolve(mini::kMiniProfile, inputs(profile::Name::standard))),
@@ -956,6 +1020,12 @@ void test_narrow_experts() {
         require(opted.qualification() == "unqualified: " + std::string(mini::kMiniExpertsNvfp4),
                 "explicit narrow opt-in is unqualified");
         require(!mini::mini_moe_w4a4(opted), "the narrow switch leaves the W4A4 lever alone");
+        using Search = strix::weight::microscaled::Nvfp4ScaleSearch;
+        require(mini::mini_expert_nvfp4_policy(opted) == Search::mse_radius2, "legacy switch keeps its search policy");
+        options.tier = inputs(tier, nullptr, nullptr, nullptr, "optimal21");
+        const auto optimal = mini::resolve_mini_profile(options, true);
+        require(mini::mini_expert_nvfp4_policy(optimal) == Search::mse_optimal21 &&
+                optimal.qualification() == opted.qualification(), "optimal21 has its own pending switch value");
         options.tier = inputs(tier, nullptr, nullptr, nullptr, "0");
         require(!mini::mini_experts_nvfp4(mini::resolve_mini_profile(options, true)), "narrow off switch");
     }
@@ -967,6 +1037,19 @@ void test_narrow_experts() {
         refused = true;
     }
     require(refused, "malformed narrow switch must be refused");
+
+    options.tier = inputs(profile::Name::fast, nullptr, nullptr, nullptr, nullptr);
+    options.tier.env = [](const char* key) { return std::strcmp(key, "STRIX_MOE_EXPERTS_C1") == 0 ? "1" : nullptr; };
+    const auto affine = mini::resolve_mini_profile(options, true);
+    require(mini::mini_experts_affine4(affine) && !mini::mini_experts_nvfp4(affine),
+            "affine banks have a separate explicit selection");
+    bool refused_cuda = false;
+    try {
+        mini::require_mini_expert_consumer(affine, true, false);
+    } catch (const std::invalid_argument&) {
+        refused_cuda = true;
+    }
+    require(refused_cuda, "CUDA must refuse HIP affine expert banks");
 }
 // r65 #1162.1 and the text-only property: with the image recipe unset, every profile resolves to exactly what the
 // table without the row resolves (receipt, notice, qualification, fingerprint), so a text run's identity is unchanged,
@@ -1243,10 +1326,41 @@ void test_served_route() {
     }
 }
 
+void test_tensor_formats() {
+    using strix::lowprec::TensorWeight;
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        const auto defaults = profile::resolve(mini::kMiniProfile, inputs(name));
+        const auto inactive = mini::mini_tensor_weights(defaults, false);
+        require(!inactive.target() && inactive.drafter == TensorWeight::bf16, "formats await scoped qualification");
+        auto request = inputs(name);
+        request.env = [](const char* key) -> const char* {
+            return std::string_view(key).starts_with("STRIX_INK_TENSOR_") ? "1" : nullptr;
+        };
+        const auto candidate = profile::resolve(mini::kMiniProfile, request);
+        if (name == profile::Name::standard) {
+            bool refused = false;
+            try { (void)mini::mini_tensor_weights(candidate, false); }
+            catch (const std::invalid_argument&) { refused = true; }
+            require(refused, "EXACT refuses packed projection weights");
+            continue;
+        }
+        const auto cuda = mini::mini_tensor_weights(candidate, false);
+        const auto hip = mini::mini_tensor_weights(candidate, true);
+        require(cuda.head == TensorWeight::int8_row && cuda.drafter == TensorWeight::int8_row &&
+                cuda.qkvr == TensorWeight::e4m3_row && cuda.wo == TensorWeight::e4m3_row &&
+                hip.head == TensorWeight::w6_group32 && hip.drafter == TensorWeight::w6_group32 &&
+                hip.qkvr == TensorWeight::w8_group32 && hip.wo == TensorWeight::w6_group32,
+                "FAST and TURBO use the backend's TOML formats");
+    }
+}
+
 int main() {
     try {
         test_row();
+        test_wide_grouped_decode();
+        test_tensor_formats();
         test_prompt_fp8_resolution();
+        test_prefill_measurement_options();
         test_exact_decode_launch_switches();
         test_vision_recipe_row();
         test_served_route();

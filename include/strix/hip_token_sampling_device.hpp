@@ -8,6 +8,11 @@
 
 namespace strix {
 
+void hip_prepare_resident_verify(const ResidentVerify&, void* stream);
+void hip_decide_resident_greedy(const exec::ResidentDraftVerifyInput*, const session::ResidentVerifyMetadata*,
+    const std::uint32_t* target_tokens, exec::ResidentDraftVerifyOutput*, void* stream);
+
+
 class HipTokenSamplerDevice {
 public:
     [[nodiscard]] static std::uint64_t scratch_bytes(std::uint32_t vocabulary, std::uint32_t max_rows);
@@ -22,6 +27,7 @@ public:
     // same transform share one kernel sequence (plan_device_sample_enqueues) and the call waits once; the tokens
     // equal one decide call per group.
     [[nodiscard]] std::vector<TokenDecision> decide(std::span<const DeviceSampleGroup> groups,void* stream);
+    void enqueue_resident(const TokenSamplingPolicy&, SampledAcceptance, const ResidentSampleRows&, void* stream);
     [[nodiscard]] std::uint64_t host_fallbacks() const noexcept;
     struct Impl; // also used by the testing functions
 private:

@@ -8,9 +8,12 @@
 #pragma once
 
 #include "strix/spec/wide_window.hpp"
+#include "strix/serve/row_budget.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
+#include <span>
 #include <vector>
 
 namespace strix::cuda::qwen_cohort {
@@ -30,20 +33,23 @@ struct Window {
 
 // Session counts of the windows of one step: max(ceil(n / budget), ceil(n / 8)) windows (every session >= 1 row, at most 8
 // sessions per window), sizes differing by at most one, larger first.
-inline std::vector<std::uint32_t> window_sizes(std::uint32_t sessions, std::uint32_t budget = kWindowRows) {
+inline std::vector<std::uint32_t> window_sizes(std::uint32_t sessions, std::uint32_t budget = kWindowRows,
+                                              std::uint32_t session_limit = kMaxWindowSessions) {
     std::vector<std::uint32_t> sizes;
     if (sessions == 0 || budget == 0) return sizes;
-    const std::uint32_t k = std::max((sessions + budget - 1U) / budget, (sessions + kMaxWindowSessions - 1U) / kMaxWindowSessions);
+    const auto width = std::min(budget, std::clamp(session_limit, 1U, kMaxWindowSessions));
+    const std::uint32_t k = (sessions + width - 1U) / width;
     for (std::uint32_t w = 0; w < k; ++w) sizes.push_back(sessions / k + (w < sessions % k ? 1U : 0U));
     return sizes;
 }
 
 // want[i] >= 1: rows session i would use (1 + its drafts); 0 is read as 1.
-inline std::vector<Window> pack(const std::vector<std::uint32_t>& want, std::uint32_t budget = kWindowRows) {
+inline std::vector<Window> pack(const std::vector<std::uint32_t>& want, std::uint32_t budget = kWindowRows,
+                                std::uint32_t session_limit = kMaxWindowSessions) {
     std::vector<Window> out;
     if (budget == 0) return out;
     std::uint32_t next = 0;
-    for (const auto size : window_sizes(static_cast<std::uint32_t>(want.size()), budget)) {
+    for (const auto size : window_sizes(static_cast<std::uint32_t>(want.size()), budget, session_limit)) {
         Window w;
         for (std::uint32_t j = 0; j < size; ++j) w.entries.push_back({next + j, 1U});
         std::uint32_t spare = budget - size;
@@ -75,9 +81,10 @@ inline std::uint32_t draft_depth_cap(std::uint32_t window_sessions, std::uint32_
 }
 
 // The window size (sessions) of the session at `index` among `sessions` (pack's split).
-inline std::uint32_t window_of(std::uint32_t index, std::uint32_t sessions, std::uint32_t budget = kWindowRows) {
+inline std::uint32_t window_of(std::uint32_t index, std::uint32_t sessions, std::uint32_t budget = kWindowRows,
+                              std::uint32_t session_limit = kMaxWindowSessions) {
     std::uint32_t first = 0;
-    for (const auto size : window_sizes(sessions, budget)) {
+    for (const auto size : window_sizes(sessions, budget, session_limit)) {
         if (index < first + size) return size;
         first += size;
     }
@@ -114,6 +121,64 @@ inline double expected_tokens(std::uint32_t rows, double p) {
 inline double window_ms(std::uint32_t rows, const WideModel& m) {
     return rows <= kWindowRows ? m.a_ms + m.b_ms * rows : m.wide_ms;
 }
+
+struct PricedWindows {
+    std::uint32_t budget = kWindowRows;
+    std::uint32_t session_limit = kMaxWindowSessions;
+    std::vector<std::uint32_t> rows;
+};
+
+// Price the physical verify passes with the same row planner as CohortDecoder. A smaller
+// segment limit can buy draft rows even when every anchor fills a plain physical pass.
+inline PricedWindows price_windows(std::span<const serve::LaneDemand> lanes, std::uint32_t budget,
+                                    const WideModel& model, double draft_row_ms,
+                                    bool compare_narrow = true, std::span<const double> verify_ms = {}) {
+    PricedWindows best;
+    double best_rate = -1.0;
+    serve::RowPlanner planner;
+    double prior_sum = 0.0, observed_sum = 0.0;
+    for (std::size_t i = 0; i < verify_ms.size() && i < kMaxWindowRows; ++i) {
+        if (verify_ms[i] <= 0.0) continue;
+        observed_sum += verify_ms[i];
+        prior_sum += window_ms(static_cast<std::uint32_t>(i + 1U), model);
+    }
+    const double scale = prior_sum > 0.0 ? observed_sum / prior_sum : 1.0;
+    const auto price = [&](std::uint32_t row_limit, std::uint32_t session_limit) {
+        PricedWindows plan{row_limit, session_limit, {}};
+        plan.rows.reserve(lanes.size());
+        double ms = 0.0, tokens = 0.0;
+        std::size_t next = 0;
+        for (const auto size : window_sizes(static_cast<std::uint32_t>(lanes.size()), row_limit, session_limit)) {
+            std::array<double, kMaxWindowRows> cycle_ms{};
+            // RowPlanner's measured-width table replaces the linear term for that
+            // width. Add the estimated MTP wall for the extra rows explicitly.
+            for (std::uint32_t rows = size; rows <= cycle_ms.size(); ++rows) {
+                const double observed = rows <= verify_ms.size() ? verify_ms[rows - 1U] : 0.0;
+                const double verify = observed > 0.0 ? observed : scale * window_ms(rows, model);
+                cycle_ms[rows - 1U] = verify + draft_row_ms * (rows - size);
+            }
+            const serve::CycleCost cost{model.a_ms, model.b_ms, 0.0, draft_row_ms, 0.0, cycle_ms};
+            serve::RowLimits limits;
+            limits.rows_per_forward = row_limit;
+            const auto& pass = planner.plan(lanes.subspan(next, size), cost, limits, model.accept);
+            ms += pass.expected_ms;
+            tokens += pass.expected_tokens;
+            plan.rows.insert(plan.rows.end(), pass.rows.begin(), pass.rows.end());
+            next += size;
+        }
+        const double rate = ms > 0.0 ? tokens / ms : 0.0;
+        if (rate > best_rate * (1.0 + model.min_gain)) {
+            best_rate = rate;
+            best = std::move(plan);
+        }
+    };
+    const auto narrow = compare_narrow ? std::min(budget, kWindowRows) : budget;
+    price(narrow, kMaxWindowSessions);
+    if (budget > narrow) price(budget, kMaxWindowSessions);
+    price(narrow, std::max(1U, narrow / 2U));
+    return best;
+}
+
 // tokens per ms of a step of `sessions` sessions (each wanting 1 + depth rows, depth capped as the step caps it)
 inline double step_rate(std::uint32_t sessions, std::uint32_t depth, DepthPolicy policy, std::uint32_t budget, const WideModel& m) {
     std::vector<std::uint32_t> want(sessions);

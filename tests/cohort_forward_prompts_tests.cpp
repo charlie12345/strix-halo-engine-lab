@@ -86,9 +86,12 @@ public:
             riding_rows += m.tokens.size();
         }
         check(prompt <= limits_.rows, "prompt rows within the forward limit");
-        check(prompt + tokens.size() <= rows_, "mixed forward within rows_per_forward");
-        // the decoder fills the forward's rows decode first: each decoding lane's certain row is in, whatever rides
-        check(groups.size() + prompt <= rows_, "certain rows before prompt rows");
+        const auto cap = limits_.co_forward_rows != 0U ? limits_.co_forward_rows : rows_;
+        check(prompt + tokens.size() <= cap, "mixed forward within its physical row limit");
+        check(limits_.decode_windows || groups.size() == tokens.size(), "certain-row-only mixed pass");
+        if (reject_forward) throw std::runtime_error("injected co-forward failure");
+        max_members = std::max(max_members, prompts.size());
+        max_mixed_rows = std::max(max_mixed_rows, prompt + tokens.size());
         run_groups(groups, tokens, top);
         ++forwards;
         ++mixed_forwards;
@@ -112,6 +115,8 @@ public:
     }
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
+    bool reject_forward = false;
+    std::size_t max_members = 0, max_mixed_rows = 0;
     std::uint64_t forwards = 0, mixed_forwards = 0, mixed_with_groups = 0, prompt_passes = 0, prompt_pass_rows = 0,
                   riding_rows = 0;
 
@@ -190,6 +195,95 @@ void scenario(bool whole, bool on, bool draft, const std::string& name) {
         check(be.prompt_pass_rows - passes_before == (b.prompt.size() + c.prompt.size() + d.prompt.size()) - 3U * tail,
               name + ": off switch: every prompt in passes");
     }
+}
+
+void chunked_burst(bool whole, bool on) {
+    // Wider mixed tile than the decode-only path, with a per-lane limit
+    // below the batch budget so several long prompts share each pass.
+    MixBackend be(4U, 4U, {11U, 5U, 3U, 4096U, 12U, 4U, false}, whole);
+    CohortConfig cfg;
+    cfg.forward_prompts = on;
+    cfg.prompt_slice = 8U;
+    cfg.prompt_share = 10.0;
+    CohortDecoder dec(be, cfg);
+    const auto anchor = request(1U, 5U, 65U, 1U);
+    dec.submit(anchor);
+    for (int i = 0; i < 3; ++i) dec.step();
+    const auto passes_before = be.prompt_pass_rows;
+    const auto late1 = request(2U, 40U, 4U, 2U);
+    const auto late2 = request(3U, 31U, 3U, 3U);
+    const auto late3 = request(4U, 28U, 2U, 4U);
+    for (const auto* q : {&late1, &late2, &late3}) dec.submit(*q);
+    const auto before = be.mixed_with_groups;
+    for (int i = 0; i < 8; ++i) dec.step();
+    if (on) check(be.mixed_with_groups == before + 8U, "a decoding request progresses on every burst step");
+    dec.run();
+    std::map<std::uint64_t, CohortResult> res;
+    for (auto& r : dec.take_finished()) res[r.id] = std::move(r);
+    for (const auto* q : {&anchor, &late1, &late2, &late3})
+        check(res[q->id].error.empty() && res[q->id].ids == solo(*q), "chunked burst IDs equal isolated requests");
+    if (on) {
+        check(be.max_members >= 2U && be.max_mixed_rows == 12U, "several prompt chunks fill the mixed budget");
+        check(be.prompt_pass_rows == passes_before, "the long burst has no separate prefill pass");
+    } else {
+        check(be.mixed_forwards == 0U && be.prompt_pass_rows > passes_before, "off switch preserves separate service");
+    }
+}
+
+void chunked_sampled_identity() {
+    auto anchor = request(1U, 5U, 36U, 1U);
+    auto prompt = request(2U, 17U, 7U, 2U);
+    anchor.sampling = {.temperature = 0.6F, .seed = 42U};
+    prompt.sampling = {.temperature = 0.6F, .seed = 43U};
+    const auto run = [&](bool co_forward) {
+        MixBackend be(2U, 2U, {6U, 5U, 0U, 4096U, 6U, 2U, false}, true);
+        CohortConfig cfg;
+        cfg.forward_prompts = co_forward;
+        CohortDecoder dec(be, cfg);
+        dec.submit(anchor);
+        dec.step();
+        dec.submit(prompt);
+        dec.run();
+        check((be.mixed_with_groups != 0U) == co_forward, "seeded lanes exercise the selected forward route");
+        std::map<std::uint64_t, std::vector<std::uint32_t>> ids;
+        for (auto& result : dec.take_finished()) {
+            check(result.error.empty(), "sampled requests complete");
+            ids.emplace(result.id, std::move(result.ids));
+        }
+        return ids;
+    };
+    const auto alternating = run(false);
+    check(alternating.size() == 2U && alternating == run(true), "chunked service preserves seeded sample streams");
+}
+
+void chunked_prompt_only_and_failure() {
+    MixBackend be(3U, 3U, {8U, 4U, 0U, 4096U, 8U, 3U, false}, true);
+    CohortConfig cfg;
+    cfg.prompt_slice = 8U;
+    CohortDecoder dec(be, cfg);
+    const auto a = request(1U, 12U, 5U, 1U), b = request(2U, 14U, 5U, 2U), c = request(3U, 3U, 4U, 3U);
+    dec.submit(a);
+    dec.submit(b);
+    dec.step();
+    check(be.mixed_forwards == 1U && be.mixed_with_groups == 0U && be.max_members == 2U &&
+          dec.prefill_passes() == 1U, "simultaneous cold prompts share one budget and one prompt pass");
+    dec.run();
+    for (const auto& res : dec.take_finished())
+        check(res.error.empty() && res.ids == solo(res.id == a.id ? a : b), "cold chunked IDs equal isolated requests");
+
+    dec.submit(c);
+    dec.step();
+    dec.submit(b);
+    be.reject_forward = true;
+    dec.step();
+    const auto failed = dec.take_finished();
+    check(dec.idle() && failed.size() == 2U && std::ranges::all_of(failed, [](const auto& res) { return !res.error.empty(); }),
+          "a failed mixed pass retires both the prompt and decode lanes");
+    be.reject_forward = false;
+    dec.submit(a);
+    dec.run();
+    const auto recovered = dec.take_finished();
+    check(recovered.size() == 1U && recovered.front().ids == solo(a), "the next request reuses the failed lanes safely");
 }
 
 // No decoding lane: a fresh prompt never rides (prompt passes as today); the hook changes nothing for a lone request.
@@ -422,6 +516,10 @@ int main() {
     lone_request(false);
     lone_request(true);
     tight_forward();
+    for (bool whole : {false, true})
+        for (bool on : {false, true}) chunked_burst(whole, on);
+    chunked_prompt_only_and_failure();
+    chunked_sampled_identity();
     packed_binding();
     packed_recurrent_rollback();
     reuse_kv_block();

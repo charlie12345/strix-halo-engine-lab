@@ -230,15 +230,11 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
         });
     };
     if (has("--profile")) throw std::invalid_argument("specify --profile before engine arguments");
-    // The engine has the native format and the effective EXACT tier for the KV refusal receipt.
-    if (requested != Name::turbo && levers != Name::standard) {
-        if (has("--prefill-attn8") || has("--decode-attn8"))
-            throw std::invalid_argument("KV attention overrides require the turbo preset");
-        for (auto it = args.begin(); it != args.end(); ++it) {
-            if (*it == "--kv=fp8" || (*it == "--kv" && it + 1 != args.end() && *(it + 1) == "fp8"))
-                throw std::invalid_argument("--kv fp8 requires the turbo preset");
-        }
-    }
+    // Legacy attention switches still select the TURBO preset. The engine's
+    // KV resolver admits --kv for its native format and the effective tier.
+    if (requested != Name::turbo && levers != Name::standard &&
+        (has("--prefill-attn8") || has("--decode-attn8")))
+        throw std::invalid_argument("KV attention overrides require the turbo preset");
     args.emplace_back("--profile");
     args.emplace_back(tier_word(levers));
     if (kv != "resolver" && !has("--kv") && !has("--prefill-attn8") && !has("--decode-attn8")) {

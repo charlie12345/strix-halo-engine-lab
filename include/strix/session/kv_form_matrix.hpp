@@ -87,6 +87,7 @@ struct Row {
     kvp::Precision turbo_default = kvp::Precision::bf16;
     std::string_view int8_form{};      // the engine's int8 form identity when not kv-int8-tok-v1
     std::string_view fp8_form{};
+    unsigned paged_only = 0U;          // format needs the paged storage binding
     [[nodiscard]] constexpr const Cell& cell(kvp::Precision p) const { return cells[form_index(p)]; }
 };
 
@@ -135,11 +136,21 @@ inline constexpr std::array<Row, 20> kRows{{
       detail::C,
       detail::D(detail::kShadowRead, Gate::none, "nvfp4_g16_row shadow, explicit (no CUDA gate)"),
       detail::D(detail::kShadowRead, Gate::none, "E4M3-RNE shadow, explicit")}},
-    // Inkling2 mini: BF16 on HIP; CUDA also has a compact E4M3/E8M0 writer and prepared attention reader.
-    {Engine::inkling, Backend::hip, "inkling2-hip", kvp::Precision::bf16, {}, 0U, detail::heads(8, 128), false, detail::all_contract},
+    // Inkling2 mini: paged writer and prepared attention reader. Lossy rows await qualification.
+    {Engine::inkling, Backend::hip, "inkling2-hip", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
+     detail::heads(8, 128), false,
+     {detail::D(write | decode | prefill | paged, Gate::none, "INT8 token heads"),
+      detail::D(write | decode | prefill | paged, Gate::none, "INT4 groups of 16"),
+      detail::C, detail::C, detail::C}, kvp::Precision::bf16, kvp::Precision::bf16, {},
+     attn::kv_grouped_rows::Fp8::identity, kvp::bit(kvp::Precision::fp8) | kvp::bit(kvp::Precision::int8) |
+     kvp::bit(kvp::Precision::int4)},
     {Engine::inkling, Backend::cuda, "inkling2-cuda", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
-     detail::heads(8, 128), false, detail::all_contract, kvp::Precision::bf16, kvp::Precision::bf16, {},
-     attn::kv_grouped_rows::Fp8::identity},
+     detail::heads(8, 128), false,
+     {detail::D(write | decode | prefill | paged, Gate::none, "INT8 token heads"),
+      detail::D(write | decode | prefill | paged, Gate::none, "INT4 groups of 16"), detail::C,
+      detail::D(write | decode | prefill | paged, Gate::none, "NVFP4 with power-of-two scales"), detail::C},
+     kvp::Precision::bf16, kvp::Precision::bf16, {}, attn::kv_grouped_rows::Fp8::identity,
+     kvp::bit(kvp::Precision::int8) | kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4)},
     // MiniMax M3.1: MSA BF16 K/V (4 x 128) + BF16 index keys (index keys keep their form: top-k selection input).
     {Engine::minimax, Backend::hip, "minimax-pair", kvp::Precision::bf16, {}, 0U, detail::heads(4, 128), true, detail::all_contract},
     {Engine::minimax, Backend::cuda, "minimax-pair", kvp::Precision::bf16, {}, 0U, detail::heads(4, 128), false, detail::all_contract},
@@ -198,23 +209,32 @@ inline constexpr std::array<Row, 20> kRows{{
            std::string(kvp::word(p)) + ": " + std::string(state_name(r.cells[i].state)) + " (" + std::string(r.cells[i].note) + ")";
 }
 
+[[nodiscard]] constexpr kvp::Precision tier_default(const Row& r, profile::Name tier) {
+    return tier == profile::Name::fast ? r.fast_default : tier == profile::Name::turbo ? r.turbo_default : r.native;
+}
+
 // Resolve --kv for an engine/backend through the table (engines without their own kKvCaps bind here). Refusals name the
 // table state of the form; EXACT keeps native; lossy forms are explicit unless the row's tier defaults name them.
-[[nodiscard]] inline kvp::Resolution resolve(Engine e, Backend b, profile::Name tier, const kvp::Request& request) {
+[[nodiscard]] inline kvp::Resolution resolve(Engine e, Backend b, profile::Name tier, const kvp::Request& request,
+                                               bool pages = true) {
     const Row& r = row(e, b);
-    if (request.value && !kvp::Caps(caps(r)).supports(*request.value)) {
-        const std::string why = refusal_note(r, *request.value);
-        (void)kvp::resolve(tier, request, caps(r, why));  // throws the shared refusal with the table note
+    auto active = caps(r);
+    if (!pages) active.supported &= ~r.paged_only;
+    if (request.value && !active.supports(*request.value)) {
+        const auto why = (r.paged_only & kvp::bit(*request.value)) != 0U && !pages
+            ? std::string("requires STRIX_INK_KV_PAGED=1") : refusal_note(r, *request.value);
+        active.unavailable = why;
+        return kvp::resolve(tier, request, active);  // throws the shared refusal with the table note
     }
-    const bool lacks_fp8_default = r.turbo_default == r.native && !caps(r).supports(kvp::Precision::fp8);
-    kvp::Resolution res = kvp::resolve(tier, request, caps(r), lacks_fp8_default
+    const bool lacks_fp8_default = r.turbo_default == r.native && !active.supports(kvp::Precision::fp8);
+    kvp::Resolution res = kvp::resolve(tier, request, active, lacks_fp8_default
         ? kvp::TierDefault::fp8_if_supported : kvp::TierDefault::resolved_by_levers);
-    if (!request.value && !request.native && tier != profile::Name::standard) {
-        const kvp::Precision want = tier == profile::Name::fast ? r.fast_default : tier == profile::Name::turbo ? r.turbo_default : r.native;
-        if (want != r.native && caps(r).supports(want)) {
+    if (!request.given() && (pages || r.paged_only == 0U)) {
+        const kvp::Precision want = tier_default(r, tier);
+        if (want != r.native && active.supports(want)) {
             res.precision = want;
             res.source = tier == profile::Name::fast ? kvp::Source::fast_tier : kvp::Source::tier;
-            res.form = std::string(caps(r).form(want));
+            res.form = std::string(active.form(want));
         }
     }
     return res;

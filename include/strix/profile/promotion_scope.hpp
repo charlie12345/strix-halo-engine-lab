@@ -21,17 +21,19 @@ namespace strix::profile {
 struct PromotionScope {
     std::string product, pack_sha256, route;
     std::uint32_t ranks = 0;
+    std::string drafter{};
     [[nodiscard]] bool known() const noexcept { return !pack_sha256.empty(); }
-    [[nodiscard]] LadderScope scope() const noexcept { return {pack_sha256, route, ranks}; }
+    [[nodiscard]] LadderScope scope() const noexcept { return {pack_sha256, route, ranks, drafter}; }
 };
 
 // The scope of this run when `wanted` (promotion_key_wanted()): the device product (device/{hip,cuda}_cost_identity.hpp),
 // the content identity of the pack at `pack` (pack_content_identity(); a metadata read once the digest cache is warm),
 // the route ("cli", "serve", ...) and the rank count. Throws what pack_content_identity() throws.
 [[nodiscard]] inline PromotionScope promotion_scope(bool wanted, std::string product, const std::filesystem::path& pack,
-                                                    std::string route, std::uint32_t ranks) {
+                                                    std::string route, std::uint32_t ranks, std::string drafter = {}) {
     if (!wanted) return {};
-    return {std::move(product), model_content_identity_hex(pack_content_identity(pack)), std::move(route), ranks};
+    return {std::move(product), model_content_identity_hex(pack_content_identity(pack)), std::move(route), ranks,
+            std::move(drafter)};
 }
 
 }  // namespace strix::profile

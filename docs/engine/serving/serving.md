@@ -125,6 +125,10 @@ in `apps/qwen_effective_config.hpp`). The single-request command passes its prom
 cannot see a prompt at startup, so it passes the largest request its context admits, plus its
 own constraints. The server therefore resolves:
 
+- **the context capacity**: when `--context` is omitted, the server first budgets for a 32,768-token
+  prompt plus `--http-default-max-tokens` (4,096 by default), capped at the model limit. If admission
+  fails, it tries 16K and 8K prompts with generation room, then a capacity of 8,192 tokens. The
+  CLI and HTTP use the same context sizing rule;
 - **the primary tile**: T8192, or T16384 when the context admits a request of at least 32,768
   tokens (the single-request threshold; `STRIX_QPF2K_T16K=1` asks for it from 16,384, any other
   value disables it) and the T16384 owner fits in memory beside every requested slot
@@ -210,8 +214,7 @@ inspects a CLI route. No device work occurs during inspection, so it cannot pred
 failures or the final HTTP slot count (`http_slots.slots` remains null for a batched route).
 Later HTTP slot admission refuses zero capacity, including explicit `--http-batch 0`, measures stack costs, reserves active peaks and
 headroom, and rechecks available memory before lazy growth; a larger shared prefill arena can
-reduce admitted slot capacity. The default context remains 8192; longer contexts require the
-existing explicit context contract and do not acquire a new qualification claim.
+reduce admitted slot capacity. Contexts beyond 8,192 keep the existing longer-context qualification status.
 
 The slot arithmetic is shared by every serving family (`include/strix/serve/slot_capacity.hpp`):
 a slot has retained bytes (persistent state, paid by every built slot) and an active peak

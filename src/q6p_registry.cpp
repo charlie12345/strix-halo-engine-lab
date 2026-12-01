@@ -2,6 +2,7 @@
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/weight/host_lowbit_gptq.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -86,6 +87,17 @@ bool registered(const void* original_address) noexcept {
     const std::shared_lock lock(r.mutex);
     const auto it = r.tensors.find(original_address);
     return it != r.tensors.end() && !(it->second.lossy && iu4::suspended());
+}
+
+bool decode_window_copies(const void* const* original_addresses, unsigned count) noexcept {
+    if (count == 0U || !kernels_enabled() || iu4::suspended()) return false;
+    auto& r = registry();
+    const std::shared_lock lock(r.mutex);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto it = r.tensors.find(original_addresses[i]);
+        if (it == r.tensors.end() || !it->second.lossy || !it->second.replace_decode_windows) return false;
+    }
+    return true;
 }
 
 std::uint64_t hits() noexcept { return registry().hits.load(std::memory_order_relaxed); }
@@ -297,6 +309,93 @@ bool quantize_bf16_q6p32(std::span<const std::uint16_t> bf16, std::size_t rows, 
         }
     });
     return valid.load(std::memory_order_relaxed);
+}
+
+namespace {
+// The Q6P32 grid as a codec of the shared calibrated row coder: one 32-element group per block, FP16 scale, signed
+// linear codes in [-32, 31]; pack writes the Q8_0-form block (scale + 32 int8 codes) that to_q6p32 converts.
+struct Q6P32Codec {
+    static constexpr std::size_t elements = 32U, group = 32U, groups = 1U, bytes = 34U;
+    struct State {
+        std::uint16_t bits = 0;
+        double s = 0.0;
+    };
+    static int clamp_code(double x) { return static_cast<int>(std::clamp(std::lround(x), -32L, 31L)); }
+    weight::lowbit::EncodeStatus::Code begin(const float* w, const float* importance, State& st) const {
+        namespace fb = ::strix::numeric::f16_bits;
+        double amax = 0.0;
+        for (std::size_t j = 0; j < group; ++j) amax = std::max(amax, std::fabs(static_cast<double>(w[j])));
+        st = {};
+        if (amax == 0.0) return weight::lowbit::EncodeStatus::ok;  // zero scale: every code 0, value 0
+        double best = 0.0;
+        bool found = false;
+        for (const double k : requant_steps) {
+            const std::uint16_t bits = fb::f32_to_f16_bits(static_cast<float>(amax / k));
+            const double s = static_cast<double>(fb::f16_bits_to_f32(bits));
+            if (s == 0.0 || !std::isfinite(s)) continue;
+            double error = 0.0;
+            for (std::size_t j = 0; j < group; ++j) {
+                const double diff = static_cast<double>(w[j]) - s * clamp_code(static_cast<double>(w[j]) / s);
+                error += (importance ? static_cast<double>(importance[j]) : 1.0) * diff * diff;
+            }
+            if (!found || error < best) {  // first candidate wins ties
+                found = true;
+                best = error;
+                st.bits = bits;
+                st.s = s;
+            }
+        }
+        return found ? weight::lowbit::EncodeStatus::ok : weight::lowbit::EncodeStatus::scale_overflow;
+    }
+    int code(float w, const State& st) const { return st.s > 0.0 ? clamp_code(static_cast<double>(w) / st.s) : 0; }
+    float value(int c, const State& st) const { return static_cast<float>(st.s) * static_cast<float>(c); }
+    void pack(const int* q, const State* st, std::uint8_t* out) const {
+        std::memcpy(out, &st[0].bits, 2U);
+        for (std::size_t e = 0; e < elements; ++e) out[2U + e] = static_cast<std::uint8_t>(static_cast<signed char>(q[e]));
+    }
+};
+}  // namespace
+
+RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out,
+                                   const Q6P32Calibration& calibration, unsigned threads) {
+    namespace fb = ::strix::numeric::f16_bits;
+    if (cols % 32U != 0U) throw std::invalid_argument("q6p requantize: width is not a multiple of 32");
+    if (calibration.factor == nullptr) throw std::invalid_argument("q6p calibrated requantize: no inverse-Hessian factor");
+    if (threads == 0U) threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
+    const std::uint64_t blocks = cols / 32U;
+    std::vector<float> w(static_cast<std::size_t>(rows * cols));
+    RequantStats stats;
+    for (std::uint64_t b = 0; b < rows * blocks; ++b) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, q8 + b * 34U, 2U);
+        const float d = fb::f16_bits_to_f32(bits);
+        for (unsigned e = 0; e < 32U; ++e) {
+            const float v = d * static_cast<float>(static_cast<signed char>(q8[b * 34U + 2U + e]));
+            w[b * 32U + e] = v;
+            stats.energy += static_cast<double>(v) * static_cast<double>(v);
+        }
+    }
+    stats.blocks = rows * blocks;
+    std::vector<unsigned char> coded(static_cast<std::size_t>(rows * blocks * 34U));
+    weight::lowbit::gptq::Options opt;
+    opt.importance = calibration.importance;
+    opt.factor = calibration.factor;
+    opt.dead = calibration.dead;
+    opt.threads = threads;
+    if (!weight::lowbit::gptq::encode_rows_with(Q6P32Codec{}, w.data(), rows, cols, coded.data(), opt))
+        throw std::invalid_argument("q6p calibrated requantize: non-finite input, factor or scale");
+    for (std::uint64_t b = 0; b < rows * blocks; ++b) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, coded.data() + b * 34U, 2U);
+        const double s = static_cast<double>(fb::f16_bits_to_f32(bits));
+        for (unsigned e = 0; e < 32U; ++e) {
+            const double diff = static_cast<double>(w[b * 32U + e]) -
+                                s * static_cast<double>(static_cast<signed char>(coded[b * 34U + 2U + e]));
+            stats.error += diff * diff;
+        }
+    }
+    if (!to_q6p32(coded.data(), rows, cols, out)) throw std::logic_error("q6p calibrated requantize: a code left [-32, 31]");
+    return stats;
 }
 
 namespace iu4 {

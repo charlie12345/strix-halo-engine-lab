@@ -3,9 +3,11 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "core/f16_tile_gemm.hpp"
+#include "core/iu4_onfly.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/lowprec/q6p32.hpp"
+#include "strix/lowprec/tensor_projection.hpp"
 #include "strix/weight/source.hpp"
 
 #include <algorithm>
@@ -123,6 +125,26 @@ private:
     unsigned outputs_, inputs_;
 };
 
+// A scalar consumer (such as a one-time affine fold) reads the same
+// rounded W6 entries as WMMA. The Q6P32 planes may be unaligned.
+struct ScalarMatrix {
+    q6p::Tensor weights;
+
+    __device__ float load(std::size_t row, unsigned column) const {
+        const auto* data = weights.base + row * (weights.cols / 32U) * 26U;
+        const auto offset = q6p::block_offsets(weights.cols, column / 32U);
+        const unsigned in = column % 16U;
+        const unsigned half = (column / 16U) % 2U;
+        std::uint32_t low, high;
+        std::uint16_t scale;
+        __builtin_memcpy(&low, data + offset.qs + 8U * half + 4U * (in / 8U), sizeof(low));
+        __builtin_memcpy(&high, data + offset.qh + 4U * half, sizeof(high));
+        __builtin_memcpy(&scale, data + offset.d, sizeof(scale));
+        return core::row_transforms::bf16_round(static_cast<float>(__builtin_bit_cast(_Float16, scale)) *
+                                                static_cast<float>(q6p::tile_code(low, high, in)));
+    }
+};
+
 struct Projection {
     q6p::Tensor weights;
     float* output;
@@ -131,25 +153,35 @@ struct Projection {
 
 namespace detail {
 
+template <bool Group8>
 struct Operand {
     static constexpr bool kNvfp4 = false;
-    q6p::Tensor weights;
+    const std::uint8_t* bytes;
+    unsigned width, first;
 
     struct Tile16 {
-        std::uint32_t low[2], high;
+        std::uint32_t low[Group8 ? 4 : 2], high;
         std::uint16_t scale;
     };
 
     template <bool>
     __device__ __forceinline__ Tile16 load_tile16(unsigned column, unsigned k) const {
-        const auto row_bytes = std::size_t{weights.cols / 32U} * 26U;
-        const auto* row = weights.base + column * row_bytes;
-        const auto offset = q6p::block_offsets(weights.cols, k / 32U);
+        k += first;
+        const unsigned block = k / 32U;
         const unsigned half = (k / 16U) % 2U;
         Tile16 fragment{};
-        __builtin_memcpy(fragment.low, row + offset.qs + 8U * half, sizeof(fragment.low));
-        __builtin_memcpy(&fragment.high, row + offset.qh + 4U * half, sizeof(fragment.high));
-        __builtin_memcpy(&fragment.scale, row + offset.d, sizeof(fragment.scale));
+        if constexpr (Group8) {
+            const auto* group = bytes + (std::size_t{column} * (width / 32U) + block) * 34U;
+            __builtin_memcpy(&fragment.scale, group, sizeof(fragment.scale));
+            __builtin_memcpy(fragment.low, group + 2U + 16U * half, sizeof(fragment.low));
+        } else {
+            const auto row_bytes = std::size_t{width / 32U} * 26U;
+            const auto* row = bytes + column * row_bytes;
+            const auto offset = q6p::block_offsets(width, block);
+            __builtin_memcpy(fragment.low, row + offset.qs + 8U * half, sizeof(fragment.low));
+            __builtin_memcpy(&fragment.high, row + offset.qh + 4U * half, sizeof(fragment.high));
+            __builtin_memcpy(&fragment.scale, row + offset.d, sizeof(fragment.scale));
+        }
         return fragment;
     }
 
@@ -158,51 +190,114 @@ struct Operand {
         const float d = static_cast<float>(__builtin_bit_cast(_Float16, fragment.scale));
 #pragma unroll
         for (unsigned i = 0U; i < 8U; ++i) {
-            const auto lo = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i));
-            const auto hi = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i + 1U));
+            float lo, hi;
+            if constexpr (Group8) {
+                const auto pair = fragment.low[i / 2U] >> (16U * (i % 2U));
+                lo = static_cast<float>(static_cast<std::int8_t>(pair & 0xffU));
+                hi = static_cast<float>(static_cast<std::int8_t>((pair >> 8U) & 0xffU));
+            } else {
+                lo = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i));
+                hi = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i + 1U));
+            }
             out[i] = bf16::pack2<bf16::Operand::bf16>(d * lo, d * hi);
         }
     }
 };
 
+struct PackedProjection {
+    const std::uint8_t* bytes;
+    unsigned outputs, width;
+    float* output;
+    unsigned pitch;
+    TensorEpilogue epilogue;
+    float softcap;
+};
+
+__device__ __forceinline__ float finish(PackedProjection projection, float value) {
+    if (projection.epilogue == TensorEpilogue::bf16_softcap)
+        return core::row_transforms::bf16_softcap(value, projection.softcap);
+    if (projection.epilogue == TensorEpilogue::bf16)
+        return core::round_stored<core::RoundStore::separate>(value);
+    return value;
+}
+
 struct Store {
-    Projection projection;
+    PackedProjection projection;
 
     __device__ __forceinline__ void put(unsigned, unsigned row, unsigned column, float value) const {
-        if (column < projection.weights.rows)
-            projection.output[std::size_t{row} * projection.weights.rows + column] =
-                projection.round_bf16 ? core::round_stored<core::RoundStore::separate>(value) : value;
+        if (column < projection.outputs)
+            projection.output[std::size_t{row} * projection.pitch + column] = finish(projection, value);
     }
 };
 
 struct Group {
-    Projection projections[3];
+    PackedProjection projections[3];
 };
 
-template <class Schedule>
-__global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const std::uint16_t* a16, unsigned rows) {
-    const auto projection = group.projections[blockIdx.z];
+template <class Schedule, bool Group8, bool Split>
+__global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const std::uint16_t* a16, unsigned rows,
+                                                          unsigned splits, float* partials) {
+    auto projection = group.projections[Split ? 0U : blockIdx.z];
     const unsigned column = blockIdx.x * tile::kBN;
-    if (column >= projection.weights.rows) return;
+    if (column >= projection.outputs) return;
+    unsigned first = 0U;
     tile::Args shape{};
-    shape.a16 = a16;
-    shape.a_row = projection.weights.cols;
+    shape.K = projection.width;
+    if constexpr (Split) {
+        const unsigned split = blockIdx.z;
+        shape.K /= splits;
+        first = split * shape.K;
+        projection.output = partials + std::size_t{split} * rows * projection.outputs;
+        projection.pitch = projection.outputs;
+        projection.epilogue = TensorEpilogue::raw;
+    }
+    shape.a16 = a16 + first;
+    shape.a_row = projection.width;
     shape.rows = rows;
-    shape.K = projection.weights.cols;
-    shape.N = projection.weights.rows;
+    shape.N = projection.outputs;
     __shared__ typename Schedule::Storage stage;
     const tile::PackedTileOrigin origin{blockIdx.y * Schedule::kRows, column};
-    tile::core<tile::Layout::NK, Store, true, Operand, tile::UnpairedColumns, tile::DirectRows, Schedule, true>(
-        shape, stage, Store{projection}, Operand{projection.weights}, {}, {}, origin);
+    tile::core<tile::Layout::NK, Store, true, Operand<Group8>, tile::UnpairedColumns, tile::DirectRows, Schedule, true>(
+        shape, stage, Store{projection}, Operand<Group8>{projection.bytes, projection.width, first}, {}, {}, origin);
 }
 
-template <class Schedule>
+struct Reduce {
+    PackedProjection projection;
+    const float* partials;
+    std::size_t cells;
+    unsigned splits;
+    __device__ void operator()(std::size_t cell) const {
+        float sum = partials[cell];
+        for (unsigned split = 1U; split < splits; ++split)
+            sum = __fadd_rn(sum, partials[std::size_t{split} * cells + cell]);
+        const auto row = cell / projection.outputs;
+        const auto column = cell % projection.outputs;
+        projection.output[row * projection.pitch + column] = finish(projection, sum);
+    }
+};
+
+template <class Schedule, bool Group8, bool Split>
 hipError_t launch(Group group, const std::uint16_t* activations, unsigned rows, unsigned columns, unsigned count,
-                  hipStream_t stream) {
-    const dim3 grid(1U + (columns - 1U) / tile::kBN, 1U + (rows - 1U) / Schedule::kRows, count);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm<Schedule>), grid, dim3(Schedule::kThreads), 0U, stream,
-                         group, activations, rows);
+                  hipStream_t stream, unsigned splits, float* partials) {
+    const dim3 grid(1U + (columns - 1U) / tile::kBN, 1U + (rows - 1U) / Schedule::kRows, Split ? splits : count);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm<Schedule, Group8, Split>), grid, dim3(Schedule::kThreads), 0U, stream,
+                         group, activations, rows, splits, partials);
     return hipGetLastError();
+}
+
+template <bool Group8, bool Split>
+hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows, unsigned width,
+                    unsigned columns, unsigned count, hipStream_t stream, unsigned splits = 1U,
+                    float* partials = nullptr) {
+    const unsigned partition = width / splits;
+    if (rows <= 16U && partition % 64U == 0U)
+        return launch<tile::TileSchedule<1U, 1U, 64U>, Group8, Split>(
+            group, activations, rows, columns, count, stream, splits, partials);
+    if (rows <= 32U)
+        return launch<tile::TileSchedule<2U, 1U>, Group8, Split>(
+            group, activations, rows, columns, count, stream, splits, partials);
+    return launch<tile::TileSchedule<2U, 2U>, Group8, Split>(
+        group, activations, rows, columns, count, stream, splits, partials);
 }
 
 }  // namespace detail
@@ -222,18 +317,37 @@ hipError_t launch(Group group, const std::uint16_t* activations, unsigned rows, 
         if (!projection.output || !policy::matches(projection.weights, projection.weights.rows, width))
             return hipErrorInvalidValue;
         columns = std::max(columns, projection.weights.rows);
-        group.projections[i] = projection;
+        group.projections[i] = {projection.weights.base, projection.weights.rows, width,
+            projection.output, projection.weights.rows,
+            projection.round_bf16 ? TensorEpilogue::bf16 : TensorEpilogue::raw, 0.0F};
     }
     if (!available()) return hipErrorNotSupported;
     const auto count = static_cast<unsigned>(projections.size());
     const auto status = core::pointwise::elements(std::size_t{rows} * width,
         core::row_transforms::StoreBf16Slice{input, activations.data(), width, width}, stream);
     if (status != hipSuccess) return status;
-    if (rows <= 16U && width % 64U == 0U)
-        return detail::launch<tile::TileSchedule<1U, 1U, 64U>>(group, activations.data(), rows, columns, count, stream);
-    if (rows <= 32U)
-        return detail::launch<tile::TileSchedule<2U, 1U>>(group, activations.data(), rows, columns, count, stream);
-    return detail::launch<tile::TileSchedule<2U, 2U>>(group, activations.data(), rows, columns, count, stream);
+    return detail::dispatch<false, false>(group, activations.data(), rows, width, columns, count, stream);
+}
+
+// One projection with optional split-K and an explicit destination row pitch.
+[[nodiscard]] inline hipError_t project_packed(detail::PackedProjection projection,
+    const std::uint16_t* activations, unsigned rows, unsigned splits, bool group8,
+    std::span<float> partials, hipStream_t stream) {
+    const auto plan = row_weight_plan(rows, projection.outputs, projection.width, splits);
+    if (!plan || !projection.bytes || !projection.output || projection.pitch < projection.outputs || !activations ||
+        !policy::rows_admitted(rows) || projection.width % splits != 0U || projection.width / splits % 32U != 0U ||
+        partials.size_bytes() < plan.scratch_bytes) return hipErrorInvalidValue;
+    const detail::Group group{{projection}};
+    const auto launch = [&]<bool Group8, bool Split>() {
+        return detail::dispatch<Group8, Split>(group, activations, rows, projection.width,
+            projection.outputs, 1U, stream, splits, partials.data());
+    };
+    if (splits == 1U)
+        return group8 ? launch.template operator()<true, false>() : launch.template operator()<false, false>();
+    const auto result = group8 ? launch.template operator()<true, true>() : launch.template operator()<false, true>();
+    if (result != hipSuccess) return result;
+    return core::pointwise::elements(std::size_t{rows} * projection.outputs,
+        detail::Reduce{projection, partials.data(), std::size_t{rows} * projection.outputs, splits}, stream);
 }
 
 }  // namespace strix::lowprec::hip_backend::w6

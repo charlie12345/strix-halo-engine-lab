@@ -2417,6 +2417,21 @@ int main(int argc, char** argv) {
         k.cmd = 77;
         CHECK(throws_with([&] { (void)gs::decode(gs::encode(k)); }, "unknown command"));
     }
+    {
+        const auto mine = hello_for(8, 8192, 2);
+        std::string notice;
+        gs::Channel ch([&](auto sent, auto received, std::uint32_t, std::uint64_t) {
+            gs::Block block{};
+            std::copy(sent.begin(), sent.end(), block.begin());
+            auto peer = gs::decode(block);
+            peer.rank = 1;
+            ++peer.hello.capacity;
+            const auto reply = gs::encode(peer);
+            std::copy(reply.begin(), reply.end(), received.begin());
+        }, 0, [&](const char* why) { notice = why; });
+        CHECK(throws_with([&] { (void)ch.hello(mine); }, "hello mismatch"));
+        CHECK(ch.round() == 0U && notice.find("capacity") != std::string::npos);
+    }
     // ---- hello, rows
     {
         const auto a = hello_for(8, 8192, 2);

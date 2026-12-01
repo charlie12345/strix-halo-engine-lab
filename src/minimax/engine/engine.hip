@@ -1995,9 +1995,8 @@ struct Engine::Impl {
             // STRIX_MMX_FOLD=N (xport row fold): for at most N rows the pair sum p0 + p1 is computed by the exchange
             // progress thread before the RX flag; post_exchange reads one folded slot (x = h + folded, same bits).
             if (xb_fold && xf->can_fold(bytes)) xf->fold_next(strix::xport::RowFold::sum_f32);
-            const auto xticket = inplace
-                ? backend.post_publish(tag, bytes, self_pub ? mx::Publish::producer : mx::Publish::kernel)
-                : backend.post_copy(tag, local, bytes);
+            const auto xticket = backend.post_half_sum(tag, bytes, local, inplace,
+                                                        self_pub ? mx::Publish::producer : mx::Publish::kernel);
             if (inplace) {
                 ++xb_count[1];
                 if (self_pub) ++xb_count[3];
@@ -4176,12 +4175,14 @@ struct Engine::Impl {
     std::unique_ptr<DraftLinears> dlin;
     void attach_draft_exl3(const std::string& dir, dspark::DeviceDrafter& dd) {
         const auto w0 = std::chrono::steady_clock::now();
-        dlin = std::make_unique<DraftLinears>(dir, DraftLinears::mode_from_env());
+        auto mode = DraftLinears::mode_from_env();
+        if (dd.packed_blocks() && mode == DraftLinears::Mode::opt) mode = DraftLinears::Mode::load;
+        dlin = std::make_unique<DraftLinears>(dir, mode);
         const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
         // Warm-up at load, one call per shape the drafter uses (7-row block linears, 32-row fc / k / v appends): the
         // draft's library context paid ~2.5 s at its first gemm inside the first spec TTFT (measurement).
         const auto w1 = std::chrono::steady_clock::now();
-        dlin->warm_up();
+        dlin->warm_up(dd.packed_blocks());
         static const char* const kModes[3] = {"lib", "opt", "load"};
         std::printf("rank %u: DSpark EXL3 drafter %s, %u linears%s, linears %s (%.2f GB device), load %.1f ms, warm-up %.1f ms\n", opt.rank,
                     dir.c_str(), DraftLinears::kBlock + (dlin->has_fc() ? 1U : 0U), dlin->has_fc() ? " (fc included)" : "",

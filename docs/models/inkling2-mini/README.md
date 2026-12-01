@@ -179,22 +179,38 @@ steps keep their existing attention forms. Use `STRIX_INKLING_DECODE_SPLIT=0`
 and `STRIX_INK_MOE_W4A4=0` to disable the individual levers.
 [Decode band and gate](../../optimizations.md#inkling-2-mini-cuda-decode-one-row-attention-through-the-shared-split-kv-decode-fast--turbo-default).
 
+For CUDA cohort width qualification, set `STRIX_CUDA_COHORT_ROWS` to the
+physical rows per forward (1–512). The usual cap is 32 rows per forward and
+64 slots for explicit packed reservations. The existing
+`STRIX_INKLING_CUDA_COHORT64=1` EXACT route still applies when the new switch
+is unset. Compare 32 and 512 with the same explicit slot count. The grouped
+BF16 MoE candidate is separately enabled with `STRIX_INK_WIDE_GROUPED_MOE=1`
+in FAST or TURBO on supported CUDA devices.
+
 ## KV precision and placement
 
-The native cache is BF16. CUDA accepts `--profile turbo --kv fp8` for
-qualification of compact E4M3 KV with one E8M0 scale per 32 values. EXACT and
-FAST use BF16. TURBO also defaults to BF16 while the CUDA FP8 arm awaits gate
-v2 and workload timing. HIP keeps BF16 and reports that FP8 is unavailable.
-`--kv native` explicitly selects BF16. For `strix-serve`, the same setting is
-available as `kv = "fp8"` in the serve config. CLI and serve receipts name
-the selected precision and storage form.
+The native cache precision is BF16. CLI, `strix-serve` and serve config
+use the same precision selector (`--kv FORMAT` or `kv = "FORMAT"`). The
+startup receipt reports the selected precision, form and layout. The
+server also exposes these as `kv` and `kv_layout` in `/v1/capabilities`.
 
-On CUDA, `--kv-host-tail ROWS` places the last `ROWS` positions of each global
-attention visit in mapped host memory. The context capacity includes the
-device prefix and host tail. Sliding attention and convolution history stay
-on the device. Placement applies to either cache precision and keeps the
-selected representation across the cutoff. The receipt reports the mapped
-rows and bytes. FP8 and mapped host KV currently use eager resident launches.
+Set `STRIX_INK_KV_PAGED=1` to use 128-row KV blocks on CUDA or HIP. The slot
+allocates blocks as its sequence grows and releases them when the sequence
+retires. Slot admission still budgets the maximum context of each accepted
+slot. Paged attention currently uses eager resident launches.
+
+- EXACT accepts `--kv native` and `--kv bf16`.
+- With paging enabled, FAST and TURBO accept explicit `fp8`, `int8` and
+  `int4` on both backends. CUDA also accepts `nvfp4` with power-of-two
+  scales. BF16 remains the default while gate v2 and timing are pending.
+- With paging disabled, CUDA retains its explicit TURBO
+  `--kv fp8` option. FP8 uses E4M3 codes and one E8M0 scale per 32 values.
+
+On CUDA with the linear layout, `--kv-host-tail ROWS` places the last
+`ROWS` positions of each global attention visit in mapped host memory.
+The context capacity includes the device prefix and host tail. Sliding
+attention and convolution history stay on the device. The receipt reports
+the mapped rows and bytes. FP8 and mapped host KV use eager resident launches.
 
 ## Performance measurements
 
@@ -366,6 +382,15 @@ explicit `--prefill-rows` without `--slots` also caps the served lanes at that
 many rows, as before. The server's startup line prints `served_route` (`off`
 or `declined` on the existing route; `on` adds `prefill_chunk`, `prefill_tail`
 and `first_id prefill`); the command line prints `strix-prefill-route/v1`.
+
+`STRIX_INK_CO_FORWARD=1` enables the FAST/TURBO qualification arm on a packed
+server with the emits-first prompt route and resident BF16 KV. It is off by
+default pending mixed-workload quality and timing qualification. The server
+uses the admitted prefill chunk as the total token budget, reserves a row for
+each decoding request and fills the remainder with chunks of waiting prompts.
+`co_forward_tokens` in startup output and `/v1/capabilities` gives the admitted
+budget (zero indicates off). `STRIX_SERVE_STEP_TRACE=1` reports prompt rows and
+members sharing the forward. EXACT keeps the existing schedule.
 
 Under memory pressure on CUDA, a GPU that cannot hold the 8192-row workspaces
 of the EXACT default loads with 2048-row chunks instead: the command line

@@ -978,6 +978,7 @@ bool fits_packed(const packed::Args& args, MatrixFormat format) {
     switch (format) {
     case MatrixFormat::nvfp4: return packed::fits<MatrixFormat::nvfp4, kPackedExpertsPerToken>(args);
     case MatrixFormat::mxfp8: return packed::fits<MatrixFormat::mxfp8, kPackedExpertsPerToken>(args);
+    case MatrixFormat::affine4:
     case MatrixFormat::sp3: return false;
     }
     return false;

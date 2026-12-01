@@ -36,9 +36,11 @@ std::size_t env_count(const char* name, std::size_t fallback, std::size_t maximu
 }
 bool serve_batched() { return strix::env_flag_default_on("STRIX_G4_SERVE_BATCH"); }
 }
-std::size_t serve_slots(std::size_t requested) {
+std::size_t serve_slots(std::size_t requested, bool packed) {
     if (!serve_batched()) return 1;
-    return std::clamp<std::size_t>(requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS",8,8),1,8);
+    const auto maximum = packed ? kDecodePassRows : coordinator_slots();
+    return std::clamp<std::size_t>(
+        requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
 }
 ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Request& defaults) {
     if (!j.is_object()) throw std::invalid_argument("chat request must be an object");
@@ -90,11 +92,15 @@ ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Requ
     if (j.find("max_tokens") && j.find("max_completion_tokens")) throw std::invalid_argument("choose one max token field");
     for (const auto* name : {"max_tokens","max_completion_tokens"}) if (j.find(name)) r.generation.max_tokens = integer(get(j,name),name);
     if (!r.generation.max_tokens) throw std::invalid_argument("max_tokens must be positive");
-    if (j.find("temperature")) r.generation.sampling.temperature = float(get(j,"temperature").as_double());
-    if (j.find("top_p")) r.generation.sampling.top_p = float(get(j,"top_p").as_double());
-    if (j.find("min_p")) r.generation.sampling.min_p = float(get(j,"min_p").as_double());
-    if (j.find("top_k")) r.generation.sampling.top_k = std::uint32_t(integer(get(j,"top_k"),"top_k"));
-    if (j.find("seed")) r.generation.sampling.seed = integer(get(j,"seed"),"seed",INT64_MAX);
+    const auto supplied = [&](const char* key) { return !get(j,key).is_null(); };
+    if (supplied("top_p")) r.generation.sampling.top_p = float(get(j,"top_p").as_double());
+    if (supplied("min_p")) r.generation.sampling.min_p = float(get(j,"min_p").as_double());
+    if (supplied("top_k")) r.generation.sampling.top_k = std::uint32_t(integer(get(j,"top_k"),"top_k"));
+    if (supplied("seed")) r.generation.sampling.seed = integer(get(j,"seed"),"seed",UINT64_MAX);
+    if (supplied("temperature")) r.generation.sampling.temperature = float(get(j,"temperature").as_double());
+    else if (defaults.sampling.temperature == 0.0F && !defaults.sampling.explicit_temperature)
+        r.generation.sampling.temperature = omitted_token_sampling_temperature(
+            r.generation.sampling.top_k,r.generation.sampling.top_p,r.generation.sampling.min_p);
     r.generation.sampling.validate();
     if (j.find("thinking_budget")) r.thinking_budget = std::uint32_t(integer(get(j,"thinking_budget"),"thinking_budget"));
     if (r.thinking_budget && (!r.input.enable_thinking || r.thinking_budget >= r.generation.max_tokens))
@@ -335,7 +341,7 @@ struct Api::Impl {
     Impl(Backend& b, std::shared_ptr<const gemma4::serve::Tokenizer> t, DraftFactory d, DraftMode m, std::string name, Request settings,
         strix::serve::DeploymentCallbacks callbacks, Api::Owner owner, TurnCacheConfig cache, std::size_t requested_slots)
         : backend(b), adapter(t), drafts(std::move(d)), mode(m), defaults(std::move(settings)), turn_config(std::move(cache)), model(std::move(name)),
-          deployment(std::move(callbacks)), slots(serve_slots(requested_slots)) {
+          deployment(std::move(callbacks)), slots(serve_slots(requested_slots, backend.uses_packed_serve() || !drafts)) {
         const auto shared_tokenizer=gemma4::serve::api_tokenizer(t);
         if (!deployment.capacity_provider) deployment.capacity_provider = [this] {
             const auto q = queue.snapshot();return strix::serve::ServeCapacity{slots,q.running,std::nullopt,q.queued};};
@@ -371,8 +377,11 @@ struct Api::Impl {
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
-        c.maximum_temperature=100.0;c.float_sampling_parameters=true;
-        c.default_temperature=defaults.sampling.temperature;c.default_top_p=defaults.sampling.top_p;
+        c.float_sampling_parameters=true;
+        c.infer_filter_temperature = true;
+        if (defaults.sampling.temperature != 0.0F || defaults.sampling.explicit_temperature)
+            c.default_temperature=defaults.sampling.temperature;
+        c.default_top_p=defaults.sampling.top_p;
         c.default_top_k=defaults.sampling.top_k;c.default_min_p=defaults.sampling.min_p;c.default_seed=defaults.sampling.seed;
         c.request_timings=true;c.strict_context_limit=true;c.strict_request_json=true;c.compact_chat_envelope=true;c.chat_id_prefix="chatcmpl-g4-";
         c.sse_keepalive_seconds=0;c.sse_progress_seconds=0;
@@ -467,8 +476,7 @@ struct Api::Impl {
             t->request.generation.sampling.validate();
             if (packed && t->request.generation.dflash == DraftMode::on)
                 throw RequestFieldError("dflash", "drafts are unavailable in the CUDA cohort");
-            // The coordinator bypasses the greedy-only drafter for sampled requests.
-            if(t->request.generation.dflash==DraftMode::on && !drafts && dflash::enabled_from_environment() && job.sampling.temperature==0)
+            if(t->request.generation.dflash==DraftMode::on && !drafts && dflash::enabled_from_environment())
                 throw RequestFieldError("dflash","DFlash on requires a drafter");
             t->client_gone=turns?job.client_gone:Cancelled{}; // preserve the opt-in cache probe boundary
             if(turns && chat_context && turn_config.request) {

@@ -22,6 +22,7 @@
 #include "strix/hy4/tp_layout.hpp"
 #include "strix/hy4/placement_policy.hpp"
 #include "strix/hy4/profile_options.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/weight_pack.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/layer_pipeline.hpp"
@@ -689,6 +690,7 @@ int run(int argc, char** argv) {
     head_explicit = profile_overrides.head_q8.has_value();
     o.prompt_rows = profile_overrides.prompt_rows.value_or(o.prompt_rows);
     o.head_q8 = profile_overrides.head_q8.value_or(o.head_q8);
+    strix::serve::SamplingCli sampling;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         const bool more = i + 1 < args.size();
@@ -696,6 +698,10 @@ int run(int argc, char** argv) {
         else if (a == "--ids-file" && more) prompt = read_ids(args[++i]);
         else if (a == "--teacher" && more) teacher = read_ids(args[++i]);
         else if (a == "--gen" && more) gen = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        else if (sampling.read(a, [&]() -> const std::string& {
+            if (!more) throw std::invalid_argument(a + " needs a value");
+            return args[++i];
+        })) {}
         else if (a == "--layers" && more) o.depth = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--context" && more) o.context = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--top" && more) top = static_cast<std::uint32_t>(std::stoul(args[++i]));
@@ -760,6 +766,12 @@ int run(int argc, char** argv) {
         else if (!a.empty() && a[0] != '-') o.parts.emplace_back(a);
         else throw std::invalid_argument("unknown argument " + a);
     }
+    const auto sampling_policy = sampling.policy();
+    const bool samples = strix::token_sampling_enabled(sampling_policy);
+    const strix::spec::RowRule row_rule(sampling_policy, strix::next_token_sampling_request_identity());
+    if (samples && (tp_rank >= 0 || strix::envcfg::text("HY4_RANK") || !deploy_file.empty() ||
+                    !teacher.empty() || gref.on))
+        throw std::invalid_argument("Hy4 CLI sampling requires single-rank generation without teacher or reference capture");
     if (o.parts.size() == 1U) {
         const auto parts = strix::weight_pack::gguf_parts(o.parts.front().string());
         o.parts.assign(parts.begin(), parts.end());
@@ -914,6 +926,7 @@ int run(int argc, char** argv) {
     if (!rows_explicit) o.prompt_rows = load_profile.prompt_rows.value_or(o.prompt_rows);
     if (!head_explicit) o.head_q8 = load_profile.head_q8.value_or(o.head_q8);
     o.decode_iu4 = load_profile.decode_iu4;
+    o.decode_q6 = load_profile.decode_q6;
     strix::profile::apply(profile);  // environment levers the profile sets (pf_mha), before any forward reads them
     std::cout << profile.describe() << "regime " << hp::device_name(regime.device) << " / " << hp::topology_name(regime.topology)
               << " / prompt " << regime.prompt_tokens << "\n" << std::flush;
@@ -1152,7 +1165,8 @@ int run(int argc, char** argv) {
     };
     if (!verify_seeds.empty() && !spec_on) throw std::invalid_argument("--verify-ms requires speculative decode");
     if (spec_on) {  // exact speculative decode (strix-hy4-rows --mtp, the record route): the ids of plain greedy decode
-        const auto anchor = static_cast<std::uint32_t>(std::max_element(prompt_logits.begin(), prompt_logits.end()) - prompt_logits.begin());
+        const auto anchor = samples ? row_rule.row_token(prompt_logits, prompt.size()) :
+            static_cast<std::uint32_t>(std::max_element(prompt_logits.begin(), prompt_logits.end()) - prompt_logits.begin());
         const auto prime_start = clock::now();
         if (prompt_feed) prompt_feed->finish_prompt(anchor);
         double prime_ms = 0.0;
@@ -1198,6 +1212,7 @@ int run(int argc, char** argv) {
             return 0;
         }
         hr::SpecOptions so;
+        so.row_rule = row_rule;
         so.max_rows = o.verify_rows;
         // Arbiter seeds: the shared routed-MoE pass model over this topology's plain step (one node = moe_verify_seed_ms;
         // TP: every rank reads half of every weight, plus the pass's gathers at the measured trip)
@@ -1244,7 +1259,7 @@ int run(int argc, char** argv) {
         }
         const auto s0 = clock::now();
         const bool batched = (o.prompt_rows != 0U || rows_prompt) && p + 1U == prompt.size();
-        const bool device = top == 0U && !batched;  // --top 0: the shared device greedy row, no logits on the host
+        const bool device = top == 0U && !batched && !samples;
         const std::uint32_t device_next = device ? fwd.step_greedy(token) : 0U;
         const auto& logits = device ? no_logits : batched ? prompt_logits : fwd.step(token, state);
         const double step_ms = batched ? 0.0 : std::chrono::duration<double, std::milli>(clock::now() - s0).count();
@@ -1261,8 +1276,10 @@ int run(int argc, char** argv) {
         const auto k = std::min<std::size_t>(std::max<std::size_t>(top, 1U), order.size());
         std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
                           [&logits](std::uint32_t a, std::uint32_t b) { return logits[a] > logits[b] || (logits[a] == logits[b] && a < b); });
-        const auto next = device ? device_next : order.front();
-        std::cout << "pos " << p << " in " << token << " argmax " << next;
+        const auto next = samples && p + 1U >= prompt.size() ? row_rule.row_token(logits,p + 1U) :
+            device ? device_next : order.front();
+        std::cout << "pos " << p << " in " << token
+                  << (samples && p + 1U >= prompt.size() ? " sample " : " argmax ") << next;
         if (!device) {
             std::cout << " top";
             for (std::size_t j = 0; j < k; ++j) std::cout << ' ' << order[j] << ':' << std::setprecision(4) << logits[order[j]];

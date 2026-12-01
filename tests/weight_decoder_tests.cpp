@@ -14,6 +14,7 @@
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/weight/formats/ggml.hpp"
+#include "strix/weight/host_lowbit_gptq.hpp"
 #include "strix/weight/formats/microscaled.hpp"
 #include "strix/weight/reference.hpp"
 #include "strix/weight/registry.hpp"
@@ -625,6 +626,36 @@ void q6_requant() {
         if (b % 5U == 1U) check(error == 0.0, "q6 requantize zero scale must decode to zeros");
         else check(error <= rule31 * (1.0 + 1e-12), "q6 requantize scale worse than the k = 31 rule");
     }
+    // A lossy copy is registered as such (it replaces the original for every <= 8-row read): decode_window_copies is true only
+    // when EVERY tensor of a site has a lossy copy; an exact copy (default) or no copy keeps the original kernels free.
+    {
+        const std::uint8_t exact_copy[1] = {0}, other[1] = {0};
+        const void* both[2] = {q8.data(), exact_copy};
+        const q6p::Tensor t{one.data(), rows, width, q6p::Kind::q6p32};
+        const q6p::Tensor row_only{one.data(), rows, width, q6p::Kind::q6p32, true};
+        const q6p::Tensor lossy{one.data(), rows, width, q6p::Kind::q6p32, true, true};
+        q6p::register_tensor(q8.data(), row_only);
+        check(q6p::registered(q8.data()) && !q6p::decode_window_copies(both, 1U),
+              "incumbent lossy registrations retain row-only Q6 dispatch");
+        q6p::register_tensor(q8.data(), lossy);
+        q6p::register_tensor(exact_copy, t);
+        check(q6p::decode_window_copies(both, 1U) && !q6p::decode_window_copies(both, 2U) && !q6p::decode_window_copies(both, 0U),
+              "q6 registry lossy flag");
+        q6p::register_tensor(exact_copy, lossy);
+        check(q6p::decode_window_copies(both, 2U), "q6 registry lossy flag on re-registration");
+        {
+            const q6p::iu4::SuspendScope suspended;
+            check(!q6p::decode_window_copies(both, 2U) && !q6p::registered(q8.data()) && !q6p::find(q8.data()),
+                  "exact replay hides lossy Q6 copies from dispatch");
+        }
+        q6p::register_tensor(exact_copy, t);  // replacing with an exact copy clears the flag
+        check(!q6p::decode_window_copies(both, 2U), "q6 registry exact replacement clears the lossy flag");
+        const void* none[1] = {other};
+        check(!q6p::decode_window_copies(none, 1U), "q6 registry lossy flag without a copy");
+        q6p::unregister_tensor(q8.data(), one.data());
+        q6p::unregister_tensor(exact_copy, one.data());
+        check(!q6p::decode_window_copies(both, 1U), "q6 registry lossy flag cleared by unregister");
+    }
     std::cout << "q6 requantize: " << s1.blocks << " blocks, " << s1.exact_blocks << " exact, relative error "
               << s1.error / s1.energy << "\n";
 }
@@ -695,6 +726,102 @@ void q6_bf16_projection_weights() {
     source.front() = 0x7f7fU;
     check(!q6p::quantize_bf16_q6p32(source, outputs, inputs, data, 1U), "W6 refuses unrepresentable scales");
 }
+
+// Calibrated q6p::requantize_q8_0_q6p32 (shared GPTQ coder, Q6P32 codec): (1) with an identity factor the feedback
+// moves nothing, so every block that does not fit equals the uncalibrated copy byte for byte; (2) with the factor of
+// correlated calibration rows the OUTPUT error sum ||(W - Q) x||^2 over those rows is below the uncalibrated copy's;
+// (3) the bytes do not depend on the thread count; (4) a copy without a factor is refused.
+void q6_requant_calibrated() {
+    namespace gq = ::strix::weight::lowbit::gptq;
+    constexpr unsigned rows = 67, width = 128, groups = width / 32, samples = 512;
+    std::vector<std::uint8_t> q8(std::size_t{rows} * groups * 34U);
+    std::uint32_t seed = 777U;
+    const auto next = [&seed] { return seed = seed * 1664525U + 1013904223U; };
+    for (unsigned b = 0; b < rows * groups; ++b) {
+        auto* dest = q8.data() + std::size_t{b} * 34U;
+        store_half(dest, static_cast<std::uint16_t>(0x1c00U + (b * 53U) % 0x0800U));
+        for (unsigned i = 0; i < 32U; ++i)
+            dest[2 + i] = std::bit_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<int>(next() >> 8U) % 255 - 127));
+    }
+    // calibration rows: a few loud input channels plus a shared component (correlated inputs, like a normed hidden)
+    std::vector<float> x(std::size_t{samples} * width);
+    for (unsigned r = 0; r < samples; ++r) {
+        const float common = static_cast<float>(static_cast<int>(next() >> 16U) % 2001 - 1000) * 1e-3F;
+        for (unsigned j = 0; j < width; ++j) {
+            const float own = static_cast<float>(static_cast<int>(next() >> 16U) % 2001 - 1000) * 1e-3F;
+            x[std::size_t{r} * width + j] = (j % 17U == 3U ? 8.0F : 1.0F) * own + 0.7F * common;
+        }
+    }
+    std::vector<double> h(std::size_t{width} * width, 0.0);
+    gq::accumulate_second_moments(x.data(), samples, width, h);
+    std::vector<std::uint8_t> dead;
+    const auto factor = gq::inverse_factor(h, width, 0.01, dead, 1U);
+    std::vector<float> importance(width);
+    for (unsigned j = 0; j < width; ++j) importance[j] = static_cast<float>(h[std::size_t{j} * width + j]);
+    std::vector<std::uint8_t> plain(q6p::q6p32_bytes(rows, width)), cal1(plain.size()), cal3(plain.size()), id(plain.size());
+    static_cast<void>(q6p::requantize_q8_0_q6p32(q8.data(), rows, width, plain.data(), 1U));
+    const q6p::Q6P32Calibration cal{factor.data(), dead.data(), importance.data()};
+    const auto s1 = q6p::requantize_q8_0_q6p32(q8.data(), rows, width, cal1.data(), cal, 1U);
+    const auto s3 = q6p::requantize_q8_0_q6p32(q8.data(), rows, width, cal3.data(), cal, 3U);
+    check(cal1 == cal3 && s1.error == s3.error, "calibrated q6 requantize depends on threads");
+    check(s1.blocks == rows * groups && s1.exact_blocks == 0U, "calibrated q6 requantize block counts");
+    // (1) identity factor, no importance: no feedback, the scale search over the same values
+    std::vector<float> unit(std::size_t{width} * width, 0.0F);
+    for (unsigned j = 0; j < width; ++j) unit[std::size_t{j} * width + j] = 1.0F;
+    static_cast<void>(q6p::requantize_q8_0_q6p32(q8.data(), rows, width, id.data(), q6p::Q6P32Calibration{unit.data()}, 2U));
+    std::vector<std::uint8_t> back_plain(q8.size()), back_id(q8.size()), back_cal(q8.size());
+    q6p::to_q8_0(plain.data(), rows, width, back_plain.data());
+    q6p::to_q8_0(id.data(), rows, width, back_id.data());
+    q6p::to_q8_0(cal1.data(), rows, width, back_cal.data());
+    for (unsigned b = 0; b < rows * groups; ++b) {
+        const auto* in = q8.data() + std::size_t{b} * 34U;
+        bool fits = true;
+        for (unsigned i = 0; i < 32U; ++i) {
+            const int q = std::bit_cast<std::int8_t>(in[2 + i]);
+            fits = fits && q >= -32 && q <= 31;
+        }
+        if (!fits)
+            check(std::memcmp(back_plain.data() + std::size_t{b} * 34U, back_id.data() + std::size_t{b} * 34U, 34U) == 0,
+                  "calibrated q6 requantize with an identity factor differs from the uncalibrated rule");
+    }
+    // (2) output error over the calibration rows
+    const auto decode = [&](const std::vector<std::uint8_t>& blocks8) {
+        std::vector<double> w(std::size_t{rows} * width);
+        for (unsigned b = 0; b < rows * groups; ++b) {
+            const auto* p = blocks8.data() + std::size_t{b} * 34U;
+            const double d = ::strix::numeric::f16_bits::f16_bits_to_f32(static_cast<std::uint16_t>(p[0] | p[1] << 8));
+            for (unsigned i = 0; i < 32U; ++i) w[std::size_t{b} * 32U + i] = d * std::bit_cast<std::int8_t>(p[2 + i]);
+        }
+        return w;
+    };
+    const auto src = decode(q8), wp = decode(back_plain), wc = decode(back_cal);
+    double out_plain = 0.0, out_cal = 0.0;
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned s = 0; s < samples; ++s) {
+            double ep = 0.0, ec = 0.0;
+            for (unsigned j = 0; j < width; ++j) {
+                const double xv = x[std::size_t{s} * width + j];
+                ep += (src[std::size_t{r} * width + j] - wp[std::size_t{r} * width + j]) * xv;
+                ec += (src[std::size_t{r} * width + j] - wc[std::size_t{r} * width + j]) * xv;
+            }
+            out_plain += ep * ep;
+            out_cal += ec * ec;
+        }
+    check(out_cal < 0.8 * out_plain, "calibrated q6 requantize does not lower the output error");
+    // (4) no factor: refused
+    bool refused = false;
+    try {
+        static_cast<void>(q6p::requantize_q8_0_q6p32(q8.data(), rows, width, id.data(), q6p::Q6P32Calibration{}, 1U));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "calibrated q6 requantize without a factor must be refused");
+    check(q6p::calibrated_damp(2048U, 3072U) == 0.3 && q6p::calibrated_damp(6144U, 3072U) == 0.01 &&
+              q6p::calibrated_damp(samples, width) == 0.01,
+          "calibrated q6 damping rule");
+    std::cout << "q6 requantize calibrated: output error " << out_cal / out_plain << " of the uncalibrated copy, weight error "
+              << s1.error / s1.energy << "\n";
+}
 } // namespace
 
 int main() {
@@ -718,6 +845,7 @@ int main() {
         iu4_image();
         q6_requant();
         q6_bf16_projection_weights();
+        q6_requant_calibrated();
         channels<F::int8_channel>();
         channels<F::w4a8_grouped>();
         channels<F::w4a8_grouped>(true);

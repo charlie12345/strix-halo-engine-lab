@@ -141,7 +141,8 @@ void test_cuda_route_options() {
     static_assert(resolve_decode_route(routes, {.sampling = true}) == cli::CudaDecoder::program);
     static_assert(resolve_decode_route(routes, {.verifier = true}) == cli::CudaDecoder::resident);
     static_assert(resolve_decode_route(routes, {.taps = true}) == cli::CudaDecoder::resident);
-    static_assert(!resolve_decode_route(routes, {.sampled_verifier = true}));
+    // The resident replay verifies sampled drafts (shared resident speculative sampling, CUDA and HIP).
+    static_assert(resolve_decode_route(routes, {.sampled_verifier = true}) == cli::CudaDecoder::resident);
     constexpr auto bf16 = strix::weight::kBf16WeightStorage;
     constexpr auto q8 = strix::weight::kQ8WeightStorage;
     // The row default (auto) on CUDA: the verifying route (resident replay: drafter, arbiter, verify window program).
@@ -490,11 +491,11 @@ void test_options() {
                 strix::inkling2::mini_speculation_verify_rows(2U, true) == 2U &&
                 strix::inkling2::mini_speculation_verify_rows(0U, false) == 0U,
             "a speculating run takes verify rows level >= 1");
-    require(strix::inkling2::mini_served_draft_by_live() == std::vector<std::uint32_t>({7U, 2U}),
-            "served drafts by live lanes: the model's data");
-    expect_invalid([] {
-        (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});
-    });
+    require(strix::inkling2::mini_served_draft_by_live() == std::vector<std::uint32_t>({7U, 2U}) &&
+                strix::inkling2::mini_served_draft_by_live(true) == std::vector<std::uint32_t>({7U, 7U}),
+            "served drafts by live lanes: model defaults and opt-in mixed rounds");
+    // Sampled speculation is lossless on scored windows (the resident block sampler): T > 0 keeps the drafter.
+    (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});
     const auto gate = parse({"--gate-manifest", "windows.tsv", "--gate-out", "out", "--gate-arm", "REF",
                              "--gate-rows", "2", "--gate-mode", "decode"});
     require(gate.gate_mode == session::HeadGateMode::decode && gate.gate_rows == 2U, "gate options differ");

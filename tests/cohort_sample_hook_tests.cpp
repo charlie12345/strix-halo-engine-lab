@@ -14,8 +14,8 @@
 //   rank 1 receives the same round calls in the same order.
 // - Sampled drafts (CohortConfig::sampled_drafts, coupled acceptance): a sampled lane that verifies device drafts emits
 //   the ids and receipt of its run without drafts (host and device sampling, both prefill sites, C1 == C4), decides
-//   no row after a rejected draft, and drafts nothing under rejection acceptance; replicated with collective_reads,
-//   rank 1 gets the same window-row calls in the same order.
+//   no row after a rejected draft. Rejection verifies point-mass proposals when logits are host-readable.
+//   Replicated with collective_reads, rank 1 gets the same window-row calls in the same order.
 #include "strix/serve/replicated_cohort.hpp"
 
 #include <algorithm>
@@ -96,6 +96,16 @@ public:
         }
         trace.push_back("W" + std::to_string(lane) + "/" + std::to_string(row));
         return decide_on(lane, row_context(lane, row), sampler, position);
+    }
+    bool sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t first,
+                       std::span<std::uint32_t> ids) override {
+        if (!batch_samples_) return false;
+        ++sampled_windows;
+        for (std::size_t row = 0; row < ids.size(); ++row) {
+            const auto context = row_context(lane, static_cast<std::uint32_t>(row));
+            ids[row] = sampler.decide_uncounted(logits_of(context), first + row, nullptr).token;
+        }
+        return true;
     }
     bool proposes_in_round() const override { return true; }
     void propose_round(std::span<const CohortProposal> lanes) override {
@@ -223,7 +233,8 @@ public:
 
     std::vector<std::string> trace, samples;
     unsigned unread_groups = 0, round_calls = 0, binds = 0;
-    bool round_ = false, drafts_ = false, in_pass_ = false;
+    bool round_ = false, drafts_ = false, in_pass_ = false, batch_samples_ = false;
+    unsigned sampled_windows = 0;
 
 private:
     static std::uint32_t argmax(const std::vector<float>& l) {
@@ -409,11 +420,39 @@ void sampled_drafts(bool device, bool emits_first) {
         alone.push_back(run(one, {r}).front());
     }
     same_results(alone, drafted, n + " C1 == C4");
-    // rejection acceptance keeps one row per step
+    // At top-k 1 both policies select the unique target token. The host can
+    // verify point-mass proposals. The device fixture only binds coupled rows.
     Backend rej(device, emits_first);
     rej.drafts_ = true;
     const auto rejected = run(rej, drafted_requests(false));
-    check(sum_of(rejected, &CohortResult::drafted) == 0U, n + ": rejection acceptance drafts nothing");
+    check(rejected.size() == plain.size(), n + ": all rejection requests finished");
+    for (std::size_t i = 0; i < std::min(rejected.size(), plain.size()); ++i) {
+        check(rejected[i].error.empty(), n + ": served rejection request");
+        if (i % 2U == 0U)
+            check(rejected[i].ids == plain[i].ids, n + ": rejection keeps the target's top-k 1 IDs");
+    }
+    check((sum_of(rejected, &CohortResult::drafted) > 0U &&
+           sum_of(rejected, &CohortResult::accepted) > 0U) == !device,
+          n + ": rejection verifies round drafts on scored host windows");
+}
+
+void batched_window_sampling() {
+    auto requests = drafted_requests(true);
+    Backend plain(true, true), batched(true, true), traced(true, true);
+    batched.drafts_ = traced.drafts_ = true;
+    batched.batch_samples_ = traced.batch_samples_ = true;
+    const auto expected = run(plain, requests, false);
+    check(expected.front().ids.size() > 2U, "batched sampling fixture has a stop token");
+    requests.front().stop.push_back(expected.front().ids.at(2));
+    const auto baseline = run(plain, requests, false);
+    const auto results = run(batched, requests);
+    same_results(baseline, results, "batched sampling stops and counts only the kept prefix");
+    check(batched.sampled_windows > 0U, "batched sampling used the full-window hook");
+    for (auto& request : requests) request.sampler_options.trace_rng = true;
+    Backend traced_plain(true, true);
+    same_results(run(traced_plain, requests, false), run(traced, requests),
+                 "traced sampling keeps the ids and the draw receipt");
+    check(traced.sampled_windows == 0U, "RNG receipts only issue committed-prefix draws");
 }
 
 // In-pass sampling (CohortBackend::bind_sampler): a backend that samples every sampled lane's window inside its own
@@ -542,6 +581,7 @@ int main() {
             replicated(false, emits_first, false, true);
         }
         in_pass_sampling();
+        batched_window_sampling();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
         return 1;

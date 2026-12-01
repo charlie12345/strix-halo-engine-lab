@@ -1247,6 +1247,38 @@ void test_tp2_exchange_format() {
           "tp2 exchange: effective-config line");
 }
 
+void test_declines() {
+    using strix::profile::DeclineOrigin;
+    const EnvMap conflict{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_PF_MSA_REWORK", "0"},
+                          {"STRIX_MM_PF_IDX_WMMA", "1"}, {"STRIX_MM_PF_IDX_WMMA_LAYERS", "none"},
+                          {"STRIX_MM_PF_ROUTER_WMMA_LAYERS", "none"}};
+    const auto env = lookup(conflict);
+    const auto resolution = md::profile_resolution(env, 1U);
+    // Conflicts only: a pending column (decode_sp4) is a resolver decline of its own.
+    const auto conflicts = [](const strix::profile::Resolution& r) {
+        std::vector<strix::profile::Decline> rows;
+        for (auto& row : r.declines())
+            if (row.origin == DeclineOrigin::conflict) rows.push_back(std::move(row));
+        return rows;
+    };
+    const auto declines = conflicts(resolution);
+    check(declines.size() == 3U && declines[0].lever == "msa_flash" && declines[1].lever == "idx_wmma" &&
+              declines[2].lever == "router_wmma",
+          "static guards record each requested but inactive MiniMax lever");
+    for (const auto& row : declines)
+        check(row.requested == "1" && row.effective == "0" && row.origin == DeclineOrigin::conflict &&
+                  row.regime.find("rank=1") != std::string::npos && !row.reason.empty(),
+              "conflict declines carry requested, effective, reason and rank");
+    const auto cli = md::parse_cli("rank", {"M", "1", "usb4-auto", "OUT"});
+    const auto serve = md::parse_cli("serve", {"M", "--rank", "1"});
+    const auto line = "declined_levers=" + resolution.declined_levers_json();
+    check(md::effective_config(cli, env).find(line) != std::string::npos &&
+              md::effective_config(serve, env).find(line) != std::string::npos,
+          "rank and HTTP startup use the same decline receipt");
+    const EnvMap off{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}};
+    check(conflicts(md::profile_resolution(lookup(off))).empty(), "an explicit off is not a decline");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1273,6 +1305,7 @@ int main(int argc, char** argv) {
         test_fast_prefill_profile();
         test_fast_product_profile_bundle();
         test_tp2_exchange_format();
+        test_declines();
         test_router_wmma();
         test_turbo_product_profile();
     } catch (const std::exception& e) {

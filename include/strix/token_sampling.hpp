@@ -37,6 +37,8 @@ struct TokenSamplingPolicy {
     SamplingPolicyIdentity identity = SamplingPolicyIdentity::legacy_v1;
 };
 
+inline constexpr float kMaxSamplingTemperature = 100.0F;
+
 [[nodiscard]] bool token_sampling_enabled(const TokenSamplingPolicy&) noexcept;
 // Throws unless temperature is finite in [0, 100], top_p in (0, 1], min_p in [0, 1).
 void validate_token_sampling_policy(const TokenSamplingPolicy&);
@@ -194,6 +196,8 @@ public:
     [[nodiscard]] TokenDraft draft(std::span<const float> logits,std::span<const std::uint32_t> ids,
         std::uint64_t position);
     [[nodiscard]] TokenDecision decide(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft);
+    // Evaluate a row before the caller decides which part of the window it will commit.
+    [[nodiscard]] TokenDecision decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const;
     // A certified subset of the full row, with its original token ids. The caller must retain the row maximum and
     // enough of the row to preserve the full keyed winner and the filter decisions that affect it.
     [[nodiscard]] TokenDecision decide_keyed_candidates(std::span<const float> logits,
@@ -225,7 +229,6 @@ public:
 private:
     [[nodiscard]] TokenDecision decide_keyed_uncounted(std::span<const float> logits,
         std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const;
-    [[nodiscard]] TokenDecision decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const;
     TokenSamplingPolicy policy_,draft_policy_;
     TokenSamplerOptions options_;
     SpeculationRngIdentity rng_;

@@ -49,8 +49,11 @@ private:
 template <class Device>
 class TpSlot {
 public:
-    TpSlot(Device& device, spec::pair_round::Exchange exchange, FollowerDraft draft, bool model)
-        : device_(device), exchange_(std::move(exchange)), draft_(std::move(draft)), model_requested_(model) {}
+    TpSlot(Device& device, spec::pair_round::Exchange exchange, FollowerDraft draft, bool model, bool sampled = false)
+        : device_(device), exchange_(std::move(exchange)), draft_(std::move(draft)), model_requested_(model), sampled_(sampled) {
+        if constexpr (requires { device_.request_scores(sampled); }) device_.request_scores(sampled);
+        else if (sampled) throw std::invalid_argument("ERNIE TP: this target cannot score sampled rows");
+    }
 
     void allocate_slots(std::uint32_t) {}
     [[nodiscard]] std::uint32_t max_slot_window() const { return kVerifyRows; }
@@ -61,16 +64,21 @@ public:
         if (!first) throw std::logic_error("ernie tp: the prompt runs as one call");
         if (lead_) throw std::logic_error("ernie tp: one request per slot");
         device_.reset();
+        const auto rows = static_cast<std::uint32_t>(prompt.size());
         // The drafter observes the prompt rows (its taps), so it starts before the prompt runs.
-        model_ready_ = model_requested_ && draft_.start && draft_.start(static_cast<std::uint32_t>(prompt.size()));
+        model_ready_ = model_requested_ && draft_.start && draft_.start(rows);
         live_ = model_ready_;
         const std::uint32_t id = device_.step(prompt, 0U);
-        target_ = std::make_unique<TpTarget<Device>>(device_, static_cast<std::uint32_t>(prompt.size()));
+        // Commit the captured prompt taps before the first proposal at this frontier, as on the layer-cut follower.
+        if (live_ && draft_.keep) draft_.keep(0U, rows);
+        target_ = std::make_unique<TpTarget<Device>>(device_, rows);
         lead_ = std::make_unique<spec::pair_round::PairVerifyLeader>(*target_, exchange_,
                                                                      [this] { return std::uint64_t{target_->position()}; });
         return id;
     }
-    void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+    void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
+                           bool read_scores = false) {
+        if (read_scores && !sampled_) throw std::logic_error("ERNIE TP: scored verify was not requested");
         if (ids.size() != top.size()) throw std::logic_error("ernie tp: verify ids and top differ");
         lead().verify(ids, greedy_);
         std::copy(greedy_.begin(), greedy_.end(), top.begin());
@@ -85,10 +93,14 @@ public:
         stage_slot_window(0U, ids, top);
         commit_slot_window(0U, ids, 1U);
     }
-    [[nodiscard]] bool final_logits_supported() const { return false; }
-    [[nodiscard]] std::uint32_t logit_width() const { return 0U; }
-    void read_slot_logits(std::uint32_t, std::span<float>) const {
-        throw std::logic_error("ernie tp: greedy only (no final logits)");
+    [[nodiscard]] bool final_logits_supported() const { return sampled_; }
+    [[nodiscard]] std::uint32_t logit_width() const { return static_cast<std::uint32_t>(draft_data::dims::vocab); }
+    void read_slot_logits(std::uint32_t row, std::span<float> output) const {
+        if constexpr (requires { device_.read_scores(row, output); }) device_.read_scores(row, output);
+        else throw std::logic_error("ERNIE TP: sampled logits unavailable");
+    }
+    void read_slot_window_logits(std::uint32_t, std::uint32_t row, std::span<float> output) const {
+        read_slot_logits(row, output);
     }
     // The shared selector retired the model arm: stop feeding the drafter for this request (once).
     void set_live(bool live) {
@@ -122,7 +134,7 @@ private:
     Device& device_;
     spec::pair_round::Exchange exchange_;
     FollowerDraft draft_;
-    bool model_requested_, model_ready_ = false, live_ = false, send_noise_ = true;
+    bool model_requested_, sampled_, model_ready_ = false, live_ = false, send_noise_ = true;
     std::unique_ptr<TpTarget<Device>> target_;
     std::unique_ptr<spec::pair_round::PairVerifyLeader> lead_;
     std::vector<std::uint32_t> greedy_;
@@ -135,9 +147,10 @@ LeadResult tp_generate(Device& device, spec::pair_round::Exchange exchange, Foll
                        std::string_view mode = draft_data::drafter::policy::default_arm, std::uint32_t depth = kVerifyRows - 1U) {
     const auto context = std::min(request.context, kContextMax);
     if (request.sample || request.prompt.empty() || request.prompt.size() >= context || request.max_tokens == 0U)
-        throw std::invalid_argument("ernie tp: greedy request with a prompt inside the context");
+        throw std::invalid_argument("ERNIE TP: invalid generation request");
     const bool model = mode == "auto" || mode == dspark_declaration.id;
-    auto slot = std::make_unique<TpSlot<Device>>(device, std::move(exchange), std::move(draft), model);
+    auto slot = std::make_unique<TpSlot<Device>>(device, std::move(exchange), std::move(draft),
+                                                   model, token_sampling_enabled(request.sampling));
     auto* const resident = slot.get();
     serve::FixedKvCohort<TpSlot<Device>> backend(std::move(slot), context, kVerifyRows, 1U);
     backend.bind_lanes(std::make_unique<PairDraft<TpSlot<Device>>>(*resident, mode));
@@ -147,6 +160,8 @@ LeadResult tp_generate(Device& device, spec::pair_round::Exchange exchange, Foll
     run.max_tokens = request.max_tokens;
     run.context_tokens = context - static_cast<std::uint32_t>(request.prompt.size());
     run.stop.assign(request.stops.begin(), request.stops.end());
+    run.sampling = request.sampling;
+    run.sampler_options.acceptance = SampledAcceptance::coupled;
     run.publish = request.publish;
     run.reuse = run.retain = false;
     decoder.submit(std::move(run));

@@ -3,6 +3,7 @@
 #include "inkling2_mini_resident_route.hpp"
 #include "inkling2_mini_schedule.hpp"
 #include "inkling2_mini_weight_options.hpp"
+#include "strix/exec/cohort_programs.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -36,6 +37,9 @@ struct MiniServeOptions {
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
     bool served_cli_route = false;
+    bool co_forward_requested = false;
+    bool sliced_prefill = false;
+    bool fp8_attention = false;
     // Tail capacity of the admitted route (the command line's tail rule).
     unsigned prefill_tail = 0;
     // Physical offer and expected concurrency of the automatic packed service.
@@ -47,6 +51,7 @@ struct MiniServeOptions {
     // Admitted explicit decode form, resolved before native loading.
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
+    bool wide_grouped_moe = false;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;
     std::optional<double> prompt_share;
@@ -57,6 +62,7 @@ struct MiniServeOptions {
     profile::Name tier = profile::Name::standard;
     session::kv_precision::Resolution kv;
     unsigned kv_host_tail_rows = 0U;
+    bool kv_paged = false;
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off): the served prefill runs
     // the class the profile line reports, as the CLI and the gate do.
     moe_core::grouped_w4a4::Activations moe_w4a4 = moe_core::grouped_w4a4::Activations::bf16;
@@ -64,6 +70,8 @@ struct MiniServeOptions {
     bool prepared_round_fold = false;
     // Resolved narrow expert image lever (mini_experts_nvfp4): the MXFP8 expert layers load as NVFP4.
     bool experts_nvfp4 = false, experts_sp3 = false;
+    std::filesystem::path expert_affine4_dir;
+    weight::microscaled::Nvfp4ScaleSearch expert_nvfp4_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     // Resolved exact down-image lever (mini_combine_image): the HIP resident prefill stores the BF16 down image where the
     // target is qualified.
     bool combine_image = false;
@@ -106,10 +114,10 @@ inline const char* mini_served_speculation_name(const MiniServeOptions& opt) noe
 // head reports "full kv-slot". Same tokens either way.
 template <class Decoder>
 std::uint32_t mini_serve_kv_slots(Decoder& decoder, std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
-                                  std::uint64_t kv_limit, std::uint32_t rows) {
+                                  std::uint64_t kv_limit, std::uint32_t rows, bool first_slot_charged = true) {
     const auto plane = decoder.screen_device_bytes();
     const auto plan = ::strix::serve::resident_kv_slots_with_plane(free, total, device_limit, kv_limit,
-                                                                  decoder.slot_bytes(), rows, plane);
+                                                                  decoder.slot_bytes(), rows, plane, first_slot_charged);
     if (plane != 0U && !plan.keep_plane) decoder.release_screen();
     return plan.slots;
 }
@@ -121,6 +129,17 @@ inline serve::CohortGeometry mini_serve_geometry(const MiniServeOptions& opt) no
 
 inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
     return mini_serve_geometry(opt).slot_cap;
+}
+
+inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptions& opt, bool packed_decode) {
+    const auto requested = mini_serve_lane_rows(opt);
+    const bool split_reservation = packed_decode && opt.slots != 0U;
+    if (const auto rows = exec::cuda_cohort_row_override(); rows != 0U)
+        return exec::cohort_decode_capacity(requested, rows, split_reservation);
+    const bool legacy_wide = packed_decode && opt.tier == profile::Name::standard &&
+        opt.slots > exec::kStepMaxRows && envcfg::flag("STRIX_INKLING_CUDA_COHORT64", false);
+    return exec::cohort_decode_capacity(std::min(requested, serve::kCohortServingSlots),
+        legacy_wide ? serve::kCohortServingSlots : exec::kStepMaxRows, split_reservation);
 }
 
 // A mixed verify is admitted only when it matches the decode target. An
@@ -258,16 +277,19 @@ inline MiniPromptExecution mini_served_prompt_execution(MiniPromptExecution resi
 // route, serve::PrefillGroupCapacity). On by default; STRIX_SERVE_PREFILL_GROUP=0 serves every prompt alone again,
 // _MEMBERS / _ROWS tighten the limits. `env(name)` returns the value or an empty string.
 template <class Env>
-inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, Env env) {
+inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, Env env, unsigned sliced_members = 0U) {
     auto policy = serve::PrefillGroupPolicy::from_env(env, serve::PrefillGroupPolicy::Mode::automatic, chunk + 1U);
-    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty()) policy.max_rows = kMiniGroupPasses * chunk;
+    const bool sliced = sliced_members >= 2U;
+    if (sliced && env("STRIX_SERVE_PREFILL_GROUP_MEMBERS").empty()) policy.max_members = sliced_members;
+    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty())
+        policy.max_rows = (sliced ? std::min(policy.max_members, sliced_members) : kMiniGroupPasses) * chunk;
     return policy;
 }
-inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk) {
+inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, unsigned sliced_members = 0U) {
     return mini_serve_prompt_group(chunk, [](const char* name) -> std::string {
         const char* value = ::strix::envcfg::text(name);
         return value ? std::string(value) : std::string();
-    });
+    }, sliced_members);
 }
 
 // The served cohort's prompt service: alone, a prompt runs the admitted chunk per call (prompt_slice); beside a
@@ -275,12 +297,13 @@ inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk) {
 // where the decoder's piece rule keeps the bits (CohortBackend::prompt_piece_rule: the HIP command line's route, the
 // CUDA held-back route, whose pieces are the shared long pieces); a decoder without a rule runs whole chunks.
 inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPieceRule rule,
-                                                 serve::MixedServicePieces pieces = serve::kMixedServiceShortPieces) {
+                                                 serve::MixedServicePieces pieces = serve::kMixedServiceShortPieces,
+                                                 unsigned sliced_members = 0U) {
     serve::CohortConfig config;
     config.context_draft = false;
     config.max_draft = 0;
     config.prompt_slice = chunk;
-    config.prompt_group = mini_serve_prompt_group(chunk);
+    config.prompt_group = mini_serve_prompt_group(chunk, sliced_members);
     serve::bind_mixed_service(config, pieces, rule, chunk);
     return config;
 }
@@ -288,14 +311,15 @@ inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPi
 // A request can use the shared lane speculator at every admitted cohort size, with the model's per-regime row cap.
 inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool windows, double probe_loss,
                                                                       std::uint32_t lanes,
-                                                                      std::uint32_t window_rows = kMiniMaxVerifyRows) {
+                                                                      std::uint32_t window_rows = kMiniMaxVerifyRows,
+                                                                      bool mixed_rounds = false) {
     if (!windows) return {};
-    auto draft_by_live = mini_served_draft_by_live();
+    auto draft_by_live = mini_served_draft_by_live(mixed_rounds);
     if (window_rows > kMiniMaxVerifyRows && !draft_by_live.empty())
         draft_by_live.front() = window_rows - 1U;
     serve::CohortConfig::LaneSpeculation out{true, lanes, window_rows, probe_loss, true, std::move(draft_by_live)};
-    // Each speculating lane is a forward of its own (one staged window at a time): the shared decoder measures, per
-    // live lane count, whether the lanes' windows or the cohort round emit more ids per ms.
+    // The shared decoder measures the verified draft round against the plain
+    // decode round for each live width.
     out.select_by_live = lanes > 1U;
     return out;
 }

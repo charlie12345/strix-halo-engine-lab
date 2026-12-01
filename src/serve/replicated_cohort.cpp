@@ -19,7 +19,7 @@ namespace strix::serve {
 namespace {
 
 // Control block layout (32-bit words).
-constexpr std::uint32_t kMagic = 0x53524333U;  // "SRC3" (SRC2 + round and window-row calls)
+constexpr std::uint32_t kMagic = 0x53524334U;  // "SRC4" (SRC3 + proposal state)
 enum Word : std::uint32_t {
     kWMagic = 0, kWOp, kWRoundLo, kWRoundHi, kWAckLo, kWAckHi, kWRank, kWArg, kWFlag,
     kWRecords,       // deferred commit / release records
@@ -34,15 +34,15 @@ constexpr std::uint32_t kGroupRead = 0x80000000U;
 enum Op : std::uint32_t {
     kOpNone = 0, kOpPrefill = 1, kOpVerify = 2, kOpFlush = 3, kOpStop = 4, kOpPrefillGroup = 5,
     kOpLogits = 6,   // collective_reads: read_final_logits(arg)
-    kOpPropose = 7,  // collective_reads: propose(arg, room = flag)
+    kOpPropose = 7,  // collective_reads: propose(arg, room = flag); sampled lanes include proposal state
     kOpSample = 8,   // collective_reads: sample_final(arg, sampler, position); body = sample_words()
     kOpPrefillScoped = 9,  // prefill_scoped(arg, tokens, flag, prompt_tokens); body = prompt_tokens lo, hi, tokens
-    kOpProposeRound = 10,  // collective_reads: propose_round(arg entries); body = lane, room per entry
+    kOpProposeRound = 10,  // collective_reads: propose_round(arg entries); body = proposal_words() per entry
     kOpSampleRound = 11,   // collective_reads: sample_round(arg entries); body = lane + sample_words() per entry
     kOpRowLogits = 12,     // collective_reads: read_row_logits(arg, row = flag)
     kOpSampleRow = 13,     // collective_reads: sample_row(arg, row = flag, sampler, position); body = sample_words()
     // verify_with_prompts(members, groups, tokens): arg groups, flag members; body = lane, rows per group, then lane,
-    // first, rows per member, then the members' tokens, then the verify tokens
+    // first/final flags, rows per member, then the members' tokens, then the verify tokens
     kOpVerifyPrompts = 14,
     kOpLast = kOpVerifyPrompts,
 };
@@ -89,6 +89,17 @@ std::uint32_t words_of(std::size_t n, const char* what) {
     if (n > std::numeric_limits<std::uint32_t>::max())
         throw std::length_error(std::string("cohort replica: ") + what + " exceeds 2^32 words");
     return static_cast<std::uint32_t>(n);
+}
+
+constexpr std::size_t kProposalWords = 8U;
+std::array<std::uint32_t, kProposalWords> proposal_words(const CohortProposal& p) {
+    return {p.lane, p.room, lo(p.generation), hi(p.generation), lo(p.position), hi(p.position), p.pending,
+            static_cast<std::uint32_t>(p.output)};
+}
+CohortProposal proposal_of(std::span<const std::uint32_t> w) {
+    if (w.size() != kProposalWords || w[7] > static_cast<std::uint32_t>(CohortOutput::sampled))
+        throw pair::ProtocolError("cohort replica: bad proposal state");
+    return {w[0], w[1], join(w[2], w[3]), join(w[4], w[5]), w[6], static_cast<CohortOutput>(w[7])};
 }
 
 // sample_final body: position (2 words), the sampler's policy (6) and options (5); rank 1 rebuilds an equal sampler.
@@ -181,6 +192,7 @@ std::uint32_t ReplicatedCohort::sample_final(std::uint32_t lane, TokenSampler& s
 }
 bool ReplicatedCohort::samples_in_round() const { return local_.samples_in_round(); }
 bool ReplicatedCohort::reads_window_rows() const { return local_.reads_window_rows(); }
+bool ReplicatedCohort::reads_mixed_window_rows() const { return local_.reads_mixed_window_rows(); }
 std::span<const float> ReplicatedCohort::read_row_logits(std::uint32_t lane, std::uint32_t row) {
     if (options_.collective_reads) send(kOpRowLogits, lane, row, {});
     return local_.read_row_logits(lane, row);
@@ -328,9 +340,10 @@ void ReplicatedCohort::verify_with_prompts(std::span<const CohortPrompt> prompts
     }
     if (rows != tokens.size() || top.size() != tokens.size())
         throw std::invalid_argument("cohort replica: verify rows, tokens and top disagree");
+    const bool chunked = local_.forward_prompt_rows().co_forward_rows != 0U;
     for (const auto& m : prompts) {
         body_.push_back(m.lane);
-        body_.push_back(m.first ? 1U : 0U);
+        body_.push_back((m.first ? 1U : 0U) | (chunked && !m.final ? 2U : 0U));
         body_.push_back(words_of(m.tokens.size(), "prompt member"));
     }
     for (const auto& m : prompts) body_.insert(body_.end(), m.tokens.begin(), m.tokens.end());
@@ -528,8 +541,20 @@ void ReplicatedCohort::propose(std::uint32_t lane, std::uint32_t room, std::vect
                                std::vector<double>& probability) {
     // drafts reach rank 1 as verify rows; a two-rank drafter also needs rank 1 inside the proposal itself
     // (a proposal that runs no engine work now is a rank 0 query: both ranks already hold its drafts)
-    if (options_.collective_reads && !local_.proposal_is_local(lane, room)) send(kOpPropose, lane, room, {});
+    if (options_.collective_reads && !options_.local_proposals && !local_.proposal_is_local(lane, room))
+        send(kOpPropose, lane, room, {});
     local_.propose(lane, room, tokens, probability);
+}
+
+void ReplicatedCohort::propose(const CohortProposal& lane, std::vector<std::uint32_t>& tokens,
+                               std::vector<double>& probability) {
+    if (lane.output != CohortOutput::sampled) {
+        propose(lane.lane, lane.room, tokens, probability);
+        return;
+    }
+    if (options_.collective_reads && !local_.proposal_is_local(lane.lane, lane.room))
+        send(kOpPropose, lane.lane, lane.room, proposal_words(lane));
+    local_.propose(lane, tokens, probability);
 }
 
 bool ReplicatedCohort::proposes_in_round() const { return local_.proposes_in_round(); }
@@ -542,9 +567,12 @@ void ReplicatedCohort::propose_round(std::span<const CohortProposal> lanes) {
     if (local_.proposal_round_is_local(lanes)) return;
     // a two-rank drafter runs the round's pass on both ranks; a rank 0 drafter is a query like propose; a backend
     // without a round (the default no-op) sends nothing
-    if (options_.collective_reads && local_.proposes_in_round()) {
+    if (options_.collective_reads && !options_.local_proposals && local_.proposes_in_round()) {
         body_.clear();
-        for (const auto& p : lanes) body_.insert(body_.end(), {p.lane, p.room});
+        for (const auto& p : lanes) {
+            const auto words = proposal_words(p);
+            body_.insert(body_.end(), words.begin(), words.end());
+        }
         send(kOpProposeRound, words_of(lanes.size(), "proposals"), 0U, body_);
     }
     local_.propose_round(lanes);
@@ -698,7 +726,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 std::size_t at = 2U * n + 3U * m;
                 for (std::uint64_t k = 0; k < m; ++k) {
                     const std::size_t r = heads[3U * k + 2U];
-                    members.push_back({heads[3U * k], body.subspan(at, r), heads[3U * k + 1U] != 0U});
+                    const auto flags = heads[3U * k + 1U];
+                    if (flags > 3U) throw pair::ProtocolError("cohort replica: invalid mixed prompt flags");
+                    members.push_back({heads[3U * k], body.subspan(at, r), (flags & 1U) != 0U, 0U, (flags & 2U) == 0U});
                     at += r;
                 }
                 tokens = body.subspan(at);
@@ -713,9 +743,16 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     throw pair::ProtocolError("cohort replica: bad sample call");
             } else if (op == kOpPrefillScoped) {
                 if (body.size() < 2U) throw pair::ProtocolError("cohort replica: truncated scoped prefill");
+            } else if (op == kOpPropose && !body.empty()) {
+                const auto p = proposal_of(body);
+                if (p.lane != in[kWArg] || p.room != in[kWFlag] || p.output != CohortOutput::sampled)
+                    throw pair::ProtocolError("cohort replica: inconsistent sampled proposal");
             } else if (op == kOpProposeRound) {
-                if (in[kWArg] == 0U || body.size() != 2ULL * in[kWArg])
+                if (in[kWArg] == 0U || body.size() != kProposalWords * std::uint64_t(in[kWArg]))
                     throw pair::ProtocolError("cohort replica: bad round proposal");
+                proposals.clear();
+                for (std::size_t i = 0; i < body.size(); i += kProposalWords)
+                    proposals.push_back(proposal_of(body.subspan(i, kProposalWords)));
             } else if (op == kOpSampleRound) {
                 const std::uint64_t n = in[kWArg];
                 if (n == 0U || body.size() != n * (1U + kSampleWords))
@@ -832,7 +869,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 break;
             }
             case kOpPropose:
-                local.propose(in[kWArg], in[kWFlag], drafts, probability);  // rank 1's share; rank 0's drafts rule
+                if (body.empty()) local.propose(in[kWArg], in[kWFlag], drafts, probability);
+                else local.propose(proposal_of(body), drafts, probability);
+                // Rank 0's drafts rule.
                 break;
             case kOpRowLogits:
                 (void)local.read_row_logits(in[kWArg], in[kWFlag]);  // rank 1's share of the gather; rank 0 decides
@@ -843,8 +882,6 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 break;
             }
             case kOpProposeRound:
-                proposals.clear();
-                for (std::size_t i = 0; i + 1U < body.size(); i += 2U) proposals.push_back({body[i], body[i + 1U]});
                 local.propose_round(proposals);  // rank 1's share of the round's drafter pass
                 break;
             case kOpSampleRound: {

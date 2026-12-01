@@ -56,7 +56,8 @@ inline ProfileOverrides take_profile_options(std::vector<std::string>& args, ::s
 struct ForwardProfile {
     std::optional<std::uint32_t> prompt_rows;
     std::optional<bool> head_q8;
-    std::string decode_iu4;
+    std::string decode_iu4;  // TURBO decode_iu4 classes: calibrated packs beside the parts
+    std::string decode_q6;   // FAST decode_q6 classes: lossy 6-bit copies made at load
 };
 
 inline ForwardProfile forward_profile(const ::strix::profile::Resolution& resolved) {
@@ -66,10 +67,16 @@ inline ForwardProfile forward_profile(const ::strix::profile::Resolution& resolv
         out.prompt_rows = static_cast<std::uint32_t>(std::stoul(e->value));
     if (const auto* e = resolved.find("head_q8"); e && sp::applied(e->status))
         out.head_q8 = e->value == "1";
-    if (const auto* e = resolved.find("decode_iu4");
-        e && e->value != "off" &&
-        (sp::applied(e->status) || e->status == sp::Status::explicit_env || e->status == sp::Status::explicit_cli))
-        out.decode_iu4 = e->value;
+    // A decode copy lever's classes: "" when off or not applied; a value named explicitly (environment or CLI) runs
+    // while its cell is pending.
+    const auto copy_classes = [&](std::string_view lever) -> std::string {
+        const auto* e = resolved.find(lever);
+        if (e == nullptr || e->value == "off" || e->value.empty()) return {};
+        return sp::applied(e->status) || e->status == sp::Status::explicit_env || e->status == sp::Status::explicit_cli
+                   ? e->value : std::string{};
+    };
+    out.decode_iu4 = copy_classes("decode_iu4");
+    out.decode_q6 = copy_classes("decode_q6");
     return out;
 }
 

@@ -46,6 +46,15 @@ struct HalfSumTrailer {
     std::uint32_t crc32c = 0;
     std::uint32_t prev_crc32c = 0;
 };
+
+// Finish an ordered half-sum on its original stream. A backend can expose a
+// pointer, a device-wait view, or an already staged communicator lease.
+template<class Backend, class Ticket, class Stream, class Consume>
+void finish_half_sum(Backend& backend, Ticket ticket, Stream stream, Consume&& consume) {
+    consume(backend.wait(ticket, stream));
+    backend.release(ticket, stream);
+}
+
 static_assert(sizeof(HalfSumTrailer<0>) == 64);
 inline constexpr std::uint16_t kHalfSumTrailerDeferred = 1, kHalfSumTrailerPrevious = 2;
 // Small control and argmax frames always carry their own CRC.

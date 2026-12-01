@@ -1073,14 +1073,19 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
                                                                               bool attn_projected_bias,
                                                                               bool screened_head, bool decode_split,
                                                                               weight::RoleStorage storage,
-                                                                              const MiniLowBitRows& lowbit) {
+                                                                              const MiniLowBitRows& lowbit,
+                                                                              std::optional<weight::microscaled::Nvfp4ScaleSearch> narrow_policy,
+                                                                              bool fp8_attention = false) {
     using Activations = moe_core::grouped_w4a4::Activations;
     struct Decoder final : serve::SerialGenerationDecoder {
         Decoder(const serve::SerialGenerationLoad& input, Activations w4a4, bool one_plane, bool projected_bias,
-                bool screened, bool split, weight::RoleStorage roles, const MiniLowBitRows& pack)
+                bool screened, bool split, weight::RoleStorage roles, const MiniLowBitRows& pack,
+                std::optional<weight::microscaled::Nvfp4ScaleSearch> policy, bool fp8)
             : resident(input.checkpoint, input.positions, input.prefill_chunk, input.packed_decode, false,
-                       roles, 0U, false, 1U, 0U, false, one_plane, false, pack),
-              program(with_levers(resident, w4a4, projected_bias, screened), EpilogueFusion,
+                       roles, 0U, false, 1U, 0U, policy.has_value(), one_plane, false, pack, 0U, false, false,
+                       kv::Form::bf16, 0U, false, 0U, 0U, false, MiniTensorWeights{},
+                       policy.value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2)),
+              program(with_levers(resident, w4a4, projected_bias, screened, fp8), EpilogueFusion,
                       mini_latency_forms(LatencyForms)),
               projected_bias_(projected_bias) {
             require_mini_calibrated_cli_slot(pack, resident.slot_bytes());
@@ -1091,8 +1096,9 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
         }
         // Same order as the gate path: the levers (and the NVFP4 activation image) are set before the program binds.
         static MiniResidentDecoder& with_levers(MiniResidentDecoder& decoder, Activations w4a4, bool projected_bias,
-                                                bool screened) {
+                                                bool screened, bool fp8) {
             decoder.set_moe_w4a4(w4a4);
+            decoder.set_prompt_fp8_attention(fp8);
             decoder.set_attention_projected_bias(projected_bias);
             static_cast<void>(decoder.set_screened_head(screened));
             return decoder;
@@ -1114,7 +1120,7 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
         bool projected_bias_;
     };
     return std::make_unique<Decoder>(load, moe_w4a4, controller_one_plane, attn_projected_bias, screened_head,
-                                     decode_split, storage, lowbit);
+                                     decode_split, storage, lowbit, narrow_policy, fp8_attention);
 }
 #endif
 

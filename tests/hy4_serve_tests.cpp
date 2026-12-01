@@ -238,7 +238,8 @@ void request_tests() {
     const auto o = h::parse_options(std::vector<std::string>{"--max-tokens", "77"});
     sv::ApiConfig config;
     h::bind_api(config, o, h::read_pack_facts(o));
-    check(config.default_max_tokens == 77U && config.model_id == "hy4-flash" && config.sampling_policy == "greedy", "bound defaults");
+    check(config.default_max_tokens == 77U && config.model_id == "hy4-flash" && config.sampling_policy == "reject",
+          "bound defaults reject sampling on bindings without score rows");
     check(config.stop_tokens == std::vector<std::uint32_t>{120025U} && config.tool_call_marker == "<tool_call", "bound stop/marker");
     check(config.thinking_off_efforts == std::vector<std::string>{"no_think"}, "no_think closes the reasoning block");
 

@@ -699,6 +699,27 @@ inline hipError_t enqueue_rescore_rows(const screened_head_plan::RescoreLaunch& 
 // Off switch of every binding (STRIX_SCREENED_HEAD=0): core/screened_head_plan.hpp.
 using screened_head_plan::enabled;
 
+// Device memory of the resident bindings below (one hipMalloc each, freed with the binding).
+namespace resident_memory {
+struct Free {
+    void operator()(void* p) const noexcept { (void)hipFree(p); }
+};
+using Device = std::unique_ptr<void, Free>;
+inline void check(hipError_t status) {
+    if (status != hipSuccess) throw std::runtime_error(std::string("screened head: ") + hipGetErrorString(status));
+}
+inline Device allocate(std::size_t bytes) {
+    void* p = nullptr;
+    check(hipMalloc(&p, bytes));
+    return Device(p);
+}
+inline Device upload(const void* host, std::size_t bytes) {
+    auto device = allocate(bytes);
+    check(hipMemcpy(device.get(), host, bytes, hipMemcpyHostToDevice));
+    return device;
+}
+}  // namespace resident_memory
+
 // The resident screen of one BF16 softcap head: device plane, per-row norms, scratch. Built once at load from the
 // resident weights (one device -> host copy of the live rows); engine-neutral. Device bytes: the plane
 // (rows * plane row_bytes, 0.53 x the BF16 head at 8 bits) + 8 B per row of norms + scratch_layout(rows, capacity).
@@ -787,23 +808,10 @@ public:
     }
 
 private:
-    struct Free {
-        void operator()(void* p) const noexcept { (void)hipFree(p); }
-    };
-    using Device = std::unique_ptr<void, Free>;
-    static void check(hipError_t status) {
-        if (status != hipSuccess) throw std::runtime_error(std::string("screened head: ") + hipGetErrorString(status));
-    }
-    static Device allocate(std::size_t bytes) {
-        void* p = nullptr;
-        check(hipMalloc(&p, bytes));
-        return Device(p);
-    }
-    static Device upload(const void* host, std::size_t bytes) {
-        auto device = allocate(bytes);
-        check(hipMemcpy(device.get(), host, bytes, hipMemcpyHostToDevice));
-        return device;
-    }
+    using Device = resident_memory::Device;
+    static void check(hipError_t status) { resident_memory::check(status); }
+    static Device allocate(std::size_t bytes) { return resident_memory::allocate(bytes); }
+    static Device upload(const void* host, std::size_t bytes) { return resident_memory::upload(host, bytes); }
 
     Device data_, residual_, amplitude_, scratch_;
     PlaneView view_{};
@@ -813,6 +821,59 @@ private:
     std::size_t shared_limit_ = 0;
     unsigned max_lanes_ = 0;
     std::optional<UnimodalHinges> unimodal_;
+};
+
+// The rescore trait (enqueue_rescore_rows) bound to one resident BF16 softcap head: the scratch of max_lanes lanes,
+// allocated once (rescore_layout: ~0.8 MB per lane at a 200k-row head). For a low-bit image of the same rows that
+// writes post-transform scores: each lane's top-k scores (plus the k-th key-prefix ties) take the bits of the incumbent
+// BF16 row body and post-transform, in place. Engine-neutral; FAST (the approximate order chooses the rows).
+// usable() false (the caller keeps the approximate scores) for an unsupported shape or lane count.
+class ResidentRescore {
+public:
+    ResidentRescore(const std::uint16_t* device_weights, unsigned rows, unsigned width, float softcap,
+                    unsigned max_lanes, unsigned k = screened_head_plan::kRescoreResidentK,
+                    unsigned capacity = screened_head_plan::kRescoreResidentCapacity) {
+        // The launch contract's shape part (rescore_launch_valid checks the rest on every enqueue).
+        if (max_lanes == 0U || max_lanes > screened_head_plan::kMaxLanes || device_weights == nullptr || k == 0U ||
+            k > screened_head_plan::kRescoreMaxK || capacity < k || capacity > screened_head_plan::kCapacity ||
+            rows == 0U || width == 0U || width > screened_head_plan::kMaxWidth || width % 16U != 0U ||
+            !(softcap > 0.0F) || !std::isfinite(softcap))
+            return;
+        const auto layout = screened_head_plan::rescore_layout(rows, capacity, max_lanes);
+        if (layout.bytes == 0U) return;
+        head_ = {device_weights, rows, width, softcap};
+        k_ = k;
+        capacity_ = capacity;
+        scratch_bytes_ = layout.bytes;
+        scratch_ = resident_memory::allocate(scratch_bytes_);
+        max_lanes_ = max_lanes;
+    }
+
+    [[nodiscard]] bool usable() const noexcept { return scratch_ != nullptr; }
+    [[nodiscard]] std::size_t device_bytes() const noexcept { return scratch_bytes_; }
+    [[nodiscard]] unsigned max_lanes() const noexcept { return max_lanes_; }
+
+    // lanes rows of activations x + l * x_stride (FP32, 16-byte aligned) whose approximate post-transform scores are
+    // at scores + l * pitch (pitch >= rows). More lanes than max_lanes run as consecutive enqueues of <= max_lanes.
+    hipError_t enqueue(const float* x, unsigned lanes, unsigned x_stride, float* scores, unsigned pitch,
+                       hipStream_t stream) const {
+        if (!usable()) return hipErrorNotReady;
+        for (unsigned first = 0U; first < lanes; first += max_lanes_) {
+            const unsigned n = std::min(max_lanes_, lanes - first);
+            const screened_head_plan::RescoreLaunch launch{
+                head_, x + std::size_t{first} * x_stride, scores + std::size_t{first} * pitch,
+                static_cast<std::uint8_t*>(scratch_.get()), n, x_stride, pitch, k_, capacity_,
+                1024U, scratch_bytes_};
+            if (const auto e = enqueue_rescore_rows(launch, stream); e != hipSuccess) return e;
+        }
+        return hipSuccess;
+    }
+
+private:
+    resident_memory::Device scratch_;
+    HeadSpec head_{};
+    std::size_t scratch_bytes_ = 0;
+    unsigned k_ = 0, capacity_ = 0, max_lanes_ = 0;
 };
 
 }  // namespace strix::core::hip_screened_head

@@ -2,6 +2,7 @@
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
+#include "strix/spec/draft/draft_depth.hpp"
 
 #include <algorithm>
 #include <array>
@@ -113,6 +114,89 @@ protected:
     std::vector<std::vector<std::uint32_t>> ctx_;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
 };
+
+class ResidentLaneFixture : public FakeBackend {
+public:
+    ResidentLaneFixture() : FakeBackend(1U, 8U, 23U) {}
+    [[nodiscard]] bool resident_draft_available(bool sampled) const override { return sampled; }
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
+    [[nodiscard]] bool samples_on_device() const override { return true; }
+
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        FakeBackend::verify(groups, tokens, top);
+        sampled_token = top.front();
+    }
+    std::uint32_t sample_final(std::uint32_t, strix::TokenSampler&, std::uint64_t) override { return sampled_token; }
+
+    strix::exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
+        std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops,
+        strix::TokenSampler* sampler) override {
+        if (fail) throw std::runtime_error("injected device failure");
+        check(sampler && sampler->policy().temperature == 0.6F, "resident hook receives request sampler");
+        auto& ctx = ctx_.at(lane);
+        check(ctx.size() == position, "resident hook consumes the committed frontier");
+        const auto width = std::min(room, 4U);
+        strix::exec::ResidentDraftVerifyOutput reply{};
+        reply.proposed = width - 1U;
+        reply.status = strix::exec::ResidentDraftVerifyStatus::committed;
+        auto pending = anchor;
+        for (std::uint32_t i = 0; i < width; ++i) {
+            ctx.push_back(pending);
+            pending = next_id(ctx, vocab_);
+            reply.ids[reply.keep++] = pending;
+            if (std::ranges::find(stops, pending) != stops.end()) {
+                reply.stop = true;
+                break;
+            }
+        }
+        reply.accepted = std::min(reply.keep, reply.proposed);
+        reply.frontier = static_cast<std::uint32_t>(ctx.size());
+        ++native_passes;
+        return reply;
+    }
+    std::uint32_t sampled_token = 0U, native_passes = 0U;
+    bool fail = false;
+};
+
+void test_sampled_resident_lane() {
+    ResidentLaneFixture backend;
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.lane_speculation.enabled = true;
+    cfg.lane_speculation.max_live = 1U;
+    cfg.lane_speculation.max_rows = 8U;
+    CohortDecoder decoder(backend, cfg);
+    CohortRequest request;
+    request.id = 1U;
+    request.prompt = {1U, 3U, 4U, 5U};
+    request.max_tokens = 13U;
+    request.sampling.temperature = 0.6F;
+    decoder.submit(request);
+    decoder.run();
+    auto results = decoder.take_finished();
+    check(results.size() == 1U && results.front().error.empty() && results.front().ids == solo(request, 23U),
+          "resident sampled lane preserves model IDs across multi-row and tail steps");
+    check(backend.native_passes > 0U && backend.forwards > 0U && results.size() == 1U &&
+          results.front().drafted > 0U && results.front().lane_speculation.find("resident") != std::string::npos,
+          "resident sampled lane reports actual drafts");
+    ResidentLaneFixture off;
+    cfg.sampled_drafts = false;
+    CohortDecoder plain(off, cfg);
+    plain.submit(request);
+    plain.run();
+    const auto control = plain.take_finished();
+    check(control.size() == 1U && control.front().error.empty() && control.front().ids == solo(request, 23U) &&
+          control.front().drafted == 0U && off.native_passes == 0U,
+          "the sampled draft off switch also covers the resident owner");
+    backend.fail = true;
+    ++request.id;
+    decoder.submit(request);
+    decoder.run();
+    results = decoder.take_finished();
+    check(results.size() == 1U && !results.front().error.empty() && results.front().ids.empty() && backend.releases == 2U,
+          "failed resident window retires only its request");
+}
 
 std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
     std::vector<CohortRequest> out;
@@ -1955,7 +2039,45 @@ void test_cold_lookup() {
     check(prose.drafted > 0, "cold lookup: copy lanes keep drafting");
 }
 
+// The shared lane-speculation regime: widths 1..max_live keep the engine's per-live depth, every wider width drafts 0;
+// an empty table (the full cap everywhere) is spelled out; the switch default follows drafts_available.
+void test_lane_spec_regime() {
+    using strix::serve::cap_draft_by_live;
+    using strix::spec::draft_depth_for_lanes;
+    check(strix::serve::kLaneSpecRegimeMaxLive == 4U, "regime: measured width 4");
+    check(strix::serve::lane_spec_regime_max_live() == 4U, "regime: default without the A/B switch");
+    std::vector<std::uint32_t> empty;
+    cap_draft_by_live(empty, 4U, 6U);
+    check(empty == std::vector<std::uint32_t>{6U, 6U, 6U, 6U, 0U}, "regime: empty table");
+    std::vector<std::uint32_t> short_table{7U, 2U};
+    cap_draft_by_live(short_table, 4U, 7U);
+    check(short_table == std::vector<std::uint32_t>{7U, 2U, 2U, 2U, 0U}, "regime: last entry extends to the regime");
+    std::vector<std::uint32_t> wide{7U, 5U, 3U, 3U, 2U, 2U, 1U, 1U};
+    cap_draft_by_live(wide, 4U, 7U);
+    for (std::uint32_t live = 1U; live <= 64U; ++live) {
+        const auto want = live <= 4U ? std::vector<std::uint32_t>{7U, 5U, 3U, 3U}[live - 1U] : 0U;
+        check(draft_depth_for_lanes(wide, live, 7U) == want, "regime: depth at live " + std::to_string(live));
+    }
+    std::vector<std::uint32_t> ends_plain{3U, 0U};
+    cap_draft_by_live(ends_plain, 4U, 3U);
+    check(draft_depth_for_lanes(ends_plain, 3U, 3U) == 0U && draft_depth_for_lanes(ends_plain, 9U, 3U) == 0U,
+          "regime: a table that already ends plain stays plain");
+    check(strix::serve::lane_spec_switch("STRIX_TEST_UNSET_LANE_SPEC_SWITCH", true), "regime: default on with drafts");
+    check(!strix::serve::lane_spec_switch("STRIX_TEST_UNSET_LANE_SPEC_SWITCH", false), "regime: off without drafts");
+    check(strix::serve::lane_spec_by_regime("STRIX_TEST_UNSET_LANE_SPEC_SWITCH"), "regime: unset switch runs the regime");
+    strix::serve::CohortConfig config;
+    config.max_draft = 7U;
+    config.max_draft_by_live = {7U, 3U};
+    config.lane_speculation.max_live = 32U;
+    strix::serve::apply_lane_spec_regime(config);
+    check(config.lane_speculation.max_live == 4U, "regime: lone-lane speculator stops above the regime");
+    check(strix::serve::max_draft_for_live(config, 4U) == 3U && strix::serve::max_draft_for_live(config, 5U) == 0U &&
+          strix::serve::max_draft_for_live(config, 64U) == 0U, "regime: no drafts above the regime");
+}
+
 int main() {
+    test_lane_spec_regime();
+    test_sampled_resident_lane();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
     test_cold_lookup();

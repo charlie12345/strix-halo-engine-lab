@@ -1,5 +1,9 @@
 #pragma once
 
+#include "strix/lowprec/tensor_projection.hpp"
+
+#include "strix/weight/formats/microscaled_encode.hpp"
+
 #include "inkling2_mini_integer_policy.hpp"
 #include "core/resident_row_plan.hpp"
 #include "core/sp4_mma1_rows.hpp"
@@ -34,6 +38,46 @@
 #include <vector>
 
 namespace strix::inkling2 {
+
+struct MiniTensorWeights {
+    lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
+
+    [[nodiscard]] bool attention() const noexcept {
+        return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
+    }
+    [[nodiscard]] bool target() const noexcept { return head != lowprec::TensorWeight::bf16 || attention(); }
+};
+
+inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip) {
+    namespace formats = model_data::inkling2_mini::weights::tensor_formats;
+    using lowprec::tensor_weight;
+    const bool lossy = tier.profile == profile::Name::fast || tier.profile == profile::Name::turbo;
+    const auto selected = [&](std::string_view name) {
+        const auto* entry = tier.find(name);
+        if (!entry || entry->value == "0" || entry->value == "off") return false;
+        if (entry->value != "1" || !lossy)
+            throw std::invalid_argument(std::string(name) + " requires value 1 under FAST or TURBO");
+        return true;
+    };
+    MiniTensorWeights out;
+    if (selected(kMiniTensorHead))
+        out.head = tensor_weight(hip ? formats::hip::head : formats::cuda::head);
+    if (selected(kMiniTensorAttention)) {
+        out.qkvr = tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr);
+        out.wo = tensor_weight(hip ? formats::hip::wo : formats::cuda::wo);
+    }
+    if (selected(kMiniTensorDraft))
+        out.drafter = tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter);
+    return out;
+}
+
+// Tensor images belong to an instance. Resolve them against its device and
+// admitted extent before allocating or capturing any forward.
+inline MiniTensorWeights mini_tensor_weights(profile::Inputs inputs, bool hip, std::string_view device,
+    weight::WeightLoadExtent extent) {
+    inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device};
+    return mini_tensor_weights(profile::resolve(kMiniProfile, inputs), hip);
+}
 
 struct MiniWeightOptions {
     profile::Inputs tier;
@@ -323,6 +367,26 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
     return true;
 }
 
+// The independent attention arm uses the same native E4M3 body as the combined arm.
+inline bool mini_prompt_fp8_attention(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniPromptFp8);
+    if (!entry || entry->value == "0") return false;
+    if (entry->value != "1" && entry->value != "attn")
+        throw std::invalid_argument("STRIX_INK_PREFILL_FP8 must be 0, attn or 1");
+    if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_INK_PREFILL_FP8 requires FAST or TURBO");
+    return entry->value == "attn";
+}
+
+inline bool mini_prompt_batch(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniPromptBatch);
+    if (!entry || entry->value == "0") return false;
+    if (entry->value != "1") throw std::invalid_argument("STRIX_INK_PREFILL_BATCH must be 0 or 1");
+    if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_INK_PREFILL_BATCH=1 requires FAST or TURBO");
+    return true;
+}
+
 // Resolved operand class of the W4A4 expert lever (multi-row prefill chunks run NVFP4 expert layers through the shared
 // grouped W4A4 class on CUDA): 0 = bf16 (off), 1 = nvfp4 (nearest@1), mse = nvfp4_mse, mse-gate-up = nvfp4_mse_gate_up,
 // mse-r2-gate-up = nvfp4_mse_r2_gate_up, mse-r2 = nvfp4_mse_r2 (two-term activation rule r2@1 of moe_core/nvfp4_act_rule.hpp),
@@ -333,10 +397,8 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
 inline moe_core::grouped_w4a4::Activations mini_moe_w4a4_class(const profile::Resolution& tier) {
     using A = moe_core::grouped_w4a4::Activations;
     const auto* entry = tier.find(kMiniMoeW4a4);
-    if (const auto* fp8 = tier.find(kMiniPromptFp8); fp8 && fp8->value != "0") {
-        if (fp8->value != "1") throw std::invalid_argument("STRIX_INK_PREFILL_FP8 must be 0 or 1");
-        if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
-            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires FAST or TURBO");
+    const bool separate_attention = mini_prompt_fp8_attention(tier);
+    if (const auto* fp8 = tier.find(kMiniPromptFp8); fp8 && fp8->value != "0" && !separate_attention) {
         if (!entry || entry->value == "0") return A::mxfp8;
         if (entry->value == "r2") return A::mxfp8_r2;
         throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires STRIX_INK_MOE_W4A4=0 or r2");
@@ -368,11 +430,17 @@ inline bool mini_prepared_round_fold(const profile::Resolution& tier) {
 }
 
 // Resolved state of the narrow expert image lever (true: the checkpoint's MXFP8 expert layers load as NVFP4).
-inline bool mini_experts_nvfp4(const profile::Resolution& tier) {
+inline std::optional<weight::microscaled::Nvfp4ScaleSearch> mini_expert_nvfp4_policy(const profile::Resolution& tier) {
+    using Search = weight::microscaled::Nvfp4ScaleSearch;
     const auto* entry = tier.find(kMiniExpertsNvfp4);
-    if (entry == nullptr || entry->value == "0") return false;
-    if (entry->value == "1") return true;
-    throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0 or 1");
+    if (entry == nullptr || entry->value == "0") return std::nullopt;
+    if (entry->value == "1") return Search::mse_radius2;
+    if (entry->value == "optimal21") return Search::mse_optimal21;
+    throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0, 1 or optimal21");
+}
+
+inline bool mini_experts_nvfp4(const profile::Resolution& tier) {
+    return mini_expert_nvfp4_policy(tier).has_value();
 }
 
 inline bool mini_experts_sp3(const profile::Resolution& tier) {
@@ -382,20 +450,43 @@ inline bool mini_experts_sp3(const profile::Resolution& tier) {
     throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3 must be 0 or 1");
 }
 
-inline void require_mini_expert_consumer(const profile::Resolution& tier, bool supports_narrow_experts) {
+inline bool mini_experts_affine4(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniExpertsAffine4);
+    if (entry == nullptr || entry->value == "0") return false;
+    if (entry->value == "1") return true;
+    throw std::invalid_argument("STRIX_MOE_EXPERTS_C1 must be 0 or 1");
+}
+
+inline std::filesystem::path mini_expert_affine4_dir(const profile::Resolution& tier, std::string_view checkpoint) {
+    if (!mini_experts_affine4(tier)) return {};
+    if (const char* path = envcfg::text("STRIX_MOE_EXPERTS_C1_DIR"); path && *path) return path;
+    return std::filesystem::path(checkpoint).parent_path() / "coda-c1";
+}
+
+inline void require_mini_expert_consumer(const profile::Resolution& tier, bool supports_narrow_experts,
+                                         bool supports_hip_images = true) {
+    if (mini_experts_affine4(tier)) {
+        if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_C1=1 requires --profile fast or turbo");
+        if (!supports_narrow_experts || !supports_hip_images)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_C1=1 requires native HIP model execution");
+        if (mini_experts_nvfp4(tier) || mini_experts_sp3(tier))
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_C1=1 conflicts with NVFP4 and SP3 expert images");
+    }
     if (mini_experts_sp3(tier)) {
         if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
             throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires --profile fast or turbo");
-        if (!supports_narrow_experts)
+        if (!supports_narrow_experts || !supports_hip_images)
             throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires native HIP model execution");
         if (mini_experts_nvfp4(tier))
             throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires STRIX_MOE_EXPERTS_NVFP4=0");
     }
     if (!mini_experts_nvfp4(tier)) return;
     if (tier.profile == profile::Name::standard)
-        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=1 is forbidden under --profile exact");
+        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 is forbidden under --profile exact");
     if (!supports_narrow_experts)
-        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=1 requires native resident model execution");
+        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=" + tier.find(kMiniExpertsNvfp4)->value +
+                                    " requires native resident model execution");
 }
 
 // Resolved state of the exact down-image lever (true: the HIP resident prefill stores the BF16 down image on the qualified
@@ -480,6 +571,10 @@ inline bool mini_speculation(const profile::Resolution& tier) {
     throw std::invalid_argument("STRIX_INK_SPECULATION must be off or auto");
 }
 
+inline bool mini_resident_sampling_tier(profile::Name tier) noexcept {
+    return tier == profile::Name::fast || tier == profile::Name::turbo;
+}
+
 // The verify rows level a speculating run selects: its verify windows take the rows body (level >= 1, an exact lever);
 // a run that does not speculate keeps the row's own level.
 inline unsigned mini_speculation_verify_rows(unsigned verify_rows, bool speculating) noexcept {
@@ -557,11 +652,12 @@ inline std::string mini_speculation_line(const MiniSpeculationPolicy& policy, un
     return line;
 }
 
-// Draft rows per lane by live lanes of the served cohort (models/inkling2-mini.toml [drafter.policy]).
-inline std::vector<std::uint32_t> mini_served_draft_by_live() {
+// The mixed-round candidate offers the configured solo depth on each admitted lane.
+inline std::vector<std::uint32_t> mini_served_draft_by_live(bool mixed_rounds = false) {
+    constexpr auto& policy = model_data::inkling2_mini::drafter::policy::max_draft_by_live;
     std::vector<std::uint32_t> rows;
-    for (const auto value : model_data::inkling2_mini::drafter::policy::max_draft_by_live)
-        rows.push_back(static_cast<std::uint32_t>(value));
+    for (const auto depth : policy)
+        rows.push_back(static_cast<std::uint32_t>(mixed_rounds ? policy[0] : depth));
     return rows;
 }
 
@@ -674,9 +770,10 @@ template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a4::Activations moe_w4a4,
                                          bool combine_image, bool prepared_round_fold, bool attn_projected_bias,
                                          bool screened_head, unsigned verify_rows, bool route_prune,
-                                         unsigned dense_a4w4 = 0U) {
+                                         unsigned dense_a4w4 = 0U, bool fp8_attention = false) {
     decoder.set_route_prune(route_prune);
     decoder.set_moe_w4a4(moe_w4a4);
+    decoder.set_prompt_fp8_attention(fp8_attention);
     decoder.set_attention_projected_bias(attn_projected_bias);
     MiniDecoderLevers levers;
     levers.dense_a4w4 = decoder.set_dense_a4w4(dense_a4w4);
@@ -696,7 +793,7 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolu
     return configure_mini_decoder(decoder, mini_moe_w4a4_class(tier), mini_combine_image(tier),
                                   mini_prepared_round_fold(tier), mini_attn_projected_bias(tier),
                                   mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier),
-                                  mini_dense_a4w4(tier));
+                                  mini_dense_a4w4(tier), mini_prompt_fp8_attention(tier));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only
@@ -720,6 +817,8 @@ inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(moe_core::grouped
 }
 
 inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(const profile::Resolution& tier, std::string_view backend) {
+    if (mini_prompt_fp8_attention(tier) && backend != "cuda")
+        throw std::invalid_argument("STRIX_INK_PREFILL_FP8=attn requires CUDA sm120");
     return admit_mini_moe_w4a4(mini_moe_w4a4_class(tier), backend);
 }
 
@@ -885,7 +984,8 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
 // qualification and fingerprint carry no server-only setting (mini_served_route_cli_line prints the request).
 inline void mini_cli_decline_served_route(profile::Resolution& tier) {
     for (auto& entry : tier.entries) {
-        if (entry.lever == nullptr || entry.lever->name != kMiniServedCliRoute) continue;
+        if (!entry.lever || (entry.lever->name != kMiniServedCliRoute && entry.lever->name != kMiniWideGroupedMoe))
+            continue;
         if (entry.value == entry.lever->builtin && entry.requested.empty()) continue;
         if (entry.requested.empty()) entry.requested = entry.value;
         entry.value = std::string(entry.lever->builtin);
@@ -975,7 +1075,7 @@ inline moe_core::grouped_w4a4::Activations mini_prompt_moe(const MiniWeightOptio
     if (print)
         for (const auto& entry : selected.entries)
             if (!entry.ladder.empty()) std::cerr << entry.ladder << '\n';
-    const auto arithmetic = admit_mini_moe_w4a4(mini_moe_w4a4_class(selected), run.backend);
+    const auto arithmetic = admit_mini_moe_w4a4(selected, run.backend);
     if (receipt) {
         mini_defer_vision_recipe(selected);
         mini_cli_decline_served_route(selected);
@@ -1148,6 +1248,7 @@ moe_core::grouped_w4a4::Activations mini_prompt_select(Decoder& decoder, const M
     profile::Resolution selected;
     const auto moe = mini_prompt_moe(options, device, tokens, print, &selected, run);
     decoder.set_moe_w4a4(moe);
+    decoder.set_prompt_fp8_attention(mini_prompt_fp8_attention(selected));
     static_cast<void>(decoder.set_dense_a4w4(mini_dense_a4w4(selected)));
     return moe;
 }

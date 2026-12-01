@@ -2,6 +2,7 @@
 
 #include "strix/session/kv_precision.hpp"
 #include "strix/serve/run.hpp"
+#include "strix/serve/pair_lane_spec.hpp"
 #include <filesystem>
 #include <string>
 #include "minimax/serve/minimax_api.hpp"
@@ -30,6 +31,7 @@ struct ServePreparation final : strix::serve::ServicePreparation {
     dspark::Mode dspark_mode = dspark::Mode::automatic;
     dspark::Prior dspark_prior = dspark::Prior::structural_v1;
     std::uint32_t dspark_inflight = 1;
+    strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy;
     std::vector<std::string> session_arguments;
     std::optional<strix::deploy::Spec> deploy_spec;
     std::shared_ptr<engine::FootprintProvider> deploy_provider;

@@ -1,5 +1,10 @@
 #pragma once
 
+#if defined(__HIPCC__)
+#include "strix/hip_token_sampling_device.hpp"
+#endif
+#include "strix/serve/prefill_group_rows.hpp"
+
 #include "inkling2_mini_dspark_cache.hpp"
 
 #include "core/resident_greedy.hpp"
@@ -16,6 +21,7 @@
 #include "core/lowprec_hip/q6p32.hpp"
 #include "core/hip_weight_uploader.hpp"
 #else
+#include "cuda/core/dense/rows_bf16_epilogue.cuh"
 #include "cuda/core/head_argmax.cuh"
 #include "cuda/core/head_screened.cuh"
 #include "cuda/core/weight_uploader.hpp"
@@ -30,6 +36,7 @@
 #include "strix/serve/prefill_group.hpp"
 #include "strix/session/embed_splice_device.hpp"
 #include "strix/exec/verify_program.hpp"
+#include "strix/spec/verify/draft_verify_runner.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #if !defined(__HIPCC__)
@@ -77,7 +84,8 @@ struct MiniPinnedLogitsDeleter {
 [[nodiscard]] inline MiniResidentWeights upload_mini_resident_weights(const MiniResidentWeightPlan& plan,
                                                                       std::span<std::uint8_t> storage,
                                                                       [[maybe_unused]] mini_gpu::Stream stream,
-                                                                      std::span<const std::uint8_t> cold = {}) {
+                                                                      std::span<const std::uint8_t> cold = {},
+                                                                      [[maybe_unused]] bool packed_attention = false) {
 #if defined(__HIPCC__)
     core::HipWeightUploader uploader;
 #else
@@ -88,7 +96,7 @@ struct MiniPinnedLogitsDeleter {
     loader.load_resident(plan.slices(), storage);
 #if !defined(__HIPCC__)
     core::Bf16StagedScan scan;
-    weights.certify_attention(scan, [&](std::span<const std::uint16_t> staged, std::span<std::uint16_t> host) {
+    if (!packed_attention) weights.certify_attention(scan, [&](std::span<const std::uint16_t> staged, std::span<std::uint16_t> host) {
         mini_gpu::copy(host.data(), staged.data(), staged.size_bytes(), mini_gpu::device_to_host, stream);
         mini_gpu::synchronize(stream);
     });
@@ -107,6 +115,9 @@ public:
     // its one-row body up to gemv_rows::max_rows rows and runs the tile GEMM past it.
     static constexpr unsigned kCohortPassRows = core::gemv_rows::max_rows;
     static_assert(kCohortPassRows <= moe_core::microscaled_r1::kMaxLaunchRows);
+    static constexpr unsigned kMixedVerifyPassLimit = kCohortPassRows;
+#else
+    static constexpr unsigned kMixedVerifyPassLimit = std::min(cuda_core::kMaxRows, exec::kStepMaxRows);
 #endif
     // Multi-row score buffers (cohort lanes, verify rows) start every row on the shared head pitch.
     static constexpr std::size_t kLogitPitch = ::strix::head::logit_row_pitch(kOutputVocabulary);
@@ -142,44 +153,68 @@ public:
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
                         bool wide_verify = false, bool explicit_packed_cohort = false,
                         kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false,
-                        unsigned cold_layers = 0U)
+                        unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U, bool paged_kv = false,
+                        MiniTensorWeights tensor_formats = {},
+                        weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
+                        const std::filesystem::path& affine_dir = {}, bool resident_draft_window = false)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
                   ? tail_rows : throw std::invalid_argument("Inkling 2 Mini: invalid prefill tail"))),
           decode_rows_(MiniResidentBackend::checked_chunk_rows(decode_rows)),
+          mixed_verify_rows_(std::min(std::max(decode_rows_, mixed_verify_rows), kMixedVerifyPassLimit)),
           slot_capacity_(std::max(decode_rows_, slot_capacity)),
           verify_limit_(mini_verify_limit(wide_verify, packed_decode)),
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
-                              wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows), decode_rows_})),
-          layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows), kv_host_tail_rows),
-          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers)),
+                              wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows),
+                              decode_rows_, mixed_verify_rows_})),
+          layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows, paged_kv),
+                  kv_host_tail_rows, paged_kv ? kHeadWidth : 0U),
+          resident_draft_window_(resident_draft_window && !eager_kv() && cold_layers == 0U),
+          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers, tensor_formats,
+                                   narrow_policy, affine_dir)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
           cold_storage_(weight_plan_.cold_bytes()),
           activations_(mini_resident_activation_elements(max_rows_)),
           history_backup_(session::cache_buffer_elements<float>(layout_.convolution_elements())),
           kv_backup_(mini_resident_max_kv_checkpoint_elements()), embeddings_(std::size_t{max_rows_} * kHiddenWidth),
-          hidden_(embeddings_.span().size()), logits_(std::size_t{decode_rows_} * kLogitPitch),
+          hidden_(embeddings_.span().size()), logits_(std::size_t{std::max(decode_rows_, mixed_verify_rows_)} * kLogitPitch),
           draft_taps_(capture_draft_taps ? MiniDSparkTapPlan::elements(max_positions) : 0U),
           tape_rows_(std::min(verify_limit_, verify_rows) > 1U ? std::min(verify_limit_, verify_rows) : 0U),
           convolution_tape_(std::size_t{tape_rows_} * layout_.convolution_row_elements()),
 #if !defined(__HIPCC__)
           token_ids_(max_rows_),
 #endif
-          weights_(upload_weights(controller_one_plane, lowbit)),
-          backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && !eager_kv() && cold_layers == 0U,
+          weights_(upload_weights(controller_one_plane, lowbit, tensor_formats.attention())),
+          tensor_formats_(tensor_formats),
+          tensor_weights_(tensor_formats.target() ? std::make_unique<MiniTargetTensorWeights>(
+              checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows, stream_.get()) : nullptr),
+          backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && replayable_kv() && cold_layers == 0U,
                    admits_served_route(served_route) || explicit_packed_cohort, lowbit.arithmetic, verify_limit_,
                    cold_layers ? std::function<void(unsigned)>{[this](unsigned layer) { load_cold_experts(layer); }}
                                : std::function<void(unsigned)>{}),
           lowbit_timing_(std::move(lowbit.timing)), served_cli_route_(admits_served_route(served_route)),
           explicit_packed_cohort_(explicit_packed_cohort),
-          calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only), greedy_(decode_rows_, kOutputVocabulary) {
+          calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only),
+          greedy_(std::max(decode_rows_, mixed_verify_rows_), kOutputVocabulary) {
+        if (tensor_formats.attention()) backend_.bind_tensor_weights(*tensor_weights_);
 #if defined(__HIPCC__)
         // EXACT screened greedy head (core/hip_screened_head.hpp) over the BF16 head: same token and status as the
         // full head. A compact head keeps its own full head.
-        if ((!weights_.compact_head_bound() || weights_.bf16_bound()) && core::hip_screened_head::enabled())
+        if (!has_tensor_head() && (!weights_.compact_head_bound() || weights_.bf16_bound()) &&
+            core::hip_screened_head::enabled())
             emplace_screen(1U);
         head_ = {screen_.has_value(), MiniHeadReason::hip_binding};
+        // FAST: the decode-only low-bit head keeps its BF16 rows resident, so its score rows take the exact BF16 rows
+        // of their largest scores (core::hip_screened_head::ResidentRescore; STRIX_HEAD_RESCORE=0: the SP4 scores).
+        if (weights_.compact_head_bound() && weights_.bf16_bound() && core::screened_head_plan::rescore_enabled()) {
+            rescore_.emplace(weights_.bf16("unembed.weight").data(), kOutputVocabulary, kHiddenWidth, kLogitSoftcap,
+                             std::min(decode_rows_, core::screened_head_plan::kMaxLanes));
+            if (!rescore_->usable()) rescore_.reset();
+            if (rescore_)
+                std::cerr << "inkling2 head rescore k " << core::screened_head_plan::kRescoreResidentK << " lanes "
+                          << rescore_->max_lanes() << " scratch_kib " << (rescore_->device_bytes() >> 10U) << '\n';
+        }
 #endif
 #if !defined(__HIPCC__)
         if (eager_kv()) cohort_policy_.enabled = false;
@@ -233,7 +268,7 @@ public:
         backend_.invalidate_width_graphs();
         screened_graph_ = false;
         screen_.reset();
-        head_ = mini_select_head(selected, [&] { return build_screen(); });
+        head_ = mini_select_head(selected && !has_tensor_head(), [&] { return build_screen(); });
 #endif
         std::cerr << "inkling2 head " << mini_head_field(head_);
         if (head_.screened && screen_) std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
@@ -308,6 +343,7 @@ public:
     [[nodiscard]] unsigned committed() { return slots_.front()->state().committed(); }
     // One visit's persistent state (session::visit_state_regions at the committed frontier) to / from host bytes.
     [[nodiscard]] std::uint64_t visit_state_bytes(unsigned visit, bool live_ring_only = true) {
+        if (layout_.paged() && !live_ring_only) throw std::invalid_argument("paged KV exports only live state");
         return session::visit_state_bytes(layout_, mini_schedule().at(visit), committed(), live_ring_only);
     }
     void export_visit_state(unsigned visit, std::span<std::byte> out, bool live_ring_only = true) {
@@ -319,6 +355,7 @@ public:
     // Self-cut identity: every KV slot of the visit (the whole ring / cache, not only the exported rows) and every
     // history row become NaN bf16 / FP32 images, so a read of a slot the relay does not carry shows as a difference.
     void poison_visit_state(unsigned visit) {
+        if (layout_.paged()) throw std::logic_error("full-cache poison requires linear KV");
         const auto& layout = layout_.visit(mini_schedule().at(visit));
         auto& slot = *slots_.front();
         const auto planes = slot.planes();
@@ -370,8 +407,7 @@ public:
     // prefill/decode/verify above. The opt-in mixed route adds bounded tap planes to its other slots.
     [[nodiscard]] std::uint64_t slot_bytes() const {
         const auto tap_bytes = MiniDSparkTapPlan::elements(cohort_tap_rows_) * sizeof(std::uint16_t);
-        const auto draft_bytes = cohort_tap_rows_ == 0U ? 0U :
-            mini_dspark_context_bytes(cohort_tap_rows_);
+        const auto draft_bytes = cohort_tap_rows_ == 0U ? 0U : cohort_drafter_bytes_;
         return layout_.device_kv_bytes() + layout_.convolution_bytes() +
                slot_tape_elements() * sizeof(float) + tap_bytes + draft_bytes;
     }
@@ -380,18 +416,25 @@ public:
     // `chunk` prefill rows and `decode_rows` lanes, before it is built (the served chunk ladder's host bound).
     [[nodiscard]] static std::uint64_t held_back_slot_bytes(unsigned max_positions, unsigned chunk,
                                                            unsigned decode_rows, kv::Form form = kv::Form::bf16,
-                                                           unsigned kv_host_tail_rows = 0U) {
+                                                           unsigned kv_host_tail_rows = 0U, bool paged_kv = false) {
         const auto rows = std::max(MiniResidentBackend::checked_chunk_rows(chunk),
                                    MiniResidentBackend::checked_chunk_rows(decode_rows));
-        const MiniSessionStatePlan layout(max_positions, rows, resident_kv_form(form, kv_host_tail_rows),
-                                          kv_host_tail_rows);
+        const MiniSessionStatePlan layout(max_positions, rows, resident_kv_form(form, kv_host_tail_rows, paged_kv),
+                                          kv_host_tail_rows, paged_kv ? kHeadWidth : 0U);
         return layout.device_kv_bytes() + layout.convolution_bytes();
     }
 
     void allocate_slots(unsigned slots) {
         if (slots == 0U || slots > slot_capacity_) throw std::invalid_argument("invalid Mini slot count");
         slots_.reserve(slots);
-        while (slots_.size() < slots) slots_.push_back(std::make_unique<Slot>(layout_));
+        Slot::PageUpload upload;
+        if (layout_.paged()) {
+            upload = [this](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
+                mini_gpu::copy(device.data(), host.data(), host.size_bytes(), mini_gpu::host_to_device, stream_.get());
+                mini_gpu::synchronize(stream_.get());
+            };
+        }
+        while (slots_.size() < slots) slots_.push_back(std::make_unique<Slot>(layout_, upload));
         while (cohort_tap_rows_ != 0U && slot_draft_taps_.size() + 1U < slots_.size())
             slot_draft_taps_.push_back(std::make_unique<mini_gpu::Buffer<std::uint16_t>>(
                 MiniDSparkTapPlan::elements(cohort_tap_rows_)));
@@ -400,9 +443,15 @@ public:
         if (!slot_directory_.span().empty()) publish_slot_directory();
     }
 
-    void set_cohort_draft_taps(unsigned rows) {
+    void release_slot(unsigned slot) {
+        // The cohort calls this after retiring any pending window on the slot.
+        if (layout_.paged()) slots_.at(slot)->release_pages();
+    }
+
+    void set_cohort_draft_taps(unsigned rows, std::uint64_t drafter_bytes = 0U) {
         if (slots_.size() > 1U) throw std::logic_error("set per-slot taps before allocating slots");
         cohort_tap_rows_ = rows;
+        cohort_drafter_bytes_ = drafter_bytes;
     }
 
     [[nodiscard]] unsigned cohort_draft_tap_rows() const noexcept { return cohort_tap_rows_; }
@@ -483,7 +532,8 @@ public:
     // append on another slot would overwrite it, so a window runs alone (serve::FixedKvCohort refuses a mixed verify).
     [[nodiscard]] bool slot_window_alone() const noexcept { return true; }
 
-    void stage_slot_window(std::uint32_t slot, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+    void stage_slot_window(std::uint32_t slot, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
+                           bool reads_scores = false) {
         if (!slot_windows_ || ids.size() < 2U || ids.size() > max_verify_rows() || top.size() != ids.size())
             throw std::invalid_argument("invalid Mini served verify window");
         // The staged slot is tracked here: an idle slot holds no state to ask (device ticket t1 try 2).
@@ -492,9 +542,20 @@ public:
         validate_inputs(state, ids, {});
         last_logit_rows_ = 0U;  // the window's score rows are not a decode_slots window
         const auto picks = std::span(verify_top_).first(ids.size());
-        (void)append(state, ids, true, {}, MiniAppendKind::verify, picks);
+        (void)append(state, ids, true, {}, MiniAppendKind::verify, picks, nullptr, reads_scores);
         staged_window_ = slot;
+        staged_window_score_rows_ = reads_scores ? static_cast<unsigned>(ids.size()) : 0U;
         std::ranges::copy(picks, top.begin());
+    }
+
+    void read_slot_window_logits(std::uint32_t slot, std::uint32_t row, std::span<float> output) {
+        if (staged_window_ != slot || row >= staged_window_score_rows_ || output.size() != kOutputVocabulary)
+            throw std::logic_error("Inkling 2 Mini: no scores for that verify row");
+        reserve_staged_logits(kOutputVocabulary);
+        mini_gpu::copy(staged_logits_.get(), verify_logits_->data() + ::strix::head::logit_row_offset(row, kLogitPitch),
+                       output.size_bytes(), mini_gpu::device_to_host, stream_.get());
+        mini_gpu::synchronize(stream_.get());
+        std::copy_n(staged_logits_.get(), kOutputVocabulary, output.data());
     }
 
     // Keeps the window's leading `keep` rows (0 discards it); `ids` are the staged window's tokens.
@@ -509,19 +570,22 @@ public:
     }
 
     // Mixed verify pass (serve::FixedKvCohort kMixed): the windows (and one-row greedy lanes) of several slots staged in
-    // packed passes of at most decode_rows_ rows, each lane whole inside one pass. A pass is ONE session::stage_batch
+    // packed passes of at most mixed_verify_rows_ rows, each lane whole inside one pass. A pass is ONE session::stage_batch
     // over its lanes (each lane its own checkpoint images, so each keeps its own prefix at commit) and one packed forward
     // (run_batch: every row on the cohort decode body, each lane's attention and convolutions on its own state), so the
     // dense and expert weights are read once per pass for every lane's rows. Lane bits = its lone window's (the cohort
     // decode's row invariance). HIP only binds this pass with the packed decode body.
     [[nodiscard]] std::uint32_t max_mixed_rows() const noexcept {
 #if defined(__HIPCC__)
-        // The packed verify body keeps the one-row dense order up to this
-        // width. Wider explicit slot counts keep plain split rounds.
-        return slot_windows_ && backend_.packed_decode() && decode_rows_ <= kCohortPassRows ? decode_rows_ : 0U;
+        return slot_windows_ && backend_.packed_decode() ? mixed_verify_rows_ : 0U;
 #else
-        return slot_windows_ ? std::max(decode_rows_, slot_capacity_) : 0U;
+        return slot_windows_ ? mixed_verify_rows_ : 0U;
 #endif
+    }
+    [[nodiscard]] std::uint32_t max_mixed_round_rows() const noexcept {
+        if (!backend_.packed_decode() || max_mixed_rows() == 0U) return max_mixed_rows();
+        const auto window = std::min(max_slot_window(), max_mixed_rows());
+        return std::max(max_mixed_rows(), slot_capacity_ * window);
     }
     [[nodiscard]] bool mixed_slot_scores_supported() const noexcept {
 #if defined(__HIPCC__)
@@ -538,9 +602,10 @@ public:
             if (lane.rows == 0U || lane.rows > max_slot_window()) throw std::invalid_argument("invalid Mini mixed lane");
             total += lane.rows;
         }
-        if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total || total > max_mixed_rows())
+        if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total ||
+            total > max_mixed_round_rows())
             throw std::invalid_argument("invalid Mini mixed verify");
-        if (reads_scores && !mixed_slot_scores_supported())
+        if (reads_scores && (!mixed_slot_scores_supported() || total > max_mixed_rows()))
             throw std::invalid_argument("Mini mixed verify cannot retain score rows");
         if (staged_window_) throw std::logic_error("Mini mixed verify: a window is staged");
         last_logit_rows_ = 0U;
@@ -558,11 +623,12 @@ public:
                          static_cast<unsigned long long>(mixed_calls_), static_cast<unsigned long long>(mixed_lanes_),
                          static_cast<unsigned long long>(mixed_rows_), static_cast<unsigned long long>(mixed_passes_));
         mixed_slot_work_ = {};
+        const auto pass_rows = max_mixed_rows();
         std::size_t lane = 0, row = 0;
         try {
             while (lane < lanes.size()) {
                 std::size_t end = lane, rows = 0;
-                while (end < lanes.size() && rows + lanes[end].rows <= decode_rows_) rows += lanes[end++].rows;
+                while (end < lanes.size() && rows + lanes[end].rows <= pass_rows) rows += lanes[end++].rows;
                 if (end == lane) throw std::logic_error("Mini mixed window exceeds the physical pass");
                 mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
                            reads_scores);
@@ -584,16 +650,19 @@ public:
                           std::span<const std::uint32_t> keep) {
         if (keep.size() != lanes.size()) throw std::logic_error("invalid Mini mixed commit");
         std::size_t row = 0;
+        mixed_prefixes_.clear();
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             const auto ids = tokens.subspan(row, lanes[i].rows);
             row += lanes[i].rows;
             auto& state = slots_.at(lanes[i].slot)->state();
             if (!state.staged()) continue;  // a pass that failed retired its lanes (poisoned): nothing staged
             if (keep[i] > ids.size()) throw std::logic_error("invalid Mini mixed commit");
-            state.commit_staged(backend_, keep[i], [&](unsigned kept) {
-                (void)append(state, ids.first(kept), kept == 1U, {}, MiniAppendKind::verify);
-            });
+            mixed_prefixes_.push_back({&state, ids, keep[i]});
         }
+        MiniResidentSessionState::commit_staged_batch(backend_, mixed_prefixes_,
+            [&](MiniResidentSessionState& state, std::span<const std::uint32_t> kept) {
+                (void)append(state, kept, kept.size() == 1U, {}, MiniAppendKind::verify);
+            });
     }
 
     // Served prompt route (serve::FixedKvCohort reads it once, at its construction): emits-first (prefill_slot_first)
@@ -651,6 +720,92 @@ public:
         last_logit_rows_ = project ? 1U : 0U;
         return token;
     }
+    void set_co_forward(bool enabled) {
+        co_forward_enabled_ = enabled && served_cli_route_ && backend_.packed_decode() &&
+            decode_rows_ > 1U && prefill_rows_ > 1U && !eager_kv() && !lowbit_timing_ && !backend_.integer_prefill() &&
+            !backend_.lowbit_applies(MiniAppendKind::decode, 1U) &&
+            !backend_.lowbit_applies(MiniAppendKind::prefill, prefill_rows_);
+    }
+
+    [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
+        if (!co_forward_enabled_) return {};
+        return {.rows = prefill_rows_, .prompt_rows = std::numeric_limits<unsigned>::max(), .co_forward_rows = prefill_rows_,
+                .members = decode_rows_, .decode_windows = false};
+    }
+
+    [[nodiscard]] bool co_forward_prompt_eligible(const serve::CohortPrefillScope& scope) const {
+        return co_forward_enabled_ && (!prompt_integer_rows_ || !prompt_integer_rows_(scope.prompt_rows, scope.positions));
+    }
+
+    // One resident prefill-form layer walk over ragged prompt chunks and certain decode rows.
+    // Each group owns its causal positions, recurrence and KV; only completed prompts and
+    // decode rows take the output head. This arithmetic needs its own quality qualification.
+    void forward_slots_with_prompts(std::span<const serve::CohortPrompt> prompts,
+                                    std::span<const serve::CohortGroup> decode, std::span<const unsigned> tokens,
+                                    std::span<unsigned> prompt_top, std::span<unsigned> top) {
+        if (!co_forward_enabled_ || prompts.empty() || prompts.size() + decode.size() > decode_rows_ ||
+            tokens.size() != decode.size() || top.size() != decode.size() || staged_window_)
+            throw std::invalid_argument("Inkling 2 Mini: invalid co-forward batch");
+        last_logit_rows_ = 0U;
+#if !defined(__HIPCC__)
+        split_score_rows_ = 0U;
+#endif
+        pending_scores_ = {};
+        groups_.clear();
+        pass_ids_.clear();
+        co_forward_picks_.clear();
+        const auto append_member = [&](unsigned slot, std::span<const unsigned> ids, bool score) {
+            auto& state = slots_.at(slot)->state();
+            validate_inputs(state, ids, {});
+            groups_.push_back({&state, {state.committed(), static_cast<unsigned>(ids.size())}});
+            pass_ids_.insert(pass_ids_.end(), ids.begin(), ids.end());
+            if (score) co_forward_picks_.push_back(pass_ids_.size() - 1U);
+            if (slot == 0U && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
+        };
+        for (const auto& member : prompts) {
+            if (member.first) reset_slot(member.lane);
+            append_member(member.lane, member.tokens, member.final);
+        }
+        if (co_forward_picks_.size() != prompt_top.size())
+            throw std::invalid_argument("Inkling 2 Mini: invalid co-forward prompt picks");
+        for (std::size_t i = 0; i < decode.size(); ++i)
+            append_member(decode[i].lane, tokens.subspan(i, 1U), true);
+        if (pass_ids_.size() > prefill_rows_)
+            throw std::invalid_argument("Inkling 2 Mini: co-forward exceeds the prefill tile");
+        const auto rows = static_cast<unsigned>(pass_ids_.size());
+        const auto scored = static_cast<unsigned>(co_forward_picks_.size());
+        const auto embeddings = embeddings_.span().first(std::size_t{rows} * kHiddenWidth);
+        const auto hidden = hidden_.span().first(embeddings.size());
+        const auto scores = logits_.span().first(std::size_t{scored} * kLogitPitch);
+        // Request-scoped integer prefill switches may have been left on by a standalone prompt.
+        set_moe_w4a4(moe_core::grouped_w4a4::Activations::bf16);
+        static_cast<void>(set_dense_a4w4(0U));
+        backend_.set_step_token(std::nullopt);
+        MiniResidentForward forward(backend_, workspace());
+        forward.append_batch(groups_, rows, embeddings, hidden, [&] {
+            embed(pass_ids_, embeddings, rows, MiniAppendKind::prefill);
+        }, [&](MiniConstRows result) {
+            if (scored == 0U) return;
+#if defined(__HIPCC__)
+            // Every embedding row has been consumed. Reuse its arena for the compact head input.
+            for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
+                mini_gpu::copy(embeddings_.data() + i * kHiddenWidth,
+                               result.data() + co_forward_picks_[i] * kHiddenWidth,
+                               std::size_t{kHiddenWidth} * sizeof(float), mini_gpu::device_to_device, stream_.get());
+            project_head_rows(embeddings_.data(), scored, scores);
+#else
+            for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
+                project_head(result.data() + co_forward_picks_[i] * kHiddenWidth,
+                             scores.subspan(i * kLogitPitch, kOutputVocabulary), true);
+#endif
+            greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
+        }, [&] {
+            for (std::size_t i = 0; i < prompt_top.size(); ++i) prompt_top[i] = checked_token(greedy_, i);
+            for (std::size_t i = 0; i < top.size(); ++i) top[i] = checked_token(greedy_, prompt_top.size() + i);
+        });
+        last_logit_rows_ = scored;
+    }
+
     // Grouped emits-first prefill (serve::FixedKvCohort::prefill_group, serve::plan_prefill_group): whole waiting prompts
     // run their layers as ONE work, so every dense matrix and routed expert is read once for all members' rows.
     //  - A member is exactly one solo call chunk (rows <= the call chunk, no tail rule splits it) and has more than
@@ -664,14 +819,21 @@ public:
     //  - Refused (capacity members 0) wherever a prompt row is not the EXACT BF16 row of the solo call: a per-chunk low-bit
     //    arithmetic choice, compact prompt weights, the integer prefill class, a narrow expert image, DSpark taps, the
     //    held-back route (mini_group_refusal; the same rule on HIP and CUDA).
-    // Route class 2: a whole prompt of `rows` rows whose served prompt policy selects the integer prefill class (TURBO
-    // inside its band). Its solo call runs that class, so it is never grouped (rejected_class_mask): a group member is
-    // always an EXACT BF16 row, and the policy each member applies before the group call cannot turn the class on.
+    // The incumbent route runs an integer prefill prompt alone (route class 2). The experimental sliced route admits
+    // same-arithmetic prompts, including W4A4/IU4A4, into shared passes. Every member keeps its own state and final head row.
     void set_prompt_integer_rows(std::function<bool(std::uint64_t, std::uint64_t)> rule) {
         prompt_integer_rows_ = std::move(rule);
     }
+    void set_sliced_prefill_group(bool selected,
+        std::function<std::uint32_t(std::uint64_t, std::uint64_t)> arithmetic = {}) {
+        sliced_prefill_group_ = selected;
+        sliced_prefill_arithmetic_ = std::move(arithmetic);
+    }
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows, std::uint64_t positions = 0U) const {
-        return mini_group_route_class(rows) | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
+        const auto shape = mini_group_route_class(rows);
+        if (sliced_prefill_group_ && sliced_prefill_arithmetic_)
+            return shape | (sliced_prefill_arithmetic_(rows, positions) << 2U);
+        return shape | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
     }
     void set_group_refuse_draft_taps(bool refuse) noexcept { group_refuse_draft_taps_ = refuse; }
 
@@ -682,12 +844,14 @@ public:
             capacity.reason = why;
             return capacity;
         }
-        capacity.members = decode_rows_;
-        capacity.rows = std::uint64_t{kMiniGroupPasses} * prefill_rows_;
+        const unsigned members = sliced_prefill_group_ ? std::min(decode_rows_, prefill_rows_) : decode_rows_;
+        capacity.members = members;
+        capacity.passes = sliced_prefill_group_ ? members : kMiniGroupPasses;
+        capacity.rows = std::uint64_t{capacity.passes} * prefill_rows_;
         capacity.member_rows = prefill_rows_;
-        capacity.rejected_class_mask = 1U | 2U;  // mini_group_route_class: alone only; 2: the integer prefill class
-        capacity.passes = kMiniGroupPasses;
-        capacity.reason = "bf16-tile-rows";
+        capacity.rejected_class_mask = sliced_prefill_group_ ? 1U : 1U | 2U;
+        capacity.reason = sliced_prefill_group_ ? "sliced-prefill-rows" : "bf16-tile-rows";
+        capacity.fast = sliced_prefill_group_;
         return capacity;
     }
     void prefill_group_first(std::span<const unsigned> slots, std::span<const std::span<const unsigned>> prompts,
@@ -707,7 +871,25 @@ public:
             if (std::ranges::find(slots.first(m), slots[m]) != slots.begin() + static_cast<std::ptrdiff_t>(m))
                 throw std::invalid_argument("Inkling 2 Mini: duplicate slot in a prompt group");
         }
-        const auto passes = mini_group_pass_members(rows, prefill_rows_);
+        std::vector<serve::PrefillGroupPass> passes;
+        if (sliced_prefill_group_) {
+            const std::vector<unsigned> lengths(rows.begin(), rows.end());
+#if defined(__HIPCC__)
+            constexpr auto tile_rows = attn_core::dense::positions_per_block<detail::MiniHipAttentionProjectedPolicy>();
+            passes = serve::plan_prefill_group_rows(lengths, prefill_rows_, std::min(tile_rows, prefill_rows_));
+#else
+            passes = serve::plan_prefill_group_rows(lengths, prefill_rows_);
+#endif
+        } else {
+            std::size_t first = 0U;
+            for (const auto count : mini_group_pass_members(rows, prefill_rows_)) {
+                auto& pass = passes.emplace_back();
+                pass.reserve(count);
+                for (std::size_t m = first; m < first + count; ++m)
+                    pass.push_back({m, 0U, static_cast<unsigned>(rows[m])});
+                first += count;
+            }
+        }
         for (std::size_t m = 0; m < members; ++m) {
             reset_slot(slots[m]);
             validate_inputs(slots_.at(slots[m])->state(), prompts[m], {});
@@ -722,34 +904,44 @@ public:
         // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
         const bool screened = !backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U) &&
             mini_screened_pick(head_.reason, screen_.has_value(), MiniAppendKind::prefill, true, false, false);
-        std::size_t first = 0;
-        for (const auto count : passes) {
+        const bool batch_screened = sliced_prefill_group_ && screened && members <= screen_->max_lanes();
+        std::size_t shared_passes = 0U, slices = 0U;
+        for (const auto& pass : passes) {
+            shared_passes += pass.size() > 1U ? 1U : 0U;
+            slices += pass.size();
             groups_.clear();
             pass_ids_.clear();
             unsigned total = 0;
-            for (std::size_t m = first; m < first + count; ++m) {
-                auto& state = slots_.at(slots[m])->state();
-                groups_.push_back({&state, {state.committed(), static_cast<unsigned>(rows[m])}});
-                pass_ids_.insert(pass_ids_.end(), prompts[m].begin(), prompts[m].end());
-                total += static_cast<unsigned>(rows[m]);
+            for (const auto& slice : pass) {
+                auto& state = slots_.at(slots[slice.member])->state();
+                groups_.push_back({&state, {state.committed(), slice.rows}});
+                const auto ids = prompts[slice.member].subspan(slice.offset, slice.rows);
+                pass_ids_.insert(pass_ids_.end(), ids.begin(), ids.end());
+                total += slice.rows;
             }
             const auto embeddings = embeddings_.span().first(std::size_t{total} * kHiddenWidth);
             const auto hidden = hidden_.span().first(embeddings.size());
+            backend_.set_packed_prompt_projections(sliced_prefill_group_);
             try {
                 MiniResidentForward forward(backend_, workspace());
                 forward.append_batch(groups_, total, embeddings, hidden, [&] {
                     embed(pass_ids_, embeddings, total, MiniAppendKind::prefill);
                 }, [](MiniConstRows) {}, [] {});
             } catch (...) {
+                backend_.set_packed_prompt_projections(false);
                 backend_.abandon_capture();
                 throw;
             }
+            backend_.set_packed_prompt_projections(false);
             std::size_t at = 0;
-            for (std::size_t m = first; m < first + count; ++m) {
-                at += rows[m];
+            for (const auto& slice : pass) {
+                at += slice.rows;
+                const auto m = slice.member;
+                if (slice.offset + slice.rows != rows[m]) continue;
                 const float* input = hidden_.data() + (at - 1U) * kHiddenWidth;
                 mini_gpu::copy(group_heads_->data() + m * kHiddenWidth, input, std::size_t{kHiddenWidth} * sizeof(float),
                                mini_gpu::device_to_device, stream_.get());
+                if (batch_screened) continue;
                 if (screened) {
 #if defined(__HIPCC__)
                     greedy_.enqueue_produced([&](HipGreedyRowsReply* reply) {
@@ -771,8 +963,29 @@ public:
                 mini_gpu::synchronize(stream_.get());
                 tops[m] = checked_token(greedy_, 0U);
             }
-            first += count;
         }
+        if (batch_screened) {
+            const auto heads = static_cast<unsigned>(members);
+#if defined(__HIPCC__)
+            greedy_.enqueue_produced_rows(heads, [&](HipGreedyRowsReply* replies) {
+                return screen_->enqueue_lanes(group_heads_->data(), heads, kHiddenWidth, replies, stream_.get());
+            });
+#else
+            greedy_.enqueue_produced_rows(heads, [&](std::uint32_t* device_tokens) {
+                return screen_->enqueue(group_heads_->data(),
+                    ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), heads, kHiddenWidth);
+            }, stream_.get());
+#endif
+            mini_gpu::synchronize(stream_.get());
+            for (std::size_t m = 0; m < members; ++m) {
+                tops[m] = checked_token(greedy_, m);
+                note_screened_pick();
+            }
+        }
+        if (sliced_prefill_group_)
+            std::cerr << "inkling2 prefill_batch members=" << members << " passes=" << passes.size()
+                      << " shared_passes=" << shared_passes << " row_budget=" << prefill_rows_
+                      << " slices=" << slices << '\n';
         last_logit_rows_ = static_cast<unsigned>(members);
         if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
     }
@@ -914,7 +1127,7 @@ public:
         // row decoded inside it leaves slot 0's tap plane short of its frontier (slot0_taps_complete() false until
         // the slot's next sequence), so the cohort keeps its programs and slot 0 drafts without the model afterwards.
         if (!(slots.size() == 1U && slots.front() == 0U)) {
-            const auto width = cohort_policy_.width(static_cast<std::uint32_t>(slots.size()), decode_rows_);
+            const auto width = cohort_policy_.decode_width(static_cast<std::uint32_t>(slots.size()), decode_rows_);
             if (width != 0U) {
                 taps_skip_group(slots);
                 decode_cohort(slots, ids, top, width, reads_scores);
@@ -956,10 +1169,13 @@ public:
                     });
                     return;
                 }
+                if (!project_tensor_head(output.data(), rows, logits, static_cast<unsigned>(kLogitPitch), true))
+                    for (unsigned row = 0; row < rows; ++row)
+                        project_head(output.data() + std::size_t{row} * kHiddenWidth,
+                                     logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
+#else
+                project_cuda_cohort_scores(output.data(), rows, logits, true);
 #endif
-                for (unsigned row = 0; row < rows; ++row)
-                    project_head(output.data() + std::size_t{row} * kHiddenWidth,
-                                 logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
                 greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
             }, [&] {
                 for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
@@ -1077,7 +1293,7 @@ public:
     [[nodiscard]] const auto& cohort_graphs() const noexcept { return backend_.cohort_graphs(); }
     // A cohort program of this width (padded or exact rows) has completed at least one replay (the stderr receipt's bit).
     [[nodiscard]] bool cohort_replay_completed(unsigned width) const noexcept {
-        return width != 0U && width <= exec::kStepMaxRows &&
+        return width != 0U && width <= exec::kCohortTableMaxRows &&
                (reported_cohort_replays_.test(width - 1U) || reported_padded_cohort_replays_.test(width - 1U));
     }
     // Completed cohort program replays so far, padded (fewer lanes than the program width) or full-width: a caller reads
@@ -1095,8 +1311,9 @@ public:
     [[nodiscard]] bool final_logits_supported() const {
         if (draft_taps_.span().empty()) return true;
 #if !defined(__HIPCC__)
+        if (layout_.paged()) return true;  // the eager grouped forward keeps its packed score rows
         for (unsigned lanes = 2; lanes <= decode_rows_; ++lanes)
-            if (cohort_policy_.width(lanes, decode_rows_) == 0U) return false;
+            if (cohort_policy_.decode_width(lanes, decode_rows_) == 0U) return false;
         return true;
 #else
         // Packed serving keeps all lane scores even when slot 0 captures drafter taps.
@@ -1121,6 +1338,31 @@ public:
         mini_gpu::synchronize(stream_.get());
         std::copy_n(staged_logits_.get(), kOutputVocabulary, output.data());
     }
+
+#if defined(__HIPCC__)
+    [[nodiscard]] bool samples_on_device() const { return true; }
+    std::uint32_t decode_sampled(std::uint32_t token, TokenSampler& sampler, std::uint64_t position) {
+        (void)append(slots_.front()->state(), std::span(&token, 1), true, {}, MiniAppendKind::decode, {}, nullptr, true);
+        last_logit_rows_ = 1U;
+        return sample_slot_row(0U, sampler, position);
+    }
+    std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) {
+        materialize_scores();
+        if (row >= last_logit_rows_) throw std::logic_error("Inkling 2 Mini: invalid sample row");
+        if (!device_token_sampling_enabled(sampler.policy())) {
+            sampling_host_.resize(kOutputVocabulary);
+            read_slot_logits(row, sampling_host_);
+            return sampler.decide(sampling_host_, position, nullptr).token;
+        }
+        if (!token_sampler_) token_sampler_ = std::make_unique<HipTokenSamplerDevice>(kOutputVocabulary, 1U);
+        const auto* logits = logits_.data() + ::strix::head::logit_row_offset(row, kLogitPitch);
+        const DeviceSampleRow score{{{}, reinterpret_cast<std::uintptr_t>(logits),
+                                      std::uint64_t{kOutputVocabulary} * sizeof(float), 0U}, position};
+        const auto decision = token_sampler_->decide(sampler, std::span(&score, 1), stream_.get()).front();
+        sampler.count(decision);
+        return decision.token;
+    }
+#endif
 
     // Read-only view of one lane's device state for state digests (tests, receipts): its cache plan, K and V
     // planes, recurrent histories and committed frontier. Slots never move; the view holds no copy.
@@ -1149,6 +1391,90 @@ public:
     [[nodiscard]] bool slot0_taps_complete() const noexcept { return !draft_taps_.span().empty() && !slot0_taps_stale_; }
     // Sequences slot 0 has started (reset_slot(0)): a model drafter reading slot 0's taps restarts its context on a change.
     [[nodiscard]] std::uint64_t slot0_sequence() const noexcept { return slot0_sequence_; }
+
+    [[nodiscard]] bool admits_resident_draft_verify() const {
+#if defined(__HIPCC__)
+        if (!verify_rows_) return false;
+#endif
+        return (resident_draft_window_ || backend_.step_graphs()) && backend_.admits_resident_window() && tape_rows_ >= 2U &&
+               !slot_directory_.span().empty() && slot0_taps_complete();
+    }
+
+    [[nodiscard]] exec::ResidentDraftVerifyLease resident_draft_lease(std::uint64_t pass) const {
+        return {slot0_sequence(), pass, 0U};
+    }
+
+    [[nodiscard]] std::span<const unsigned> resident_verify_flags() { return backend_.resident_verify_flags(); }
+
+    [[nodiscard]] mini_gpu::Stream resident_draft_stream() const { return stream_.get(); }
+    [[nodiscard]] std::uint64_t resident_draft_identity() const {
+        return (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
+               static_cast<std::uint64_t>(backend_.lowbit_chunk());
+    }
+
+    [[nodiscard]] unsigned resident_draft_context() const { return cohort_context_; }
+
+    [[nodiscard]] bool admits_resident_draft_width(unsigned first, unsigned width) {
+        auto& state = slots_.front()->state();
+        return width >= 2U && width <= max_verify_rows() && first == state.committed() &&
+               state.admits_resident_tape({first, width}, history_backup_.span(), kv_backup_.span());
+    }
+
+    template <class Pass, class Submit>
+    void stage_resident_draft(Pass& pass, Submit&& submit, unsigned first, unsigned width,
+                              session::ResidentVerifyTransaction& transaction) {
+        auto& state = slots_.front()->state();
+        pending_scores_ = {};
+        last_logit_rows_ = 0U;
+        select_lowbit_arithmetic(MiniAppendKind::verify, 0U, 1U, width);
+        const auto elements = std::size_t{width} * kHiddenWidth;
+        const auto embeddings = embeddings_.span().first(elements);
+        const auto ws = workspace(&state);
+        pass.bind_history(state, ws.convolution_checkpoint);
+        const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
+        auto program = window_program(state, std::span(placeholder).first(width), width, false, false);
+        if (!program) throw std::logic_error("resident verify window has no device binding");
+        const MiniResidentBackend::ResidentWindowSubmit enqueue = std::forward<Submit>(submit);
+        const std::function<void()> wait = [&] { pass.wait(); };
+        program->resident_block = pass.target_step();
+        program->resident_submit = &enqueue;
+        program->resident_finish = &wait;
+        program->resident_checkpoint = pass.captures_io();
+        backend_.set_window_program(&*program);
+        struct ClearWindow {
+            MiniResidentBackend& backend;
+            ~ClearWindow() { backend.set_window_program(nullptr); }
+        } clear_window{backend_};
+
+        MiniResidentForward forward(backend_, state, ws);
+        forward.set_visits(visit_first_, visit_last_);
+        const auto scores = pass.logits();
+        transaction.submit();
+        forward.append({first, width}, embeddings, hidden_.span().first(elements),
+            [&](MiniResidentChunk, MiniConstRows rows) {
+#if defined(__HIPCC__)
+                project_head_rows(rows.data(), width, scores);
+#else
+                project_resident_verify_head(rows.data(), width, scores);
+#endif
+            }, [&] {
+                if (!transaction.observe(pass.reply()))
+                    throw std::runtime_error("invalid device resident draft verify reply");
+            }, [&] {
+                if (!backend_.window_capturing())
+                    throw std::logic_error("resident verify requires device window metadata");
+                embed({}, embeddings, width, MiniAppendKind::verify);
+            }, [&] { pass.enqueue_reply(); }, true);
+    }
+
+    void publish_resident_draft(unsigned keep) { slots_.front()->state().publish_resident_tape(keep); }
+
+    void retire_resident_draft() noexcept {
+        if (auto* state = slots_.front()->active_state()) {
+            state->poison();
+            state->drain_or_poison([&] { mini_gpu::synchronize(stream_.get()); });
+        }
+    }
 
     // EngineVerifyTarget binding. All replies are validated before exposing the
     // staged rows. A caller may also request the raw scores for every row.
@@ -1270,6 +1596,8 @@ public:
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off); set once after
     // construction. No bool form: a bool would drop the class and run nearest@1 for mse / mse-gate-up.
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) { backend_.set_moe_w4a4(activations); }
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
+    void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
     void set_integer_projection(MiniIntegerSelection selection, profile::Name tier) {
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, mini_integer_tier(tier));
@@ -1346,13 +1674,23 @@ private:
     friend class MiniResidentDSpark;
     friend class MiniDFlashTarget;
     [[nodiscard]] bool eager_kv() const {
-        return layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;
+        return layout_.paged() || layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;
     }
 
-    static kv::Form resident_kv_form(kv::Form form, [[maybe_unused]] unsigned kv_host_tail_rows) {
+    [[nodiscard]] bool replayable_kv() const {
+#if defined(__HIPCC__)
+        return layout_.kv_form() == kv::Form::bf16 && layout_.host_kv_elements_per_plane() == 0U;
+#else
+        return !eager_kv();
+#endif
+    }
+
+    static kv::Form resident_kv_form(kv::Form form, [[maybe_unused]] unsigned kv_host_tail_rows,
+                                     [[maybe_unused]] bool paged) {
 #if defined(__HIPCC__)
         require_mini_kv_host_tail(kv_host_tail_rows, "hip");
-        if (form != kv::Form::bf16) throw std::invalid_argument("Inkling HIP requires BF16 KV");
+        if ((!paged && form != kv::Form::bf16) || form == kv::Form::nvfp4_g16_row)
+            throw std::invalid_argument("Inkling HIP compact KV requires the paged FP8, INT8 or INT4 binding");
 #endif
         return form;
     }
@@ -1363,7 +1701,11 @@ private:
     using Slot = session::ResidentRowSlot<MiniSessionStatePlan, mini_gpu::Buffer, mini_gpu::MappedHostBuffer>;
 #endif
 
-    // Directory entry of every allocated slot (K plane, V plane, histories): the state::StateTable layout the
+    static const void* key_lane_base(const session::KvRowPlanes& planes) {
+        return planes.page_table ? static_cast<const void*>(planes.page_table) : planes.keys.data();
+    }
+
+    // Directory entry of every allocated slot (KV or page table, histories): the state::StateTable layout the
     // cohort programs read. Slots never move, so programs stay valid when slots are added.
     void publish_slot_directory() {
         slot_directory_host_.assign(std::size_t{kMiniLaneStates} * slot_capacity_, state::SlotEntry{});
@@ -1373,7 +1715,7 @@ private:
                 slot_directory_host_[std::size_t{lane_state} * slot_capacity_ + slot] = {
                     reinterpret_cast<std::uint64_t>(base), 0U, 0U, capacity, 0U};
             };
-            entry(kMiniLaneKeys, planes.keys.data(), cohort_context_);
+            entry(kMiniLaneKeys, key_lane_base(planes), cohort_context_);
             entry(kMiniLaneValues, planes.values.data(), cohort_context_);
             entry(kMiniLaneHistory, slots_[slot]->history().data(), cohort_context_);
             const auto taps = group_draft_taps(static_cast<unsigned>(slot));
@@ -1387,11 +1729,14 @@ private:
         mini_gpu::synchronize(stream_.get());
     }
 
-    [[nodiscard]] MiniCohortLanes cohort_lanes(unsigned slot, std::uint32_t width) {
+    [[nodiscard]] MiniCohortLanes cohort_lanes(unsigned slot, std::uint32_t width,
+                                              const exec::CohortTableRow* table = nullptr) {
         auto& owner = *slots_.at(slot);
         const auto planes = owner.planes();
-        return {exec::step_lane_view(backend_.cohort_block(), slot_directory_.data(), slot_capacity_, width),
-                {reinterpret_cast<std::uintptr_t>(planes.keys.data()), reinterpret_cast<std::uintptr_t>(planes.values.data()),
+        const auto view = table ? exec::cohort_table_lane_view(table, slot_directory_.data(), slot_capacity_, width)
+                                : exec::step_lane_view(backend_.cohort_block(), slot_directory_.data(), slot_capacity_, width);
+        return {view,
+                {reinterpret_cast<std::uintptr_t>(key_lane_base(planes)), reinterpret_cast<std::uintptr_t>(planes.values.data()),
                  reinterpret_cast<std::uintptr_t>(owner.history().data())}};
     }
 
@@ -1491,20 +1836,25 @@ private:
         const auto planes = owner.planes();
         program.lanes.lanes.entries = slot_directory_.data();
         program.lanes.lanes.slots = slot_capacity_;
-        program.lanes.base = {reinterpret_cast<std::uintptr_t>(planes.keys.data()),
+        program.lanes.base = {reinterpret_cast<std::uintptr_t>(key_lane_base(planes)),
                               reinterpret_cast<std::uintptr_t>(planes.values.data()),
                               reinterpret_cast<std::uintptr_t>(owner.history().data())};
         return program;
     }
 
 #if !defined(__HIPCC__)
-    // Embedding of a cohort program: the ids come from the device step block (padded rows read id 0).
-    void embed_lanes(MiniMutableRows output, unsigned rows, MiniAppendKind kind, const exec::StepBlock* block = nullptr) {
+    // The device descriptor supplies each embedding ID. Padding reads ID 0.
+    void embed_lanes(MiniMutableRows output, unsigned rows, MiniAppendKind kind,
+                     const exec::StepBlock* block = nullptr, const exec::CohortTableRow* row_table = nullptr) {
         const auto table = weights_.bf16("embed.weight");
         const auto gain = weights_.bf16("embed_norm.weight");
         backend_.start_chunk(rows, kind);
-        backend_.check(cuda::core::step_inputs::enqueue(block ? block : backend_.cohort_block(),
-            cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data()}}, stream_.get()));
+        if (row_table) {
+            backend_.check(cuda::core::step_inputs::enqueue_cohort_tokens(row_table, rows, lane_ids_.data(), stream_.get()));
+        } else {
+            backend_.check(cuda::core::step_inputs::enqueue(block ? block : backend_.cohort_block(),
+                cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data()}}, stream_.get()));
+        }
         backend_.check(enqueue_mini_cuda_embeddings(table.data(), gain.data(), lane_ids_.data(), output.data(), rows,
                                                     stream_.get()));
     }
@@ -1529,16 +1879,14 @@ private:
         // (0.92 GB) once per lane. The score rows stay deferred (pending_scores_) and are projected from hidden_ only on a
         // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head.
         const bool lanes_screened = mini_cohort_lanes_screened(
-            reads_scores, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
+            reads_scores, screen_.has_value(), head_.reason, rows,
+            screen_ ? exec::kCohortTableMaxRows : 0U,
             backend_.cuda_sp4_decode_bound() || (weights_.compact_head_bound() && backend_.lowbit_chunk()));
         cohort_lanes_.clear();
         for (unsigned row = 0; row < rows; ++row)
             cohort_lanes_.push_back({slots[row], groups_[row].state->committed(), ids[row]});
-        const auto block = exec::make_cohort_step(cohort_lanes_, width, static_cast<std::uint32_t>(slots_.size()),
-                                                  cohort_context_);
         const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, kOutputVocabulary, kLogitPitch));
         MiniResidentForward forward(backend_, workspace());
-        const auto& graphs = backend_.cohort_graphs();
         const bool capture_output = cohort_policy_.capture_output && rows == width;
         const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
                                                              : exec::CohortEpilogue::scores;
@@ -1548,56 +1896,83 @@ private:
         const auto output = [&] {
             if (lanes_screened) {
                 greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
-                    return screen_->enqueue(hidden_.data(),
-                        ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), rows,
-                        kHiddenWidth);
+                    for (unsigned first = 0; first < rows; first += screen_->max_lanes()) {
+                        const auto status = screen_->enqueue(hidden_.data() + std::size_t{first} * kHiddenWidth,
+                            ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens + first}, stream_.get(),
+                            std::min(rows - first, screen_->max_lanes()), kHiddenWidth);
+                        if (status != cudaSuccess) return status;
+                    }
+                    return cudaSuccess;
                 }, stream_.get());
                 return;
             }
-            for (unsigned row = 0; row < rows; ++row)
-                project_head(hidden_.data() + std::size_t{row} * kHiddenWidth,
-                             logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
+            project_cuda_cohort_scores(hidden_.data(), rows, logits, false);
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
         };
-        const auto captures_before = graphs.instantiations();
-        const bool had_failed = graphs.policy().failed(width);
-        bool launched = false;
-        MiniResidentSessionState::append_batch(groups_, [&] { backend_.finish(); }, [&] {
-            const auto program_rows = std::size_t{width} * kHiddenWidth;
-            const auto program = [&] {
-                padded_groups_.assign(groups_.begin(), groups_.end());
-                padded_groups_.resize(width, groups_.front());
-                forward.run_batch(padded_groups_, width, embeddings_.span().first(program_rows),
-                                  hidden_.span().first(program_rows), [&] {
-                    embed_lanes(embeddings_.span().first(program_rows), width, kind_of(width));
-                });
-                if (capture_output) output();
+        bool launched = false, replayed = false;
+        std::size_t graph_nodes = 0U, descriptor_bytes = 0U;
+        const auto submit = [&](auto& graphs, const auto& input) {
+            using Input = std::remove_cvref_t<decltype(input)>;
+            const auto table = [&]() -> const exec::CohortTableRow* {
+                if constexpr (std::is_same_v<Input, exec::CohortTableSubmission>) return graphs.block();
+                return nullptr;
             };
-            launched = backend_.try_cohort_graph(cohort_policy_.enabled, block, [&] {
-                return cohort_lanes(slots.front(), width);
-            }, program, key);
-            if (!launched) {
-                if (!had_failed && graphs.policy().failed(width))
-                    std::fprintf(stderr, "Inkling CUDA cohort width=%u capture=declined fallback=eager\n", width);
-                const auto eager_rows = std::size_t{rows} * kHiddenWidth;
-                forward.run_batch(groups_, rows, embeddings_.span().first(eager_rows), hidden_.span().first(eager_rows),
-                                  [&] { embed(ids, embeddings_.span().first(eager_rows), rows, kind_of(rows)); });
+            const auto captures = graphs.instantiations();
+            const bool had_failed = graphs.policy().failed(width);
+            MiniResidentSessionState::append_batch(groups_, [&] { backend_.finish(); }, [&] {
+                const auto program_rows = std::size_t{width} * kHiddenWidth;
+                const auto program = [&] {
+                    padded_groups_.assign(groups_.begin(), groups_.end());
+                    padded_groups_.resize(width, groups_.front());
+                    forward.run_batch(padded_groups_, width, embeddings_.span().first(program_rows),
+                                      hidden_.span().first(program_rows), [&] {
+                        embed_lanes(embeddings_.span().first(program_rows), width, kind_of(width), nullptr, table());
+                    });
+                    if (capture_output) output();
+                };
+                launched = backend_.try_bound_cohort_graph(graphs, cohort_policy_.enabled, input, [&] {
+                    return cohort_lanes(slots.front(), width, table());
+                }, program, key);
+                if (!launched) {
+                    if (!had_failed && graphs.policy().failed(width))
+                        std::fprintf(stderr, "Inkling CUDA cohort width=%u capture=declined fallback=eager\n", width);
+                    const auto eager_rows = std::size_t{rows} * kHiddenWidth;
+                    forward.run_batch(groups_, rows, embeddings_.span().first(eager_rows), hidden_.span().first(eager_rows),
+                                      [&] { embed(ids, embeddings_.span().first(eager_rows), rows, kind_of(rows)); });
+                }
+                if (!launched || !capture_output) output();
+                else greedy_.replayed(rows);
+            }, [&] {
+                for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
+            });
+            if (launched) {
+                replayed = graphs.instantiations() == captures;
+                graph_nodes = graphs.nodes(width);
+                if constexpr (std::is_same_v<Input, exec::CohortTableSubmission>)
+                    descriptor_bytes = input.rows.size_bytes();
+                else
+                    descriptor_bytes = sizeof(input);
             }
-            if (!launched || !capture_output) output();
-            else greedy_.replayed(rows);
-        }, [&] {
-            for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
-        });
+        };
+        const auto slots_used = static_cast<std::uint32_t>(slots_.size());
+        if (width > exec::kStepMaxRows) {
+            cohort_table_.resize(width);
+            const auto table = exec::fill_cohort_decode_table(cohort_table_, cohort_lanes_, slots_used,
+                                                              cohort_context_);
+            submit(backend_.wide_cohort_graphs(decode_rows_), table);
+        } else {
+            const auto block = exec::make_cohort_step(cohort_lanes_, width, slots_used, cohort_context_);
+            submit(backend_.decode_cohort_graphs(), block);
+        }
         if (lanes_screened) {
             pending_scores_ = {hidden_.data(), rows, logits.data()};
             if (lanes_picks_++ == 0U)
                 std::fprintf(stderr, "Inkling CUDA cohort head screened lanes=%u max_lanes=%u\n", rows,
                              screen_->max_lanes());
         }
-        const bool replayed = launched && graphs.instantiations() == captures_before;
         const auto pass_rows = launched ? width : rows;
         decode_slot_work_ = {pass_rows, 1U, launched && !replayed ? 1U : 0U, replayed ? 1U : 0U,
-                             launched ? 0U : 1U, launched ? sizeof(exec::StepBlock) : 0U,
+                             launched ? 0U : 1U, descriptor_bytes,
                              std::size_t{rows} * sizeof(std::uint32_t), 0U, pass_rows};
         if (replayed) {
             ++(rows < width ? padded_cohort_replays_ : full_cohort_replays_);
@@ -1605,7 +1980,7 @@ private:
             if (!reported.test(width - 1U)) {
                 reported.set(width - 1U);
                 std::fprintf(stderr, "Inkling CUDA cohort width=%u replay=complete rows=%u nodes=%zu\n",
-                             width, rows, graphs.nodes(width));
+                             width, rows, graph_nodes);
             }
         }
         for (std::size_t row = 0; row < top.size(); ++row) top[row] = greedy_.token(row);
@@ -1741,9 +2116,20 @@ private:
 
     [[nodiscard]] static MiniResidentWeightPlan read_plan(const std::string& path, weight::RoleStorage storage,
                                                           const MiniLowBitRows& lowbit, bool narrow_experts,
-                                                          bool sp3_experts, unsigned cold_layers) {
+                                                          bool sp3_experts, unsigned cold_layers,
+                                                          MiniTensorWeights tensor_formats,
+                                                          weight::microscaled::Nvfp4ScaleSearch narrow_policy,
+                                                          const std::filesystem::path& affine_dir) {
+        if ((tensor_formats.attention() && (storage.attention != weight::kBf16WeightStorage ||
+                                            storage.gate != weight::kBf16WeightStorage)) ||
+            (tensor_formats.head != lowprec::TensorWeight::bf16 && storage.head != weight::kBf16WeightStorage))
+            throw std::invalid_argument("tensor formats require BF16 source storage for the selected roles");
 #if !defined(__HIPCC__)
-        if (sp3_experts) throw std::invalid_argument("Inkling 2 Mini: SP3 expert decode requires HIP");
+        if (sp3_experts || !affine_dir.empty()) throw std::invalid_argument("Inkling 2 Mini: SP3/affine4 expert decode requires HIP");
+#else
+        if (!affine_dir.empty() && !lowprec::supports_moe_projection(mini_integer::device_caps(),
+                {weight::microscaled::MatrixFormat::affine4, lowprec::MoeProjectionBody::packed_bf16}))
+            throw std::invalid_argument("Inkling 2 Mini: affine4 expert decode requires an RDNA WMMA device");
 #endif
         MiniTextWeights source;
         const auto status = source.open(path);
@@ -1751,7 +2137,8 @@ private:
         const auto* pack = lowbit.admitted.get();
         auto plan = MiniResidentWeightPlan::make(source, storage, MiniResidentBackend::resident_row_pitch_rule(),
                                                  narrow_experts, pack, lowbit.decode_only,
-                                                 weight::microscaled::Nvfp4ScaleSearch::mse_radius2, sp3_experts, cold_layers);
+                                                 narrow_policy, sp3_experts, cold_layers,
+                                                 mini_replaced_tensor_weights(tensor_formats), affine_dir);
         if (pack) {
             std::cerr << "strix-lowbit-pack/v2 calibrated identity " << hex_prefix(pack->identity(), 32U)
                       << " matrices " << plan.prepacked() << '/' << pack->entries().size();
@@ -1786,8 +2173,9 @@ private:
 #endif
     }
 
-    [[nodiscard]] MiniResidentWeights upload_weights(bool controller_one_plane, [[maybe_unused]] const MiniLowBitRows& lowbit) {
-        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream_.get(), cold_storage_.span());
+    [[nodiscard]] MiniResidentWeights upload_weights(bool controller_one_plane, [[maybe_unused]] const MiniLowBitRows& lowbit,
+                                                     bool packed_attention) {
+        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream_.get(), cold_storage_.span(), packed_attention);
 #if defined(__HIPCC__)
         static_cast<void>(controller_one_plane);
         const bool ladder_candidate = lowbit.timing && std::ranges::any_of(kMiniProfile.ladder, [](const auto& row) {
@@ -1815,6 +2203,7 @@ private:
 #endif
         if (weight_plan_.narrow_experts()) upload_narrow_experts(weights);
         if (weight_plan_.sp3_experts()) upload_sp3_experts(weights);
+        if (weight_plan_.affine_experts()) upload_affine_experts(weights);
         return weights;
     }
 
@@ -1824,13 +2213,15 @@ private:
     void upload_narrow_experts(MiniResidentWeights& weights) {
         namespace ms = weight::microscaled;
         const auto start = std::chrono::steady_clock::now();
+        const char* cache = envcfg::text("STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR");
+        const std::filesystem::path cache_dir = cache ? cache : "";
         ms::PackError total;
         unsigned slabs = 0;
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
             if (!MiniResidentWeightPlan::narrowed(layer)) continue;
             for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
                 ms::Nvfp4Slab slab;
-                if (const auto status = ms::transcode_slab_to_nvfp4(weight_plan_.expert_slab(layer, projection), slab);
+                if (const auto status = weight_plan_.stage_narrow_cached(layer, projection, slab, cache_dir);
                     !status)
                     throw std::runtime_error("Inkling 2 Mini: narrow expert transcode: " + status.detail);
                 const auto range = weight_plan_.narrow_range(layer, projection);
@@ -1848,7 +2239,31 @@ private:
         }
         const auto ms_elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::cerr << "strix-experts-nvfp4 slabs " << slabs << " relative_rms " << total.relative() << " max_abs "
-                  << total.max_abs << " bytes " << weight_plan_.narrow_bytes() << " transcode_ms " << ms_elapsed << '\n';
+                  << total.max_abs << " bytes " << weight_plan_.narrow_bytes() << " pack " << weight_plan_.narrow_pack_identity() << " transcode_ms " << ms_elapsed << '\n';
+    }
+
+    void upload_affine_experts(MiniResidentWeights& weights) {
+        namespace ms = weight::microscaled;
+        unsigned slabs = 0U;
+        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
+            if (!MiniResidentWeightPlan::narrowed(layer)) continue;
+            for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
+                ms::Affine4Slab slab;
+                if (const auto status = weight_plan_.stage_affine(layer, projection, slab); !status)
+                    throw std::runtime_error("Inkling 2 Mini: affine4 expert bank: " + status.detail);
+                const auto range = weight_plan_.narrow_range(layer, projection);
+                auto* codes = narrow_storage_.data() + range.codes;
+                auto* aux = narrow_storage_.data() + range.scales;
+                mini_gpu::copy(codes, slab.codes.data(), slab.codes.size(), mini_gpu::host_to_device, stream_.get());
+                mini_gpu::copy(aux, slab.aux.data(), slab.aux.size(), mini_gpu::host_to_device, stream_.get());
+                mini_gpu::synchronize(stream_.get());
+                weights.attach_affine(layer, projection, weight_plan_.affine_layout(layer, projection),
+                                       {codes, slab.codes.size()}, {aux, slab.aux.size()});
+                ++slabs;
+            }
+        }
+        std::cerr << "strix-experts-affine4 slabs " << slabs << " bytes " << weight_plan_.narrow_bytes()
+                  << " pack " << ms::kAffine4PackedIdentity << '\n';
     }
 
     void upload_sp3_experts(MiniResidentWeights& weights) {
@@ -1885,6 +2300,19 @@ private:
             throw std::out_of_range("token id exceeds the Mini vocabulary");
     }
 
+    [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
+
+    bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
+                             unsigned pitch, bool softcap) {
+        if (!has_tensor_head()) return false;
+        if (output.size() < ::strix::head::logit_rows_elements(rows, kOutputVocabulary, pitch))
+            throw std::invalid_argument("invalid tensor head output extent");
+        backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
+            softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
+            *tensor_weights_->workspace, stream_.get(), kLogitSoftcap));
+        return true;
+    }
+
 #if defined(__HIPCC__)
     // Softcapped score rows of `rows` consecutive cohort lanes (decode_slots_served, served route lever only) at the
     // decoder's one row pitch: row r lands at logit_row_offset(r, kLogitPitch) for any row count. A BF16 head with more
@@ -1896,11 +2324,13 @@ private:
     void project_head_rows(const float* input, unsigned rows, std::span<float> scores) {
         if (rows == 0U || scores.size() / kLogitPitch < rows)
             throw std::invalid_argument("Inkling 2 Mini: head rows exceed the score rows");
+        if (project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
         static_assert(kLogitPitch <= kVocabulary);
         if (weights_.compact_head_bound() && backend_.lowbit_chunk() && rows > 1U) {
             backend_.check(core::enqueue_resident_q8_softcap_head_rows(
                 weights_.compact_head(), kOutputVocabulary, static_cast<unsigned>(kLogitPitch), input, rows,
                 scores.first(std::size_t{rows} * kLogitPitch), kLogitSoftcap, stream_.get(), backend_.lowbit_arithmetic()));
+            rescore_head_scores(input, rows, scores.data(), static_cast<unsigned>(kLogitPitch));
             return;
         }
         if (rows > 1U) {
@@ -1916,6 +2346,47 @@ private:
         }
         project_head(input, scores.first(kOutputVocabulary), true);
     }
+#else
+    void project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
+        static const bool batch_bf16_head = env_flag_default_off("STRIX_CUDA_COHORT_HEAD_ROWS");
+        // The incumbent MMA3 dispatcher sends Inkling's unaligned vocabulary
+        // to the FP32 R1 chain. Keep its exact output count and per-row pitch.
+        static_assert(kOutputVocabulary % core::rows::kTileOut != 0U);
+        if (batch_bf16_head && rows > 1U && !has_tensor_head() &&
+            !(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
+            const auto matrix = weights_.bf16("unembed.weight");
+            backend_.check(cuda_core::dense_bf16_fp32_softcap_rows(matrix.data(), input, logits.data(),
+                kHiddenWidth, kOutputVocabulary, rows, static_cast<unsigned>(kLogitPitch), kLogitSoftcap, stream_.get()));
+            return;
+        }
+        if (tensor_batch && project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
+        for (unsigned row = 0; row < rows; ++row)
+            project_head(input + std::size_t{row} * kHiddenWidth,
+                         logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
+    }
+#endif
+
+#if !defined(__HIPCC__)
+    void project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
+        static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
+        if (batch) {
+            if (project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
+            if (!(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
+                // The live vocabulary refuses MMA3 and the single-row head
+                // already uses the FP32 dot. Every valid output keeps that order.
+                static_assert(kOutputVocabulary % 16U != 0U && kLogitPitch <= kVocabulary);
+                static_assert(exec::kResidentDraftVerifyRows <= 8U);
+                const auto matrix = weights_.bf16("unembed.weight");
+                backend_.check(cuda_core::dense_bf16_fp32_softcap_rows(matrix.data(), input, scores.data(),
+                    kHiddenWidth, static_cast<unsigned>(kLogitPitch), rows, static_cast<unsigned>(kLogitPitch), kLogitSoftcap,
+                    stream_.get()));
+                return;
+            }
+        }
+        for (unsigned row = 0U; row < rows; ++row)
+            project_head(input + std::size_t{row} * kHiddenWidth,
+                         scores.subspan(row * kLogitPitch, kOutputVocabulary), true);
+    }
 #endif
 
     // `rows` consecutive input rows (rows > 1 only without the softcap) into rows x vocabulary scores.
@@ -1923,12 +2394,16 @@ private:
         const auto stream = stream_.get();
         if (rows == 0U || (softcap && rows != 1U) || row_scores.size() / kOutputVocabulary < rows)
             throw std::invalid_argument("invalid head projection rows");
+        if (project_tensor_head(input, rows, row_scores, kOutputVocabulary, softcap)) return;
         if (weights_.compact_head_bound() && backend_.lowbit_chunk()) {
             const auto& head = weights_.compact_head();
-            if (softcap)
+            if (softcap) {
                 backend_.check(core::enqueue_resident_q8_softcap_head(head, kOutputVocabulary, input, 1U,
                                                                      row_scores, kLogitSoftcap, stream, backend_.lowbit_arithmetic()));
-            else
+#if defined(__HIPCC__)
+                rescore_head_scores(input, 1U, row_scores.data(), kOutputVocabulary);
+#endif
+            } else
                 backend_.check(core::enqueue_resident_q8_rows(head, kOutputVocabulary, input, rows,
                                                              row_scores.data(), stream
 #if !defined(__HIPCC__)
@@ -2074,6 +2549,9 @@ private:
                         return;
                     }
 #endif
+                    if (multi_pick && !rows_head)
+                        rows_head = project_tensor_head(tail.data(), static_cast<unsigned>(head_rows), scores,
+                                                       static_cast<unsigned>(kLogitPitch), true);
                     for (std::size_t row = 0; row < head_rows; ++row) {
                         const auto* input = tail.data() + row * kHiddenWidth;
                         if (screened) {
@@ -2158,7 +2636,8 @@ private:
             // Scratch for a whole verify window (the lanes pick of append) and a whole cohort pass (decode_cohort, one
             // row per slot); the one-row pick uses lane 0.
             screen_.emplace(weights_.bf16("unembed.weight").data(), kOutputVocabulary, kHiddenWidth, kLogitSoftcap,
-                            stream_.get(), 8U, mini_screen_lanes(max_verify_rows(), decode_rows_));
+                            stream_.get(), 8U, std::min(mini_screen_lanes(max_verify_rows(), decode_rows_),
+                                                       core::screened_head_plan::kMaxLanes));
         } catch (const std::exception& error) {
             screen_.reset();
             static_cast<void>(cudaGetLastError());
@@ -2247,29 +2726,46 @@ private:
         facts.lowbit_timing = static_cast<bool>(lowbit_timing_);
         facts.compact_prompt_weights = backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U);
         // Static integer projections are load-wide. Request-scoped classes are checked per candidate.
-        facts.integer_class = backend_.integer_prefill() || (!prompt_integer_rows_ &&
+        facts.integer_class = backend_.integer_prefill() || (!sliced_prefill_group_ && !prompt_integer_rows_ &&
             (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected()));
-        facts.narrow_expert_image = weight_plan_.narrow_bytes() != 0U;
+        facts.narrow_expert_image = !sliced_prefill_group_ && weight_plan_.narrow_bytes() != 0U;
         facts.draft_taps = !draft_taps_.span().empty() &&
             (group_refuse_draft_taps_ ? *group_refuse_draft_taps_ : envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true));
         return mini_group_refusal(facts);
     }
 
     void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only) {
-        const auto regions = session::visit_state_regions(layout_, mini_schedule().at(visit), committed(), live_ring_only);
+        if (layout_.paged() && !live_ring_only) throw std::invalid_argument("paged KV transfers only live state");
+        const auto entry = mini_schedule().at(visit);
+        const auto regions = session::visit_state_regions(layout_, entry, committed(), live_ring_only);
         auto& slot = *slots_.front();
         const auto planes = slot.planes();
+        const auto kv = slot.state().visit(entry).kv;
         const auto history = slot.history();
         std::size_t at = 0;
-        for (const auto& r : regions) {
-            void* device = r.plane == session::VisitStatePlane::keys ? static_cast<void*>(planes.keys.data() + r.offset)
-                : r.plane == session::VisitStatePlane::values ? static_cast<void*>(planes.values.data() + r.offset)
-                : static_cast<void*>(history.data() + r.offset);
-            const auto n = static_cast<std::size_t>(r.bytes());
-            if (at + n > bytes) throw std::invalid_argument("Inkling 2 Mini: visit state buffer too small");
-            if (save) mini_gpu::copy(host + at, device, n, mini_gpu::device_to_host, stream_.get());
-            else mini_gpu::copy(device, host + at, n, mini_gpu::host_to_device, stream_.get());
+        const auto move = [&](std::span<std::byte> region) {
+            const auto n = region.size();
+            if (n > bytes - at) throw std::invalid_argument("Inkling 2 Mini: visit state buffer too small");
+            if (save) mini_gpu::copy(host + at, region.data(), n, mini_gpu::device_to_host, stream_.get());
+            else mini_gpu::copy(region.data(), host + at, n, mini_gpu::host_to_device, stream_.get());
             at += n;
+        };
+        for (const auto& region : regions) {
+            if (region.plane == session::VisitStatePlane::history) {
+                move(std::as_writable_bytes(history.subspan(region.offset, region.elements)));
+                continue;
+            }
+            const bool value = region.plane == session::VisitStatePlane::values;
+            if (kv.host_pages) {
+                const auto& layout = layout_.visit(entry);
+                const auto words = layout.kv_row_words();
+                const auto start = static_cast<unsigned>((region.offset - layout.kv_offset) / words);
+                session::visit_page_regions(kv.host_pages, start, region.elements / words, value,
+                                             words * sizeof(std::uint16_t), move);
+            } else {
+                const auto plane = value ? planes.values : planes.keys;
+                move(std::as_writable_bytes(plane.subspan(region.offset, region.elements)));
+            }
         }
         if (at != bytes) throw std::invalid_argument("Inkling 2 Mini: visit state bytes differ from the layout");
         mini_gpu::synchronize(stream_.get());
@@ -2328,8 +2824,9 @@ private:
 #endif
     }
 
-    unsigned prefill_rows_, tail_rows_, decode_rows_, slot_capacity_, verify_limit_, max_rows_;
+    unsigned prefill_rows_, tail_rows_, decode_rows_, mixed_verify_rows_, slot_capacity_, verify_limit_, max_rows_;
     MiniSessionStatePlan layout_;
+    const bool resident_draft_window_;
     MiniResidentWeightPlan weight_plan_;
     mini_gpu::StreamOwner stream_;
     mini_gpu::Buffer<std::uint8_t> weight_storage_;
@@ -2355,17 +2852,23 @@ private:
     // One immutable target image for consumers of the raw proposal head.
     std::unique_ptr<lowprec::hip_backend::w6::ResidentImage> selector_w6_head_;
 #endif
+    MiniTensorWeights tensor_formats_{};
+    std::unique_ptr<MiniTargetTensorWeights> tensor_weights_;
     MiniResidentBackend backend_;
     std::optional<MiniLowBitTiming> lowbit_timing_;
     std::vector<std::unique_ptr<Slot>> slots_;
     std::vector<MiniResidentAppendGroup> groups_;
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
+    bool co_forward_enabled_ = false;
+    std::vector<std::size_t> co_forward_picks_;
     std::optional<mini_gpu::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     std::optional<bool> group_refuse_draft_taps_;  // resolved at HIP server load
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
     [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
-    std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;  // set_prompt_integer_rows (empty: no integer class)
+    std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;
+    std::function<std::uint32_t(std::uint64_t, std::uint64_t)> sliced_prefill_arithmetic_;
+    bool sliced_prefill_group_ = false;  // set_prompt_integer_rows (empty: no integer class)
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     core::ResidentGreedy greedy_;
     std::optional<mini_gpu::Buffer<float>> verify_logits_;
@@ -2376,6 +2879,11 @@ private:
     // Served verify windows (set_slot_windows) and the convolution tapes of slots 1.. (slot 0 binds conv_tape_).
     bool slot_windows_{false};
     std::optional<std::uint32_t> staged_window_;  // the slot holding the one staged served window
+    unsigned staged_window_score_rows_ = 0U;
+#if defined(__HIPCC__)
+    std::unique_ptr<HipTokenSamplerDevice> token_sampler_;
+    std::vector<float> sampling_host_;
+#endif
     std::unique_ptr<mini_gpu::Buffer<float>> slot_tapes_;
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {
@@ -2410,8 +2918,16 @@ private:
         float* scores = nullptr;
     } pending_scores_;
     std::optional<Screen> screen_;
+#if defined(__HIPCC__)
+    // Rescore of the decode-only low-bit head's score rows (set at construction; empty: the scores stay as computed).
+    std::optional<core::hip_screened_head::ResidentRescore> rescore_;
+    void rescore_head_scores(const float* input, unsigned rows, float* scores, unsigned pitch) {
+        if (rescore_) backend_.check(rescore_->enqueue(input, rows, kHiddenWidth, scores, pitch, stream_.get()));
+    }
+#endif
     PlainRowRoute plain_row_;  // set_plain_row_route: the speculator's one-row steps (empty: this decoder's decode)
     unsigned cohort_tap_rows_ = 0U;
+    std::uint64_t cohort_drafter_bytes_ = 0U;
     std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> slot_draft_taps_;
     std::vector<std::uint64_t> slot_sequences_;
 
@@ -2520,9 +3036,7 @@ private:
 #if defined(__HIPCC__)
             project_head_rows(hidden.data(), rows, logits_.span().first(std::size_t{rows} * kLogitPitch));
 #else
-            for (unsigned r = 0; r < rows; ++r)
-                project_head(hidden.data() + std::size_t{r} * kHiddenWidth,
-                             logits.subspan(::strix::head::logit_row_offset(r, kLogitPitch), kOutputVocabulary), true);
+            project_cuda_cohort_scores(hidden.data(), rows, logits, true);
 #endif
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
         }, [&] {
@@ -2616,6 +3130,7 @@ private:
 #endif
     serve::CohortVerifyWork mixed_slot_work_{};
     std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
+    std::vector<MiniResidentSessionState::StagedPrefix> mixed_prefixes_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
     std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
@@ -2651,7 +3166,7 @@ private:
     // incumbent cohort body; STRIX_INKLING_HIP_LANES=0 keeps one launch per lane for those stages.
     const bool hip_eager_lanes_{strix::envcfg::flag("STRIX_INKLING_HIP_LANES", true)};
     const bool hip_cohort_graphs_{strix::envcfg::flag("STRIX_COHORT_GRAPHS", true)};
-    mini_gpu::Buffer<state::SlotEntry> slot_directory_{(hip_eager_lanes_ || backend_.step_graphs()) ?
+    mini_gpu::Buffer<state::SlotEntry> slot_directory_{(hip_eager_lanes_ || backend_.step_graphs() || resident_draft_window_) ?
         std::size_t{kMiniLaneStates} * slot_capacity_ : 0U};
 #else
     mini_gpu::Buffer<state::SlotEntry> slot_directory_{std::size_t{kMiniLaneStates} * slot_capacity_};
@@ -2662,11 +3177,12 @@ private:
     mini_gpu::Buffer<float> split_scores_{slot_capacity_ > decode_rows_ ? std::size_t{slot_capacity_} * kLogitPitch : 0U};
     unsigned split_score_rows_ = 0U;
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs()};
-    mini_gpu::Buffer<std::uint32_t> lane_ids_{exec::kStepMaxRows};
+    mini_gpu::Buffer<std::uint32_t> lane_ids_{std::max(exec::kStepMaxRows, decode_rows_)};
+    std::vector<exec::CohortTableRow> cohort_table_;
     mini_gpu::Buffer<std::uint32_t> lane_anchor_{1U};
     std::vector<MiniResidentAppendGroup> padded_groups_;
-    std::bitset<exec::kStepMaxRows> reported_cohort_replays_;
-    std::bitset<exec::kStepMaxRows> reported_padded_cohort_replays_;
+    std::bitset<exec::kCohortTableMaxRows> reported_cohort_replays_;
+    std::bitset<exec::kCohortTableMaxRows> reported_padded_cohort_replays_;
     std::uint64_t full_cohort_replays_ = 0;
     std::uint64_t padded_cohort_replays_ = 0;
 #endif

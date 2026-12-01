@@ -267,6 +267,26 @@ void test_slot_owner() {
            "each owner drafts only its lanes, with one exchange per rank");
 }
 
+void test_wide_slot_owner() {
+    std::array<pr::SlotDraft, 16> lanes{};
+    std::array<std::array<std::uint32_t, 1>, lanes.size()> results{};
+    for (std::uint32_t i = 0U; i < lanes.size(); ++i) lanes[i] = {i, i + 1U, i, 1U};
+    unsigned drafts = 0U, swaps = 0U;
+    pr::draft_from_slot_owners<1U, lanes.size()>(0U, lanes, results, [&](const auto& lane) {
+        ++drafts;
+        return std::array{lane.anchor};
+    }, [&](auto sent, auto received) {
+        ++swaps;
+        expect(sent.size() == sizeof(results) && received.size() == sent.size(), "wide proposals use one packet");
+        auto other = results;
+        for (const auto& lane : lanes)
+            if (pr::slot_drafter_rank(lane.slot, 2U) == 1U) other[lane.slot][0] = lane.anchor;
+        std::ranges::copy(std::as_bytes(std::span(other)), received.begin());
+    });
+    for (const auto& lane : lanes) expect(results[lane.slot][0] == lane.anchor, "wide proposals preserve target order");
+    expect(drafts == 8U && swaps == 1U, "sixteen slots require one proposal exchange");
+}
+
 void test_wire_and_lockstep() {
     pr::Message m;
     m.header = {5, 4, 0};
@@ -312,6 +332,7 @@ static_assert(strix::spec::pair_round::slot_drafter_rank(7, 3) == 1);
 int main() {
     test_wire_and_lockstep();
     test_slot_owner();
+    test_wide_slot_owner();
     test_replay();
     test_chain_replay();
     test_position_mismatch();

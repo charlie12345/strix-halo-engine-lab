@@ -14,6 +14,7 @@
 #include "strix/spec/greedy_prefix.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -93,6 +94,7 @@ struct Stream {
     // by strix::select_greedy_window; its receipt is published after commit_cohort.
     strix::MtpSelectionTransaction* selection = nullptr;
     strix::TokenSampler* sampler = nullptr;  // borrowed per-request state for plain sampling
+    std::uint32_t tokens_left = UINT32_MAX;
 };
 
 using SampleRow = std::uint32_t (*)(strix::TokenSampler&, std::span<const float>, std::uint64_t);
@@ -108,6 +110,23 @@ inline std::uint32_t window_rows_default() {
         return static_cast<std::uint32_t>(std::clamp<long>(n, 1, static_cast<long>(kMaxWindowRows)));
     }();
     return rows;
+}
+
+// Measurements are owned by the serving loop, keyed by live decode width.
+struct DraftRoundCost {
+    double ms_per_row = 0.0, accepted = 0.0, trials = 0.0;
+    std::array<double, kMaxWindowRows> verify_ms{};
+    std::array<bool, kMaxWindowRows> verify_warmed{};
+};
+
+inline bool round_cost_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
+    return enabled;
+}
+
+inline bool speculation_enabled() {
+    static const bool enabled = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
+    return enabled;
 }
 
 struct StepOptions {
@@ -130,6 +149,7 @@ struct StepOptions {
     std::uint32_t copy_rows = 0;
     double copy_wide_accept = -1.0;
     SampleRow sample_row = nullptr;
+    DraftRoundCost* round_cost = nullptr;  // null uses the previous packing policy
 };
 // The marginal rule's model (cuda_qwen_cohort_plan.hpp, choose_budget): STRIX_QRTX_WIDE_MS (cost of a 9..16-row window),
 // STRIX_QRTX_WIDE_ACCEPT (acceptance per draft position), STRIX_QRTX_WIDE_A_MS / _B_MS (<= 8-row cost a + b * rows),
@@ -243,7 +263,8 @@ struct StepTiming {
 // back with a failed entry (a routed-MoE failure word taints the whole window), every entry is undone (keep 0, exact) and
 // each session is re-run alone in its own window; only a session that also fails alone is marked failed. So a healthy
 // session's tokens never depend on another session's rows.
-inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams, const StepOptions& opt, StepTiming* timing = nullptr) {
+template <class Engine>
+inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, const StepOptions& opt, StepTiming* timing = nullptr) {
     using Clock = std::chrono::steady_clock;
     StepOptions o = opt;
     {
@@ -254,9 +275,12 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
     o.budget = std::clamp<std::uint32_t>(o.budget, 1U, kMaxWindowRows);
     if (o.max_positions == 0) o.max_positions = p.max_positions();
     const auto n = static_cast<std::uint32_t>(streams.size());
+    // Sampled streams use a different physical pass (it returns logits).
+    auto* const round_cost = o.mtp && n > 1U && !o.sample_row ? o.round_cost : nullptr;
+    PricedWindows priced;
     // above 8 rows only when the marginal rule says the wider windows pay (packing only: every session's tokens are
     // the same either way)
-    if (o.budget > kWindowRows && (o.wide_rule < 0 ? wide_rule_default() : o.wide_rule != 0)) {
+    if (!round_cost && o.budget > kWindowRows && (o.wide_rule < 0 ? wide_rule_default() : o.wide_rule != 0)) {
         WideModel m = wide_model();
         if (const double accept = live_accept(streams); accept >= 0.0) m.accept = accept;
         const bool copy = std::ranges::any_of(streams, [](const Stream& s) { return s.context && !s.sampler; });
@@ -274,6 +298,25 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
     }
     const auto t0 = Clock::now();
     const bool batch = o.draft_batch < 0 ? draft_batch_default() : o.draft_batch != 0;
+    if (round_cost) {
+        std::vector<serve::LaneDemand> demands;
+        demands.reserve(n);
+        for (const auto& stream : streams) {
+            const auto capacity = std::min<std::uint64_t>(o.max_positions, p.capacity(stream.session));
+            const auto remaining = capacity > stream.position ? capacity - stream.position : 1U;
+            const auto left = static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining, stream.tokens_left));
+            const auto depth = stream.depth_max ? std::min(stream.depth_max, o.depth) : o.depth;
+            const bool can_draft = !stream.sampler && !p.mtp_deferred(stream.session);
+            demands.push_back({.lane = static_cast<std::uint32_t>(demands.size()),
+                               .remaining_tokens = std::max(left, 1U),
+                               .max_rows = can_draft ? 1U + depth : 1U, .accept = {}});
+        }
+        auto model = wide_model();
+        if (round_cost->trials > 0.0) model.accept = round_cost->accepted / round_cost->trials;
+        const bool compare_narrow = o.wide_rule < 0 ? wide_rule_default() : o.wide_rule != 0;
+        priced = price_windows(demands, o.budget, model, round_cost->ms_per_row, compare_narrow, round_cost->verify_ms);
+        o.budget = priced.budget;
+    }
     std::vector<qp::DraftRequest> requests(n);
     std::uint32_t chains = 0;
     // Config::defer_prompt_mtp: a session whose prompt MTP rows are still deferred verifies its pending token alone
@@ -282,11 +325,11 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
     for (std::uint32_t i = 0; i < n; ++i) {
         auto& s = streams[i];
         rows[i].push_back(s.pending);
-        const auto m = window_of(i, n, o.budget);
+        const auto m = window_of(i, n, o.budget, priced.session_limit);
         out[i].window_sessions = m;
         // Greedy draft verification cannot accept a plain sampled trajectory.
         const bool mtp = o.mtp && !s.sampler;
-        std::uint32_t depth = mtp ? draft_depth_cap(m, o.depth, o.policy, o.budget) : 0U;
+        std::uint32_t depth = mtp ? (round_cost ? priced.rows[i] - 1U : draft_depth_cap(m, o.depth, o.policy, o.budget)) : 0U;
         if (s.depth_max) depth = std::min(depth, s.depth_max);
         if (mtp && p.mtp_deferred(s.session)) {
             depth = 0;
@@ -339,7 +382,25 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
     for (std::uint32_t i = 0; i < n; ++i) chains += requests[i].depth > 0;
     // drafts: batched by step across sessions (<= 8 chains per call), or one chain per session
     std::vector<qp::Draft> drafts(n);
-    if (batch && chains > 1) {
+    const auto mtp_begin = round_cost ? Clock::now() : Clock::time_point{};
+    if (round_cost && batch && chains > 1U) {
+        std::vector<qp::DraftRequest> active;
+        std::vector<std::uint32_t> lane_ids;
+        const auto flush = [&] {
+            if (active.empty()) return;
+            const auto part = p.draft_cohort(active);
+            for (std::size_t i = 0; i < active.size(); ++i) drafts[lane_ids[i]] = part[i];
+            active.clear();
+            lane_ids.clear();
+        };
+        for (std::uint32_t i = 0; i < n; ++i) {
+            if (requests[i].depth == 0U) continue;
+            active.push_back(requests[i]);
+            lane_ids.push_back(i);
+            if (active.size() == kWindowRows) flush();
+        }
+        flush();
+    } else if (batch && chains > 1) {
         for (std::uint32_t first = 0; first < n; first += kWindowRows) {
             const auto last = std::min<std::uint32_t>(n, first + kWindowRows);
             const auto part = p.draft_cohort(std::vector<qp::DraftRequest>(requests.begin() + first, requests.begin() + last));
@@ -348,6 +409,13 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
     } else {
         for (std::uint32_t i = 0; i < n; ++i)
             if (requests[i].depth > 0) drafts[i] = p.draft(requests[i].session, requests[i].pending, requests[i].depth, o.min_p);
+    }
+    if (round_cost && chains > 0U) {
+        std::uint32_t requested = 0;
+        for (const auto& request : requests) requested += request.depth;
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - mtp_begin).count();
+        round_cost->ms_per_row += (round_cost->ms_per_row > 0.0 ? 0.25 : 1.0) *
+                                  (ms / requested - round_cost->ms_per_row);
     }
     for (std::uint32_t i = 0; i < n; ++i) {
         auto& s = streams[i];
@@ -399,6 +467,7 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
         }
         ++windows_run;
         rows_run += total;
+        const auto verify_begin = round_cost ? Clock::now() : Clock::time_point{};
         const auto r = p.verify_cohort(cohort, o.want_logits || sampled);
         for (const auto& e : entries) {
             auto* c = streams[e.index].context;
@@ -469,6 +538,15 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
             if (o.want_logits) st.logits.assign(r[j].logits.begin(), r[j].logits.begin() + static_cast<std::ptrdiff_t>(r[j].logits.size() / e.rows * k));
         }
         p.commit_cohort(keep);
+        if (round_cost) {
+            double& cost = round_cost->verify_ms[total - 1U];
+            // First use of a width may capture or initialize the device program.
+            if (round_cost->verify_warmed[total - 1U]) {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - verify_begin).count();
+                cost += (cost > 0.0 ? 0.25 : 1.0) * (ms - cost);
+            }
+            round_cost->verify_warmed[total - 1U] = true;
+        }
         for (std::size_t j = 0; j < entries.size(); ++j) {
             if (receipts[j]) receipts[j]->publish();
             if (keep[j] == 0) continue;
@@ -486,7 +564,7 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
             (void)run_window(std::span<const Placement>(&e, 1U), false, sampled);
         }
     };
-    for (auto& w : pack(want, pack_budget)) {
+    for (auto& w : pack(want, pack_budget, priced.session_limit)) {
         if (!o.sample_row) {
             verify_window(w.entries, false);
         } else {
@@ -498,6 +576,14 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
             const auto greedy = static_cast<std::size_t>(split - w.entries.begin());
             verify_window(entries.first(greedy), false);
             verify_window(entries.subspan(greedy), true);
+        }
+    }
+    if (round_cost) {
+        for (const auto& result : out) {
+            if (result.failed || result.mtp_proposed == 0U) continue;
+            round_cost->accepted = 0.9 * round_cost->accepted + result.mtp_accepted;
+            round_cost->trials = 0.9 * round_cost->trials + result.mtp_accepted +
+                                 (result.mtp_accepted < result.mtp_proposed ? 1.0 : 0.0);
         }
     }
     // the context drafters learn from the verified tokens (accepted drafts + the target's next token)

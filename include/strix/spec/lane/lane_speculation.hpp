@@ -21,12 +21,17 @@
 namespace strix::serve {
 
 // One lane of a CohortBackend as a spec::VerifyTarget: verify(tokens) is backend.verify of ONE group (the lane, all
-// tokens, reads_scores false: a greedy lane has no score consumer) with the greedy ids into `greedy`; commit(k) is
+// tokens) using the lane's target selection rule; commit(k) is
 // backend.commit({k}). The window stays open between the two (a one-row window may already be committed inside verify,
 // as the CohortBackend contract allows; commit({1}) still follows).
 class CohortLaneTarget final : public spec::VerifyTarget {
 public:
-    CohortLaneTarget(CohortBackend& backend, std::uint32_t lane) : backend_(backend), lane_(lane) {}
+    CohortLaneTarget(CohortBackend& backend, std::uint32_t lane, TokenSampler* sampler = nullptr)
+        : backend_(backend), lane_(lane), sampler_(sampler) {}
+    [[nodiscard]] bool supports_row_rule(bool sampled) const override {
+        return !sampled || (sampler_ && backend_.reads_window_rows());
+    }
+    void set_first_position(std::uint64_t position) override { first_position_ = position; }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override;
     void commit(std::uint32_t k) override;
     // A verified window waits for its commit (never true between two speculator steps).
@@ -36,7 +41,10 @@ public:
 private:
     CohortBackend& backend_;
     std::uint32_t lane_;
+    TokenSampler* sampler_;
+    std::uint64_t first_position_ = 0;
     std::uint32_t rows_ = 0;  // rows of the open window (0 = none)
+    bool device_selected_ = false;
 };
 
 // The speculator of one lane for one request. start() begins (or resumes) speculating, step() runs one verify +
@@ -83,7 +91,7 @@ public:
 
     // max_rows: the widest window (anchor + drafts) the drafter may buy; validated by spec::make_block_drafter.
     LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const CohortConfig::LaneSpeculation& config,
-                   std::uint32_t max_rows);
+                   std::uint32_t max_rows, TokenSampler* sampler = nullptr);
     LaneSpeculator(const LaneSpeculator&) = delete;
     LaneSpeculator& operator=(const LaneSpeculator&) = delete;
 
@@ -162,6 +170,7 @@ private:
     std::uint32_t lane_;
     CohortConfig::LaneSpeculation config_;
     std::uint32_t max_rows_;
+    spec::RowRule row_rule_;
     CohortLaneTarget target_;
     Chain chain_;
     std::optional<spec::BlockDrafter> drafter_;          // one drafter (no selector)

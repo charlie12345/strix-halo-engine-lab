@@ -38,7 +38,9 @@ cudaError_t dense_fp32_rows_grid(const DenseWeight& w, const float* x, float* y,
 cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                       std::uint32_t rows, cudaStream_t stream);
 
-// Explicit eager BF16 MMA3 extension. It reuses the per-output MMA3 chain of the short rows kernel.
+// Wide BF16 MMA3 reuses the short-row K chain. Up to 64 rows fit one tile;
+// wider decode uses a grid of independent stripes, up to kMaxDecodeRows.
+// The separately admitted grouped verify planner is limited to 64 rows.
 inline constexpr std::uint32_t kMaxWideBf16Rows = 64U;
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                      std::uint32_t rows, bool round_bf16, cudaStream_t stream);

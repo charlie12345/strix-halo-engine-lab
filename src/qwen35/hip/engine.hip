@@ -4,6 +4,7 @@
 // Binds shared cores only: core/dense_linear (gemv_rows + weight_decode), attn_core/dense_decode, ops/norm/norm_device,
 // hip_gdn_decode_step_dims (R1 GDN launcher path, swish gated norm).
 // Home: specific = layer composition; every kernel is shared.
+#include "strix/hip_token_sampling_device.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qwen35/hip_engine.hpp"
@@ -628,8 +629,9 @@ struct HipEngine::Impl {
     std::vector<Slot> slots;
     session::SlotBook book;
     HipRowsOut slot_out;
+    std::unique_ptr<HipTokenSamplerDevice> token_sampler;
     unsigned score_rows = 0, score_first = 0;
-    std::array<unsigned, 32> score_prompt_ends{};  // one entry per packed lane (packed_rows <= 32)
+    std::array<unsigned, HipEngine::max_packed_slots()> score_prompt_ends{};
     unsigned score_prompt_count = 0;
     // MTP round on packed slots (mtp_slot_rows): the lone MTP cache pointers (restored before MtpData frees them), the
     // round's device ids, their pinned read and the staged hidden inputs of one pass.
@@ -1514,7 +1516,8 @@ struct HipEngine::Impl {
     }
     void configure_slots(unsigned count) {
         const bool split = own_begin != 0U || own_end != cfg.layers;
-        if (count == 0 || count > opt.packed_rows || !slots.empty() || tp.on || !opt.wide_exact
+        if (count == 0 || count > opt.packed_rows || count > HipEngine::max_packed_slots() ||
+            !slots.empty() || tp.on || !opt.wide_exact
             || dense_null_site(cfg.layers, H) || (split && (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact)))
             throw std::invalid_argument("packed slots require an exact engine with paged exact KV on split stages");
         if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
@@ -1698,7 +1701,7 @@ struct HipEngine::Impl {
         } else {
             // The grouped prompt pass stages every lane's state and publishes it only after scoring succeeds.
             const unsigned in_place = grouped ? 0U : eager;
-            std::array<std::uint32_t, 32> group_top{};  // one entry per packed lane
+            std::array<std::uint32_t, HipEngine::max_packed_slots()> group_top{};
             bool backed = false;
             try {
                 stage_slots(packed, in_place);
@@ -1920,7 +1923,7 @@ struct HipEngine::Impl {
 
     void gdn_slots(const Layer& y, std::size_t gi, std::span<const SlotGroup> packed, unsigned eager) {
         static const bool grouped = strix::envcfg::flag("STRIX_QWEN_PACKED_GDN_GROUPED", false);
-        if (grouped && packed.size() > 1U) {
+        if (grouped && packed.size() > 1U && packed.size() <= kHipGdnSlotGroups) {
             static_assert(kMaxRows <= kHipGdnSlotGroups);
             HipGdnSlotGroups groups{};
             groups.count = static_cast<unsigned>(packed.size());
@@ -2821,8 +2824,8 @@ HipEngine::HipEngine() : p_(std::make_unique<Impl>()) {}
 HipEngine::~HipEngine() = default;
 
 std::unique_ptr<HipEngine> HipEngine::from_gguf(const std::string& path, const HipEngineOptions& opt) {
-    if (opt.packed_rows != kMaxRows && (opt.packed_rows != 32U || !opt.wide_exact))
-        throw std::invalid_argument("packed rows must be 16 or 32 (32 requires exact wide projections)");
+    if (!supports_packed_rows(opt.packed_rows) || (opt.packed_rows > kMaxRows && !opt.wide_exact))
+        throw std::invalid_argument("packed rows must be 16, 32 or 64 (wide packed rows require exact projections)");
     std::unique_ptr<HipEngine> e(new HipEngine());
     e->p_->opt = opt;
     e->p_->load(path);
@@ -2886,8 +2889,8 @@ void HipEngine::forward_slots(std::span<const session::SlotRows> groups, std::sp
     p_->forward_slots(groups, tokens, eager, top);
 }
 void HipEngine::commit_slots(std::span<const std::uint32_t> keep) { p_->commit_slots(keep); }
-void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) const {
-    if (row < p_->score_first || row >= p_->score_rows || logits.size() != p_->V)
+const float* HipEngine::slot_logits_at(std::uint32_t row) const {
+    if (row < p_->score_first || row >= p_->score_rows || !p_->slot_out.logits)
         throw std::invalid_argument("invalid packed Qwen score row");
     std::size_t score = row - p_->score_first;
     if (p_->score_prompt_count != 0U) {
@@ -2896,9 +2899,47 @@ void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) con
         if (it == ends.end()) throw std::invalid_argument("invalid grouped Qwen prompt score row");
         score = static_cast<std::size_t>(it - ends.begin());
     }
+    return p_->slot_out.logits + score * p_->V;
+}
+void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) const {
+    if (logits.size() != p_->V) throw std::invalid_argument("invalid packed Qwen vocabulary width");
     auto out = p_->slot_out;
-    out.logits += score * p_->V;
+    out.logits = slot_logits_at(row);
     read_logits(out, 1, logits.data());
+}
+bool HipEngine::sample_logits_rows(const HipRowsOut& out, TokenSampler& sampler, std::uint64_t first,
+                                  std::span<std::uint32_t> ids) {
+    if (!device_token_sampling_enabled(sampler.policy())) return false;
+    if (!out.logits || ids.empty() || ids.size() > HipEngine::max_rows())
+        throw std::invalid_argument("invalid Qwen sample rows");
+    if (!p_->token_sampler) p_->token_sampler = std::make_unique<HipTokenSamplerDevice>(p_->V, HipEngine::max_rows());
+    std::array<DeviceSampleRow, HipEngine::max_rows()> rows{};
+    for (std::size_t row = 0; row < ids.size(); ++row)
+        rows[row] = {{{}, reinterpret_cast<std::uintptr_t>(out.logits + row * p_->V),
+                      std::uint64_t{p_->V} * sizeof(float), 0U}, first + row};
+    const auto decided = p_->token_sampler->decide(sampler, std::span(rows).first(ids.size()), p_->stream);
+    for (std::size_t row = 0; row < ids.size(); ++row) ids[row] = decided[row].token;
+    return true;
+}
+bool HipEngine::sample_slot_window(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
+                                  std::span<std::uint32_t> ids) {
+    if (p_->score_prompt_count != 0U || row >= p_->score_rows || ids.size() > p_->score_rows - row)
+        throw std::invalid_argument("invalid packed Qwen sampled window");
+    auto out = p_->slot_out;
+    out.logits = slot_logits_at(row);
+    return sample_logits_rows(out, sampler, first, ids);
+}
+std::uint32_t HipEngine::sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) {
+    auto out = p_->slot_out;
+    out.logits = slot_logits_at(row);
+    std::uint32_t id{};
+    if (sample_logits_rows(out, sampler, position, std::span(&id, 1))) {
+        sampler.count(TokenDecision{id});
+        return id;
+    }
+    std::vector<float> logits(p_->V);
+    read_logits(out, 1U, logits.data());
+    return sampler.decide(logits, position, nullptr).token;
 }
 HipRowsOut HipEngine::slot_rows() const { return p_->slot_out; }
 std::uint32_t HipEngine::slot_prompt_rows() const { return p_->slot_prompt_rows(); }

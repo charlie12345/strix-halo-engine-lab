@@ -475,7 +475,7 @@ inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
     {.name = kMiniPromptBatch, .env = "STRIX_INK_PREFILL_BATCH", .option = "", .value = {}, .builtin = "0",
      .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
      .source = "Shared row-budget packing of waiting prompt pieces. Automatic selection needs gate v2 and burst timing.",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "prompt-batch-sliced@1"}}},
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "prompt-batch-sliced@2"}}},
      .omit_builtin_ladder = true},
     {.name = kMiniRoutePrune, .env = "STRIX_INK_ROUTE_PRUNE", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,

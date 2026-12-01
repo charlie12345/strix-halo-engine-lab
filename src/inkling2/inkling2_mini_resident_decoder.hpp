@@ -855,7 +855,12 @@ public:
         std::vector<serve::PrefillGroupPass> passes;
         if (sliced_prefill_group_) {
             const std::vector<unsigned> lengths(rows.begin(), rows.end());
+#if defined(__HIPCC__)
+            constexpr auto tile_rows = attn_core::dense::positions_per_block<detail::MiniHipAttentionProjectedPolicy>();
+            passes = serve::plan_prefill_group_rows(lengths, prefill_rows_, std::min(tile_rows, prefill_rows_));
+#else
             passes = serve::plan_prefill_group_rows(lengths, prefill_rows_);
+#endif
         } else {
             std::size_t first = 0U;
             for (const auto count : mini_group_pass_members(rows, prefill_rows_)) {
@@ -881,9 +886,10 @@ public:
         const bool screened = !backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U) &&
             mini_screened_pick(head_.reason, screen_.has_value(), MiniAppendKind::prefill, true, false, false);
         const bool batch_screened = sliced_prefill_group_ && screened && members <= screen_->max_lanes();
-        std::size_t shared_passes = 0U;
+        std::size_t shared_passes = 0U, slices = 0U;
         for (const auto& pass : passes) {
             shared_passes += pass.size() > 1U ? 1U : 0U;
+            slices += pass.size();
             groups_.clear();
             pass_ids_.clear();
             unsigned total = 0;
@@ -959,7 +965,8 @@ public:
         }
         if (sliced_prefill_group_)
             std::cerr << "inkling2 prefill_batch members=" << members << " passes=" << passes.size()
-                      << " shared_passes=" << shared_passes << " row_budget=" << prefill_rows_ << '\n';
+                      << " shared_passes=" << shared_passes << " row_budget=" << prefill_rows_
+                      << " slices=" << slices << '\n';
         last_logit_rows_ = static_cast<unsigned>(members);
         if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
     }

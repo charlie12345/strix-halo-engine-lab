@@ -18,6 +18,7 @@
 #include "minimax/serve/minimax_sched.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/serve/pair_lane_spec.hpp"
 
 #include <array>
 #include <cstdio>
@@ -774,17 +775,25 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     o << "dspark.prior=" << dspark::prior_name(prior) << "\n";
     if (cli.app == "serve") {
         const auto policy = serve_policy(env);
+        constexpr const char* lane_spec_env = "STRIX_MM_SERVE_LANE_SPEC";
+        const auto lane_spec = ::strix::serve::pair_lane_spec(lane_spec_env, env(lane_spec_env));
+        const bool plain_lane_spec = lane_spec == ::strix::serve::PairLaneSpec::plain;
+        const bool legacy_lane_spec = lane_spec == ::strix::serve::PairLaneSpec::legacy;
+        const char* inflight_env = env("STRIX_MM_SERVE_DSPARK_INFLIGHT");
+        const auto inflight = legacy_lane_spec ? dspark::parse_inflight(inflight_env) :
+            dspark::parse_inflight(inflight_env, ::strix::serve::kPairLaneSpecSlots, cli.slots);
         std::string mode = strix::session::speculation_environment_off(env(strix::session::speculation_environment))
             ? "off" : cli.dspark_mode;
         if (mode.empty()) for (const auto& r : resolve(env))
             if (std::strcmp(r.item->env, "STRIX_MM_SERVE_DSPARK") == 0) mode = r.value;
         const auto requested = dspark::parse_mode(mode);
         o << "serve.dspark_mode=" << dspark::mode_name(requested) << "\n"
-          << "serve.dspark_effective=" << (requested == dspark::Mode::on ? "on_if_assets" : requested == dspark::Mode::automatic && prior == dspark::Prior::structural_v1 ? "per_request_if_assets" : "plain") << "\n"
-          << "serve.dspark_reason=" << (requested == dspark::Mode::automatic ? (prior == dspark::Prior::unqualified_v1 ? "plain:prior_unqualified" : "auto:per_request") :
+          << "serve.dspark_effective=" << (plain_lane_spec ? "plain" : requested == dspark::Mode::on ? "on_if_assets" : requested == dspark::Mode::automatic && prior == dspark::Prior::structural_v1 ? "per_request_if_assets" : "plain") << "\n"
+          << "serve.dspark_reason=" << (plain_lane_spec ? "pair_plain" : requested == dspark::Mode::automatic ? (prior == dspark::Prior::unqualified_v1 ? "plain:prior_unqualified" : "auto:per_request") :
                                         requested == dspark::Mode::off ? "plain:off" : "legacy") << "\n"
-          << "serve.dspark_inflight=" << dspark::parse_inflight(env("STRIX_MM_SERVE_DSPARK_INFLIGHT")) << "\n"
+          << "serve.dspark_inflight=" << (plain_lane_spec ? 0U : inflight) << "\n"
           << "serve.dspark_prior=" << dspark::prior_name(prior) << "\n";
+        if (!legacy_lane_spec) o << "serve.lane_spec=" << ::strix::serve::pair_lane_spec_name(lane_spec) << "\n";
         o << std::setprecision(std::numeric_limits<double>::max_digits10)
           << "serve.sched=" << (policy.sched == serve::Sched::off ? "off" : "interleave") << "\n"
           << "serve.service_ms=" << policy.service << "\n"

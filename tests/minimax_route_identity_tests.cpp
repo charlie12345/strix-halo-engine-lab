@@ -440,6 +440,19 @@ void config_receipts() {
     const Lookup baseline_env = [](const char* key) -> const char* {
         return std::string_view(key) == kBaselineEnv ? "1" : nullptr;
     };
+    const auto wide_serve = parse_cli("serve", {"MODEL", "--slots", "32", "--dspark-mode", "on"});
+    for (const char* arm : {"1", "plain"}) {
+        const Lookup wide_env = [arm](const char* key) -> const char* {
+            if (std::string_view(key) == "STRIX_MM_SERVE_LANE_SPEC") return arm;
+            if (std::string_view(key) == "STRIX_MM_SERVE_DSPARK_INFLIGHT") return "32";
+            return nullptr;
+        };
+        const auto config = effective_config(wide_serve, wide_env);
+        const bool plain = std::string_view(arm) == "plain";
+        require(config.find(plain ? "serve.lane_spec=plain\n" : "serve.lane_spec=on\n") != std::string::npos &&
+                    config.find(plain ? "serve.dspark_inflight=0\n" : "serve.dspark_inflight=32\n") != std::string::npos,
+                "32-slot serve prints the same DSpark admission policy as runtime");
+    }
     for (const char* asked : {static_cast<const char*>(nullptr), "", "adaptive", "invariant"}) {
         const Lookup order_env = [asked](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_MMX_PF_ORDER" ? asked : nullptr;

@@ -17,13 +17,16 @@ inline constexpr std::uint32_t kPairLaneSpecSlots = 32;
 
 enum class PairLaneSpec { legacy, plain, speculate };
 
-[[nodiscard]] inline PairLaneSpec pair_lane_spec(const char* setting) {
-    const char* value = envcfg::text(setting);
+[[nodiscard]] inline PairLaneSpec pair_lane_spec(const char* setting, const char* value) {
     if (!value || std::string_view(value).empty() || std::string_view(value) == "0")
         return PairLaneSpec::legacy;
     if (std::string_view(value) == "plain") return PairLaneSpec::plain;
     if (std::string_view(value) == "1") return PairLaneSpec::speculate;
     throw std::invalid_argument(std::string(setting) + " expects 0, plain or 1");
+}
+
+[[nodiscard]] inline PairLaneSpec pair_lane_spec(const char* setting) {
+    return pair_lane_spec(setting, envcfg::text(setting));
 }
 
 [[nodiscard]] inline const char* pair_lane_spec_name(PairLaneSpec mode) {

@@ -273,7 +273,7 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         if (opt.slots == 0U || opt.slots > slots)
             throw std::invalid_argument("--slots 1.." + std::to_string(slots));
         const auto dspark_inflight = p.lane_spec == sv::PairLaneSpec::legacy ? ds::parse_inflight(inflight_env) :
-            inflight_env == nullptr ? opt.slots : static_cast<std::uint32_t>(number(inflight_env, slots, "STRIX_MM_SERVE_DSPARK_INFLIGHT"));
+            ds::parse_inflight(inflight_env, slots, opt.slots);
         if (!dspark_exl3.empty() && dspark_dir.empty()) dspark_dir = opt.model_dir + "/dspark";
         if (dspark_dir.empty() && dspark_mode != ds::Mode::off)
             dspark_dir = strix::minimax::assets::discover_draft_dir(opt.model_dir).string();

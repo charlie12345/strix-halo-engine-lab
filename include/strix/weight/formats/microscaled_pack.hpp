@@ -4,6 +4,9 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <istream>
 #include <ostream>
 #include <type_traits>
@@ -174,6 +177,49 @@ inline bool slab_read_section(std::istream& in, std::span<std::uint8_t> bytes) {
     slab.error.max_abs = std::bit_cast<float>(detail::slab_take<std::uint32_t>(bytes));
     if (!detail::slab_values_valid(slab)) return {Error::malformed, "invalid NVFP4 cache scales or error receipt"};
     output = std::move(slab);
+    return {Error::ok, {}};
+}
+
+// Cache data is optional for online loads. A preparation command can require
+// publication, so it only returns success when the resulting file is usable.
+[[nodiscard]] inline Status stage_cached_nvfp4_slab(const ExpertSlabView& source, Nvfp4ScaleSearch policy,
+                                                    const std::filesystem::path& path, Nvfp4Slab& slab,
+                                                    bool require_cache = false) {
+    Nvfp4SourceIdentity identity;
+    if (const auto status = nvfp4_source_identity(source, identity); !status) return status;
+    if (std::ifstream input(path, std::ios::binary); input && read_nvfp4_slab(input, source, identity, policy, slab))
+        return {Error::ok, {}};
+    Nvfp4Slab generated;
+    if (const auto status = transcode_slab_to_nvfp4(source, generated, 0U, policy); !status) return status;
+
+    // Publish a complete cache file. Other processes may read the previous
+    // file or stage their own image while this writer holds the temporary name.
+    std::error_code ec;
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto temporary = path;
+    temporary += "-" + std::to_string(stamp) + ".tmp";
+    bool published = false;
+    if (!ec && std::filesystem::create_directory(temporary, ec)) {
+        struct Cleanup {
+            const std::filesystem::path& directory;
+            const std::filesystem::path file;
+            ~Cleanup() {
+                std::error_code ignored;
+                std::filesystem::remove(file, ignored);
+                std::filesystem::remove(directory, ignored);
+            }
+        } cleanup{temporary, temporary / "bank"};
+        std::ofstream output(cleanup.file, std::ios::binary);
+        const auto written = write_nvfp4_slab(output, source, identity, generated);
+        output.close();
+        if (written && output) {
+            std::filesystem::rename(cleanup.file, path, ec);
+            published = !ec;
+        }
+    }
+    if (require_cache && !published) return {Error::stale_source, "cannot publish expert NVFP4 cache " + path.string()};
+    slab = std::move(generated);
     return {Error::ok, {}};
 }
 

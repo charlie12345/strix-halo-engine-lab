@@ -3,9 +3,7 @@
 #include "strix/weight/formats/microscaled_pack.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <deque>
-#include <fstream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -293,41 +291,9 @@ weight::Status MiniResidentWeightPlan::stage_narrow_cached(unsigned physical, Mi
     if (!narrow_experts_ || physical >= kPhysicalLayers || !narrowed(physical))
         return {weight::Error::unsupported_shape, "no narrow expert image for this layer"};
     const auto& source = expert_slab(physical, projection);
-    ms::Nvfp4SourceIdentity identity;
-    if (const auto status = ms::nvfp4_source_identity(source, identity); !status) return status;
     const auto tag = projection == MiniExpertProjection::gate_up ? "-gate-up" : "-down";
-    const auto basename = std::string(narrow_pack_identity()) + "-layer" + std::to_string(physical) + tag;
-    const auto path = directory / (basename + ".nvfp4");
-    if (std::ifstream input(path, std::ios::binary); input && ms::read_nvfp4_slab(input, source, identity, narrow_policy_, slab))
-        return {weight::Error::ok, {}};
-    if (const auto status = stage_narrow(physical, projection, slab); !status) return status;
-
-    // Publish a complete cache file. Other processes may read the previous
-    // file or stage their own image while this writer holds the temporary name.
-    std::error_code ec;
-    std::filesystem::create_directories(directory, ec);
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto temporary = directory / (basename + "-" + std::to_string(stamp) + ".tmp");
-    if (!ec && std::filesystem::create_directory(temporary, ec)) {
-        struct Cleanup {
-            const std::filesystem::path& directory;
-            const std::filesystem::path file;
-            ~Cleanup() {
-                std::error_code ignored;
-                std::filesystem::remove(file, ignored);
-                std::filesystem::remove(directory, ignored);
-            }
-        } cleanup{temporary, temporary / "bank"};
-        std::ofstream output(cleanup.file, std::ios::binary);
-        const auto written = ms::write_nvfp4_slab(output, source, identity, slab);
-        output.close();
-        if (written && output) {
-            std::filesystem::rename(cleanup.file, path, ec);
-            if (!ec) return {weight::Error::ok, {}};
-        }
-    }
-    if (require_cache) return {weight::Error::stale_source, "cannot publish expert NVFP4 cache " + path.string()};
-    return {weight::Error::ok, {}};
+    const auto name = std::string(narrow_pack_identity()) + "-layer" + std::to_string(physical) + tag + ".nvfp4";
+    return ms::stage_cached_nvfp4_slab(source, narrow_policy_, directory / name, slab, require_cache);
 }
 
 MiniResidentWeights MiniResidentWeights::bind(const MiniResidentWeightPlan& plan,

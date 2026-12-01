@@ -11,9 +11,12 @@
 #include <array>
 #include <atomic>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <random>
@@ -521,6 +524,28 @@ void scale_search_and_cache() {
     std::stringstream damaged(corrupt);
     expect(!ms::read_nvfp4_slab(damaged, view, identity, mse_radius10, reopened) && reopened.codes == wide.codes,
            "reject corrupt payload atomically");
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto directory = std::filesystem::temp_directory_path() / ("strix-nvfp4-cache-" + std::to_string(stamp));
+    const auto file = directory / "slab.nvfp4";
+    ms::Nvfp4Slab prepared, cached;
+    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, prepared, true)),
+           "prepare an optimal21 cache file");
+    expect(std::filesystem::is_regular_file(file), "cache publication leaves a complete file");
+    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, cached, true)) &&
+           cached.codes == prepared.codes && cached.scales == prepared.scales &&
+           cached.policy == mse_optimal21, "reopen the published optimal21 image");
+    {
+        std::ofstream corrupt_file(file, std::ios::binary | std::ios::app);
+        corrupt_file.put('!');
+    }
+    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, cached, true)) &&
+           cached.codes == prepared.codes && cached.error.sse == prepared.error.sse,
+           "corrupt file is replaced with matching source and policy bytes");
+    std::error_code cleanup;
+    std::filesystem::remove(file, cleanup);
+    std::filesystem::remove(directory, cleanup);
+
 }
 
 }  // namespace

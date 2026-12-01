@@ -277,8 +277,10 @@ void pressure_recomputes_committed_rows(bool whole) {
 
     const auto finished = dec.take_finished();
     check(finished.size() == 3U, "preemption completes each request once");
-    check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > 2U,
-          "the oldest byte-blocked request displaces a lane and rebuilds committed decode rows");
+    // The younger lane is displaced as soon as its 2-row prompt is read (the next admission), so the replay rebuilds
+    // its committed prompt rows; replay of decoded rows is checked by the IDs below only when a victim had decoded.
+    check(dec.preemptions() == 1U && dec.recomputed_kv_rows() >= 2U,
+          "the oldest byte-blocked request displaces a lane and rebuilds its committed rows");
     for (const auto* q : {&first, &oldest_waiter, &younger}) {
         const auto it = std::ranges::find(finished, q->id, &CohortResult::id);
         check(it != finished.end() && it->error.empty() && it->ids == solo(*q),

@@ -96,6 +96,10 @@ void fed_rows_kernel(FedPack in, const std::uint32_t* feed, std::uint32_t* pos, 
     for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) ids[i] = in.slot[i] == kFeedHostRow ? in.ids[i] : feed[in.slot[i]];
 }
 
+namespace strix::serve {
+inline bool forward_graphs_enabled() { return true; }
+}  // namespace strix::serve
+
 struct Impl {
     using LogitRows = q::LogitRows;
     using RowsOut = q::RowsOut;
@@ -124,11 +128,27 @@ struct Impl {
     bool tree_mode = false, last_tree = false;
     std::uint32_t committed = 0, last_rows = 0, d8_end = 0;
     bool graphs_on = true;
-    struct Graph {
-        cc::UniqueHandle<cudaGraphExec_t, cudaGraphExecDestroy> exec;
-        std::uint64_t nodes = 0;
-    };
-    std::unordered_map<std::uint32_t, Graph> graphs;
+    // serve::ForwardGraphs<std::uint32_t, 32> as the window uses it: capture once per key (B..E), then launch (L).
+    struct RowGraphs : std::unordered_map<std::uint32_t, std::uint64_t> {
+        template <class Enqueue> bool try_launch(std::uint32_t key, cudaStream_t stream, Enqueue&& enqueue) {
+            if (find(key) == end()) {
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+                enqueue();
+                cudaGraph_t graph = nullptr;
+                cudaStreamEndCapture(stream, &graph);
+                std::size_t count = 0;
+                cudaGraphGetNodes(graph, nullptr, &count);
+                emplace(key, count);
+            }
+            cudaGraphLaunch(&exec_token, stream);
+            return true;
+        }
+        template <class Match> std::uint64_t nodes(Match&& match) const {
+            for (const auto& [key, count] : *this)
+                if (match(key)) return count;
+            return 0U;
+        }
+    } graphs;
     std::uint64_t last_nodes = 0;
     struct Pf { std::vector<cc::KvShadowE4m3> sh; } pf;
     std::vector<cc::KvShadowNvfp4> q4;

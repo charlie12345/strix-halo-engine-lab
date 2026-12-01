@@ -434,6 +434,12 @@ public:
         else return 0U;
     }
 
+    [[nodiscard]] std::uint32_t max_round_verify_rows() const override {
+        if constexpr (kMixed && requires(const Decoder& decoder) { decoder.max_mixed_round_rows(); })
+            return std::min(round_rows_, decoder_->max_mixed_round_rows());
+        return CohortBackend::max_round_verify_rows();
+    }
+
     [[nodiscard]] CohortVerifyWork verify_work() const override { return verify_work_; }
 
     [[nodiscard]] bool supports_final_logits() const override {
@@ -997,7 +1003,8 @@ private:
         mixed_lanes_.clear();
         window_tokens_.clear();
         bool packed_scores = false;
-        if constexpr (kMixedScoreReads) packed_scores = decoder_->mixed_slot_scores_supported();
+        if constexpr (kMixedScoreReads)
+            packed_scores = tokens.size() <= max_batch_verify_rows() && decoder_->mixed_slot_scores_supported();
         const bool stage_scores = whole_round_staged() || packed_scores;
         bool reads_scores = false;
         std::size_t offset = 0, staged_rows = 0;
@@ -1025,8 +1032,11 @@ private:
         }
         if (offset != tokens.size() || top.size() != tokens.size())
             throw std::invalid_argument("fixed KV cohort: verify tokens do not match the groups");
-        if (staged_rows > decoder_->max_mixed_rows())
-            throw std::logic_error("fixed KV cohort: a mixed verify of more than max_mixed_rows() rows");
+        auto staged_limit = decoder_->max_mixed_rows();
+        if constexpr (requires(const Decoder& decoder) { decoder.max_mixed_round_rows(); })
+            staged_limit = max_round_verify_rows();
+        if (staged_rows > staged_limit)
+            throw std::logic_error("fixed KV cohort: mixed verify exceeds its round budget");
         try {
             mixed_top_.assign(staged_rows, 0U);
             if constexpr (kMixedScoreReads)

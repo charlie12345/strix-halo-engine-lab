@@ -1303,8 +1303,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
     const bool batch_policy = lane_speculation.enabled && lane_speculation.batch_verify && live_lanes > 1U;
     const auto joint_rows = batch_policy
-        ? std::min(backend_.rows_per_forward(), backend_.max_batch_verify_rows()) : 0U;
-    const bool batch_available = !any_ride && plan.decode_lanes.size() > 1U &&
+        ? std::min(backend_.rows_per_round(), backend_.max_round_verify_rows()) : 0U;
+    const bool batch_available = !any_ride && !plan.decode_lanes.empty() &&
                                  joint_rows > plan.decode_lanes.size();
     if (batch_policy && !batch_available) speculate = false;
     // select_by_live: the regime of this live count chooses round or lanes; a step without prompt rows is a sample.
@@ -1614,9 +1614,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const bool one_row = (l.request.selection && l.request.selection_reads_logits) ||
                              (batch_speculate && (l.sampler || l.request.selection));
         const auto output = l.sampler ? CohortOutput::sampled : CohortOutput::greedy;
+        const auto window = backend_.max_window(decode_ids[k]);
+        const auto window_cap = batch_speculate
+            ? std::min(window, backend_.max_batch_verify_rows()) : window;
         rooms[k] = spec::append_round_proposal(
             proposals, {decode_ids[k], 0, l.order + 1U, l.position, l.pending, output},
-            {left, room_pos, backend_.max_window(decode_ids[k]), draft_cap, one_row},
+            {left, room_pos, window_cap, draft_cap, one_row},
             drafts_on_device && (!l.sampler || l.sampled_drafts));
     }
     auto& chain_jobs = round.chain_jobs;

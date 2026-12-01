@@ -15,6 +15,7 @@
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
+#include "strix/spec/lane/block_batch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -130,7 +131,9 @@ public:
     void prefill_group(std::span<const CohortPrompt> members) override {
         for (const auto& member : members) prefill(member.lane, member.tokens, member.first);
     }
+    std::uint32_t rows_per_round() const override { return split_rows == 0U ? physical_rows : split_rows; }
     std::uint32_t max_batch_verify_rows() const override { return mixed_rows; }
+    std::uint32_t max_round_verify_rows() const override { return split_rows == 0U ? mixed_rows : split_rows; }
     void draft_chains(std::span<const CohortChainDraft> jobs) override {
         batch_sizes.push_back(jobs.size());
         CohortBackend::draft_chains(jobs);
@@ -145,7 +148,10 @@ public:
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "verify with an open window");
         if (mixed_rows != 0U) {
-            check(tokens.size() <= physical_rows, "verify fits one physical forward");
+            check(tokens.size() <= rows_per_round(), "verify fits the logical budget");
+            if (split_rows != 0U)
+                for (const auto& group : groups)
+                    check(group.rows <= physical_rows, "a split verify keeps each window whole");
             auto& recorded = group_rows.emplace_back();
             for (const auto& group : groups) recorded.push_back(group.rows);
         }
@@ -235,6 +241,7 @@ public:
     bool lane_speculation_ready(std::uint32_t lane) const override { return ready.at(lane); }
 
     std::uint32_t physical_rows = 16, mixed_rows = 0;
+    std::uint32_t split_rows = 0U;
     std::vector<std::size_t> batch_sizes;
     std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
     bool fail_next_verify = false;
@@ -684,22 +691,24 @@ CohortConfig batch_config(std::uint32_t rows) {
     return config;
 }
 
-void test_joint_round(std::uint32_t rows) {
-    SpecBackend engine(8, true, false);
-    engine.physical_rows = 39;
-    engine.mixed_rows = 64;  // the logical cap must never widen one physical forward
+void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split = false) {
+    SpecBackend engine(lanes, true, false);
+    engine.physical_rows = split ? 8U : 39U;
+    engine.mixed_rows = split ? engine.physical_rows : 64U;
+    if (split) engine.split_rows = lanes * rows;
     auto config = batch_config(rows);
+    config.lane_speculation.max_live = lanes;
     CohortDecoder decoder(engine, config);
     using Ids = std::vector<std::uint32_t>;
     std::map<std::uint64_t, Ids> expected;
     std::vector<Ids> expected_contexts;
     std::uint64_t eos_request = 0;
-    for (std::uint32_t i = 0; i < 8U; ++i) {
+    for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest request;
         request.id = i + 1U;
         request.max_tokens = 32;
         request.prompt.assign(10U + i % 2U, i);
-        if (i == 7U) {
+        if (i + 1U == lanes) {
             // Pick a stop that is first encountered after the initial window.
             // The other slots keep decoding and eventually finish by length.
             for (std::size_t j = 6U; j < 20U; ++j) {
@@ -730,7 +739,7 @@ void test_joint_round(std::uint32_t rows) {
     }
     decoder.run();
     const auto results = decoder.take_finished();
-    check(eos_request != 0U && results.size() == 8U, "all lanes complete, including the EOS case");
+    check(eos_request != 0U && results.size() == lanes, "all lanes complete, including the EOS case");
     std::ranges::sort(engine.retired_contexts);
     std::ranges::sort(expected_contexts);
     check(engine.retired_contexts == expected_contexts, "only the accepted context prefix is committed");
@@ -740,14 +749,18 @@ void test_joint_round(std::uint32_t rows) {
         check(result.finish == (result.id == eos_request ? "stop" : "length"), "per-lane finish reason");
         check(!result.lane_speculation.empty(), "joint lane records the settled speculator steps");
     }
-    check(!engine.batch_sizes.empty() && engine.batch_sizes.front() == 8U, "first model offer is a batch of eight jobs");
+    check(!engine.batch_sizes.empty() && engine.batch_sizes.front() == lanes, "first model offer includes every lane");
     check(!engine.group_rows.empty(), "joint target invoked");
     if (engine.group_rows.empty()) return;
     const auto& first = engine.group_rows.front();
-    std::cerr << "joint-test rows:";
-    for (const auto width : first) std::cerr << ' ' << width;
-    std::cerr << '\n';
-    if (rows == 4U) {
+    if (split) {
+        std::uint32_t total = 0U;
+        for (const auto width : first) total += width;
+        check(first.size() == lanes && total > lanes && total <= engine.split_rows,
+              "all C64 lanes enter one logical verify with draft rows");
+        check(std::ranges::count_if(first, [](auto width) { return width > 1U; }) > engine.physical_rows,
+              "the split round verifies drafts from more lanes than one physical pass can hold");
+    } else if (rows == 4U) {
         check(first == Ids(8U, 4U), "cap 39 fits one joint 8 x 4-row target window");
         check(!engine.batch_keeps.empty() &&
               std::ranges::any_of(engine.batch_keeps.front(), [](auto kept) { return kept > 1U && kept < 4U; }),
@@ -757,6 +770,22 @@ void test_joint_round(std::uint32_t rows) {
         for (const auto width : first) total += width;
         check(first.size() == 8U && total > 32U && total <= 39U, "joint planner clips 40 offered rows to the physical cap");
     }
+}
+
+void test_ragged_tap_batches() {
+    const std::array ranges{spec::LaneTapRange{11U, 15U}, spec::LaneTapRange{2U, 2U},
+                            spec::LaneTapRange{27U, 36U}, spec::LaneTapRange{101U, 102U}};
+    std::vector<std::array<unsigned, 4>> packed;
+    std::vector<unsigned> widths;
+    spec::for_each_tap_batch(ranges, 6U, [&](auto slices, unsigned rows) {
+        widths.push_back(rows);
+        for (const auto& slice : slices)
+            packed.push_back({static_cast<unsigned>(slice.lane), slice.first, slice.rows, slice.offset});
+    });
+    check(widths == std::vector<unsigned>{6U, 6U, 2U}, "ragged context batches fill physical rows");
+    check(packed == std::vector<std::array<unsigned, 4>>{{0U, 11U, 4U, 0U}, {2U, 27U, 2U, 4U},
+        {2U, 29U, 6U, 0U}, {2U, 35U, 1U, 0U}, {3U, 101U, 1U, 1U}},
+        "tap batches preserve the lane, absolute position and packed offset");
 }
 
 void test_joint_failure() {
@@ -807,6 +836,8 @@ int main() {
     test_grouped_linear_arms();
     test_joint_round(4U);
     test_joint_round(5U);
+    test_joint_round(8U, 64U, true);
+    test_ragged_tap_batches();
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

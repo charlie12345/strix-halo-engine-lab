@@ -172,6 +172,11 @@ public:
     // Positive only when verify() can run a rectangle of consecutive rows
     // per lane in one physical pass and commit its window prefixes independently.
     [[nodiscard]] virtual std::uint32_t max_batch_verify_rows() const { return 0U; }
+    // Logical verify budget. A split implementation stages each lane's complete
+    // window in one pass and commits all kept prefixes in one transaction.
+    [[nodiscard]] virtual std::uint32_t max_round_verify_rows() const {
+        return std::min(rows_per_forward(), max_batch_verify_rows());
+    }
     [[nodiscard]] virtual std::uint32_t max_positions() const = 0;     // positions one lane can hold
     // Starts or continues the lane's prompt: appends `tokens` to the lane's committed state (no logits needed).
     // first = true resets the lane before the rows.

@@ -286,19 +286,24 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
     const bool windows = opt.speculation && backend.max_window(0U) > 1U;
+    const bool native_drafts = backend.device_drafts();
     const bool mixed_rounds = windows && device.cohort_verify_matches_decode &&
                               backend.max_round_verify_rows() > backend.lanes() &&
-                              mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt));
+                              mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt), native_drafts);
+    const bool native_block_round = mixed_rounds && native_drafts &&
+                                    mini_serve_named_block_rounds(opt, backend.lanes());
     const auto spec_lanes = mixed_rounds
         ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), mixed_rounds);
     config.lane_speculation.batch_verify = mixed_rounds;
-    config.lane_speculation.single_verify_pass =
-        envcfg::flag("STRIX_SERVE_MIXED_SINGLE_PASS", opt.weight_options.tier.backend == "hip" &&
-            !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots));
+    config.lane_speculation.single_verify_pass = serve::mixed_single_pass_enabled(
+        opt.weight_options.tier.backend == "hip" &&
+            !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots), native_block_round);
+    config.resident_drafts_with_lookup = native_block_round;
+    config.batch_coupled_drafts_only = native_block_round;
     if (mixed_rounds) {
-        config.context_draft = backend.device_drafts();
+        config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
         config.max_draft_by_live = mini_served_draft_by_live(mixed_rounds);
         config.max_draft = backend.max_window(0U) - 1U;

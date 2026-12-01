@@ -730,6 +730,7 @@ void profile_parity() {
 
         constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
         constexpr auto lane_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
+        constexpr auto block_switch = "STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS";
         options.lane_max_live = mini::mini_served_lane_max_live(false, wide_pass.slots);
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
@@ -737,6 +738,22 @@ void profile_parity() {
                 "the CUDA cohort uses one speculative lane by default");
         options.speculation = true;
         options.dflash = "dflash-fixture";
+        set_env(block_switch, nullptr);
+        for (const auto lanes : {1U, 8U, 32U, 64U}) {
+            options.slots = lanes;
+            require(mini::mini_serve_speculation_limit(options, true, lanes) == lanes,
+                    "an explicitly selected block drafter uses the admitted lane limit");
+            require(mini::mini_serve_speculation_limit(options, false, lanes) == 1U,
+                    "a block drafter cannot enable mixed rounds with different target arithmetic");
+        }
+        options.slots = 32U;
+        require(!mini::mini_serve_mixed_rounds(options, 32U, false),
+                "a declined native block drafter preserves the configured solo path");
+        set_env(block_switch, "0");
+        require(mini::mini_serve_speculation_limit(options, true, 32U) == 1U,
+                "the explicit block round off arm preserves the incumbent live-lane limit");
+        set_env(block_switch, nullptr);
+        options.slots = wide_pass.slots;
         require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
                 "an explicitly selected DFlash drafter is offered on the wide cohort");
         constexpr auto c64_switch = "STRIX_SERVE_C64_WIDE_ROWS";

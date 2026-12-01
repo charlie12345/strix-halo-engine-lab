@@ -499,7 +499,8 @@ inline MiniServeCohort make_mini_device_cohort(
         if (round_tap_rows != 0U)
             std::cerr << "Inkling " << backend << " mixed drafter tap_rows=" << round_tap_rows << '\n';
         std::cerr << "Inkling lane_speculation on max_live "
-                  << (mixed_requested && cohort->max_round_verify_rows() > cohort->lanes()
+                  << (mini_serve_mixed_rounds(opt, slot_cap, cohort->device_drafts()) &&
+                          cohort->max_round_verify_rows() > cohort->lanes()
                          ? mini_serve_speculation_limit(opt, cohort_verify_matches_decode, lanes)
                          : serve::lane_speculation_max_live(1U))
                   << " drafter " << lanes_name << '\n';

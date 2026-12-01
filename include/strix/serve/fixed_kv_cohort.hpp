@@ -137,6 +137,12 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 [[nodiscard]] inline bool mixed_rounds_enabled(bool enabled_by_default = false) {
     return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", enabled_by_default);
 }
+[[nodiscard]] inline bool explicit_block_rounds_requested(bool named, std::uint32_t slots) {
+    return named && slots > 1U && envcfg::flag("STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", true, EnvFlagMatch::exact);
+}
+[[nodiscard]] inline bool mixed_single_pass_enabled(bool prefer_single, bool native_block_round) {
+    return envcfg::flag("STRIX_SERVE_MIXED_SINGLE_PASS", prefer_single && !native_block_round);
+}
 // Bindings select their graph and pricing defaults. The process-wide switches
 // allow the same physical work to run eagerly and with the incumbent pricing.
 [[nodiscard]] inline bool mixed_program_enabled(bool enabled_by_default = false) {

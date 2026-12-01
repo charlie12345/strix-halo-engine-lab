@@ -497,6 +497,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.uniform_verify_windows = uniform_verify != 0U && backend_.max_batch_verify_rows() > 1U;
     config_.adaptive_draft_depth = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth);
     config_.dynamic_draft_depth = dynamic_draft_depth_enabled(config_.dynamic_draft_depth);
+    config_.resident_drafts_with_lookup = config_.resident_drafts_with_lookup &&
+        envcfg::flag("STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP", true, EnvFlagMatch::exact);
     config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX",
         config_.device_greedy_prefix || backend_.prefers_device_greedy_prefix());
     kv_preemption_ = config_.lane_home == nullptr && !backend_.live_decode_weight_routes() &&
@@ -1980,13 +1982,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const double proposal_begin_ms = price_mixed ? now_ms() : 0.0;
     const auto ordinary_rows = co_forward ? mixed_budget
         : batch_speculate ? joint_rows : adaptive ? native_verify_rows : std::min(backend_.rows_per_round(), decode_cap);
+    const auto samples_draft_window = [&](const Lane* lane) {
+        return lane->sampled_drafts &&
+            (!batch_speculate || !config_.batch_coupled_drafts_only || lane->sampler->coupled());
+    };
     const auto scored_rows = backend_.max_scored_verify_rows();
     // A native co-forward has a separate compact score budget, below.
     const bool retain_mixed_scores = co_forward || scored_rows == 0U || n < scored_rows;
     const auto backend_rows = !co_forward && scored_rows != 0U && retain_mixed_scores && n > 1U &&
-        max_draft_for_live(config_, live_lanes) != 0U && std::ranges::any_of(run, [](const Lane* lane) {
-            return lane->sampled_drafts;
-        }) ? std::min(scored_rows, ordinary_rows) : ordinary_rows;
+        max_draft_for_live(config_, live_lanes) != 0U && std::ranges::any_of(run, samples_draft_window)
+        ? std::min(scored_rows, ordinary_rows) : ordinary_rows;
     const auto batch_rows = config_.uniform_verify_windows
         ? std::min(backend_rows, backend_.max_batch_verify_rows()) : 0U;
     const bool uniform = batch_rows >= n;
@@ -2096,7 +2101,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         const std::uint64_t left = prepared ? prepared->remaining : token_limit(l.request) - l.result.ids.size();
         const std::uint64_t room_pos = prepared ? prepared->room_positions : max_positions - l.position - 1U;
-        const bool score_window = l.sampled_drafts && (n == 1U ||
+        const bool score_window = samples_draft_window(&l) && (n == 1U ||
             (retain_mixed_scores && backend_.reads_mixed_window_rows()));
         const bool one_row = (l.request.selection && (l.request.selection_reads_logits || batch_speculate)) ||
                              (l.sampler && !score_window);
@@ -2151,7 +2156,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
     const auto resident_eligible = [&](std::size_t k) {
         const auto& lane = *run[k];
-        if (lane.request.selection || (!has_sampler && lane.drafter)) return false;
+        if (lane.request.selection || (!has_sampler && lane.drafter && !config_.resident_drafts_with_lookup)) return false;
         if (!lane.sampler) return true;
         return lane.sampled_drafts && lane.sampler->coupled() && !lane.sampler->rng_digest() &&
             lane.sampler->options().force_reject_row == TokenSamplerOptions::forced_rejection_off &&

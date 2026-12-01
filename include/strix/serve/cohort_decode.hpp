@@ -822,6 +822,13 @@ struct CohortConfig {
     // Price each lane's proposal before asking its model drafter for work.
     // Applies to ragged greedy and position-coupled verify windows.
     bool dynamic_draft_depth = true;
+    // Let a native greedy round keep its proposal IDs on device even when
+    // its lanes also have lookup indices. Those indices follow committed IDs
+    // and can still supply proposals when the round declines resident input.
+    bool resident_drafts_with_lookup = false;
+    // A batched draft may change position-wise draws under rejection
+    // sampling. Only position-coupled samples share this exact draft route.
+    bool batch_coupled_drafts_only = false;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.

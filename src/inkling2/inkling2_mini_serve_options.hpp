@@ -127,8 +127,13 @@ inline bool mini_serve_wide_dflash(const MiniServeOptions& opt, unsigned slots) 
     return opt.speculation && !opt.dflash.empty() && serve::wide_cohort_admits(slots, serve::wide_cohort_enabled());
 }
 
-inline bool mini_serve_mixed_rounds(const MiniServeOptions& opt, unsigned slots) {
-    return serve::mixed_rounds_enabled(opt.lane_max_live > 1U || mini_serve_wide_dflash(opt, slots));
+inline bool mini_serve_named_block_rounds(const MiniServeOptions& opt, unsigned slots) {
+    return serve::explicit_block_rounds_requested(opt.speculation && !opt.dflash.empty(), slots);
+}
+
+inline bool mini_serve_mixed_rounds(const MiniServeOptions& opt, unsigned slots, bool native_block_available = true) {
+    return serve::mixed_rounds_enabled(opt.lane_max_live > 1U || mini_serve_wide_dflash(opt, slots) ||
+        (native_block_available && mini_serve_named_block_rounds(opt, slots)));
 }
 
 inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptions& opt, bool packed_decode) {

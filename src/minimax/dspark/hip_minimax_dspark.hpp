@@ -165,7 +165,7 @@ private:
     std::vector<std::vector<std::int64_t>> ring_pos_;  // host copy of the positions each slot holds
     // activations
     float *r_ = nullptr, *x_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *att_ = nullptr, *o_ = nullptr,
-          *gate_ = nullptr, *up_ = nullptr, *y_ = nullptr, *ctx_fc_ = nullptr, *ctx_c_ = nullptr, *ctx_k_ = nullptr,
+          *gate_ = nullptr, *up_ = nullptr, *y_ = nullptr, *batch_logits_ = nullptr, *ctx_fc_ = nullptr, *ctx_c_ = nullptr, *ctx_k_ = nullptr,
           *ctx_v_ = nullptr;
     std::uint16_t *kb16_ = nullptr, *vb16_ = nullptr;  // block K/V as BF16 [7][512]
     float *att_s_ = nullptr, *att_po_ = nullptr, *att_ps_ = nullptr;  // chunked attention: scores, partial o, partial sums

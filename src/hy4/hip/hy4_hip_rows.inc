@@ -822,16 +822,16 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
 }
 
 void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* out) {
-    std::array<strix::ExecutionBufferAddress, strix::hip_greedy_rows_max> logits{};
+    std::array<strix::ExecutionBufferAddress, strix::hip_greedy_rows_max> row_logits{};
     const strix::ExecutionBufferAddress partials{
         {}, reinterpret_cast<std::uintptr_t>(vr.greedy_partials), vr.greedy_bytes, 0U};
     for (std::uint32_t base = 0; base < count_rows; base += strix::hip_greedy_rows_max) {
         const auto count = std::min(strix::hip_greedy_rows_max, count_rows - base);
         for (std::uint32_t r = 0; r < count; ++r) {
-            logits[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{base + r} * c.vocab),
+            row_logits[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{base + r} * c.vocab),
                          std::uint64_t{c.vocab} * 4U, 0U};
         }
-        strix::enqueue_hip_greedy_rows_device(std::span(logits).first(count), c.vocab, partials,
+        strix::enqueue_hip_greedy_rows_device(std::span(row_logits).first(count), c.vocab, partials,
                                              out + base, s);
     }
 }

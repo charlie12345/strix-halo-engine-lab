@@ -265,15 +265,15 @@ private:
         return *context.state;
     }
 
-    void run_layer(unsigned layer, unsigned anchor, std::span<const LaneJob> lanes = {},
-                   const std::uint32_t* device_anchor = nullptr) {
+    void residual_norm(const std::uint16_t* gain, unsigned rows) {
         const auto elements = std::size_t{rows} * kHiddenWidth;
         transform(elements, core::pointwise::Add{hidden_.data(), branch_.data(), normalized_.data()});
         transform(elements, core::row_transforms::CopyBf16Round{normalized_.data(), hidden_.data()});
         mini_dspark_device::rms(normalized_.data(), gain, normalized_.data(), rows, kHiddenWidth, stream_);
     }
 
-    void run_layer(unsigned layer, unsigned anchor, std::span<const LaneJob> lanes = {}) {
+    void run_layer(unsigned layer, unsigned anchor, std::span<const LaneJob> lanes = {},
+                   const std::uint32_t* device_anchor = nullptr) {
         const auto blocks = lanes.empty() ? 1U : static_cast<unsigned>(lanes.size());
         const auto rows = blocks * D::block;
         const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -467,7 +467,7 @@ private:
         embed_block(token, hidden_.data(), input);
         mini_dspark_device::rms(hidden_.data(), weights_.get("layers.0.input_layernorm.weight"), normalized_.data(),
                                 D::block, kHiddenWidth, stream_);
-        for (unsigned layer = 0; layer < D::layers; ++layer) run_layer(layer, anchor, input ? &input->frontier : nullptr);
+        for (unsigned layer = 0; layer < D::layers; ++layer) run_layer(layer, anchor, {}, input ? &input->frontier : nullptr);
     }
 
     void enqueue_block(const spec::BlockRequest& request, bool confidence) {

@@ -73,9 +73,10 @@ public:
     // The request's constraint (the HTTP layer's per-request MtpConstraintRow over the same ConstraintSelection as the
     // decoder's selection transaction), by request id; null = the request is not served with an in-pass selection.
     using ConstraintOf = std::function<std::shared_ptr<MtpConstraintRow>(std::uint64_t request_id)>;
-    HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions, bool wide_verify, ConstraintOf constraint_of = {})
+    HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions, bool wide_verify, ConstraintOf constraint_of = {},
+                        bool full_draft_round = false)
         : constraint_of_(std::move(constraint_of)), runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
-          wide_verify_(wide_verify), state_(lanes_) {
+          wide_verify_(wide_verify), full_draft_round_(full_draft_round), state_(lanes_) {
         if (lanes_ == 0U || max_positions_ < kOwnerRows) throw std::invalid_argument("cohort backend: slots and context");
         runner_.use_external_scheduler();
         if (strix::envcfg::flag("STRIX_HIP_PACKED_SLOTS", false))
@@ -629,7 +630,7 @@ private:
             cap = std::max(cap, room + 1U);
         }
         if (members_.empty()) return;
-        const auto open = hip_mtp_greedy_cohort_draft(members_, cap);
+        const auto open = hip_mtp_greedy_cohort_draft(members_, cap, nullptr, full_draft_round_ && cap > 1U);
         for (std::size_t m = 0; m < members_.size(); ++m) {
             auto& st = state_[members_[m].slot];
             const auto* r = members_[m].runtime;
@@ -714,6 +715,7 @@ private:
     std::uint32_t lanes_;
     std::uint32_t max_positions_;
     bool wide_verify_;
+    bool full_draft_round_;
     std::vector<Lane> state_;
     std::vector<serve::CohortGroup> groups_;
     std::vector<std::uint32_t> first_row_;

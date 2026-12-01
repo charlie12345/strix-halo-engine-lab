@@ -793,7 +793,7 @@ namespace {
 struct CohortItem {std::size_t member;std::uint32_t rows;};
 // STRIX_SERVE_CYCLE_PACK: one fence for the predictor owners of a cohort phase (draft chain ends, deferred
 // reconciliations) instead of one copy and fence per member. Scheduling only: same launches, same checks.
-bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members={});
+bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members={},bool prefer_batch=false);
 bool cohort_cycle_pack(std::size_t members) {return members>=2U && strix::session::serve_cycle_pack_choice(members).on;}
 void pack_predictor_owners(std::span<const HipMtpGreedyCohortMember> members,const std::vector<bool>& take) {
     static thread_local std::unique_ptr<strix::session::CyclePack> pack;
@@ -986,10 +986,10 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
 // forward on a batch stream (HipMtpRuntime::draft_batch_*); every row's drafts, probabilities and caches equal
 // its own chain's. Sessions that cannot join (sampled, exact draft, other kernel branches, copy-first, depth 0)
 // keep their own interleaved chains. STRIX_MTP_DRAFT_BATCH_LOG=1 prints the batch counters at exit.
-bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members) {
+bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members,bool prefer_batch) {
     if (strix::envcfg::text("STRIX_MTP_DRAFT_BATCH"))
         return strix::envcfg::flag("STRIX_MTP_DRAFT_BATCH", false);
-    return std::count_if(members.begin(),members.end(),[](const auto& member) {
+    return (prefer_batch && members.size() >= 2U) || std::count_if(members.begin(),members.end(),[](const auto& member) {
         return member.runtime && member.runtime->depth_grouping();
     }) >= 2;
 }
@@ -1063,13 +1063,13 @@ DraftBatchAb& draft_batch_ab_timing() {thread_local DraftBatchAb t;return t;}
 // drafting witness (steps, steps in a batched launch of two or more rows, why it drafted alone); stats (optional)
 // gets the totals. Host counters only.
 std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyCohortMember> members,std::vector<bool> stepping,
-    HipMtpGreedyCohortStats* stats,std::vector<std::uint32_t>* executed=nullptr) {
+    HipMtpGreedyCohortStats* stats,std::vector<std::uint32_t>* executed=nullptr,bool prefer_batch=false) {
     thread_local DraftBatchStream batch_stream;
     thread_local DraftBatchCounters counters;
     std::vector<std::size_t> batch;std::vector<HipMtpRuntime*> runtimes;
     std::optional<std::uint32_t> shared;
     void* stream=nullptr;
-    const bool batch_enabled=draft_batch_enabled(members);
+    const bool batch_enabled=draft_batch_enabled(members,prefer_batch);
     bool batch_this_cycle=batch_enabled;
     if(batch_this_cycle && draft_batch_ab()) {
         auto& ab=draft_batch_ab_timing();ab.on=(ab.cycle&1U)==0U;batch_this_cycle=ab.on;
@@ -1358,7 +1358,7 @@ namespace {
 // min(its candidates, cap - 1) and then the context rows of extend_cohort_drafts(cap). open[m]: member m's cycle is
 // open (false: its pending token is EOS). On an exception the caller fails the open cycles.
 std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGreedyCohortMember> members,
-    std::uint32_t cap,std::vector<bool>& open,HipMtpGreedyCohortStats* stats) {
+    std::uint32_t cap,std::vector<bool>& open,HipMtpGreedyCohortStats* stats,bool prefer_batch=false) {
     // Drafts: every session's chain in phases, step k of all sessions (each on its own stream) enqueued
     // before any wait (STRIX_COHORT_DRAFT_INTERLEAVE=0: one session's chain after another). Each session's
     // launches and waits are those of its own chain.
@@ -1379,8 +1379,8 @@ std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGr
     }
     std::vector<MtpSharedExecutionCycle> drafts;
     if(interleaved) {
-        drafts=cohort_drafts(members,open,stats);
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members)) {
+        drafts=cohort_drafts(members,open,stats,nullptr,prefer_batch);
+        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members,prefer_batch)) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t m=0;m<members.size();++m) chains[m]=open[m] && members[m].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);
@@ -1435,11 +1435,34 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
 }
 }
 std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,std::uint32_t cap,
-    HipMtpGreedyCohortStats* stats) {
+    HipMtpGreedyCohortStats* stats,bool full_batches) {
     require(cap>=1U,"MTP cohort draft needs at least the pending row");
     std::vector<bool> open(members.size(),false);
     try {
-        static_cast<void>(cohort_draft_phase(members,cap,open,stats));
+        if (!full_batches || !draft_batch_enabled(members, true) || members.size() <= hip_mtp_draft_batch_rows) {
+            static_cast<void>(cohort_draft_phase(members,cap,open,stats,full_batches));
+        } else {
+            for (std::size_t m = 0; m < members.size(); ++m)
+                for (std::size_t other = 0; other < m; ++other)
+                    require(members[m].runtime != members[other].runtime, "MTP cohort cycle requires distinct sessions");
+            // The predictor scratch belongs to one native pass. Balance the
+            // passes so a round just above the cap has no stranded single lane.
+            const auto passes = (members.size() + hip_mtp_draft_batch_rows - 1U) / hip_mtp_draft_batch_rows;
+            std::size_t first = 0;
+            for (std::size_t pass = 0; pass < passes; ++pass) {
+                const auto size = members.size() / passes + (pass < members.size() % passes ? 1U : 0U);
+                std::vector<bool> pass_open(size, false);
+                const auto part = members.subspan(first, size);
+                try {
+                    static_cast<void>(cohort_draft_phase(part, cap, pass_open, stats, true));
+                } catch (...) {
+                    std::copy(pass_open.begin(), pass_open.end(), open.begin() + static_cast<std::ptrdiff_t>(first));
+                    throw;
+                }
+                std::copy(pass_open.begin(), pass_open.end(), open.begin() + static_cast<std::ptrdiff_t>(first));
+                first += size;
+            }
+        }
     } catch(...) {
         for(std::size_t m=0;m<members.size();++m) if(open[m]) members[m].runtime->fail_cycle();
         throw;

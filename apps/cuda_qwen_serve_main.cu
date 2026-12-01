@@ -459,7 +459,7 @@ public:
         st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (job.on_progress) job.on_progress({serve::GenerationPhase::decode, n, 0, n});
         // The greedy draft verifier cannot accept drafts losslessly for a sampled request.
-        const bool mtp = !sampler && !o_.engine.mtp_sidecar_gguf.empty() && o_.mtp_depth > 0;
+        const bool mtp = qc::speculation_enabled() && !sampler && !o_.engine.mtp_sidecar_gguf.empty() && o_.mtp_depth > 0;
         std::uint32_t depth = o_.mtp_depth;
         if (job.draft_depth_max) depth = std::min(depth, job.draft_depth_max);
         std::uint32_t pending = job.prompt[n - 1];
@@ -486,7 +486,7 @@ public:
             if (stopped) { st.finish = "stop"; return false; }
             return true;
         };
-        const bool copy = job.ngram_draft.value_or(qc::context_mode_default() != qc::ContextMode::off);
+        const bool copy = qc::speculation_enabled() && job.ngram_draft.value_or(qc::context_mode_default() != qc::ContextMode::off);
         QwenGreedyLane lane(e_, pos, mtp ? std::min(depth, qc::kWindowRows - 1U) : 0U, o_.min_p, copy);
         std::optional<serve::LaneSpeculator> speculator;
         serve::CohortConfig::LaneSpeculation lane_config;
@@ -628,7 +628,8 @@ public:
             const auto* value = strix::envcfg::text(name);
             return std::string(value ? value : "");
         }, serve::PrefillGroupPolicy::Mode::automatic, serve::PrefillGroupPolicy::kDefaultMaxRows + 1U);
-        mtp_ = !o_.engine.mtp_sidecar_gguf.empty() && o_.mtp_depth > 0;
+        mtp_ = qc::speculation_enabled() && !o_.engine.mtp_sidecar_gguf.empty() && o_.mtp_depth > 0;
+        if (mtp_ && qc::round_cost_enabled()) round_costs_.resize(o.http_slots + 1U);
         dh_ = std::make_unique<strix::MtpDepthHost>(std::min<std::uint32_t>(o_.mtp_depth, qc::kWindowRows - 1U), o_.min_p, mtp_ && strix::mtp_depth_controller_enabled());
         if (o_.prefill_overlap) e_.enable_prefill_overlap(o_.prefill_overlap_rows);
         // slot 0 is the engine's session 0 (re-sized per request, never released); the others get theirs at admission
@@ -1239,6 +1240,8 @@ private:
             if (!s.job || s.phase != Phase::decode) continue;
             live.push_back(&s);
             streams.push_back(s.stream);
+            streams.back().tokens_left = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                UINT32_MAX, s.job->job.max_tokens - s.st.generated_tokens));
             if (s.sampler) sample_row = kSampling.decide;
         }
         if (live.empty()) return;
@@ -1251,6 +1254,7 @@ private:
         if (lone) opt.depth = dh_->plan(opt.depth);
         opt.policy = qc::depth_policy_of(o_.cohort_depth);
         opt.max_positions = o_.engine.max_positions;
+        if (!round_costs_.empty()) opt.round_cost = &round_costs_[live.size()];
         std::vector<qc::StreamStep> r;
         const auto ts = Clock::now();
         try {
@@ -1368,6 +1372,7 @@ private:
     serve::ArgmaxConstraintRequests& constraints_;
     std::vector<Slot> slots_;
     bool mtp_ = false;
+    std::vector<qc::DraftRoundCost> round_costs_;
     serve::PrefillGroupPolicy prompt_groups_;
     const qc::ContextMode context_mode_ = qc::context_mode_default();
     std::unique_ptr<strix::MtpDepthHost> dh_;  // measured-cost lone-stream depth (STRIX_MTP_CONTROLLER=depth)
@@ -1473,7 +1478,7 @@ int main(int argc, char** argv) {
         // --http-anthropic-thinking-budget enforce): the shared selection forces the closure on the verified rows'
         // argmax (select_greedy_window), the HIP server's rule. No response_format / logprobs / logit transforms here.
         serve::ArgmaxConstraintRequests constraints(tokenizer);
-        const bool mtp_windows = !o.engine.mtp_sidecar_gguf.empty() && o.mtp_depth > 0;
+        const bool mtp_windows = qc::speculation_enabled() && !o.engine.mtp_sidecar_gguf.empty() && o.mtp_depth > 0;
         config.engine_thinking_budget = serve::thinking_closure_usable(*tokenizer, config.stop_tokens);
         config.enforce_anthropic_thinking_budget = o.anthropic_thinking_budget_enforce;
         config.constraint_execution_routes = {mtp_windows ? "mtp-host" : "serial-host"};
@@ -1482,13 +1487,16 @@ int main(int argc, char** argv) {
         config.state_cache_stats = [&prefix_cache] { return prefix_cache.stats_json(); };
         // /api/status names the bound device (id, UUID, PCI, attach) next to the prefix cache counters.
         const std::string device_json = strix::device::receipt_json(strix::device::bind_cuda());
-        config.status_extra = [&prefix_cache, device_json, &engine, &o](serve::Json& status) {
+        config.status_extra = [&prefix_cache, device_json, &engine, &o, mtp_windows](serve::Json& status) {
             status.set("expert_residency", serve::parse_json(engine.residency_json()));
             status.set("expert_residency_receipt", serve::parse_json(engine.residency_receipt_json()));
             status.set("moe_window_rows_receipt", serve::parse_json(engine.moe_rows_receipt_json()));
             status.set("expert_dispatch", qo::expert_dispatch_json(o.engine, engine.weight_pack_id(), engine.native_experts(), engine.moe_rows()));
             status.set("prefix_cache", serve::parse_json(prefix_cache.stats_json()));
             status.set("device", serve::parse_json(device_json));
+            status.set("speculation", mtp_windows || (o.http_slots == 1U &&
+                qc::speculation_enabled() && qc::context_mode_default() != qc::ContextMode::off));
+            status.set("lane_speculation", mtp_windows && o.http_slots > 1U && qc::round_cost_enabled());
         };
         CudaQwenEngine adapter(engine, o, prefix_cache, constraints);
         std::optional<CohortServer> cohort;  // --http-slots > 1: continuous batching; 1: the serialized queue.run path
@@ -1501,7 +1509,8 @@ int main(int argc, char** argv) {
                                                   (o.prefill_poll ? "polled: decode steps run until it completes)" : "one step then wait)")
                                             : std::string(", between steps"))
                       << ", draft depth "
-                      << o.cohort_depth << std::endl;
+                      << o.cohort_depth << ", lane speculation "
+                      << (mtp_windows && qc::round_cost_enabled() ? "on" : "off") << std::endl;
         }
         config.sampling_policy = "reject";
         if (adapter.supports_sampling()) {

@@ -455,13 +455,19 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     auto table = std::make_shared<ConstraintTable>();
     const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+    // Keep the sidecar loaded in the plain A/B arm: the HIP HTTP route
+    // requires it at startup even when no speculative row is requested.
+    const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
+    const bool lane_spec = drafts && !options.baseline && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
-                                [table](std::uint64_t id) { return table->find(id); });
+                                [table](std::uint64_t id) { return table->find(id); }, lane_spec);
     serve::CohortConfig cohort;
     cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
-    cohort.max_draft = HipMtpCohortBackend::kOwnerRows - 1U;
-    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(
-        static_cast<std::uint32_t>(runner.slots_capacity), wide_verify);
+    cohort.max_draft = drafts ? HipMtpCohortBackend::kOwnerRows - 1U : 0U;
+    if (drafts)
+        cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(
+            static_cast<std::uint32_t>(runner.slots_capacity), wide_verify);
+    cohort.price_mixed_rows = lane_spec;
     cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
     cohort.prompt_share = 0;
     cohort.forward_prompts = false;
@@ -531,10 +537,12 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     config.engine_logit_transforms = transforms_on;
     config.engine_routes = {};
     const auto extra = config.capabilities_extra;
-    config.capabilities_extra = [extra, wide_verify](serve::Json& out) {
+    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
         out.set("wide_verify", wide_verify);
+        out.set("lane_speculation", lane_spec);
+        out.set("speculation", drafts);
     };
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
     QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });

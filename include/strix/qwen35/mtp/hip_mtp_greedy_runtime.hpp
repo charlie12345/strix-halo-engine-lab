@@ -185,8 +185,9 @@ class MtpBatchWindowController;
 // HipMtpWindowVerifier::forward_cohort / commit_cohort and publishes with finish_cycle (the shared multi-request
 // decoder): every member drafts as in that cycle with `cap` rows per session (the pending row included). Result:
 // member m has an open cycle (false: its pending token is EOS); each open cycle ends with finish_cycle or fail_cycle.
+// full_batches lets a round wider than the native MTP owner issue as many owner passes as it needs.
 [[nodiscard]] std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,
-    std::uint32_t cap,HipMtpGreedyCohortStats* stats=nullptr);
+    std::uint32_t cap,HipMtpGreedyCohortStats* stats=nullptr,bool full_batches=false);
 // The finish phase of such a cycle: finish_cycle of every member (initial = its pending row before the window) with
 // its rows from HipMtpWindowVerifier::commit_cohort, under the cycle-pack reconciliation of hip_mtp_greedy_cohort_cycle
 // (members drafted as one packed cohort settle their predictor reconciliation together).

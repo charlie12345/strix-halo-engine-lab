@@ -110,14 +110,6 @@ void shell_tests(const std::filesystem::path& root) {
     const auto badlocal = invoke({"serve", "--registry-root", r, "--model", model, "--", "--world", "1", "--rank", "1"}, host);
     check(badlocal.code == 2 && contains(badlocal.error, "--world 1 needs rank 0"), "one node refuses a follower rank");
 
-    check(e::parse_options({}).pair.decoded_tile, "the paired server resolves provisional FAST without environment");
-    const std::vector<std::string> single_args{"--world", "1", "--session-cache-mb", "16"};
-    check(!e::parse_options(single_args).pair.decoded_tile, "local named sessions retain checkpoint KV");
-    const auto turbo_without_pack = invoke({"serve", "--registry-root", r, "--model", model,
-                                           "--profile", "turbo", "--", "--rank", "0", "--model", "/rank0",
-                                           "--print-effective-config"}, host);
-    check(turbo_without_pack.code == 2 && contains(turbo_without_pack.error, "requires --expert-pack FILE"),
-          "serve refuses the missing SP2 during option resolution: " + turbo_without_pack.error);
     // ONE RESOLVER: the native rank's parse and the service's family arguments end with the same Settings and bytes.
     for (const auto& args : std::vector<std::vector<std::string>>{
              {}, {"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100", "--max-tokens", "8"},

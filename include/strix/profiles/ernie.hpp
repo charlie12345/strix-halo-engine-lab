@@ -14,8 +14,7 @@ inline constexpr profile::Lever kProfileRows[] = {
     {.name = "decoded_tile", .env = "STRIX_DECODED_TILE", .option = "--decoded-tile",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .runnable = {false, true, false, true}, .target = "", .off = "0",
-     .source = "Shared decoded linear, grouped MXFP4 and flash attention; provisional pair default, gate v2 pending",
-     .provisional = {false, true, false, false},
+     .source = "Shared decoded linear, grouped MXFP4 and flash attention; ERNIE quality and timing gates pending",
      .identity = {{{"0", "ernie-checkpoint-order-v1"}, {"1", "ernie-decoded-tile-v1"}}},
      .env_flag_match = EnvFlagMatch::exact},
     {.name = "expert_grouping", .env = "STRIX_ERNIE_EXPERT_GROUPING", .option = "--expert-grouping",
@@ -41,14 +40,8 @@ inline constexpr profile::Lever kProfileRows[] = {
      .identity = {{{"0", "ernie-pair-score-wire-v1"}, {"1", "ernie-pair-id-wire-v1"}}},
      .env_flag_match = EnvFlagMatch::exact},
 };
-// The paired default is provisional and is suppressed by the shared strict
-// measured-receipt policy until a gate and a matched timing row are available.
-inline constexpr profile::LadderRow kProfileLadder[] = {
-    profile::incumbent_cell("decoded_tile", "1", profile::Name::fast,
-        "provisional paired FAST default; gate v2 and matched timing pending", "ernie-decoded-tile-v1"),
-};
 inline constexpr profile::Engine kProfileEngine{"ernie", "STRIX_ERNIE_PROFILE_ALLOW_PENDING", kProfileRows,
-                                                 false, "ernie-turbo-v1", {}, {}, kProfileLadder};
+                                                 false, "ernie-turbo-v1"};
 
 // One checkpoint layer for the measurement arm. The default stores no duplicate images.
 [[nodiscard]] inline std::optional<unsigned> prefill_iu4_layer(profile::Name tier, std::string_view value) {

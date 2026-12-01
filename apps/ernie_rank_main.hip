@@ -649,7 +649,6 @@ int run(int argc, char** argv) {
             chats.push_back(std::move(c));
         } else throw std::invalid_argument("unknown argument " + a);
     }
-    pr::require_expert_pack(settings);
     if (print_effective_config) {
         std::printf("%s\n", pr::profile_json(settings).c_str());
         return 0;

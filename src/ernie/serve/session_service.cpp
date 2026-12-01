@@ -192,24 +192,12 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
-    if (!o.help) pair::require_expert_pack(o.pair);
     if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
     if (o.pair_decode_batch && (o.world != 2U || o.slots < 2U))
         throw std::invalid_argument("--pair-decode-batch on needs --world 2 and at least two slots");
     if (o.world == 1U) {
         if (o.pair.rank == 1U) throw std::invalid_argument("--world 1 needs rank 0");
         o.pair.rank = 0U;
-        // The provisional default covers the measured pair. Keep the local
-        // route's checkpoint KV and cache support for an omitted decoded tile.
-        for (auto& entry : o.pair.product.entries) {
-            if (entry.lever->name == "decoded_tile" && entry.status == profile::Status::provisional) {
-                entry.status = profile::Status::pending;
-                entry.target = entry.value;
-                entry.value = std::string(entry.lever->builtin);
-                entry.ladder.clear();
-                o.pair.decoded_tile = false;
-            }
-        }
     }
     if (o.world != 1U && (o.session_cache_mb != 0U || o.session_cli))
         throw std::invalid_argument("--session-cache-mb and the session CLI need --world 1");
@@ -357,9 +345,9 @@ const char* usage() {
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"
            "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 0)\n"
-           "  --decoded-tile 0|1        provisional paired FAST kernels (0 restores checkpoint arithmetic)\n"
+           "  --decoded-tile 0|1        candidate shared kernels under FAST/TURBO (default 0)\n"
            "  --expert-grouping 0|1    group MXFP4 experts when the decoded tile is eligible (default 1)\n"
-           "  --expert-pack FILE        checked SP2 sidecar required under TURBO\n"
+           "  --expert-pack FILE        checked SP2 sidecar under TURBO\n"
            "  --model-id NAME           model id reported by the API\n"
            "  --print-effective-config  print the effective values and the limits, then exit\n"
            "Start both ranks together; transport: ERNIE_TRANSPORT=usb4auto|tcp (ERNIE_PEER on rank 1 for tcp).\n";

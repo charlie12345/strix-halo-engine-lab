@@ -1134,7 +1134,6 @@ void options() {
         pr::resolve_profile(args, s, [](const char*) -> const char* { return nullptr; });
         for (std::size_t i = 0; i < args.size(); ++i)
             if (!pr::take_pair_option(args, i, s)) throw std::invalid_argument("unknown " + args[i]);
-        pr::require_expert_pack(s);
         return s;
     };
     const auto s = parse({"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100"});
@@ -1144,41 +1143,17 @@ void options() {
           pr::draft_mode(parse({"--no-mtp"}), nullptr) == "off" && pr::draft_mode(d, nullptr) == "auto",
           "CLI and serve share the draft stop switch before loading");
     check(d.window == pr::kDefaultWindow, "default prompt window");
-    check(d.product.profile == strix::profile::Name::fast && d.decoded_tile && !d.greedy_id_only &&
-          d.draft_depth == pr::kVerifyRows - 1U, "paired FAST defaults work without environment");
-    const auto exact = parse({"--profile", "exact"});
-    check(exact.product.profile == strix::profile::Name::standard && !exact.decoded_tile, "explicit EXACT");
+    check(d.product.profile == strix::profile::Name::fast && !d.decoded_tile && !d.greedy_id_only &&
+          d.draft_depth == pr::kVerifyRows - 1U, "FAST defaults");
+    check(parse({"--profile", "exact"}).product.profile == strix::profile::Name::standard, "explicit EXACT");
     const auto fast = parse({"--profile=fast"});
-    check(fast.decoded_tile && fast.product.find("decoded_tile")->status == strix::profile::Status::provisional,
-          "FAST receipt identifies the provisional decoded tile");
-    pr::Settings strict;
-    std::vector<std::string> strict_args;
-    pr::resolve_profile(strict_args, strict, [](const char* key) -> const char* {
-        return std::string_view(key) == strix::profile::kStrictReceiptsEnv ? "1" : nullptr;
-    });
-    check(!strict.decoded_tile && strict.product.find("decoded_tile")->status == strix::profile::Status::pending,
-          "strict measured-receipt policy leaves provisional FAST off");
+    check(!fast.decoded_tile && fast.product.find("decoded_tile")->status == strix::profile::Status::pending,
+          "FAST leaves an unqualified candidate off");
     const auto sweep = parse({"--profile", "fast", "--decoded-tile", "1", "--expert-grouping", "0"});
     check(sweep.decoded_tile && !sweep.expert_grouping, "explicit FAST candidate with grouped experts off");
     const auto turbo = parse({"--profile", "turbo", "--expert-pack", "x.pack", "--draft-depth=2", "--greedy-id-only", "1"});
-    check(turbo.expert_pack == "x.pack" && turbo.draft_depth == 2U && turbo.greedy_id_only && turbo.decoded_tile,
-          "TURBO inherits the paired FAST route and requires the SP2 asset");
-    bool missing = false;
-    try { (void)parse({"--profile", "turbo"}); }
-    catch (const std::invalid_argument& error) {
-        missing = std::string_view(error.what()).find("requires --expert-pack FILE") != std::string_view::npos;
-    }
-    check(missing, "a TURBO request without a sidecar is refused during option resolution");
-    auto unavailable = turbo;
-    unavailable.rank = 0;
-    unavailable.model = "/m";
-    unavailable.expert_pack = "./fx_dflt_no_expert_sidecar/ernie-sp2.pack";
-    missing = false;
-    try { pr::resolve_settings(unavailable); }
-    catch (const std::invalid_argument& error) {
-        missing = std::string_view(error.what()).find("SP2 sidecar is unavailable") != std::string_view::npos;
-    }
-    check(missing, "a missing explicit sidecar is refused before device load");
+    check(turbo.expert_pack == "x.pack" && turbo.draft_depth == 2U && turbo.greedy_id_only && !turbo.decoded_tile,
+          "TURBO keeps the exact path with explicit verified draft depth and checked pack path");
     {
         const auto env = [](const char* key) -> const char* {
             if (std::string_view(key) == "STRIX_ERNIE_DRAFT_DEPTH") return "3";

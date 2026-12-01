@@ -108,6 +108,11 @@ struct CoForwardDecoder : LogitsDecoder {
     }
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return 6U; }
     [[nodiscard]] std::uint32_t max_slot_window() const { return 3U; }
+    [[nodiscard]] bool samples_windows_in_round() const { return true; }
+    void sample_slot_windows(std::span<strix::serve::CohortSampleWindow> requests, bool mixed) {
+        check(mixed, "co-forward sampling uses the compact mixed score image");
+        for (auto& sample : requests) sample.result = {1U, {last_slots.at(sample.lane)}};
+    }
     void stage_slot_rows(std::span<const strix::session::SlotRows>, std::span<const std::uint32_t>,
                          std::span<std::uint32_t>) {
         throw std::logic_error("unexpected separate verify pass");
@@ -148,23 +153,30 @@ void test_co_forward() {
           "a prompt-only forward exposes its scores without opening a decode window");
 
     engine.decode_first = true;
-    const std::uint32_t window[] = {11U, 12U};
-    const CohortGroup draft[] = {{1U, 2U}};
-    std::uint32_t verify_top[2] = {};
+    const std::uint32_t window[] = {11U, 12U, 19U, 20U, 21U};
+    const CohortGroup draft[] = {{1U, 2U, true}, {2U, 3U, true}};
+    std::uint32_t verify_top[5] = {};
     cohort.verify_with_prompts(std::span(prompts).last(1U), draft, window, verify_top);
-    check(engine.order == std::vector<std::uint32_t>({1U, 0U}) && engine.staged == 1U &&
-          verify_top[0] == 11U && verify_top[1] == 12U && cohort.verify_work().physical_rows == 5U,
+    check(engine.order == std::vector<std::uint32_t>({1U, 2U, 0U}) && engine.staged == 2U &&
+          std::ranges::equal(verify_top, window) && cohort.verify_work().physical_rows == 8U,
           "verify rows precede the prompt chunk in one resident pass");
-    check(cohort.read_final_logits(0U)[0] == 2.0F && cohort.read_final_logits(1U)[0] == 1.0F,
-          "decode-first score offsets preserve terminal prompt and verify logits");
-    const std::uint32_t keep[] = {1U};
+    check(cohort.read_final_logits(0U)[0] == 5.0F && cohort.read_final_logits(1U)[0] == 1.0F &&
+          cohort.read_final_logits(2U)[0] == 4.0F, "decode-first offsets preserve terminal prompt and verify logits");
+    strix::serve::CohortSampleWindow samples[] = {
+        {2U, nullptr, 5U, std::span(window).last(2U), {}, {}},
+        {1U, nullptr, 5U, std::span(window).subspan(1U, 1U), {}, {}}};
+    cohort.sample_windows(samples);
+    check(samples[0].result.keep == 1U && samples[0].result.last.token == 2U &&
+          samples[1].result.keep == 1U && samples[1].result.last.token == 1U,
+          "co-forward sampled windows map ragged offsets independent of request order");
+    const std::uint32_t keep[] = {1U, 2U};
     cohort.commit(keep);
-    check(engine.kept == std::vector<std::uint32_t>({1U}) && engine.staged == 0U,
-          "co-forward commits a partial verify window independently of its prompt");
+    check(engine.kept == std::vector<std::uint32_t>({1U, 2U}) && engine.staged == 0U,
+          "co-forward commits partial verify windows independently of its prompt");
     cohort.verify_with_prompts(std::span(prompts).last(1U), draft, window, verify_top);
     cohort.discard_verify();
-    check(engine.kept == std::vector<std::uint32_t>({0U}) && engine.staged == 0U,
-          "discard rolls back only the staged verify window");
+    check(engine.kept == std::vector<std::uint32_t>({0U, 0U}) && engine.staged == 0U,
+          "discard rolls back only the staged verify windows");
 }
 
 void test_geometry() {

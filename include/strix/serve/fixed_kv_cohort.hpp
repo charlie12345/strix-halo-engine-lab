@@ -937,14 +937,16 @@ public:
     void sample_windows(std::span<CohortSampleWindow> samples) override {
         if constexpr (kBatchedWindows) {
             require_prefill_idle();
-            if (!mixed_scores_ready_ && (!staged_ || mixed_staged_)) return;
+            const bool mixed = mixed_scores_ready_ || (staged_ && co_forward_scores_.has_value());
+            if (!mixed && (!staged_ || mixed_staged_)) return;
+            const auto first_score = co_forward_scores_.value_or(0U);
             for (auto& sample : samples) {
                 const auto w = std::ranges::find(windows_, sample.lane, &Window::lane);
                 if (w == windows_.end() || !w->reads_scores || w->rows != sample.drafts.size() + 1U)
                     throw std::logic_error("fixed KV cohort: no sampled window rows for the lane");
-                sample.lane = mixed_scores_ready_ ? w->offset : 0U;
+                sample.lane = mixed ? first_score + w->offset : 0U;
             }
-            decoder_->sample_slot_windows(samples, mixed_scores_ready_);
+            decoder_->sample_slot_windows(samples, mixed);
         }
     }
     [[nodiscard]] bool samples_in_round() const override {

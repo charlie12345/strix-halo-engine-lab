@@ -3,6 +3,7 @@
 // of 1, 3, 16 and 20 lanes (two launches) at mixed positions (one split .. 16 splits, full cache and sliding ring).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "attn_core/prepared_bf16_blocks.hpp"
 #include "attn_core/prepared_bf16_cohort.hpp"
 
 #include <hip/hip_runtime.h>
@@ -382,6 +383,61 @@ int shared_tiles(unsigned first, unsigned rows, unsigned window, unsigned page_r
     return same ? 0 : 1;
 }
 
+template <bool RowWindow>
+struct BlockPolicy : dense::PreparedBf16Policy<kDim, kGroup, false, false, 1U, 16U, true, false, RowWindow> {
+    static constexpr float kScaleLog2 = Policy::kScaleLog2;
+};
+
+template <bool RowWindow>
+int block_cohort(unsigned count, unsigned rows, std::mt19937& rng) {
+    constexpr unsigned window = 64U;
+    const unsigned slots = window + rows;
+    const auto query_width = std::size_t{kHeads} * kDim;
+    const auto size = count * rows * query_width;
+    std::uniform_real_distribution<float> random(-1.0F, 1.0F);
+    std::vector<float> q(size);
+    for (auto& x : q) x = random(rng);
+    auto* queries = upload(q);
+    auto* out_ref = upload(std::vector<float>(size, 0.0F));
+    auto* out_batch = upload(std::vector<float>(size, -1.0F));
+    auto* padding = upload(std::vector<std::uint16_t>(kDim, 0U));
+    auto* flags = upload(std::vector<unsigned>(2U, 0U));
+    std::vector<dense::PreparedBf16Lane> lanes;
+    for (unsigned lane = 0U; lane < count; ++lane) {
+        const auto first = slots - 2U + 7U * lane;
+        std::vector<std::uint16_t> image(std::size_t{slots} * kWidth);
+        for (auto& value : image) value = to_bf16(random(rng));
+        auto* keys = upload(image);
+        for (auto& value : image) value = to_bf16(random(rng));
+        auto* values = upload(image);
+        lanes.push_back({keys, values, first, slots, 1U});
+        const auto offset = lane * rows * query_width;
+        const dense::PreparedBf16Args args{queries + offset, out_ref + offset, keys, values, padding, flags,
+            rows, kKvHeads, first, window, slots, true, {}, {}};
+        HIP_OK(dense::launch_prepared_bf16<BlockPolicy<RowWindow>>(args, nullptr));
+    }
+    const dense::PreparedBf16Args args{queries, out_batch, nullptr, nullptr, padding, flags + 1U,
+        rows, kKvHeads, 0U, window, 0U, true, {}, {}};
+    HIP_OK(dense::launch_prepared_bf16_blocks<BlockPolicy<RowWindow>>(args, lanes, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    const auto reference = download(out_ref, size);
+    const auto batched = download(out_batch, size);
+    const bool match = std::memcmp(reference.data(), batched.data(), size * sizeof(float)) == 0 &&
+                       download(flags, 2U) == std::vector<unsigned>{0U, 0U};
+    for (const auto& lane : lanes) {
+        HIP_OK(hipFree(lane.keys));
+        HIP_OK(hipFree(lane.values));
+    }
+    HIP_OK(hipFree(queries));
+    HIP_OK(hipFree(out_ref));
+    HIP_OK(hipFree(out_batch));
+    HIP_OK(hipFree(padding));
+    HIP_OK(hipFree(flags));
+    std::printf("prepared_bf16_blocks count=%u rows=%u row_window=%u %s\n", count, rows,
+                static_cast<unsigned>(RowWindow), match ? "PASS" : "FAIL");
+    return match ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -406,6 +462,10 @@ int main(int argc, char** argv) {
     std::vector<Lane> ring;
     for (unsigned l = 0; l < 6U; ++l) ring.push_back({100U + 700U * l, 1024U});
     bad += run_cohort(ring, 1024U, rng);
+    bad += block_cohort<false>(1U, 8U, rng);
+    bad += block_cohort<true>(17U, 8U, rng);
+    bad += block_cohort<false>(17U, 33U, rng);
+    bad += block_cohort<true>(17U, 33U, rng);
     bad += shared_linear_cache_bounds();
     bad += shared_tiles(15U, 1U, 0U, 16U, rng);
     bad += shared_tiles(126U, 5U, 0U, 16U, rng);

@@ -1751,8 +1751,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto ordinary_rows = co_forward ? mixed_budget
         : batch_speculate ? joint_rows : adaptive ? native_verify_rows : std::min(backend_.rows_per_round(), decode_cap);
     const auto scored_rows = backend_.max_scored_verify_rows();
-    const bool retain_mixed_scores = scored_rows == 0U || (!co_forward && n < scored_rows);
-    const auto backend_rows = scored_rows != 0U && retain_mixed_scores && n > 1U &&
+    // A native co-forward has a separate compact score budget, below.
+    const bool retain_mixed_scores = co_forward || scored_rows == 0U || n < scored_rows;
+    const auto backend_rows = !co_forward && scored_rows != 0U && retain_mixed_scores && n > 1U &&
         max_draft_for_live(config_, live_lanes) != 0U && std::ranges::any_of(run, [](const Lane* lane) {
             return lane->sampled_drafts;
         }) ? std::min(scored_rows, ordinary_rows) : ordinary_rows;
@@ -1880,7 +1881,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             const Lane& l = *run[k];
             if (rooms[k] == 0U || (l.sampler && !l.sampled_drafts)) continue;
             proposals.push_back({decode_ids[k], rooms[k], l.order + 1U, l.position, l.pending,
-                l.sampler ? CohortOutput::sampled : CohortOutput::greedy});
+                l.sampler ? CohortOutput::sampled : CohortOutput::greedy, l.sampler.get()});
         }
     }
     auto& chain_jobs = round.chain_jobs;

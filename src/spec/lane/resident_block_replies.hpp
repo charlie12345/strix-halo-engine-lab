@@ -4,6 +4,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/spec/resident_runtime.hpp"
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <type_traits>

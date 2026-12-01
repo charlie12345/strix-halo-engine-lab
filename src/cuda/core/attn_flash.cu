@@ -26,6 +26,7 @@
 #include "strix/session/kv_pages.hpp"
 
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -45,7 +46,7 @@ constexpr int QB = 128, KT = 32;
 static_assert(QB == static_cast<int>(kPrefillFlashRowsPerTile) && KT == static_cast<int>(kPrefillFlashKeysPerTile));
 constexpr auto step_position_limit = std::numeric_limits<unsigned>::max() - QB - KT;
 
-bool four_stage_prompt(std::uint32_t pos0, std::uint32_t rows, std::uint32_t window) {
+bool four_stage_prompt(std::uint32_t rows) {
     // One four-stage lever: the prepared-flash SWZ4 opt-in and its eligibility rule (causal prompt, no device position).
     static const bool enabled = envcfg::flag("STRIX_CUDA_PREPARED_FLASH_SWZ4", false, EnvFlagMatch::exact);
     return prepared_flash_swz4_eligible(enabled, rows, false, false);
@@ -1456,7 +1457,7 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
     int smem = 0;
     bool fits = false;
     const bool longest_first = rows > QB && d.heads > 1 && prepared.window == 0 && attn_core::longest_first_prefill();
-    bool four_stages = four_stage_prompt(pos0, rows, prepared.window);
+    bool four_stages = four_stage_prompt(rows);
     auto status = cudaSuccess;
     if (four_stages) {
         status = projected_setup<SwzLayoutShape<128, 4>>(prepared.relative_extent, smem, fits, longest_first);
@@ -1576,6 +1577,19 @@ __global__ void __launch_bounds__(256, 1)
                                        b.pos0, 1U, b.out, 1U, d.heads, 8, b.prepared);
 }
 
+// Each y slice runs the incumbent unsplit bidirectional block body.
+template <bool RowWindow>
+__global__ void __launch_bounds__(256, 1)
+flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
+                             attn::lanes::LaneBlock block, unsigned rows, unsigned tiles) {
+    const auto index = std::size_t{block.first_row} + blockIdx.y;
+    const auto b = lanes_detail::bind_lane(dims, shape, image, block.lane[blockIdx.y], index * rows);
+    flash_body<PadLayoutShape<128>, true, false, true, ContiguousFlashKeys, false, false, false, false, false,
+               false, RowWindow>(
+        b.dims, b.q, {rows, dims.heads, dims.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
+        rows, b.out, tiles, tiles * dims.heads, 8U, b.prepared);
+}
+
 // The lanes with the relative bias loaded one key tile ahead (lanes_bias_ahead picks it per launch; same bits).
 template <class LY>
 __global__ void __launch_bounds__(256, 1)
@@ -1660,6 +1674,31 @@ cudaError_t lanes_detail::launch_prepared_bf16_lanes_flash(const AttentionDims& 
                                                            FlashPipe pipe) {
     return pipe == FlashPipe::swz3 ? launch_flash_prepared_lanes<SwzLayoutShape<128>>(d, shape, images, block, stream)
                                    : launch_flash_prepared_lanes<PadLayoutShape<128>>(d, shape, images, block, stream);
+}
+
+cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
+    const PreparedBf16LaneImages& image, unsigned rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,
+    cudaStream_t stream) {
+    if (!shape.bidirectional || rows == 0U || lanes.empty() || lanes.size() > UINT_MAX / rows ||
+        !image.q || !image.out || image.relative_bias || image.sinks) return cudaErrorInvalidValue;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const auto b = lanes_detail::bind_lane(dims, shape, image, lanes[i], i * rows);
+        if (!can_launch_prepared_bf16_flash(b.dims, b.prepared, b.q, b.k_cache, b.v_cache, b.pos0, rows, b.out,
+                                           FlashPipe::pad2)) return cudaErrorInvalidValue;
+    }
+    using Layout = PadLayoutShape<128>;
+    const auto kernel = shape.row_window ? flash_prepared_blocks_kernel<true> : flash_prepared_blocks_kernel<false>;
+    if (const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            smem_bytes<Layout>()); status != cudaSuccess) return status;
+    const auto tiles = (rows + QB - 1U) / QB;
+    const auto launches = attn::lanes::launch_count(lanes.size());
+    for (unsigned i = 0; i < launches; ++i) {
+        const auto block = attn::lanes::make_block(lanes, i);
+        kernel<<<dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream>>>(
+            dims, shape, image, block, rows, tiles);
+        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
 }
 
 bool can_launch_prepared_bf16_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,

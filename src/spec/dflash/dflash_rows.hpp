@@ -219,6 +219,41 @@ struct LaneInput {
     bool argmax = false;
 };
 
+struct TapSlice {
+    const std::uint16_t* taps;
+    std::uint16_t* keys;
+    std::uint16_t* values;
+    unsigned offset, position;
+};
+
+struct TapBlock {
+    static constexpr unsigned capacity = 16U;
+    TapSlice slices[capacity];
+    unsigned count, rows;
+
+    [[nodiscard]] STRIX_DFLASH_HD const TapSlice& at(unsigned packed_row) const {
+        unsigned first = 0U, last = count;
+        while (last - first > 1U) {
+            const unsigned mid = first + (last - first) / 2U;
+            if (slices[mid].offset <= packed_row) first = mid;
+            else last = mid;
+        }
+        return slices[first];
+    }
+};
+
+struct WidenTapBlock {
+    TapBlock block;
+    unsigned width;
+    float* output;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = static_cast<unsigned>(i / width) + block.slices[0].offset;
+        const auto& slice = block.at(row);
+        const auto col = i % width;
+        output[std::size_t{row} * width + col] = decode_bf16(slice.taps[std::size_t{row - slice.offset} * width + col]);
+    }
+};
+
 struct EmbedBlocks {
     EmbedBlock block;
     const LaneInput* lanes;

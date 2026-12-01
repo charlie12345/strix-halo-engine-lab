@@ -144,6 +144,7 @@ struct CohortProposal {
     std::uint64_t position = 0;
     std::uint32_t pending = 0;
     CohortOutput output = CohortOutput::greedy;
+    const TokenSampler* sampler = nullptr;  // Local request policy, borrowed for the proposal call.
 };
 
 // One sampled lane of a decode round (CohortBackend::sample_round). token is the answer: the id

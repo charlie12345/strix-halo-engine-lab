@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -127,6 +128,39 @@ bool run_case(const char* name, bool sliding, cc::FlashPipe pipe, const std::vec
     return ok;
 }
 
+bool run_block_case(unsigned count, unsigned rows, bool row_window) {
+    constexpr unsigned window = 64U;
+    const unsigned slots = window + rows;
+    constexpr auto query_width = std::size_t{kHeads} * kDim;
+    constexpr auto kv_width = std::size_t{kKvHeads} * kDim;
+    const auto elements = count * rows * query_width;
+    Values values(125U);
+    const Device<float> q(values.make<float>(elements, 2.0F));
+    const Device<float> reference(std::vector<float>(elements, NAN));
+    const Device<float> packed(std::vector<float>(elements, -NAN));
+    const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), slots};
+    const cc::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
+    std::vector<std::unique_ptr<Device<__nv_bfloat16>>> keys, vals;
+    std::vector<lanes_ns::PreparedBf16Lane> lanes;
+    for (unsigned i = 0U; i < count; ++i) {
+        const auto first = (slots - 2U) + i * 7U;
+        keys.emplace_back(std::make_unique<Device<__nv_bfloat16>>(values.make<__nv_bfloat16>(slots * kv_width, 1.0F)));
+        vals.emplace_back(std::make_unique<Device<__nv_bfloat16>>(values.make<__nv_bfloat16>(slots * kv_width, 1.0F)));
+        lanes.push_back({reinterpret_cast<std::uint16_t*>(keys.back()->data()),
+                         reinterpret_cast<std::uint16_t*>(vals.back()->data()), first, slots, 1U});
+        const auto offset = i * rows * query_width;
+        check(cc::attention_prefill_prepared_bf16(dims, policy, q.data() + offset, keys.back()->data(),
+            vals.back()->data(), first, rows, reference.data() + offset, nullptr), "single bidirectional block");
+    }
+    const cc::PreparedBf16LaneImages image{.q = q.data(), .out = packed.data()};
+    check(cc::attention_prefill_prepared_bf16_blocks(dims, policy, image, rows, lanes, nullptr), "batched bidirectional blocks");
+    check(cudaDeviceSynchronize(), "sync bidirectional block");
+    const bool match = same_bytes(reference.download(), packed.download());
+    std::printf("attn-blocks lanes=%u rows=%u row_window=%u %s\n", count, rows, static_cast<unsigned>(row_window),
+                match ? "PASS" : "FAIL");
+    return match;
+}
+
 // Admission refuses a bad lane (past capacity) and shared caches before any store: caches stay untouched.
 bool refuses_before_store() {
     Values values(91);
@@ -239,6 +273,11 @@ int main() {
         run(run_sequence_case(pad ? "sequence-full-17-pad2" : "sequence-full-17-swz3", false, pipe, 1023U, 17U, 22));
         run(run_sequence_case(pad ? "sequence-sliding-8-pad2" : "sequence-sliding-8-swz3", true, pipe, 2500U, 8U, 23));
         run(run_sequence_case(pad ? "sequence-sliding-17-pad2" : "sequence-sliding-17-swz3", true, pipe, 3000U, 17U, 24));
+    }
+    for (const bool row_window : {false, true}) {
+        run(run_block_case(1U, 8U, row_window));
+        run(run_block_case(17U, 8U, row_window));
+        run(run_block_case(17U, 129U, row_window));
     }
     run(refuses_before_store());
     run(sequence_refusals());

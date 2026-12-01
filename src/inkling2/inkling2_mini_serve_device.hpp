@@ -145,6 +145,7 @@ inline MiniServeCohort make_mini_device_cohort(
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
     std::uint64_t admission_free = 0;
+    serve::ResidentDensePolicy dense_policy;
     auto cohort = load_mini_weights(opt.checkpoint, weights, opt.tier, weight_options, scope.view(), extent, "serve", [&](MiniLowBitRows lowbit) {
         const bool calibrated = lowbit.admitted != nullptr;
         const bool automatic_weights = weight_selection.per_request && geometry.chunk_slot_floor != 0U;
@@ -210,6 +211,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 });
             }
             decoder->set_integer_projection(integer, opt.tier);
+            dense_policy = decoder->bind_dense_profile(opt.tier);
             decoder->set_wide_served_rows(wide_rows);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
@@ -459,6 +461,8 @@ inline MiniServeCohort make_mini_device_cohort(
               << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")
               << " co_forward_tokens " << cohort->forward_prompt_rows().co_forward_rows
               << " moe_decode " << mini_decode_form_name(packed_decode)
+              << " wide_dense_gemm " << (dense_policy.cuda_exact ? serve::ResidentDensePolicy::exact_identity : "off")
+              << " wide_dense_candidate " << (dense_policy.candidate ? serve::ResidentDensePolicy::candidate_identity : "off")
               << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
                                     std::min(rows, lanes) >= wide_grouped_moe.min_rows
                   ? lowprec::kGroupedBf16DecodeIdentity : std::string_view("off"))

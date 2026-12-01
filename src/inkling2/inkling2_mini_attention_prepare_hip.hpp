@@ -6,6 +6,7 @@
 #include "inkling2_mini_dense_hip.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "serve/resident_dense_rows.hpp"
 
 #include <iostream>
 #include "core/iu4a4_projections.hpp"
@@ -38,6 +39,7 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     static constexpr bool kFoldRounds = true;
     bool fold = false;
     bool wide_decode = false;
+    serve::ResidentDensePolicy dense_policy{};
     bool fold_rounds() const { return fold; }
     bool store_round(unsigned rows) const { return !wide_decode && rows > core::gemv_rows::max_rows; }
     bool exact_wide(unsigned rows) const { return wide_decode && rows > core::gemv_rows::max_rows; }
@@ -84,26 +86,15 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
-        const bool verify = exact_wide(rows);
-        if (use_wide_tight_group(rows) || verify) {
-            const auto purpose = verify ? core::fma_rows::Bf16RowsPurpose::verify : core::fma_rows::Bf16RowsPurpose::automatic;
-            return core::fma_rows::bf16_rows_input_aligned(input) &&
-                core::for_each_bf16_projection_group<core::dense_linear::kTightGroupMax>(views, true, [&](auto group) {
-                    return core::fma_rows::bf16_rows_path(width, rows, group, kVocabulary, purpose) !=
-                        core::fma_rows::Bf16RowsPath::refused &&
-                        (!verify || core::image_routes_order_free(input, width, rows, group, true));
-                });
-        }
-        return mini_hip_dense_rows_admitted(input, width, rows, views);
+        return dense_rows(rows).admits(input, width, rows, views);
     }
 
     Status linear(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views) const {
-        const auto launch = [&](std::span<const MiniAttentionLinear> group) {
-            return enqueue_mini_hip_dense_rows(input, width, rows, group, stream, exact_wide(rows));
-        };
-        if (use_wide_tight_group(rows))
-            return core::for_each_bf16_projection_group<core::dense_linear::kTightGroupMax>(views, success, launch);
-        return core::for_each_bf16_projection_group<core::fma_rows::kGroupMax>(views, success, launch);
+        return dense_rows(rows).enqueue(input, width, rows, views, stream);
+    }
+
+    [[nodiscard]] serve::ResidentHipDenseRows dense_rows(unsigned rows) const {
+        return {dense_policy, kVocabulary, exact_wide(rows), use_wide_tight_group(rows)};
     }
 
     // Default on: EXACT plain decode ids equal in 3/3 ABAB pairs and +0.7 % (32.27 -> 32.50 tok/s, 1,093 -> 1,037

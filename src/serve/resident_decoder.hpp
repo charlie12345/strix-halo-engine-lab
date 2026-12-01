@@ -5,6 +5,7 @@
 #endif
 #include "strix/serve/prefill_group_rows.hpp"
 #include "strix/serve/paged_prefix.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
@@ -1876,6 +1877,15 @@ public:
 
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
+    // Bind once at load so the CUDA workspace and its tables are ready before graph capture.
+    ResidentDensePolicy bind_dense_profile(profile::Name tier) {
+        if (std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}) <= ResidentDensePolicy::short_rows)
+            return {};
+        const auto policy = ResidentDensePolicy::from_env(Model::integer_tier(tier), Backend::kBackendHip);
+        backend_.bind_dense_policy(policy);
+        return policy;
+    }
+
     void set_integer_projection(IntegerSelection selection, profile::Name tier) {
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, Model::integer_tier(tier));

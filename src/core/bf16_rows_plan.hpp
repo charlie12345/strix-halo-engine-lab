@@ -124,15 +124,28 @@ inline bool wide_bf16_verify_candidate(profile::all_on::Tier tier) {
 
 enum class WideBf16Verify { automatic, tight, refused };
 
+[[nodiscard]] inline bool bf16_wide_gemm_admitted(
+    const float* input, unsigned width, unsigned rows, std::span<const Bf16RowProjection> projections,
+    unsigned max_outputs) {
+    return !projections.empty() && bf16_rows_input_aligned(input) &&
+        for_each_bf16_projection_group<kGroupMax>(projections, true, [&](auto group) {
+            return bf16_rows_path(width, rows, group, max_outputs) == Bf16RowsPath::wmma;
+        }) && image_routes_order_free(input, width, rows, projections, true);
+}
+
 [[nodiscard]] inline WideBf16Verify plan_wide_bf16_verify(
     const float* input, unsigned width, unsigned rows, std::span<const Bf16RowProjection> projections,
-    unsigned max_outputs, bool packed, bool wide_decode, bool force_verify) noexcept {
+    unsigned max_outputs, bool packed, bool wide_decode, bool force_verify, bool prefer_gemm = false) noexcept {
     using enum WideBf16Verify;
     if (!packed || rows <= gemv_rows::max_rows ||
         (!wide_decode && (!force_verify || rows > rows::kWideVerifyRows))) return automatic;
     if (bf16_rows_input_aligned(input) &&
         bf16_rows_path(width, rows, projections, max_outputs, Bf16RowsPurpose::verify) == Bf16RowsPath::tight_rows &&
-        image_routes_order_free(input, width, rows, projections, true)) return tight;
+        image_routes_order_free(input, width, rows, projections, true)) {
+        if (prefer_gemm && bf16_rows_path(width, rows, projections, max_outputs) == Bf16RowsPath::wmma)
+            return automatic;
+        return tight;
+    }
     return wide_decode ? refused : automatic;
 }
 

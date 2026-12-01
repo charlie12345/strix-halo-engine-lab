@@ -17,6 +17,7 @@
 #include "inkling2_mini_residual_device.hpp"
 #if !defined(__HIPCC__)
 #include "inkling2_mini_controller_operands_cuda.hpp"
+#include "serve/resident_dense_rows.hpp"
 #endif
 #include "inkling2_mini_weight_options.hpp"
 #include "moe_core/microscaled_grouped_decode.hpp"
@@ -304,9 +305,9 @@ public:
     // The attention linears' backend (what attention() prepares with): the operand class the staged attention weights'
     // certificate declares, on this backend's stream and dense context. `planes_report` observes each dispatch.
     [[nodiscard]] detail::MiniPreparedCudaBackend attention_operand_backend(int* planes_report = nullptr) const {
-        return detail::mini_attention_backend(stream_, dense_context(), weights_.attention_certificate(),
-                                              planes_report, nullptr, wide_short_rows(),
-                                              wide_short_rows() ? step_projection_profile() : nullptr);
+        const auto route = cuda_dense_rows();
+        return detail::mini_attention_backend(stream_, big_context_.get(), weights_.attention_certificate(),
+                                              planes_report, nullptr, route, cuda_rows_profile(route));
     }
 #endif
 #if !defined(__HIPCC__)
@@ -687,6 +688,15 @@ public:
 
     void set_wide_served_rows(bool enabled) noexcept { wide_served_rows_ = enabled; }
 
+    void bind_dense_policy(serve::ResidentDensePolicy policy) {
+#if !defined(__HIPCC__)
+        constexpr unsigned widths[] = {kHiddenWidth, 2U * kHiddenWidth, kQueryWidth, kMiniController.rank};
+        mini_gpu::check_device_allocation(cuda_core::prepare_resident_bf16_dense_rows(policy, big_context_.get(), widths),
+                                          "Inkling 2 Mini: prepare CUDA dense tables");
+#endif
+        dense_policy_ = policy;
+    }
+
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections) {
         dense(input, width, rows, projections, stream_);
     }
@@ -696,16 +706,17 @@ public:
 #if defined(__HIPCC__)
         const bool wide_decode = wide_served_rows_ && chunk_kind_ != MiniAppendKind::prefill;
         const auto plan = core::fma_rows::plan_wide_bf16_verify(
-            input, width, rows, projections, kVocabulary, route_.packed_moe, wide_decode, force_wide_verify_);
+            input, width, rows, projections, kVocabulary, route_.packed_moe, wide_decode, force_wide_verify_,
+            dense_policy_.prefers_candidate(rows));
         using enum core::fma_rows::WideBf16Verify;
         if (plan == refused)
             throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
         check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight));
 #else
+        const auto route = cuda_dense_rows();
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream,
-                                          cuda_core::DenseArith::mma3, dense_context(),
-                                          core::Bf16Operand::fp32, nullptr, wide_short_rows(),
-                                          wide_short_rows() ? step_projection_profile() : nullptr));
+                                          cuda_core::DenseArith::mma3, big_context_.get(),
+                                          core::Bf16Operand::fp32, nullptr, route, cuda_rows_profile(route)));
 #endif
     }
 
@@ -714,7 +725,7 @@ public:
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections,
                core::Bf16Operand operand) {
         check(enqueue_controller_dense(weights_.controller_certificate(), input, width, rows, projections, stream_,
-                                       dense_context(), operand, wide_short_rows()).status);
+                                       big_context_.get(), operand, cuda_dense_rows()).status);
     }
 #endif
 
@@ -1024,7 +1035,7 @@ private:
         };
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
             {{{{stream_}, prepared_round_fold_, wide_served_rows_ && route_.packed_moe &&
-                                            chunk_kind_ != MiniAppendKind::prefill}, operand_image},
+                                            chunk_kind_ != MiniAppendKind::prefill, dense_policy_}, operand_image},
                  chunk_a4w4_ ? &a4w4_ : nullptr},
             gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
             tensor_layer, tensor_workspace};
@@ -1563,8 +1574,9 @@ private:
         const std::array projection{Projection{router.data(), kExperts, logits.data()}};
         dense(input.data(), kHiddenWidth, rows, projection);
 #else
-        check(enqueue_mini_cuda_router_logits({router.data(), cuda_core::WeightFormat::bf16,
-                                                    kExperts, kHiddenWidth}, rows, input, logits, stream_));
+        check(serve::enqueue_resident_cuda_router(dense_policy_, chunk_kind_,
+            {router.data(), cuda_core::WeightFormat::bf16, kExperts, kHiddenWidth},
+            rows, input, logits, stream_, big_context_.get(), enqueue_mini_cuda_router_logits));
 #endif
 #if defined(__HIPCC__)
         const bool iu4 = chunk_iu4_ && iu4_images_[layer].gate_up.codes != nullptr;
@@ -2075,12 +2087,12 @@ private:
     }
 
 #if !defined(__HIPCC__)
-    // A packed decode pass keeps the short-row reduction even when the prefill workspace has a tall context.
-    [[nodiscard]] bool wide_short_rows() const noexcept {
-        return route_.packed_moe && chunk_rows_ > cuda_core::kMaxShortRows;
+    [[nodiscard]] serve::ResidentDenseRows cuda_dense_rows() const noexcept {
+        static_assert(serve::ResidentDensePolicy::short_rows == cuda_core::kMaxShortRows);
+        return dense_policy_.packed_route(chunk_kind_, route_.packed_moe, chunk_rows_);
     }
-    [[nodiscard]] cuda_core::BigCtx* dense_context() const noexcept {
-        return wide_short_rows() ? nullptr : big_context_.get();
+    [[nodiscard]] const device::Profile* cuda_rows_profile(serve::ResidentDenseRows route) const noexcept {
+        return route == serve::ResidentDenseRows::automatic ? nullptr : step_projection_profile();
     }
 #endif
     static constexpr std::size_t route_elements(unsigned rows, unsigned tiles) {
@@ -2105,6 +2117,7 @@ private:
     unsigned max_rows_;
     bool packed_decode_;
     bool wide_served_rows_ = false;
+    serve::ResidentDensePolicy dense_policy_{};
     bool cohort_rows_;  // packed cohort decode passes of up to max_rows_ lanes (mini_packed_cohort_rows)
     bool grouped_prefill_ = false;  // keep_prefill_grouped (served held-back route, CUDA)
 #if !defined(__HIPCC__)

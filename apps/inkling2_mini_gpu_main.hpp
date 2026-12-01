@@ -72,6 +72,7 @@ public:
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
+        decoder_.bind_dense_profile(tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
                                                    dense_a4w4, fp8_attention);
@@ -390,6 +391,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
             mini_expert_nvfp4_policy(options.tier).value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
             mini_expert_affine4_dir(options.tier, checkpoint));
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
+        decoder->bind_dense_profile(options.tier.profile);
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
         return decoder;

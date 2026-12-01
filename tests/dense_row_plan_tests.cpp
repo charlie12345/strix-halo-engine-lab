@@ -4,6 +4,7 @@
 #include "core/round_store.hpp"
 #include "core/weight_certificate.hpp"
 #include "cuda/core/dense/row_plan.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -782,11 +783,50 @@ static bool check_image_route_order() {
     return !strix::core::image_routes_order_free(input, K, rows, wrapped);
 }
 
+static bool check_resident_dense_rows() {
+    using strix::profile::all_on::Tier;
+    using strix::serve::ResidentAppendKind;
+    using strix::serve::ResidentDensePolicy;
+    using strix::serve::ResidentDenseRows;
+    constexpr auto exact = ResidentDensePolicy::resolve(Tier::exact, false, true, true);
+    constexpr auto off = ResidentDensePolicy::resolve(Tier::fast, false, false, false);
+    constexpr auto fast_cuda = ResidentDensePolicy::resolve(Tier::fast, false, true, true);
+    constexpr auto exact_hip = ResidentDensePolicy::resolve(Tier::exact, true, true, true);
+    constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::turbo, true, true, true);
+    static_assert(exact.packed_route(ResidentAppendKind::decode, true, 32U) == ResidentDenseRows::automatic);
+    static_assert(exact.packed_route(ResidentAppendKind::decode, false, 64U) == ResidentDenseRows::automatic);
+    static_assert(exact.packed_route(ResidentAppendKind::decode, true, 33U) == ResidentDenseRows::tensor);
+    static_assert(exact.packed_route(ResidentAppendKind::verify, true, 1024U) == ResidentDenseRows::tensor);
+    static_assert(exact.packed_route(ResidentAppendKind::prefill, true, 64U) == ResidentDenseRows::packed);
+    static_assert(off.packed_route(ResidentAppendKind::verify, true, 64U) == ResidentDenseRows::packed);
+    static_assert(!exact.prefers_candidate(64U) && !off.prefers_candidate(64U) && fast_cuda.prefers_candidate(64U));
+    static_assert(!exact_hip.prefers_candidate(64U) && !fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
+    static_assert(!fast_hip.cuda_exact);
+
+    alignas(16) std::array<float, 33U * 64U> input{};
+    alignas(16) std::array<float, 33U * 32U> output{};
+    alignas(16) std::array<std::uint16_t, 64U * 32U + 8U> weights{};
+    using strix::core::Bf16RowProjection;
+    using strix::core::fma_rows::plan_wide_bf16_verify;
+    using strix::core::fma_rows::WideBf16Verify;
+    const auto plan = [&](const auto& group, bool candidate) {
+        return plan_wide_bf16_verify(input.data(), 64U, 33U, group, 32U, true, true, false, candidate);
+    };
+    const std::array valid{Bf16RowProjection{weights.data(), 32U, output.data()}};
+    const std::array scalar{Bf16RowProjection{weights.data() + 1U, 32U, output.data()}};
+    const std::array alias{Bf16RowProjection{weights.data(), 32U, input.data()}};
+    return plan(valid, false) == WideBf16Verify::tight &&
+        plan(valid, true) == WideBf16Verify::automatic &&
+        plan(scalar, true) == WideBf16Verify::tight &&
+        plan(alias, true) == WideBf16Verify::refused;
+}
+
 int main() {
     if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() || !check_hip_few_rows_schedule() ||
         !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() ||
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||
-        !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split()) {
+        !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split() ||
+        !check_resident_dense_rows()) {
         std::cerr << "Dense row or projection chunk policy failed\n";
         return 1;
     }

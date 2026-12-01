@@ -139,6 +139,10 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
     std::unique_ptr<cc::BigCtx, decltype(&cc::dense_big_ctx_destroy)> ctx(
         cc::dense_big_ctx_create(), cc::dense_big_ctx_destroy);
     if (!ctx) return false;
+    if (wide_short) {
+        require(cc::dense_big_reserve(rows, width, 0U, 3, ctx.get()));
+        require(cc::dense_big_prepare_bf16(std::span(&width, 1U), *ctx));
+    }
 
     for (const auto& [role, round_bf16] : projections) {
         const unsigned out = mini::mini_attention_projection_spec(role).output_width;
@@ -169,9 +173,10 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
                 }));
         }
         const std::array project{mini::MiniCudaDenseProjection{weight.data, out, actual.data, round_bf16}};
+        using strix::serve::ResidentDenseRows;
+        const auto route = wide_short ? ResidentDenseRows::packed : ResidentDenseRows::automatic;
         require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, nullptr, cc::DenseArith::mma3,
-                                                   wide_short ? nullptr : ctx.get(), strix::core::Bf16Operand::fp32,
-                                                   nullptr, wide_short));
+                                                   ctx.get(), strix::core::Bf16Operand::fp32, nullptr, route));
         require(cudaDeviceSynchronize());
         if (std::memcmp(expected.data, actual.data, output_elements * sizeof(float)) ||
             !std::all_of(actual.data + output_elements, actual.data + output_elements + 4U,
@@ -179,6 +184,20 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
             std::cerr << "CUDA Mini projection bits differ for role " << static_cast<unsigned>(role)
                       << ", rows " << rows << ", BF16 round " << round_bf16 << '\n';
             return false;
+        }
+        if (wide_short) {
+            std::fill_n(actual.data, output_elements, -1234.5F);
+            int planes = -1;
+            require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, nullptr, cc::DenseArith::mma3,
+                                                       ctx.get(), strix::core::Bf16Operand::fp32, &planes,
+                                                       ResidentDenseRows::tensor));
+            require(cudaDeviceSynchronize());
+            if (planes != (cc::dense_big_supported(matrix) ? 3 : 0) ||
+                std::memcmp(expected.data, actual.data, output_elements * sizeof(float))) {
+                std::cerr << "CUDA resident GEMM route or identity failed for role " << static_cast<unsigned>(role)
+                          << ", rows " << rows << '\n';
+                return false;
+            }
         }
     }
     return true;

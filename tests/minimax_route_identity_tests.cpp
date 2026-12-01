@@ -83,6 +83,10 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "include/strix/serve/fixed_kv_cohort.hpp",
+    "include/strix/serve/pair_lane_spec.hpp",
+    "include/strix/serve/replicated_cohort.hpp",
+    "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",
     "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
     "include/strix/spec/draft/drafter_discovery.hpp",

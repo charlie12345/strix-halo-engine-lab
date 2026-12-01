@@ -1846,6 +1846,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     RowLimits row_limits;
     row_limits.rows_per_forward = uniform ? batch_rows : backend_rows - rider_rows;
+    if (config_.verify_first_device_draft && row_limits.rows_per_forward / 2U >= n) {
+        for (std::size_t k = 0; k < n; ++k)
+            if (round.decode[k].device_rows != 0U && demands[k].max_rows > 1U) demands[k].min_rows = 2U;
+    }
     row_limits.uniform_windows = uniform;
     row_limits.drain = waiting_.empty() && external_queued == 0U;
     const double proposal_ms = price_mixed ? now_ms() - proposal_begin_ms : 0.0;

@@ -62,6 +62,7 @@ public:
 
     [[nodiscard]] std::uint32_t lanes() const override;
     [[nodiscard]] std::uint32_t rows_per_forward() const override;
+    [[nodiscard]] std::uint32_t rows_per_round() const override { return local_.rows_per_round(); }
     [[nodiscard]] std::uint32_t max_positions() const override;
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override;
     // A call: rank 1 runs prefill_scoped with the same prompt length (a route chosen by it is the same on both ranks).
@@ -72,6 +73,8 @@ public:
     [[nodiscard]] PromptPieceRule prompt_piece_rule() const override;
     [[nodiscard]] std::uint64_t prompt_call_chunk(std::uint64_t rows) const override;
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override;
+    [[nodiscard]] std::uint32_t max_round_verify_rows() const override { return local_.max_round_verify_rows(); }
+    [[nodiscard]] CohortVerifyWork verify_work() const override { return local_.verify_work(); }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override;
     [[nodiscard]] bool supports_final_logits() const override;

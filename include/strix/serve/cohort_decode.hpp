@@ -627,6 +627,9 @@ struct CohortConfig {
     // Use the backend's shared verify pass and price equal-width windows.
     // STRIX_SERVE_UNIFORM_VERIFY_WINDOWS=0/1 overrides the engine value for backends with batched verify.
     bool uniform_verify_windows = false;
+    // Explicit speculative arm of a split-round A/B. Verify the first device
+    // proposal per eligible lane when the budget holds a depth-one round.
+    bool verify_first_device_draft = false;
     // Drafts on sampled lanes (default on; false = the off switch): a sampled request whose sampler uses COUPLED
     // acceptance (TokenSamplerOptions::acceptance) takes the backend's device drafts when the backend has a drafter
     // and can decide every row of its window (CohortBackend::reads_window_rows). Row r is decided as without a draft

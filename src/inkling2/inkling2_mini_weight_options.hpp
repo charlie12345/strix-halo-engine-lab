@@ -885,7 +885,8 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
 // qualification and fingerprint carry no server-only setting (mini_served_route_cli_line prints the request).
 inline void mini_cli_decline_served_route(profile::Resolution& tier) {
     for (auto& entry : tier.entries) {
-        if (entry.lever == nullptr || entry.lever->name != kMiniServedCliRoute) continue;
+        if (!entry.lever || (entry.lever->name != kMiniServedCliRoute && entry.lever->name != kMiniWideGroupedMoe))
+            continue;
         if (entry.value == entry.lever->builtin && entry.requested.empty()) continue;
         if (entry.requested.empty()) entry.requested = entry.value;
         entry.value = std::string(entry.lever->builtin);

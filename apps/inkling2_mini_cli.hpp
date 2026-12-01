@@ -6,6 +6,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/exec/route_capabilities.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
+#include "strix/session/gate_order_null.hpp"
 #include "strix/session/head_gate_cli.hpp"
 
 #include <algorithm>
@@ -368,14 +369,7 @@ inline void write_gate_receipt(std::ostream& output, const weight::WeightLoadPla
 // never reached the reversed relative-bias order is not a null: fail closed
 // instead of writing a receipt the gate would have to reject.
 inline std::string gate_null_receipt(std::string routes, std::uint64_t applications, std::string_view window) {
-    if (applications == 0U)
-        throw std::runtime_error("--gate-order-null was not applied in gate window " + std::string(window));
-    if (routes.empty() || routes.back() != '}')
-        throw std::runtime_error("gate route receipt is not a JSON object");
-    routes.pop_back();
-    routes += ",\"null\":{\"order\":\"relative-bias-reverse-fma@1\",\"applications\":" +
-              std::to_string(applications) + "}}";
-    return routes;
+    return session::gate_order_null_receipt(std::move(routes), "relative-bias-reverse-fma@1", applications, window);
 }
 
 }  // namespace strix::inkling2::cli

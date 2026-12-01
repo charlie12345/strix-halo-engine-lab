@@ -618,6 +618,7 @@ public:
         window_graphs_.reset();
 #if !defined(__HIPCC__)
         mixed_graphs_.reset();
+        if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
 #endif
     }
 
@@ -626,6 +627,7 @@ public:
         window_graphs_.invalidate();
 #if !defined(__HIPCC__)
         mixed_graphs_.invalidate();
+        if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
 #endif
     }
 
@@ -662,10 +664,10 @@ public:
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
-    template <class MakeLanes, class Work>
-    bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
-                          const exec::CohortProgramKey& key) {
-        return cohort_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
+    template <class Graphs, class Submission, class MakeLanes, class Work>
+    bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
+                                Work& work, const exec::CohortProgramKey& key) {
+        return graphs.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
             [&] {
                 struct Leave {
                     std::optional<MiniCohortLanes>& active;
@@ -677,7 +679,20 @@ public:
             }, key);
     }
 
+    template <class MakeLanes, class Work>
+    bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
+                          const exec::CohortProgramKey& key) {
+        return try_bound_cohort_graph(cohort_graphs_, enabled, block, make_lanes, work, key);
+    }
+
 #if !defined(__HIPCC__)
+    [[nodiscard]] auto& decode_cohort_graphs() noexcept { return cohort_graphs_; }
+
+    [[nodiscard]] auto& wide_cohort_graphs(unsigned capacity) {
+        if (!wide_cohort_graphs_) wide_cohort_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+        return *wide_cohort_graphs_;
+    }
+
     // Mixed cohort programs (several rows of one slot: the staged windows of a mixed verify step, exec::
     // make_cohort_window_step): one captured graph per program width over their own device step block, so the decode
     // cohort programs of the same width stay installed. Lane mode as above; the lane kernels read the windows from
@@ -839,6 +854,11 @@ public:
     }
 
     // Decode expert form this backend was built with (packed one-row form or the grouped tile kernel).
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) {
+        wide_grouped_decode_ = caps;
+        invalidate_width_graphs();
+    }
+
     [[nodiscard]] bool packed_decode() const noexcept { return packed_decode_; }
     [[nodiscard]] bool step_graphs() const noexcept { return step_graphs_; }
 
@@ -1680,7 +1700,9 @@ private:
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
         const auto matrices = matrices_.span().subspan(std::size_t{layer} * kExperts, kExperts);
-        if (route_.packed_moe) {
+        const bool grouped_decode = chunk_kind_ == MiniAppendKind::decode &&
+            wide_grouped_decode_.admits(rows, weights_.expert_format(layer));
+        if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             // These grouped-plan arrays are idle on the packed path and disjoint from the full router output.
             enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
@@ -2167,6 +2189,7 @@ private:
     exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
 #else
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
+    std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
 #endif
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
@@ -2243,6 +2266,7 @@ private:
     MiniResidentRoute route_{};
     MiniAppendKind chunk_kind_ = MiniAppendKind::prefill;
     bool route_prune_ = false;
+    lowprec::GroupedDecodeCapability wide_grouped_decode_{};
     bool gate_order_null_{};
     bool prepared_round_fold_{};
     std::uint64_t null_applications_{};

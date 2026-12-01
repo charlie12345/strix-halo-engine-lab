@@ -47,6 +47,7 @@ struct MiniServeOptions {
     // Admitted explicit decode form, resolved before native loading.
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
+    bool wide_grouped_moe = false;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;
     std::optional<double> prompt_share;

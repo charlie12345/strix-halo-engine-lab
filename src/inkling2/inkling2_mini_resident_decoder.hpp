@@ -925,7 +925,7 @@ public:
         // row decoded inside it leaves slot 0's tap plane short of its frontier (slot0_taps_complete() false until
         // the slot's next sequence), so the cohort keeps its programs and slot 0 drafts without the model afterwards.
         if (!(slots.size() == 1U && slots.front() == 0U)) {
-            const auto width = cohort_policy_.width(static_cast<std::uint32_t>(slots.size()), decode_rows_);
+            const auto width = cohort_policy_.decode_width(static_cast<std::uint32_t>(slots.size()), decode_rows_);
             if (width != 0U) {
                 taps_skip_group(slots);
                 decode_cohort(slots, ids, top, width, reads_scores);
@@ -1088,7 +1088,7 @@ public:
     [[nodiscard]] const auto& cohort_graphs() const noexcept { return backend_.cohort_graphs(); }
     // A cohort program of this width (padded or exact rows) has completed at least one replay (the stderr receipt's bit).
     [[nodiscard]] bool cohort_replay_completed(unsigned width) const noexcept {
-        return width != 0U && width <= exec::kStepMaxRows &&
+        return width != 0U && width <= exec::kCohortTableMaxRows &&
                (reported_cohort_replays_.test(width - 1U) || reported_padded_cohort_replays_.test(width - 1U));
     }
     // Completed cohort program replays so far, padded (fewer lanes than the program width) or full-width: a caller reads
@@ -1107,7 +1107,7 @@ public:
         if (draft_taps_.span().empty()) return true;
 #if !defined(__HIPCC__)
         for (unsigned lanes = 2; lanes <= decode_rows_; ++lanes)
-            if (cohort_policy_.width(lanes, decode_rows_) == 0U) return false;
+            if (cohort_policy_.decode_width(lanes, decode_rows_) == 0U) return false;
         return true;
 #else
         // Packed serving keeps all lane scores even when slot 0 captures drafter taps.
@@ -1281,6 +1281,7 @@ public:
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off); set once after
     // construction. No bool form: a bool would drop the class and run nearest@1 for mse / mse-gate-up.
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) { backend_.set_moe_w4a4(activations); }
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
     void set_integer_projection(MiniIntegerSelection selection, profile::Name tier) {
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, mini_integer_tier(tier));
@@ -1398,10 +1399,13 @@ private:
         mini_gpu::synchronize(stream_.get());
     }
 
-    [[nodiscard]] MiniCohortLanes cohort_lanes(unsigned slot, std::uint32_t width) {
+    [[nodiscard]] MiniCohortLanes cohort_lanes(unsigned slot, std::uint32_t width,
+                                              const exec::CohortTableRow* table = nullptr) {
         auto& owner = *slots_.at(slot);
         const auto planes = owner.planes();
-        return {exec::step_lane_view(backend_.cohort_block(), slot_directory_.data(), slot_capacity_, width),
+        const auto view = table ? exec::cohort_table_lane_view(table, slot_directory_.data(), slot_capacity_, width)
+                                : exec::step_lane_view(backend_.cohort_block(), slot_directory_.data(), slot_capacity_, width);
+        return {view,
                 {reinterpret_cast<std::uintptr_t>(planes.keys.data()), reinterpret_cast<std::uintptr_t>(planes.values.data()),
                  reinterpret_cast<std::uintptr_t>(owner.history().data())}};
     }
@@ -1509,13 +1513,18 @@ private:
     }
 
 #if !defined(__HIPCC__)
-    // Embedding of a cohort program: the ids come from the device step block (padded rows read id 0).
-    void embed_lanes(MiniMutableRows output, unsigned rows, MiniAppendKind kind, const exec::StepBlock* block = nullptr) {
+    // The device descriptor supplies each embedding ID. Padding reads ID 0.
+    void embed_lanes(MiniMutableRows output, unsigned rows, MiniAppendKind kind,
+                     const exec::StepBlock* block = nullptr, const exec::CohortTableRow* row_table = nullptr) {
         const auto table = weights_.bf16("embed.weight");
         const auto gain = weights_.bf16("embed_norm.weight");
         backend_.start_chunk(rows, kind);
-        backend_.check(cuda::core::step_inputs::enqueue(block ? block : backend_.cohort_block(),
-            cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data()}}, stream_.get()));
+        if (row_table) {
+            backend_.check(cuda::core::step_inputs::enqueue_cohort_tokens(row_table, rows, lane_ids_.data(), stream_.get()));
+        } else {
+            backend_.check(cuda::core::step_inputs::enqueue(block ? block : backend_.cohort_block(),
+                cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data()}}, stream_.get()));
+        }
         backend_.check(enqueue_mini_cuda_embeddings(table.data(), gain.data(), lane_ids_.data(), output.data(), rows,
                                                     stream_.get()));
     }
@@ -1540,16 +1549,14 @@ private:
         // (0.92 GB) once per lane. The score rows stay deferred (pending_scores_) and are projected from hidden_ only on a
         // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head.
         const bool lanes_screened = mini_cohort_lanes_screened(
-            reads_scores, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
+            reads_scores, screen_.has_value(), head_.reason, rows,
+            screen_ ? exec::kCohortTableMaxRows : 0U,
             backend_.cuda_sp4_decode_bound() || (weights_.compact_head_bound() && backend_.lowbit_chunk()));
         cohort_lanes_.clear();
         for (unsigned row = 0; row < rows; ++row)
             cohort_lanes_.push_back({slots[row], groups_[row].state->committed(), ids[row]});
-        const auto block = exec::make_cohort_step(cohort_lanes_, width, static_cast<std::uint32_t>(slots_.size()),
-                                                  cohort_context_);
         const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, kOutputVocabulary, kLogitPitch));
         MiniResidentForward forward(backend_, workspace());
-        const auto& graphs = backend_.cohort_graphs();
         const bool capture_output = cohort_policy_.capture_output && rows == width;
         const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
                                                              : exec::CohortEpilogue::scores;
@@ -1559,9 +1566,13 @@ private:
         const auto output = [&] {
             if (lanes_screened) {
                 greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
-                    return screen_->enqueue(hidden_.data(),
-                        ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), rows,
-                        kHiddenWidth);
+                    for (unsigned first = 0; first < rows; first += screen_->max_lanes()) {
+                        const auto status = screen_->enqueue(hidden_.data() + std::size_t{first} * kHiddenWidth,
+                            ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens + first}, stream_.get(),
+                            std::min(rows - first, screen_->max_lanes()), kHiddenWidth);
+                        if (status != cudaSuccess) return status;
+                    }
+                    return cudaSuccess;
                 }, stream_.get());
                 return;
             }
@@ -1570,45 +1581,70 @@ private:
                              logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
         };
-        const auto captures_before = graphs.instantiations();
-        const bool had_failed = graphs.policy().failed(width);
-        bool launched = false;
-        MiniResidentSessionState::append_batch(groups_, [&] { backend_.finish(); }, [&] {
-            const auto program_rows = std::size_t{width} * kHiddenWidth;
-            const auto program = [&] {
-                padded_groups_.assign(groups_.begin(), groups_.end());
-                padded_groups_.resize(width, groups_.front());
-                forward.run_batch(padded_groups_, width, embeddings_.span().first(program_rows),
-                                  hidden_.span().first(program_rows), [&] {
-                    embed_lanes(embeddings_.span().first(program_rows), width, kind_of(width));
-                });
-                if (capture_output) output();
+        bool launched = false, replayed = false;
+        std::size_t graph_nodes = 0U, descriptor_bytes = 0U;
+        const auto submit = [&](auto& graphs, const auto& input) {
+            using Input = std::remove_cvref_t<decltype(input)>;
+            const auto table = [&]() -> const exec::CohortTableRow* {
+                if constexpr (std::is_same_v<Input, exec::CohortTableSubmission>) return graphs.block();
+                return nullptr;
             };
-            launched = backend_.try_cohort_graph(cohort_policy_.enabled, block, [&] {
-                return cohort_lanes(slots.front(), width);
-            }, program, key);
-            if (!launched) {
-                if (!had_failed && graphs.policy().failed(width))
-                    std::fprintf(stderr, "Inkling CUDA cohort width=%u capture=declined fallback=eager\n", width);
-                const auto eager_rows = std::size_t{rows} * kHiddenWidth;
-                forward.run_batch(groups_, rows, embeddings_.span().first(eager_rows), hidden_.span().first(eager_rows),
-                                  [&] { embed(ids, embeddings_.span().first(eager_rows), rows, kind_of(rows)); });
+            const auto captures = graphs.instantiations();
+            const bool had_failed = graphs.policy().failed(width);
+            MiniResidentSessionState::append_batch(groups_, [&] { backend_.finish(); }, [&] {
+                const auto program_rows = std::size_t{width} * kHiddenWidth;
+                const auto program = [&] {
+                    padded_groups_.assign(groups_.begin(), groups_.end());
+                    padded_groups_.resize(width, groups_.front());
+                    forward.run_batch(padded_groups_, width, embeddings_.span().first(program_rows),
+                                      hidden_.span().first(program_rows), [&] {
+                        embed_lanes(embeddings_.span().first(program_rows), width, kind_of(width), nullptr, table());
+                    });
+                    if (capture_output) output();
+                };
+                launched = backend_.try_bound_cohort_graph(graphs, cohort_policy_.enabled, input, [&] {
+                    return cohort_lanes(slots.front(), width, table());
+                }, program, key);
+                if (!launched) {
+                    if (!had_failed && graphs.policy().failed(width))
+                        std::fprintf(stderr, "Inkling CUDA cohort width=%u capture=declined fallback=eager\n", width);
+                    const auto eager_rows = std::size_t{rows} * kHiddenWidth;
+                    forward.run_batch(groups_, rows, embeddings_.span().first(eager_rows), hidden_.span().first(eager_rows),
+                                      [&] { embed(ids, embeddings_.span().first(eager_rows), rows, kind_of(rows)); });
+                }
+                if (!launched || !capture_output) output();
+                else greedy_.replayed(rows);
+            }, [&] {
+                for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
+            });
+            if (launched) {
+                replayed = graphs.instantiations() == captures;
+                graph_nodes = graphs.nodes(width);
+                if constexpr (std::is_same_v<Input, exec::CohortTableSubmission>)
+                    descriptor_bytes = input.rows.size_bytes();
+                else
+                    descriptor_bytes = sizeof(input);
             }
-            if (!launched || !capture_output) output();
-            else greedy_.replayed(rows);
-        }, [&] {
-            for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
-        });
+        };
+        const auto slots_used = static_cast<std::uint32_t>(slots_.size());
+        if (width > exec::kStepMaxRows) {
+            cohort_table_.resize(width);
+            const auto table = exec::fill_cohort_decode_table(cohort_table_, cohort_lanes_, slots_used,
+                                                              cohort_context_);
+            submit(backend_.wide_cohort_graphs(decode_rows_), table);
+        } else {
+            const auto block = exec::make_cohort_step(cohort_lanes_, width, slots_used, cohort_context_);
+            submit(backend_.decode_cohort_graphs(), block);
+        }
         if (lanes_screened) {
             pending_scores_ = {hidden_.data(), rows, logits.data()};
             if (lanes_picks_++ == 0U)
                 std::fprintf(stderr, "Inkling CUDA cohort head screened lanes=%u max_lanes=%u\n", rows,
                              screen_->max_lanes());
         }
-        const bool replayed = launched && graphs.instantiations() == captures_before;
         const auto pass_rows = launched ? width : rows;
         decode_slot_work_ = {pass_rows, 1U, launched && !replayed ? 1U : 0U, replayed ? 1U : 0U,
-                             launched ? 0U : 1U, launched ? sizeof(exec::StepBlock) : 0U,
+                             launched ? 0U : 1U, descriptor_bytes,
                              std::size_t{rows} * sizeof(std::uint32_t), 0U, pass_rows};
         if (replayed) {
             ++(rows < width ? padded_cohort_replays_ : full_cohort_replays_);
@@ -1616,7 +1652,7 @@ private:
             if (!reported.test(width - 1U)) {
                 reported.set(width - 1U);
                 std::fprintf(stderr, "Inkling CUDA cohort width=%u replay=complete rows=%u nodes=%zu\n",
-                             width, rows, graphs.nodes(width));
+                             width, rows, graph_nodes);
             }
         }
         for (std::size_t row = 0; row < top.size(); ++row) top[row] = greedy_.token(row);
@@ -2169,7 +2205,8 @@ private:
             // Scratch for a whole verify window (the lanes pick of append) and a whole cohort pass (decode_cohort, one
             // row per slot); the one-row pick uses lane 0.
             screen_.emplace(weights_.bf16("unembed.weight").data(), kOutputVocabulary, kHiddenWidth, kLogitSoftcap,
-                            stream_.get(), 8U, mini_screen_lanes(max_verify_rows(), decode_rows_));
+                            stream_.get(), 8U, std::min(mini_screen_lanes(max_verify_rows(), decode_rows_),
+                                                       core::screened_head_plan::kMaxLanes));
         } catch (const std::exception& error) {
             screen_.reset();
             static_cast<void>(cudaGetLastError());
@@ -2674,11 +2711,12 @@ private:
     mini_gpu::Buffer<float> split_scores_{slot_capacity_ > decode_rows_ ? std::size_t{slot_capacity_} * kLogitPitch : 0U};
     unsigned split_score_rows_ = 0U;
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs()};
-    mini_gpu::Buffer<std::uint32_t> lane_ids_{exec::kStepMaxRows};
+    mini_gpu::Buffer<std::uint32_t> lane_ids_{std::max(exec::kStepMaxRows, decode_rows_)};
+    std::vector<exec::CohortTableRow> cohort_table_;
     mini_gpu::Buffer<std::uint32_t> lane_anchor_{1U};
     std::vector<MiniResidentAppendGroup> padded_groups_;
-    std::bitset<exec::kStepMaxRows> reported_cohort_replays_;
-    std::bitset<exec::kStepMaxRows> reported_padded_cohort_replays_;
+    std::bitset<exec::kCohortTableMaxRows> reported_cohort_replays_;
+    std::bitset<exec::kCohortTableMaxRows> reported_padded_cohort_replays_;
     std::uint64_t full_cohort_replays_ = 0;
     std::uint64_t padded_cohort_replays_ = 0;
 #endif

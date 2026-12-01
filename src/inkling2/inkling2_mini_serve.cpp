@@ -4,6 +4,7 @@
 #include "inkling2_mini_schedule.hpp"
 
 #include "core/gemv_rows.hpp"
+#include "strix/exec/cohort_programs.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
@@ -147,6 +148,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.kv_host_tail_rows >= out.context)
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
+    out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
+    if (out.wide_grouped_moe && (resolved.backend != "cuda" || out.grouped_decode_flag || out.route_prune ||
+                                out.integer_projection.decode_moe != MiniIntegerMode::off))
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed CUDA decode without route or MoE overrides");
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs
@@ -438,8 +443,16 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             // Without a device the plan is exact unless a full row (gate + gain) of this backend could select for this
             // instance's extent there (the same extent make_mini_device_cohort resolves with).
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
-            const auto slots = resolved.backend == "cuda" ? std::min(opt.slots, serve::kCohortServingSlots) : opt.slots;
-            const weight::WeightLoadExtent extent{opt.context, slots};
+            const auto offered = mini_serve_lane_rows(opt);
+            const auto capacity = backend == weight::Backend::cuda
+                ? exec::cohort_decode_capacity(offered, exec::resolve_cuda_cohort_row_limit(),
+                    mini_served_packed_decode(false, opt.served_cli_route, opt.packed_decode_flag,
+                                             opt.grouped_decode_flag) && opt.slots != 0U)
+                : exec::CohortDecodeCapacity{offered, offered};
+            if (backend == weight::Backend::cuda)
+                out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
+                    << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");
+            const auto extent = mini_serve_weight_extent(opt, capacity.slots);
             const bool sp4_pending = backend == weight::Backend::hip && std::ranges::any_of(kMiniLadder, [&](const auto& row) {
                 if (row.lever != kMiniLowBitHead) return false;
                 const auto sp4_extent = mini_serve_weight_extent(opt, mini_serve_lane_rows(opt));

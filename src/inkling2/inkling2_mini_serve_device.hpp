@@ -34,23 +34,23 @@ inline constexpr bool kServeHip = false;
 
 inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::MemoryBudget& budget, std::string_view backend,
-    unsigned row_limit = std::numeric_limits<unsigned>::max(), unsigned cold_layers = 0U) {
+    unsigned row_limit = std::numeric_limits<unsigned>::max(), unsigned cold_layers = 0U,
+    lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
     const auto geometry = mini_serve_geometry(opt);
     const auto requested = geometry.slot_cap;
-    const bool wide_cohort = !kServeHip && packed_decode && opt.tier == profile::Name::standard &&
-        opt.slots > row_limit && envcfg::flag("STRIX_INKLING_CUDA_COHORT64", false);
-    const auto rows = std::min(requested, wide_cohort ? serve::kCohortServingSlots : row_limit);
-    // An explicit larger CUDA slot count uses more fixed slots and the same physical pass bodies.
-    const auto slot_cap = !kServeHip && packed_decode && opt.slots > rows ? std::min(opt.slots, serve::kCohortServingSlots) : rows;
+    const auto capacity = kServeHip ? exec::CohortDecodeCapacity{requested, requested}
+        : exec::cohort_decode_capacity(requested, row_limit, packed_decode && opt.slots != 0U);
+    const auto [rows, slot_cap] = capacity;
+    // Draft verification still uses the short descriptor. Its policy is independent of plain decode width.
+    const auto verify_pass = kServeHip ? rows : std::min(rows, exec::kStepMaxRows);
     // A split round can stage packed windows across physical passes.
     const bool default_mixed = opt.lane_max_live > 1U && serve::mixed_rounds_enabled(true);
     const bool split_spec_default = (packed_decode && default_mixed) ||
                                     (!kServeHip && opt.tier != profile::Name::standard);
-    const bool spec_blocked = !serve::windows_in_split_round(
-        wide_cohort ? row_limit : rows, slot_cap, split_spec_default);
+    const bool spec_blocked = !serve::windows_in_split_round(verify_pass, slot_cap, split_spec_default);
     const auto extent = mini_serve_weight_extent(opt, slot_cap);
     const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, opt.weight_options, extent);
     const auto promotion = kServeHip ? profile::PromotionScope{}
@@ -163,6 +163,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows);
             decoder->set_integer_projection(integer, opt.tier);
+            decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -387,10 +388,13 @@ inline MiniServeCohort make_mini_device_cohort(
               << " chunk_slot_floor " << chunk_slot_floor
               << " weight_routing " << (cohort->live_decode_weight_routes() ? "live-width" : "instance")
               << " physical_rows " << cohort->rows_per_forward() << " round_rows " << cohort->rows_per_round()
-              << " wide_cohort " << (wide_cohort ? "on" : "off")
+              << " wide_cohort " << (!kServeHip && std::min(rows, lanes) > exec::kStepMaxRows ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
               << " prefill_chunk " << chunk_rows
               << " moe_decode " << mini_decode_form_name(packed_decode)
+              << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
+                                    std::min(rows, lanes) >= wide_grouped_moe.min_rows
+                  ? lowprec::kGroupedBf16DecodeIdentity : std::string_view("off"))
               << " " << opt.kv.identity()
               << " KV and history bytes per slot " << slot_bytes
               << " slot budget free bytes " << admission_free

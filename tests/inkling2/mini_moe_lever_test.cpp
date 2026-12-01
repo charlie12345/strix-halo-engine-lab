@@ -114,9 +114,36 @@ void test_controller_planes() {
 }
 
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
+void test_wide_grouped_decode() {
+    namespace lp = strix::lowprec;
+    using enum strix::weight::microscaled::MatrixFormat;
+    const auto capability = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120));
+    require(!capability.admits(32U, nvfp4) && capability.admits(33U, nvfp4) &&
+            capability.admits(512U, mxfp8) && !capability.admits(513U, mxfp8) && !capability.admits(64U, sp3),
+            "grouped BF16 decode only admits the implemented widths and weight storage");
+    require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151)).admits(64U, nvfp4) &&
+            !lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
+            "unbound grouped decode devices decline the candidate");
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto args = inputs(name);
+        auto baseline = profile::resolve(mini::kMiniProfile, args);
+        require(!mini::mini_wide_grouped_moe(baseline), "wide grouped MoE defaults to off before qualification");
+        args.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "1" : nullptr;
+        };
+        bool admitted = false;
+        try {
+            admitted = mini::mini_wide_grouped_moe(profile::resolve(mini::kMiniProfile, args));
+        } catch (const std::invalid_argument&) {
+            require(name == profile::Name::standard, "FAST and TURBO expose the candidate for qualification");
+        }
+        require(admitted == (name != profile::Name::standard), "EXACT cannot select grouped MoE by the candidate switch");
+    }
+}
+
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 28U,
+    require(mini::kMiniProfile.table.size() == 29U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
             "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows and the dense A4W4 row");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
@@ -1246,6 +1273,7 @@ void test_served_route() {
 int main() {
     try {
         test_row();
+        test_wide_grouped_decode();
         test_prompt_fp8_resolution();
         test_exact_decode_launch_switches();
         test_vision_recipe_row();

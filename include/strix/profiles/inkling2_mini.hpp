@@ -7,6 +7,7 @@
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
 #include "strix/weight/lowbit_rows_select_profile.hpp"
+#include "strix/lowprec/grouped_decode.hpp"
 #include "strix/weight/registry.hpp"
 
 #include <array>
@@ -300,7 +301,8 @@ inline constexpr std::string_view kMiniDenseA4w4 = "inkling2-mini-dense-a4w4@1";
 // Projections of the A4W4 dense lever, one bit each (letters q r g k v o); taps ride with their key / value projection.
 inline constexpr unsigned kMiniDenseQuery = 1U, kMiniDenseRelative = 2U, kMiniDenseGate = 4U, kMiniDenseKey = 8U,
                           kMiniDenseValue = 16U, kMiniDenseOutput = 32U, kMiniDenseAll = 63U;
-inline constexpr std::array<profile::Lever, 28> kMiniLevers{{
+inline constexpr std::string_view kMiniWideGroupedMoe = "inkling2-mini-wide-grouped-moe@1";
+inline constexpr std::array<profile::Lever, 29> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -436,6 +438,12 @@ inline constexpr std::array<profile::Lever, 28> kMiniLevers{{
      .source = "awaits a sealed CUDA gate v2 and decode timing band for the SP4 attention and head image",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"mma1", kMiniCudaSp4Identity}}},
      .omit_builtin_ladder = true},
+    {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {}, .builtin = "0",
+     .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true},
+     .target = "1", .off = "0",
+     .source = "SM120 wide served decode with grouped BF16 expert tiles; requires Gate v2 and a workload speed receipt",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"0", "v1"}, {"1", lowprec::kGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),
@@ -540,6 +548,14 @@ inline constexpr auto kMiniSp3Profile = [] {
     return engine;
 }();
 
+
+inline bool mini_wide_grouped_moe(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniWideGroupedMoe);
+    if (!entry || entry->value == "0") return false;
+    if (entry->value != "1" || (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo))
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=1 requires --profile fast or turbo");
+    return true;
+}
 
 inline bool mini_route_prune(const profile::Resolution& tier) {
     const auto* entry = tier.find(kMiniRoutePrune);

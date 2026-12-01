@@ -485,7 +485,15 @@ static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s) {
     }
     for (int j = c.n; j < kMmaMaxMulti; ++j) ma.tile_end[j] = tiles;
     if constexpr (Wide) {
-        return go<WeightFormat::bf16, 8, 3, false, RoundBf16>(c, ma, tiles, s);
+        if (c.rows <= kMaxWideBf16Rows)
+            return go<WeightFormat::bf16, 8, 3, false, RoundBf16>(c, ma, tiles, s);
+        // Bind the existing striped row kernel. Each stripe keeps the short tile's K reduction.
+        MmaGroupArgs group{};
+        for (int j = 0; j < c.n; ++j) {
+            group.jobs[j] = {c.w[j], c.x, c.y[j], c.residual, c.out[j], c.in, RoundBf16};
+            group.tiles.add(c.out[j] / core::rows::kTileOut);
+        }
+        return grouped_by_nt<WeightFormat::bf16>(group, c.rows, s);
     } else if constexpr (RoundBf16) {
         return by_nt<WeightFormat::bf16, 3, false, true>(c, ma, tiles, s);
     } else {
@@ -634,7 +642,7 @@ cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, i
                                      std::uint32_t rows, bool round_bf16, cudaStream_t stream) {
     MmaCall call{};
     if (rows <= kMaxRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows) ||
-        !dense_mma_supported_up_to(call, kMaxWideBf16Rows))
+        !dense_mma_supported_up_to(call, kMaxDecodeRows))
         return cudaErrorInvalidValue;
     return round_bf16 ? launch_mma<true, true>(call, stream) : launch_mma<false, true>(call, stream);
 }

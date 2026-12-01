@@ -10,6 +10,9 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prompt_piece.hpp"
+#if !defined(__HIPCC__)
+#include "mini_cohort_grouped_gate_cuda.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -849,6 +852,11 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
         const auto work = cohort.verify_work();
         if (work.passes != slots / physical || work.physical_rows != slots || work.max_pass_rows != physical)
             throw std::logic_error("cohort ran an unexpected physical pass plan");
+        if (wide && decoder.cohort_programs().enabled && MiniResidentBackend::default_step_graphs) {
+            if (work.h2d_bytes != std::size_t{physical} * sizeof(exec::CohortTableRow) ||
+                (step == 0U ? work.captures != 1U : work.replays != 1U))
+                throw std::logic_error("wide cohort did not capture and replay its row table");
+        }
         for (unsigned i = 0; i < slots; ++i) {
             const auto slot = groups[i].lane;
             LaneStep got;
@@ -942,6 +950,14 @@ int main(int argc, char** argv) {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
                  "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] [--mixed-windows]");
+#if !defined(__HIPCC__)
+        if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {
+            if (argc != 7)
+                throw std::invalid_argument("expected MODEL --wide-gate MANIFEST OUT ARM ROWS");
+            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+                                                            session::head_gate_u32(argv[6]));
+        }
+#endif
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
         bool served_prefill = false, graph_times = false, mixed_windows = false;

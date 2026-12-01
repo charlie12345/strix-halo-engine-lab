@@ -157,7 +157,7 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
         }
     }
     cudaError_t status = cudaSuccess;
-    if (wide_short_rows && !context && rows > kMaxRows && rows <= kMaxWideBf16Rows &&
+    if (wide_short_rows && !context && rows > kMaxRows && rows <= kMaxDecodeRows &&
         arithmetic == DenseArith::mma3 && short_count == projections.size() &&
         std::ranges::all_of(projections, [&](const auto& p) { return detail::bf16_mma3_tile(input_width, p.outputs); }))
         return dense_bf16_mma3_rows_wide(short_weights.data(), short_outputs.data(), static_cast<int>(short_count),

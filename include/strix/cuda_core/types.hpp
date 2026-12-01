@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/cohort_limits.hpp"
 // CUDA core v0: model-agnostic device building blocks. No model names here; callers pass views, dims and a stream.
 // Numeric identity rule (Home: shared, backend core CUDA): every reduction has ONE documented fixed order that does not
 // depend on the row count or the launch shape, all arithmetic is IEEE FP32 (no FMA contraction: the library is built with
@@ -60,7 +61,8 @@ struct GroupedView {
 // Programmatic dependent launch between consecutive kernels (default on); takes effect for graphs captured afterwards.
 void set_programmatic_launch(bool on);
 
-constexpr std::uint32_t kMaxRows = 32;  // verify window
+constexpr std::uint32_t kMaxRows = 32;  // short-row operator and verify ABI
+constexpr std::uint32_t kMaxDecodeRows = exec::kCohortTableMaxRows;
 
 // Per-row indirection for multi-session decode (null members = single-session behaviour). Device arrays [rows]:
 // pos[r] = absolute position of row r (null: *pos0_dev + r); slot[r] = cache slot of row r (null: slot 0); a cache

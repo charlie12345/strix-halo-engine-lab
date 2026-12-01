@@ -337,9 +337,13 @@ inline MiniServeCohort make_mini_device_cohort(
                 {profile::Phase::prefill, opt.context, lanes, scope.device_class});
             decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U &&
                                     opt.prefill_rows_decoding == 0U && opt.prefill_gap_ms.value_or(0.0) == 0.0);
-            // A forward's row budget holds a lone lane's whole window even under --slots 1 (the verify width is not the
-            // slot count): the window is its own forward, the one-row lanes stay within the decoder's rows.
-            const auto forward_rows = std::max<unsigned>(rows, windows ? decoder->max_slot_window() : 1U);
+            // HIP packed decode splits a wide round over the resident pass limit. The slot count still
+            // sizes the decoder's logical row images. A lone verify window has its own forward budget.
+            auto decode_pass_rows = rows;
+#if defined(__HIPCC__)
+            if (packed_decode) decode_pass_rows = std::min(rows, MiniResidentDecoder::kCohortPassRows);
+#endif
+            const auto forward_rows = std::max<unsigned>(decode_pass_rows, windows ? decoder->max_slot_window() : 1U);
             const auto round_rows = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),

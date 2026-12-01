@@ -38,6 +38,12 @@ inline constexpr Lever table[] = {
      .target = "q6p32-wsq-v1 decode dense copies", .off = "0",
      .source = "load-time Q6P32 copies of dense decode weights and LM head, scoped by the TURBO promotion ladder",
      .identity = {{{"0", "v1"}, {"1", "q6p32-wsq-v1"}}}},
+    {.name = "decode_q4", .env = "STRIX_QWEN_DECODE_Q4", .option = "",
+     .value = {"", "", "", "1"}, .builtin = "0",
+     .kind = Kind::bit_changing, .ready = {true, false, true, true}, .runnable = {false, false, false, true},
+     .target = "calibrated q4_g64 decode dense, head and hyper down copies", .off = "0",
+     .source = "calibrated Q4 copies with Q6P32 for sensitive tensors; a sealed receipt binds the decode regime and pack",
+     .identity = {{{"0", "v1"}, {"1", "decode-q4-g64-mixed-v1"}}}, .omit_builtin_ladder = true},
     // TURBO prefill candidates (include/strix/prefill_identity.hpp). Explicit switches remain available while timing is pending.
     {.name = "index_proj_wmma", .env = "STRIX_PREFILL_INDEX_PROJ_WMMA", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
@@ -195,4 +201,5 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
      .device = "gfx1151", .min_context = 8193, .max_context = 32768, .min_lanes = 1, .max_lanes = 1,
      .speedup = kCap9Speedup32k, .noise = kCap9Noise, .receipt = kCap9Receipt32k, .identity = "route-prune-v1", .band_bound = true,
      .band_evidence = {{8193, 32768}, {8192}, "Composite gate at 8K; no 32K gate length cited.", false}},
+    // Sealed mixed Q4 decode rows are bound here by promotion ID.
 };

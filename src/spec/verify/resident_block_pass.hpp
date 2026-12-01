@@ -3,6 +3,7 @@
 #include "core/resident_greedy.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/draft_graph.hpp"
+#include "strix/spec/resident_runtime.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
@@ -358,7 +359,7 @@ public:
         };
         std::ranges::copy(stops, input.stops.ids);
         session::ResidentVerifyTransaction transaction(input);
-        try {
+        const auto verify = [&]() -> const exec::ResidentDraftVerifyOutput& {
             const auto taps = draft.stage_resident_context(input, width - 1U, sampler, pass->captures_io());
             const auto submit = [&](const auto& forward) {
                 pass->submit({input, taps}, width, block, &draft, target.resident_draft_identity(), sampler,
@@ -370,7 +371,9 @@ public:
             };
             target.stage_resident_draft(*pass, submit, first, width, transaction);
             draft.publish_resident_context(taps);
-            const auto& reply = pass->reply();
+            return pass->reply();
+        };
+        const auto commit = [&](const exec::ResidentDraftVerifyOutput& reply) {
             const auto& committed = transaction.commit(reply.keep, reply.stop,
                 [&](unsigned keep) { target.publish_resident_draft(keep); });
             if (sampler) count_decisions(*sampler, committed);
@@ -379,10 +382,10 @@ public:
             counters.accepted += committed.accepted;
             counters.emitted += committed.keep;
             return committed;
-        } catch (...) {
-            target.retire_resident_draft();
-            throw;
-        }
+        };
+        const auto retire = [&] { target.retire_resident_draft(); };
+        if (resident_runtime_enabled()) return settle_resident_draft(verify, commit, retire);
+        return resident_draft_transaction([&] { return commit(verify()); }, retire);
     }
 
     void report(const char* source) const {

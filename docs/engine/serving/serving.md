@@ -188,7 +188,8 @@ not the mapping, warming policy or arithmetic. Inspection reports `target_mapped
 model residency reservation still describes the conservative full mapped backing.
 The shared startup/inspection/runtime calculation uses verified sidecar/calibration asset sizes,
 the sidecar residency planner (including copied backing and setup peak), native predictor pool,
-target capture, target-window arenas/captures, deferred banks, selector and calibration payloads.
+target capture, target-window arenas/captures, deferred banks, selector, wide copy workspace
+and calibration payloads.
 Native primary/tail PLE staging, projections, gates, snapshots, hashes and deferred GDN banks
 are reserved separately from the arenas. Routed CSR uses the production layout for
 fixed primary/tail allocations and conservatively bounds every retained partial row
@@ -198,11 +199,12 @@ Batch-certificate staging is a shared reserve derived from the target registry a
 MTP budget ceilings are limits, not simultaneous allocations; their sum is never charged.
 Automatic T declines target `--residency copy`, selective `--model-copy-tier` and
 `STRIX_MODEL_COPY_ALL` with a notice; preserve those requests and supply an explicit tiled route.
-The default workspace budget is the compiled primary-plus-tail requirement: serving retains uniform
-logits storage and all tail owners, so the CLI's compact/pruned 8 GiB limit does not apply. Default limits
-are 1 GiB metadata, at most 120 GiB UMA bounded by observed available memory, and 4 GiB host
-headroom. Explicit budgets win. Both available host memory and
-free GTT must fit. Context or memory/plan rejection tries T4096, T2048, T1024, T256, T64 and T16;
+The workspace limit applies to each compiled arena. The automatic limit is bounded by the compiled
+primary-plus-tail requirement and the bytes left in both memory pools after reserving the other owners.
+Serving retains uniform logits storage and all tail owners, and charges their combined storage to
+UMA and GTT. Default limits are 1 GiB metadata, the observed available memory for UMA, and
+4 GiB host headroom. Explicit budgets win. Context or memory/plan rejection tries
+T4096, T2048, T1024, T256, T64 and T16;
 the `Qwen serve-prefill:` startup line records each trial's exception text (or the failed memory
 bound with required/limit bytes) and the selected T. Missing memory
 observations decline automatic allocation. If no tiled owner is admitted, the server reports

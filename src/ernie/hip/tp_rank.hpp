@@ -13,7 +13,6 @@
 // EXACT: every joined value is a row of the one-rank launch and every reduction reads the joined rows in the one-rank
 // order, so both ranks hold the one-rank streams bit for bit and pick the same ids as the layer-cut pair.
 #include "ernie/hip/rank_device.hpp"
-#include "strix/env_flags.hpp"
 #include "strix/pair/expert_residency.hpp"
 #include "strix/pair/gather_fn.hpp"
 #include "xport/tp_rows_join_hip.hpp"
@@ -22,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -58,39 +58,62 @@ inline void set_tp_windows(Weights& w, unsigned rank, bool head_split) {
 
 class TpRank {
 public:
-    static constexpr unsigned kRows = FfnTp::kRows;           // rows per layers() call (prompt pieces, verify windows)
-    static constexpr std::size_t kWireFloats = 512U * 1024U;  // per-rank wire slot (largest join: 16 rows of MoE slots)
+    static constexpr unsigned kRows = FfnTp::kRows;          // decode / verify capacity (unchanged)
+    static constexpr unsigned kPrefillRows = 128U;           // exact expert sweep's established prompt tile regime
+    static constexpr unsigned kWideMinRows = 64U;            // keep short prompts on the small-step schedule
+    static constexpr std::size_t kSmallWireFloats = 512U * 1024U;
+    // The MoE join carries top-k latent rows plus one half of the shared GLU, which also has latent width.
+    static constexpr std::size_t kPrefillWireFloats = std::size_t{kPrefillRows} * (kFfnTopK * kFfnLatent + kFfnExpertWidth / 2U);
+    static constexpr std::size_t gather_bytes(bool wide) {
+        return wide ? std::max(kSmallWireFloats * sizeof(float), kPrefillWireFloats * sizeof(std::uint16_t))
+                    : kSmallWireFloats * sizeof(float);
+    }
+    struct PrefillStats {
+        unsigned piece_rows = kRows;
+        std::uint64_t joins = 0, wire_bytes = 0;
+    };
+    struct PrefillWitness {
+        std::uint64_t state, scores;
+    };
 
     // Speculation keeps the full lm_head on both ranks and binds the DSpark tensors on the drafter rank.
     // Plain decode can split the head by vocabulary. The caller owns the stream used by the pair gather.
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
-           bool speculate = false, bool sampled = false)
-        : rank_(rank), stream_(stream), head_split_(!speculate && !sampled && envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true)),
+           bool speculate, bool wide_prefill, bool split_head)
+        : rank_(rank), stream_(stream), wide_prefill_(wide_prefill), head_split_(split_head),
           w_(model, tp_checkpoint_read_policy(rank, speculate)) {
         set_tp_windows(w_, rank, head_split_);  // before any layer loads: this node uploads only its halves
         const auto residency = ::strix::pair::experts::Residency::by_rates(kFfnExperts, std::array{1.0, 1.0});
-        wire_ = device_alloc<float>(4U * kWireFloats);  // pair::WireRing: two [2][slot] buffers
-        join_ = xport::tp_rows_join::RowsJoin(rank, gather, wire_, kWireFloats);
+        const unsigned rows_cap = wide_prefill_ ? kPrefillRows : kRows;
+        const std::size_t slot = wide_prefill_ ? kPrefillWireFloats : kSmallWireFloats;
+        wire_ = device_alloc<float>(4U * slot);  // two [2][slot] buffers
+        join_ = xport::tp_rows_join::RowsJoin(rank, gather, wire_, slot);
+        if (wide_prefill_) {
+            wire_bf16_ = device_alloc<std::uint16_t>(4U * slot);
+            wire_error_ = device_alloc<unsigned>(1U);
+            join_.bind_bf16(wire_bf16_, slot, wire_error_);
+        }
         ffn_.join = &join_;
         ffn_.first = residency.first(rank);
         ffn_.end = residency.end(rank);
-        ffn_.local_ids = device_alloc<std::uint32_t>(std::size_t{kRows} * kFfnTopK);
-        ffn_.eo = device_alloc<float>(std::size_t{kRows} * kFfnTopK * kFfnLatent);
-        ffn_.act = device_alloc<float>(std::size_t{kRows} * FfnTp::kActMax);
+        ffn_.local_ids = device_alloc<std::uint32_t>(std::size_t{rows_cap} * kFfnTopK);
+        ffn_.eo = device_alloc<float>(std::size_t{rows_cap} * kFfnTopK * kFfnLatent);
+        ffn_.act = device_alloc<float>(std::size_t{rows_cap} * FfnTp::kActMax);
         const std::size_t standin = std::size_t{kFfnLatent} * wd::row_bytes(wd::Format::mxfp4_b32, kFfnExpertWidth);
         ffn_.standin = device_alloc<float>(standin / sizeof(float) + 1U);
         check(hipMemset(ffn_.standin, 0, standin), "stand-in");
-        forward_ = std::make_unique<RankForward>(w_, 0U, kLayers, positions, 1U, kRows, &ffn_, &join_);
+        forward_ = std::make_unique<RankForward>(w_, 0U, kLayers, positions, 1U, rows_cap, &ffn_, &join_);
         head_ = std::make_unique<Head>(w_, kRows, !head_split_);  // replicated head: the screened head
         check(hipDeviceSynchronize(), "load sync");
-        host_rows_.resize(std::size_t{kRows} * kFlat);
+        host_rows_.resize(std::size_t{rows_cap} * kFlat);
     }
     TpRank(const TpRank&) = delete;
     TpRank& operator=(const TpRank&) = delete;
     ~TpRank() {
         forward_.reset();
         head_.reset();
-        for (void* p : {static_cast<void*>(wire_), static_cast<void*>(ffn_.local_ids), static_cast<void*>(ffn_.eo),
+        for (void* p : {static_cast<void*>(wire_), static_cast<void*>(wire_bf16_), static_cast<void*>(wire_error_),
+                        static_cast<void*>(ffn_.local_ids), static_cast<void*>(ffn_.eo),
                         static_cast<void*>(ffn_.act), static_cast<void*>(ffn_.standin)})
             (void)hipFree(p);
     }
@@ -99,6 +122,8 @@ public:
     [[nodiscard]] Weights& weights() { return w_; }
     [[nodiscard]] hipStream_t stream() const { return stream_; }
     [[nodiscard]] std::uint64_t joins() const { return join_.calls(); }
+    [[nodiscard]] const PrefillStats& prefill_stats() const { return prefill_; }
+    void profile_prefill(StepClock* clock) { prefill_clock_ = clock; }
     [[nodiscard]] std::uint32_t kept_first() const { return ffn_.first; }
     [[nodiscard]] std::uint32_t kept_end() const { return ffn_.end; }
     void request_scores(bool sampled) {
@@ -135,21 +160,66 @@ public:
         forward_->layers(rows, position, stream_, observer_);
         pick(forward_->streams(), rows, top);
     }
-    // Rows `ids` at positions [position, position + ids.size()) in pieces of kRows; the greedy id of the last row (the
-    // screened head when it proves the pick, else the full head + first maximum: the same id either way).
+    // Prefill and decode use the same resident layers and append to the same caches. Only the prompt pieces can use
+    // the wide path. The last row's head runs after restoring the full-width wire used by ordinary decode.
     std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position) {
+        if (ids.empty()) throw std::invalid_argument("ERNIE TP: empty step");
+        const bool prefill = position == 0U;
+        const bool wide = prefill && wide_prefill_ && ids.size() >= kWideMinRows;
+        const unsigned piece = wide ? kPrefillRows : kRows;
+        const auto joins_before = join_.calls();
+        const auto bytes_before = join_.sent_bytes();
+        if (wide) check(hipMemsetAsync(wire_error_, 0, sizeof(unsigned), stream_), "TP prefill wire reset");
+        auto* const clock = prefill ? prefill_clock_ : nullptr;
+        if (clock) {
+            clock->clear();
+            forward_->set_clock(clock);
+        }
         unsigned rows = 0;
         for (std::size_t at = 0; at < ids.size(); at += rows) {
-            rows = static_cast<unsigned>(std::min<std::size_t>(kRows, ids.size() - at));
+            rows = static_cast<unsigned>(std::min<std::size_t>(piece, ids.size() - at));
+            join_.use_bf16(wide && rows > kRows);
             embed_upload(ids.subspan(at, rows));
             forward_->layers(rows, position + static_cast<unsigned>(at), stream_, observer_);
+            if (clock) clock->drain(stream_);
         }
+        if (clock) forward_->set_clock(nullptr);
+        join_.use_bf16(false);
+        unsigned wire_error = 0;
+        if (wide) check(hipMemcpyAsync(&wire_error, wire_error_, sizeof(wire_error), hipMemcpyDeviceToHost, stream_),
+                        "TP prefill wire status");
         std::uint32_t id = 0;
         pick(forward_->streams() + std::size_t{rows - 1U} * kFlat, 1U, std::span(&id, 1));
+        if (wide) {
+            check(hipStreamSynchronize(stream_), "TP prefill wire sync");
+            if (wire_error != 0U) throw std::runtime_error("ERNIE TP prefill: a packed join received unrounded data");
+        }
+        if (prefill) {
+            prefill_ = {piece, join_.calls() - joins_before, join_.sent_bytes() - bytes_before};
+            last_prompt_row_ = rows - 1U;
+        }
         return id;
     }
 
+    // Qualification only. Call immediately after prefill, before the next decode or verify step reuses the rows.
+    [[nodiscard]] PrefillWitness prefill_witness(unsigned prompt_rows) {
+        const auto image = forward_->capture_image(0U, prompt_rows, stream_);
+        const float* last = forward_->streams() + std::size_t{last_prompt_row_} * kFlat;
+        check(head_->rows(last, 1U, stream_), "TP witness logits");
+        std::vector<float> scores(head_->vocab());
+        check(hipMemcpyAsync(scores.data(), head_->logits(), scores.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
+              "TP witness logits download");
+        check(hipStreamSynchronize(stream_), "TP witness logits sync");
+        return {hash_bytes(image), hash_bytes(std::as_bytes(std::span(scores)))};
+    }
+
 private:
+    static std::uint64_t hash_bytes(std::span<const std::byte> bytes) {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (auto v : bytes) h = (h ^ std::to_integer<unsigned>(v)) * 1099511628211ULL;
+        return h;
+    }
+
     // The greedy id after each of `rows` rows from `first`. Replicated head: the screened head (else the full head + first
     // maximum) on every rank. Split head: each rank's first maximum of its vocabulary half, then per row the pick of the
     // two (value, id) pairs through the join (the larger value; rank 0's on a tie = the lower id): the one-rank first maximum.
@@ -196,10 +266,16 @@ private:
 
     unsigned rank_;
     hipStream_t stream_ = nullptr;
-    bool head_split_;  // the lm_head by vocabulary halves (see the constructor)
+    bool wide_prefill_;
     bool score_rows_ = false;
+    bool head_split_;  // the lm_head by vocabulary halves (see the constructor)
     Weights w_;
     float* wire_ = nullptr;
+    std::uint16_t* wire_bf16_ = nullptr;
+    unsigned* wire_error_ = nullptr;
+    PrefillStats prefill_;
+    StepClock* prefill_clock_ = nullptr;
+    unsigned last_prompt_row_ = 0;
     xport::tp_rows_join::RowsJoin join_;
     FfnTp ffn_{};
     std::unique_ptr<RankForward> forward_;

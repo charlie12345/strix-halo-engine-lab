@@ -6,6 +6,12 @@
 #include <cstdint>
 #include <string_view>
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_LOWPREC_FORMAT_HD __host__ __device__
+#else
+#define STRIX_LOWPREC_FORMAT_HD
+#endif
+
 namespace strix::lowprec {
 
 enum class Format : std::uint8_t {
@@ -45,7 +51,26 @@ constexpr FormatInfo sp_info(std::string_view name) noexcept {
             {ScaleGranularity::group, ScaleEncoding::sp, Storage::group}, true};
 }
 
+inline constexpr unsigned kNvfp4GroupElements = weight::decoder_format(weight::DecoderFormat::nvfp4).group_elements;
+
 } // namespace detail
+
+// The scale contract of each format, without the name: device code (Operand's default member initializer) calls it,
+// so it must not touch the host-only string_view and decoder tables that format_info reads.
+[[nodiscard]] STRIX_LOWPREC_FORMAT_HD constexpr Scale default_scale(Format format) noexcept {
+    using enum ScaleGranularity;
+    switch (format) {
+        case Format::int8:
+        case Format::int4: return {group, ScaleEncoding::fp32};
+        case Format::nvfp4: return {group, ScaleEncoding::e4m3, detail::kNvfp4GroupElements, tensor};
+        case Format::sp2: return {group, ScaleEncoding::sp, weight::sp::Storage<2>::group};
+        case Format::sp3: return {group, ScaleEncoding::sp, weight::sp::Storage<3>::group};
+        case Format::sp4:
+        case Format::sp4t: return {group, ScaleEncoding::sp, weight::sp::Storage<4>::group};
+        case Format::q4k_a8: return {group, ScaleEncoding::q4k, 32};
+        default: return {};
+    }
+}
 
 [[nodiscard]] constexpr FormatInfo format_info(Format format) noexcept {
     using enum ScaleGranularity;
@@ -85,10 +110,19 @@ constexpr FormatInfo sp_info(std::string_view name) noexcept {
 // the Q4K weight operand paired with separately stored group-32 A8.
 struct Operand {
     Format format = Format::bf16;
-    Scale scales = format_info(format).default_scale;
+    Scale scales = default_scale(format);
 
     constexpr bool operator==(const Operand&) const noexcept = default;
 };
+
+namespace detail {
+constexpr bool default_scales_match() noexcept {
+    for (unsigned f = 0; f <= static_cast<unsigned>(Format::int32); ++f)
+        if (format_info(static_cast<Format>(f)).default_scale != default_scale(static_cast<Format>(f))) return false;
+    return true;
+}
+static_assert(default_scales_match(), "default_scale must equal format_info's scale contract for every format");
+} // namespace detail
 
 [[nodiscard]] constexpr bool valid(Operand operand) noexcept {
     using enum ScaleGranularity;

@@ -4,6 +4,7 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#include "channel_wait.hpp"
 namespace strix::xport {
 
 __device__ __forceinline__ void publish(const ProducerTarget& t, unsigned blocks) {
@@ -41,50 +42,43 @@ struct WaitMeter {
         return spent > v.budget;
     }
 };
-// First expiry wins: the sticky word keeps the first sequence that timed out (host reads it in the owner's check()).
-__device__ __forceinline__ void record_abort(const RxView& v) {
-    std::uint64_t expected = 0;
-    (void)__hip_atomic_compare_exchange_strong(v.abort, &expected, v.sequence, __ATOMIC_RELAXED, __ATOMIC_RELAXED,
-                                               __HIP_MEMORY_SCOPE_SYSTEM);
-}
+struct DeviceRxPoll {
+    const RxView& view;
+    WaitMeter meter{view};
 
-// Consumer side of recv_view(): ALL threads of EVERY block of the first kernel that reads the payload call this before
-// reading it. One lane per block polls the RX flag with a system-scope acquire (s_sleep between polls); the barrier
-// publishes the result to the block. A failed exchange releases the flag with ~0; a bounded view (RxView::budget) also
-// stops polling when its budget runs out and records the sequence in the sticky abort word.
-// A failed view traps before the kernel can read the payload. Unbounded views do not meter cycles (the cycle counter
-// is read only for a bounded view, see WaitMeter).
+    __device__ __forceinline__ std::uint64_t load_rx() const {
+        return __hip_atomic_load(view.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __device__ __forceinline__ std::uint64_t load_gate() const {
+        return __hip_atomic_load(view.gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __device__ __forceinline__ bool aborted() const {
+        return view.abort && __hip_atomic_load(view.abort, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0;
+    }
+    __device__ __forceinline__ void release_gate(std::uint64_t seen) const {
+        __hip_atomic_store(view.gate, seen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __device__ __forceinline__ bool expired() { return meter.expired(view); }
+    __device__ __forceinline__ void record_abort(std::uint64_t sequence) const {
+        // Keep the first device expiry for the host progress thread.
+        std::uint64_t expected = 0;
+        (void)__hip_atomic_compare_exchange_strong(view.abort, &expected, sequence, __ATOMIC_RELAXED,
+                                                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __device__ __forceinline__ void pause_rx() const { __builtin_amdgcn_s_sleep(2); }
+    __device__ __forceinline__ void pause_gate() const { __builtin_amdgcn_s_sleep(1); }
+};
+
+// All threads of the first consumer kernel call this before reading the payload.
+// One lane per block acquires the RX release via the gate or the system-scope
+// flag, then shares the result at the block barrier. Terminal RX or an expired
+// wait traps before the block can read its payload.
 __device__ __forceinline__ void wait_view(const RxView& v) {
-    constexpr auto terminal = ~std::uint64_t{0};
     __shared__ bool block_failed;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
-        const bool poller = v.gate == nullptr || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0);
-        WaitMeter meter(v);
-        std::uint64_t seen = 0;
-        if (poller) {
-            while ((seen = __hip_atomic_load(v.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) < v.sequence) {
-                if (meter.expired(v)) {
-                    record_abort(v);
-                    seen = terminal;
-                    break;
-                }
-                __builtin_amdgcn_s_sleep(2);
-            }
-            if (v.abort && __hip_atomic_load(v.abort, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0)
-                seen = terminal;
-            if (v.gate != nullptr)
-                __hip_atomic_store(v.gate, seen == terminal ? terminal : v.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        } else {  // block 0 is dispatched first and never waits on another block
-            while ((seen = __hip_atomic_load(v.gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) < v.sequence) {
-                if (meter.expired(v)) {
-                    record_abort(v);
-                    seen = terminal;
-                    break;
-                }
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
-        block_failed = seen == terminal;
+        const bool first_block = blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0;
+        DeviceRxPoll poll{v};
+        block_failed = !wait_rx_lane(v.sequence, v.gate != nullptr, first_block, poll);
     }
     __syncthreads();
     if (block_failed) __builtin_trap();

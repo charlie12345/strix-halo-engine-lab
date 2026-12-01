@@ -36,6 +36,8 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/q6p_registry.hpp"
 #include "hip_q6p_weights.hpp"
+#include "core/weight_decode.hpp"
+#include "strix/hip_lowbit_iu4_copies.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -885,10 +887,16 @@ __global__ void batched_typed_hyper_projection_kernel(
     }
 }
 
+__device__ __forceinline__ auto hc_q4_fragment(const void* weights, unsigned row, unsigned tile, unsigned s, unsigned lane) {
+    const auto* base = static_cast<const std::uint8_t*>(weights) +
+        std::size_t(row) * weight::Q4G64Storage::row_bytes(kHcWidth);
+    return core::weight_decode::Q4G64Fragment<4U>(base, tile * 640U + s * 128U + lane * 4U);
+}
+
 // Diagnostic parallel projection: independent fixed reduction identity. Each
 // wave owns a disjoint 640-feature tile, and registers reuse its input across R
 // output rows. Existing ordered kernels and their production dispatch stay intact.
-template <unsigned R, typename Acc, bool Injection, bool Q6 = false>
+template <unsigned R, typename Acc, bool Injection, bool Q6 = false, bool Q4 = false>
 __device__ __forceinline__ void splitk_hyper_lane_dots(
     const float* normalized, const void* weights, unsigned first, unsigned valid,
     unsigned tile, unsigned lane, Acc (&sums)[R]) {
@@ -952,6 +960,16 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
                 for(unsigned s=0;s<5U;++s) {
                     scales[r][s]=__half2float(__ushort_as_half(bits[r][s]));
                     packed[r][s]=q6p::codes4(qs[r][s],qh[r][s],m);
+                }
+            }
+        } else if constexpr (Q4) {
+#pragma unroll
+            for (unsigned r = 0; r < R; ++r) if (r < valid) {
+#pragma unroll
+                for (unsigned s = 0; s < 5U; ++s) {
+                    const auto fragment = hc_q4_fragment(weights, first + r, tile, s, lane);
+                    packed[r][s] = fragment.codes;
+                    scales[r][s] = __half2float(__ushort_as_half(fragment.scale));
                 }
             }
         } else
@@ -1149,7 +1167,7 @@ __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
     }
 }
 
-template <unsigned R, typename Acc, bool Q6 = false>
+template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false>
 __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const float* __restrict__ normalized,const void* __restrict__ down,unsigned width,unsigned streams,
     unsigned rank,float* __restrict__ low,const void* __restrict__ inject,float* __restrict__ injection,unsigned low_blocks) {
@@ -1162,7 +1180,7 @@ __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const auto* input=normalized+static_cast<std::uint64_t>(blockIdx.y)*width;
     Acc sums[R];
     if(is_inject)splitk_hyper_lane_dots<R,Acc,true>(input,inject,first,valid,tile,lane,sums);
-    else splitk_hyper_lane_dots<R,Acc,false,Q6>(input,down,first,valid,tile,lane,sums);
+    else splitk_hyper_lane_dots<R,Acc,false,Q6,Q4>(input,down,first,valid,tile,lane,sums);
     if(lane==0U) {
 #pragma unroll
         for(unsigned r=0;r<R;++r)if(r<valid)red[tile][r]=sums[r];
@@ -1837,7 +1855,7 @@ __global__ void rows_batched_typed_hyper_projection_kernel(Rows rows, std::uint3
 // chain, the xor reduction and the ordered 16-tile block sum.
 // Q6: weights is the Q6P32 copy of the Q8_0 down tensor; the same codes and
 // scales are decoded once all loads are in flight.
-template <unsigned R, bool Injection, class LoadX, class Rows, bool Q6 = false>
+template <unsigned R, bool Injection, class LoadX, class Rows, bool Q6 = false, bool Q4 = false>
 __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, unsigned count,
     const void* weights, unsigned first, unsigned valid, unsigned tile, unsigned lane, float (*red)[16][R], LoadX&& load_x) {
     (void)rows;
@@ -1867,6 +1885,16 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
             for(unsigned s=0;s<5U;++s) {
                 scales[r][s]=__half2float(__ushort_as_half(bits[r][s]));
                 packed[r][s]=q6p::codes4(qs[r][s],qh[r][s],m);
+            }
+        }
+    } else if constexpr (Q4 && !Injection) {
+#pragma unroll
+        for (unsigned r = 0; r < R; ++r) if (r < valid) {
+#pragma unroll
+            for (unsigned s = 0; s < 5U; ++s) {
+                const auto fragment = hc_q4_fragment(weights, first + r, tile, s, lane);
+                packed[r][s] = fragment.codes;
+                scales[r][s] = __half2float(__ushort_as_half(fragment.scale));
             }
         }
     } else
@@ -1929,7 +1957,7 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
     }
 }
 
-template <unsigned R, class Rows = HyperRows, bool Q6 = false>
+template <unsigned R, class Rows = HyperRows, bool Q6 = false, bool Q4 = false>
 __global__ __launch_bounds__(512) void rows_splitk_hyper_projection_kernel(Rows rows, unsigned count,
     const void* __restrict__ down, unsigned streams, unsigned rank, const void* __restrict__ inject, unsigned low_blocks) {
     count=hyper_tile_count(rows,count);
@@ -1941,7 +1969,7 @@ __global__ __launch_bounds__(512) void rows_splitk_hyper_projection_kernel(Rows 
     const unsigned valid=remaining<R?remaining:R;
     const auto stored=[&](unsigned t,unsigned at){return *reinterpret_cast<const float4*>(tiled(rows.normalized[t], rows.tile_normalized, rows)+at);};
     if(is_inject)rows_splitk_hyper_lane_dots<R,true>(rows,count,inject,first,valid,tile,lane,red,stored);
-    else rows_splitk_hyper_lane_dots<R,false,decltype(stored)&,Rows,Q6>(rows,count,down,first,valid,tile,lane,red,stored);
+    else rows_splitk_hyper_lane_dots<R,false,decltype(stored)&,Rows,Q6,Q4>(rows,count,down,first,valid,tile,lane,red,stored);
     __syncthreads();
     const unsigned t=threadIdx.x/R,r=threadIdx.x%R;
     if(t<count && r<valid) {
@@ -3746,6 +3774,9 @@ void launch_typed(
             reinterpret_cast<const Storage*>(input.address), reinterpret_cast<const void*>(norm_runtime.address),
             norm_manifest.ggml_type, config.hidden_size, config.hc_count, config.rms_epsilon, normalized);
         check_hip(hipGetLastError(), "parallel hyper-mix normalization launch");
+        if (context.logical_rows == 1U)
+            lowbit_iu4::tap_input(reinterpret_cast<const void*>(down_runtime.address), normalized,
+                static_cast<std::uint32_t>(width), false, hip_execution_stream());
         if(config.arithmetic_stats)
             config.arithmetic_stats->materialized_norm_submissions.fetch_add(1,std::memory_order_relaxed);
         }
@@ -3762,7 +3793,20 @@ void launch_typed(
                         const auto* q6_down = q6p::find(reinterpret_cast<const void*>(down_runtime.address));
                         const bool q6 = q6_down && q6_down->kind == q6p::Kind::q6p32 && q6_down->rows == config.lowrank &&
                             q6_down->cols == kHcWidth && width == kHcWidth;
+                        const auto* original = reinterpret_cast<const void*>(down_runtime.address);
+                        const auto q4 = q6p::iu4::find_q4_g64(original, config.lowrank, static_cast<std::uint32_t>(width));
                         const auto launch = [&]<typename Acc>() {
+                            if constexpr (std::is_same_v<Acc, float>) {
+                                if (q4) {
+                                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,false,true>),
+                                        grid, dim3(512U), 0, hip_execution_stream(), normalized, q4->base,
+                                        static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
+                                        inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
+                                        injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks);
+                                    q6p::iu4::decode_hc_launches.fetch_add(1U, std::memory_order_relaxed);
+                                    return;
+                                }
+                            }
                             if (q6 && std::is_same_v<Acc, float>)
                                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,true>),
                                     grid, dim3(512U), 0, hip_execution_stream(), normalized,
@@ -4726,9 +4770,16 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             const auto* q6_down = q6p::find(reinterpret_cast<const void*>(p.down_runtime->address));
             const bool q6 = q6_down && q6_down->kind == q6p::Kind::q6p32 && q6_down->rows == config.lowrank &&
                 q6_down->cols == kHcWidth && width == kHcWidth;
+            const auto q4 = count <= 8U ? q6p::iu4::find_q4_g64(reinterpret_cast<const void*>(p.down_runtime->address),
+                config.lowrank, width) : nullptr;
             const auto launch = [&]<unsigned outputs>() {
                 const auto blocks = (config.lowrank + outputs - 1U) / outputs;
-                if (q6)
+                if (q4) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs, Rows, false, true>),
+                        dim3(blocks + (inject ? (config.hc_count + outputs - 1U) / outputs : 0U), 1U, tiles), dim3(512U), 0,
+                        hip_execution_stream(), rows, count, q4->base, config.hc_count, config.lowrank, inject, blocks);
+                    q6p::iu4::decode_hc_launches.fetch_add(1U, std::memory_order_relaxed);
+                } else if (q6)
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs, Rows, true>),
                         dim3(blocks + (inject ? (config.hc_count + outputs - 1U) / outputs : 0U), 1U, tiles), dim3(512U), 0,
                         hip_execution_stream(), rows, count, reinterpret_cast<const void*>(q6_down->base),

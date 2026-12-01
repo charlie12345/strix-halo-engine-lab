@@ -62,6 +62,8 @@ struct RankState;
 
 namespace strix::serve {
 
+class DecodeOverlap;
+
 // Output consumers select the score, sampler or pick epilogue for a lane.
 enum class CohortOutput : std::uint8_t { greedy, scores, sampled };
 
@@ -172,6 +174,10 @@ struct CohortChainDraft {
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
+    // Bind host lookahead only around this forward. The callback has no device,
+    // transport or user-visible side effects. Default backends run as before.
+    [[nodiscard]] virtual bool supports_decode_overlap() const { return false; }
+    virtual void with_decode_overlap(DecodeOverlap&, const std::function<void()>& forward) { forward(); }
     [[nodiscard]] virtual std::uint32_t lanes() const = 0;             // sessions the backend holds
     [[nodiscard]] virtual std::uint32_t rows_per_forward() const = 0;  // physical rows of one forward, all groups
     // A backend may split an atomic logical round into several physical passes.
@@ -202,6 +208,12 @@ public:
     // guaranteed row inside verify() when every group has exactly one row.
     virtual void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                         std::span<std::uint32_t> top) = 0;
+    // Greedy mixed verify with a kept-row count per group, including the
+    // anchor. The picks, stop semantics and commit contract match verify().
+    // False declines before staging; the caller then runs ordinary verify.
+    virtual bool verify_greedy_prefixes(std::span<const CohortGroup>, std::span<const std::uint32_t>,
+                                        std::span<std::uint32_t>, std::span<const std::span<const std::uint32_t>>,
+                                        std::span<std::uint32_t>) { return false; }
     // Optional data for the most recent verify. Zero passes means the binding did not supply counters.
     [[nodiscard]] virtual CohortVerifyWork verify_work() const { return {}; }
     [[nodiscard]] virtual bool supports_final_logits() const { return false; }
@@ -709,6 +721,13 @@ struct CohortConfig {
     // Price no-rider packed draft rounds by physical rows and context: the rows bought stay inside
     // max_draft_by_live and the packed verify capacity (pricing never reopens a declined depth).
     bool price_mixed_rows = false;
+    // Measure complete greedy rounds at each decoding width and context band
+    // and choose the draft depth before asking a batched drafter for work.
+    // STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH=0/1 overrides the engine's setting.
+    bool adaptive_draft_depth = false;
+    // Let a mixed greedy verify decide each lane's prefix on the device.
+    // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
+    bool device_greedy_prefix = false;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.

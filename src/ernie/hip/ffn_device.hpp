@@ -314,7 +314,7 @@ public:
             // 128 rows, 8.8 at 2048: its expert tiles loop over a capped grid). The sweep's per-row bits do not depend on
             // the chunk, so EXACT is unchanged by either size.
             const bool grouped = grouped_route(rows) != moe_core::grouped_row_iu4::Route::sweep;
-            const unsigned step = tp_ ? FfnTp::kRows : grouped ? sc_->rows() : std::min(sc_->rows(), kSweepChunk);
+            const unsigned step = tp_ || grouped ? sc_->rows() : std::min(sc_->rows(), kSweepChunk);
             for (unsigned first = 0; first < rows; first += step) {
                 const unsigned n = std::min(step, rows - first);
                 const auto status = chunk(x + std::size_t{first} * kHidden, n, out + std::size_t{first} * kHidden, stream);
@@ -434,14 +434,27 @@ private:
         return hipGetLastError();
     }
 
+    hipError_t sweep_experts(unsigned slots, unsigned tile, unsigned tile_bound, dl::ExpertTiles tiles,
+                             const std::uint32_t* ids, float* out, hipStream_t s) {
+        FfnScratch& sc = *sc_;
+        const dl::ExpertRows up{{table_[0], table_[1]}, {sc.eg, sc.eu}, kLatent, kExpertWidth, kTopK, kTopK, 2U,
+                               expert_row_bytes_, tiles};
+        if (auto st = dl::enqueue_routed_rows<true>(expert_format_, up, tile, tile_bound, slots, ids, sc.latent, s);
+            st != hipSuccess) return st;
+        if (auto st = activate(sc.eg, sc.eu, sc.ea, std::size_t{slots} * kExpertWidth, s); st != hipSuccess) return st;
+        const dl::ExpertRows down{{table_[2], nullptr}, {out, nullptr}, kExpertWidth, kLatent, 1U, kTopK, 1U,
+                                 expert_row_bytes_, tiles};
+        return dl::enqueue_routed_rows<true>(expert_format_, down, tile, tile_bound, slots, ids, sc.ea, s);
+    }
+
     // chunk() as this rank's share (FfnTp): the same steps and stores on this rank's halves, joined. Dense layer: GLU by
-    // intermediate rows -> join -> down by output rows -> join. MoE: fc1 + router replicated; the expert launches over all
-    // slots (peer's experts on the zero stand-in) with the shared GLU activation half in the same wire message; slot rows
-    // kept by owner; combine, latent norm replicated; fc2 + shared down by output rows; sum; join.
+    // intermediate rows -> join -> down by output rows -> join. MoE: fc1 + router replicated; owned expert slots and
+    // the shared GLU activation half in the same wire message; combine and latent norm replicated; fc2 + shared down by
+    // output rows; sum; join.
     hipError_t chunk_tp(const float* x, unsigned n, float* out, hipStream_t s) {
         FfnScratch& sc = *sc_;
         auto& join = *tp_->join;
-        if (n > FfnTp::kRows) return hipErrorInvalidValue;
+        if (n > sc.rows()) return hipErrorInvalidValue;
         if (!moe_) {
             step_begin(clock_, Step::ffn_post, s);
             const unsigned half = width_, outs = dense_.w2->view.outputs;
@@ -465,8 +478,24 @@ private:
             st != hipSuccess) return st;
         last_n_ = n;
         const unsigned slots = n * kTopK;
-        if (auto st = moe_core::slot_owner::local_ids(sc.ids, tp_->local_ids, slots, tp_->first, tp_->end, kExperts, s);
-            st != hipSuccess) return st;
+        // Decode and verify still use the original slot launches. Wide prefill tiles reuse the weights and prune this
+        // rank's non-resident assignments from the shared device CSR while preserving the original output slots.
+        const unsigned tile = n > FfnTp::kRows ? pick_tile(n) : 0U;
+        const unsigned tile_bound = moe_core::expert_rows::tile_capacity(n, kTopK, kExperts, tile);
+        dl::ExpertTiles tiles{};
+        const std::uint32_t* ids = tp_->local_ids;
+        if (tile != 0U) {
+            moe_core::expert_rows::Tables t{};
+            const moe_core::expert_rows::OwnerRange owner{tp_->first, tp_->end};
+            if (auto st = moe_core::expert_rows::enqueue<kExperts, kTopK>(sc.ids, n, sc.rows(), tile, kTileMin,
+                                                                        sc.plan, t, s, owner); st != hipSuccess)
+                return st;
+            tiles = {t.offsets, t.experts, t.begins, t.rows, t.slots, t.tile_count};
+            ids = sc.ids;
+        } else if (auto st = moe_core::slot_owner::local_ids(sc.ids, tp_->local_ids, slots, tp_->first, tp_->end, kExperts, s);
+                   st != hipSuccess) {
+            return st;
+        }
         step_end(clock_, s);
         step_begin(clock_, Step::experts, s);
         const unsigned shared_half = shared_.w1->view.outputs, outs = fc2_->view.outputs;
@@ -475,29 +504,44 @@ private:
             return hipErrorInvalidValue;
         const std::size_t count = std::size_t{slots} * kLatent + std::size_t{n} * shared_half;
         float* mine = join.begin(count);
-        const dl::ExpertRows up{{table_[0], table_[1]}, {sc.eg, sc.eu}, kLatent, kExpertWidth, kTopK, kTopK, 2U, expert_row_bytes_, {}};
-        if (auto st = dl::enqueue_routed_rows<true>(expert_format_, up, 0U, 0U, slots, tp_->local_ids, sc.latent, s); st != hipSuccess)
-            return st;
-        if (auto st = situ(sc.eg, sc.eu, std::size_t{slots} * kExpertWidth, sc.ea, s); st != hipSuccess) return st;
-        const dl::ExpertRows down{{table_[2], nullptr}, {mine, nullptr}, kExpertWidth, kLatent, 1U, kTopK, 1U, expert_row_bytes_, {}};
-        if (auto st = dl::enqueue_routed_rows<true>(expert_format_, down, 0U, 0U, slots, tp_->local_ids, sc.ea, s); st != hipSuccess)
-            return st;
+        const std::size_t activation_count = std::size_t{slots} * kExpertWidth;
+        if (tile != 0U) {
+            // The tiled projections leave holes for the peer's slots. Only owned outputs enter the combine, but the
+            // activation pass and wire pack read the full planes, including the holes.
+            if (auto st = hipMemsetAsync(sc.eg, 0, activation_count * sizeof(float), s); st != hipSuccess) return st;
+            if (auto st = hipMemsetAsync(sc.eu, 0, activation_count * sizeof(float), s); st != hipSuccess) return st;
+            if (auto st = hipMemsetAsync(mine, 0, std::size_t{slots} * kLatent * sizeof(float), s); st != hipSuccess)
+                return st;
+        }
+        if (auto st = sweep_experts(slots, tile, tile_bound, tiles, ids, mine, s); st != hipSuccess) return st;
         step_end(clock_, s);
         step_begin(clock_, Step::ffn_post, s);
         if (auto st = linear<true>(*shared_.w1, x, sc.sg, n, s); st != hipSuccess) return st;
         if (auto st = linear<true>(*shared_.w3, x, sc.su, n, s); st != hipSuccess) return st;
         if (auto st = situ(sc.sg, sc.su, std::size_t{n} * shared_half, mine + std::size_t{slots} * kLatent, s); st != hipSuccess)
             return st;
-        const float* wire = join.swap(s);
         const unsigned rank = join.rank();
-        if (auto st = moe_core::slot_owner::join(sc.ids, wire + rank * count, wire + (1U - rank) * count, tp_->eo, slots, kLatent,
-                                                 tp_->first, tp_->end, s);
-            st != hipSuccess) return st;
-        const std::size_t pitch = std::size_t{shared_half} * sizeof(float);
-        for (unsigned k = 0; k < 2U; ++k)
-            if (auto st = hipMemcpy2DAsync(tp_->act + std::size_t{k} * shared_half, 2U * pitch,
-                                           wire + k * count + std::size_t{slots} * kLatent, pitch, pitch, n, hipMemcpyDeviceToDevice, s);
-                st != hipSuccess) return st;
+        const std::size_t shared_offset = std::size_t{slots} * kLatent;
+        const auto join_slots = [&](const auto* wire) {
+            return moe_core::slot_owner::join(sc.ids, wire + rank * count, wire + (1U - rank) * count, tp_->eo,
+                                              slots, kLatent, tp_->first, tp_->end, s);
+        };
+        if (join.uses_bf16()) {
+            const auto* wire = join.swap_bf16(s);
+            if (auto st = join_slots(wire); st != hipSuccess) return st;
+            const xport::bf16_wire::PlaceArgs place{wire, count, shared_offset, shared_half, shared_half, n,
+                                                   tp_->act, 2U * shared_half};
+            if (auto st = xport::bf16_wire::enqueue_place(place, s); st != hipSuccess) return st;
+        } else {
+            const float* wire = join.swap(s);
+            if (auto st = join_slots(wire); st != hipSuccess) return st;
+            const std::size_t pitch = std::size_t{shared_half} * sizeof(float);
+            for (unsigned k = 0; k < 2U; ++k)
+                if (auto st = hipMemcpy2DAsync(tp_->act + std::size_t{k} * shared_half, 2U * pitch,
+                                               wire + k * count + shared_offset, pitch, pitch, n,
+                                               hipMemcpyDeviceToDevice, s); st != hipSuccess)
+                    return st;
+        }
         moe_core::enqueue_combine<moe::CombineForm::f32_steps_bf16, kTopK, kLatent>(sc.weights, tp_->eo, nullptr, sc.mixture, n, s);
         if (auto st = hipGetLastError(); st != hipSuccess) return st;
         const ops::norm::Bf16RmsRows norm{sc.mixture, latent_norm_, sc.normed, n, kLatent, kLatent, kLatent};
@@ -600,12 +644,9 @@ private:
                     {table_[0], table_[1]}, {sc.eg, sc.eu}, sc.latent_image, gplan, kLatent, kExpertWidth, 2U, n, slots, tile_bound, row_bytes, s);
                 st != hipSuccess) return st;
         } else {
-            const dl::ExpertRows up{{table_[0], table_[1]}, {sc.eg, sc.eu}, kLatent, kExpertWidth, kTopK, kTopK, 2U, row_bytes, tiles};
-            if (auto st = dl::enqueue_routed_rows<true>(expert_format_, up, tile, tile_bound, slots, sc.ids, sc.latent, s);
-                st != hipSuccess)
-                return st;
+            if (auto st = sweep_experts(slots, tile, tile_bound, tiles, sc.ids, sc.eo, s); st != hipSuccess) return st;
         }
-        if (!fuse_slot_activation) {
+        if (grouped) {
             if (auto st = activate(sc.eg, sc.eu, sc.ea, std::size_t{slots} * kExpertWidth, s); st != hipSuccess)
                 return st;
         }
@@ -621,11 +662,10 @@ private:
             if (auto st = grouped_experts<moe_core::grouped_row_image::Side::scatter>(
                     {table_[2], nullptr}, {sc.eo, nullptr}, sc.slot_image, gplan, kExpertWidth, kLatent, 1U, n, slots, tile_bound, row_bytes, s);
                 st != hipSuccess) return st;
-        } else {
-            const dl::ExpertRows down{{table_[2], nullptr}, {sc.eo, nullptr}, kExpertWidth, kLatent, 1U, kTopK, 1U, row_bytes, tiles};
-            if (auto st = dl::enqueue_routed_rows<true>(expert_format_, down, tile, tile_bound, slots, sc.ids, sc.ea, s);
-                st != hipSuccess)
-                return st;
+        } else if (fuse_slot_activation) {
+            const dl::ExpertRows down{{table_[2], nullptr}, {sc.eo, nullptr}, kExpertWidth, kLatent, 1U, kTopK, 1U, row_bytes, {}};
+            if (auto st = dl::enqueue_routed_rows<true>(expert_format_, down, 0U, 0U, slots, sc.ids, sc.ea, s);
+                st != hipSuccess) return st;
         }
         step_end(clock_, s);  // experts: gate/up, SiTU, down
         step_begin(clock_, Step::ffn_post, s);

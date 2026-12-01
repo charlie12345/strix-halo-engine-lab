@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/device/runtime.hpp"
+#include "strix/exec/step_lanes.hpp"
 #include "strix/head_argmax.hpp"
 #if defined(__HIPCC__)
 #include "strix/hip_generation_output.hpp"
@@ -89,6 +90,21 @@ public:
             device::native::check(pointwise::elements(count, StoreGreedyReplyToken{device_replies_ + base, tokens + base}, stream),
                                   "export resident HIP greedy tokens");
         }
+    }
+
+    static constexpr unsigned max_device_pick_rows = exec::kStepMaxRows;
+    struct DevicePicks {
+        const HipGreedyRowsReply* groups[(max_device_pick_rows + hip_greedy_rows_max - 1U) / hip_greedy_rows_max]{};
+        __device__ std::uint32_t operator()(unsigned row) const {
+            return greedy_reply_token(groups[row / hip_greedy_rows_max][row % hip_greedy_rows_max]);
+        }
+    };
+    [[nodiscard]] DevicePicks device_picks() const {
+        DevicePicks view;
+        // The replies are one mapped array (one per row): each group views its hip_greedy_rows_max rows.
+        for (std::size_t g = 0; g < std::size(view.groups) && g * hip_greedy_rows_max < capacity_; ++g)
+            view.groups[g] = device_replies_ + g * hip_greedy_rows_max;
+        return view;
     }
 
     // Row 0 picked by another device producer that writes the same token and status as enqueue over the full row
@@ -236,6 +252,13 @@ public:
     [[nodiscard]] auto* step_program_partials() noexcept { return partials_.data(); }
     [[nodiscard]] auto* step_program_device_token() noexcept { return device_tokens_.data(); }
     [[nodiscard]] auto* step_program_reply() noexcept { return replies_.get(); }
+
+    static constexpr unsigned max_device_pick_rows = exec::kCohortTableMaxRows;
+    struct DevicePicks {
+        const std::uint32_t* tokens;
+        __device__ std::uint32_t operator()(unsigned row) const { return tokens[row]; }
+    };
+    [[nodiscard]] DevicePicks device_picks() const { return {device_tokens_.data()}; }
 
 private:
     unsigned capacity_, vocabulary_, chunks_;

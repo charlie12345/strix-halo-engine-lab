@@ -675,17 +675,17 @@ void cuda_sp4_decode_band() {
 void profile_parity() {
     {
         constexpr auto rows_switch = "STRIX_CUDA_COHORT_ROWS";
-        constexpr auto legacy_switch = "STRIX_INKLING_CUDA_COHORT64";
         mini::MiniServeOptions options;
         options.tier = strix::profile::Name::standard;
         options.slots = 128U;
         set_env(rows_switch, nullptr);
-        set_env(legacy_switch, nullptr);
         const auto incumbent = mini::mini_cuda_cohort_capacity(options, true);
-        require(incumbent.rows == 32U && incumbent.slots == 64U, "CUDA keeps the default packed capacity");
-        set_env(legacy_switch, "1");
-        const auto legacy = mini::mini_cuda_cohort_capacity(options, true);
-        require(legacy.rows == 64U && legacy.slots == 64U, "CUDA keeps the explicit EXACT 64-row route");
+        require(incumbent.rows == 64U && incumbent.slots == 64U,
+                "CUDA serves the default packed reservation in one 64-row pass");
+        options.slots = 8U;
+        const auto narrow = mini::mini_cuda_cohort_capacity(options, true);
+        require(narrow.rows == 8U && narrow.slots == 8U, "the default pass never exceeds the reservation");
+        options.slots = 128U;
         set_env(rows_switch, "32");
         const auto short_pass = mini::mini_cuda_cohort_capacity(options, true);
         set_env(rows_switch, "512");
@@ -693,7 +693,6 @@ void profile_parity() {
         require(short_pass.rows == 32U && wide_pass.rows == 128U && short_pass.slots == wide_pass.slots,
                 "the CUDA row override preserves the explicit reservation across A/B arms");
         set_env(rows_switch, nullptr);
-        set_env(legacy_switch, nullptr);
 
         constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
         constexpr auto lane_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";

@@ -143,7 +143,9 @@ inline constexpr strix::profile::LadderRow product_ladder_rows[] = {
      .speedup = 1.37, .noise = 0.10,  // the lower measured ratio of the band (2,049; 8,192 gave x1.50)
      .receipt = "GLM pair 8K FAST bundle vs EXACT cores (gate v2 8K route replay PASS), docs/optimizations.md#glm-pf-wmma-x; "
                 "lower edge 2,049: EXACT 3.83 s, FAST 2.79 s (x1.37); 4,096: x1.47",
-     .identity = "v1", .band_bound = true, .band_evidence = {{2049, 4096, 8192}, {2304, 8192}, kFastGatePfWmma, false}}};
+     .identity = "v1", .band_bound = true, .band_evidence = {{2049, 4096, 8192}, {2304, 8192}, kFastGatePfWmma, false}},
+    // Sealed GLM long-band rows are bound here by promotion ID.
+};
 #undef STRIX_GLM_TURBO_ARM
 // Serve shares the measured unscoped timing bands with the CLI. Above their edge it uses the scoped promotion key
 // exclusively; the legacy TURBO literal cannot qualify a served request.

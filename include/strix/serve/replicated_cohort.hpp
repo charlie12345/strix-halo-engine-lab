@@ -77,6 +77,10 @@ public:
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override;
     [[nodiscard]] std::uint32_t max_round_verify_rows() const override { return local_.max_round_verify_rows(); }
     [[nodiscard]] CohortVerifyWork verify_work() const override { return local_.verify_work(); }
+    [[nodiscard]] bool supports_decode_overlap() const override { return local_.supports_decode_overlap(); }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        local_.with_decode_overlap(overlap, forward);
+    }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override;
     [[nodiscard]] bool supports_final_logits() const override;

@@ -5,10 +5,33 @@
 #include "core/iu4_rows_plan.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/onfly_i4.hpp"
+#include "strix/q6p_registry.hpp"
+
+#include <optional>
 
 #include <cstdint>
 
 namespace strix {
+inline constexpr std::string_view kQwenDecodeQ4Suffix = ".decode-q4-g64-v1.lowbit-pack";
+inline bool qwen_decode_q4_hc_down(std::string_view name) {
+    return name.starts_with("blk.") && (name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_ffn_down.weight"));
+}
+inline bool qwen_decode_q4_hc_up(std::string_view name) {
+    return name.starts_with("blk.") && (name.ends_with(".hc_attn_up.weight") || name.ends_with(".hc_ffn_up.weight"));
+}
+inline std::optional<q6p::iu4::Layout> qwen_decode_q4_layout(const ManifestTensor& t) {
+    if (t.ggml_type != 8U || t.dimensions.size() != 2U) return std::nullopt;
+    const auto k = t.dimensions[0], n = t.dimensions[1];
+    if (!k || k > UINT32_MAX || k % 128U || !n || n > UINT32_MAX || t.byte_size != n * (k / 32U) * 34U)
+        return std::nullopt;
+    if (t.name == "output.weight" || (k == 10240U && n == 320U && qwen_decode_q4_hc_down(t.name)))
+        return q6p::iu4::Layout::q4_g64;
+    // GDN input and QSA stay on the incumbent GDN overlay or Q6P32.
+    constexpr unsigned dense = onfly_i4::gdn_out | onfly_i4::shared_expert;
+    if (t.name.starts_with("blk.") && onfly_i4::dispatch_width(k) && (onfly_i4::classify(t.name) & dense))
+        return q6p::iu4::Layout::tiled;
+    return std::nullopt;
+}
 inline bool qwen_onfly_i4_candidate(const ManifestTensor& t, const onfly_i4::Resolved& r) {
     const unsigned group = onfly_i4::classify(t.name);
     if (!group || !(r.groups & group) || t.ggml_type != 8U || t.dimensions.size() != 2U) return false;

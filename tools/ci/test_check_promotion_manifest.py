@@ -75,6 +75,29 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new incumbent receipt"):
             validate_sources([], {}, {"fixture": {"incumbent": 1}}, {})
 
+    def test_named_device_class_matches_product_words(self):
+        with tempfile.TemporaryDirectory() as d:
+            gate, timing = (Path(d) / path for path in ("gate.json", "timing.json"))
+            gate.write_text(json.dumps(self.gate))
+            timing.write_text(json.dumps(self.timing))
+            entry = seal(self.draft, gate, timing)
+        for device, product, matches in (
+            ("gfx1151/Device-A", "Device A", True),
+            ("gfx1151/Device-A", "AMD Device A Graphics", True),
+            ("gfx1151/Device-A", "Device AB", False),
+            ("gfx1151/Device-B", "Device A", False),
+            ("gfx1151/", "Device A", False),
+            ("gfx1200/Device-A", "Device A", False),
+        ):
+            with self.subTest(device=device, product=product):
+                reference = self.draft["reference"].replace("|Device A|", f"|{product}|")
+                named = {**entry, "device": device, "reference": reference}
+                if matches:
+                    self.assertGreater(validate(named), 1.02)
+                else:
+                    with self.assertRaisesRegex(ValueError, "device class|full device"):
+                        validate(named)
+
     def test_literal_rule_reads_designated_initializers_only(self):
         self.assertTrue(DESIGNATED_PROMOTION.search('LadderRow{.phase = p, .promotion = id}'))
         self.assertTrue(DESIGNATED_PROMOTION.search("{\n    .promotion = name,"))

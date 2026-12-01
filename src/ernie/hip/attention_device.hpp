@@ -649,12 +649,23 @@ private:
         dd::attend_sink_keys<kWidth, dd::DeclaredExpMath>(p, q_, q_, cache_, cache_, heads, sinks_ + std::size_t{r} * kHalfHeads,
                                                           keys, stream);
         STRIX_ERNIE_ATT(hipGetLastError());
+        // Folded value-head mix begins with this very BF16 store. Move it before the wire pack in wide prefill.
+        if (join.uses_bf16())
+            STRIX_ERNIE_ATT(elements(std::size_t{n} * kQh, core::row_transforms::Bf16Round{heads}, stream));
         join.join_into(n, kQh, ctx_, stream);  // ctx_ [n][64][512]
         step_next(clock_, Step::hca_out, stream);
-        STRIX_ERNIE_ATT(head_mix(ctx_, mix_, n, kWidth, {true, 448U}, stream));
-        STRIX_ERNIE_ATT(rope(mix_, n, pos, 64U, kQ, kWidth, 448U, true, stream));
-        STRIX_ERNIE_ATT(copy(mix_ + std::size_t{r} * kGroupsH * kGroupIn, hg_, kGroupIn, kGroupsH, n, kQ, kGroupIn, kGroupIn,
-                             std::size_t{n} * kGroupIn, stream));
+        if (join.uses_bf16()) {
+            STRIX_ERNIE_ATT((attn_core::value_head_mix::folded_slice<64U, kHalfHeads>(
+                ctx_, folded_, mix_, n, kWidth, r * kHalfHeads, stream, {false, 448U})));
+            STRIX_ERNIE_ATT(rope(mix_, n, pos, kHalfHeads, kQh, kWidth, 448U, true, stream));
+            STRIX_ERNIE_ATT(copy(mix_, hg_, kGroupIn, kGroupsH, n, kQh, kGroupIn, kGroupIn,
+                                 std::size_t{n} * kGroupIn, stream));
+        } else {
+            STRIX_ERNIE_ATT(head_mix(ctx_, mix_, n, kWidth, {true, 448U}, stream));
+            STRIX_ERNIE_ATT(rope(mix_, n, pos, 64U, kQ, kWidth, 448U, true, stream));
+            STRIX_ERNIE_ATT(copy(mix_ + std::size_t{r} * kGroupsH * kGroupIn, hg_, kGroupIn, kGroupsH, n, kQ,
+                                 kGroupIn, kGroupIn, std::size_t{n} * kGroupIn, stream));
+        }
         std::array<Matrix, kGroupsH> groups;
         std::array<Projection, kGroupsH> projections;
         for (unsigned g = 0; g < kGroupsH; ++g) {

@@ -870,22 +870,79 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
 }
 #endif
 
-inline int mixed_windows(const char* checkpoint, weight::FormatId storage) {
-    constexpr unsigned slots = 8U, physical = 16U, context = 256U;
+inline int greedy_prefix_probe() {
+    constexpr unsigned vocabulary = 16U, lanes = core::ResidentGreedy::max_device_pick_rows >= 128U ? 64U : 8U;
+    constexpr unsigned rows = lanes * 2U, rounds = 200U;
+    std::array<session::SlotRows, lanes> groups{};
+    std::array<std::span<const unsigned>, lanes> stops{};
+    std::array<unsigned, rows> ids{}, picks{};
+    std::array<unsigned, lanes> expected{}, keep{};
+    std::array<float, rows * vocabulary> scores{};
+    for (unsigned lane = 0; lane < lanes; ++lane) {
+        groups[lane] = {lane, 2U};
+        const auto row = lane * 2U;
+        ids[row + 1U] = 4U;
+        picks[row] = lane % 3U == 0U ? 3U : 4U;
+        picks[row + 1U] = 5U;
+        if (lane % 3U == 1U) stops[lane] = std::span(picks).subspan(row, 1U);
+        scores[row * vocabulary + picks[row]] = 1.0F;
+        scores[(row + 1U) * vocabulary + picks[row + 1U]] = 1.0F;
+        expected[lane] = serve::greedy_window_keep(std::span(ids).subspan(row, 2U),
+                                                  std::span(picks).subspan(row, 2U), stops[lane]);
+    }
+    device::native::StreamOwner stream;
+    device::native::Buffer<float> logits(scores.size());
+    device::native::copy(logits.data(), scores.data(), sizeof(scores), device::native::host_to_device, stream.get());
+    device::native::synchronize(stream.get());
+    core::ResidentGreedy picker(rows, vocabulary);
+    core::CohortGreedyPrefix prefix;
+    const auto run = [&](bool gpu) {
+        if (gpu && !prefix.prepare(groups, ids, stops)) throw std::logic_error("prefix probe geometry declined");
+        picker.enqueue_rows(logits.span(), rows, vocabulary, stream.get());
+        if (gpu) prefix.enqueue(lanes, picker, stream.get());
+        device::native::synchronize(stream.get());
+        if (gpu) prefix.read(keep);
+        else for (unsigned lane = 0; lane < lanes; ++lane) {
+            const auto row = lane * 2U;
+            const std::array<unsigned, 2U> top{picker.token(row), picker.token(row + 1U)};
+            keep[lane] = serve::greedy_window_keep(std::span(ids).subspan(row, 2U), top, stops[lane]);
+        }
+        if (keep != expected) throw std::runtime_error("batched greedy prefix probe differs from host decisions");
+    };
+    run(false);
+    run(true);
+    std::array<double, 2U> us{};
+    for (unsigned i = 0; i < rounds; ++i) for (unsigned arm = 0; arm < 2U; ++arm) {
+        const auto mode = (arm + i) % 2U;
+        const auto start = std::chrono::steady_clock::now();
+        run(mode != 0U);
+        us[mode] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    }
+    std::cout << "PASS greedy prefixes lanes=" << lanes << " rows=" << rows << " mean_host_us=" << us[0] / rounds
+              << " mean_device_us=" << us[1] / rounds << '\n';
+    return 0;
+}
+
+inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide = false) {
+    constexpr unsigned context = 256U;
+    const unsigned slots = wide ? 64U : 8U, physical = wide ? 128U : 16U;
+#if defined(__HIPCC__)
+    if (wide) throw std::invalid_argument("wide mixed windows require the CUDA row table");
+#endif
     constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
-    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, 64U, true,
+    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
         MiniResidentBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
         MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical);
     auto& decoder = *owned;
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
     const auto round_rows = decoder.max_mixed_round_rows();
     MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, round_rows);
-    std::array<serve::CohortGroup, slots> groups{};
-    std::array<unsigned, slots> keep{};
-    std::array<std::size_t, slots> offsets{};
+    std::vector<serve::CohortGroup> groups(slots);
+    std::vector<unsigned> keep(slots);
+    std::vector<std::size_t> offsets(slots);
     std::vector<unsigned> input, expected, actual;
     for (unsigned slot = 0; slot < slots; ++slot) {
-        const auto count = 2U + slot % (depth - 1U);
+        const auto count = wide ? 2U : 2U + slot % (depth - 1U);
         groups[slot] = {slot, count, false};
         keep[slot] = slot % (count + 1U);
         offsets[slot] = input.size();
@@ -918,22 +975,60 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage) {
         return step;
     };
 
-    std::array<LaneStep, slots> solo{};
+    std::vector<LaneStep> solo(slots);
     for (unsigned slot = 0; slot < slots; ++slot) {
         prefill(slot);
         const auto rows = groups[slot].rows;
-        cohort.verify(std::span(groups).subspan(slot, 1U), std::span(input).subspan(offsets[slot], rows),
-                      std::span(expected).subspan(offsets[slot], rows));
+        const auto group = std::span(groups).subspan(slot, 1U);
+        const auto window = std::span(input).subspan(offsets[slot], rows);
+        const auto picks = std::span(expected).subspan(offsets[slot], rows);
+        if (slot % 3U == 0U) {
+            // Make an accepted draft so the matching-stop case exercises the
+            // difference between a kept input and the emitted terminal pick.
+            cohort.verify(group, window, picks);
+            const unsigned discard = 0U;
+            cohort.commit_or_abort(std::span(&discard, 1U));
+            window[1] = picks[0];
+        }
+        cohort.verify(group, window, picks);
         cohort.commit_or_abort(std::span(keep).subspan(slot, 1U));
         solo[slot] = observe(slot);
         cohort.release(slot);
         prefill(slot);
     }
 
-    cohort.verify(groups, input, actual);
+    std::vector<std::span<const unsigned>> stops(slots);
+    for (unsigned slot = 0; slot < slots; slot += 6U) stops[slot] = std::span(expected).subspan(offsets[slot], 1U);
+    std::vector<unsigned> device_keep(slots);
+    const bool prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX", false);
+    const auto verify = [&] {
+        if (prefix) {
+            if (!cohort.verify_greedy_prefixes(groups, input, actual, stops, device_keep))
+                throw std::logic_error("mixed fixture declined batched greedy decisions");
+            for (unsigned slot = 0; slot < slots; ++slot) {
+                const auto n = groups[slot].rows;
+                const auto verdict = serve::greedy_window_keep(std::span(input).subspan(offsets[slot], n),
+                    std::span(actual).subspan(offsets[slot], n), stops[slot]);
+                if (device_keep[slot] != verdict) throw std::logic_error("mixed greedy prefix differs from host decision");
+            }
+        } else {
+            cohort.verify(groups, input, actual);
+        }
+    };
+    verify();
+    if (wide) {
+        std::vector<unsigned> discard(slots, 0U);
+        cohort.commit_or_abort(discard);
+        verify();
+    }
     const auto work = cohort.verify_work();
-    if (work.passes < 2U || work.max_pass_rows > physical || actual != expected)
+    if ((wide ? work.passes != 1U : work.passes < 2U) || work.max_pass_rows > physical || actual != expected)
         throw std::runtime_error("mixed window pass plan or verified picks differ");
+#if !defined(__HIPCC__)
+    if (wide && serve::mixed_program_enabled() && decoder.cohort_programs().enabled &&
+        MiniResidentBackend::resolve_step_graphs() && work.replays != 1U)
+        throw std::runtime_error("wide mixed window graph did not replay");
+#endif
     cohort.commit_or_abort(keep);
     for (unsigned slot = 0; slot < slots; ++slot)
         if (observe(slot) != solo[slot]) throw std::runtime_error("mixed window resumed logits or committed state differ");
@@ -947,9 +1042,12 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage) {
 int main(int argc, char** argv) {
     using namespace strix;
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--greedy-prefix-no-model")
+            return inkling2::test::greedy_prefix_probe();
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
-                 "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] [--mixed-windows]");
+                 "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] "
+                 "[--mixed-windows | --wide-mixed-windows]");
 #if !defined(__HIPCC__)
         if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {
             if (argc != 7)
@@ -960,7 +1058,7 @@ int main(int argc, char** argv) {
 #endif
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
-        bool served_prefill = false, graph_times = false, mixed_windows = false;
+        bool served_prefill = false, graph_times = false, mixed_windows = false, wide_mixed_windows = false;
 #if !defined(__HIPCC__)
         bool split_slots = false, wide_slots = false;
 #endif
@@ -974,6 +1072,7 @@ int main(int argc, char** argv) {
             else if (option == "--served-prefill") served_prefill = true;
             else if (option == "--graph-times") graph_times = true;
             else if (option == "--mixed-windows") mixed_windows = true;
+            else if (option == "--wide-mixed-windows") wide_mixed_windows = true;
 #if !defined(__HIPCC__)
             else if (option == "--split-slots") split_slots = true;
             else if (option == "--wide-slots") wide_slots = true;
@@ -986,8 +1085,8 @@ int main(int argc, char** argv) {
                 prompt_lengths = inkling2::test::parse_served_prompts(argv[++i]);
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
-        if (mixed_windows)
-            return inkling2::test::mixed_windows(argv[1], storage);
+        if (mixed_windows || wide_mixed_windows)
+            return inkling2::test::mixed_windows(argv[1], storage, wide_mixed_windows);
         if (served_prefill)
             return inkling2::test::served_prefill(argv[1], storage, prompt_lengths);
         if (held_back != 0U)

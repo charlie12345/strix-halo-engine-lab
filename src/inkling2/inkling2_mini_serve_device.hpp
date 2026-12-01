@@ -43,8 +43,16 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto capacity = kServeHip ? exec::CohortDecodeCapacity{requested, requested}
         : mini_cuda_cohort_capacity(opt, packed_decode);
     const auto [rows, slot_cap] = capacity;
-    // Draft verification still uses the short descriptor. Its policy is independent of plain decode width.
-    const auto verify_pass = kServeHip ? rows : std::min(rows, exec::kStepMaxRows);
+    // The physical row cap of a CUDA pass: the explicit STRIX_CUDA_COHORT_ROWS override, else the cohort table cap.
+    const auto cohort_override = exec::cuda_cohort_row_override();
+    const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
+    // Reserve verify rows independently of the plain decode width. A wider
+    // CUDA pass uses the same table geometry as the wide decode programs.
+    const auto mixed_wide_rows = kServeHip || !packed_decode ? 0U :
+        envcfg::number<unsigned>("STRIX_INKLING_MIXED_VERIFY_ROWS", 0U, 0U,
+            std::min(row_limit, MiniResidentDecoder::kMixedVerifyWidePassLimit));
+    const auto mixed_pass_limit = std::max(MiniResidentDecoder::kMixedVerifyPassLimit, mixed_wide_rows);
+    const auto verify_pass = kServeHip ? rows : std::max(std::min(rows, exec::kStepMaxRows), mixed_wide_rows);
     // A split round can stage packed windows across physical passes.
     const bool mixed_requested = serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
     const bool split_spec_default = (packed_decode && mixed_requested) ||
@@ -159,7 +167,7 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             const auto spec_limit = mini_serve_speculation_limit(opt, packed_decode, slot_cap);
             const auto mixed_verify_rows = wants_windows && spec_limit > 1U
-                ? std::min(MiniResidentDecoder::kMixedVerifyPassLimit, spec_limit * kMiniMaxVerifyRows) : 0U;
+                ? std::min(mixed_pass_limit, spec_limit * kMiniMaxVerifyRows) : 0U;
             const auto tensor_formats = mini_tensor_weights(opt.weight_options.tier, kServeHip, scope.device_class, extent);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
@@ -417,6 +425,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " chunk_slot_floor " << chunk_slot_floor
               << " weight_routing " << (cohort->live_decode_weight_routes() ? "live-width" : "instance")
               << " physical_rows " << cohort->rows_per_forward() << " round_rows " << cohort->rows_per_round()
+              << " verify_rows " << cohort->max_batch_verify_rows()
               << " wide_cohort " << (!kServeHip && std::min(rows, lanes) > exec::kStepMaxRows ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
               << " prefill_chunk " << chunk_rows

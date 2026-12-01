@@ -87,6 +87,7 @@
 #include "relative_bias.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/long_context_plan.hpp"
+#include "strix/hip/legacy_launch.hpp"
 
 namespace strix::attn_core::dense {
 

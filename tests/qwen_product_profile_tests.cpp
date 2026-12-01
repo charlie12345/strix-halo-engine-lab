@@ -309,6 +309,34 @@ void q6p_promotion() {
     for (const auto tier : {p::Name::standard, p::Name::fast, p::Name::quality})
         check(!pr::resolve(tier, in).find("decode_q6p"), "other tiers do not inherit TURBO Q6P32");
 
+    // A mixed Q4 promotion extends the already admitted Q6P32 arm and binds the candidate sidecar.
+    const std::string mixed = low + "|decode-q4=" + std::string(64U, 'b');
+    in.decode_q4_regime = *in.decode_regime;
+    in.decode_q4_regime->promotion_execution = mixed;
+    const auto mixed_baseline = pr::resolve(p::Name::turbo, in);
+    const auto* q4_off = mixed_baseline.find("decode_q4");
+    check(q4_off && q4_off->value == "0" && q4_off->promotion_reference.find("decode_q6p=1{q6p32-wsq-v1}") != std::string::npos,
+          "a dormant Q4 row prices the incumbent Q6P32 arm");
+    const std::array both{sealed.front(), p::LadderRow{.lever = "decode_q4", .value = "1", .tier = p::Name::turbo,
+        .phase = p::Phase::decode, .device = "gfx1151", .min_context = 2048U, .max_context = 4095U,
+        .min_lanes = 1U, .max_lanes = 1U, .speedup = 1.10, .noise = 0.02, .receipt = "fixture",
+        .over = q4_off->promotion_reference, .identity = "decode-q4-g64-mixed-v1", .band_bound = true,
+        .band_evidence = {{2048U, 4095U}, {2048U, 4095U}, "fixture"}, .promotion = "q4-fixture"}};
+    in.ladder = both;
+    check(pr::resolve(p::Name::turbo, in).find("decode_q4")->value == "1", "sealed Q4 arm selects without a flag");
+    const Env opt_out{{"STRIX_QWEN_DECODE_Q4", "0"}};
+    in.env = lookup(opt_out);
+    check(pr::resolve(p::Name::turbo, in).find("decode_q4")->value == "0", "explicit Q4 opt-out wins");
+    const Env q6_out{{"STRIX_QWEN_DECODE_Q6P", "0"}};
+    in.env = lookup(q6_out);
+    check(pr::resolve(p::Name::turbo, in).find("decode_q4")->value == "0", "Q6 opt-out changes the promotion denominator");
+    in.env = lookup(empty);
+    const std::string wrong = low + "|decode-q4=" + std::string(64U, 'c');
+    in.decode_q4_regime->promotion_execution = wrong;
+    check(pr::resolve(p::Name::turbo, in).find("decode_q4")->value == "0", "changing the Q4 pack invalidates the seal");
+    in.decode_q4_regime.reset();
+    check(pr::resolve(p::Name::turbo, in).find("decode_q4")->value == "0", "absent Q4 pack leaves Q4 off");
+
     // Once a node seal is present, exercise its actual reference at both band ends.
     in.ladder = {};
     for (const auto& row : pr::ladder_rows) {

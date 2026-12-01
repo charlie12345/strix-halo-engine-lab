@@ -106,6 +106,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     result.state_d1 = add(result.state_d1, decode_pool);
     result.device_base = add(result.device_base, decode_pool);
     result.workspace = add(add(plan.arena.physical.total_bytes, 65552U),plan.qsa_score_ring_workspace_bytes);
+    result.largest_arena_bytes = plan.arena.physical.total_bytes;
     const auto map_bytes = mul(plan.logit_row_indices.size(), sizeof(std::uint32_t));
     RegisteredPrefillPlan registered;
     const bool registered_mtp=options.rotary.mode()==RotaryMode::yarn && options.mtp.enabled;
@@ -144,6 +145,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     geometry.primary_compact_bytes = add(geometry.ring_bytes,geometry.terminal_logits_bytes);
     for (const auto rows : options.known_prefix_tail_rows) {
         const auto tail = make_plan(rows);
+        result.largest_arena_bytes = std::max(result.largest_arena_bytes,tail.arena.physical.total_bytes);
         if (registered_mtp)
             registered.growth=add(registered.growth,add(add(tail.arena.physical.total_bytes,add(8U,union_bytes)),
                 add(tail.host_metadata_payload_bytes,tail.qsa_score_ring_workspace_bytes)));

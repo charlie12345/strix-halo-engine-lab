@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/device_decode_readback.hpp"
+
 #include "strix/lowprec/moe_projection.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "core/row_transforms.hpp"
@@ -60,22 +62,17 @@ inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLa
 struct MiniCohortLanes {
     state::LaneView lanes;
     std::array<std::uintptr_t, kMiniLaneStates> base;
-    // Mixed steps: the tape base of each append group's slot (group order = window order of the step block), so a
-    // visit's tape pointer of a taped group gives the tape plane offset (uniform per slot, like the other planes).
-    std::array<std::uintptr_t, exec::kStepMaxRows> tape_base{};
-    std::uint32_t tape_groups = 0U;
+    // A taped group supplies the visit offset, which is the same in every slot.
+    std::uintptr_t tape_base = 0U;
+    std::size_t tape_group = 0U;
 
     // The tape plane of one stream of a visit: from the first group whose tape is bound; none when no group tapes.
     template <class Groups>
     [[nodiscard]] state::LanePlane tape_plane(const Groups& groups, unsigned stream) const {
-        for (std::size_t i = 0; i < groups.size() && i < tape_groups; ++i) {
-            const auto tape = groups[i].state.tape[stream];
-            if (tape.empty() || tape_base[i] == 0U) continue;
-            const auto at = reinterpret_cast<std::uintptr_t>(tape.data());
-            if (at < tape_base[i]) throw std::logic_error("Inkling 2 Mini: lane tape outside its slot");
-            return {kMiniLaneTape, static_cast<std::uint64_t>(at - tape_base[i])};
-        }
-        return {state::kNoLanePlane, 0U};
+        if (tape_base == 0U || groups[tape_group].state.tape[stream].empty()) return {state::kNoLanePlane, 0U};
+        const auto at = reinterpret_cast<std::uintptr_t>(groups[tape_group].state.tape[stream].data());
+        if (at < tape_base) throw std::logic_error("Inkling 2 Mini: lane tape outside its slot");
+        return {kMiniLaneTape, static_cast<std::uint64_t>(at - tape_base)};
     }
 
     [[nodiscard]] state::LanePlane plane(std::uint32_t which, const void* address) const {
@@ -674,6 +671,7 @@ public:
 #if !defined(__HIPCC__)
         mixed_graphs_.reset();
         if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
+        if (wide_mixed_graphs_) wide_mixed_graphs_->reset();
 #endif
     }
 
@@ -683,6 +681,7 @@ public:
 #if !defined(__HIPCC__)
         mixed_graphs_.invalidate();
         if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
+        if (wide_mixed_graphs_) wide_mixed_graphs_->invalidate();
 #endif
     }
 
@@ -752,21 +751,10 @@ public:
     // make_cohort_window_step): one captured graph per program width over their own device step block, so the decode
     // cohort programs of the same width stay installed. Lane mode as above; the lane kernels read the windows from
     // the block (state::lane_continues_window) and the staged windows' tapes through the slot directory.
-    [[nodiscard]] exec::StepBlock* mixed_block() { return mixed_graphs_.block(); }
-    [[nodiscard]] const auto& mixed_graphs() const noexcept { return mixed_graphs_; }
-    template <class MakeLanes, class Work>
-    bool try_mixed_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
-                         const exec::CohortProgramKey& key) {
-        return mixed_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
-            [&] {
-                struct Leave {
-                    std::optional<MiniCohortLanes>& active;
-                    ~Leave() { active.reset(); }
-                } leave{cohort_lanes_};
-                cohort_lanes_ = make_lanes();
-                clear_flags();
-                work();
-            }, key);
+    [[nodiscard]] auto& mixed_graphs() noexcept { return mixed_graphs_; }
+    [[nodiscard]] auto& wide_mixed_graphs(unsigned capacity) {
+        if (!wide_mixed_graphs_) wide_mixed_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+        return *wide_mixed_graphs_;
     }
 #endif
     [[nodiscard]] const session::StepDescriptor* capture_descriptor() const noexcept {
@@ -950,30 +938,45 @@ public:
 
     [[nodiscard]] std::span<const unsigned> resident_verify_flags() { return active_flags(); }
 
+    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
+        if (decode_readback_.reserve(flags_.span().size() + 1U)) overlap.bind(decode_overlap_, forward);
+        else forward();
+    }
+
     void finish() {
         if (window_program_ && window_program_->resident_finish) {
             (*window_program_->resident_finish)();
             return;
         }
-        std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
         const auto active = active_flags().size();
+        if (decode_overlap_) {
+#if defined(__HIPCC__)
+            const unsigned* fp8_failure = nullptr;
+#else
+            const unsigned* fp8_failure = prompt_fp8_chunk() ? prompt_fp8_->activation.sticky_failure : nullptr;
+#endif
+            const auto reply = decode_readback_.receive(stream_, *decode_overlap_, active + (fp8_failure != nullptr),
+                [&](auto staging, auto copy) {
+                    copy(staging.first(active), flags_.data());
+                    if (fp8_failure) copy(staging.last(1U), fp8_failure);
+                });
+            validate_finish(reply.first(active), fp8_failure ? reply.back() : 0U);
+            return;
+        }
+        std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
         // Packed cohort rows (served route lever) can route more rows than the verify window: a host copy that grows
         // once to the widest routed call.
         if (active > storage.size() && host_flags_.size() < active) host_flags_.resize(active);
         const auto flags = active > storage.size() ? std::span(host_flags_).first(active) : std::span(storage).first(active);
         mini_gpu::copy(flags.data(), flags_.data(), flags.size_bytes(), mini_gpu::device_to_host, stream_);
-#if !defined(__HIPCC__)
         unsigned fp8_failure = 0U;
+#if !defined(__HIPCC__)
         if (prompt_fp8_chunk())
             mini_gpu::copy(&fp8_failure, prompt_fp8_->activation.sticky_failure, sizeof(fp8_failure),
                            mini_gpu::device_to_host, stream_);
 #endif
         mini_gpu::synchronize(stream_);
-#if !defined(__HIPCC__)
-        if (fp8_failure != 0U) throw std::runtime_error("Inkling 2 Mini: nonfinite FP8 attention activation");
-#endif
-        if (std::ranges::any_of(flags, [](unsigned flag) { return flag != 0U; }))
-            throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
+        validate_finish(flags, fp8_failure);
     }
 
     template <class T>
@@ -2387,6 +2390,7 @@ private:
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
     std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
+    std::unique_ptr<exec::CohortTableGraphs> wide_mixed_graphs_;
 #endif
     std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
@@ -2443,7 +2447,14 @@ private:
     bool step_graphs_;
     std::function<void(unsigned)> cold_load_;
     unsigned route_flag_rows_ = 1U;
+    static void validate_finish(std::span<const unsigned> flags, unsigned fp8_failure) {
+        if (fp8_failure != 0U) throw std::runtime_error("Inkling 2 Mini: nonfinite FP8 attention activation");
+        if (std::ranges::any_of(flags, [](unsigned flag) { return flag != 0U; }))
+            throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
+    }
     std::vector<unsigned> host_flags_;  // host copy of the route / attention status words of the last call
+    serve::DeviceDecodeReadback decode_readback_;
+    serve::DecodeOverlap* decode_overlap_ = nullptr;
     unsigned chunk_rows_ = 0U;
 #if defined(__HIPCC__)
     // Fused decode transitions (HIP), read once: the residual bank batch of each pass's controller messages

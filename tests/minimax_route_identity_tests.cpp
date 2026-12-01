@@ -106,6 +106,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/spec/selector/drafting.hpp",
     "src/spec/selector/drafting.cpp",
     "include/strix/spec/lane/propose_round.hpp",
+    "include/strix/spec/lane/round_depth.hpp",
     "src/serve/cohort_decode.cpp",
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
@@ -580,6 +581,7 @@ void refreshed_selector_proofs() {
         {"serve-cohort", "src/minimax/serve/minimax_control.hpp", "(hello.pflags & peer.pflags & kHelloCohortVote) != 0"},
         {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", "cohort_route = refused == nullptr;"},
         {"serve-cohort-prefix", "src/minimax/serve/serve_runtime.cpp", "cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U"},
+        {"serve-adaptive-draft-depth", "src/serve/cohort_decode.cpp", R"(envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth))"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},
         // Both pair entry points agree through the shared pair hello, which carries the route and profile fingerprints.

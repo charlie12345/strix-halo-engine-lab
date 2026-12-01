@@ -1,6 +1,8 @@
 // Host-only tests for the shared multi-request decoder (strix/serve/cohort_decode.hpp) over a fake engine.
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/async_decode.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 
@@ -2075,7 +2077,117 @@ void test_lane_spec_regime() {
           strix::serve::max_draft_for_live(config, 64U) == 0U, "regime: no drafts above the regime");
 }
 
+namespace {
+
+class OverlapBackend final : public FakeBackend {
+public:
+    OverlapBackend() : FakeBackend(2U, 2U, 23U) {}
+
+    bool supports_decode_overlap() const override { return true; }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        ++bindings;
+        overlap.bind(current_, forward);
+        check(overlap.prepared() && current_ == nullptr, "overlap ran once and unbound before returning");
+    }
+
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        for (std::size_t k = 0; k < groups.size(); ++k) {
+            const auto& group = groups[k];
+            check(group.rows == 1U && group.offset == k && group.position == ctx_.at(group.lane).size(),
+                  "overlap uses the live slot, position and input offset");
+            generation_.at(group.lane) = group.generation;
+            position_.at(group.lane) = group.position;
+        }
+        if (current_) {
+            check(!current_->prepared(), "overlap starts with a new continuation");
+            current_->prepare_next();
+            current_->prepare_next();
+        }
+        FakeBackend::verify(groups, tokens, top);
+        for (std::size_t k = 0; k < groups.size(); ++k) pick_.at(groups[k].lane) = top[k];
+    }
+
+    bool samples_on_device() const override { return true; }
+    bool samples_in_round() const override { return true; }
+    void sample_round(std::span<CohortSample> lanes) override {
+        for (auto& sample : lanes) {
+            check(sample.sampler && sample.sampler->policy().temperature > 0.0F &&
+                  sample.generation == generation_.at(sample.lane) && sample.position == position_.at(sample.lane) + 1U,
+                  "overlap keeps the current sampler, slot generation and decision position");
+            sample.token = pick_.at(sample.lane);
+            ++sampled;
+        }
+    }
+
+    std::uint64_t bindings = 0, sampled = 0;
+
+private:
+    DecodeOverlap* current_ = nullptr;
+    std::array<std::uint64_t, 2> generation_{}, position_{};
+    std::array<std::uint32_t, 2> pick_{};
+};
+
+void test_decode_overlap() {
+    OverlapBackend backend;
+    CohortConfig config;
+    config.max_draft = 0U;
+    config.trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
+    CohortDecoder decoder(backend, config);
+    CohortRequest first;
+    first.id = 1U;
+    first.prompt = {1U, 2U};
+    first.max_tokens = 8U;
+    first.stop = {next_id(first.prompt, 23U)};
+    CohortRequest sampled;
+    sampled.id = 2U;
+    sampled.prompt = {4U, 7U};
+    sampled.max_tokens = 7U;
+    sampled.sampling.temperature = 0.7F;
+    CohortRequest last;
+    last.id = 3U;
+    last.prompt = {3U, 8U};
+    last.max_tokens = 8U;
+    std::uint32_t published = 0U;
+    last.publish = [&](std::span<const std::uint32_t> ids) {
+        published += static_cast<std::uint32_t>(ids.size());
+        return published < 3U;
+    };
+    const auto expected_first = solo(first, 23U);
+    const auto expected_sampled = solo(sampled, 23U);
+    auto expected_last = solo(last, 23U);
+    expected_last.resize(3U);
+    decoder.submit(first);
+    decoder.submit(sampled);
+    decoder.submit(last);
+    decoder.run();
+    std::map<std::uint64_t, CohortResult> results;
+    for (auto& result : decoder.take_finished()) results.emplace(result.id, std::move(result));
+    check(results.size() == 3U && results[1U].ids == expected_first && results[2U].ids == expected_sampled &&
+          results[3U].ids == expected_last && results[3U].cancelled, "overlap keeps IDs through stop, slot reuse and cancel");
+    const bool enabled = strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE");
+    check(backend.sampled == sampled.max_tokens && backend.bindings == (enabled ? backend.forwards : 0U),
+          "overlap default and A/B switch use the same forwards and samples");
+
+    unsigned calls = 0;
+    auto prepare = [&]() noexcept { ++calls; };
+    DecodeOverlap overlap(prepare);
+    DecodeOverlap* active = nullptr;
+    try {
+        overlap.bind(active, [&] {
+            active->prepare_next();
+            active->prepare_next();
+            throw std::runtime_error("late failure");
+        });
+    } catch (const std::runtime_error&) {
+    }
+    check(calls == 1U && active == nullptr, "overlap consumes a continuation once and clears the binding on failure");
+}
+
+}  // namespace
+
 int main() {
+    test_decode_overlap();
     test_lane_spec_regime();
     test_sampled_resident_lane();
     test_draft_premium_gate(false);

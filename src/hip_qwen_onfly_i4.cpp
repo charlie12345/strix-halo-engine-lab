@@ -11,6 +11,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <optional>
@@ -29,6 +30,11 @@ HipQwenOnflyI4::~HipQwenOnflyI4() {
     if (!copies.empty())
         std::fprintf(stderr, "turbo-weights onfly: INT4 kernel launches %llu, registry hits %llu\n",
                      static_cast<unsigned long long>(q6p::iu4::launches.load()), static_cast<unsigned long long>(q6p::iu4::hits()));
+    if (decode_q4_bytes)
+        std::fprintf(stderr, "decode Q4 dispatch: dense=%llu head=%llu hc_down=%llu\n",
+            static_cast<unsigned long long>(q6p::iu4::decode_dense_launches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(q6p::iu4::decode_head_launches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(q6p::iu4::decode_hc_launches.load(std::memory_order_relaxed)));
     for (const auto& c : copies) {
         q6p::iu4::unregister_tensor(c.original, static_cast<const unsigned char*>(c.device));
     }
@@ -53,8 +59,9 @@ std::string HipQwenOnflyI4::receipt_json() const {
     auto identity = resolved.json();
     identity.pop_back();
     std::string out = "  \"qwen_onfly_i4\":" + identity + ",\"tensors\":" +
-        std::to_string(copies.size()) + ",\"source_q8_bytes\":" + std::to_string(source_bytes) + ",\"copy_bytes\":" +
-        std::to_string(copy_bytes) + ",\"skipped\":" + std::to_string(skipped) + ",\"convert_seconds\":" +
+        std::to_string(copies.size() - decode_q4_dense - decode_q4_head - decode_q4_hc) +
+        ",\"source_q8_bytes\":" + std::to_string(source_bytes - decode_q4_source_bytes) + ",\"copy_bytes\":" +
+        std::to_string(copy_bytes - decode_q4_bytes) + ",\"skipped\":" + std::to_string(skipped) + ",\"convert_seconds\":" +
         std::to_string(convert_seconds) + ",\"source_resident\":true,";
     if (resolved.converted()) {
         static constexpr char hex[] = "0123456789abcdef";
@@ -69,11 +76,30 @@ std::string HipQwenOnflyI4::receipt_json() const {
     return out + "}},\n";
 }
 using lowbit_iu4::converted_copy;
+QwenDecodeQ4Plan plan_qwen_decode_q4(const ModelManifest& manifest, const onfly_i4::Resolved& incumbent,
+    const lowbit_iu4::ConvertedPack& pack) {
+    QwenDecodeQ4Plan plan;
+    if (pack.pack.entries().empty()) throw std::invalid_argument("decode Q4 pack is empty");
+    for (const auto& entry : pack.pack.entries()) {
+        const auto tensor = std::ranges::find(manifest.tensors, entry.tensor, &ManifestTensor::name);
+        if (tensor == manifest.tensors.end()) throw std::invalid_argument("unknown decode Q4 tensor " + entry.tensor);
+        const auto layout = qwen_decode_q4_layout(*tensor);
+        if (!layout || entry.storage != weight::kQ4G64WeightStorage ||
+            entry.rows != tensor->dimensions[1] || entry.columns != tensor->dimensions[0] ||
+            (incumbent.active() && qwen_onfly_i4_candidate(*tensor, incumbent)))
+            throw std::invalid_argument("decode Q4 tensor conflicts with the admitted layout or GDN overlay: " + entry.tensor);
+        const auto bytes = *layout == q6p::iu4::Layout::tiled ? core::onfly::copy_bytes(entry.rows, entry.columns) : entry.bytes;
+        plan.device_bytes += bytes;
+        plan.staging_bytes = std::max(plan.staging_bytes, bytes + (*layout == q6p::iu4::Layout::tiled ? entry.bytes : 0U));
+    }
+    return plan;
+}
 using lowbit_iu4::open_converted_pack;
 std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest& manifest, const ModelRuntimeBinding& binding,
-                                                             const onfly_i4::Resolved& resolved, const std::string& model_path) {
+    const onfly_i4::Resolved& resolved, const std::string& model_path, const lowbit_iu4::ConvertedPack* decode_q4,
+    const std::string& decode_q4_tap) {
     auto owner = std::make_shared<HipQwenOnflyI4>(resolved);
-    if (!resolved.active()) return owner;
+    if (!resolved.active() && !decode_q4 && decode_q4_tap.empty()) return owner;
     if (binding.tensors.size() != manifest.tensors.size() || binding.manifest_layout_identity != manifest.layout_identity)
         throw std::invalid_argument("onfly INT4 binding differs from manifest");
     const auto begin = std::chrono::steady_clock::now();
@@ -85,25 +111,40 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
         q6p::iu4::tap_open(tap);
         std::fprintf(stderr, "onfly INT4: calibration tap open at %s (rows recorded, Q8_0 arithmetic)\n", tap);
     }
+    if (!decode_q4_tap.empty()) {
+        q6p::iu4::tap_open(decode_q4_tap);
+        std::fprintf(stderr, "decode Q4 calibration tap open at %s\n", decode_q4_tap.c_str());
+    }
     int allocation_device = 0;
     hip_check(hipGetDevice(&allocation_device), "onfly INT4 allocation device");
     for (std::size_t i = 0; i < manifest.tensors.size(); ++i) {
         const auto& t = manifest.tensors[i];
-        if (!qwen_onfly_i4_candidate(t, resolved)) continue;
+        const bool extra = decode_q4 && decode_q4->pack.entry(t.name);
+        const bool incumbent = resolved.active() && qwen_onfly_i4_candidate(t, resolved);
+        const bool capture = !decode_q4_tap.empty() && qwen_decode_q4_layout(t).has_value();
+        if (!extra && !incumbent && !capture) continue;
         const auto* runtime = find_runtime_tensor_binding(binding, static_cast<std::uint32_t>(i));
         if (!runtime || !runtime->address || runtime->bytes < t.byte_size) throw std::invalid_argument("onfly INT4 source binding is incomplete");
         const auto* original = reinterpret_cast<const void*>(runtime->address);
-        if (q6p::iu4::find(original)) { ++owner->skipped; continue; }
         const auto k = static_cast<std::uint32_t>(t.dimensions[0]), n = static_cast<std::uint32_t>(t.dimensions[1]);
-        const auto padded = core::onfly::padded_outputs(n), bytes = core::onfly::copy_bytes(n, k);
-        // Mixed widths: a converted pack holds the tensors coded at 4 bits; every other one keeps its Q8_0 rows.
-        if (converted && !converted_copy(*converted, t.name, n, k, host_copy)) { ++owner->kept_q8; continue; }
+        if (capture) static_cast<void>(q6p::iu4::tap_name(original, t.name, n, k));
+        if (!extra && !incumbent) continue;
+        const auto layout = extra ? qwen_decode_q4_layout(t).value() : q6p::iu4::Layout::tiled;
+        if (q6p::iu4::find(original, layout)) {
+            if (extra) throw std::invalid_argument("decode Q4 tensor is already registered: " + t.name);
+            ++owner->skipped;
+            continue;
+        }
+        const auto* pack = extra ? decode_q4 : converted.get();
+        if (pack && !converted_copy(*pack, t.name, n, k, host_copy, layout)) { ++owner->kept_q8; continue; }
+        const auto padded = core::onfly::padded_outputs(n);
+        const auto bytes = pack ? host_copy.size() : core::onfly::copy_bytes(n, k);
         void* device = nullptr;
         hip_check(hipMalloc(&device, bytes), "onfly INT4 allocation");
         const std::shared_ptr<void> backing = lowbit_iu4::device_copy_backing(device, allocation_device);
         auto* base = static_cast<unsigned char*>(device);
         owner->copies.push_back({original, device, bytes, next_uma_owner_view_identity(), backing});
-        if (converted) {
+        if (pack) {
             hip_check(hipMemcpy(base, host_copy.data(), bytes, hipMemcpyHostToDevice), "converted INT4 upload");
         } else {
             hip_check(strix::core::convert_q8_0_iu4(static_cast<const std::uint8_t*>(original), static_cast<int>(k), static_cast<int>(n),
@@ -111,10 +152,18 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
                                                     resolved.scale_rule), "onfly INT4 convert");
             hip_check(hipStreamSynchronize(nullptr), "onfly INT4 convert sync");
         }
-        q6p::iu4::register_tensor(original, {base, n, k, backing});
+        q6p::iu4::register_tensor(original, {base, n, k, backing, layout, extra});
         if (q6p::iu4::tap_active()) static_cast<void>(q6p::iu4::tap_name(original, t.name, n, k));
         owner->copy_bytes += bytes;
         owner->source_bytes += t.byte_size;
+        if (extra) {
+            owner->decode_q4_bytes += bytes;
+            owner->decode_q4_source_bytes += t.byte_size;
+            if (layout == q6p::iu4::Layout::tiled) ++owner->decode_q4_dense;
+            else if (t.name == "output.weight") ++owner->decode_q4_head;
+            else ++owner->decode_q4_hc;
+            continue;
+        }
         const auto g = group_index(onfly_i4::classify(t.name));
         ++owner->group_tensors[g];
         owner->group_copy_bytes[g] += bytes;

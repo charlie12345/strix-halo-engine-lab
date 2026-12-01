@@ -1,4 +1,5 @@
 #include "strix/token_sampling.hpp"
+#include "strix/build_info.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/pair_sampling.hpp"
 #include "strix/serve/sampling_cli.hpp"
@@ -454,12 +455,18 @@ int main(int argc, char** argv) {
         }
         std::unique_ptr<strix::dist::Communicator> comm;
         std::shared_ptr<strix::glm::xfer::XferExchange> xfer_exchange;
-        bool turbo_prefill_pair = false;
+        bool turbo_prefill_pair = false, measured_prefill_pair = false;
         std::string_view pair_link = rd::kMeasuredPrefillLayouts[0];  // the negotiated layout (execution key)
         // The promotion scope (device product, pack content identity, route, ranks): read once, only when this run
         // spells the promotion key (a sealed pf_wmma row or STRIX_PROMOTION_KEY=1).
         const bool promotion_wanted = rd::promotion_key_wanted(rd::process_env());
-        const auto promotion = strix::profile::promotion_scope(promotion_wanted,
+        const char* promotion_request = strix::profile::promotion_key_request();
+        const bool promotion_capture = promotion_request != nullptr && std::string_view(promotion_request) == "1";
+        if (promotion_capture) {
+            constexpr auto build = strix::build_info_json();
+            std::fprintf(stderr, "strix-build-info %.*s\n", static_cast<int>(build.size()), build.data());
+        }
+        auto promotion = strix::profile::promotion_scope(promotion_wanted,
             promotion_wanted ? strix::device::hip_cost_device_identity() : std::string{}, opt.model_dir, "cli", opt.world);
         const char* lt = std::getenv("STRIX_GLM_LOAD_TEST");
         if (opt.world == 2 && !(lt != nullptr && std::string(lt) == "1")) {
@@ -469,8 +476,9 @@ int main(int argc, char** argv) {
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
             pair_link = rd::prefill_link(opened.usb4_topology.streams, opened.direct != nullptr);
-            auto probe = rd::single_lane_prefill(rd::ordinary_lossy_prefill(request, eff) &&
-                    rd::measured_prefill_pair(opened.usb4_topology.streams, opened.direct != nullptr) && !deployment.plan,
+            measured_prefill_pair = rd::ordinary_lossy_prefill(request, eff) &&
+                rd::measured_prefill_pair(opened.usb4_topology.streams, opened.direct != nullptr) && !deployment.plan;
+            auto probe = rd::single_lane_prefill(measured_prefill_pair,
                     rd::kPrefillProbePrompt, opt.capacity, opt.max_rows, decode_n, true, pair_link);
             rd::apply_promotion_scope(probe, promotion);
             turbo_prefill_pair = rd::select_prefill_wmma(request, eff, rd::process_env(), probe);
@@ -479,7 +487,8 @@ int main(int argc, char** argv) {
             if (deployment.provider) deployment.resolve_live(opt, *transport);
             const auto prompt_and_decode = (std::uint64_t{decode_n} << 32U) | prompt_hash;
             turbo_prefill_pair = rd::agree_glm_pair(*transport, opt, eff, false, opened.direct != nullptr,
-                strix::dist::all_transport_capabilities, prompt_and_decode, 0U, turbo_prefill_pair);
+                strix::dist::all_transport_capabilities, prompt_and_decode, 0U, turbo_prefill_pair,
+                &promotion, pair_link);
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
             if (xch_kind == "xfer") {  // the module owns the transport; no Communicator (Options::external_exchange)
                 if (opt.spec) throw std::invalid_argument("--xch xfer has no speculative merge yet: use --xch comm with --spec 1");
@@ -1132,10 +1141,17 @@ int main(int argc, char** argv) {
                 if (peer != mine) throw std::runtime_error("prefill timer barrier: peer at prompt " + std::to_string(peer));
                 std::printf("rank %u prefill timer barrier: waited %.3f s for the peer\n", opt.rank, secs(tb, Clock::now()));
             }
-            auto work = rd::single_lane_prefill(startup_handshake && turbo_prefill_pair && mtp_spec_on &&
-                    rd::measured_prefill_layout(eng.prefill_pipeline()) && embed_splice.empty() && bitcalc_cases.empty(),
+            const bool measured_prefill = startup_handshake && mtp_spec_on &&
+                rd::measured_prefill_layout(eng.prefill_pipeline()) && embed_splice.empty() && bitcalc_cases.empty();
+            auto work = rd::single_lane_prefill(measured_prefill && turbo_prefill_pair,
                 toks.size(), opt.capacity, opt.max_rows, decode_n, rd::routed_prefill_scratch(), pair_link);
             rd::apply_promotion_scope(work, promotion);
+            if (promotion_capture && measured_prefill && measured_prefill_pair) {
+                // Capture the physical execution even when the score tap or an explicit arm bypasses ladder selection.
+                const auto key = rd::prefill_promotion_execution(work, rd::prefill_settings(work.link, work.routed_scratch));
+                if (!key.empty())
+                    std::fprintf(stderr, "rank %u glm prefill promotion execution: %s\n", opt.rank, key.c_str());
+            }
             const bool turbo = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
             if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled())
                 rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, turbo);

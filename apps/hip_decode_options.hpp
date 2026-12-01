@@ -36,6 +36,7 @@
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
+#include "strix/qwen_onfly_i4.hpp"
 #include "qwen_mtp_bundle.hpp"
 #include "strix/session/mtp_draft_discovery.hpp"
 #include "strix/session/drafter_discovery.hpp"
@@ -331,6 +332,7 @@ struct Options {
     bool qwen_router_bf16 = true;
     // FAST decode dense weights (profile row decode_q6p): load-time Q6P32 copies, resolved by initialize_prefill_config.
     bool qwen_decode_q6p = false;
+    std::string qwen_decode_q4_pack, qwen_decode_q4_tap;
     // TURBO+ onfly INT4 weights: as typed (CLI) and as resolved by initialize_prefill_config (CLI + environment).
     strix::onfly_i4::Request turbo_request;
     strix::onfly_i4::Resolved turbo;
@@ -2272,10 +2274,28 @@ inline bool qwen_promotion_key_wanted(strix::profile::Name tier) {
                 return !row.promotion.empty() && (row.tier == tier || (tier == Name::turbo && row.tier == Name::fast));
             });
 }
+inline bool qwen_decode_q4_cli(const Options& o) {
+    const char* registry = strix::profile::environment(o.product_profile_inputs.env, "STRIX_Q6P");
+    return (!registry || registry[0] != '0') && !o.http_serve && !o.deployment_spec && o.mtp.cohort.empty() && o.generate_tokens > 0U &&
+        !o.baseline && o.optimization_profile == OptimizationProfile::automatic && !o.any_low_level_flag &&
+        !o.route_owned && !o.prompt_lookup && !o.teacher_forced_score && !o.numerical_profile_explicit &&
+        !o.session_options_requested && o.session_save.empty() && o.session_load.empty() && !o.rtx_state_import &&
+        !prefix_state_cache_requested(o) &&
+        o.dense_q6p_pack_path.empty() && o.dense_trellis_pack_path.empty() &&
+        o.rotary.mode() == RotaryMode::native && o.execution.mode == DecodeExecutionMode::eager &&
+        (!o.kv_request.value || *o.kv_request.value == session::kv_precision::Precision::bf16) &&
+        (!o.mtp.enabled || (o.mtp_native_bundle && o.mtp.draft_chain && o.mtp.window_prefix &&
+            !o.mtp.metadata_only && !o.mtp.draft_exact && !mtp_sampling(o.mtp)));
+}
+inline std::filesystem::path qwen_decode_q4_sidecar(const std::string& model_path) {
+    auto pack = std::filesystem::path(model_path);
+    return pack.replace_extension(strix::kQwenDecodeQ4Suffix);
+}
+
 // Price plain C1 decode with the preset's native KV and calibrated weight overlay.
 // The prefill tile is outside this timing segment. Decode reads one row per step.
 inline std::string qwen_decode_promotion_execution(const Options& o, std::uint64_t prompt_tokens,
-    const strix::profile::turbo::Weights& weights) {
+    const strix::profile::turbo::Weights& weights, std::string_view q4_pack = {}) {
     namespace p = strix::profile;
     if (!o.promotion.known() || !p::full_device_product("hip", o.profile_device_product) ||
         o.promotion.route != "cli" || !p::model_preset() ||
@@ -2294,10 +2314,11 @@ inline std::string qwen_decode_promotion_execution(const Options& o, std::uint64
         [&](const char* key) { return p::environment(o.product_profile_inputs.env, key); },
         onfly_i4::Source::converted, weights.pack);
     const auto overlay_sha = model_content_identity_hex(pack_content_identity(overlay.pack));
-    const std::string settings = "kv=bf16|mtp=0|overlay=" + overlay_sha + "|groups=" +
+    std::string settings = "kv=bf16|mtp=0|overlay=" + overlay_sha + "|groups=" +
         std::to_string(overlay.groups) + "|keep=" + overlay.keep_hex() + "|iu4-reduction=" +
         std::string(core::iu4_rows::row_reduction_contract(overlay.row_reduction.effective)) + "|iu4-decode=" +
         std::string(core::iu4_rows::single_decode_policy_name(overlay.row_decode.effective));
+    if (!q4_pack.empty()) settings += "|decode-q4=" + std::string(q4_pack);
     return p::ladder_promotion_execution({"hip", o.profile_device_product,
         {prompt_tokens, 8192U, 1U, 1U, 0U, 1U, 0U, static_cast<std::uint32_t>(o.generate_tokens)},
         settings, o.promotion.scope()});
@@ -2318,7 +2339,21 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     if (decode_execution.empty()) return resolution;
     inputs.decode_regime = strix::profile::Regime{strix::profile::Phase::decode, prompt_tokens, 1, o.profile_device_class};
     inputs.decode_regime->promotion_execution = decode_execution;
-    return strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
+    std::string decode_q4_execution, decode_q4_identity;
+    if (qwen_decode_q4_cli(o)) {
+        const auto pack = qwen_decode_q4_sidecar(o.model_path);
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(pack, ec)) {
+            decode_q4_identity = model_content_identity_hex(pack_content_identity(pack));
+            decode_q4_execution = qwen_decode_promotion_execution(o, prompt_tokens, resolution.weights, decode_q4_identity);
+            inputs.decode_q4_regime = *inputs.decode_regime;
+            inputs.decode_q4_regime->promotion_execution = decode_q4_execution;
+        }
+    }
+    resolution = strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
+    if (const auto* row = resolution.find("decode_q4"); row && row->value == "1")
+        resolution.decode_q4_pack_identity = std::move(decode_q4_identity);
+    return resolution;
 }
 
 // EXACT (--profile exact) runs the dense-a8 reference prefill: the product profile's prefill_f16wmma row resolved

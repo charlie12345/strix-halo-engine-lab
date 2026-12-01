@@ -16,10 +16,13 @@
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
 #include "strix/spec/lane/block_batch.hpp"
+#include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -142,6 +145,41 @@ public:
     }
     bool device_drafts() const override { return native_drafts; }
     bool proposes_in_round() const override { return native_drafts; }
+    bool resident_draft_available(bool sampled) const override { return native_single && !sampled; }
+    strix::exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
+        std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops,
+        strix::TokenSampler*) override {
+        check(ctx_.at(lane).size() == position, "resident pass starts at the committed frontier");
+        const auto proposals = room - 1U;
+        std::array<std::uint32_t, kRows> tokens{}, top{};
+        tokens.front() = anchor;
+        auto shadow = ctx_.at(lane);
+        for (std::uint32_t i = 0; i < proposals; ++i) {
+            shadow.push_back(tokens[i]);
+            const auto fix = shadow.size() % 9U == 4U ? 1U : 0U;
+            tokens[i + 1U] = (next_id(shadow) + fix) % kVocab;
+        }
+        const auto staged = std::span(tokens).first(room);
+        const auto decisions = std::span(top).first(room);
+        return spec::settle_resident_draft([&] {
+            const CohortGroup group{lane, room};
+            verify(std::span(&group, 1U), staged, decisions);
+            return static_cast<std::uint32_t>(spec::greedy_verified_rows(staged.subspan(1), decisions, room, stops));
+        }, [&](std::uint32_t keep) {
+            commit(std::span(&keep, 1U));
+            strix::exec::ResidentDraftVerifyOutput output{};
+            output.status = strix::exec::ResidentDraftVerifyStatus::committed;
+            output.proposed = proposals;
+            output.accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(
+                staged.subspan(1), decisions.first(keep), stops));
+            output.keep = keep;
+            output.stop = std::ranges::find(stops, decisions[keep - 1U]) != stops.end();
+            output.frontier = static_cast<std::uint32_t>(position + keep);
+            std::ranges::copy(decisions.first(keep), output.ids);
+            ++resident_passes;
+            return output;
+        }, [&] { window_.clear(); });
+    }
     void propose_round(std::span<const CohortProposal> lanes) override {
         std::vector<std::uint32_t> lane_ids;
         auto& rooms = native_rooms.emplace_back();
@@ -174,6 +212,7 @@ public:
     }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
+        const double start = clock;
         check(window_.empty(), "verify with an open window");
         if (mixed_rows != 0U) {
             check(tokens.size() <= rows_per_round(), "verify fits the logical budget");
@@ -199,6 +238,8 @@ public:
             clock += verify_cost(g.rows);
             base += g.rows;
         }
+        if (tokens.size() > groups.size()) clock += draft_verify_premium;
+        if (measured_decoder) measured_decoder->advance_fake_clock(clock - start);
         if (groups.size() > 1U) ++shared_rounds;
         if (log && groups.size() == 1U) log->push_back("V" + std::to_string(groups[0].rows));
     }
@@ -213,6 +254,17 @@ public:
         }
         if (log && window_.size() == 1U) log->push_back("C" + std::to_string(accept[0]));
         window_.clear();
+    }
+    bool verify_greedy_prefixes(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                std::span<std::uint32_t> keep) override {
+        verify(groups, tokens, top);
+        ++prefix_calls;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto& g = groups[i];
+            keep[i] = greedy_window_keep(tokens.subspan(g.offset, g.rows), top.subspan(g.offset, g.rows), stops[i]);
+        }
+        return true;
     }
     void release(std::uint32_t lane) override {
         check(window_.empty(), "release with an open window");
@@ -270,11 +322,15 @@ public:
 
     std::uint32_t physical_rows = 16, mixed_rows = 0;
     std::uint32_t split_rows = 0U;
-    bool native_drafts = false;
+    bool native_drafts = false, native_single = false;
+    unsigned resident_passes = 0;
     std::vector<std::vector<std::uint32_t>> native_rounds, native_rooms;
     std::vector<std::size_t> batch_sizes;
     std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
     bool fail_next_verify = false;
+    double draft_verify_premium = 0.0;
+    unsigned prefix_calls = 0U;
+    CohortDecoder* measured_decoder = nullptr;
     double clock = 0.0;
     Log* log = nullptr;
     std::vector<bool> ready;
@@ -721,13 +777,39 @@ CohortConfig batch_config(std::uint32_t rows) {
     return config;
 }
 
+// These fixtures exercise explicit wide speculation above the serving default.
+class ScopedLaneLimit {
+public:
+    explicit ScopedLaneLimit(unsigned lanes) {
+        if (const char* value = std::getenv(name)) saved_ = value;
+        const auto limit = std::to_string(lanes);
+        check(set(limit.c_str()) == 0, "set fixture lane limit");
+    }
+    ~ScopedLaneLimit() { (void)set(saved_ ? saved_->c_str() : nullptr); }
+    ScopedLaneLimit(const ScopedLaneLimit&) = delete;
+    ScopedLaneLimit& operator=(const ScopedLaneLimit&) = delete;
+
+private:
+    static constexpr const char* name = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
+    static int set(const char* value) {
+#ifdef _WIN32
+        return _putenv_s(name, value ? value : "");
+#else
+        return value ? setenv(name, value, 1) : unsetenv(name);
+#endif
+    }
+    std::optional<std::string> saved_;
+};
+
 void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split = false) {
+    const ScopedLaneLimit limit(lanes);
     SpecBackend engine(lanes, true, false);
     engine.physical_rows = split ? 8U : 39U;
     engine.mixed_rows = split ? engine.physical_rows : 64U;
     if (split) engine.split_rows = lanes * rows;
     auto config = batch_config(rows);
     config.lane_speculation.max_live = lanes;
+    config.device_greedy_prefix = true;
     CohortDecoder decoder(engine, config);
     using Ids = std::vector<std::uint32_t>;
     std::map<std::uint64_t, Ids> expected;
@@ -770,6 +852,7 @@ void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split =
     decoder.run();
     const auto results = decoder.take_finished();
     check(eos_request != 0U && results.size() == lanes, "all lanes complete, including the EOS case");
+    check(engine.prefix_calls != 0U, "mixed greedy round consumes its batched prefix reply");
     std::ranges::sort(engine.retired_contexts);
     std::ranges::sort(expected_contexts);
     check(engine.retired_contexts == expected_contexts, "only the accepted context prefix is committed");
@@ -823,6 +906,7 @@ void test_native_tail() {
 }
 
 void test_native_budget(unsigned width, bool packed) {
+    const ScopedLaneLimit limit(width);
     constexpr unsigned physical_rows = 16U;
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
@@ -862,6 +946,56 @@ void test_native_budget(unsigned width, bool packed) {
     }
     if (!packed)
         check(decoder.round_arms_receipt(width).empty(), "a batched lane probe has no inner round selector");
+}
+
+void test_resident_single_lane() {
+    SpecBackend engine(1, true, false);
+    CohortDecoder decoder(engine, spec_config());
+    const auto req = request(1U, {1U, 2U, 3U, 4U}, 32U, {22U});
+    decoder.submit(req);
+    decoder.run();
+    const auto prior = decoder.take_finished();
+    engine.native_single = true;
+    decoder.submit(req);
+    decoder.run();
+    const auto resident = decoder.take_finished();
+    check(prior.size() == 1U && resident.size() == 1U && engine.released.front() == 2U,
+          "both C1 routes complete on the same reusable slot");
+    if (prior.size() == 1U && resident.size() == 1U) {
+        check(prior.front().error.empty() && resident.front().error.empty() &&
+              resident.front().ids == prior.front().ids && resident.front().ids == solo(req),
+              "resident C1 publishes the same IDs as the lane speculator and solo");
+        check(engine.resident_passes > 0U && resident.front().drafted > 0U && resident.front().accepted > 0U,
+              "C1 hit the shared decoder's resident hook and accepted proposals");
+    }
+}
+
+void test_adaptive_depth(unsigned width, unsigned physical, bool wins) {
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = physical;
+    engine.split_rows = width * 2U;
+    engine.draft_verify_premium = wins ? 0.0 : 1000.0;
+    auto config = batch_config(4U);
+    config.lane_speculation = {};
+    config.adaptive_draft_depth = true;
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+    for (unsigned i = 0U; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 128U));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == width && engine.group_rows.size() > 8U, "adaptive round serves every anchor");
+    if (engine.group_rows.size() <= 8U) return;
+    const std::vector<std::uint32_t> anchors(width, 1U), drafted(width, 2U);
+    check(engine.group_rows[0] == anchors && engine.group_rows[1] == drafted,
+          "adaptive depth measures a plain round and a full K=1 round");
+    check(engine.group_rows[8] == (wins ? drafted : anchors), "whole-round wall selects the profitable depth");
+    check(!engine.native_rooms.empty() && engine.native_rooms.front() == anchors,
+          "the first batch requests the measured K before running the drafter");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U,
+              static_cast<std::uint32_t>(result.id - 1U), 1U}, 128U)), "adaptive output matches plain decode");
 }
 
 void test_ragged_tap_batches() {
@@ -931,9 +1065,12 @@ int main() {
     test_joint_round(8U, 64U, true);
     test_ragged_tap_batches();
     test_native_tail();
+    test_resident_single_lane();
     test_native_budget(8U, false);
     test_native_budget(16U, false);
     test_native_budget(8U, true);
+    test_adaptive_depth(8U, 16U, true);
+    test_adaptive_depth(64U, 16U, false);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

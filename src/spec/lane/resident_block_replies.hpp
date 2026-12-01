@@ -2,7 +2,7 @@
 
 #include "core/pointwise.hpp"
 #include "strix/device/runtime.hpp"
-#include "strix/spec/lane/block_batch.hpp"
+#include "strix/spec/resident_runtime.hpp"
 
 #include <optional>
 
@@ -43,6 +43,17 @@ public:
         stride_ = stride;
         host_.resize(lanes * stride);
         if (!resident_ || resident_->span().size() < host_.size()) resident_.emplace(host_.size());
+    }
+
+    // Physical passes reuse the same device scratch, while reply rows are
+    // indexed over the whole logical round. Publish only after one readback.
+    template <class Job, class Forward, class Publish>
+    void collect(std::span<const Job> jobs, unsigned capacity, unsigned stride, Stream stream,
+                 Forward forward, Publish publish) {
+        start(jobs.size(), stride);
+        for_each_resident_draft_pass(jobs, capacity, DraftPassPacking::full, forward);
+        read(stream);
+        for (std::size_t i = 0; i < jobs.size(); ++i) publish(i, jobs[i]);
     }
 
     // Every physical pass can reuse its own proposal buffers. Pack its

@@ -6,6 +6,7 @@
 // the file. A held matrix is relaid into the IU4 copy layout (core::onfly::q4_g64_to_copy: no requantisation).
 // device_copy_backing: the lease of a device copy, whose final release fences the device before hipFree.
 // Home: shared (host side of the HIP IU4 copies); engines name the tensors, never re-implement the binding.
+#include "strix/q6p_registry.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/weight/pack_source.hpp"
 
@@ -22,10 +23,13 @@ struct ConvertedPack {
 };
 // Throws std::invalid_argument (naming the pack or the model) when the pack is not bound to this exact file.
 [[nodiscard]] std::unique_ptr<ConvertedPack> open_converted_pack(const std::string& pack, const std::string& model_path);
-// The pack's strix.q4_g64 rows of `name` relaid into `copy` (core::onfly::copy_bytes(n, k) bytes); false: not in the pack.
+// Copies the pack's strix.q4_g64 rows in the selected resident layout. Returns false if the pack has no such tensor.
 // Throws std::invalid_argument when the pack holds `name` with another shape, storage or source.
 [[nodiscard]] bool converted_copy(const ConvertedPack& converted, const std::string& name, std::uint32_t n, std::uint32_t k,
-                                  std::vector<std::uint8_t>& copy);
+                                  std::vector<std::uint8_t>& copy,
+                                  q6p::iu4::Layout layout = q6p::iu4::Layout::tiled);
+// Capture one projection input in the common FP32 tap format. No work if the tensor has no tap ID.
+void tap_input(const void* original, const void* input, std::uint32_t width, bool bf16, void* stream);
 // Owns `device` (hipMalloc on `allocation_device`); the last release synchronises that device, then frees it (snapshots
 // keep the backing through submission). A failed fence keeps the allocation and says so.
 [[nodiscard]] std::shared_ptr<void> device_copy_backing(void* device, int allocation_device);

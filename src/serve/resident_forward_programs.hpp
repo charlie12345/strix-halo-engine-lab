@@ -342,7 +342,7 @@ public:
 
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
 
-    void finish() { finish_after([] {}); }
+    void finish() { finish_after(DeviceDecodeReadback::NoMainWork{}); }
 
     // The head reads the final hidden rows and owns its own reply/status.
     // Layer flags can travel while that independent epilogue runs.

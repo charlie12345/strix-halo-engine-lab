@@ -16,6 +16,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 namespace strix::serve {
 
@@ -24,6 +25,10 @@ namespace strix::serve {
 // A failed setup leaves the caller's ordinary completion path available.
 class DeviceDecodeReadback {
 public:
+    struct NoMainWork {
+        void operator()() const noexcept {}
+    };
+
     DeviceDecodeReadback() = default;
     DeviceDecodeReadback(const DeviceDecodeReadback&) = delete;
     DeviceDecodeReadback& operator=(const DeviceDecodeReadback&) = delete;
@@ -77,7 +82,8 @@ public:
             });
         };
         try {
-            if (!side_.run(stream, transfer, main_work)) {
+            // A finished epilogue leaves only the copy, so there is no useful fork.
+            if (std::is_same_v<MainWork, NoMainWork> || !side_.run(stream, transfer, main_work)) {
                 main_work();
                 transfer(stream);
             }
@@ -98,7 +104,7 @@ public:
     template <class Enqueue>
     [[nodiscard]] std::span<const std::uint32_t> receive(device::native::Stream stream, DecodeOverlap& overlap,
                                                        std::size_t words, Enqueue enqueue) {
-        return receive(stream, overlap, words, enqueue, [] {});
+        return receive(stream, overlap, words, enqueue, NoMainWork{});
     }
 
 private:

@@ -7,6 +7,7 @@
 #include "strix/attn/paged_step_lanes.hpp"
 #include "masks.hpp"
 #include "prepared_bf16_lanes_plan.hpp"
+#include "prepared_bf16_packed_decode.hpp"
 #include "prepared_gqa_attention.hpp"
 #include "relative_bias.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -284,6 +285,7 @@ struct PreparedPagedRowPolicy : Base {
     };
     static constexpr auto kv_form = F;
     static constexpr bool kKvStoreCanSkip = F != kv::Form::bf16;
+    static constexpr auto kv_form = F;
 
     __host__ __device__ static bool valid(const Args& a) {
         if (!a.pages || !Base::valid_geometry(a)) return false;
@@ -302,18 +304,21 @@ struct PreparedPagedRowPolicy : Base {
         std::uint8_t* block;
         unsigned slot, ring, head, begin, end;
 
+        // Bind a key in [begin, end) once, before reading its fragments.
+        template <bool Contiguous>
+        __device__ __forceinline__ const std::uint8_t* row_pointer(unsigned row, bool value) const {
+            namespace grouped = attn::kv_grouped_rows;
+            if constexpr (Contiguous) {
+                return pages.row_in_block(block, slot % grouped::page_rows + row, value, layout.bytes());
+            } else {
+                return pages.row(grouped::physical_slot(slot + row, ring), value, layout.bytes());
+            }
+        }
+
         template <bool Contiguous>
         __device__ __forceinline__ U4 piece(unsigned row, unsigned col, bool value) const {
             if (row < begin || row >= end) return U4{};
-            namespace grouped = attn::kv_grouped_rows;
-            const auto* src = [&] {
-                if constexpr (Contiguous) {
-                    return pages.row_in_block(block, slot % grouped::page_rows + row, value, layout.bytes());
-                } else {
-                    return pages.row(grouped::physical_slot(slot + row, ring), value, layout.bytes());
-                }
-            }();
-            return grouped::read_piece<U4>(layout, src, head, col);
+            return attn::kv_grouped_rows::read_piece<U4>(layout, row_pointer<Contiguous>(row, value), head, col);
         }
     };
 
@@ -396,6 +401,12 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
 struct PreparedBf16LaneTable {
     PreparedBf16Lane lane[kMaxPreparedBf16Lanes];
     __device__ const PreparedBf16Lane& operator[](unsigned l) const { return lane[l]; }
+    __device__ bool continues_window(unsigned l) const {
+        const auto& a = lane[l - 1U];
+        const auto& b = lane[l];
+        return a.keys == b.keys && a.values == b.values && a.cache_slots == b.cache_slots && a.wrapped == b.wrapped &&
+               b.first_position == a.first_position + 1U;
+    }
 };
 
 // Captured K/V planes are offsets in a stable slot directory. The descriptor
@@ -408,6 +419,9 @@ struct PreparedBf16StepLanes {
     unsigned first_lane = 0U;
 
     __device__ bool writes(unsigned l) const { return state::lane_writes(view, l + first_lane); }
+    __device__ bool continues_window(unsigned l) const {
+        return state::lane_continues_window(view, first_lane + l);
+    }
     __device__ PreparedBf16Lane operator[](unsigned l) const {
         l += first_lane;
         return {state::lane_plane<std::uint16_t>(view, keys, l),
@@ -431,6 +445,15 @@ template <class Lanes>
 struct PreparedPagedLaneTable {
     Lanes block;
 
+    __device__ bool continues_window(unsigned i) const {
+        const auto& a = block[i - 1U];
+        const auto& b = block[i];
+        return b.position == a.position + 1U && a.pages.blocks == b.pages.blocks &&
+               a.pages.key_offset == b.pages.key_offset && a.pages.value_offset == b.pages.value_offset &&
+               a.pages.affine.base == b.pages.affine.base && a.pages.affine.stride == b.pages.affine.stride &&
+               a.pages.affine.blocks == b.pages.affine.blocks;
+    }
+
     template <class Policy>
     __host__ __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
         const auto lane = block[index];
@@ -451,6 +474,10 @@ struct PreparedPagedStepLanes {
     unsigned first_lane = 0U;
 
     __device__ bool writes(unsigned index) const { return state::lane_writes(view, first_lane + index); }
+    __device__ bool reads(unsigned index) const { return writes(index); }
+    __device__ bool continues_window(unsigned index) const {
+        return state::lane_continues_window(view, first_lane + index);
+    }
     __device__ attn::kv_grouped_rows::Lane operator[](unsigned index) const {
         return attn::PagedStepLanes{view, table, geometry, first_lane, 0U}[index];
     }
@@ -476,17 +503,7 @@ template <class Policy, class Lanes = PreparedBf16LaneTable>
 __global__ __launch_bounds__(Policy::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<Policy>())))
 void flash_lanes(PreparedBf16Args base, Lanes table, float* ws, std::size_t lane_ws) {
     const unsigned index = blockIdx.x;
-    if constexpr (std::is_same_v<Lanes, PreparedPagedStepLanes>) {
-        if (!table.writes(index)) {
-            if (blockIdx.y == 0U && blockIdx.z == 0U) {
-                constexpr unsigned width = Policy::Shape::group * Policy::Shape::dim;
-                auto* out = base.output + std::size_t{index} * base.kv_heads * width;
-                for (unsigned col = threadIdx.x; col < base.kv_heads * width; col += blockDim.x)
-                    out[col] = 0.0F;
-            }
-            return;
-        }
-    }
+    if (skip_unreadable_prepared_lane<Policy>(base, table, index)) return;
     const auto a = prepared_lane_args<Policy>(base, table, index);
     const unsigned splits = lane_key_splits(a.first_position, a.window);
     if (blockIdx.z >= splits) return;
@@ -497,13 +514,36 @@ template <class Policy, class Lanes = PreparedBf16LaneTable>
 __global__ __launch_bounds__(Policy::Shape::dim / 4U)
 void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::size_t lane_ws) {
     const unsigned index = blockIdx.x;
-    if constexpr (std::is_same_v<Lanes, PreparedPagedStepLanes>) {
-        if (!table.writes(index)) return;
-    }
+    if (!prepared_lane_reads(table, index)) return;
     const auto a = prepared_lane_args<Policy>(base, table, index);
     const unsigned splits = lane_key_splits(a.first_position, a.window);
     if (splits <= 1U) return;
     combine_body<Policy>(a, ws + index * lane_ws, splits, 0U, blockIdx.y, gridDim.y);
+}
+
+template <class Policy, class Lanes>
+hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, unsigned count,
+    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws) {
+    using Shape = typename Policy::Shape;
+    const dim3 grid(count, base.kv_heads, splits);
+    constexpr bool can_pack = packed_decode::supported<Policy> &&
+        requires(const Lanes& table) { table.continues_window(1U); };
+    const bool packed = can_pack && packed_hip_decode_attention_enabled();
+    if constexpr (can_pack) {
+        if (packed) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (packed_decode::flash<Policy, PreparedBf16Args, Lanes>),
+                                 grid, dim3(packed_decode::threads<Policy>), 0, stream, base, lanes, count, workspace, lane_ws);
+        }
+    }
+    if (!packed) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>), grid, dim3(Shape::threads),
+                             0, stream, base, lanes, workspace, lane_ws);
+    }
+    const auto status = hipGetLastError();
+    if (status != hipSuccess || splits <= 1U) return status;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Lanes>), dim3(count, base.kv_heads * Shape::group),
+                         dim3(Shape::dim / 4U), 0, stream, base, lanes, static_cast<const float*>(workspace), lane_ws);
+    return hipGetLastError();
 }
 
 // append_prepared_bf16<Policy, true> for every lane, in one store, one flash and (when a lane splits) one combine
@@ -564,15 +604,9 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
                                                          width, stores, count, failure, stream);
         if (status != hipSuccess) return status;
         const unsigned splits = max_lane_key_splits(chunk, window);
-        float* ws = splits > 1U ? workspace.data() : nullptr;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_lanes<Policy>, dim3(count, kv_heads, splits), dim3(Shape::threads), 0,
-                             stream, base, table, ws, lane_ws);
-        if ((status = hipGetLastError()) != hipSuccess) return status;
-        if (splits > 1U) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, combine_lanes<Policy>, dim3(count, heads), dim3(dim / 4U), 0, stream,
-                                 base, table, static_cast<const float*>(ws), lane_ws);
-            if ((status = hipGetLastError()) != hipSuccess) return status;
-        }
+        auto* ws = splits > 1U ? workspace.data() : nullptr;
+        status = launch_prepared_lane_attention<Policy>(base, table, count, splits, stream, ws, lane_ws);
+        if (status != hipSuccess) return status;
     }
     return hipSuccess;
 }
@@ -614,15 +648,7 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             auto status = paged_kv::enqueue_lanes<F>(store, block, stream);
             if (status != hipSuccess) return status;
             auto* ws = splits > 1U ? workspace.data() : nullptr;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Table>), dim3(block.count, kv_heads, splits),
-                                 dim3(Shape::threads), 0, stream, base, table, ws, lane_ws);
-            if ((status = hipGetLastError()) != hipSuccess) return status;
-            if (splits > 1U) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Table>), dim3(block.count, heads),
-                                     dim3(dim / 4U), 0, stream, base, table, static_cast<const float*>(ws), lane_ws);
-                if ((status = hipGetLastError()) != hipSuccess) return status;
-            }
-            return hipSuccess;
+            return launch_prepared_lane_attention<Policy>(base, table, block.count, splits, stream, ws, lane_ws);
         };
         for (unsigned first = 0U; first < count;) {
             const auto width = std::min({count - first, step, grouped::lane_block_width});
@@ -687,15 +713,8 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         }();
         if (status != hipSuccess) return status;
         auto* ws = splits > 1U ? workspace.data() : nullptr;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>),
-                             dim3(count, kv_heads, splits), dim3(Shape::threads), 0, stream, base, lanes, ws, lane_ws);
-        if ((status = hipGetLastError()) != hipSuccess) return status;
-        if (splits > 1U) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Lanes>),
-                                 dim3(count, heads), dim3(dim / 4U), 0, stream, base, lanes,
-                                 static_cast<const float*>(ws), lane_ws);
-            if ((status = hipGetLastError()) != hipSuccess) return status;
-        }
+        status = launch_prepared_lane_attention<Policy>(base, lanes, count, splits, stream, ws, lane_ws);
+        if (status != hipSuccess) return status;
     }
     return hipSuccess;
 }

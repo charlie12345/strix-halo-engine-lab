@@ -4275,7 +4275,8 @@ inline OptimizationProfileResolution resolve_optimization_profile(
     // Explicit ranked routing keeps its requested algorithm. Otherwise the
     // exact wave replacement is the qualified faster selection.
     if (!options.ranked_moe_router_topk) options.wave_moe_router_topk = true;
-    if (!options.unqualified_context || !options.context_explicit) options.context_tokens = 8192;
+    if (!options.unqualified_context || (!options.context_explicit && !options.http_serve))
+        options.context_tokens = 8192;
     result.automatic_applied = true;
     result.selected = options.ranked_moe_router_topk ? "canonical-a8-ranked-qsa-hc-shared-deferred-v3" :
                                                     "canonical-a8-wave-qsa-hc-shared-deferred-v3";

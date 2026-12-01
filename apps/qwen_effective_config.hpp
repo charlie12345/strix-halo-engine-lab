@@ -795,6 +795,15 @@ inline unsigned apply_prefill_organization(EffectiveConfig& result, const Enviro
             OptionSource::explicit_value : OptionSource::automatic;
     return injected;
 }
+// Prompt and generation share the native position limit. Round the state
+// extent like the CLI so HTTP can reserve capacity for a complete request.
+inline std::uint64_t prompt_context_capacity(const ModelContract& model, std::uint64_t prompt,
+                                             std::uint64_t generation) {
+    const auto needed = prefill_checked_add(prompt, std::max(generation, UINT64_C(512)));
+    return std::min(model.max_position_embeddings,
+        std::max(UINT64_C(8192), prefill_checked_add(needed, 511U) / 512U * 512U));
+}
+
 inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view verified_content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
@@ -929,9 +938,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         result.t16k_policy_source = route.t16k_policy_source;
         result.arithmetic_fallback = route.arithmetic_fallback;
         if (!o.context_explicit) {
-            const auto needed = prefill_checked_add(static_cast<std::uint64_t>(o.tokens.size()), std::max(o.generate_tokens, UINT64_C(512)));
-            candidate.context_tokens = std::min(model.max_position_embeddings,
-                std::max(UINT64_C(8192), prefill_checked_add(needed, 511U) / 512U * 512U));
+            candidate.context_tokens = prompt_context_capacity(model, o.tokens.size(), o.generate_tokens);
             candidate.unqualified_context = candidate.context_tokens != 8192U;
         }
         constexpr std::uint64_t mib = 1024U * 1024U, gib = 1024U * mib;
@@ -1280,38 +1287,12 @@ inline void resolve_legacy_prefix_defaults(Options& o, const ModelContract& mode
     } catch (const std::exception&) { return off("memory-estimate-failed"); }
     o.prefix_cache_host_bytes=budget; o.prefix_cache_source="auto"; o.prefix_cache_reason="fitted-host-budget";
 }
-// HTTP prompts arrive after startup. Size a shared tiled owner against context,
-// preserving the already resolved arithmetic and every explicit organization.
-inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& model,
+inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContract& model,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory,
-    const Environment& requested, const gguf::FileInfo& info, const ModelManifest& manifest) {
-    auto& o = result.options;
-    if (!o.http_serve) return;
-    const auto notice = [&](std::string reason) {
-        result.serve_prefill_notice = "Qwen serve-prefill: " + std::move(reason) + "\n";
-    };
-    if (o.known_prefix_prefill_explicit || o.known_prefix_prefill_rows) return notice("explicit T" + std::to_string(o.known_prefix_prefill_rows));
-    if (o.baseline || env_is(result.environment,"STRIX_SERVE_PREFILL","0"))
-        return notice("off; explicit tiled configuration required");
-    if (const auto disabled = automatic_prompt_route_disabled(o, requested); !disabled.empty())
-        return notice("off (" + std::string(disabled) + "); explicit tiled configuration required");
-    if (!capabilities.a8_runtime)
-        return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
-            "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
-    if (content != validated_model_content_identity || !capabilities.target_qualified ||
-        (numerical_profile_pair(o).fast_components & kFastPrefillDense8) ||
-        o.rotary.mode() != RotaryMode::native || o.prompt_lookup || o.known_prefix_rows_explicit ||
-        o.teacher_forced_score || o.execution.mode != DecodeExecutionMode::eager ||
-        (o.known_prefix_output_policy_explicit && o.known_prefix_output_policy != KnownWindowOutputPolicy::terminal_row))
-        return notice("route not admitted; explicit tiled configuration required");
-    const auto copy_all = result.environment.find("STRIX_MODEL_COPY_ALL");
-    if (o.residency != HipModelResidencyMode::registered_file_mapping ||
-        o.model_copy_tier != HipModelCopyTier::none ||
-        (copy_all != result.environment.end() && !copy_all->second.empty() && copy_all->second.front() != '0'))
-        return notice("automatic T declined for target residency copy, selective copy or copy-all; explicit tiled configuration required");
-    if (!memory.available || !memory.gtt_limit || !memory.gtt_used || !memory.estimate)
-        return notice("memory observation unavailable; explicit tiled configuration required");
+    const Environment& requested, const gguf::FileInfo& info, const ModelManifest& manifest,
+    std::uint64_t context, std::string& outcome) {
     constexpr std::uint64_t gib = UINT64_C(1) << 30U;
+    auto& o = result.options;
     std::string attempts;
     // Why the single-request decode profile was not adopted (last tile tried); named in a declined notice so
     // the user is not sent to low-level organization flags when one switch would do (issue 758).
@@ -1320,7 +1301,7 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     // constraints: the resolved decode arithmetic stays, every resident slot must still fit beside a
     // T16384 owner, and STRIX_SERVE_T16K=0 / STRIX_SERVE_ROUTE=0 keep the earlier owner / arithmetic.
     PromptRouteShape shape;
-    shape.prompt_rows = std::min<std::uint64_t>(o.context_tokens, model.max_position_embeddings);
+    shape.prompt_rows = std::min(context, model.max_position_embeddings);
     shape.keep_decode_profile = true;
     shape.t16k_allowed = !env_is(requested,"STRIX_SERVE_T16K","0");
     const bool shared_route = !env_is(requested,"STRIX_SERVE_ROUTE","0");
@@ -1328,16 +1309,19 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     std::string arithmetic = "arithmetic preserved";
     {
         auto probe = o;
+        probe.context_tokens = context;
         const auto route = resolve_prompt_route(probe,requested,capabilities,shape);
         if (shared_route && route.primary_rows == 16384U) trials.push_back(16384U);
         else if (shared_route && shape.prompt_rows >= 16384U) attempts += "T16384:" + route.t16k_declined + "; ";
     }
     trials.insert(trials.end(),prompt_route_ladder.begin(),prompt_route_ladder.end());
     for (const auto rows : trials) {
-        if (rows > o.context_tokens || rows > model.max_position_embeddings) {
+        if (rows > context || rows > model.max_position_embeddings) {
             attempts += "T" + std::to_string(rows) + ":context; "; continue;
         }
         auto candidate = o;
+        candidate.context_tokens = context;
+        if (!o.context_explicit && context != 8192U) candidate.unqualified_context = true;
         std::string fp16_declined, decode_declined;
         bool decode_adopted = false, governed_mtp_exclusion = false;
         auto adopted_organization = result.organization;
@@ -1571,13 +1555,77 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
                     }
                 if (!kept.empty()) arithmetic += "; single-request defaults not taken: " + kept;
             } else arithmetic += "; prefill organization startup items only";
-            return notice("automatic T" + std::to_string(rows) + "; " + attempts + arithmetic);
+            outcome = "automatic T" + std::to_string(rows) + " context=" + std::to_string(context) +
+                "; " + attempts + arithmetic;
+            return true;
         } catch (const std::exception& error) {
             attempts += "T" + std::to_string(rows) + ":" + error.what() + "; ";
         }
     }
-    notice(attempts + (adoption_declined.empty() ? std::string() :
-        "decode profile not adopted: " + adoption_declined + "; ") + "explicit tiled configuration required");
+    outcome = std::move(attempts);
+    if (!adoption_declined.empty()) outcome += "decode profile not adopted: " + adoption_declined + "; ";
+    return false;
+}
+
+// HTTP prompts arrive after startup. Size a shared tiled owner against context,
+// preserving the already resolved arithmetic and every explicit organization.
+inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& model,
+    std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory,
+    const Environment& requested, const gguf::FileInfo& info, const ModelManifest& manifest) {
+    auto& o = result.options;
+    if (!o.http_serve) return;
+    const auto notice = [&](std::string reason) {
+        result.serve_prefill_notice = "Qwen serve-prefill: " + std::move(reason) + "\n";
+    };
+    if (o.known_prefix_prefill_explicit || o.known_prefix_prefill_rows) return notice("explicit T" + std::to_string(o.known_prefix_prefill_rows));
+    if (o.baseline || env_is(result.environment,"STRIX_SERVE_PREFILL","0"))
+        return notice("off; explicit tiled configuration required");
+    if (const auto disabled = automatic_prompt_route_disabled(o, requested); !disabled.empty())
+        return notice("off (" + std::string(disabled) + "); explicit tiled configuration required");
+    if (!capabilities.a8_runtime)
+        return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
+            "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
+    if (content != validated_model_content_identity || !capabilities.target_qualified ||
+        (numerical_profile_pair(o).fast_components & kFastPrefillDense8) ||
+        o.rotary.mode() != RotaryMode::native || o.prompt_lookup || o.known_prefix_rows_explicit ||
+        o.teacher_forced_score || o.execution.mode != DecodeExecutionMode::eager ||
+        (o.known_prefix_output_policy_explicit && o.known_prefix_output_policy != KnownWindowOutputPolicy::terminal_row))
+        return notice("route not admitted; explicit tiled configuration required");
+    const auto copy_all = result.environment.find("STRIX_MODEL_COPY_ALL");
+    if (o.residency != HipModelResidencyMode::registered_file_mapping ||
+        o.model_copy_tier != HipModelCopyTier::none ||
+        (copy_all != result.environment.end() && !copy_all->second.empty() && copy_all->second.front() != '0'))
+        return notice("automatic T declined for target residency copy, selective copy or copy-all; explicit tiled configuration required");
+    if (!memory.available || !memory.gtt_limit || !memory.gtt_used || !memory.estimate)
+        return notice("memory observation unavailable; explicit tiled configuration required");
+    // A worker keeps its admitted capacity for every request. Try 32K prompts
+    // first, then smaller prompt bands and finally the legacy capacity. Each
+    // candidate must pass the complete native owner and one-slot memory check.
+    std::vector<std::uint64_t> contexts;
+    if (o.context_explicit) contexts.push_back(o.context_tokens);
+    else {
+        for (const auto prompt : {32768U, 16384U, 8192U}) {
+            const auto context = prompt_context_capacity(model, prompt, o.http_default_max_tokens);
+            if (contexts.empty() || context != contexts.back()) contexts.push_back(context);
+        }
+        const auto floor = std::min(model.max_position_embeddings, UINT64_C(8192));
+        if (floor != contexts.back()) contexts.push_back(floor);
+    }
+    std::string attempts;
+    for (const auto context : contexts) {
+        std::string outcome;
+        if (try_serve_prefill_context(result, model, content, capabilities, memory, requested, info, manifest,
+                                      context, outcome)) {
+            if (!o.context_explicit) {
+                result.sources["--context"] = OptionSource::automatic;
+                if (o.unqualified_context) result.sources["--unqualified-context"] = OptionSource::automatic;
+            }
+            return notice(outcome + attempts);
+        }
+        if (!o.context_explicit) attempts += "context=" + std::to_string(context) + " declined: ";
+        attempts += outcome;
+    }
+    notice(attempts + "explicit tiled configuration required");
 }
 // Stage A is pure: no host budget estimate, device work or directory probes.
 inline std::string cache_defaults_suppression(const Options& o, const Environment& env) {

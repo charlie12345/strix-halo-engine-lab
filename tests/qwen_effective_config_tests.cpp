@@ -954,6 +954,45 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     // Synthetic verified-asset/owner evidence, deliberately far below ceilings.
     memory.serving=[](const Options&) { return HttpServingMemory{gib_bytes,gib_bytes,gib_bytes,gib_bytes}; };
     {
+        auto automatic = request;
+        automatic.options.context_explicit = false;
+        automatic.options.unqualified_context = false;
+        automatic.options.supplied_options.erase("--context");
+        automatic.options.supplied_options.erase("--unqualified-context");
+        auto observed = memory;
+        observed.available = 120U * gib_bytes;
+        const auto enough = resolve(automatic, observed);
+        validate_effective_startup(enough);
+        expect(enough.options.context_tokens == 36864U &&
+               enough.options.context_tokens == prompt_context_capacity(model, 32768U, 4096U) &&
+               enough.options.unqualified_context && enough.sources.at("--context") == OptionSource::automatic,
+            "omitted HTTP context reserves a 32K prompt plus generation using the CLI sizing rule");
+        auto short_model = model;
+        short_model.max_position_embeddings = 16384U;
+        const auto capped = resolve_effective_config(automatic, short_model, {}, manifest,
+            validated_model_content_identity, {true,true,true}, observed);
+        expect(capped.options.context_tokens == 16384U && capped.options.known_prefix_prefill_rows,
+            "automatic HTTP capacity honours the native model bound");
+
+        const auto estimate = observed.estimate;
+        observed.estimate = [&](const Options& trial) {
+            auto required = estimate(trial);
+            if (trial.context_tokens > 8192U) required.state_d1 += 32U * gib_bytes;
+            return required;
+        };
+        const auto pressure = resolve(automatic, observed);
+        validate_effective_startup(pressure);
+        expect(pressure.options.context_tokens == 8192U &&
+               pressure.serve_prefill_notice.find("context=36864 declined: ") != std::string::npos,
+            "HTTP memory pressure retries the complete plan at smaller context");
+        auto pinned = automatic;
+        pinned.options.context_explicit = pinned.options.unqualified_context = true;
+        pinned.options.context_tokens = 36864U;
+        const auto refused = resolve(pinned, observed);
+        expect(refused.options.context_tokens == 36864U && !refused.options.known_prefix_prefill_rows,
+            "an explicit HTTP context stays pinned even when it cannot fit");
+    }
+    {
         // The serving guide uses one dense-A8 target organization for the tiled golden dump and HTTP replay.
         const auto recipe=read_mtp_bundle(STRIX_QWEN_MTP_RECIPE);
         std::vector<std::string> target{"decoder","target.gguf"};

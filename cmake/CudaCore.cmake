@@ -79,7 +79,12 @@ endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/StrixDevice.cmake)
 # qwen35 CUDA engine (reusable library: forward_rows / commit / MTP) + the decode CLI.
-add_library(strix_qwen35_cuda STATIC ${_cc_root}/src/qwen35/cuda/engine.cu ${_cc_root}/src/gguf_reader.cpp
+add_library(strix_qwen35_cuda STATIC
+    ${_cc_root}/src/qwen35/cuda/engine.cu
+    ${_cc_root}/src/qwen35/cuda/engine_decode.cu
+    ${_cc_root}/src/qwen35/cuda/engine_prefill.cu
+    ${_cc_root}/src/qwen35/cuda/engine_verify.cu
+    ${_cc_root}/src/gguf_reader.cpp
     ${_cc_root}/src/qwen35/config.cpp ${_cc_root}/src/qwen35/family.cpp ${_cc_root}/src/model_family_registry.cpp)
 target_link_libraries(strix_qwen35_cuda PUBLIC strix_cuda_core_kernels)
 target_include_directories(strix_qwen35_cuda PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
@@ -256,16 +261,26 @@ endif()
 target_compile_options(cuda_core_bf16_plane_report_test PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
 
 if(TARGET strix_inkling2_mini_checkpoint)
+    add_library(strix_inkling2_mini_forward_cuda STATIC
+        ${_cc_root}/src/inkling2/inkling2_mini_forward_attention_cuda.cu
+        ${_cc_root}/src/inkling2/inkling2_mini_forward_decode_cuda.cu
+        ${_cc_root}/src/inkling2/inkling2_mini_forward_prefill_cuda.cu)
+    target_include_directories(strix_inkling2_mini_forward_cuda PRIVATE ${_cc_root}/src)
+    target_link_libraries(strix_inkling2_mini_forward_cuda PRIVATE
+        strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core)
+
     add_executable(strix-inkling2-mini-cuda ${_cc_root}/apps/inkling2_mini_cuda.cu)
     target_include_directories(strix-inkling2-mini-cuda PRIVATE ${_cc_root}/src)
     target_link_libraries(strix-inkling2-mini-cuda PRIVATE strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve
-        strix_spec_dflash strix_draft_runner)
-    target_compile_options(strix-inkling2-mini-cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
-    target_compile_options(strix-inkling2-mini-cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
-    if(MSVC)
-        target_compile_options(strix-inkling2-mini-cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
-    endif()
+        strix_spec_dflash strix_draft_runner strix_inkling2_mini_forward_cuda)
+    foreach(t strix-inkling2-mini-cuda strix_inkling2_mini_forward_cuda)
+        target_compile_options(${t} PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+        if(MSVC)
+            target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+        endif()
+    endforeach()
 endif()
 
 if(BUILD_TESTING)
@@ -417,7 +432,10 @@ if(BUILD_TESTING)
         # staged model (generated in the test: no model file): one plane finite, three planes refused or without scan scratch.
         add_executable(strix-cuda-inkling2-mini-operand-class-test ${_cc_root}/tests/inkling2/mini_operand_class_cuda.cu)
         target_link_libraries(strix-cuda-inkling2-mini-operand-class-test PRIVATE
-            strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core)
+            strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_inkling2_mini_forward_cuda)
+        foreach(t IN LISTS _cc_mini_verify_target)
+            target_link_libraries(${t} PRIVATE strix_inkling2_mini_forward_cuda)
+        endforeach()
         list(APPEND _cc_mini_tests strix-cuda-inkling2-mini-operand-class-test)
         # Block candidate tap (no model file): forced rows at the session end through append_tap, a compiled and
         # executed recipe, and the complete multi-tap BF16 store against a serial reference with canaries.

@@ -48,8 +48,15 @@ closing = text[a:text.index("#endif", a)+len("#endif")]
 
 # Audit 686: compile host control code verbatim against an instrumented CUDA runtime.
 big = "src/cuda/core/dense/dense_big.cu"
-eng = "src/qwen35/cuda/engine.cu"
+eng = "src/qwen35/cuda/engine_impl.cuh"
+decode = "src/qwen35/cuda/engine_decode.cu"
+prefill = "src/qwen35/cuda/engine_prefill.cu"
+verify = "src/qwen35/cuda/engine_verify.cu"
 hip = "src/qwen35/hip/engine.hip"
+
+def engine_method(path, signature):
+    return body(path, signature).replace("CudaEngine::Impl::", "", 1)
+
 parts = [body(big, "struct Table {") + ";", body(big, "struct BigCtx {") + ";",
          "using Scratch = BigCtx; enum Mode { kChain, kFold, kSplit };",
          body(big, "constexpr tall::Reduction reduction("),
@@ -60,18 +67,20 @@ parts = [body(big, "struct Table {") + ";", body(big, "struct BigCtx {") + ";",
          body(big, "bool dense_big_supported(")]
 (out / "audit_big.inc").write_text("\n".join(parts))
 parts = [body(eng, "struct Slot {") + ";", body(eng, "struct Pf {") + " pf;",
-         body(eng, "[[nodiscard]] const char* big_fallback()"), body(eng, "[[nodiscard]] int pf_terms()"),
-         body(eng, "void pf_make_slot("), body(eng, "void pf_init(")]
-text = (root / eng).read_text()
-a = text.index("        if (n == 0)", text.index("    RowsOut prefill("))
-b = text.index("        last_rows = 0;", a)
+         engine_method(prefill, "[[nodiscard]] const char* CudaEngine::Impl::big_fallback()"),
+         body(eng, "[[nodiscard]] int pf_terms()"),
+         engine_method(prefill, "void CudaEngine::Impl::pf_make_slot("),
+         engine_method(prefill, "void CudaEngine::Impl::pf_init(")]
+text = (root / prefill).read_text()
+a = text.index("    if (n == 0)", text.index("RowsOut CudaEngine::Impl::prefill("))
+b = text.index("    last_rows = 0;", a)
 parts.append("void admit(const std::uint32_t* tokens, std::uint32_t n) {\n" + text[a:b] + "last_rows = 0; ++work; }")
 a = text.index("CK(cc::dense_rows(head, xn, logits, 1,")
 b = text.index(";", a) + 1
 parts.append("void final_head() { " + text[a:b] + " }")
-parts.append(body(eng, "struct Events {") + ";")
+parts.append(body(prefill, "struct Events {") + ";")
 (out / "audit_engine.inc").write_text("\n".join(parts))
-parts = [body(hip, "bool wide_ok(")]
+parts = [body(hip, "bool wide_ok("), body(hip, "struct SiluMul ") + ";"]
 # The first linear marker is a declaration; use the definition after glu16.
 text = (root / hip).read_text()
 a = text.index("void linear(const Tensor&", text.index("void glu16("))
@@ -81,7 +90,7 @@ code = code.replace("ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>", "silu_m
 code = code.replace(", ops::glu::NoPreparedStore{}", "")
 # The arch launch requirement is a device-side refusal; the host audit runs the bare call.
 code = re.sub(r"STRIX_HIP_LAUNCH\(\w+, (.*)\);", r"\1;", code)
-(out / "audit_hip.inc").write_text(parts[0] + "\n" + code)
+(out / "audit_hip.inc").write_text("\n".join(parts) + "\n" + code)
 text = (root / "apps/hip_qwen35_spec_main.hip").read_text()
 a = text.index("        if (pf_twice) {")
 b = text.index("            const unsigned S = 9;", a)
@@ -133,10 +142,15 @@ struct InputPack { std::uint32_t pos0, ids[si::kRows]; };
 struct FedPack { std::uint32_t pos0, ids[si::kRows], slot[si::kRows]; };
 struct TreePack { std::uint32_t leaf, pos[si::kRows], idx[si::kRows]; };
 ''' + "\n".join([body(eng, "struct StepUpload {") + ";", body(eng, "exec::StepBlock linear_inputs(")]))
-parts = [body(eng, "void reset() {"), body(eng, "void window_prologue("), body(eng, "RowsOut forward("),
-         body(eng, "RowsOut forward_fed("), body(eng, "RowsOut run_rows("), body(eng, "void commit_rows("),
+parts = [engine_method(decode, "void CudaEngine::Impl::reset() {"),
+         engine_method(decode, "void CudaEngine::Impl::window_prologue("),
+         engine_method(decode, "RowsOut CudaEngine::Impl::forward("),
+         engine_method(verify, "RowsOut CudaEngine::Impl::forward_fed("),
+         engine_method(decode, "RowsOut CudaEngine::Impl::run_rows("),
+         engine_method(decode, "void CudaEngine::Impl::commit_rows("),
          body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "[[nodiscard]] bool q4_on()"),
-         body(eng, "[[nodiscard]] bool shadow_on()"), body(eng, "void decode8_catch_up()")]
+         body(eng, "[[nodiscard]] bool shadow_on()"),
+         engine_method(decode, "void CudaEngine::Impl::decode8_catch_up()")]
 code = "\n".join(parts)
 for view in ("Linear", "Tree", "FedRows"):
     launch = f"si::enqueue(&d_step->step, si::{view}"

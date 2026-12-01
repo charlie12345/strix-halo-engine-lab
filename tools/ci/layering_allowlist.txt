@@ -314,7 +314,7 @@ raw-getenv src/gemma4/prefill/prefill.hpp 1
 raw-getenv src/gemma4/prefill/target.hip 6
 raw-getenv src/glm/attn/glm_attn_fast.hip 6
 raw-getenv src/glm/attn/glm_attn_tierb.hip 4
-raw-getenv src/glm/engine/engine.hip 46
+raw-getenv src/glm/engine/engine.hip 20
 raw-getenv src/glm/engine/glm_fast_attn.hip 1
 raw-getenv src/glm/engine/glm_fast_i4_pack.hpp 3
 raw-getenv src/glm/engine/glm_lib.hpp 6
@@ -340,7 +340,7 @@ raw-getenv src/h3/block/parallel.hpp 1
 raw-getenv src/h3/block/weights_device.hpp 1
 raw-getenv src/h3/gemm/kernels.hpp 1
 raw-getenv src/h3/te/te_gpu.hip 2
-raw-getenv src/hip_deepseek41_batch_forward.hip 17
+raw-getenv src/hip_deepseek41_batch_forward.hip 2
 raw-getenv src/hip_deepseek41_device_forward.hip 10
 raw-getenv src/hip_deepseek41_prefill.hip 25
 raw-getenv src/hip_dense_f16_tiled.hpp 4
@@ -389,7 +389,7 @@ raw-getenv src/minimax/attn/msa_fused.hip 1
 raw-getenv src/minimax/attn/msa_fused_tests.hip 12
 raw-getenv src/minimax/dspark/markov_cand.hip 2
 raw-getenv src/minimax/engine/draft_lin.hip 1
-raw-getenv src/minimax/engine/engine.hip 33
+raw-getenv src/minimax/engine/engine.hip 30
 raw-getenv src/minimax/engine/mm_defaults.cpp 2
 raw-getenv src/minimax/model_description.cpp 1
 raw-getenv src/minimax/model_graph.cpp 2

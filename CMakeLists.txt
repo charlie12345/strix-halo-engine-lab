@@ -5543,12 +5543,18 @@ int main() { return 0; }"
     target_include_directories(strix_tp_xport PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     if(STRIX_FAMILY_QWEN35_HIP)
         # HipEngine (window engine: forward_rows + commit(k)) over the shared HIP cores; both apps bind it.
-        add_library(strix_qwen35_hip_engine STATIC src/qwen35/hip/engine.hip src/qwen35/config.cpp src/qwen35/family.cpp)
+        add_library(strix_qwen35_hip_engine STATIC
+            src/qwen35/hip/engine.hip src/qwen35/hip/engine_decode.hip
+            src/qwen35/hip/engine_prefill.hip src/qwen35/hip/engine_verify.hip
+            src/qwen35/config.cpp src/qwen35/family.cpp)
         set_target_properties(strix_qwen35_hip_engine PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # Floating-point options of the EXACT HIP translation units (no contraction). The engine and the frozen v0 of the
         # decode attention tests use this one variable, so a test compares against the bits the engine build computes.
         set(STRIX_HIP_EXACT_FP_OPTIONS "-ffp-contract=off")
         set_source_files_properties(src/qwen35/hip/engine.hip PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
+        set_source_files_properties(
+            src/qwen35/hip/engine_decode.hip src/qwen35/hip/engine_prefill.hip src/qwen35/hip/engine_verify.hip
+            PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
         target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling)
         target_include_directories(strix_qwen35_hip_engine PRIVATE src)  # attn_core headers include "attn_core/..."
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
@@ -7439,7 +7445,10 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_link_libraries(strix_ds41_xport PUBLIC strix_dist)
     target_include_directories(strix_ds41_xport PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     list(APPEND strix_ds41_hip_targets strix_ds41_xport)
-    add_library(strix_ds41_batch_forward STATIC src/hip_deepseek41_batch_forward.hip)
+    add_library(strix_ds41_batch_forward STATIC
+        src/hip_deepseek41_batch_forward.hip
+        src/deepseek41/serve/batch_forward_load.hip
+        src/deepseek41/serve/batch_forward_verify.hip)
     target_link_libraries(strix_ds41_batch_forward PUBLIC strix_hip_logprob strix_hip_token_sampling PRIVATE strix_core)
     target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline)
     target_include_directories(strix_ds41_batch_forward PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
@@ -8441,7 +8450,9 @@ if(STRIX_FAMILY_MINIMAX)
                 set_target_properties(strix-hip-mm-pfx-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mm-pfx-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG})
             endif()
-            add_library(strix_minimax_engine STATIC src/minimax/engine/engine.hip src/minimax/engine/draft_lin.hip src/minimax/engine/mm_pack.cpp
+            add_library(strix_minimax_engine STATIC src/minimax/engine/engine.hip src/minimax/engine/engine_decode.hip
+                src/minimax/engine/engine_prefill.hip src/minimax/engine/engine_verify.hip
+                src/minimax/engine/draft_lin.hip src/minimax/engine/mm_pack.cpp
                 src/minimax/attn/msa_fused.hip src/minimax/attn/index_proj.hip src/minimax/xfer/minimax_xfer.hip)
             target_link_libraries(strix_minimax_engine PUBLIC strix_state_cache strix_xport strix_minimax_assets strix_minimax_defaults strix_minimax_msa_hip strix_minimax_moe_opt_hip strix_minimax_pfx strix_dist strix_deploy strix_engine_deploy "${strix_minimax_trellis_lib}")
             target_link_libraries(strix_minimax_engine PRIVATE strix_core)
@@ -8740,7 +8751,10 @@ if(STRIX_FAMILY_GLM5)
             if(NOT strix_glm5_trellis_src)
                 message(STATUS "GLM5: strix-trellis tree without src/trellis_device.hpp; skipping strix-glm5-gate-d-digest, strix-glm5-decode-q")
             endif()
-            add_library(strix_glm5_engine STATIC src/glm/engine/engine.hip src/glm/engine/glm_fast_attn.hip src/glm/engine/glm_fast_moe.hip
+            add_library(strix_glm5_engine STATIC
+                src/glm/engine/engine.hip src/glm/engine/engine_decode.hip
+                src/glm/engine/engine_prefill.hip src/glm/engine/engine_verify.hip
+                src/glm/engine/glm_fast_attn.hip src/glm/engine/glm_fast_moe.hip
                 src/glm/engine/glm_kvshard.hip
                 src/glm/engine/glm_pack.cpp src/glm/engine/glm_mem.cpp
                 src/glm/xfer/glm_xfer.hip src/glm/xfer/glm_xfer_exchange.hip src/glm/xfer/glm_post_exchange.hip

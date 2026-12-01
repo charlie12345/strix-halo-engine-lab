@@ -3,10 +3,18 @@
 # the rank's attention output (before the o-projection) moved by one ulp, up or down by a hash of (index, seed).
 # Unset = no launch, bytes unchanged.
 import sys
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
+from pathlib import Path
+import re
+
+path = Path(sys.argv[1])
+src = path.read_text(encoding="utf-8")
 A1 = "struct Engine::Impl {"
 A2 = '            if (tl && !traced_batch) tl->mark("msa", false);'
+if '#include "engine_impl.hpp"' in src:
+    path = path.with_name("engine_decode.hip")
+    src = path.read_text(encoding="utf-8")
+    A1 = "// Layer L up to the attention partial:"
+    A2 = A2[4:]
 assert src.count(A1) == 1, ("anchor 1", src.count(A1))
 assert src.count(A2) == 1, ("anchor 2", src.count(A2))
 K = r'''// gate DIAGNOSTIC (null control, never merged): one ulp up / down on every finite non-zero value.
@@ -46,6 +54,8 @@ H = r'''            {   // gate DIAGNOSTIC (null control, never merged)
                 }
             }
 '''
+if path.name == "engine_decode.hip":
+    H = re.sub(r"^    ", "", H, flags=re.M)
 src = src.replace(A1, K + A1).replace(A2, H + A2)
 open(path, "w", encoding="utf-8", newline="\n").write(src)
 print("patched", path)

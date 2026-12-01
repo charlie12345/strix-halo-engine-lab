@@ -1,4 +1,4 @@
-// Window entries of the CUDA Qwen main session, compiled verbatim from src/qwen35/cuda/engine.cu (prepare.py -> window*.inc)
+// Window entries of the CUDA Qwen main session, extracted from the decode and verify units (prepare.py -> window*.inc)
 // against the mock runtime. Invariant: forward and forward_fed run the same input prologue, so with decode_attn8 the e4m3
 // shadow mirrors the committed prefix (after a big prefill, which advances committed alone, and after reset) before any
 // window reads it, outside graph capture and before the window's input kernel; run_rows refuses an entry that skipped it.
@@ -245,7 +245,7 @@ static void run() {
             e->prefill_big(64);
         }
         clear();
-        a.forward(ids, 4, q::LogitRows::all);
+        a.forward(ids, 4, q::LogitRows::all, nullptr);
         const std::string calls_a = calls;
         const auto writes_a = shadow_writes;
         clear();
@@ -274,7 +274,7 @@ static void run() {
         e.prefill_big(50);
         e.forward_fed(ids, 1, host_slot, ids + 1, 3, q::LogitRows::all);
         e.commit_rows(4);
-        e.forward(ids, 4, q::LogitRows::last);
+        e.forward(ids, 4, q::LogitRows::last, nullptr);
         check(calls == "FBTELIBTEL" && shadow_writes.empty() && e.pf.sh.empty() && e.d8_end == 0, "default path untouched");
     }
     {  // token-tree window: same prologue, the tree input kernel instead of the linear one, its own graph key
@@ -288,7 +288,7 @@ static void run() {
         e.opt.max_positions = 512;
         e.prefill_big(20);
         clear();
-        e.forward(ids, 4, q::LogitRows::all);
+        e.forward(ids, 4, q::LogitRows::all, nullptr);
         e.commit_rows(0);
         e.forward(ids, 4, q::LogitRows::all, &tw);
         check(calls == "IBTELRBTEL" && e.graphs.size() == 2 && e.tree_mode && e.last_tree, "tree window: own input kernel and graph");

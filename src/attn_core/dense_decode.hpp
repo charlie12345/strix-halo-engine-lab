@@ -55,7 +55,7 @@ __device__ __forceinline__ void rope_cs(const Params& p, unsigned pos, unsigned 
 }
 // rope[2 * (row * half + i) + {0, 1}] = rope_cs(pos0 + row, i) for the window's rows: evaluated once per (row, i) instead of
 // once per (row, q/k head, lane) inside prep (FP64 pow/cos/sin; 56x fewer for 24 + 4 heads of Dim 256, rot_dim 64).
-__global__ void __launch_bounds__(256) rope_table_kernel(Params p, float* rope) {
+[[maybe_unused]] static __global__ void __launch_bounds__(256) rope_table_kernel(Params p, float* rope) {
     const unsigned half = p.rot_dim / 2U, idx = blockIdx.x * 256U + threadIdx.x;
     if (idx >= p.rows * half)
         return;

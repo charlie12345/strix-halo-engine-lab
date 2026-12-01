@@ -652,6 +652,32 @@ public:
         programs_.invalidate_width_graphs();
     }
 
+    void enable_block_scaled_moe_decode() {
+#if defined(__HIPCC__)
+        throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE requires CUDA SM120");
+#else
+        if (moe_decode_image_) return;
+        const auto caps = lowprec::block_scaled_decode_capability(mini_integer::device_caps());
+        if (!caps.available() || !mini_grouped::CudaBackend::native_mxfp8_supported())
+            throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE requires a native SM120 image");
+        if (wide_grouped_decode_.min_rows != 0U || route_prune_ ||
+            (integer_ && integer_->moe_active(MiniAppendKind::decode)))
+            throw std::invalid_argument("block-scaled decode cannot combine with a decode MoE override");
+        const auto bank = [this](unsigned layer) { return weights_.experts(layer); };
+        const auto format = [this](unsigned layer) { return weights_.expert_format(layer); };
+        const auto binding = weights_.narrow_experts()
+            ? mini_grouped::bind_block_scaled_decode<MiniMoeNarrowConfig>(caps, max_rows_, bank, format)
+            : mini_grouped::bind_block_scaled_decode<MiniMoeConfig>(caps, max_rows_, bank, format);
+        if (binding.workspace_bytes == 0U)
+            throw std::invalid_argument("block-scaled decode found no eligible expert banks");
+        moe_decode_image_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(binding.workspace_bytes);
+        moe_decode_operands_ = binding.operands;
+        std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu\n",
+                     lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
+                     binding.workspace_bytes);
+#endif
+    }
+
     [[nodiscard]] bool packed_decode() const noexcept { return packed_decode_; }
 
     [[nodiscard]] serve::ResidentDraftProjectionBinding draft_projection_binding() const noexcept {
@@ -1590,22 +1616,29 @@ private:
             rows, input, logits, stream_, big_context_.get(), enqueue_mini_cuda_router_logits));
 #endif
 #if defined(__HIPCC__)
+        constexpr bool block_scaled_decode = false;
         const bool iu4 = chunk_iu4_ && iu4_images_[layer].gate_up.codes != nullptr;
         const MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), moe_activation_.span(),
                                          iu4 ? moe_nvfp4_->span() : std::span<std::uint8_t>{},
                                          moe_nan_seen_ ? moe_nan_seen_->data() : nullptr};
 #else
         using A = moe_core::grouped_w4a4::Activations;
-        const auto selected = chunk_w4a4_ ? moe_w4a4_class(layer) : A::bf16;
-        const auto activations = selected == A::mxfp8 && rows <= 1U ? A::bf16 : selected;
+        const auto decode_operands = chunk_kind_ != MiniAppendKind::prefill && moe_decode_image_
+            ? moe_decode_operands_[layer] : A::bf16;
+        const bool block_scaled_decode = decode_operands != A::bf16;
+        const auto prefill = chunk_w4a4_ ? moe_w4a4_class(layer) : A::bf16;
+        const auto activations = block_scaled_decode ? decode_operands
+            : prefill == A::mxfp8 && rows <= 1U ? A::bf16 : prefill;
+        auto* const image = block_scaled_decode ? moe_decode_image_.get() : moe_nvfp4_.get();
         const MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), {},
-                                         activations != A::bf16 ? moe_nvfp4_->span() : std::span<std::uint8_t>{}};
+                                         activations != A::bf16 ? image->span() : std::span<std::uint8_t>{}};
 #endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
         const auto matrices = matrices_.span().subspan(std::size_t{layer} * kExperts, kExperts);
-        const bool grouped_decode = integer_kind_ == MiniAppendKind::decode &&
-            wide_grouped_decode_.admits(rows, weights_.expert_format(layer));
+        const bool grouped_decode = block_scaled_decode ||
+            (integer_kind_ == MiniAppendKind::decode &&
+             wide_grouped_decode_.admits(rows, weights_.expert_format(layer)));
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             // These grouped-plan arrays are idle on the packed path and disjoint from the full router output.
@@ -1638,12 +1671,14 @@ private:
         if (weights_.narrow_experts())
             check(enqueue_mini_cuda_resident_moe_decoded<MiniMoeNarrowConfig>(
                 moe_decode_, layer, rows, input, logits, bias, output, buffers, matrices, csr, planned, workspace, stream_,
-                gate_route_tap_, activations, moe_schedule_, false, integer_moe<MiniMoeNarrowConfig>(layer)));
+                gate_route_tap_, activations, moe_schedule_, false, integer_moe<MiniMoeNarrowConfig>(layer),
+                block_scaled_decode));
         else
             check(enqueue_mini_cuda_resident_moe_decoded(moe_decode_, layer, rows, input, logits, bias, output, buffers,
                                                          matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                          activations, moe_schedule_,
-                                                         chunk_w4a4_, integer_moe<MiniMoeConfig>(layer)));
+                                                         chunk_w4a4_, integer_moe<MiniMoeConfig>(layer),
+                                                         block_scaled_decode));
 #endif
     }
 
@@ -2141,6 +2176,8 @@ private:
     moe_core::grouped_w4a4::Activations moe_w4a4_class_ = moe_core::grouped_w4a4::Activations::nvfp4;
     std::array<bool, kPhysicalLayers> moe_w4a4_layer_{};
     std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> moe_nvfp4_;
+    std::array<moe_core::grouped_w4a4::Activations, kPhysicalLayers> moe_decode_operands_{};
+    std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> moe_decode_image_;
 #else
     bool moe_iu4_ = false, iu4_on_ = false, chunk_iu4_ = false;  // images built, class selected, this chunk
     std::array<moe_core::grouped_iu4a4::LayerImages, kPhysicalLayers> iu4_images_{};

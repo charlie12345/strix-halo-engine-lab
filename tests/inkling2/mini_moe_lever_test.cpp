@@ -147,9 +147,9 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 29U + 3U + 1U + 1U,
+    require(mini::kMiniProfile.table.size() == 29U + 3U + 1U + 1U + 1U,
             "W4A4, down image, prepared round fold, narrow experts, affine experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows and the dense A4W4 row");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows, the dense A4W4 row and the block-scaled MoE decode candidate");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -524,7 +524,8 @@ struct FakeDecoder {
     int image_calls = 0, screen_builds = 0;
     bool image = false, runs = true, fold = false, folds = true, projected = false, builds = true;
     unsigned verify = 0U, verifies = 2U;  // selected verify rows level; highest level this backend admits (0: declines)
-    bool prune = false;
+    bool prune = false, block_scaled_decode = false;
+    void enable_block_scaled_moe_decode() { block_scaled_decode = true; }
     void set_route_prune(bool selected) { prune = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
     bool set_prepared_round_fold(bool selected) { fold = selected; return selected && folds; }
@@ -1330,6 +1331,47 @@ void test_served_route() {
     }
 }
 
+void test_block_scaled_moe_decode() {
+    namespace lp = strix::lowprec;
+    using Format = strix::weight::microscaled::MatrixFormat;
+    const auto blackwell = lp::block_scaled_decode_capability(lp::capabilities(lp::Device::sm_120));
+    require(blackwell.admits(Format::nvfp4) && blackwell.admits(Format::mxfp8) &&
+                !blackwell.admits(Format::affine4), "SM120 admits the two native expert formats");
+    for (const auto device : {lp::Device::rdna35, lp::Device::sm_89, lp::Device::sm_100})
+        require(!lp::block_scaled_decode_capability(lp::capabilities(device)).available(),
+                "no SM120 decode image on this device");
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto request = inputs(name);
+        const auto defaults = profile::resolve(mini::kMiniProfile, request);
+        require(!mini::mini_block_scaled_moe_decode(defaults, "cuda"), "candidate defaults off in every profile");
+        auto incumbent = mini::kMiniProfile;
+        incumbent.table = incumbent.table.first(incumbent.table.size() - 1U);
+        require(defaults.fingerprint() == profile::resolve(incumbent, request).fingerprint(),
+                "the disabled candidate preserves the existing profile fingerprint");
+        request.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_INK_MOE_BLOCK_SCALED_DECODE" ? "1" : nullptr;
+        };
+        bool cuda_admitted = false;
+        try {
+            const auto candidate = profile::resolve(mini::kMiniProfile, request);
+            cuda_admitted = mini::mini_block_scaled_moe_decode(candidate, "cuda");
+            FakeDecoder decoder;
+            static_cast<void>(mini::configure_mini_decoder(decoder, candidate));
+            require(decoder.block_scaled_decode &&
+                        decoder.w4a4 == strix::moe_core::grouped_w4a4::Activations::bf16 &&
+                        candidate.qualification().find(std::string(mini::kMiniBlockScaledMoeDecode)) != std::string::npos,
+                    "decode binding leaves prefill alone and has pending qualification");
+            bool hip_refused = false;
+            try { (void)mini::mini_block_scaled_moe_decode(candidate, "hip"); }
+            catch (const std::invalid_argument&) { hip_refused = true; }
+            require(hip_refused, "HIP refuses the CUDA candidate");
+        } catch (const std::invalid_argument&) {
+            require(name == profile::Name::standard, "FAST and TURBO expose the candidate for qualification");
+        }
+        require(cuda_admitted == (name != profile::Name::standard), "EXACT refuses the bit-changing candidate");
+    }
+}
+
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
@@ -1362,6 +1404,7 @@ int main() {
     try {
         test_row();
         test_wide_grouped_decode();
+        test_block_scaled_moe_decode();
         test_tensor_formats();
         test_prompt_fp8_resolution();
         test_prefill_measurement_options();

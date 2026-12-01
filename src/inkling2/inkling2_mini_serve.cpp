@@ -150,6 +150,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
+    out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
     if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");

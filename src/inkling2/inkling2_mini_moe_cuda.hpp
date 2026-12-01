@@ -38,7 +38,7 @@ inline cudaError_t enqueue_mini_cuda_resident_moe_decoded(
     moe_core::grouped_w4a4::Activations activations = moe_core::grouped_w4a4::Activations::bf16,
     moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic,
     bool fast_moe = false,
-    moe_core::grouped_integer_projection::Override<Config> integer = {}) {
+    moe_core::grouped_integer_projection::Override<Config> integer = {}, bool block_scaled_decode = false) {
     // Follow the existing FAST MoE admission. Exact and ordinary BF16
     // plans never enter the native MXFP8 arm.
     static const bool native_mxfp8 = env_flag_default_off("STRIX_CUDA_MOE_NATIVE_MXFP8");
@@ -47,7 +47,7 @@ inline cudaError_t enqueue_mini_cuda_resident_moe_decoded(
         mini_grouped::LogitExtent::at_least, detail::MiniCudaRoute{physical_layer, tap},
         decode, activations, schedule, {},
         moe_core::grouped_microscaled::Form::bf16_tile,
-        native_mxfp8 && fast_moe, integer);
+        native_mxfp8 && fast_moe, integer, block_scaled_decode);
 }
 
 #endif

@@ -1994,6 +1994,11 @@ public:
     }
 
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
+    void enable_block_scaled_moe_decode()
+        requires requires(Backend& backend) { backend.enable_block_scaled_moe_decode(); }
+    {
+        backend_.enable_block_scaled_moe_decode();
+    }
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
     // Bind once at load so the CUDA workspace and its tables are ready before graph capture.
     ResidentDensePolicy bind_dense_profile(profile::Name tier) {

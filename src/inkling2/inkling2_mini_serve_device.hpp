@@ -44,6 +44,8 @@ inline MiniServeCohort make_mini_device_cohort(
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
+    if (opt.block_scaled_moe_decode && cold_layers != 0U)
+        throw std::invalid_argument("block-scaled decode requires resident expert banks");
     const auto geometry = mini_serve_geometry(opt);
     const auto requested = geometry.slot_cap;
     const auto capacity = kServeHip ? mini_hip_cohort_capacity(opt)
@@ -233,7 +235,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? std::max(opt.verify_rows, 1U) : opt.verify_rows;
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
-                                            opt.route_prune, opt.dense_a4w4, opt.fp8_attention);
+                                            opt.route_prune, opt.dense_a4w4, opt.fp8_attention,
+                                            opt.block_scaled_moe_decode);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);

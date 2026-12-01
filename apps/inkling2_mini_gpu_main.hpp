@@ -61,7 +61,8 @@ public:
                      bool sp3_experts = false, bool route_prune = false, bool kv_paged = false,
                      MiniTensorWeights tensor_formats = {},
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
-                     const std::filesystem::path& affine_dir = {}, bool fp8_attention = false)
+                     const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
+                     bool block_scaled_moe_decode = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -75,7 +76,7 @@ public:
         decoder_.bind_dense_profile(tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
-                                                   dense_a4w4, fp8_attention);
+                                                   dense_a4w4, fp8_attention, block_scaled_moe_decode);
         std::cerr << "Inkling dense_a4w4 " << (levers.dense_a4w4 ? dense_a4w4 : 0U) << '\n';
         if (route_prune) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
@@ -711,13 +712,15 @@ int main(int argc, char** argv) {
         const auto step_graphs = options.step_graphs.value_or(
             resident_candidate || MiniForwardBackend::resolve_step_graphs());
         const bool route_prune = mini_route_prune(options.tier);
+        const bool block_scaled_moe_decode = mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend);
         require_mini_route_prune_decode(route_prune, options.generation.packed_decode);
         bool plain_program = false;  // the verifying route's one-row steps on the CUDA step program
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
-        const bool needs_resident = (options.gate_manifest && options.dflash) || tensor_formats.target() ||
+        const bool needs_resident = block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
+            tensor_formats.target() ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
                  return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention) &&
@@ -725,7 +728,7 @@ int main(int argc, char** argv) {
              }));
         if (needs_resident && (program_options.requested || program_options.latency_forms_set ||
                                !program_options.epilogue_fusion))
-            throw std::invalid_argument("tensor weight measurements and the DFlash gate require the CUDA resident route");
+            throw std::invalid_argument("selected options require the CUDA resident route");
         const auto route = needs_resident
             ? cli::CudaStepRoute{false, options.generation.speculation, {}, false}
             : cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active(),
@@ -816,7 +819,7 @@ int main(int argc, char** argv) {
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
-                       route_prune, verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
+                       route_prune, block_scaled_moe_decode, verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
             // The drafter loads only when this request may draft (the shared CLI's resolved mode, or SCL's lookahead
             // branches).
@@ -858,7 +861,8 @@ int main(int argc, char** argv) {
                     options.kv_host_tail_rows, sp3, route_prune, options.kv_paged,
                     mini_tensor_weights(options.weights.tier, cli::kMiniHipSchedule, loaded->scope.device_class, extent),
                     mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
-                    mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier));
+                    mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
+                    block_scaled_moe_decode);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

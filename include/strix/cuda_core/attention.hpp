@@ -440,17 +440,21 @@ struct PreparedBf16LaneImages {
     const float* sinks = nullptr;
     float* out = nullptr;
 };
+// A caller that has resolved a FAST/TURBO split candidate may supply a disjoint device workspace
+// for up to eight records (head_dim + 2 floats) per query in a launch block. An empty or short span
+// keeps the ordered flash. A sharded row has a distinct numerical identity.
 cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
                                                  const PreparedBf16LaneImages& images,
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                                  cudaStream_t stream, unsigned* failure,
-                                                 attn::kv_grouped_rows::DeviceLaneBlock metadata = {});
+                                                 attn::kv_grouped_rows::DeviceLaneBlock metadata = {},
+                                                 std::span<float> split_records = {});
 
 // Lane-batched prepared append + attend: for every lane, the result of append_attention_prepared_bf16
 // on that lane's row alone (rows = 1 at its first_position, its cache_slots and wrapped), issued as one
-// cache store and one flash grid (second dimension = lane) per launch block, then one finite check over
-// the packed rows. Each flash block runs the unchanged prepared flash body with exactly its lane's
-// arguments, so a lane's bits do not depend on the other lanes (EXACT, batch invariant). `shape`
+// cache store and one flash grid per launch block, then one finite check over the packed rows. The packed
+// flash shares a K/V head across query heads and consecutive positions of its sequence. Each lane keeps
+// its one-row arithmetic and operands, independently of the other lanes (EXACT, batch invariant). `shape`
 // supplies window and relative extent (its bias, sinks and wrapped are per lane); d.max_positions is
 // ignored (per lane). Lanes write distinct caches, or one sequence's consecutive rows on one cache whose ring
 // holds them (attn::lanes::sequence_lane_caches: a verify window's rows, each at its own position; a block stores

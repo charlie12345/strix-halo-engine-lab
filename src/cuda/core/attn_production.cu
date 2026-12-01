@@ -7,6 +7,7 @@
 #include "attn_core/prepared_step.hpp"
 #include "attn_lanes.cuh"
 #include "lowprec/kv_q_pack_head.cuh"
+#include "attn_core/decode_lane_tile.hpp"
 #include "attn_core/paged_prepared_kv.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/session/kv_pages.hpp"
@@ -986,7 +987,8 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
                                                  const PreparedBf16LaneImages& images,
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                                  cudaStream_t stream, unsigned* failure,
-                                                 attn::kv_grouped_rows::DeviceLaneBlock metadata) {
+                                                 attn::kv_grouped_rows::DeviceLaneBlock metadata,
+                                                 std::span<float> split_records) {
     namespace grouped = attn::kv_grouped_rows;
     namespace pk = attn_core::paged_kv;
     if (shape.bidirectional || lanes.empty() || (metadata.lanes ? metadata.count != lanes.size() :
@@ -1006,18 +1008,32 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
                                                 images.out + offset, FlashPipe::pad2))
             return cudaErrorInvalidValue;
     }
-    const auto launch = [&](const auto& block) {
+    const auto launch = [&](const auto& block, unsigned splits) {
         const auto status = grouped::dispatch(form, [&]<kv::Form F>() {
             return pk::enqueue_lanes<F>(stores, block, stream);
         }, cudaErrorNotSupported);
         if (status != cudaSuccess) return status;
-        return flash_prepared_paged_lanes(d, shape, images, block, form, failure, stream);
+        return flash_prepared_paged_lanes(d, shape, images, block, form, failure, stream, split_records.data(), splits);
     };
+    using Split = attn_core::DecodeLaneKeySplit;
+    const auto split_plan = Split::for_capacity(d.max_positions, shape.window);
     for (unsigned first = 0U; first < count;) {
         const auto width = std::min(count - first, grouped::lane_block_width);
         metadata.first_row = first;
         metadata.count = width;
-        const auto status = metadata.lanes ? launch(metadata) : launch(grouped::lane_block(lanes, first));
+        unsigned splits = 1U;
+        const auto need = std::size_t{Split::max_splits} * width * d.heads * (d.head_dim + 2U);
+        if (split_records.size() >= need && reinterpret_cast<std::uintptr_t>(split_records.data()) % 8U == 0U &&
+            (shape.window == 0U || shape.window > Split::min_keys_per_split)) {
+            for (const auto& lane : lanes.subspan(first, width)) {
+                const auto lo = attn_core::mask::window_lo(lane.position, shape.window);
+                if (split_plan.shard(lane.position) != split_plan.shard(lo)) {
+                    splits = Split::max_splits;
+                    break;
+                }
+            }
+        }
+        const auto status = metadata.lanes ? launch(metadata, splits) : launch(grouped::lane_block(lanes, first), splits);
         if (status != cudaSuccess) return status;
         first += width;
     }

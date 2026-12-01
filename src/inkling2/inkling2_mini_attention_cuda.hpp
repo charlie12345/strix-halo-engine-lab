@@ -199,14 +199,15 @@ inline cudaError_t enqueue_mini_cuda_attention_lanes(
 inline cudaError_t enqueue_mini_cuda_paged_lanes(
     LayerVisit visit, const MiniCudaAttentionRows& rows, const MiniVisitKvCache& cache,
     std::span<const attn::kv_grouped_rows::Lane> lanes, cudaStream_t stream, unsigned* failure,
-    attn::kv_grouped_rows::DeviceLaneBlock metadata = {}) {
+    attn::kv_grouped_rows::DeviceLaneBlock metadata = {}, std::span<float> split_records = {}) {
     if (!valid_mini_visit(visit) || lanes.size() != rows.count) return cudaErrorInvalidValue;
     const unsigned window = is_full_attention(visit.physical_layer) ? 0U : MiniPreparedGqaShape::kSlidingWindow;
     const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, MiniPreparedGqaShape::kScoreScale, cache.slots};
     const cuda_core::PreparedBf16Flash shape{nullptr, nullptr, kRelativeExtent, window, cache.wrapped};
     const cuda_core::PreparedBf16LaneImages images{rows.queries, rows.keys, rows.values, rows.relative_logits,
                                                   rows.sinks, rows.output};
-    return cuda_core::append_attention_prepared_paged_lanes(dims, shape, images, lanes, cache.form, stream, failure, metadata);
+    return cuda_core::append_attention_prepared_paged_lanes(dims, shape, images, lanes, cache.form, stream, failure,
+                                                           metadata, split_records);
 }
 
 inline cudaError_t enqueue_mini_cuda_paged_step_lanes(

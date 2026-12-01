@@ -3,14 +3,14 @@
 // Decode lanes of a multi-request step for the prepared BF16 attention: the ONE backend-neutral
 // lane contract (no device headers). Every backend lowering (CUDA src/cuda/core, HIP
 // src/attn_core/prepared_bf16_attention.hpp) and every decode attention form binds this
-// descriptor and these launch blocks; only the kernel entry (lane = one grid dimension over the
-// unchanged one-row body) is per backend.
+// descriptor and these launch blocks. Backends may share K/V across cooperating query rows
+// when the single-row arithmetic and cache visibility are preserved.
 //
 // A lane is one query row of its own sequence: its own K/V cache, its own absolute position. The
 // packed row images (queries, keys, values, outputs, relative logits, sinks) hold lane l at row l.
-// One launch set serves up to kMaxPreparedBf16Lanes lanes; each block binds its lane and runs the
-// single-row body with exactly the arguments of the one-lane call, so a lane's bits do not depend
-// on the cohort width or on the other lanes (EXACT, batch invariant).
+// Each launch block holds up to kMaxPreparedBf16Lanes lanes. In the exact path each lane runs the
+// arithmetic of its one-row call with the same operands, independently of cohort width and the
+// other lanes.
 
 #include <cstddef>
 #include <cstdint>

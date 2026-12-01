@@ -4,6 +4,7 @@
 // two launch blocks, one sequence's consecutive rows on one cache (a verify window: same bits as the serial
 // row-by-row appends), and refusal before any store.
 #include "strix/cuda_core/attention.hpp"
+#include "attn_core/decode_lane_tile.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -227,6 +228,74 @@ bool run_sequence_case(const char* name, bool sliding, cc::FlashPipe pipe, unsig
     return ok;
 }
 
+// Compare a wrapped, non-affine page table with consecutive one-row appends.
+// This crosses both a physical ring boundary and an absolute flash tile boundary.
+bool run_paged_sequence_case(bool resident_metadata, bool split) {
+    namespace paged = strix::attn::kv_grouped_rows;
+    constexpr unsigned page_count = 9U, window = 640U;
+    constexpr unsigned slots = 8U * paged::page_rows + 3U, first = slots - 6U, run = 12U;
+    constexpr std::size_t q_width = std::size_t{kHeads} * kDim, kv_width = std::size_t{kKvHeads} * kDim;
+    constexpr std::size_t plane = paged::page_rows * kv_width;
+    Values values(4207U);
+    const auto prefix = values.make<__nv_bfloat16>(2U * plane * page_count, 1.0F);
+    const Device<__nv_bfloat16> reference_cache(prefix), packed_cache(prefix);
+    const auto pages_for = [&](const auto& cache) {
+        std::vector<std::uintptr_t> pages;
+        for (unsigned i = 0; i < page_count; ++i)
+            pages.push_back(reinterpret_cast<std::uintptr_t>(cache.data() + 2U * plane * ((i * 5U + 1U) % page_count)));
+        return pages;
+    };
+    const Device<std::uintptr_t> reference_table(pages_for(reference_cache)), packed_table(pages_for(packed_cache));
+    const paged::Pages reference_pages{reference_table.data(), 0U, plane * sizeof(__nv_bfloat16)};
+    const paged::Pages packed_pages{packed_table.data(), 0U, plane * sizeof(__nv_bfloat16)};
+    const Device<float> q(values.make<float>(run * q_width, 2.0F));
+    const Device<float> k(values.make<float>(run * kv_width, 2.0F));
+    const Device<float> v(values.make<float>(run * kv_width, 1.0F));
+    const Device<float> bias(values.make<float>(std::size_t{run} * kHeads * kExtent, 0.5F));
+    const Device<float> sinks(values.make<float>(std::size_t{run} * kHeads, 1.0F));
+    const Device<float> expected(std::vector<float>(run * q_width, NAN));
+    const Device<float> actual(std::vector<float>(run * q_width, NAN));
+    const Device<unsigned> reference_failure(std::vector<unsigned>{0U}), packed_failure(std::vector<unsigned>{0U});
+    const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), slots};
+    const cc::PreparedBf16Flash shape{nullptr, nullptr, kExtent, window, true};
+    const cc::PreparedBf16LaneImages images{q.data(), k.data(), v.data(), bias.data(), sinks.data(), actual.data()};
+    constexpr auto form = strix::kv::Form::bf16;
+    constexpr auto splits = strix::attn_core::DecodeLaneKeySplit::max_splits;
+    const Device<float> scratch(std::vector<float>(std::size_t{splits} * run * kHeads * (kDim + 2U), NAN));
+    const auto records = split ? std::span<float>(scratch.data(), std::size_t{splits} * run * kHeads * (kDim + 2U))
+                               : std::span<float>{};
+    std::vector<paged::Lane> lanes;
+    for (unsigned i = 0; i < run; ++i) {
+        auto prepared = shape;
+        prepared.relative_bias = bias.data() + std::size_t{i} * kHeads * kExtent;
+        prepared.sinks = sinks.data() + std::size_t{i} * kHeads;
+        if (split) {
+            const paged::Lane reference{reference_pages, first + i};
+            const cc::PreparedBf16LaneImages row{q.data() + i * q_width, k.data() + i * kv_width,
+                v.data() + i * kv_width, prepared.relative_bias, prepared.sinks, expected.data() + i * q_width};
+            check(cc::append_attention_prepared_paged_lanes(dims, shape, row, std::span(&reference, 1U), form,
+                nullptr, reference_failure.data(), {}, records), "one-row split append");
+        } else {
+            check(cc::append_attention_prepared_paged(dims, prepared, q.data() + i * q_width,
+                k.data() + i * kv_width, v.data() + i * kv_width, reference_pages, form, first + i, 1U,
+                expected.data() + i * q_width, nullptr, reference_failure.data()), "serial paged append");
+        }
+        lanes.push_back({packed_pages, first + i});
+    }
+    const Device<paged::Lane> device_lanes(lanes);
+    const paged::DeviceLaneBlock metadata{resident_metadata ? device_lanes.data() : nullptr,
+                                          packed_pages.key_offset, packed_pages.value_offset, 0U, run};
+    check(cc::append_attention_prepared_paged_lanes(dims, shape, images, lanes, form, nullptr,
+                                                   packed_failure.data(), metadata, records), "packed paged append");
+    check(cudaDeviceSynchronize(), "sync");
+    const bool ok = same_bytes(expected.download(), actual.download()) &&
+                    same_bytes(reference_cache.download(), packed_cache.download()) &&
+                    reference_failure.download()[0] == 0U && packed_failure.download()[0] == 0U;
+    std::printf("attn-lanes sequence-paged-%s-%s %s\n", resident_metadata ? "device" : "inline",
+                split ? "split" : "ordered", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 // One cache, refused before any store: a gap in the positions, and a ring that cannot hold window - 1 + run rows.
 bool sequence_refusals() {
     Values values(93);
@@ -281,6 +350,10 @@ int main() {
     }
     run(refuses_before_store());
     run(sequence_refusals());
+    for (const bool split : {false, true}) {
+        run(run_paged_sequence_case(false, split));
+        run(run_paged_sequence_case(true, split));
+    }
     if (failed != 0) {
         std::printf("attn-lanes EXACT FAIL failed=%d cases=%d\n", failed, cases);
         return 1;

@@ -362,6 +362,10 @@ inline MiniServeCohort make_mini_device_cohort(
                     });
                 }
             }
+#if !defined(__HIPCC__)
+            decoder->set_packed_paged_attention_split(opt.kv_paged &&
+                serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env));
+#endif
             const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
                 {profile::Phase::prefill, opt.context, lanes, scope.device_class});
             decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U &&

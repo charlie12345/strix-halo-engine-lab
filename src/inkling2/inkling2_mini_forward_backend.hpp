@@ -40,6 +40,7 @@
 #include "inkling2_mini_attention_prepare_hip.hpp"
 #include "inkling2_mini_moe_hip.hpp"
 #else
+#include "serve/resident_attention_split.hpp"
 #include "inkling2_mini_attention_cuda.hpp"
 #include "inkling2_mini_attention_prepare_cuda.hpp"
 #include "inkling2_mini_moe_cuda.hpp"
@@ -390,6 +391,12 @@ public:
 #endif
         return effective;
     }
+
+#if !defined(__HIPCC__)
+    void set_packed_paged_attention_split(bool selected) {
+        packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
+    }
+#endif
 
     // Lever inkling2-mini-attn-projected-bias@1 (bit-identical to the image route): single multi-row prompt chunks project the
     // relative bias inside the flash. Every entry point (gate, generation CLI, step program, server) passes the resolved value;
@@ -1183,7 +1190,7 @@ private:
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
                 check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, paged.host,
-                                                   stream_, failure, paged.device));
+                                                   stream_, failure, paged.device, packed_paged_attention_.partials()));
                 return;
             }
             if (lanes.front().state.kv.pages || lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
@@ -2104,6 +2111,7 @@ private:
     moe_core::grouped_microscaled::Decode moe_decode_ = mini_cuda_moe_decode();
     moe_core::grouped_microscaled::Schedule moe_schedule_ = mini_cuda_moe_schedule();
     bool moe_w4a4_ = false, chunk_w4a4_ = false;
+    serve::ResidentPackedPagedAttention packed_paged_attention_;
     bool attention_projected_bias_ = false;  // lever inkling2-mini-attn-projected-bias@1 (resolved; set once after load)
     std::uint64_t projected_dispatches_ = 0;  // projected-bias appends submitted (projected_attention_dispatches)
     moe_core::grouped_w4a4::Activations moe_w4a4_class_ = moe_core::grouped_w4a4::Activations::nvfp4;

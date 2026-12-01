@@ -123,6 +123,7 @@
 #include "strix/hip_ds41_dspark.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/batch_sampling.hpp"
@@ -4524,7 +4525,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.draft_ranks = draft_ranks;
     cc.draft_live = a.dspark_max_inflight;
     cc.context_draft = strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
-    cc.price_mixed_rows = draft_ranks != 0U && strix::envcfg::flag("STRIX_SERVE_MIXED_ROW_COST", true);
+    cc.price_mixed_rows = draft_ranks != 0U && strix::serve::mixed_row_cost_enabled(true);
     if (draft_ranks != 0U && a.dspark_window.starts_with("fixed:"))
         cc.max_draft = static_cast<std::uint32_t>(a.dspark_window.back() - '1');
     if (a.prefix_cache_mb != 0U && a.prefix_block % BatchForward::max_rows == 0U) cc.prefix_block = a.prefix_block;

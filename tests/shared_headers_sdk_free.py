@@ -71,6 +71,7 @@ NATIVE_HEADERS = {
     "src/attn_core/index_score_wmma.hpp",
     "src/attn_core/kv_publication_device.hpp",  # HIP / CUDA staged FP32 KV publication kernels.
     "src/attn_core/kv_q_read.hpp",  # HIP body of the quantised KV read.
+    "src/attn_core/paged_prepared_kv.hpp",  # CUDA / HIP paged KV append kernels and their launch.
     "src/attn_core/q4_kv_prelude_device.hpp",  # CUDA / HIP fused Q4_0 prelude.
     "src/attn_core/relu_score_screen_device.hpp",  # CUDA / HIP exact score candidate kernels.
     "src/attn_core/masks.hpp",

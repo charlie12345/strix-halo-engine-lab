@@ -131,6 +131,9 @@ template <class P> constexpr unsigned projected_extent() {
 template <class P> concept DenseSink = requires(const typename P::Args& a, float& z) { z = P::sink(a, 0U, 0U); };
 template <class P> concept DenseRebasedSink = DenseSink<P> && requires { P::kRebaseSink; } && P::kRebaseSink;
 template <class P> concept DenseValueRows = requires { P::kValueRows; } && P::kValueRows;
+template <class P> concept DensePagedPieces = requires(const typename P::Args& a) {
+    P::read_kv_piece(a, 0U, 0U, 0U, false);
+};
 template <class P> concept DenseRopeKey = requires { P::kRope; };
 template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
 template <class P> concept DenseFarNear = requires { P::kFarNearPrefill; } && P::kFarNearPrefill;
@@ -303,7 +306,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     [[maybe_unused]] const unsigned read_begin = window_lo(pos_first, window);
     const auto fetch = [&](unsigned kt) {
         constexpr bool paged = requires { P::read_kv_tile(a, kt, kvh, pos_last + 1U); };
-        constexpr bool packed = requires { P::read_kv_piece(a, kt, kvh, 0U, false); };
+        constexpr bool packed = DensePagedPieces<P>;
         static_assert(!(paged || packed) || (VRows && !Two && KR == 0U));
         [[maybe_unused]] const auto page = [&] {
             if constexpr (paged) return P::read_kv_tile(a, kt, kvh, pos_last + 1U);
@@ -778,7 +781,7 @@ __global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_
 template <class P>
 __device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
                                              unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
-    if constexpr (requires { a.pages; }) {
+    if constexpr (DensePagedPieces<P>) {
         if (*P::failure(a) != 0U) return;
     }
     constexpr unsigned D = P::Shape::dim;

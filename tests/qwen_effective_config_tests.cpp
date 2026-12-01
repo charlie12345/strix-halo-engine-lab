@@ -878,6 +878,79 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             expect(resolve(production,tighter).options.known_prefix_prefill_rows==4096,
                 "registered target also consumes GTT and still falls back under GTT pressure");
         }
+        {
+            // Flash HTTP + MTP on one 124 GiB node, using the reported context
+            // and four-slot cap. Bound the case with all target bytes charged.
+            constexpr std::uint64_t row_bytes=998400U, arena_bytes=8192U*row_bytes;
+            auto launch=request;
+            launch.environment.clear();
+            launch.options.context_tokens=33280;
+            launch.options.http_batch=launch.options.http_batch_cap=4;
+            launch.options.tokens.assign(32,1);
+            launch.options.generate_tokens=64;
+            auto node=observed;
+            node.available=node.total=node.gtt_limit=124*gib_bytes;
+            node.gtt_used=0;
+            node.estimate=[&](const Options& o) {
+                auto r=observed.estimate(o);
+                r.model_backing=file_bytes;
+                r.device_base=r.device_base-registered+file_bytes;
+                r.organization.erase("target_file_backed_unregistered_bytes");
+                r.largest_arena_bytes=o.known_prefix_prefill_rows*row_bytes;
+                r.workspace=r.largest_arena_bytes+65552U;
+                return r;
+            };
+            const auto admitted=resolve(launch,node);
+            expect(admitted.options.known_prefix_prefill_rows==8192 &&
+                admitted.options.known_prefill_uma_budget==*node.available &&
+                admitted.options.context_tokens==33280 && admitted.options.http_batch_cap==4,
+                "Flash 124 GiB HTTP+MTP admits automatic T8192 and preserves the 33K context and slot cap");
+            if (admitted.host_compilation.contains("serve_committed_host_peak_bytes")) {
+                const auto committed=admitted.host_compilation.at("serve_committed_host_peak_bytes");
+                expect(committed>120*gib_bytes && committed<=*node.available,
+                    "the full owner sum fits observed UMA and exceeds the old clamp");
+                auto tight=node;
+                tight.available=committed;
+                const auto exact_host=resolve(launch,tight);
+                expect(exact_host.options.known_prefill_workspace_budget==arena_bytes,
+                    "at the host boundary only the primary arena fits alongside every other owner");
+                tight.available=committed-1U;
+                const auto pressure=resolve(launch,tight);
+                expect(pressure.options.known_prefix_prefill_rows==4096 &&
+                    pressure.options.context_tokens==33280 &&
+                    pressure.serve_prefill_notice.find("T8192:memory:host-available")!=std::string::npos,
+                    "one byte below the host boundary retries a smaller chunk at the same context");
+            }
+            auto workspace_pin=launch;
+            workspace_pin.options.known_prefill_workspace_explicit=true;
+            workspace_pin.options.known_prefill_workspace_budget=arena_bytes;
+            expect(resolve(workspace_pin,node).options.known_prefix_prefill_rows==8192,
+                "an explicit limit exactly equal to the primary arena admits tails charged to both pools");
+            workspace_pin.options.known_prefill_workspace_budget=4*gib_bytes;
+            const auto chunked=resolve(workspace_pin,node);
+            expect(chunked.options.known_prefix_prefill_rows==4096 &&
+                chunked.options.known_prefill_workspace_budget==4*gib_bytes &&
+                chunked.options.context_tokens==33280 &&
+                numerical_profile_pair(chunked.options)==numerical_profile_pair(admitted.options),
+                "the reported 4 GiB limit works with automatic chunks and preserves the HTTP context");
+            if (chunked.options.known_prefix_prefill_rows==4096) {
+                QwenTiledPlanConfig plan;
+                plan.rows=plan.block.rows=chunked.options.known_prefix_prefill_rows;
+                for(const auto tail:chunked.options.known_prefix_tail_rows)
+                    plan.tails.push_back({tail});
+                QwenPlanCursor cursor;
+                std::uint64_t end=0;
+                unsigned blocks=0;
+                constexpr std::uint64_t prompt_rows=32768U;
+                while (const auto unit=qwen_prompt_next(plan,cursor,end,prompt_rows)) {
+                    expect(unit->begin==end && unit->end>end && unit->end-end<=4096U,
+                        "the fitted prompt schedule advances through bounded chunks");
+                    end=unit->end;
+                    blocks+=unit->t_owner ? 1U : 0U;
+                }
+                expect(end==prompt_rows && blocks==8U,"the fitted T4096 owner consumes a full 32K prompt");
+            }
+        }
         // Measured D9 native ledger. A mapping lease is not a physical pin:
         // the shared rule credits only its clean, unregistered file pages.
         constexpr std::uint64_t mapped=111334658048ULL, live_bytes=112090202777ULL;
@@ -1279,7 +1352,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     expect(explicit_config.options.known_prefix_prefill_rows==2048 &&
         explicit_config.options.known_prefill_workspace_budget==8*gib_bytes &&
         explicit_config.options.known_prefill_metadata_budget==startup.options.known_prefill_metadata_budget &&
-        explicit_config.options.known_prefill_uma_budget==startup.options.known_prefill_uma_budget &&
+        explicit_config.options.known_prefill_uma_budget==120*gib_bytes &&
         explicit_config.options.known_prefill_host_headroom==startup.options.known_prefill_host_headroom &&
         explicit_config.options.known_prefix_tail_rows==std::vector<std::uint32_t>({1024,256,64,16}) &&
         !explicit_config.options.mtp.copy_wide_default && explicit_config.options.mtp.copy_wide_rows.empty(),

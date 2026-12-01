@@ -1620,10 +1620,23 @@ static int run_decode_entry(
         const auto access=compile_execution_tensor_access_plan(serial.execution,manifest,index,
             build_serial_execution_tensor_requirements(serial.execution));
         const auto& reservation=*serving_sidecar_reservation;
-        return http_mtp_memory(candidate,model,serial,manifest,access,reservation.setup_peak_reserved_bytes,
+        auto serving = http_mtp_memory(candidate,model,serial,manifest,access,reservation.setup_peak_reserved_bytes,
             prefill_checked_add(reservation.registered_alias_bytes,reservation.copied_reserved_bytes),
             golden_pending?mtp_forward_golden_v3_file_bytes(mtp_calibration_rows(candidate),
                 prefill_checked_mul(model.hidden_size,model.hc_count),model.vocab_size):serving_golden->bytes());
+        // The bridge builds this workspace even for the first slot. Use the
+        // same charge during tile selection, deployment and native slot admission.
+        const auto wide_rows = mtp_wide_copy_rows_effective(candidate);
+        if (!wide_rows.empty()) {
+            SerialSessionStateLayoutRequest state_request;
+            state_request.context_tokens = candidate.context_tokens;
+            state_request.recurrent_storage = candidate.gdn_recurrent_storage;
+            const auto layout = build_serial_session_state_layout(model,state_request);
+            const auto wide_bytes = mtp_wide_copy_retained_bytes(model,layout,wide_rows);
+            serving.slot_host = prefill_checked_add(serving.slot_host,wide_bytes);
+            serving.slot_device = prefill_checked_add(serving.slot_device,wide_bytes);
+        }
+        return serving;
     };
     if (yarn && options.mtp.enabled) prompt_memory.estimate_with_score_ring = [&](const strix::decode_cli::Options& candidate, std::uint32_t ring_rows) {
         return strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes(), nullptr, false, ring_rows);
@@ -4647,12 +4660,7 @@ static int run_decode_entry(
                 if (!observation.gtt_limit || !observation.gtt_used || *observation.gtt_used > *observation.gtt_limit) return {};
                 return *observation.gtt_limit - *observation.gtt_used;
             };
-            auto serving = prompt_memory.serving(options);
-            // The bridge builds a wide workspace for every slot, including slot zero.
-            // The stack probe below does not build these; charge them as future slot commitments.
-            const auto wide_bytes = mtp_wide_copy_retained_bytes(model, state_layout, mtp_wide_copy_rows_effective(options));
-            serving.slot_host = add(serving.slot_host, wide_bytes);
-            serving.slot_device = add(serving.slot_device, wide_bytes);
+            const auto serving = prompt_memory.serving(options);
             // Future commitments exclude the already resident primary stack and tiled arenas.
             auto slot_metadata = known_prefill_plan->host_metadata_payload_bytes;
             for (const auto& tail : known_tail_plans) slot_metadata = add(slot_metadata, tail->host_metadata_payload_bytes);

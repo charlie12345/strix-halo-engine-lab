@@ -64,6 +64,8 @@ struct PrefillRequirements {
     std::map<std::string, std::uint64_t> organization{};
     std::uint64_t external_host = 0, external_device = 0;
     std::optional<RegisteredPrefillPlan> registered_plan{};
+    // Per-allocation limit; workspace and tails include auxiliary payloads.
+    std::uint64_t largest_arena_bytes = 0;
 };
 inline RegisteredPrefillEnvelope yarn_registered_prefill_envelope(const Options& o,
     const PrefillRequirements& required,const std::array<std::uint64_t,5>& peaks,
@@ -1408,15 +1410,15 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             candidate.wave8_q8_gdn_output = true;
         }
         candidate.known_prefix_prefill_rows = rows;
-        // T16384 compiles under the UMA ceiling; the actual requirement replaces the bound below.
+        // The preliminary compiler bounds use observed capacity. The compiled
+        // allocations and their coexistence determine the final workspace limit.
+        if (!candidate.known_prefill_uma_explicit) candidate.known_prefill_uma_budget = *memory.available;
+        const auto host_limit = std::min(*memory.available, candidate.known_prefill_uma_budget);
         if (rows == 16384U && !candidate.known_prefill_metadata_explicit)
-            candidate.known_prefill_metadata_budget = std::min(120*gib,*memory.available);
+            candidate.known_prefill_metadata_budget = host_limit;
         if (!candidate.known_prefill_metadata_explicit && rows != 16384U) candidate.known_prefill_metadata_budget = gib;
-        if (!candidate.known_prefill_uma_explicit) candidate.known_prefill_uma_budget = std::min(120*gib,*memory.available);
-        // Serving retains uniform logits storage and all tail owners. The CLI's
-        // compact/pruned 8 GiB ceiling must not force a spurious T8192 fallback.
         if (!candidate.known_prefill_workspace_explicit)
-            candidate.known_prefill_workspace_budget = candidate.known_prefill_uma_budget;
+            candidate.known_prefill_workspace_budget = host_limit;
         if (!candidate.known_prefill_headroom_explicit) candidate.known_prefill_host_headroom = 4*gib;
         try {
             apply_default_known_prefill_tails(candidate);
@@ -1447,7 +1449,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 required = memory.estimate(candidate);
             }
             const auto scratch = add(required.workspace,required.tails);
-            if (!candidate.known_prefill_workspace_explicit) candidate.known_prefill_workspace_budget = scratch;
+            const auto arena = required.largest_arena_bytes ? required.largest_arena_bytes : required.workspace;
             if (rows == 16384U && !candidate.known_prefill_metadata_explicit) candidate.known_prefill_metadata_budget = required.metadata;
             // The same owner calculation admits the future bridge at runtime.
             // Missing asset evidence cannot establish even one runnable slot.
@@ -1491,14 +1493,23 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 if (need > limit) throw std::runtime_error(std::string("memory:") + resource +
                     " needs " + std::to_string(need) + " bytes, limit " + std::to_string(limit));
             };
-            if (!required.workspace || !required.metadata)
+            if (!arena || arena > scratch || !required.metadata)
                 throw std::runtime_error("plan:empty workspace or metadata estimate");
-            fit("workspace",scratch,candidate.known_prefill_workspace_budget);
+            if (candidate.known_prefill_workspace_explicit)
+                fit("workspace",arena,candidate.known_prefill_workspace_budget);
             fit("metadata",required.metadata,candidate.known_prefill_metadata_budget);
             fit("host-available",total,*memory.available);
             fit("UMA",total,candidate.known_prefill_uma_budget);
             fit("GTT-used",*memory.gtt_used,*memory.gtt_limit);
-            fit("GTT-free",add(required.device_base,add(required.external_device,add(scratch,add(future_device,add(candidate.prefix_cache_host_bytes,candidate.known_prefill_host_headroom))))),*memory.gtt_limit - *memory.gtt_used);
+            const auto gtt_limit = *memory.gtt_limit - *memory.gtt_used;
+            const auto device_total = add(required.device_base,add(required.external_device,add(scratch,
+                add(future_device,add(candidate.prefix_cache_host_bytes,candidate.known_prefill_host_headroom)))));
+            fit("GTT-free",device_total,gtt_limit);
+            // The compiler's limit is per arena. The other arenas and their
+            // auxiliary allocations still occupy both pools concurrently.
+            if (!candidate.known_prefill_workspace_explicit)
+                candidate.known_prefill_workspace_budget =
+                    std::min({scratch,host_limit-(total-arena),gtt_limit-(device_total-arena)});
             o = std::move(candidate);
             result.host_compilation = required.organization;
             result.host_compilation["serve_committed_host_peak_bytes"]=total;

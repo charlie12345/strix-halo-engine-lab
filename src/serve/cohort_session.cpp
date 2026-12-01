@@ -93,6 +93,7 @@ void CohortSession::configure_api(ApiConfig& config) const {
                         capacity.member_rows != 0U && capacity.windows >= 2U &&
                         capacity.window_rows != 0U && capacity.local_rows >= 2U;
     Json prefill = Json::object();
+    // Capture the loaded geometry on the owner thread. The backend may later refuse a specific prompt's route.
     prefill.set("requested", prompt_group_.name());
     prefill.set("effective", groups);
     prefill.set("max_members", groups ? members : std::uint64_t{1});
@@ -154,13 +155,15 @@ Json cohort_timeline_json(const CohortTimelineEvent& event) {
 CohortSession::SchedulerCounters CohortSession::SchedulerCounters::since(const SchedulerCounters& base) const noexcept {
     return {steps - base.steps, decode_passes - base.decode_passes, step_rows - base.step_rows, units - base.units,
             prompt_rows - base.prompt_rows, mixed_prefill_passes - base.mixed_prefill_passes,
+            prompt_groups - base.prompt_groups, grouped_prompts - base.grouped_prompts,
             gap_overshoots - base.gap_overshoots, step_s - base.step_s, prefill_s - base.prefill_s};
 }
 
 void CohortSession::publish_scheduler() {
     const std::lock_guard lock(scheduler_mutex_);
     scheduler_ = {cohort_.steps(), cohort_.decode_passes(), cohort_.physical_rows(), cohort_.prefill_passes(),
-                  cohort_.prefill_rows(), cohort_.forward_prompt_passes(), cohort_.gap_overshoots(),
+                  cohort_.prefill_rows(), cohort_.forward_prompt_passes(), cohort_.prompt_groups(),
+                  cohort_.grouped_prompts(), cohort_.gap_overshoots(),
                   cohort_.decode_ms() / 1000.0, cohort_.prompt_ms() / 1000.0};
     applied_gap_ms_ = cohort_.prompt_gap_ms();
 }
@@ -222,6 +225,8 @@ Json CohortSession::scheduler_admin(const HttpRequest& request) const {
     counters.set("units", Json(counts.units));
     counters.set("prompt_rows", Json(counts.prompt_rows));
     counters.set("mixed_prefill_passes", Json(counts.mixed_prefill_passes));
+    counters.set("prompt_groups", Json(counts.prompt_groups));
+    counters.set("grouped_prompts", Json(counts.grouped_prompts));
     counters.set("gap_overshoots", Json(counts.gap_overshoots));
     counters.set("step_s", Json(counts.step_s));
     counters.set("prefill_s", Json(counts.prefill_s));
@@ -245,6 +250,8 @@ std::string CohortSession::scheduler_metrics() const {
     counter("strix_cohort_decode_rows_total", "Rows evaluated in cohort decode passes.", counts.step_rows);
     counter("strix_cohort_prefill_passes_total", "Standalone cohort prefill passes.", counts.units);
     counter("strix_cohort_prefill_rows_total", "Cohort prefill rows, including mixed passes.", counts.prompt_rows);
+    counter("strix_cohort_prompt_groups_total", "Completed grouped prompt dispatches.", counts.prompt_groups);
+    counter("strix_cohort_grouped_prompts_total", "Prompts in completed group dispatches.", counts.grouped_prompts);
     counter("strix_cohort_decode_seconds_total", "Time spent in cohort decode passes.", counts.step_s);
     counter("strix_cohort_prefill_seconds_total", "Time spent serving prompts outside decode passes.", counts.prefill_s);
     return lines.str();

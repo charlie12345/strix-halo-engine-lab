@@ -635,7 +635,9 @@ void exercise_group_capabilities() {
             config.context_draft = false;
             if (!enabled) config.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
             const bool grouped = native_group && enabled;
-            sv::CohortSession session(queue, backend, config);
+            sv::CohortSessionHooks hooks;
+            hooks.scheduler_admin = true;
+            sv::CohortSession session(queue, backend, config, hooks);
             sv::ApiConfig api;
             session.configure_api(api);
             auto value = sv::Json::object();
@@ -649,6 +651,12 @@ void exercise_group_capabilities() {
             const auto a = queue.submit(first), b = queue.submit(second);
             drain_owner(session.runtime(), queue);
             check(backend.group_calls == (grouped ? 1U : 0U), "shared session did not honor the group receipt");
+            sv::HttpRequest request;
+            request.method = "GET";
+            request.path = "/admin/sched";
+            const auto stats = api.route_data(request);
+            check(stats && stats->find("counters")->find("grouped_prompts")->as_int() == (grouped ? 2 : 0),
+                  "scheduler did not count the executed group members");
             check(drain(a) == solo(first) && drain(b) == solo(second), "grouped session changed per-request ids");
         }
     }

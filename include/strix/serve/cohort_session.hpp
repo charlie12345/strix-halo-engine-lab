@@ -118,7 +118,7 @@ private:
     std::chrono::steady_clock::time_point last_idle_{};
     struct SchedulerCounters {
         std::uint64_t steps = 0, decode_passes = 0, step_rows = 0, units = 0, prompt_rows = 0;
-        std::uint64_t mixed_prefill_passes = 0, gap_overshoots = 0;
+        std::uint64_t mixed_prefill_passes = 0, prompt_groups = 0, grouped_prompts = 0, gap_overshoots = 0;
         double step_s = 0, prefill_s = 0;
         [[nodiscard]] SchedulerCounters since(const SchedulerCounters&) const noexcept;
     };

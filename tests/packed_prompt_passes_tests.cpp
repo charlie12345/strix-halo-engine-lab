@@ -163,6 +163,18 @@ int main() {
     const std::uint32_t five[] = {1, 2, 3, 4, 5};
     std::uint32_t top5[5] = {};
     CHECK(throws([&] { cohort.verify(over, five, top5); }));  // a verify forward keeps the row limit
+    {
+        Engine rider_engine;
+        rider_engine.group_rows = kRows;
+        sv::PackedSlotCohort rider_cohort(rider_engine, 2U, kRows, 4096U);
+        rider_cohort.set_prompt_passes(sv::packed_short_prompt_passes(kPromptRows, kRows, 0U, false, true));
+        constexpr std::array first{10U, 11U}, second{20U, 21U};
+        const std::array riders{sv::CohortPrompt{0U, first, true}, sv::CohortPrompt{1U, second, true}};
+        CHECK(throws([&] { rider_cohort.prefill_group(riders); }));
+        rider_cohort.verify_with_prompts(riders, {}, {}, {});
+        CHECK(rider_cohort.prefill_top(0U) == pick(first.back(), 1U));
+        CHECK(rider_cohort.prefill_top(1U) == pick(second.back(), 1U));
+    }
     packed_width_survives_wide_decline();
     grouped_burst_matches_solo();
     {

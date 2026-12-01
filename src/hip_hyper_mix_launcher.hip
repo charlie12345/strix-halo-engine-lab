@@ -1,3 +1,14 @@
+// Two TUs compile this file (build time only): this source, and a build-tree copy compiled with
+// STRIX_HYPER_MIX_PREFILL_TU (CMakeLists.txt, strix_hip_runtime; cmake/StrixTuPart.cmake). Both take the prelude
+// (kernels, row types, row launch templates); the launcher TU then takes the launcher object, decode/window rows and
+// folds, the prefill TU the wide prefill rows (qpf2k HC fold, output3/band kernels) and their entry points. Each TU
+// instantiates only the kernels its own part launches. State in the prelude is used from one TU only
+// (wide2_pack_scratch: prefill; persistent-row counters/barriers: the HyperRows path of launch_hyper_rows, launcher TU).
+#pragma clang diagnostic push  // each TU uses a subset of the prelude's helpers
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#pragma clang diagnostic ignored "-Wunused-member-function"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -4869,6 +4880,8 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
     }
 }
 }  // namespace
+#pragma clang diagnostic pop
+#if !defined(STRIX_HYPER_MIX_PREFILL_TU)
 
 std::uint64_t hip_hyper_mix_testing_persistent_launches() { return persistent_hyper_launches.load(); }
 void hip_hyper_mix_testing_separate_launches(bool separate) { persistent_hyper_testing_off.store(separate); }
@@ -5092,6 +5105,7 @@ bool hyper_mix_known_window_rows_launch_folded(const ElementwiseRowsViews* combi
 }
 std::uint64_t hip_hyper_mix_testing_folded_launches() { return folded_launches.load(); }
 const float* hip_hyper_mix_testing_folded_workspace() { return folded_workspace.load(); }
+#else  // STRIX_HYPER_MIX_PREFILL_TU
 
 namespace {
 // All T rows of a prefill step as T/8 tiles of one launch. Each tile is admitted like an
@@ -6235,6 +6249,9 @@ void testing::enqueue_qpf2k_coef_test(const void* up, std::uint32_t hidden, void
     check_hip(hipGetLastError(), "qpf2k coefficient test launch");
 }
 
+}  // namespace strix
+#endif  // STRIX_HYPER_MIX_PREFILL_TU
+#if !defined(STRIX_HYPER_MIX_PREFILL_TU)
 void testing::enqueue_lane_chain_hyper_output_test(const HipHyperMixLauncherConfig& config,const float* normalized,const float* low,const void* up,void* output,std::uint32_t rows,bool lane_chain,hipStream_t stream){
     auto selected=config;selected.lane_chain_output=lane_chain;validate_config(selected);
     if(!rows || rows>65535 || !normalized || !low || !up || !output || (lane_chain && reinterpret_cast<std::uintptr_t>(up)%16U))throw std::invalid_argument("lane-chain HC output test owner/rows invalid");
@@ -7057,3 +7074,4 @@ void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,c
         normalized,low,up,8U,h,streams,rank,output);check_hip(hipGetLastError(),"MTP HC Q8 output");
 }
 } // namespace strix
+#endif  // !STRIX_HYPER_MIX_PREFILL_TU

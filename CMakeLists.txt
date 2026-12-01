@@ -5404,6 +5404,18 @@ int main() { return 0; }"
     )
     target_include_directories(strix_hip_runtime SYSTEM PUBLIC "${STRIX_HIP_INCLUDE_DIR}")
     target_include_directories(strix_hip_runtime PRIVATE src)
+    # Build time only: src/hip_hyper_mix_launcher.hip compiles as two TUs. The second one is a build-tree copy
+    # with STRIX_HYPER_MIX_PREFILL_TU (the wide prefill rows; see the head of that file), same target and flags.
+    set(strix_hyper_mix_prefill_tu "${CMAKE_CURRENT_BINARY_DIR}/tu_parts/hip_hyper_mix_prefill.hip")
+    add_custom_command(
+        OUTPUT "${strix_hyper_mix_prefill_tu}"
+        COMMAND "${CMAKE_COMMAND}" "-DIN=${CMAKE_CURRENT_SOURCE_DIR}/src/hip_hyper_mix_launcher.hip"
+                "-DOUT=${strix_hyper_mix_prefill_tu}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixTuPart.cmake"
+        DEPENDS src/hip_hyper_mix_launcher.hip cmake/StrixTuPart.cmake
+        VERBATIM
+    )
+    target_sources(strix_hip_runtime PRIVATE "${strix_hyper_mix_prefill_tu}")
+    set_source_files_properties("${strix_hyper_mix_prefill_tu}" PROPERTIES COMPILE_DEFINITIONS STRIX_HYPER_MIX_PREFILL_TU=1)
     if(STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS)
         target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS=1)
     endif()

@@ -23,6 +23,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -166,7 +167,7 @@ std::uint32_t sample_window_row(CohortBackend& backend, std::uint32_t lane, std:
 bool can_sample_round_drafts(const CohortBackend& backend, SampledAcceptance acceptance) {
     // A drafter can become ready only after the request binds its slot and prefills.
     return backend.reads_window_rows() &&
-        (acceptance == SampledAcceptance::coupled || !backend.samples_on_device());
+        (acceptance == SampledAcceptance::coupled || !backend.samples_on_device() || backend.samples_rejection_windows());
 }
 
 TokenDecision reject_or_sample_round_draft(CohortBackend& backend, std::uint32_t lane, std::uint32_t row,
@@ -387,6 +388,8 @@ struct CohortDecoder::StepScratch {
     std::vector<LaneDemand> demands;
     std::vector<std::uint32_t> device;
     std::vector<double> device_p, acc, device_acc;
+    std::vector<CohortSampleWindow> sample_windows;
+    std::vector<std::uint32_t> sampled_windows;
     std::vector<std::uint32_t> rooms, bounded_rooms;       // each decoding lane's draft room this round
     // Exact decoding width, context band, verify budgets and depth limit.
     std::map<std::tuple<std::size_t, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t>, spec::RoundDepth> draft_depths;
@@ -1738,8 +1741,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto draft_begin = stamp();
     const bool price_mixed = !adaptive && config_.price_mixed_rows && n > 1U && riders.empty();
     const double proposal_begin_ms = price_mixed ? now_ms() : 0.0;
-    const auto backend_rows = co_forward ? mixed_budget
+    const auto ordinary_rows = co_forward ? mixed_budget
         : batch_speculate ? joint_rows : adaptive ? native_verify_rows : std::min(backend_.rows_per_round(), decode_cap);
+    const auto scored_rows = backend_.max_scored_verify_rows();
+    const bool retain_mixed_scores = scored_rows == 0U || (!co_forward && n < scored_rows);
+    const auto backend_rows = scored_rows != 0U && retain_mixed_scores && n > 1U &&
+        max_draft_for_live(config_, live_lanes) != 0U && std::ranges::any_of(run, [](const Lane* lane) {
+            return lane->sampled_drafts;
+        }) ? std::min(scored_rows, ordinary_rows) : ordinary_rows;
     const auto batch_rows = config_.uniform_verify_windows
         ? std::min(backend_rows, backend_.max_batch_verify_rows()) : 0U;
     const bool uniform = batch_rows >= n;
@@ -1843,7 +1852,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         const std::uint64_t left = prepared ? prepared->remaining : token_limit(l.request) - l.result.ids.size();
         const std::uint64_t room_pos = prepared ? prepared->room_positions : max_positions - l.position - 1U;
-        const bool score_window = l.sampled_drafts && (n == 1U || backend_.reads_mixed_window_rows());
+        const bool score_window = l.sampled_drafts && (n == 1U ||
+            (retain_mixed_scores && backend_.reads_mixed_window_rows()));
         const bool one_row = (l.request.selection && (l.request.selection_reads_logits || batch_speculate)) ||
                              (l.sampler && !score_window);
         auto window = backend_.max_window(decode_ids[k]);
@@ -2170,7 +2180,42 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     try {
         receipts.resize(n);
         keep.assign(n, 0U);
-        // Round sampling: a backend that samples on the device may decide every sampled lane of the step in one call.
+        auto& sample_windows = round.sample_windows;
+        auto& sampled_windows = round.sampled_windows;
+        sample_windows.clear();
+        sampled_windows.clear();
+        static const bool batch_sampled_windows = envcfg::flag("STRIX_SERVE_BATCH_SAMPLED_WINDOWS", true);
+        const auto drafted_sample = [&](std::size_t k) { return groups[k].rows > 1U && run[k]->sampler; };
+        if (batch_sampled_windows && backend_.samples_windows_in_round() &&
+            std::ranges::any_of(std::views::iota(std::size_t{0}, n), drafted_sample)) {
+            sampled_windows.resize(n);
+            base = 0;
+            for (std::size_t k = 0; k < n; ++k) {
+                Lane& l = *run[k];
+                const auto rows = groups[k].rows;
+                if (rows <= spec::sampled_window_max_rows && l.sampler && !l.sampler->rng_digest() &&
+                    !l.request.selection && l.request.stop.size() <= spec::sampled_window_max_stops && !cancel(l)) {
+                    sample_windows.push_back({groups[k].lane, &*l.sampler, l.position + 1U,
+                        std::span<const std::uint32_t>(tokens).subspan(base + 1U, rows - 1U), l.request.stop, {}});
+                    sampled_windows[k] = static_cast<std::uint32_t>(sample_windows.size());
+                }
+                base += rows;
+            }
+            if (!sample_windows.empty()) {
+                backend_.sample_windows(sample_windows);
+                if (config_.trace_steps) {
+                    const auto settled = std::ranges::count_if(sample_windows, [](const auto& w) { return w.result.keep != 0U; });
+                    std::fprintf(stderr, "cohort sampled windows lanes=%zu settled=%zu\n", sample_windows.size(),
+                                 static_cast<std::size_t>(settled));
+                }
+            }
+        }
+        const auto window_result = [&](std::size_t k) -> const CohortSampleWindow* {
+            if (sampled_windows.empty() || sampled_windows[k] == 0U) return nullptr;
+            const auto& sample = sample_windows[sampled_windows[k] - 1U];
+            return sample.result.keep != 0U ? &sample : nullptr;
+        };
+        // A separate one-row sampler is needed only for lanes the window submission did not settle.
         auto& samples = round.samples;
         auto& sampled = round.sampled;
         samples.clear();
@@ -2178,7 +2223,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         if (backend_.samples_on_device() && backend_.samples_in_round()) {
             for (std::size_t k = 0; k < n; ++k) {
                 Lane& l = *run[k];
-                if (cancel(l) || l.request.selection || !l.sampler || groups[k].rows != 1U) continue;  // a drafted window: by row
+                if (groups[k].rows != 1U || window_result(k) || cancel(l) || l.request.selection || !l.sampler) continue;
                 if (const auto* prepared = round.decode[k].prepared) samples.push_back(prepared->sample);
                 else samples.push_back({groups[k].lane, l.sampler.get(), l.position + 1U, 0U, groups[k].generation});
                 sampled[k] = static_cast<std::uint32_t>(samples.size());
@@ -2234,7 +2279,19 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             } else {
                 std::uint32_t a = 1;  // the pending row is always kept; each draft row equal to the target's choice is too
                 if (auto& sampler = l.sampler) {
-                    if (rows == 1U) {
+                    if (const auto* sample = window_result(k)) {
+                        const auto& result = sample->result;
+                        a = result.keep;
+                        if (a > rows) throw std::logic_error("cohort backend: sampled prefix exceeds its window");
+                        if (!sampler->coupled())
+                            for (std::uint32_t r = 1; r < rows; ++r) sampler->count_draft();
+                        for (std::uint32_t r = 0; r + 1U < a; ++r) {
+                            top[base + r] = sample->drafts[r];
+                            sampler->count(TokenDecision{sample->drafts[r], !sampler->coupled(), !sampler->coupled()});
+                        }
+                        top[base + a - 1U] = result.last.token;
+                        sampler->count(result.last);
+                    } else if (rows == 1U) {
                         top[base] = sampled[k] != 0U ? samples[sampled[k] - 1U].token
                                                      : sample_lane(backend_, groups[k].lane, *sampler, l.position + 1U);
                     } else if (!sampler->coupled()) {

@@ -191,8 +191,18 @@ std::uint32_t ReplicatedCohort::sample_final(std::uint32_t lane, TokenSampler& s
     return local_.sample_final(lane, sampler, position);
 }
 bool ReplicatedCohort::samples_in_round() const { return local_.samples_in_round(); }
+bool ReplicatedCohort::samples_windows_in_round() const {
+    return !options_.collective_reads && local_.samples_windows_in_round();
+}
+bool ReplicatedCohort::samples_rejection_windows() const {
+    return !options_.collective_reads && local_.samples_rejection_windows();
+}
+void ReplicatedCohort::sample_windows(std::span<CohortSampleWindow> windows) {
+    if (samples_windows_in_round()) local_.sample_windows(windows);
+}
 bool ReplicatedCohort::reads_window_rows() const { return local_.reads_window_rows(); }
 bool ReplicatedCohort::reads_mixed_window_rows() const { return local_.reads_mixed_window_rows(); }
+std::uint32_t ReplicatedCohort::max_scored_verify_rows() const { return local_.max_scored_verify_rows(); }
 std::span<const float> ReplicatedCohort::read_row_logits(std::uint32_t lane, std::uint32_t row) {
     if (options_.collective_reads) send(kOpRowLogits, lane, row, {});
     return local_.read_row_logits(lane, row);

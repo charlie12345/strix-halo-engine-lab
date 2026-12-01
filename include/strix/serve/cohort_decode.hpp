@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_selection_transaction.hpp"
@@ -155,6 +156,17 @@ struct CohortSample {
     std::uint64_t generation = 0;
 };
 
+// Selection of the scored rows of one staged verify window. The adapter maps
+// its lane to the matching rows of the resident score buffer before sampling.
+struct CohortSampleWindow {
+    std::uint32_t lane = 0;
+    TokenSampler* sampler = nullptr;
+    std::uint64_t position = 0;
+    std::span<const std::uint32_t> drafts;
+    std::span<const std::uint32_t> stop;
+    spec::SampledWindowResult result;
+};
+
 // Engine side of the contract. Lanes are independent sessions held by the backend.
 // The greedy id and final logits of each row depend only on that lane's committed state and the row's inputs.
 // The greedy acceptance of one verify window (rows = the pending row then its drafts, top = the target's pick per row):
@@ -301,6 +313,11 @@ public:
     // sample_final per entry in order.
     [[nodiscard]] virtual bool samples_in_round() const { return false; }
     virtual void sample_round(std::span<CohortSample> lanes);
+    // One submission after verify. Only windows with a complete result are
+    // consumed. The caller owns sampler counters and the verify transaction.
+    [[nodiscard]] virtual bool samples_windows_in_round() const { return false; }
+    [[nodiscard]] virtual bool samples_rejection_windows() const { return false; }
+    virtual void sample_windows(std::span<CohortSampleWindow>) {}
     // Sampled-lane drafts (CohortConfig::sampled_drafts): true when any row of a sampled
     // lane's pending window can be decided, not only its last: read_row_logits(lane, row) returns the final logits of
     // row `row` (0-based in the lane's group of the last verify; valid until the next backend call), and with
@@ -309,6 +326,9 @@ public:
     // them was kept. Default false: never called.
     [[nodiscard]] virtual bool reads_window_rows() const { return false; }
     [[nodiscard]] virtual bool reads_mixed_window_rows() const { return reads_window_rows(); }
+    // Zero means the route retains every scored row in its ordinary round.
+    // A nonzero limit permits sampled windows when the round fits one score image.
+    [[nodiscard]] virtual std::uint32_t max_scored_verify_rows() const { return 0U; }
     // Decide all rows in a single native call when the last window's scores remain resident.
     // The caller publishes only the accepted prefix and counts only the rows it uses.
     virtual bool sample_window(std::uint32_t, TokenSampler&, std::uint64_t, std::span<std::uint32_t>) { return false; }

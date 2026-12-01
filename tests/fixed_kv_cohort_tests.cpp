@@ -1254,6 +1254,44 @@ void test_mixed_scores() {
     check(throws([&] { (void)cohort.read_final_logits(2U); }), "mixed scores: commit withdraws scores");
 }
 
+struct RetainedScoreDecoder : MixedScoreDecoder {
+    [[nodiscard]] std::uint32_t max_mixed_rows() const { return 4U; }
+    [[nodiscard]] std::uint32_t max_mixed_round_rows() const { return 12U; }
+    [[nodiscard]] std::uint32_t max_mixed_score_rows() const { return 12U; }
+    [[nodiscard]] bool mixed_window_sampling_enabled() const { return true; }
+    [[nodiscard]] bool samples_windows_in_round() const { return true; }
+    std::uint32_t sample_slot_window_row(std::uint32_t, std::uint32_t, strix::TokenSampler&, std::uint64_t) {
+        throw std::logic_error("unexpected single-window sampling");
+    }
+    void sample_slot_windows(std::span<strix::serve::CohortSampleWindow> requests, bool mixed) {
+        check(mixed, "retained scores: score buffer comes from the mixed round");
+        for (auto& sample : requests) sample.result = {1U, {scores.at(sample.lane)}};
+    }
+};
+
+void test_retained_scores() {
+    auto decoder = std::make_unique<RetainedScoreDecoder>();
+    FixedKvCohort<RetainedScoreDecoder> cohort(std::move(decoder), 64U, 4U, 4U, {}, 12U);
+    check(cohort.max_batch_verify_rows() == 4U && cohort.max_scored_verify_rows() == 12U,
+          "the score image can hold more rows than one physical pass");
+    for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+        const std::uint32_t prompt[] = {31U + lane, 32U, 33U};
+        cohort.prefill(lane, prompt, true);
+    }
+    const CohortGroup groups[] = {{3U, 3U, true}, {2U, 1U, true}, {1U, 2U, false}, {0U, 1U, true}};
+    const std::uint32_t tokens[] = {30U, 35U, 34U, 41U, 31U, 32U, 53U};
+    std::uint32_t top[7] = {};
+    cohort.verify(groups, tokens, top);
+    using strix::serve::CohortSampleWindow;
+    CohortSampleWindow samples[] = {{0U, nullptr, 1U, {}, {}, {}}, {3U, nullptr, 1U, std::span(tokens).subspan(1U, 2U), {}, {}},
+                                    {2U, nullptr, 1U, {}, {}, {}}};
+    cohort.sample_windows(samples);
+    check(samples[0].result.last.token == top[6] && samples[1].result.last.token == top[0] &&
+          samples[2].result.last.token == top[3], "retained scores: windows map to packed offsets in any sample order");
+    const std::uint32_t kept[] = {1U, 1U, 2U, 1U};
+    cohort.commit(kept);
+}
+
 MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft,
                    std::vector<std::uint32_t> by_live, bool priced = false) {
     using strix::serve::CohortConfig;
@@ -1673,6 +1711,7 @@ int main() {
     test_mixed_switches_default_off();
     test_mixed_pass();
     test_mixed_scores();
+    test_retained_scores();
     if (failures != 0) {
         std::fprintf(stderr, "fixed-kv-cohort: %d failures\n", failures);
         return EXIT_FAILURE;

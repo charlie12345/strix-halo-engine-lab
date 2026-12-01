@@ -27,7 +27,8 @@ bool device_draft_sampling_enabled(const TokenSamplingPolicy& policy) noexcept {
     return !draft_host && device_token_sampling_enabled(policy);
 }
 
-DeviceSamplePlan plan_device_sample_enqueues(std::span<const DeviceSampleGroup> groups, std::uint32_t max_rows) {
+DeviceSamplePlan plan_device_sample_enqueues(std::span<const DeviceSampleGroup> groups, std::uint32_t max_rows,
+                                              std::uint32_t max_call_rows) {
     const auto fail = [](const char* why) { throw std::invalid_argument(std::string("device token sampling: ") + why); };
     if (max_rows == 0U) fail("zero rows per sequence");
     DeviceSamplePlan plan;
@@ -35,8 +36,8 @@ DeviceSamplePlan plan_device_sample_enqueues(std::span<const DeviceSampleGroup> 
         if (g.sampler == nullptr) fail("group without a sampler");
         if (g.sampler->keyed()) fail("keyed race requires host sampling");
         if (g.rows.empty() || g.rows.size() > max_rows) fail("group row count is invalid");
+        if (g.rows.size() > max_call_rows - plan.rows) fail("too many rows in one call");
         plan.rows += static_cast<std::uint32_t>(g.rows.size());
-        if (plan.rows > device_sample_max_rows) fail("too many rows in one call");
     }
     const auto n = static_cast<std::uint32_t>(groups.size());
     std::vector<bool> placed(n, false);

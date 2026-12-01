@@ -200,6 +200,116 @@ void test_sampled_resident_lane() {
           "failed resident window retires only its request");
 }
 
+class SampledWindowFixture final : public FakeBackend {
+public:
+    explicit SampledWindowFixture(bool batch) : FakeBackend(3U, 24U, 23U), batch_(batch) {}
+    [[nodiscard]] bool supports_final_logits() const override { return true; }
+    [[nodiscard]] bool reads_window_rows() const override { return true; }
+    [[nodiscard]] bool samples_windows_in_round() const override { return batch_; }
+    [[nodiscard]] bool device_drafts() const override { return true; }
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
+
+    void propose(const CohortProposal& p, std::vector<std::uint32_t>& ids, std::vector<double>& prob) override {
+        auto ctx = ctx_.at(p.lane);
+        ctx.push_back(p.pending);
+        for (std::uint32_t row = 0; row < p.room; ++row) {
+            auto id = next_id(ctx, vocab_);
+            if ((ctx.size() + p.lane) % 4U == 0U) id = (id + 1U) % vocab_;
+            ids.push_back(id);
+            prob.push_back(0.9);
+            ctx.push_back(id);
+        }
+    }
+
+    std::span<const float> read_final_logits(std::uint32_t lane) override {
+        return read_row_logits(lane, 0U);
+    }
+    std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override {
+        ++row_reads;
+        return scores(lane, row);
+    }
+
+    void sample_windows(std::span<CohortSampleWindow> windows) override {
+        max_sample_lanes = std::max(max_sample_lanes, windows.size());
+        for (auto& sample : windows) {
+            if (sample.lane == 2U) continue;  // leave a window on the reference path
+            for (std::uint32_t row = 0; row <= sample.drafts.size(); ++row) {
+                const bool has_draft = row < sample.drafts.size();
+                const auto draft = has_draft ? sample.drafts[row] : 0U;
+                const auto position = sample.position + row;
+                const double mass = 1.0;
+                const strix::TokenDraft point{position, draft,
+                    strix::make_token_distribution_from_probabilities(std::span(&draft, 1U), std::span(&mass, 1U)), {}};
+                const bool reject = !sample.sampler->coupled();
+                const auto decision = sample.sampler->decide_uncounted(scores(sample.lane, row), position,
+                    reject && has_draft ? &point : nullptr);
+                const bool accepted = has_draft && (reject ? decision.accepted : decision.token == draft);
+                const bool stop = std::ranges::find(sample.stop, decision.token) != sample.stop.end();
+                if (accepted && !stop) continue;
+                sample.result = {row + 1U, decision};
+                if (has_draft && !accepted) ++rejections;
+                break;
+            }
+        }
+    }
+
+    std::size_t max_sample_lanes = 0, row_reads = 0, rejections = 0;
+
+private:
+    std::span<const float> scores(std::uint32_t lane, std::uint32_t row) {
+        const auto w = std::ranges::find_if(window_, [&](const auto& entry) { return entry.first == lane; });
+        if (w == window_.end() || row >= w->second.size()) throw std::logic_error("fixture missing window score row");
+        auto ctx = ctx_.at(lane);
+        ctx.insert(ctx.end(), w->second.begin(), w->second.begin() + row + 1U);
+        logits_.fill(-100.0F);
+        logits_[next_id(ctx, vocab_)] = 0.0F;
+        return logits_;
+    }
+
+    bool batch_;
+    std::array<float, 23U> logits_{};
+};
+
+void test_batched_sampled_windows() {
+    SampledWindowFixture device(true), reference(false);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.max_draft = 5U;
+    cfg.verify_first_device_draft = true;
+    CohortDecoder on(device, cfg), off(reference, cfg);
+    for (std::uint32_t lane = 0; lane < 3U; ++lane) {
+        CohortRequest request;
+        request.id = 7U + lane;
+        request.prompt = {1U, 2U, 7U, lane + 1U};
+        request.max_tokens = 13U;
+        request.sampling.temperature = 0.6F;
+        request.sampling.seed = 123U + lane;
+        request.sampler_options.acceptance = lane == 1U ? strix::SampledAcceptance::rejection
+                                                        : strix::SampledAcceptance::coupled;
+        if (lane == 1U) {
+            const auto greedy = solo(request, 23U);
+            request.stop = {greedy[4]};
+        }
+        on.submit(request);
+        off.submit(request);
+    }
+    on.run();
+    off.run();
+    auto batched = on.take_finished();
+    auto solo_rows = off.take_finished();
+    std::ranges::sort(batched, {}, &CohortResult::id);
+    std::ranges::sort(solo_rows, {}, &CohortResult::id);
+    check(batched.size() == 3U && batched.size() == solo_rows.size(), "all sampled windows finish");
+    for (std::size_t i = 0; i < std::min(batched.size(), solo_rows.size()); ++i) {
+        const auto& a = batched[i];
+        const auto& b = solo_rows[i];
+        check(a.error.empty() && b.error.empty() && a.ids == b.ids && a.finish == b.finish && a.accepted == b.accepted &&
+              a.drafted == b.drafted && a.sampling_receipt == b.sampling_receipt, "sampled prefix, stop and counters match");
+    }
+    check(device.max_sample_lanes > 1U && device.row_reads > 0U && device.row_reads < reference.row_reads &&
+          device.rejections > 0U, "batch has concurrent windows, a rejection and a reference fallback");
+}
+
 std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
     std::vector<CohortRequest> out;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -2190,6 +2300,7 @@ int main() {
     test_decode_overlap();
     test_lane_spec_regime();
     test_sampled_resident_lane();
+    test_batched_sampled_windows();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
     test_cold_lookup();

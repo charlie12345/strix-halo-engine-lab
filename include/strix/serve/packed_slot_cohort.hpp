@@ -115,6 +115,19 @@ public:
     [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
     [[nodiscard]] bool reads_window_rows() const override { return kLogits; }
     [[nodiscard]] bool samples_on_device() const override { return kDeviceSamples; }
+    [[nodiscard]] bool samples_windows_in_round() const override {
+        return requires(Engine& engine, std::span<CohortSampleWindow> windows) { engine.sample_slot_windows(windows); };
+    }
+    void sample_windows(std::span<CohortSampleWindow> windows) override {
+        if constexpr (requires { engine_.sample_slot_windows(windows); }) {
+            for (auto& sample : windows) {
+                if (sample.drafts.size() + 1U != widths_.at(sample.lane))
+                    throw std::invalid_argument("packed cohort sampled window dimensions");
+                sample.lane = row(sample.lane, 0U);
+            }
+            engine_.sample_slot_windows(windows);
+        }
+    }
     bool sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t first,
                        std::span<std::uint32_t> ids) override {
         if constexpr (requires { engine_.sample_slot_window(std::uint32_t{}, sampler, first, ids); }) {

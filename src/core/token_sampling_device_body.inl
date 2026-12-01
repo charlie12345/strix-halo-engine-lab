@@ -15,7 +15,7 @@ namespace {
 
 // Rows are split into kBlocks workgroups of kThreads threads; thread t of block b owns the contiguous index
 // range [(b * kThreads + t) * per, +per), so every scan below runs in token id order.
-constexpr unsigned kThreads = 256, kBlocks = 32, kMaxRows = 8, kCand = device_top_p_candidates, kSmallThreads = 1024;
+constexpr unsigned kThreads = 256, kBlocks = 32, kMaxRows = 16, kCand = device_top_p_candidates, kSmallThreads = 1024;
 // Top-k up to kTopkOnePass: each workgroup keeps its own top-k, one workgroup merges the kBlocks lists.
 constexpr unsigned kTopkOnePass = kCand / kBlocks;
 constexpr std::uint32_t kNone = 0xffffffffU;
@@ -35,6 +35,7 @@ struct RowArgs {
     double* q_out = nullptr;                 // draft rows: the distribution per index, 0 outside it
     std::uint32_t* token_out = nullptr;      // draft rows: device copy of the sampled token
     std::uint32_t draft = kNone, q_count = 0;
+    bool point_draft = false;
     double u_plain = 0.0, u_accept = 0.0, u_residual = 0.0;
 };
 struct Rows {
@@ -77,6 +78,35 @@ struct Scratch {
     RowState* state;
 };
 struct Result { std::uint32_t token, flags; };
+
+struct SampleWindow {
+    unsigned offset = 0, rows = 0, stops = 0;
+    bool coupled = false;
+    std::uint32_t drafts[kMaxRows - 1U]{};
+    std::uint32_t stop[spec::sampled_window_max_stops]{};
+};
+struct SampleWindows { SampleWindow windows[kMaxRows]; };
+
+__global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* results,
+                                             spec::SampledWindowResult* output) {
+    const auto& window = batch.windows[blockIdx.x];
+    spec::SampledWindowResult selected{};
+    for (unsigned row = 0; row < window.rows; ++row) {
+        const auto result = results[window.offset + row];
+        if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft | flag_done)) != flag_done) break;
+        bool stop = false;
+        for (unsigned i = 0; i < window.stops; ++i) stop |= window.stop[i] == result.token;
+        const bool has_draft = row + 1U < window.rows;
+        const bool accepted = has_draft && (window.coupled ? window.drafts[row] == result.token
+                                                          : (result.flags & flag_accepted) != 0U);
+        if (accepted && !stop) continue;
+        selected.keep = row + 1U;
+        selected.last = {result.token, !window.coupled && has_draft,
+                         !window.coupled && accepted, (result.flags & flag_residual) != 0U};
+        break;
+    }
+    output[blockIdx.x] = selected;
+}
 
 __global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* rows, std::uint32_t* valid,
     std::uint32_t vocabulary, SampledAcceptance acceptance) {
@@ -121,7 +151,7 @@ __global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* ro
 
 __global__ void finish_resident_sample_kernel(ResidentSampleRows args, const Result* results,
     const std::uint32_t* valid, SampledAcceptance acceptance) {
-    session::ResidentVerifyPick picks[kMaxRows]{};
+    session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
     for (std::uint32_t i = 0; i < *valid; ++i) {
         const auto result = results[i];
         if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft)) != 0U ||
@@ -320,6 +350,7 @@ __device__ __forceinline__ bool selected(const Select& sel, std::uint32_t key, s
     return equal_rank++ < sel.remaining;
 }
 __device__ double q_probability(const RowArgs& a, std::uint32_t token) {
+    if (a.point_draft) return static_cast<double>(a.draft == token);
     std::uint32_t lo = 0, hi = a.q_count;
     while (lo < hi) { const auto mid = (lo + hi) / 2U; if (a.q_tokens[mid] < token) lo = mid + 1U; else hi = mid; }
     return lo < a.q_count && a.q_tokens[lo] == token ? a.q_probs[lo] : 0.0;
@@ -1067,12 +1098,11 @@ __global__ void sample_nonfinite_kernel(Scratch s, Result* results, unsigned row
 
 void require(bool ok, const char* message) { if (!ok) throw std::invalid_argument(message); }
 
-struct ResultView { Result* host; Result* device; };
-
+template <class T = Result>
 class PinnedResults {
 public:
     explicit PinnedResults(unsigned count) {
-        check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&host_), sizeof(Result) * count, host_alloc_flags),
+        check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&host_), sizeof(T) * count, host_alloc_flags),
             "device token sampler results");
         try {
             device_ = mapped_device_pointer(host_);
@@ -1085,12 +1115,13 @@ public:
     PinnedResults(const PinnedResults&) = delete;
     PinnedResults& operator=(const PinnedResults&) = delete;
 
-    ResultView view(unsigned offset = 0U) const { return {host_ + offset, device_ + offset}; }
-    Result operator[](unsigned index) const { return host_[index]; }
+    struct View { T* host; T* device; };
+    View view(unsigned offset = 0U) const { return {host_ + offset, device_ + offset}; }
+    T operator[](unsigned index) const { return host_[index]; }
 
 private:
-    Result* host_ = nullptr;
-    Result* device_ = nullptr;
+    T* host_ = nullptr;
+    T* device_ = nullptr;
 };
 
 // Byte offsets of the scratch for `rows` rows of at most `c` entries (also the size a caller accounts).
@@ -1101,12 +1132,12 @@ struct ScratchLayout {
     ScratchLayout(std::uint32_t c, std::uint32_t rows) {
         require(c > 0U && rows > 0U && rows <= kMaxRows, "device token sampler geometry is invalid");
         const auto take = [&](std::uint64_t size) { const auto out = bytes; bytes = (bytes + size + 255U) / 256U * 256U; return out; };
-        max = take(sizeof(float) * kMaxRows * kBlocks); count = take(4ULL * kMaxRows * kBlocks);
-        eq = take(4ULL * 2U * kMaxRows * kBlocks); hist = take(4ULL * kMaxRows * kBlocks * 256U);
-        weights = take(8ULL * rows * c); sum = take(8ULL * kMaxRows * kBlocks); residual = take(8ULL * kMaxRows * kBlocks);
-        candidates = take(sizeof(Candidate) * kMaxRows * kCand); state = take(sizeof(RowState) * kMaxRows);
-        rvals = take(8ULL * rows * c); qhist = take(16ULL * kMaxRows * kBlocks * 256U);
-        qtie = take(16ULL * kMaxRows * kBlocks);
+        max = take(sizeof(float) * rows * kBlocks); count = take(4ULL * rows * kBlocks);
+        eq = take(4ULL * 2U * rows * kBlocks); hist = take(4ULL * rows * kBlocks * 256U);
+        weights = take(8ULL * rows * c); sum = take(8ULL * rows * kBlocks); residual = take(8ULL * rows * kBlocks);
+        candidates = take(sizeof(Candidate) * rows * kCand); state = take(sizeof(RowState) * rows);
+        rvals = take(8ULL * rows * c); qhist = take(16ULL * rows * kBlocks * 256U);
+        qtie = take(16ULL * rows * kBlocks);
         take_resident_rows(rows, take);
     }
     std::uint64_t resident_rows = 0, resident_results = 0, resident_valid = 0;
@@ -1151,7 +1182,7 @@ struct Engine {
     Engine& operator=(const Engine&) = delete;
     // Enqueues every kernel for `count` rows of `vocab` entries; `results` (pinned host) is filled when the stream
     // reaches the end of the sequence.
-    void enqueue(const Rows& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy, ResultView output,
+    void enqueue(const Rows& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy, PinnedResults<>::View output,
         Stream stream) {
         require(count > 0U && count <= max_rows && vocab > 0U && vocab <= capacity, "device token sampling geometry is invalid");
         for (unsigned i = 0; i < count; ++i) output.host[i] = {0U, 0U};
@@ -1172,7 +1203,7 @@ struct Engine {
         // sampling-v1 step 2: the cutoff of z.
         p.cutoff = -40.0;
         if (policy.min_p > 0.0F) p.cutoff = std::max(p.cutoff, std::log(static_cast<double>(policy.min_p)));
-        check(STRIX_SAMPLE_RT(MemsetAsync)(scratch.state, 0, sizeof(RowState) * kMaxRows, stream), "device sampler state reset");
+        check(STRIX_SAMPLE_RT(MemsetAsync)(scratch.state, 0, sizeof(RowState) * count, stream), "device sampler state reset");
         const dim3 grid(kBlocks, count);
         if (p.top_k > 0U && p.top_k <= kTopkOnePass) {
             // Small top-k: one pass over the logits and one merging workgroup per row.
@@ -1221,7 +1252,7 @@ struct Engine {
                 }
             }
         }
-        STRIX_SAMPLE_LAUNCH(sample_nonfinite_kernel, dim3(1), dim3(kMaxRows), 0, stream, scratch, results, count);
+        STRIX_SAMPLE_LAUNCH(sample_nonfinite_kernel, dim3(1), dim3(count), 0, stream, scratch, results, count);
         check(STRIX_SAMPLE_RT(GetLastError)(), "device token sampling launch");
     }
 };
@@ -1231,9 +1262,11 @@ struct Engine {
 struct STRIX_SAMPLE_TARGET::Impl {
     std::uint32_t vocab, max_rows;
     Engine engine;
-    PinnedResults results;                    // one slot per row of a decide call (device_sample_max_rows)
+    PinnedResults<> results;                  // one slot per row of a decide call (device_sample_max_rows)
+    std::unique_ptr<PinnedResults<spec::SampledWindowResult>> window_results;
     struct QBuffer { std::uint32_t* tokens = nullptr; double* probs = nullptr; std::uint32_t capacity = 0; };
-    QBuffer q[device_sample_max_rows];        // pinned host, read by the kernels; indexed like `results`
+    // Pinned host distributions remain live until the whole batch completes.
+    std::vector<QBuffer> q = std::vector<QBuffer>(device_sample_max_rows);
     std::uint64_t fallbacks = 0;
     std::vector<float> host_logits;
     Event start = nullptr, stop = nullptr;
@@ -1302,7 +1335,7 @@ void STRIX_SAMPLE_TARGET::enqueue_resident(const TokenSamplingPolicy& policy, Sa
     auto& engine = impl_->engine;
     const auto width = args.width;
     require(args.input && args.metadata && args.logits && args.output && width > 0U &&
-            width <= engine.max_rows && args.stride >= engine.capacity &&
+            width <= exec::kResidentDraftVerifyRows && width <= engine.max_rows && args.stride >= engine.capacity &&
             args.stride <= (std::numeric_limits<std::size_t>::max() - engine.capacity) / width,
             "invalid resident sampling binding");
     const auto native = static_cast<Stream>(stream);
@@ -1407,10 +1440,96 @@ std::vector<TokenDecision> STRIX_SAMPLE_TARGET::decide(std::span<const DeviceSam
     return out;
 }
 
+void STRIX_SAMPLE_TARGET::decide_windows(std::span<const DeviceSampleWindow> windows,
+    std::span<spec::SampledWindowResult> results, void* stream) {
+    static_assert(spec::sampled_window_max_rows <= kMaxRows);
+    require(windows.size() == results.size() && windows.size() <= spec::sampled_window_batch_max_rows,
+            "device sampled windows result geometry is invalid");
+    if (windows.empty()) return;
+    auto& i = *impl_;
+    std::vector<DeviceSampleGroup> groups;
+    groups.reserve(windows.size());
+    for (const auto& w : windows) {
+        require(w.stop.size() <= spec::sampled_window_max_stops && w.scores.sampler &&
+                !w.scores.sampler->rng_digest(), "invalid device sample window policy");
+        groups.push_back(w.scores);
+    }
+    const auto plan = plan_device_sample_enqueues(groups, i.max_rows, spec::sampled_window_batch_max_rows);
+    if (i.q.size() < plan.rows) i.q.resize(plan.rows);
+    struct Work {
+        Rows rows{};
+        SampleWindows args{};
+        bool reject = false;
+    };
+    std::vector<Work> work(plan.enqueues.size());
+    for (std::size_t e = 0; e < plan.enqueues.size(); ++e) {
+        const auto& pe = plan.enqueues[e];
+        auto& pending = work[e];
+        unsigned offset = 0;
+        for (unsigned g = 0; g < pe.groups; ++g) {
+            const auto& input = windows[plan.order[pe.first + g]];
+            const auto& sampler = *input.scores.sampler;
+            auto& args = pending.args.windows[g];
+            args.offset = offset;
+            args.rows = static_cast<unsigned>(input.scores.rows.size());
+            args.coupled = sampler.coupled();
+            args.stops = static_cast<unsigned>(input.stop.size());
+            std::ranges::copy(input.stop, args.stop);
+            for (unsigned r = 0; r < args.rows; ++r, ++offset) {
+                const auto& row = input.scores.rows[r];
+                auto& a = pending.rows.row[offset];
+                const bool has_draft = r + 1U < args.rows;
+                require(row.logits.address && row.logits.bytes >= 4ULL * i.vocab && has_draft == (row.draft != nullptr),
+                        "invalid device sample window row");
+                a.logits = reinterpret_cast<const float*>(row.logits.address);
+                const auto u = sampler.uniforms(row.position, has_draft);
+                a.u_plain = u.plain;
+                a.u_accept = u.accept;
+                a.u_residual = u.residual;
+                if (!has_draft) continue;
+                const auto& draft = *row.draft;
+                require(draft.token < i.vocab && draft.position == row.position, "invalid device sample window draft");
+                args.drafts[r] = draft.token;
+                if (args.coupled) continue;
+                pending.reject = true;
+                if (!draft.device.probabilities && draft.distribution.tokens().empty()) {
+                    a.draft = draft.token;
+                    a.point_draft = true;
+                } else {
+                    i.set_draft(pe.offset + offset, draft, a);
+                }
+            }
+        }
+    }
+    if (!i.window_results)
+        i.window_results = std::make_unique<PinnedResults<spec::SampledWindowResult>>(spec::sampled_window_batch_max_rows);
+    const auto native = static_cast<Stream>(stream);
+    try {
+        for (std::size_t e = 0; e < plan.enqueues.size(); ++e) {
+            const auto& pe = plan.enqueues[e];
+            const auto& pending = work[e];
+            const auto& policy = groups[plan.order[pe.first]].sampler->policy();
+            auto* choices = i.engine.resident_results;
+            check(STRIX_SAMPLE_RT(MemsetAsync)(choices, 0, sizeof(Result) * pe.rows, native),
+                  "reset sampled window rows");
+            i.engine.enqueue_rows(pending.rows, pe.rows, i.vocab, policy, choices, pending.reject, native);
+            STRIX_SAMPLE_LAUNCH(finish_sample_windows_kernel, dim3(pe.groups), dim3(1), 0, native,
+                                pending.args, choices, i.window_results->view(pe.first).device);
+            check(STRIX_SAMPLE_RT(GetLastError)(), "sampled window prefix launch");
+        }
+        check(STRIX_SAMPLE_RT(StreamSynchronize)(native), "sampled window completion");
+    } catch (...) {
+        // Scratch and any mapped proposal distributions remain live until submitted work finishes.
+        (void)STRIX_SAMPLE_RT(StreamSynchronize)(native);
+        throw;
+    }
+    for (unsigned g = 0; g < plan.order.size(); ++g) results[plan.order[g]] = (*i.window_results)[g];
+}
+
 struct STRIX_SAMPLE_DRAFT::Impl {
     std::uint32_t capacity, max_steps, rows = 0, uploaded = 0;
     Engine engine;
-    PinnedResults results;              // one per step
+    PinnedResults<> results;            // one per step
     std::uint32_t* order = nullptr;     // device: index (token id order) -> head entry
     std::uint32_t* sorted_ids = nullptr; // device: index -> token id, ascending
     double* q = nullptr;                // device: [max_steps][capacity]

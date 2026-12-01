@@ -847,9 +847,16 @@ public:
     }
     [[nodiscard]] bool reads_window_rows() const override { return kWindowLogits || kWindowSamples; }
     [[nodiscard]] bool reads_mixed_window_rows() const override {
+        if constexpr (kWindowSamples && requires { decoder_->mixed_window_sampling_enabled(); })
+            return decoder_->mixed_window_sampling_enabled() && decoder_->mixed_slot_scores_supported();
         if constexpr (kWindowSamples)
             return decoder_->mixed_slot_scores_supported() && max_round_verify_rows() == max_batch_verify_rows();
         return kWindowLogits && kStageWholeRound;
+    }
+    [[nodiscard]] std::uint32_t max_scored_verify_rows() const override {
+        if constexpr (kWindowSamples && requires { decoder_->max_mixed_score_rows(); })
+            if (reads_mixed_window_rows()) return std::min(max_round_verify_rows(), decoder_->max_mixed_score_rows());
+        return 0U;
     }
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override {
         if constexpr (kWindowLogits) {
@@ -888,6 +895,28 @@ public:
             return decoder_->sample_slot_row(final_row(lane), sampler, position);
         } else {
             return CohortBackend::sample_final(lane, sampler, position);
+        }
+    }
+    [[nodiscard]] bool samples_windows_in_round() const override {
+        if constexpr (kBatchedWindows) return decoder_->samples_windows_in_round();
+        return false;
+    }
+    [[nodiscard]] bool samples_rejection_windows() const override {
+        if constexpr (requires { decoder_->samples_rejection_windows(); })
+            return decoder_->samples_rejection_windows();
+        return false;
+    }
+    void sample_windows(std::span<CohortSampleWindow> samples) override {
+        if constexpr (kBatchedWindows) {
+            require_prefill_idle();
+            if (!mixed_scores_ready_ && (!staged_ || mixed_staged_)) return;
+            for (auto& sample : samples) {
+                const auto w = std::ranges::find(windows_, sample.lane, &Window::lane);
+                if (w == windows_.end() || !w->reads_scores || w->rows != sample.drafts.size() + 1U)
+                    throw std::logic_error("fixed KV cohort: no sampled window rows for the lane");
+                sample.lane = mixed_scores_ready_ ? w->offset : 0U;
+            }
+            decoder_->sample_slot_windows(samples, mixed_scores_ready_);
         }
     }
     [[nodiscard]] bool samples_in_round() const override {
@@ -1063,6 +1092,10 @@ private:
     };
     static constexpr bool kRoundProposes = kProposes && requires(Decoder& decoder, std::span<const CohortProposal> lanes) {
         decoder.propose_slots(lanes);
+    };
+    static constexpr bool kBatchedWindows = requires(Decoder& decoder, std::span<CohortSampleWindow> windows) {
+        { decoder.samples_windows_in_round() } -> std::convertible_to<bool>;
+        decoder.sample_slot_windows(windows, true);
     };
     static constexpr bool kRoundSamples = kSamples && requires(Decoder& decoder, const Decoder& view,
                                                                std::span<CohortSample> rows) {
@@ -1241,8 +1274,11 @@ private:
         mixed_lanes_.clear();
         window_tokens_.clear();
         bool packed_scores = false;
-        if constexpr (kMixedScoreReads)
-            packed_scores = tokens.size() <= max_batch_verify_rows() && decoder_->mixed_slot_scores_supported();
+        if constexpr (kMixedScoreReads) {
+            const auto scored_rows = max_scored_verify_rows();
+            const auto score_limit = scored_rows == 0U ? max_batch_verify_rows() : scored_rows;
+            packed_scores = tokens.size() <= score_limit && decoder_->mixed_slot_scores_supported();
+        }
         const bool stage_scores = whole_round_staged() || packed_scores;
         bool reads_scores = false;
         std::size_t offset = 0, staged_rows = 0;

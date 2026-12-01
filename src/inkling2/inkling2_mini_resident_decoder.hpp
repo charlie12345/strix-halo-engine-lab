@@ -619,10 +619,6 @@ public:
         last_logit_rows_ = 0U;
         settle_pending_scores(false);
         pending_scores_ = {};
-        if (mixed_history_.size() < slot_capacity_) {
-            mixed_history_.resize(slot_capacity_);
-            mixed_kv_.resize(slot_capacity_);
-        }
         ++mixed_calls_;
         mixed_rows_ += total;
         mixed_lanes_ += lanes.size();
@@ -734,26 +730,32 @@ public:
             decode_rows_ > 1U && prefill_rows_ > 1U && !eager_kv() && !lowbit_timing_ && !backend_.integer_prefill() &&
             !backend_.lowbit_applies(MiniAppendKind::decode, 1U) &&
             !backend_.lowbit_applies(MiniAppendKind::prefill, prefill_rows_);
+        co_forward_decode_first_ = co_forward_enabled_ && serve::unified_token_budget_enabled();
     }
 
     [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
         if (!co_forward_enabled_) return {};
+        // A rejected draft must restore the exact prefix evaluated by this pass.
+        // Taped history and the append ring let a partial commit keep it by copies.
+        const auto window = co_forward_decode_first_ && slot_tape_elements() != 0U
+            ? std::min(max_slot_window(), tape_rows_) : 0U;
         return {.rows = prefill_rows_, .prompt_rows = std::numeric_limits<unsigned>::max(), .co_forward_rows = prefill_rows_,
-                .members = decode_rows_, .decode_windows = false};
+                .members = decode_rows_, .decode_windows = false,
+                .unified_verify_rows = window > 1U ? std::max(decode_rows_, mixed_verify_rows_) : 0U,
+                .unified_window_rows = window, .decode_first = co_forward_decode_first_};
     }
 
     [[nodiscard]] bool co_forward_prompt_eligible(const serve::CohortPrefillScope& scope) const {
         return co_forward_enabled_ && (!prompt_integer_rows_ || !prompt_integer_rows_(scope.prompt_rows, scope.positions));
     }
 
-    // One resident prefill-form layer walk over ragged prompt chunks and certain decode rows.
-    // Each group owns its causal positions, recurrence and KV; only completed prompts and
-    // decode rows take the output head. This arithmetic needs its own quality qualification.
-    void forward_slots_with_prompts(std::span<const serve::CohortPrompt> prompts,
-                                    std::span<const serve::CohortGroup> decode, std::span<const unsigned> tokens,
-                                    std::span<unsigned> prompt_top, std::span<unsigned> top) {
-        if (!co_forward_enabled_ || prompts.empty() || prompts.size() + decode.size() > decode_rows_ ||
-            tokens.size() != decode.size() || top.size() != decode.size() || staged_window_)
+    // One resident prefill-form layer walk. The shared binding supplies the flat
+    // order and score rows. Decode windows stay staged; prompt chunks commit in
+    // the same transaction. The prefill arithmetic is a FAST/TURBO candidate.
+    void forward_slots_with_prompts(std::span<const serve::CohortForwardMember> members,
+                                    std::span<unsigned> picks, std::size_t staged_members) {
+        if (!co_forward_enabled_ || members.empty() || members.size() > decode_rows_ ||
+            staged_members >= members.size() || staged_window_)
             throw std::invalid_argument("Inkling 2 Mini: invalid co-forward batch");
         last_logit_rows_ = 0U;
 #if !defined(__HIPCC__)
@@ -761,57 +763,69 @@ public:
 #endif
         pending_scores_ = {};
         groups_.clear();
+        staged_groups_.clear();
         pass_ids_.clear();
         co_forward_picks_.clear();
-        const auto append_member = [&](unsigned slot, std::span<const unsigned> ids, bool score) {
-            auto& state = slots_.at(slot)->state();
-            validate_inputs(state, ids, {});
-            groups_.push_back({&state, {state.committed(), static_cast<unsigned>(ids.size())}});
-            pass_ids_.insert(pass_ids_.end(), ids.begin(), ids.end());
-            if (score) co_forward_picks_.push_back(pass_ids_.size() - 1U);
-            if (slot == 0U && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
-        };
-        for (const auto& member : prompts) {
+        for (const auto& member : members) {
             if (member.first) reset_slot(member.lane);
-            append_member(member.lane, member.tokens, member.final);
+            auto& state = slots_.at(member.lane)->state();
+            validate_inputs(state, member.tokens, {});
+            if (member.scores > member.tokens.size())
+                throw std::invalid_argument("Inkling 2 Mini: invalid co-forward score rows");
+            const ::strix::session::KvAppendChunk chunk{state.committed(), static_cast<unsigned>(member.tokens.size())};
+            if (groups_.size() < staged_members) {
+                stage_cohort_group(member.lane, state, chunk);
+                const auto& group = staged_groups_.back();
+                if (chunk.rows > 1U && !state.admits_resident_tape(chunk, group.history_checkpoint, group.kv_checkpoint))
+                    throw std::logic_error("Inkling 2 Mini: co-forward requires a copy-only staged prefix");
+            }
+            groups_.push_back({&state, chunk});
+            pass_ids_.insert(pass_ids_.end(), member.tokens.begin(), member.tokens.end());
+            for (std::size_t row = pass_ids_.size() - member.scores; row < pass_ids_.size(); ++row)
+                co_forward_picks_.push_back(row);
+            if (member.lane == 0U && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
         }
-        if (co_forward_picks_.size() != prompt_top.size())
-            throw std::invalid_argument("Inkling 2 Mini: invalid co-forward prompt picks");
-        for (std::size_t i = 0; i < decode.size(); ++i)
-            append_member(decode[i].lane, tokens.subspan(i, 1U), true);
-        if (pass_ids_.size() > prefill_rows_)
-            throw std::invalid_argument("Inkling 2 Mini: co-forward exceeds the prefill tile");
+        if (pass_ids_.size() > prefill_rows_ || co_forward_picks_.size() != picks.size() ||
+            picks.size() > std::max(decode_rows_, mixed_verify_rows_))
+            throw std::invalid_argument("Inkling 2 Mini: co-forward exceeds its workspaces");
         const auto rows = static_cast<unsigned>(pass_ids_.size());
-        const auto scored = static_cast<unsigned>(co_forward_picks_.size());
+        const auto scored = static_cast<unsigned>(picks.size());
         const auto embeddings = embeddings_.span().first(std::size_t{rows} * kHiddenWidth);
         const auto hidden = hidden_.span().first(embeddings.size());
         const auto scores = logits_.span().first(std::size_t{scored} * kLogitPitch);
-        // Request-scoped integer prefill switches may have been left on by a standalone prompt.
+        // Request-scoped prefill switches may have been left on by a standalone prompt.
         set_moe_w4a4(moe_core::grouped_w4a4::Activations::bf16);
+        set_prompt_fp8_attention(false);
         static_cast<void>(set_dense_a4w4(0U));
         backend_.set_step_token(std::nullopt);
         MiniResidentForward forward(backend_, workspace());
-        forward.append_batch(groups_, rows, embeddings, hidden, [&] {
-            embed(pass_ids_, embeddings, rows, MiniAppendKind::prefill);
-        }, [&](MiniConstRows result) {
+        const auto work = [&] {
+            forward.run_batch(groups_, rows, embeddings, hidden, [&] {
+                embed(pass_ids_, embeddings, rows, MiniAppendKind::prefill);
+            });
             if (scored == 0U) return;
 #if defined(__HIPCC__)
             // Every embedding row has been consumed. Reuse its arena for the compact head input.
             for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
                 mini_gpu::copy(embeddings_.data() + i * kHiddenWidth,
-                               result.data() + co_forward_picks_[i] * kHiddenWidth,
+                               hidden.data() + co_forward_picks_[i] * kHiddenWidth,
                                std::size_t{kHiddenWidth} * sizeof(float), mini_gpu::device_to_device, stream_.get());
             project_head_rows(embeddings_.data(), scored, scores);
 #else
             for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
-                project_head(result.data() + co_forward_picks_[i] * kHiddenWidth,
+                project_head(hidden.data() + co_forward_picks_[i] * kHiddenWidth,
                              scores.subspan(i * kLogitPitch, kOutputVocabulary), true);
 #endif
             greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
-        }, [&] {
-            for (std::size_t i = 0; i < prompt_top.size(); ++i) prompt_top[i] = checked_token(greedy_, i);
-            for (std::size_t i = 0; i < top.size(); ++i) top[i] = checked_token(greedy_, prompt_top.size() + i);
-        });
+        };
+        const auto validate = [&] {
+            for (std::size_t i = 0; i < picks.size(); ++i) picks[i] = checked_token(greedy_, i);
+        };
+        if (staged_members != 0U)
+            MiniResidentSessionState::stage_batch(backend_, std::span(staged_groups_), work, validate,
+                                                 std::span(groups_).subspan(staged_members));
+        else
+            MiniResidentSessionState::append_batch(groups_, [&] { backend_.finish(); }, work, validate);
         last_logit_rows_ = scored;
     }
 
@@ -2876,6 +2890,7 @@ private:
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     bool co_forward_enabled_ = false;
+    bool co_forward_decode_first_ = false;
     std::vector<std::size_t> co_forward_picks_;
     std::optional<mini_gpu::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     std::optional<bool> group_refuse_draft_taps_;  // resolved at HIP server load
@@ -2967,6 +2982,19 @@ private:
 
     bool slot0_taps_stale_{false};  // a slot-0 row ran in a grouped forward (no tap store) since the slot's reset
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
+    void stage_cohort_group(unsigned slot, MiniResidentSessionState& state, ::strix::session::KvAppendChunk chunk) {
+        if (mixed_history_.size() < slot_capacity_) {
+            mixed_history_.resize(slot_capacity_);
+            mixed_kv_.resize(slot_capacity_);
+        }
+        auto& history = mixed_history_.at(slot);
+        auto& kv = mixed_kv_.at(slot);
+        if (!history)
+            history = std::make_unique<mini_gpu::Buffer<float>>(session::cache_buffer_elements<float>(layout_.convolution_elements()));
+        if (!kv) kv = std::make_unique<mini_gpu::Buffer<std::uint16_t>>(mini_resident_max_kv_checkpoint_elements());
+        staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
+    }
+
     void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                     std::span<std::uint32_t> top, [[maybe_unused]] bool reads_scores,
                     std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep) {
@@ -2984,12 +3012,8 @@ private:
             auto& state = slots_.at(lane.slot)->state();
             validate_inputs(state, ids.subspan(at, lane.rows), {});
             at += lane.rows;
-            auto& history = mixed_history_.at(lane.slot);
-            auto& kv = mixed_kv_.at(lane.slot);
-            if (!history) history = std::make_unique<mini_gpu::Buffer<float>>(session::cache_buffer_elements<float>(layout_.convolution_elements()));
-            if (!kv) kv = std::make_unique<mini_gpu::Buffer<std::uint16_t>>(mini_resident_max_kv_checkpoint_elements());
             const ::strix::session::KvAppendChunk chunk{state.committed(), lane.rows};
-            staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
+            stage_cohort_group(lane.slot, state, chunk);
             groups_.push_back({&state, chunk});
             includes_slot0 = includes_slot0 || lane.slot == 0U;
         }

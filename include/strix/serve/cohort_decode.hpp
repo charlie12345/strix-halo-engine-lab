@@ -92,12 +92,23 @@ struct CohortPrompt {
     bool final = true;          // this piece contains the final prompt row
 };
 
+// Flat binding order for a mixed resident pass. Score rows are the trailing
+// rows of this member (all verify rows, or the final row of a complete prompt).
+struct CohortForwardMember {
+    std::uint32_t lane;
+    std::span<const std::uint32_t> tokens;
+    std::uint32_t scores;
+    bool first;
+};
+
 struct CohortPrefillScope {
     std::uint64_t prompt_rows = 0;
     std::uint64_t positions = 0;
     bool final = true;  // this piece contains the prompt's final row
     std::uint32_t live_lanes = 1;  // valid for a live decode weight selection
 };
+
+[[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);
 
 // Prompt rows a backend's decode forward carries beside its verify rows (CohortBackend::forward_prompt_rows): the
 // engine's data, never learned. rows: prompt rows of one forward, all lanes (0 = prompts run only in passes of their
@@ -114,6 +125,9 @@ struct ForwardPromptRows {
     std::uint32_t co_forward_rows = 0;
     std::uint32_t members = 0;  // combined prompt and decode lanes (0 = all admitted lanes)
     bool decode_windows = true; // false admits only the pending row per decoding lane
+    std::uint32_t unified_verify_rows = 0;  // packed scores, including the terminal row of each completed prompt
+    std::uint32_t unified_window_rows = 0;  // staged rows per decode lane in the mixed pass (0 = backend window limit)
+    bool decode_first = false;              // resident packet puts verify before prompt chunks
     [[nodiscard]] constexpr bool enabled() const noexcept { return rows != 0U && prompt_rows != 0U; }
     [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
@@ -637,9 +651,13 @@ struct CohortConfig {
     bool prompt_group_one_pass = false;  // deliver first ids between physical prefill passes
     // Prompt rows inside the decode forward (default on; false = the off switch): while a lane decodes, prompts within
     // the backend's CohortBackend::forward_prompt_rows ride in the decode round's forward (oldest first, after every
-    // decoding lane's certain row, before draft rows) instead of passes of their own. A backend with no limits is
-    // unaffected.
+    // decoding lane's verify rows) instead of passes of their own. A backend with no limits keeps its own passes.
     bool forward_prompts = true;
+    // Off restores the previous prompt-first row grants and ignores the optional limits.
+    bool unified_token_budget = true;
+    // Zero lets the backend's admitted capacity set that limit.
+    std::uint32_t max_num_batched_tokens = 0;
+    std::uint32_t max_num_seqs = 0;
     // One stderr line per step (CohortDecoder::step): the prompt rows and wall of the step's prefill call, the decode
     // lanes and wall of its decode round, the scheduler's idle time before it, the prompts waiting and the decode
     // time owed (prompt_share). Diagnostic only: no schedule or bits change.

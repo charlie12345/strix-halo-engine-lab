@@ -342,8 +342,6 @@ public:
         return false;
     }
 
-    // This binding runs only certain decode rows. The packed append commits every slot
-    // together, just as decode_slots commits its guaranteed rows in a plain round.
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
         if constexpr (kCoForward) {
@@ -351,36 +349,80 @@ public:
             if (limits.enabled() && !prompts.empty()) {
                 before_work();
                 validate_decode_groups(groups, tokens, top);
-                std::size_t rows = 0;
+                const bool staged = tokens.size() != groups.size();
+                if (staged && (!kMixed || limits.unified_verify_rows == 0U))
+                    throw std::invalid_argument("fixed KV cohort: co-forward cannot stage verify windows");
+                std::size_t prompt_rows = 0;
                 for (const auto& member : prompts) {
                     if (member.lane >= lanes_ || active_slots_[member.lane] != 0U || member.tokens.empty() ||
-                        member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - rows)
+                        member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - prompt_rows)
                         throw std::invalid_argument("fixed KV cohort: invalid co-forward prompt group");
                     active_slots_[member.lane] = 1U;
-                    rows += member.tokens.size();
+                    prompt_rows += member.tokens.size();
                     if (member.final) group_lanes_.push_back(member.lane);
                 }
-                if (rows + tokens.size() > limits.co_forward_rows ||
-                    (limits.members != 0U && prompts.size() + groups.size() > limits.members))
+                const auto scores = tokens.size() + group_lanes_.size();
+                if (prompt_rows + tokens.size() > limits.co_forward_rows ||
+                    (limits.members != 0U && prompts.size() + groups.size() > limits.members) ||
+                    (staged && scores > limits.unified_verify_rows))
                     throw std::invalid_argument("fixed KV cohort: co-forward exceeds its capacity");
-                for (const auto& group : groups) {
-                    if (group.rows != 1U) throw std::invalid_argument("fixed KV cohort: co-forward requires certain rows");
-                    window_.push_back(group.lane);
-                    groups_.push_back(kOneRow);
-                }
-                group_tops_.resize(group_lanes_.size());
-                auto lease = lease_co_forward(rows + tokens.size());
+
+                co_forward_members_.clear();
+                mixed_lanes_.clear();
+                if (staged) window_tokens_.assign(tokens.begin(), tokens.end());
+                const auto append_decode = [&] {
+                    std::uint32_t offset = 0;
+                    for (const auto& group : groups) {
+                        if (group.rows > max_window(group.lane) ||
+                            (limits.unified_window_rows != 0U && group.rows > limits.unified_window_rows))
+                            throw std::invalid_argument("fixed KV cohort: co-forward window exceeds its lane capacity");
+                        co_forward_members_.push_back({group.lane, tokens.subspan(offset, group.rows), group.rows, false});
+                        if (staged) {
+                            groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
+                            windows_.push_back({group.lane, group.lane, offset, group.rows, group.reads_scores});
+                            mixed_lanes_.push_back({group.lane, group.rows});
+                        } else {
+                            window_.push_back(group.lane);
+                            groups_.push_back(kOneRow);
+                        }
+                        offset += group.rows;
+                    }
+                };
+                const bool decode_first = limits.decode_first || staged;
+                if (decode_first) append_decode();
+                for (const auto& member : prompts)
+                    co_forward_members_.push_back({member.lane, member.tokens, member.final ? 1U : 0U, member.first});
+                if (!decode_first) append_decode();
+
+                co_forward_top_.resize(scores);
+                auto lease = lease_co_forward(prompt_rows + tokens.size());
                 try {
-                    decoder_->forward_slots_with_prompts(prompts, groups, tokens, group_tops_, top);
+                    decoder_->forward_slots_with_prompts(co_forward_members_, co_forward_top_, staged ? groups.size() : 0U);
+                    if (staged) {
+                        mixed_staged_ = true;
+                        staged_ = true;
+                    }
                     if (lease) lease->complete();
                 } catch (...) {
+                    try {
+                        discard_staged();
+                    } catch (...) {
+                        // Preserve the launch or lease failure.
+                    }
                     withdraw();
                     throw;
                 }
                 for (const auto& member : prompts)
                     if (member.first) generations_[member.lane] = {};
-                co_forward_scores_ = static_cast<std::uint32_t>(group_lanes_.size());
-                verify_work_.physical_rows = static_cast<std::uint32_t>(rows + tokens.size());
+                const auto prompt_offset = decode_first ? tokens.size() : 0U;
+                const auto verify_offset = decode_first ? 0U : group_lanes_.size();
+                const auto outputs = std::span(co_forward_top_);
+                const auto prompt_picks = outputs.subspan(prompt_offset, group_lanes_.size());
+                group_tops_.assign(prompt_picks.begin(), prompt_picks.end());
+                std::ranges::copy(outputs.subspan(verify_offset, tokens.size()), top.begin());
+                co_forward_scores_ = static_cast<std::uint32_t>(verify_offset);
+                group_score_offset_ = static_cast<std::uint32_t>(prompt_offset);
+                verify_work_.physical_rows = static_cast<std::uint32_t>(prompt_rows + tokens.size());
                 verify_work_.max_pass_rows = verify_work_.physical_rows;
                 verify_work_.passes = verify_work_.eager = 1U;
                 verify_pending_ = !groups.empty();
@@ -816,6 +858,7 @@ public:
             if (window == windows_.end() && row == 0U) return read_final_logits(lane);
             if (window == windows_.end() || row >= window->rows || !window->reads_scores)
                 throw std::logic_error("fixed KV cohort: no scored verify row for the lane");
+            if (co_forward_scores_) return read_row(*co_forward_scores_ + window->offset + row);
             logits_.resize(decoder_->logit_width());
             decoder_->read_slot_window_logits(window->slot, row, logits_);
             return logits_;
@@ -830,6 +873,10 @@ public:
             if (window == windows_.end() && row == 0U) return sample_final(lane, sampler, position);
             if (window == windows_.end() || row >= window->rows || !window->reads_scores)
                 throw std::logic_error("fixed KV cohort: no sampled verify row for the lane");
+            if constexpr (kSamples) {
+                if (co_forward_scores_)
+                    return decoder_->sample_slot_row(*co_forward_scores_ + window->offset + row, sampler, position);
+            }
             return decoder_->sample_slot_window_row(window->slot, row, sampler, position);
         }
         if constexpr (kWindowLogits) return sampler.decide(read_row_logits(lane, row), position, nullptr).token;
@@ -960,11 +1007,10 @@ private:
         decoder.prefill_slot(std::uint32_t{}, tokens, bool{});
     };
     static constexpr bool kCoForward = requires(Decoder& decoder, const Decoder& view, const CohortPrefillScope& scope,
-                                                 std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
-                                                 std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+                                                 std::span<const CohortForwardMember> members, std::span<std::uint32_t> top) {
         { view.co_forward_limits() } -> std::same_as<ForwardPromptRows>;
         { view.co_forward_prompt_eligible(scope) } -> std::same_as<bool>;
-        decoder.forward_slots_with_prompts(prompts, groups, tokens, top, top);
+        decoder.forward_slots_with_prompts(members, top, std::size_t{});
     };
     static constexpr bool kPrefillArena = requires(Decoder& decoder, std::size_t tokens) {
         { decoder.prefill_scratch_capacity() } -> std::convertible_to<std::size_t>;
@@ -1107,11 +1153,13 @@ private:
     // lane's row of the pending one-row window.
     [[nodiscard]] std::uint32_t final_row(std::uint32_t lane) const {
         if (lane != kNoLane && lane == prefill_lane_) return 0U;  // emits-first: the prefill's row 0
-        if (const auto row = group_row(lane); row != kNoLane) return row;  // a group member's row
+        if (const auto row = group_row(lane); row != kNoLane) return group_score_offset_ + row;
         if (verify_pending_ && lane != kNoLane) {
             if (co_forward_scores_) {
                 const auto at = std::ranges::find(window_, lane);
                 if (at != window_.end()) return *co_forward_scores_ + static_cast<std::uint32_t>(at - window_.begin());
+                const auto staged = std::ranges::find(windows_, lane, &Window::lane);
+                if (staged != windows_.end()) return *co_forward_scores_ + staged->offset + staged->rows - 1U;
             }
             if constexpr (kStageWholeRound) {
                 for (std::size_t group = 0; group < windows_.size(); ++group)
@@ -1274,6 +1322,7 @@ private:
     void withdraw() noexcept {
         verify_work_ = {};
         co_forward_scores_.reset();
+        group_score_offset_ = 0U;
         mixed_scores_ready_ = false;
         window_.clear();
         window_rows_.clear();
@@ -1315,7 +1364,10 @@ private:
     std::vector<std::uint32_t> window_;
     bool verify_pending_ = false;
     CohortVerifyWork verify_work_{};
-    std::optional<std::uint32_t> co_forward_scores_;  // completed prompt scores precede the certain decode rows
+    std::optional<std::uint32_t> co_forward_scores_;  // first verify score in a mixed pass
+    std::uint32_t group_score_offset_ = 0U;
+    std::vector<CohortForwardMember> co_forward_members_;
+    std::vector<std::uint32_t> co_forward_top_;
     // The one-lane verify window (kWindows): its lane (kNoLane once released), slot, first token index and rows.
     struct Window {
         std::uint32_t lane, slot, offset, rows;

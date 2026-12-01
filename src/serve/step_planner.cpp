@@ -114,7 +114,8 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
     } else {
         // The head first, then the other prompts in arrival order, until the forward is full.
         const bool whole_forward = limits.prompt_units.empty() && unit == 0;
-        std::uint64_t room = limits.rows_per_forward > out.decode_lanes.size() ? limits.rows_per_forward - out.decode_lanes.size() : 0;
+        const auto reserved = std::max<std::size_t>(limits.decode_rows, out.decode_lanes.size());
+        std::uint64_t room = limits.rows_per_forward > reserved ? limits.rows_per_forward - reserved : 0U;
         if (limits.prompt_row_budget != 0U) room = std::min<std::uint64_t>(room, limits.prompt_row_budget);
         const auto give = [&](const StepLane& lane) {
             if (room == 0 || !lane.eligible) return;

@@ -354,6 +354,40 @@ void staged_batch_equals_lone() {
         check(failed && a.state.poisoned() && b.state.poisoned(), "staged batch: a failed work retires every lane");
     }
 }
+void certain_and_staged_batch() {
+    using L = Lane<8>;
+    for (const bool fail : {false, true}) {
+        L decode, prompt, solo;
+        using State = decltype(decode.state);
+        decode.tape.resize(8U * decode.state.convolution_row_elements());
+        decode.state.bind_convolution_tape(decode.tape, 8U);
+        const State::StagedGroup verify[] = {{&decode.state, {0U, 3U}, decode.history_backup, decode.kv_backup}};
+        const State::AppendGroup certain[] = {{&prompt.state, {0U, 5U}}};
+        const auto work = [&] {
+            decode.forward(0U, 3U);
+            prompt.forward(0U, 5U);
+        };
+        bool failed = false;
+        try {
+            State::stage_batch(decode, verify, work, [&] {
+                if (fail) throw std::runtime_error("injected reply validation failure");
+            }, certain);
+        } catch (const std::runtime_error&) { failed = true; }
+        check(failed == fail, "mixed append preserves the reply validation error");
+        check(decode.finishes == 1U, "certain and staged groups share one completion");
+        if (fail) {
+            check(decode.state.poisoned() && prompt.state.poisoned() && decode.state.committed() == 0U &&
+                  prompt.state.committed() == 0U, "failed mixed append publishes neither lane");
+            continue;
+        }
+        check(decode.state.staged() && decode.state.committed() == 0U && !prompt.state.staged() &&
+              prompt.state.committed() == 5U, "only the certain prompt publishes at completion");
+        solo.append(1U, false);
+        decode.commit(1U);
+        check(decode.replays == 0U && decode.history == solo.history && prompt.state.committed() == 5U,
+              "partial decode commit matches serial history and leaves the prompt committed");
+    }
+}
 }  // namespace
 
 int main() {
@@ -424,6 +458,7 @@ int main() {
     }
     window_program_gate();
     staged_batch_equals_lone();
+    certain_and_staged_batch();
     std::cout << "session conv tape tests passed\n";
     return 0;
 }

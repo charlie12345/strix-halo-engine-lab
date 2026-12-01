@@ -329,7 +329,7 @@ inline MiniServeCohort make_mini_device_cohort(
                     profile::Resolution selected;
                     const auto activations = select_prompt(tokens, positions, false, &selected);
                     return activations != moe_core::grouped_w4a4::Activations::bf16 ||
-                           (kServeHip && mini_dense_a4w4(selected) != 0U);
+                           mini_prompt_fp8_attention(selected) || (kServeHip && mini_dense_a4w4(selected) != 0U);
                 });
                 if (opt.sliced_prefill && route) {
                     decoder->set_sliced_prefill_group(true, [select_prompt](std::uint64_t tokens, std::uint64_t positions) {

@@ -52,6 +52,7 @@ struct StepLimits {
     PromptOrder prompt_order = PromptOrder::short_class;
     double prompt_row_ms = 0.0;                     // prior cost of one prompt row; the observed cost replaces it
     std::uint32_t prompt_row_budget = 0;            // co_forward: sum of prompt rows (0 = all remaining rows)
+    std::uint32_t decode_rows = 0;                  // co_forward: reserved verify rows (0 = one per decode lane)
 };
 
 // Remaining decode deadline before choosing whole prefill or a layer unit.

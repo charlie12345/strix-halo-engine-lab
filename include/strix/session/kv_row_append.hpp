@@ -468,10 +468,13 @@ public:
     // checkpoints are taken first, then the tape choice is made per lane by append's rule (the chunk fits the lane's
     // bound tape and saved no ring row); the work sees each lane's tape through visit(). A failure before the work
     // wrote only scratch (nothing published, no lane changed); a failed work, finish or validation retires every lane
-    // of the batch, as append_batch does. No program capture: the work runs eagerly.
+    // of the batch, as append_batch does. Optional certain lanes share the work
+    // and publish their complete chunks while the verify lanes stay staged.
     template <class Backend, class Work, class Validate>
-    static void stage_batch(Backend& backend, std::span<const StagedGroup> groups, Work work, Validate validate) {
+    static void stage_batch(Backend& backend, std::span<const StagedGroup> groups, Work work, Validate validate,
+                            std::span<const AppendGroup> certain = {}) {
         if (groups.empty()) throw std::invalid_argument("empty resident staged batch");
+        if (!certain.empty()) require_batch(certain);
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const auto& group = groups[i];
             if (!group.state || std::ranges::any_of(groups.first(i), [&](const auto& prior) {
@@ -481,13 +484,14 @@ public:
             group.state->require_append(group.chunk);
             if (group.history_checkpoint.size() < group.state->history_.size())
                 throw std::invalid_argument("incomplete resident history checkpoint workspace");
+            if (std::ranges::any_of(certain, [&](const AppendGroup& item) { return item.state == group.state; }))
+                throw std::invalid_argument("resident lane is both certain and staged");
         }
         for (const auto& group : groups) {
             if (spans_overlap(group.history_checkpoint, group.kv_checkpoint))
                 throw std::invalid_argument("staged batch lane shares its checkpoint workspaces");
-            for (const auto& other : groups) {
-                // A lane's rollback images may not alias any lane's resident state, nor another lane's images.
-                const auto& o = *other.state;
+            // A lane's rollback images may not alias any lane's resident state, nor another lane's images.
+            const auto check_state = [&](const RowAppendState& o) {
                 if (spans_overlap(group.history_checkpoint, o.history_) || spans_overlap(group.kv_checkpoint, o.history_) ||
                     spans_overlap(group.history_checkpoint, o.tape_) || spans_overlap(group.kv_checkpoint, o.tape_) ||
                     spans_overlap(group.history_checkpoint, o.kv_.keys) || spans_overlap(group.kv_checkpoint, o.kv_.keys) ||
@@ -495,6 +499,10 @@ public:
                     spans_overlap(group.history_checkpoint, o.kv_.host_keys) || spans_overlap(group.kv_checkpoint, o.kv_.host_keys) ||
                     spans_overlap(group.history_checkpoint, o.kv_.host_values) || spans_overlap(group.kv_checkpoint, o.kv_.host_values))
                     throw std::invalid_argument("staged batch checkpoint overlaps a lane's resident state");
+            };
+            for (const auto& item : certain) check_state(*item.state);
+            for (const auto& other : groups) {
+                check_state(*other.state);
                 if (&other != &group &&
                     (spans_overlap(group.history_checkpoint, other.history_checkpoint) ||
                      spans_overlap(group.kv_checkpoint, other.kv_checkpoint) ||
@@ -503,6 +511,7 @@ public:
             }
         }
         for (const auto& group : groups) group.state->ensure_pages(group.chunk);
+        for (const auto& item : certain) item.state->ensure_pages(item.chunk);
         struct Taken {
             std::span<const float> history;
             KvBackups kv;
@@ -541,6 +550,7 @@ public:
                 group.state->taping_ = 0U;
                 group.state->poison();
             }
+            for (const auto& item : certain) item.state->poison();
             if (!completed) {
                 try { backend.finish(); } catch (...) {}
             }
@@ -549,6 +559,7 @@ public:
         for (std::size_t i = 0; i < groups.size(); ++i)
             groups[i].state->pending_.emplace(
                 Pending{groups[i].chunk.rows, taken[i].history, taken[i].kv, false, taken[i].tape});
+        for (const auto& item : certain) item.state->committed_ += item.chunk.rows;
     }
 
     RowAppendState(Plan plan, KvRowPlanes kv, std::span<float> history)

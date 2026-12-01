@@ -77,32 +77,46 @@ struct LogitsDecoder : GreedyDecoder {
 
 struct CoForwardDecoder : LogitsDecoder {
     unsigned calls = 0;
-    bool fail = false;
+    bool fail = false, decode_first = false;
+    std::vector<std::uint32_t> order, kept;
+    std::size_t staged = 0;
 
     std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool) {
         last_slots = {lane};
         return tokens.back();
     }
     [[nodiscard]] strix::serve::ForwardPromptRows co_forward_limits() const {
-        return {.rows = 8U, .prompt_rows = 64U, .co_forward_rows = 8U, .members = 3U, .decode_windows = false};
+        return {.rows = 8U, .prompt_rows = 64U, .co_forward_rows = 8U, .members = 3U, .decode_windows = false,
+                .unified_verify_rows = 6U, .unified_window_rows = 3U, .decode_first = decode_first};
     }
     [[nodiscard]] bool co_forward_prompt_eligible(const strix::serve::CohortPrefillScope&) const { return true; }
-    void forward_slots_with_prompts(std::span<const strix::serve::CohortPrompt> prompts,
-                                    std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
-                                    std::span<std::uint32_t> prompt_top, std::span<std::uint32_t> top) {
+    void forward_slots_with_prompts(std::span<const strix::serve::CohortForwardMember> members,
+                                    std::span<std::uint32_t> top, std::size_t staged_members) {
         ++calls;
         if (fail) throw std::runtime_error("injected resident error");
+        staged = staged_members;
         last_slots.clear();
+        order.clear();
         std::size_t scored = 0;
-        for (const auto& member : prompts) {
-            if (!member.final) continue;
-            last_slots.push_back(member.lane);
-            prompt_top[scored++] = member.tokens.back();
+        for (const auto& member : members) {
+            order.push_back(member.lane);
+            for (const auto id : member.tokens.last(member.scores)) {
+                last_slots.push_back(member.lane);
+                top[scored++] = id;
+            }
         }
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            last_slots.push_back(groups[i].lane);
-            top[i] = tokens[i];
-        }
+    }
+    [[nodiscard]] std::uint32_t max_mixed_rows() const { return 6U; }
+    [[nodiscard]] std::uint32_t max_slot_window() const { return 3U; }
+    void stage_slot_rows(std::span<const strix::session::SlotRows>, std::span<const std::uint32_t>,
+                         std::span<std::uint32_t>) {
+        throw std::logic_error("unexpected separate verify pass");
+    }
+    void commit_slot_rows(std::span<const strix::session::SlotRows> lanes, std::span<const std::uint32_t>,
+                          std::span<const std::uint32_t> keep) {
+        check(lanes.size() == staged, "co-forward commit only includes decode windows");
+        kept.assign(keep.begin(), keep.end());
+        staged = 0;
     }
 };
 
@@ -132,6 +146,25 @@ void test_co_forward() {
     cohort.verify_with_prompts(prompts, {}, {}, {});
     check(cohort.prefill_top(0U) == 9U && throws([&] { cohort.commit({}); }),
           "a prompt-only forward exposes its scores without opening a decode window");
+
+    engine.decode_first = true;
+    const std::uint32_t window[] = {11U, 12U};
+    const CohortGroup draft[] = {{1U, 2U}};
+    std::uint32_t verify_top[2] = {};
+    cohort.verify_with_prompts(std::span(prompts).last(1U), draft, window, verify_top);
+    check(engine.order == std::vector<std::uint32_t>({1U, 0U}) && engine.staged == 1U &&
+          verify_top[0] == 11U && verify_top[1] == 12U && cohort.verify_work().physical_rows == 5U,
+          "verify rows precede the prompt chunk in one resident pass");
+    check(cohort.read_final_logits(0U)[0] == 2.0F && cohort.read_final_logits(1U)[0] == 1.0F,
+          "decode-first score offsets preserve terminal prompt and verify logits");
+    const std::uint32_t keep[] = {1U};
+    cohort.commit(keep);
+    check(engine.kept == std::vector<std::uint32_t>({1U}) && engine.staged == 0U,
+          "co-forward commits a partial verify window independently of its prompt");
+    cohort.verify_with_prompts(std::span(prompts).last(1U), draft, window, verify_top);
+    cohort.discard_verify();
+    check(engine.kept == std::vector<std::uint32_t>({0U}) && engine.staged == 0U,
+          "discard rolls back only the staged verify window");
 }
 
 void test_geometry() {

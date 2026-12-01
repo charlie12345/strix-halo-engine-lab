@@ -246,6 +246,9 @@ int main() {
             cfg.lane_speculation.select_by_live = draft;  // as served with --slots N > 1
             cfg.prompt_slice = kPromptRows;               // whole prompts: one prompt pass each
             sv::CohortDecoder dec(be, cfg);
+            // Exercise overlapping lanes, not host CPU speed: prompt debt and arm costs
+            // use deterministic time in this synthetic forward, just as in the planner tests.
+            dec.set_fake_clock(1.0);
             const auto multi0 = f.multi_passes;
             for (std::uint32_t i = 0; i < conc; ++i) dec.submit(reqs[i]);
             dec.run();

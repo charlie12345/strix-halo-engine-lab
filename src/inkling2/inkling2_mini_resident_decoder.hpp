@@ -1088,6 +1088,10 @@ public:
     void step_program_screened_pick() { note_screened_pick(); }
 #endif
 
+    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
+        backend_.with_decode_overlap(overlap, forward);
+    }
+
     // One forward for all lanes. Every row keeps single-row decode arithmetic,
     // so a lane matches its own decode() stream. With DSpark tap capture on, a lone lane steps on its own (slot 0
     // records its taps); two or more lanes keep the one grouped forward, which stores no taps, so a slot-0 row decoded

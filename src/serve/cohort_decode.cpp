@@ -1,5 +1,6 @@
 // Shared multi-request decoder (strix/serve/cohort_decode.hpp).
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/spec/draft_depth.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/greedy_prefix.hpp"
@@ -12,6 +13,7 @@
 #include "strix/session/kv.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -342,7 +344,16 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
 
 struct CohortDecoder::StepScratch {
     const bool lazy_context_draft = env_flag_default_on("STRIX_SERVE_LAZY_CONTEXT_DRAFT");
+    struct PreparedDecode {
+        CohortGroup group;
+        CohortSample sample;
+        std::uint64_t step = 0;
+        std::uint64_t emitted = 0;
+        std::uint64_t remaining = 0;
+        std::uint64_t room_positions = 0;
+    };
     struct DecodeLane {
+        const PreparedDecode* prepared = nullptr;
         std::vector<std::uint32_t> drafts, chosen;
         std::vector<float> accept;
         std::optional<spec::BlockSpeculator::Offer> offer;
@@ -355,7 +366,8 @@ struct CohortDecoder::StepScratch {
         ~Receipts() { storage.clear(); }
     };
 
-    explicit StepScratch(std::size_t lanes) : decode(lanes) {}
+    explicit StepScratch(std::size_t lanes, bool supports_overlap)
+        : lookahead(supports_overlap && env_flag_default_on("STRIX_SERVE_ASYNC_DECODE") ? lanes : 0U), decode(lanes) {}
 
     std::vector<std::pair<Lane*, std::string>> done;
     std::vector<std::uint32_t> decode_ids;  // the lanes that take the round (not a speculator step)
@@ -369,6 +381,8 @@ struct CohortDecoder::StepScratch {
     std::vector<char> ride;              // per lane: its prompt rides in this step's decode forward
     std::vector<CohortPrompt> riders;    // the prompt pieces of this step's decode forward
     std::vector<Lane*> rider_run;        // their lanes
+    // The current bank stays readable through decision while the GPU callback fills the next one.
+    std::vector<std::array<PreparedDecode, 2>> lookahead;
     std::vector<DecodeLane> decode;
     std::vector<LaneDemand> demands;
     std::vector<std::uint32_t> device;
@@ -452,7 +466,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.adaptive_draft_depth = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth);
     config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX", config_.device_greedy_prefix);
     lanes_.resize(n);
-    step_scratch_ = std::make_unique<StepScratch>(n);
+    step_scratch_ = std::make_unique<StepScratch>(n, backend_.supports_decode_overlap());
 }
 
 void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, std::uint64_t slice_first_chunk) {
@@ -1772,10 +1786,24 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     auto& proposals = round.proposals;
     rooms.resize(n);
     proposals.clear();
+    const auto max_positions = backend_.max_positions();
+    const auto plan_bank = static_cast<std::size_t>(steps_ & 1U);
+    std::size_t lookahead_hits = 0U;
     for (std::size_t k = 0; k < n; ++k) {
         const Lane& l = *run[k];
-        const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
-        const std::uint64_t room_pos = backend_.max_positions() - l.position - 1U;
+        auto& prepared = round.decode[k].prepared;
+        prepared = nullptr;
+        if (!round.lookahead.empty()) {
+            const auto& next = round.lookahead[decode_ids[k]][plan_bank];
+            if (next.step == steps_ && next.group.generation == l.order + 1U &&
+                next.group.position == l.position && next.emitted == l.result.ids.size() &&
+                next.sample.sampler == l.sampler.get()) {
+                prepared = &next;
+                ++lookahead_hits;
+            }
+        }
+        const std::uint64_t left = prepared ? prepared->remaining : token_limit(l.request) - l.result.ids.size();
+        const std::uint64_t room_pos = prepared ? prepared->room_positions : max_positions - l.position - 1U;
         const bool score_window = l.sampled_drafts && (n == 1U || backend_.reads_mixed_window_rows());
         const bool one_row = (l.request.selection && (l.request.selection_reads_logits || batch_speculate)) ||
                              (l.sampler && !score_window);
@@ -1985,13 +2013,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     for (std::size_t k = 0; k < n; ++k) {
         const std::uint32_t rows = std::min(rp.rows.at(k), demands[k].max_rows);
         if (rows == 0) throw std::logic_error("cohort decoder: a running lane was parked (lanes > rows of a forward)");
-        // a lane has no score consumer only when it is greedy: no sampler (host or device sampling both read the
-        // final scores) and no selection that reads logits
         const Lane& l = *run[k];
-        const bool reads_scores = l.request.selection ? l.request.selection_reads_logits : l.sampler != nullptr;
-        groups[k] = {demands[k].lane, rows, reads_scores, l.order + 1U, l.position,
-                     static_cast<std::uint32_t>(tokens.size()), l.sampler ? CohortOutput::sampled
-                         : reads_scores ? CohortOutput::scores : CohortOutput::greedy};
+        if (const auto* prepared = round.decode[k].prepared) {
+            groups[k] = prepared->group;
+        } else {
+            const bool reads_scores = l.request.selection ? l.request.selection_reads_logits : l.sampler != nullptr;
+            groups[k] = {demands[k].lane, 1U, reads_scores, l.order + 1U, l.position, 0U,
+                         l.sampler ? CohortOutput::sampled : reads_scores ? CohortOutput::scores : CohortOutput::greedy};
+        }
+        groups[k].rows = rows;
+        groups[k].offset = static_cast<std::uint32_t>(tokens.size());
         if (receipt_on)
             for (std::uint32_t depth = 1; depth < rows; ++depth) receipt.add_draft_depth(depth);
         tokens.push_back(run[k]->pending);
@@ -2026,19 +2057,44 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto verify_begin = stamp();
     const double verify_started_ms = block_offers ? now_ms() : 0.0;
     bool device_prefixes = false;
-    try {
-        if (riders.empty()) {
-            if (config_.device_greedy_prefix && n > 1U && tokens.size() > n &&
-                std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
-                round.stops.clear();
-                for (const Lane* lane : run) round.stops.push_back(lane->request.stop);
-                round.greedy_keep.assign(n, 0U);
-                device_prefixes = backend_.verify_greedy_prefixes(groups, tokens, top, round.stops, round.greedy_keep);
-            }
-            if (!device_prefixes) backend_.verify(groups, tokens, top);
-        } else {
-            backend_.verify_with_prompts(riders, groups, tokens, top);
+    auto prepare_next = [&]() noexcept {
+        // A single row can advance by one if the lane survives commit. The ID,
+        // stop/cancel decision and final group ordering are all bound later.
+        for (std::size_t k = 0; k < n; ++k) {
+            const auto& input = groups[k];
+            const auto& l = *run[k];
+            const auto emitted = l.result.ids.size() + 1U;
+            const auto limit = token_limit(l.request);
+            const auto position = input.position + 1U;
+            if (input.rows != 1U || emitted >= limit || position >= max_positions) continue;
+            auto& next = round.lookahead[input.lane][plan_bank ^ 1U];
+            next.group = input;
+            next.group.position = position;
+            next.sample = {input.lane, l.sampler.get(), position + 1U, 0U, input.generation};
+            next.step = steps_ + 1U;
+            next.emitted = emitted;
+            next.remaining = limit - emitted;
+            next.room_positions = max_positions - position - 1U;
         }
+    };
+    DecodeOverlap overlap(prepare_next);
+    try {
+        auto forward = [&] {
+            if (riders.empty()) {
+                if (config_.device_greedy_prefix && n > 1U && tokens.size() > n &&
+                    std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
+                    round.stops.clear();
+                    for (const Lane* lane : run) round.stops.push_back(lane->request.stop);
+                    round.greedy_keep.assign(n, 0U);
+                    device_prefixes = backend_.verify_greedy_prefixes(groups, tokens, top, round.stops, round.greedy_keep);
+                }
+                if (!device_prefixes) backend_.verify(groups, tokens, top);
+            } else {
+                backend_.verify_with_prompts(riders, groups, tokens, top);
+            }
+        };
+        if (round.lookahead.empty()) forward();
+        else backend_.with_decode_overlap(overlap, std::ref(forward));
         receipt.verify_ms = millis(stamp() - verify_begin);
         if (riders.empty() || co_forward) work = backend_.verify_work();
         if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
@@ -2070,7 +2126,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             for (std::size_t k = 0; k < n; ++k) {
                 Lane& l = *run[k];
                 if (cancel(l) || l.request.selection || !l.sampler || groups[k].rows != 1U) continue;  // a drafted window: by row
-                samples.push_back({groups[k].lane, &*l.sampler, l.position + 1U, 0U, groups[k].generation});
+                if (const auto* prepared = round.decode[k].prepared) samples.push_back(prepared->sample);
+                else samples.push_back({groups[k].lane, l.sampler.get(), l.position + 1U, 0U, groups[k].generation});
                 sampled[k] = static_cast<std::uint32_t>(samples.size());
             }
             if (!samples.empty()) backend_.sample_round(samples);
@@ -2195,6 +2252,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return;
     }
     const double commit_ms = millis(stamp() - commit_begin);
+    if (config_.trace_steps && !round.lookahead.empty()) {
+        std::fprintf(stderr, "cohort-trace overlap step=%llu prepared=%u reused=%zu\n",
+                     static_cast<unsigned long long>(steps_), overlap.prepared() ? 1U : 0U, lookahead_hits);
+    }
     const auto settle_offers = [&] {
         if (!block_offers) return;
         // The cohort prices the complete forward. Charge each offer a share of

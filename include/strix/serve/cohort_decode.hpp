@@ -62,6 +62,8 @@ struct RankState;
 
 namespace strix::serve {
 
+class DecodeOverlap;
+
 // Output consumers select the score, sampler or pick epilogue for a lane.
 enum class CohortOutput : std::uint8_t { greedy, scores, sampled };
 
@@ -172,6 +174,10 @@ struct CohortChainDraft {
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
+    // Bind host lookahead only around this forward. The callback has no device,
+    // transport or user-visible side effects. Default backends run as before.
+    [[nodiscard]] virtual bool supports_decode_overlap() const { return false; }
+    virtual void with_decode_overlap(DecodeOverlap&, const std::function<void()>& forward) { forward(); }
     [[nodiscard]] virtual std::uint32_t lanes() const = 0;             // sessions the backend holds
     [[nodiscard]] virtual std::uint32_t rows_per_forward() const = 0;  // physical rows of one forward, all groups
     // A backend may split an atomic logical round into several physical passes.

@@ -294,6 +294,9 @@ struct EngineOps {
         remember(slot, tokens, pos0);
         return eng.prefill(slot, tokens, pos0);
     }
+    void with_decode_overlap(sv::DecodeOverlap& overlap, const std::function<void()>& forward) {
+        eng.with_decode_overlap(overlap, forward);
+    }
     std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows) {
         plain_call();
         ge::Row r[gs::kMaxRows];

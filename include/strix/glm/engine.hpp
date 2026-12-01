@@ -35,6 +35,10 @@ namespace strix::dist {
 class Communicator;
 }
 
+namespace strix::serve {
+class DecodeOverlap;
+}
+
 namespace strix::glm::engine {
 namespace mem { struct LoadAdmission; }
 
@@ -430,6 +434,7 @@ public:
     void set_embed_rows(session::EmbedSplice splice);
     // One decode step of up to 8 rows; returns each row's greedy token (identical on both ranks).
     std::vector<std::uint32_t> step(std::span<const Row> rows);
+    void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward);
     // Reset a slot (sequence start): token caches emptied, KDA / conv state zeroed.
     void reset(std::uint32_t slot);
 

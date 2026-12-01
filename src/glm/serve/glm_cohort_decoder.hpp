@@ -204,6 +204,12 @@ public:
         return cfg_.prefill_chunk != 0U ? std::min<std::uint64_t>(rows, cfg_.prefill_chunk) : rows;
     }
 
+    void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward)
+        requires requires(Ops& ops) { ops.with_decode_overlap(overlap, forward); }
+    {
+        ops_.with_decode_overlap(overlap, forward);
+    }
+
     // ---- one row per lane
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {

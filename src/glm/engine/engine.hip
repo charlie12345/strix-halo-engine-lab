@@ -24,6 +24,7 @@
 #include "strix/pair/argmax_status.hpp"
 #include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
+#include "strix/serve/device_decode_readback.hpp"
 #include <iostream>
 #include "strix/session/prefill_session.hpp"
 #include "strix/session/embed_splice_hip.hpp"
@@ -71,6 +72,7 @@
 #include <strix_trellis.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -690,6 +692,8 @@ struct Engine::Impl {
     const bool run_ahead_requested = dist::hip_run_ahead_enabled();
     bool native_step_paths = true;
     std::optional<device::HipStreamReadback<IdReply>> id_reply;
+    ::strix::serve::DeviceDecodeReadback decode_readback;
+    ::strix::serve::DecodeOverlap* decode_overlap = nullptr;
     Profile prof;
     bool profiling = false;
     // profiling: events at segment boundaries; seg_cat[i] = category of the segment ending at event i
@@ -2021,7 +2025,11 @@ struct Engine::Impl {
     void check_flag(const char* where) {
         unsigned f = 0;
         read_decisions({&f, 1U}, flag, "flag", "flag sync");
-        if (!f) return;
+        check_flag_value(f, where);
+    }
+
+    void check_flag_value(unsigned value, const char* where) {
+        if (!value) return;
         const std::string error = std::string("non-finite value (checkpoints C1-C5) at ") + where;
         if (comm != nullptr) comm->cancel_pending(error);
         throw std::runtime_error(error);
@@ -2761,17 +2769,30 @@ struct Engine::Impl {
                 run_ahead.emplace();
             }
             run_ahead->submit_and_retire(enqueue_layers, enqueue_head);
+            if (decode_overlap) decode_overlap->prepare_next();
             ahead_xch->retire_argmax();
             if (first) std::fprintf(stderr, "glm hip run-ahead active rank=%u\n", opt.rank);
         } else {
             enqueue_layers();
             enqueue_head();
+            if (decode_overlap) decode_overlap->prepare_next();
             xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
         }
-        check_flag(defer_layer_flag ? "layers / head" : "head");
-        mark(segHead);
         std::vector<std::uint32_t> out(R);
-        read_decisions(out, ami, "tokens out", "step sync");
+        const char* where = defer_layer_flag ? "layers / head" : "head";
+        if (decode_overlap && !profiling) {
+            const auto reply = decode_readback.receive(stream, *decode_overlap, R + 1U,
+                [&](auto staging, auto copy) {
+                    copy(staging.first(1U), flag);
+                    copy(staging.subspan(1U), ami);
+                });
+            check_flag_value(reply.front(), where);
+            std::ranges::copy(reply.subspan(1U), out.begin());
+        } else {
+            check_flag(where);
+            mark(segHead);
+            read_decisions(out, ami, "tokens out", "step sync");
+        }
         check_peer_finite(out, "head");
         collect();
         ++prof.calls;
@@ -3521,17 +3542,30 @@ struct Engine::Impl {
         D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
         lib.run(head, hidden, logits, R, stream);
         D::argmax(logits, vocab_n, vocab0, amv, ami, row_flag, R, stream, 1);
-        std::vector<float> v(R);
-        std::vector<std::uint32_t> id(R), fl(R);
-        unsigned rf = 0;
-        hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "verify v");
-        hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "verify id");
-        hip_ok(hipMemcpyAsync(fl.data(), row_flag, R * 4, hipMemcpyDeviceToHost, stream), "verify flags");
-        hip_ok(hipMemcpyAsync(&rf, replay_flag, 4, hipMemcpyDeviceToHost, stream), "verify replay flag");
-        hip_ok(hipStreamSynchronize(stream), "verify sync");
         std::vector<Exchange::MergeRow> m(R);
-        for (unsigned j = 0; j < R; ++j) m[j] = Exchange::MergeRow{v[j], id[j], fl[j]};
-        ctl.replay_flag = rf;
+        if (decode_overlap) {
+            const auto reply = decode_readback.receive(stream, *decode_overlap, 3U * R + 1U,
+                [&](auto staging, auto copy) {
+                    copy(staging.first(R), amv);
+                    copy(staging.subspan(R, R), ami);
+                    copy(staging.subspan(2U * R, R), row_flag);
+                    copy(staging.last(1U), replay_flag);
+                });
+            for (unsigned j = 0; j < R; ++j)
+                m[j] = Exchange::MergeRow{std::bit_cast<float>(reply[j]), reply[R + j], reply[2U * R + j]};
+            ctl.replay_flag = reply.back();
+        } else {
+            std::vector<float> v(R);
+            std::vector<std::uint32_t> id(R), fl(R);
+            unsigned rf = 0;
+            hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "verify v");
+            hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "verify id");
+            hip_ok(hipMemcpyAsync(fl.data(), row_flag, R * 4, hipMemcpyDeviceToHost, stream), "verify flags");
+            hip_ok(hipMemcpyAsync(&rf, replay_flag, 4, hipMemcpyDeviceToHost, stream), "verify replay flag");
+            hip_ok(hipStreamSynchronize(stream), "verify sync");
+            for (unsigned j = 0; j < R; ++j) m[j] = Exchange::MergeRow{v[j], id[j], fl[j]};
+            ctl.replay_flag = rf;
+        }
         xch->merge(m.data(), R, ctl, stream);
         Engine::VerifyOut out;
         out.replay_flag = ctl.replay_flag != 0;
@@ -3739,6 +3773,11 @@ bool Engine::prefill_pieces_even() const { return impl_->pf_seqpar; }
 std::uint32_t Engine::prefill_units_total() const { return impl_->units.total; }
 bool Engine::prefill_units_active() const { return impl_->units.active; }
 std::vector<std::uint32_t> Engine::step(std::span<const Row> rows) { return impl_->step(rows); }
+void Engine::with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward) {
+    constexpr std::size_t kVerifyReplyWords = 3U * 8U + 1U;
+    if (impl_->decode_readback.reserve(kVerifyReplyWords)) overlap.bind(impl_->decode_overlap, forward);
+    else forward();
+}
 void Engine::set_embed_rows(strix::session::EmbedSplice splice) {
     auto& m = *impl_;
     if (m.units.active) throw std::logic_error("set_embed_rows: a prompt's prefill units are in progress");

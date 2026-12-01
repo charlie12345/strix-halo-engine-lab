@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/device_decode_readback.hpp"
+
 #include "strix/lowprec/moe_projection.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "core/row_transforms.hpp"
@@ -936,30 +938,45 @@ public:
 
     [[nodiscard]] std::span<const unsigned> resident_verify_flags() { return active_flags(); }
 
+    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
+        if (decode_readback_.reserve(flags_.span().size() + 1U)) overlap.bind(decode_overlap_, forward);
+        else forward();
+    }
+
     void finish() {
         if (window_program_ && window_program_->resident_finish) {
             (*window_program_->resident_finish)();
             return;
         }
-        std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
         const auto active = active_flags().size();
+        if (decode_overlap_) {
+#if defined(__HIPCC__)
+            const unsigned* fp8_failure = nullptr;
+#else
+            const unsigned* fp8_failure = prompt_fp8_chunk() ? prompt_fp8_->activation.sticky_failure : nullptr;
+#endif
+            const auto reply = decode_readback_.receive(stream_, *decode_overlap_, active + (fp8_failure != nullptr),
+                [&](auto staging, auto copy) {
+                    copy(staging.first(active), flags_.data());
+                    if (fp8_failure) copy(staging.last(1U), fp8_failure);
+                });
+            validate_finish(reply.first(active), fp8_failure ? reply.back() : 0U);
+            return;
+        }
+        std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
         // Packed cohort rows (served route lever) can route more rows than the verify window: a host copy that grows
         // once to the widest routed call.
         if (active > storage.size() && host_flags_.size() < active) host_flags_.resize(active);
         const auto flags = active > storage.size() ? std::span(host_flags_).first(active) : std::span(storage).first(active);
         mini_gpu::copy(flags.data(), flags_.data(), flags.size_bytes(), mini_gpu::device_to_host, stream_);
-#if !defined(__HIPCC__)
         unsigned fp8_failure = 0U;
+#if !defined(__HIPCC__)
         if (prompt_fp8_chunk())
             mini_gpu::copy(&fp8_failure, prompt_fp8_->activation.sticky_failure, sizeof(fp8_failure),
                            mini_gpu::device_to_host, stream_);
 #endif
         mini_gpu::synchronize(stream_);
-#if !defined(__HIPCC__)
-        if (fp8_failure != 0U) throw std::runtime_error("Inkling 2 Mini: nonfinite FP8 attention activation");
-#endif
-        if (std::ranges::any_of(flags, [](unsigned flag) { return flag != 0U; }))
-            throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
+        validate_finish(flags, fp8_failure);
     }
 
     template <class T>
@@ -2430,7 +2447,14 @@ private:
     bool step_graphs_;
     std::function<void(unsigned)> cold_load_;
     unsigned route_flag_rows_ = 1U;
+    static void validate_finish(std::span<const unsigned> flags, unsigned fp8_failure) {
+        if (fp8_failure != 0U) throw std::runtime_error("Inkling 2 Mini: nonfinite FP8 attention activation");
+        if (std::ranges::any_of(flags, [](unsigned flag) { return flag != 0U; }))
+            throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
+    }
     std::vector<unsigned> host_flags_;  // host copy of the route / attention status words of the last call
+    serve::DeviceDecodeReadback decode_readback_;
+    serve::DecodeOverlap* decode_overlap_ = nullptr;
     unsigned chunk_rows_ = 0U;
 #if defined(__HIPCC__)
     // Fused decode transitions (HIP), read once: the residual bank batch of each pass's controller messages

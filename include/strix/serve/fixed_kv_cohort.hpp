@@ -148,7 +148,17 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 template <class Decoder>
 
 class FixedKvCohort final : public CohortBackend {
+    static constexpr bool kDecodeOverlap = requires(Decoder& decoder, DecodeOverlap& overlap,
+                                                    const std::function<void()>& forward) {
+        decoder.with_decode_overlap(overlap, forward);
+    };
+
 public:
+    [[nodiscard]] bool supports_decode_overlap() const override { return kDecodeOverlap; }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        if constexpr (kDecodeOverlap) decoder_->with_decode_overlap(overlap, forward);
+        else forward();
+    }
     using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
     using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 

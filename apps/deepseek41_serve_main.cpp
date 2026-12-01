@@ -263,6 +263,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // CohortDecoder, ReplicatedCohort on the pair, the shared KV home when --prefix-cache-mb is set) instead of the
     // native lead / follow scheduler. Text requests, greedy.
     bool cohort = false;
+    bool cohort_lane_spec = false;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
 };
@@ -467,7 +468,7 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
         (a.engram_direct ? 8U : 0U) | (direct ? 16U : 0U) | (a.prefix_before_tail ? 32U : 0U) |
         (a.prefix_session ? 64U : 0U) | (a.prefix_inrun ? 128U : 0U) | (a.prefix_dir.empty() ? 0U : 256U) |
         (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort ? 1024U : 0U) |
-        (a.cohort && a.no_spec ? 2048U : 0U);
+        (a.cohort && a.no_spec ? 2048U : 0U) | (a.cohort_lane_spec ? 4096U : 0U);
     c.contract = {fnv(a.deployment_plan ? a.group_id + "/" + a.deployment_plan->hash() : a.group_id), a.epoch,
                   (std::uint64_t{a.layers} << 32U) | a.pool, flags, a.prefix_cache_mb, a.prefix_disk_mb,
                   (std::uint64_t{a.prefix_block} << 32U) | (a.prefix_inrun ? a.prefix_inrun_reach : 0U),
@@ -4423,8 +4424,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     if (!a.device_prefill || !a.vision.empty() || !a.hetero_listen.empty() || a.import_frames_port != 0U || a.session_explicit)
         throw std::invalid_argument("--serve-route cohort serves text requests on the device prefill path: no --vision, "
                                     "--hetero-listen, --import-frames or session options on this route");
-    dog.pause(true);
-    const auto draft_ranks = a.dspark.empty() ? 0U : a.dspark_ranks;
+    const auto draft_ranks = a.cohort_lane_spec ? a.dspark_ranks : 0U;
+    if (draft_ranks != 0U) dog.pause(true);
     std::unique_ptr<CohortDspark> drafter;
     if (rank < draft_ranks) {
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark);
@@ -4457,8 +4458,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.max_draft = a.no_spec ? 0U : BatchForward::max_rows - 1U;
     cc.rank = rank;
     cc.draft_ranks = draft_ranks;
-    cc.draft_live = a.dspark_max_inflight;
-    cc.context_draft = strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
+    cc.draft_live = draft_ranks != 0U ? a.dspark_max_inflight : 0U;
+    cc.context_draft = !a.no_spec && strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
     cc.price_mixed_rows = draft_ranks != 0U && strix::serve::mixed_row_cost_enabled(true);
     if (draft_ranks != 0U && a.dspark_window.starts_with("fixed:"))
         cc.max_draft = static_cast<std::uint32_t>(a.dspark_window.back() - '1');
@@ -4941,7 +4942,8 @@ int main(int argc, char** argv) try {
         a.dspark.clear();
         a.no_spec = true;
     }
-    if (a.cohort && !a.dspark.empty()) {
+    a.cohort_lane_spec = a.cohort && !a.dspark.empty() && strix::envcfg::flag("STRIX_DS41_LANE_SPEC", false);
+    if (a.cohort_lane_spec) {
         if (a.dspark_ranks < 1U || a.dspark_ranks > 2U) throw std::invalid_argument("--dspark-ranks is 1 or 2");
         if (a.dspark_window != "controller" &&
             (a.dspark_window.size() != 7U || !a.dspark_window.starts_with("fixed:") ||

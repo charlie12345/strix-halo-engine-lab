@@ -447,10 +447,6 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         if (env(name) == nullptr) r.set_env.emplace_back(name, std::move(value));
     };
     const auto notice = [&](const std::string& s) { r.notices.push_back(std::string("deepseek41 defaults: ") + s); };
-    // The packed cohort admits eight anchors and eight drafts in one step.
-    // Keep the row budget equal when the same route is run with speculation off.
-    if (app == App::serve && last_value(user, "--serve-route") == "cohort")
-        put("STRIX_DS41_BATCH_ROWS16", "1");
     const bool baseline = set(env("STRIX_DS41_BASELINE")) && !zero(env("STRIX_DS41_BASELINE"));
     {
         // The engine reads the variable after the app applied set_env: STRIX_DS41_BASELINE=1 puts the communicator there.

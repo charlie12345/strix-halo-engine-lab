@@ -47,6 +47,13 @@ public:
     [[nodiscard]] static unsigned vocab_out() { return kOutputVocabulary; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return target_->committed_taps(); }
 
+    [[nodiscard]] std::span<const std::uint16_t> lane_taps(unsigned slot, unsigned position) const {
+        return target_->cohort_committed_taps(slot, position);
+    }
+    [[nodiscard]] std::uint64_t lane_sequence(unsigned slot) const {
+        return target_->cohort_tap_sequence(slot);
+    }
+
     // Both small-row dense bindings keep a rounded projection's arithmetic
     // per live row. Cap the graph's padding at the backend's short-row limit.
     [[nodiscard]] static constexpr unsigned graph_context_rows() {

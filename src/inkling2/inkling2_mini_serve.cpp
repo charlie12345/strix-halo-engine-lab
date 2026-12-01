@@ -272,7 +272,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
     const bool windows = opt.speculation && backend.max_window(0U) > 1U;
     const bool mixed_rounds = windows && device.cohort_verify_matches_decode &&
-                              backend.max_batch_verify_rows() >= std::max(2U, backend.rows_per_round()) &&
+                              backend.max_round_verify_rows() > backend.lanes() &&
                               serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
     const auto spec_lanes = mixed_rounds
         ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;

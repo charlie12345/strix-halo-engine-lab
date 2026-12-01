@@ -294,8 +294,8 @@ inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool wi
     if (window_rows > kMiniMaxVerifyRows && !draft_by_live.empty())
         draft_by_live.front() = window_rows - 1U;
     serve::CohortConfig::LaneSpeculation out{true, lanes, window_rows, probe_loss, true, std::move(draft_by_live)};
-    // Each speculating lane is a forward of its own (one staged window at a time): the shared decoder measures, per
-    // live lane count, whether the lanes' windows or the cohort round emit more ids per ms.
+    // The shared decoder measures the verified draft round against the plain
+    // decode round for each live width.
     out.select_by_live = lanes > 1U;
     return out;
 }

@@ -862,6 +862,78 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
 }
 #endif
 
+inline int mixed_windows(const char* checkpoint, weight::FormatId storage) {
+    constexpr unsigned slots = 8U, physical = 16U, context = 256U;
+    constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
+    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, 64U, true,
+        MiniResidentBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
+        MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical);
+    auto& decoder = *owned;
+    if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
+    const auto round_rows = decoder.max_mixed_round_rows();
+    MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, round_rows);
+    std::array<serve::CohortGroup, slots> groups{};
+    std::array<unsigned, slots> keep{};
+    std::array<std::size_t, slots> offsets{};
+    std::vector<unsigned> input, expected, actual;
+    for (unsigned slot = 0; slot < slots; ++slot) {
+        const auto count = 2U + slot % (depth - 1U);
+        groups[slot] = {slot, count, false};
+        keep[slot] = slot % (count + 1U);
+        offsets[slot] = input.size();
+        for (unsigned row = 0; row < count; ++row)
+            input.push_back(cohort_token(slot, 19U + slot + row));
+    }
+    expected.resize(input.size());
+    actual.resize(input.size());
+
+    const auto prefill = [&](unsigned slot) {
+        std::vector<unsigned> prompt(19U + slot);
+        for (unsigned row = 0; row < prompt.size(); ++row) prompt[row] = cohort_token(slot, row);
+        cohort.prefill(slot, prompt, true);
+    };
+    std::vector<std::uint16_t> kv_row;
+    std::vector<float> history;
+    const auto observe = [&](unsigned slot) {
+        LaneStep step;
+        digest_state(decoder, slot, step, kv_row, history);
+        if (step.position + 1U != 19U + slot + keep[slot]) throw std::logic_error("mixed fixture frontier");
+        const serve::CohortGroup group{slot, 1U, true};
+        const auto token = cohort_token(slot, step.position + 1U);
+        cohort.verify(std::span(&group, 1U), std::span(&token, 1U), std::span(&step.top, 1U));
+        Fnv64 hash;
+        const auto logits = cohort.read_final_logits(slot);
+        hash.add(logits.data(), logits.size_bytes());
+        step.logits = hash.value;
+        const unsigned one = 1U;
+        cohort.commit(std::span(&one, 1U));
+        return step;
+    };
+
+    std::array<LaneStep, slots> solo{};
+    for (unsigned slot = 0; slot < slots; ++slot) {
+        prefill(slot);
+        const auto rows = groups[slot].rows;
+        cohort.verify(std::span(groups).subspan(slot, 1U), std::span(input).subspan(offsets[slot], rows),
+                      std::span(expected).subspan(offsets[slot], rows));
+        cohort.commit_or_abort(std::span(keep).subspan(slot, 1U));
+        solo[slot] = observe(slot);
+        cohort.release(slot);
+        prefill(slot);
+    }
+
+    cohort.verify(groups, input, actual);
+    const auto work = cohort.verify_work();
+    if (work.passes < 2U || work.max_pass_rows > physical || actual != expected)
+        throw std::runtime_error("mixed window pass plan or verified picks differ");
+    cohort.commit_or_abort(keep);
+    for (unsigned slot = 0; slot < slots; ++slot)
+        if (observe(slot) != solo[slot]) throw std::runtime_error("mixed window resumed logits or committed state differ");
+    std::cout << "PASS mixed windows slots=" << slots << " rows=" << input.size() << " passes=" << work.passes
+              << " ids=equal resumed_logits=bitwise kv=bitwise history=bitwise\n";
+    return 0;
+}
+
 }  // namespace strix::inkling2::test
 
 int main(int argc, char** argv) {
@@ -869,10 +941,10 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
-                 "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times]");
+                 "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] [--mixed-windows]");
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
-        bool served_prefill = false, graph_times = false;
+        bool served_prefill = false, graph_times = false, mixed_windows = false;
 #if !defined(__HIPCC__)
         bool split_slots = false, wide_slots = false;
 #endif
@@ -885,6 +957,7 @@ int main(int argc, char** argv) {
             else if (option == "--served-route") served_route = true;
             else if (option == "--served-prefill") served_prefill = true;
             else if (option == "--graph-times") graph_times = true;
+            else if (option == "--mixed-windows") mixed_windows = true;
 #if !defined(__HIPCC__)
             else if (option == "--split-slots") split_slots = true;
             else if (option == "--wide-slots") wide_slots = true;
@@ -897,6 +970,8 @@ int main(int argc, char** argv) {
                 prompt_lengths = inkling2::test::parse_served_prompts(argv[++i]);
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
+        if (mixed_windows)
+            return inkling2::test::mixed_windows(argv[1], storage);
         if (served_prefill)
             return inkling2::test::served_prefill(argv[1], storage, prompt_lengths);
         if (held_back != 0U)

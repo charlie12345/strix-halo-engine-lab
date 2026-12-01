@@ -93,7 +93,7 @@ drafter = "mtp.safetensors"
 # [drafter.policy.block_lead] has its row, else only when named (--dflash DIR).
 # Never fetched by the engine.
 block_drafter = "dflash2"
-max_draft_by_live = [7, 2]
+max_draft_by_live = [7, 7]
 lookup = true
 # A probe episode of the shared per-regime selector measures the probed drafter drafting (spec::ArmSelectorConfig
 # probe_drafts): its own arbiter does not answer serial during the episode. gfx1151 CLI FAST, 256 tokens, round logs
@@ -120,12 +120,11 @@ moe_layers = 48
 [drafter.policy.probe_loss]
 cuda = 0.015
 
-# Keep one speculative lane by default. The shared C2-C4 verifier
-# is available for qualification with STRIX_SERVE_MIXED_ROUNDS=1
-# and STRIX_SERVE_LANE_SPEC_MAX_LIVE=4.
+# The shared round verifier keeps independent windows at each admitted width.
+# STRIX_SERVE_MIXED_ROUNDS=0 restores the single-lane schedule.
 [drafter.policy.lane_max_live]
-cuda = 1
-hip = 1
+cuda = 64
+hip = 64
 
 # The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
 # by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.

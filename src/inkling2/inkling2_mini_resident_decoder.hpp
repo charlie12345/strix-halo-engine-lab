@@ -107,6 +107,9 @@ public:
     // its one-row body up to gemv_rows::max_rows rows and runs the tile GEMM past it.
     static constexpr unsigned kCohortPassRows = core::gemv_rows::max_rows;
     static_assert(kCohortPassRows <= moe_core::microscaled_r1::kMaxLaunchRows);
+    static constexpr unsigned kMixedVerifyPassLimit = kCohortPassRows;
+#else
+    static constexpr unsigned kMixedVerifyPassLimit = std::min(cuda_core::kMaxRows, exec::kStepMaxRows);
 #endif
     // Multi-row score buffers (cohort lanes, verify rows) start every row on the shared head pitch.
     static constexpr std::size_t kLogitPitch = ::strix::head::logit_row_pitch(kOutputVocabulary);
@@ -142,16 +145,18 @@ public:
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
                         bool wide_verify = false, bool explicit_packed_cohort = false,
                         kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false,
-                        unsigned cold_layers = 0U)
+                        unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
                   ? tail_rows : throw std::invalid_argument("Inkling 2 Mini: invalid prefill tail"))),
           decode_rows_(MiniResidentBackend::checked_chunk_rows(decode_rows)),
+          mixed_verify_rows_(std::min(std::max(decode_rows_, mixed_verify_rows), kMixedVerifyPassLimit)),
           slot_capacity_(std::max(decode_rows_, slot_capacity)),
           verify_limit_(mini_verify_limit(wide_verify, packed_decode)),
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
-                              wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows), decode_rows_})),
+                              wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows),
+                              decode_rows_, mixed_verify_rows_})),
           layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows), kv_host_tail_rows),
           weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
@@ -159,7 +164,7 @@ public:
           activations_(mini_resident_activation_elements(max_rows_)),
           history_backup_(session::cache_buffer_elements<float>(layout_.convolution_elements())),
           kv_backup_(mini_resident_max_kv_checkpoint_elements()), embeddings_(std::size_t{max_rows_} * kHiddenWidth),
-          hidden_(embeddings_.span().size()), logits_(std::size_t{decode_rows_} * kLogitPitch),
+          hidden_(embeddings_.span().size()), logits_(std::size_t{std::max(decode_rows_, mixed_verify_rows_)} * kLogitPitch),
           draft_taps_(capture_draft_taps ? MiniDSparkTapPlan::elements(max_positions) : 0U),
           tape_rows_(std::min(verify_limit_, verify_rows) > 1U ? std::min(verify_limit_, verify_rows) : 0U),
           convolution_tape_(std::size_t{tape_rows_} * layout_.convolution_row_elements()),
@@ -173,7 +178,8 @@ public:
                                : std::function<void(unsigned)>{}),
           lowbit_timing_(std::move(lowbit.timing)), served_cli_route_(admits_served_route(served_route)),
           explicit_packed_cohort_(explicit_packed_cohort),
-          calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only), greedy_(decode_rows_, kOutputVocabulary) {
+          calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only),
+          greedy_(std::max(decode_rows_, mixed_verify_rows_), kOutputVocabulary) {
 #if defined(__HIPCC__)
         // EXACT screened greedy head (core/hip_screened_head.hpp) over the BF16 head: same token and status as the
         // full head. A compact head keeps its own full head.
@@ -370,8 +376,7 @@ public:
     // prefill/decode/verify above. The opt-in mixed route adds bounded tap planes to its other slots.
     [[nodiscard]] std::uint64_t slot_bytes() const {
         const auto tap_bytes = MiniDSparkTapPlan::elements(cohort_tap_rows_) * sizeof(std::uint16_t);
-        const auto draft_bytes = cohort_tap_rows_ == 0U ? 0U :
-            mini_dspark_context_bytes(cohort_tap_rows_);
+        const auto draft_bytes = cohort_tap_rows_ == 0U ? 0U : cohort_drafter_bytes_;
         return layout_.device_kv_bytes() + layout_.convolution_bytes() +
                slot_tape_elements() * sizeof(float) + tap_bytes + draft_bytes;
     }
@@ -400,9 +405,10 @@ public:
         if (!slot_directory_.span().empty()) publish_slot_directory();
     }
 
-    void set_cohort_draft_taps(unsigned rows) {
+    void set_cohort_draft_taps(unsigned rows, std::uint64_t drafter_bytes = 0U) {
         if (slots_.size() > 1U) throw std::logic_error("set per-slot taps before allocating slots");
         cohort_tap_rows_ = rows;
+        cohort_drafter_bytes_ = drafter_bytes;
     }
 
     [[nodiscard]] unsigned cohort_draft_tap_rows() const noexcept { return cohort_tap_rows_; }
@@ -509,19 +515,22 @@ public:
     }
 
     // Mixed verify pass (serve::FixedKvCohort kMixed): the windows (and one-row greedy lanes) of several slots staged in
-    // packed passes of at most decode_rows_ rows, each lane whole inside one pass. A pass is ONE session::stage_batch
+    // packed passes of at most mixed_verify_rows_ rows, each lane whole inside one pass. A pass is ONE session::stage_batch
     // over its lanes (each lane its own checkpoint images, so each keeps its own prefix at commit) and one packed forward
     // (run_batch: every row on the cohort decode body, each lane's attention and convolutions on its own state), so the
     // dense and expert weights are read once per pass for every lane's rows. Lane bits = its lone window's (the cohort
     // decode's row invariance). HIP only binds this pass with the packed decode body.
     [[nodiscard]] std::uint32_t max_mixed_rows() const noexcept {
 #if defined(__HIPCC__)
-        // The packed verify body keeps the one-row dense order up to this
-        // width. Wider explicit slot counts keep plain split rounds.
-        return slot_windows_ && backend_.packed_decode() && decode_rows_ <= kCohortPassRows ? decode_rows_ : 0U;
+        return slot_windows_ && backend_.packed_decode() ? mixed_verify_rows_ : 0U;
 #else
-        return slot_windows_ ? std::max(decode_rows_, slot_capacity_) : 0U;
+        return slot_windows_ ? mixed_verify_rows_ : 0U;
 #endif
+    }
+    [[nodiscard]] std::uint32_t max_mixed_round_rows() const noexcept {
+        if (!backend_.packed_decode() || max_mixed_rows() == 0U) return max_mixed_rows();
+        const auto window = std::min(max_slot_window(), max_mixed_rows());
+        return std::max(max_mixed_rows(), slot_capacity_ * window);
     }
     [[nodiscard]] bool mixed_slot_scores_supported() const noexcept {
 #if defined(__HIPCC__)
@@ -538,9 +547,10 @@ public:
             if (lane.rows == 0U || lane.rows > max_slot_window()) throw std::invalid_argument("invalid Mini mixed lane");
             total += lane.rows;
         }
-        if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total || total > max_mixed_rows())
+        if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total ||
+            total > max_mixed_round_rows())
             throw std::invalid_argument("invalid Mini mixed verify");
-        if (reads_scores && !mixed_slot_scores_supported())
+        if (reads_scores && (!mixed_slot_scores_supported() || total > max_mixed_rows()))
             throw std::invalid_argument("Mini mixed verify cannot retain score rows");
         if (staged_window_) throw std::logic_error("Mini mixed verify: a window is staged");
         last_logit_rows_ = 0U;
@@ -558,11 +568,12 @@ public:
                          static_cast<unsigned long long>(mixed_calls_), static_cast<unsigned long long>(mixed_lanes_),
                          static_cast<unsigned long long>(mixed_rows_), static_cast<unsigned long long>(mixed_passes_));
         mixed_slot_work_ = {};
+        const auto pass_rows = max_mixed_rows();
         std::size_t lane = 0, row = 0;
         try {
             while (lane < lanes.size()) {
                 std::size_t end = lane, rows = 0;
-                while (end < lanes.size() && rows + lanes[end].rows <= decode_rows_) rows += lanes[end++].rows;
+                while (end < lanes.size() && rows + lanes[end].rows <= pass_rows) rows += lanes[end++].rows;
                 if (end == lane) throw std::logic_error("Mini mixed window exceeds the physical pass");
                 mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
                            reads_scores);
@@ -2328,7 +2339,7 @@ private:
 #endif
     }
 
-    unsigned prefill_rows_, tail_rows_, decode_rows_, slot_capacity_, verify_limit_, max_rows_;
+    unsigned prefill_rows_, tail_rows_, decode_rows_, mixed_verify_rows_, slot_capacity_, verify_limit_, max_rows_;
     MiniSessionStatePlan layout_;
     MiniResidentWeightPlan weight_plan_;
     mini_gpu::StreamOwner stream_;
@@ -2412,6 +2423,7 @@ private:
     std::optional<Screen> screen_;
     PlainRowRoute plain_row_;  // set_plain_row_route: the speculator's one-row steps (empty: this decoder's decode)
     unsigned cohort_tap_rows_ = 0U;
+    std::uint64_t cohort_drafter_bytes_ = 0U;
     std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> slot_draft_taps_;
     std::vector<std::uint64_t> slot_sequences_;
 

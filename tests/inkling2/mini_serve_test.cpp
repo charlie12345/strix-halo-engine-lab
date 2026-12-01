@@ -678,7 +678,6 @@ void profile_parity() {
         constexpr auto rows_switch = "STRIX_CUDA_COHORT_ROWS";
         constexpr auto wide_switch = "STRIX_SERVE_WIDE_COHORT";
         mini::MiniServeOptions options;
-        options.tier = strix::profile::Name::standard;
         options.slots = 128U;
         set_env(rows_switch, nullptr);
         set_env(wide_switch, "0");
@@ -710,6 +709,8 @@ void profile_parity() {
         const auto narrow = mini::mini_cuda_cohort_capacity(options, true);
         require(narrow.rows == 8U && narrow.slots == 8U, "the default pass never exceeds the reservation");
         options.slots = 128U;
+        require(mini::mini_cuda_cohort_capacity(options, false).rows == 32U,
+                "a non-packed CUDA cohort keeps the step width");
         set_env(rows_switch, "32");
         const auto short_pass = mini::mini_cuda_cohort_capacity(options, true);
         set_env(rows_switch, "512");

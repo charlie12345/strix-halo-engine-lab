@@ -179,10 +179,10 @@ steps keep their existing attention forms. Use `STRIX_INKLING_DECODE_SPLIT=0`
 and `STRIX_INK_MOE_W4A4=0` to disable the individual levers.
 [Decode band and gate](../../optimizations.md#inkling-2-mini-cuda-decode-one-row-attention-through-the-shared-split-kv-decode-fast--turbo-default).
 
-For CUDA cohort width qualification, set `STRIX_CUDA_COHORT_ROWS` to the
-physical rows per forward (1–512). By default an explicit packed reservation
-(up to 64 slots) runs as one pass of up to 512 rows; implicit reservations keep
-32 rows per forward. `STRIX_CUDA_COHORT_ROWS=32` restores the 32-row split. Compare 32 and 512 with the same explicit slot count. The grouped
+A packed CUDA cohort (the default decode form) runs every served lane (64, or
+256 with STRIX_SERVE_WIDE_COHORT) in one forward; each lane keeps its one-row bits at any width. A non-packed
+decode keeps 32 rows per forward. `STRIX_CUDA_COHORT_ROWS` (1–512) overrides
+the physical rows per forward for A/B arms with the same explicit slot count. The grouped
 BF16 MoE candidate is separately enabled with `STRIX_INK_WIDE_GROUPED_MOE=1`
 in FAST or TURBO on supported CUDA devices.
 

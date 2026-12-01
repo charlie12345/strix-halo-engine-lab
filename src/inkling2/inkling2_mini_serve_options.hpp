@@ -162,11 +162,10 @@ inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptio
         const auto cap = wide ? max_slots : 512U;
         return exec::cohort_decode_capacity(std::min(requested, cap), std::min(rows, cap), split_reservation);
     }
-    // An explicit packed reservation (up to the 64 served slots) runs as one pass up to the cohort table's row cap
-    // instead of a 32-row split: RTX PRO 6000 (tk_runner6, FAST, slots 64) C64 aggregate 253.7 -> 301.7 tok/s, ids
-    // identical. Implicit reservations size their slots from the pass, so they keep the 32-row pass.
+    // A packed cohort runs as one forward up to the cohort table's row cap (exec::cuda_cohort_default_rows); a
+    // non-packed decode keeps the 32-row step.
     return exec::cohort_decode_capacity(std::min(requested, max_slots),
-        split_reservation ? exec::kCohortTableMaxRows : exec::kStepMaskRows, split_reservation);
+        exec::cuda_cohort_default_rows(packed_decode), split_reservation);
 }
 
 inline exec::CohortDecodeCapacity mini_hip_cohort_capacity(const MiniServeOptions& opt) {

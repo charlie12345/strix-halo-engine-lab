@@ -36,6 +36,14 @@ struct CohortDecodeCapacity {
     return envcfg::number<std::uint32_t>("STRIX_CUDA_COHORT_ROWS", 0U, 1U, kCohortTableMaxRows);
 }
 
+// Physical rows of one CUDA cohort decode forward without the override. Packed rows keep their one-row bits at any
+// width, so the whole admitted cohort runs as ONE forward (a 64-lane cohort split into two 32-row passes re-reads every
+// weight and replays two graphs: RTX PRO Inkling C64 decode step 153-161 -> 107-109 ms, ids equal). A non-packed
+// decode keeps the step width.
+[[nodiscard]] constexpr std::uint32_t cuda_cohort_default_rows(bool packed_decode) noexcept {
+    return packed_decode ? kCohortTableMaxRows : kStepMaskRows;
+}
+
 struct CohortProgramPolicy {
     bool enabled = true;
     CohortWidths widths = CohortWidths::exact;

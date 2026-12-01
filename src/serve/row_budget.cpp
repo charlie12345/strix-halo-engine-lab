@@ -1,9 +1,11 @@
 #include "strix/serve/row_budget.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/arm_selector.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <utility>
 
 namespace strix::serve {
@@ -190,6 +192,32 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
                                double accept_prior) {
     result_.rows.assign(demands.size(), 0u);
     result_.expected_tokens = result_.expected_ms = 0.0;
+    const double prior = clamp01(accept_prior, 0.8);
+    const Solver solver{demands,
+                        {clean(cost.fixed_ms), clean(cost.row_ms), clean(cost.lane_ms), clean(cost.draft_row_ms),
+                         clean(cost.draft_fixed_ms), cost.measured_verify_ms},
+                        limits, prior};
+
+    // When every lane offers only its certain row and all fit, their priority
+    // order cannot affect the allocation or the expected token count.
+    static const bool plain_round = envcfg::flag("STRIX_SERVE_PLAIN_ROW_PLAN", false, EnvFlagMatch::exact);
+    if (plain_round && !demands.empty() && demands.size() <= std::numeric_limits<std::uint32_t>::max() &&
+        (limits.max_lanes == 0U || demands.size() <= limits.max_lanes)) {
+        const auto rows = static_cast<std::uint32_t>(demands.size());
+        if (qualified(rows, limits) && std::ranges::all_of(demands, [](const LaneDemand& demand) {
+                return demand.remaining_tokens != 0U && demand.min_rows <= 1U && demand.max_rows <= 1U &&
+                       (demand.accept.empty() || demand.accept.front() == 1.0F);
+            })) {
+            const double ms = solver.cycle_ms(rows, rows);
+            if (!(limits.max_cycle_ms > 0.0 && std::max(ms, 1e-9) > limits.max_cycle_ms)) {
+                std::ranges::fill(result_.rows, 1U);
+                result_.expected_tokens = rows;
+                result_.expected_ms = ms;
+                return result_;
+            }
+        }
+    }
+
     waiting_.clear();
     waiting_.reserve(demands.size());
     for (std::size_t i = 0; i < demands.size(); ++i) {
@@ -206,7 +234,6 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
         if (limits.rows_per_forward != 0 && lane.min_rows > limits.rows_per_forward) continue;
         waiting_.push_back(lane);
     }
-    const double prior = clamp01(accept_prior, 0.8);
     if (limits.drain) pace_drain(demands, waiting_, prior);
     std::sort(waiting_.begin(), waiting_.end(), [](const Lane& a, const Lane& b) {
         if (a.waited_ms != b.waited_ms) return a.waited_ms > b.waited_ms;
@@ -224,10 +251,6 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
     }
     if (admitted_.empty()) return result_;
 
-    const Solver solver{demands,
-                        {clean(cost.fixed_ms), clean(cost.row_ms), clean(cost.lane_ms), clean(cost.draft_row_ms),
-                         clean(cost.draft_fixed_ms), cost.measured_verify_ms},
-                        limits, prior};
     while (!solver.solve(admitted_, false, result_, growth_)) {
         if (admitted_.size() == 1) {
             solver.solve(admitted_, true, result_, growth_);

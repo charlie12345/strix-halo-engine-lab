@@ -1565,6 +1565,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     // trace_steps: one line per step, after its accounting (debt_ms is the decode still owed after this step).
     CohortVerifyWork work;
+    double row_plan_ms = 0.0;
     const auto write_receipt = [&](std::uint32_t lanes, std::uint32_t useful, double decision_ms, double commit_ms) {
         if (!receipt_on) return;
         const auto end = stamp();
@@ -1579,10 +1580,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         receipt.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
         std::fprintf(stderr,
                      "%s admission_ms=%.6f prompt_ms=%.6f prompt_rows=%llu spec_ms=%.6f decision_ms=%.6f "
-                     "commit_ms=%.6f queue_depth=%llu capacity_blocks=%llu physical_cap=%u graph_captures=%u "
+                     "commit_ms=%.6f row_plan_ms=%.6f queue_depth=%llu capacity_blocks=%llu physical_cap=%u graph_captures=%u "
                      "graph_replays=%u eager_passes=%u pass_rows=%u h2d_bytes=%llu d2h_bytes=%llu d2d_bytes=%llu\n",
                      format_cycle_receipt(receipt, steps_).c_str(), admission_ms, prompt_ms,
-                     static_cast<unsigned long long>(prompt_rows), spec_ms, decision_ms, commit_ms,
+                     static_cast<unsigned long long>(prompt_rows), spec_ms, decision_ms, commit_ms, row_plan_ms,
                      static_cast<unsigned long long>(external_queued + waiting_.size()),
                      static_cast<unsigned long long>(admission_blocked_ - blocked_before),
                      co_forward ? fwd.co_forward_rows : backend_.rows_per_forward(), work.captures, work.replays, work.eager, work.max_pass_rows, static_cast<unsigned long long>(work.h2d_bytes),
@@ -1906,9 +1907,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             : config_.prior.row_ms + config_.prior.draft_row_ms;
         row_cost = {plain_ms, 0.0, 0.0, mixed_row_ms, proposal_ms + config_.prior.draft_fixed_ms, verify_prices};
     }
+    const auto plan_begin = stamp();
     const RowPlan& rp = round.row_planner.plan(demands, row_cost, row_limits, config_.accept_prior);
-
-    receipt.draft_ms = millis(stamp() - draft_begin);
+    const auto plan_end = stamp();
+    row_plan_ms = millis(plan_end - plan_begin);
+    receipt.draft_ms = millis(plan_end - draft_begin);
     auto scratch = std::exchange(verification_, {});
     auto& [groups, tokens, top, keep] = scratch;
     groups.resize(n);

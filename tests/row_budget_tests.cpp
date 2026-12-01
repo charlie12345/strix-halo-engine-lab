@@ -35,6 +35,33 @@ double useful(std::uint32_t rows, double a) {
     return sum;
 }
 
+void certain_cohort_test() {
+    auto demand = lanes(64U, 1U, 1U);
+    const std::array<float, 1> certain{1.0F};
+    for (auto& lane : demand) {
+        lane.waited_ms = static_cast<double>(lane.lane);
+        lane.accept = certain;
+    }
+    const CycleCost price{1.0, 0.125, 0.125, 0.0};
+    RowLimits limits;
+    limits.rows_per_forward = 64U;
+    limits.drain = true;
+    limits.uniform_windows = true;
+    RowPlanner planner;
+    const auto& full = planner.plan(demand, price, limits);
+    check(full.rows == std::vector<std::uint32_t>(64, 1U) && near(full.expected_tokens, 64.0) &&
+          near(full.expected_ms, 17.0), "certain cohort admits every lane at capacity");
+    limits.max_cycle_ms = 9.0;
+    const auto& bounded = planner.plan(demand, price, limits);
+    check(total(bounded) == 32U && bounded.rows.front() == 0U && bounded.rows.back() == 1U,
+          "certain cohort still parks by priority under a wall limit");
+    limits.max_cycle_ms = 0.0;
+    const std::array<float, 1> uncertain{0.5F};
+    demand[0].accept = uncertain;
+    check(near(planner.plan(demand, price, limits).expected_tokens, 63.5),
+          "non-certain anchor retains its acceptance price");
+}
+
 void large_cohort_confidence_test() {
     auto demand = lanes(64, 1, 8);
     const std::array<float, 8> high{1, 1, 1, 1, 1, 1, 1, 1};
@@ -401,6 +428,7 @@ void plane_slot_tests() {
 }  // namespace
 
 int main() {
+    certain_cohort_test();
     cost_model_tests();
     measured_depth_test();
     large_cohort_confidence_test();

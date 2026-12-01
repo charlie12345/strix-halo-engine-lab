@@ -124,15 +124,6 @@ __global__ __launch_bounds__(1024) void routes_small_kernel(RouteArgs a) {
 
 namespace grouped = strix::moe_core::grouped_decode;
 
-__global__ __launch_bounds__(1024) void routes_compact_kernel(RouteArgs a) {
-    grouped::build_compact<1024U, 1024U>(
-        {a.ids, nullptr, a.rows * a.top_k, a.top_k, a.first, a.end},
-        {a.out.counts, a.out.experts, a.out.begins, a.out.rows, a.out.slots, nullptr, nullptr,
-         a.out.counts + 1U, a.base});
-    for (unsigned at = threadIdx.x; at < a.rows * a.top_k; at += blockDim.x)
-        grouped::write_ascending_slots(a.ids, a.top_k, a.split, at, a.out.order, a.out.low_counts);
-}
-
 __global__ __launch_bounds__(256) void routes_count_kernel(RouteArgs a, std::uint32_t* count) {
     const std::uint32_t slots = a.rows * a.top_k;
     for (std::uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < slots; s += gridDim.x * blockDim.x) {
@@ -572,11 +563,16 @@ void enqueue_moe_routes(const MoeRoutesView& v, cudaStream_t stream) {
     const RouteArgs a{v.ids, v.rows, v.top_k, v.experts, v.split, v.first, end, v.base, v.out};
     const std::uint64_t slots = std::uint64_t{v.rows} * v.top_k;
     if (slots <= 4096U) {
-        if (v.rows > 1U && grouped::selected())
-            routes_compact_kernel<<<1, 1024, 0, stream>>>(a);
-        else
+        if (v.rows > 1U && grouped::selected()) {
+            const auto& out = v.out;
+            STRIX_CUDA_CHECK(grouped::enqueue_compact_split<1024U>(
+                {v.ids, static_cast<unsigned>(slots), v.top_k, v.first, end, v.base, v.split,
+                 out.counts, out.experts, out.begins, out.rows, out.slots, out.order, out.low_counts},
+                stream));
+        } else {
             routes_small_kernel<<<1, 1024, 0, stream>>>(a);
-        STRIX_CUDA_CHECK(cudaGetLastError());
+            STRIX_CUDA_CHECK(cudaGetLastError());
+        }
         return;
     }
     if (!v.scratch) throw std::invalid_argument("ds41 cuda moe routes: more than 4096 slots need scratch");

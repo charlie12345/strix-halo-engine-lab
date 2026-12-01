@@ -249,7 +249,7 @@
 {"src/minimax_moe.cpp", 0xb5440d521eb395feULL},
 {"src/minimax_msa.cpp", 0x840c1a02f4e233abULL},
 {"src/moe_core/class_tree.hpp", 0x7dedbf0c116c430fULL},
-{"src/moe_core/compact_route_plan.hpp", 0xe203e539416ad2f3ULL},
+{"src/moe_core/compact_route_plan.hpp", 0x9efa398d3931837dULL},
 {"src/moe_core/decode.hpp", 0x419cac5c29a213f4ULL},
 {"src/moe_core/decode_schedule.hpp", 0x78763af93d4930e6ULL},
 {"src/moe_core/dense_a8_small.inc", 0xfbe4238d39f9fcb5ULL},

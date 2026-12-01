@@ -13,6 +13,9 @@ inline bool selected() {
     return enabled;
 }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
 constexpr unsigned slices(unsigned count, unsigned limit) {
     return count == 0U ? 0U : limit == 0U ? 1U : 1U + (count - 1U) / limit;
 }
@@ -151,6 +154,41 @@ __global__ __launch_bounds__(Threads) void compact_kernel(CompactRoutes routes, 
 template<unsigned Experts, unsigned Threads = (Experts + 31U) / 32U * 32U>
 inline auto enqueue_compact(CompactRoutes routes, CompactOutput output, device_plan::detail::Stream stream) {
     compact_kernel<Experts, Threads><<<1U, Threads, 0, stream>>>(routes, output);
+    return device_plan::detail::launch_error();
+}
+
+struct CompactSplitPlan {
+    const unsigned* ids;
+    unsigned assignments, top_k;
+    unsigned first, end, expert_base, split;
+    unsigned* counts;  // Number of active experts, then the largest expert's assignment count.
+    unsigned* experts;
+    unsigned* begins;
+    unsigned* rows;
+    unsigned* slots;
+    unsigned* order;
+    unsigned* low_counts;
+};
+
+// Build the expert-major CSR and the stable per-row order consumed by a split combine.
+template<unsigned Threads>
+__device__ void build_compact_split(const CompactSplitPlan& plan) {
+    build_compact<Threads, Threads>(
+        {plan.ids, nullptr, plan.assignments, plan.top_k, plan.first, plan.end},
+        {plan.counts, plan.experts, plan.begins, plan.rows, plan.slots, nullptr, nullptr,
+         plan.counts + 1U, plan.expert_base});
+    for (unsigned at = threadIdx.x; at < plan.assignments; at += Threads)
+        write_ascending_slots(plan.ids, plan.top_k, plan.split, at, plan.order, plan.low_counts);
+}
+
+template<unsigned Threads>
+__global__ __launch_bounds__(Threads) void compact_split_kernel(CompactSplitPlan plan) {
+    build_compact_split<Threads>(plan);
+}
+
+template<unsigned Threads>
+inline auto enqueue_compact_split(CompactSplitPlan plan, device_plan::detail::Stream stream) {
+    compact_split_kernel<Threads><<<1U, Threads, 0, stream>>>(plan);
     return device_plan::detail::launch_error();
 }
 

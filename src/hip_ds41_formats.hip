@@ -1212,20 +1212,9 @@ __global__ __launch_bounds__(64) void build_routes_kernel(BuildRoutesView view) 
 
 namespace grouped = strix::moe_core::grouped_decode;
 
-template<unsigned Threads>
-__device__ void build_compact_routes(const BuildRoutesView& view) {
-    const unsigned assignments = view.rows * view.top_k;
-    grouped::build_compact<Threads, Threads>(
-        {view.ids, nullptr, assignments, view.top_k, view.first, view.end},
-        {view.counts, view.experts, view.begins, view.rows_out, view.slots, nullptr, nullptr,
-         view.counts + 1U, view.base});
-    for (unsigned at = threadIdx.x; at < assignments; at += Threads)
-        grouped::write_ascending_slots(view.ids, view.top_k, view.split, at, view.order, view.low_counts);
-}
-
-template<unsigned Threads>
-__global__ __launch_bounds__(Threads) void build_compact_routes_kernel(BuildRoutesView view) {
-    build_compact_routes<Threads>(view);
+__host__ __device__ grouped::CompactSplitPlan compact_split_plan(const BuildRoutesView& view) {
+    return {view.ids, view.rows * view.top_k, view.top_k, view.first, view.end, view.base, view.split,
+            view.counts, view.experts, view.begins, view.rows_out, view.slots, view.order, view.low_counts};
 }
 
 __device__ __forceinline__ void combine_body(const float* __restrict__ raw, const float* __restrict__ shared,
@@ -1564,7 +1553,7 @@ __global__ __launch_bounds__(256) void router_select_routes_kernel(RouterView vi
     const unsigned r = threadIdx.x / 32U;
     if (r < view.rows) router_select_wave(view, r, threadIdx.x % 32U);
     __syncthreads();
-    if (compact) build_compact_routes<256U>(routes);
+    if (compact) grouped::build_compact_split<256U>(compact_split_plan(routes));
     else if (fast) build_routes_fast_body(routes);
     else build_routes_body(routes);
 }
@@ -2314,12 +2303,12 @@ void enqueue_build_routes(const BuildRoutesView& view, void* stream) {
     if (routes_fast_enabled()) {
         const unsigned range = view.end - view.first;
         if (view.rows > 1U && range <= 512U && grouped::selected()) {
+            strix::hip::arch::require_current_device(strix::hip::arch::LaunchRequirement::Rdna3Layout);
             const auto queue = static_cast<hipStream_t>(stream);
-            if (range <= 256U)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_compact_routes_kernel<256U>, dim3(1), dim3(256), 0, queue, view);
-            else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_compact_routes_kernel<512U>, dim3(1), dim3(512), 0, queue, view);
-            check(hipGetLastError(), "compact routes launch");
+            const auto plan = compact_split_plan(view);
+            const auto status = range <= 256U ? grouped::enqueue_compact_split<256U>(plan, queue)
+                                              : grouped::enqueue_compact_split<512U>(plan, queue);
+            check(status, "compact routes launch");
         } else {
             enqueue_build_routes_fast(view, stream);
         }

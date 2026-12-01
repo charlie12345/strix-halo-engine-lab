@@ -114,6 +114,80 @@ protected:
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
 };
 
+class ResidentLaneFixture : public FakeBackend {
+public:
+    ResidentLaneFixture() : FakeBackend(1U, 8U, 23U) {}
+    [[nodiscard]] bool resident_draft_available() const override { return true; }
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
+    [[nodiscard]] bool samples_on_device() const override { return true; }
+
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        FakeBackend::verify(groups, tokens, top);
+        sampled_token = top.front();
+    }
+    std::uint32_t sample_final(std::uint32_t, strix::TokenSampler&, std::uint64_t) override { return sampled_token; }
+
+    strix::exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
+        std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops,
+        strix::TokenSampler* sampler) override {
+        if (fail) throw std::runtime_error("injected device failure");
+        check(sampler && sampler->policy().temperature == 0.6F, "resident hook receives request sampler");
+        auto& ctx = ctx_.at(lane);
+        check(ctx.size() == position, "resident hook consumes the committed frontier");
+        const auto width = std::min(room, 4U);
+        strix::exec::ResidentDraftVerifyOutput reply{};
+        reply.proposed = width - 1U;
+        reply.status = strix::exec::ResidentDraftVerifyStatus::committed;
+        auto pending = anchor;
+        for (std::uint32_t i = 0; i < width; ++i) {
+            ctx.push_back(pending);
+            pending = next_id(ctx, vocab_);
+            reply.ids[reply.keep++] = pending;
+            if (std::ranges::find(stops, pending) != stops.end()) {
+                reply.stop = true;
+                break;
+            }
+        }
+        reply.accepted = std::min(reply.keep, reply.proposed);
+        reply.frontier = static_cast<std::uint32_t>(ctx.size());
+        ++native_passes;
+        return reply;
+    }
+    std::uint32_t sampled_token = 0U, native_passes = 0U;
+    bool fail = false;
+};
+
+void test_sampled_resident_lane() {
+    ResidentLaneFixture backend;
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.lane_speculation.enabled = true;
+    cfg.lane_speculation.max_live = 1U;
+    cfg.lane_speculation.max_rows = 8U;
+    CohortDecoder decoder(backend, cfg);
+    CohortRequest request;
+    request.id = 1U;
+    request.prompt = {1U, 3U, 4U, 5U};
+    request.max_tokens = 13U;
+    request.sampling.temperature = 0.6F;
+    decoder.submit(request);
+    decoder.run();
+    auto results = decoder.take_finished();
+    check(results.size() == 1U && results.front().error.empty() && results.front().ids == solo(request, 23U),
+          "resident sampled lane preserves model IDs across multi-row and tail steps");
+    check(backend.native_passes > 0U && backend.forwards > 0U && results.size() == 1U &&
+          results.front().drafted > 0U && results.front().lane_speculation.find("resident") != std::string::npos,
+          "resident sampled lane reports actual drafts");
+    backend.fail = true;
+    ++request.id;
+    decoder.submit(request);
+    decoder.run();
+    results = decoder.take_finished();
+    check(results.size() == 1U && !results.front().error.empty() && results.front().ids.empty() && backend.releases == 2U,
+          "failed resident window retires only its request");
+}
+
 std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
     std::vector<CohortRequest> out;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -1956,6 +2030,7 @@ void test_cold_lookup() {
 }
 
 int main() {
+    test_sampled_resident_lane();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
     test_cold_lookup();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/exec/descriptor.hpp"
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -398,6 +399,12 @@ public:
     // lane took the round). Asked before every lane_chain_drafter call; false = the lane speculates lookup-only for the
     // rest of its request. Default true.
     [[nodiscard]] virtual bool lane_speculation_ready(std::uint32_t /*lane*/) const { return true; }
+    // A native slot can draft, verify and commit on its own ordered stream.
+    // An empty result declines before submission. A nonempty reply is the
+    // already-committed prefix for this request, including a stop draw.
+    [[nodiscard]] virtual bool resident_draft_available() const { return false; }
+    [[nodiscard]] virtual exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t, std::uint32_t,
+        std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // (Appended last.) Lane state for the shared KV home (CohortConfig::lane_home, serve/cohort_lane_store.hpp): the
     // named-session capture / restore / view of one lane. Only lane_state_supported() == true backends are asked.
     // capture_lane freezes the lane's committed rows [0, rows) and every recurrent / conv / draft piece the next row

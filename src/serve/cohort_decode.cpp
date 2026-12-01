@@ -237,6 +237,7 @@ struct CohortDecoder::Lane {
     std::uint32_t spec_anchor = 0;
     bool spec_lookup_only = false;  // counted in lane_speculation_lookup_only
     std::uint64_t spec_steps = 0, spec_suspends = 0, spec_resumes = 0;  // this request's (CohortResult::lane_speculation)
+    std::uint64_t resident_draft_steps = 0U;
     std::vector<double> tried, kept;  // kept histogram per draft row index: rows the target verified / kept
     std::uint64_t prompt_start = 0;   // prompt rows restored at admission (a group member starts from 0 only)
     bool decoded = false;             // a decode pass ran since the prompt finished (burst follow-up group rule)
@@ -751,7 +752,11 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
     if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         if (lanes_[i].get() != &lane) continue;
-        if (lane.speculator && lane.speculator->started()) {
+        if (lane.resident_draft_steps != 0U) {
+            lane.result.lane_speculation = "{\"route\":\"resident\",\"steps\":" +
+                std::to_string(lane.resident_draft_steps) + ",\"drafted\":" + std::to_string(lane.result.drafted) +
+                ",\"accepted\":" + std::to_string(lane.result.accepted) + "}";
+        } else if (lane.speculator && lane.speculator->started()) {
             lane.result.lane_speculation = lane_speculation_receipt(*lane.speculator, static_cast<std::uint32_t>(i),
                                                                     {lane.spec_steps, lane.spec_suspends, lane.spec_resumes});
             if (config_.lane_speculation.log) {
@@ -1361,6 +1366,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const auto spec_rows = speculate ? 1U + spec::draft_depth_for_lanes(
         lane_speculation.max_draft_by_live, live_lanes, lane_speculation.max_rows - 1U) : 0U;
+    const bool resident_draft = speculate && live_lanes == 1U && !any_ride && backend_.resident_draft_available();
     for (const auto id : plan.decode_lanes) {
         Lane& l = *lanes_[id];
         l.decoded = true;  // a decode pass (round or speculator step) runs for it in this step
@@ -1369,46 +1375,73 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             decode_ids.push_back(id);
             continue;
         }
-        if (speculate && !batch_policy && greedy) {
+        if (speculate && !batch_policy && !l.request.selection && (greedy || resident_draft)) {
             const double s0 = now_ms();
-            auto& sp = start_speculator(l, id);
             const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
-            const std::uint64_t room_pos = backend_.max_positions() - l.position;  // rows position .. position + R - 1
+            const std::uint64_t room_pos = backend_.max_positions() - l.position;
             const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
             const auto room = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>({left, room_pos, lane_spec_rows_, window, spec_rows}));
-            spec::StepParams params;
-            params.remaining = params.max_rows = room;
-            params.context = l.position;
-            params.live_lanes = live_lanes;
-            params.stop_tokens = l.request.stop;
-            std::vector<std::uint32_t> out;
-            const spec::StepRecord record = sp.step(out, params);
-            if (record.emitted == 0U || out.empty() || out.size() > room)
-                throw std::logic_error("cohort decoder: lane speculation produced an invalid window");
-            ++lane_spec_steps_;
-            ++l.spec_steps;
-            rows_ += record.rows;
-            if (receipt_on) {
-                spec_physical += record.rows;
-                for (std::uint32_t depth = 1; depth < record.rows; ++depth) receipt.add_draft_depth(depth);
+            exec::ResidentDraftVerifyOutput native{};
+            if (resident_draft && room > 1U) {
+                try {
+                    native = backend_.resident_draft_step(id, l.pending, l.position, room, l.request.stop, l.sampler.get());
+                } catch (const std::runtime_error& ex) {
+                    done.emplace_back(&l, std::string("resident draft: ") + ex.what());
+                    continue;
+                }
             }
-            l.result.steps += 1;
-            l.result.drafted += record.rows - 1U;
-            l.result.accepted += record.accepted;
-            l.position += out.size();
-            step_emitted += out.size();
-            if (l.drafter) {
-                if (l.spec_unseen.empty()) l.spec_anchor = l.pending;
-                l.spec_unseen.insert(l.spec_unseen.end(), out.begin(), out.end());
+            if (native.keep != 0U || greedy) {
+                spec::StepRecord record{};
+                std::vector<std::uint32_t> legacy_ids;
+                std::span<const std::uint32_t> out;
+                if (native.keep != 0U) {
+                    if (native.status != exec::ResidentDraftVerifyStatus::committed || native.keep > room ||
+                        native.proposed >= room || native.proposed >= exec::kResidentDraftVerifyRows ||
+                        native.keep > exec::kResidentDraftVerifyRows || native.frontier != l.position + native.keep)
+                        throw std::logic_error("cohort decoder: invalid resident draft publication");
+                    if (l.speculator && l.speculator->active()) l.speculator->suspend();
+                    record.rows = native.proposed + 1U;
+                    record.accepted = native.accepted;
+                    record.emitted = native.keep;
+                    out = std::span(native.ids).first(native.keep);
+                    ++l.resident_draft_steps;
+                } else {
+                    auto& sp = start_speculator(l, id);
+                    spec::StepParams params;
+                    params.remaining = params.max_rows = room;
+                    params.context = l.position;
+                    params.live_lanes = live_lanes;
+                    params.stop_tokens = l.request.stop;
+                    record = sp.step(legacy_ids, params);
+                    out = legacy_ids;
+                }
+                if (record.emitted == 0U || out.empty() || out.size() > room)
+                    throw std::logic_error("cohort decoder: lane speculation produced an invalid window");
+                ++lane_spec_steps_;
+                ++l.spec_steps;
+                rows_ += record.rows;
+                if (receipt_on) {
+                    spec_physical += record.rows;
+                    for (std::uint32_t depth = 1; depth < record.rows; ++depth) receipt.add_draft_depth(depth);
+                }
+                l.result.steps += 1;
+                l.result.drafted += record.rows - 1U;
+                l.result.accepted += record.accepted;
+                l.position += out.size();
+                step_emitted += out.size();
+                if (l.drafter) {
+                    if (l.spec_unseen.empty()) l.spec_anchor = l.pending;
+                    l.spec_unseen.insert(l.spec_unseen.end(), out.begin(), out.end());
+                }
+                if (deliver(l, out, id)) done.emplace_back(&l, std::string());
+                const double elapsed = now_ms() - s0;
+                spec_ms += elapsed;
+                ++decode_passes_;
+                timeline("decode", l, record.rows, s0, elapsed);
+                ++spec_lanes;
+                continue;
             }
-            if (deliver(l, out, id)) done.emplace_back(&l, std::string());
-            const double elapsed = now_ms() - s0;
-            spec_ms += elapsed;
-            ++decode_passes_;
-            timeline("decode", l, record.rows, s0, elapsed);
-            ++spec_lanes;
-            continue;
         }
         if (l.speculator && l.speculator->active()) {
             l.speculator->suspend();

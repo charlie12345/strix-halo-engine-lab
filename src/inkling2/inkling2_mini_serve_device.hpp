@@ -142,12 +142,14 @@ inline MiniServeCohort make_mini_device_cohort(
             if (calibrated && weight_selection.per_request && !route)
                 throw std::runtime_error("request weight residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
+            const bool resident_draft = wants_windows && draft_taps && exec::resident_draft_verify_requested();
+
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its
             // window program and a partial commit rebuilds by copies. Without it (q63) every served window ran eagerly
             // and every partial commit replayed its kept rows: served code 100.9 tok/s vs 180.6 on the command line.
 #if defined(__HIPCC__)
-            const unsigned tape_rows = 0U;  // HIP served windows: unchanged
+            const unsigned tape_rows = resident_draft ? mini_verify_limit(packed_decode) : 0U;
 #else
             const unsigned tape_rows = wants_windows && envcfg::flag("STRIX_INKLING_SERVE_TAPES", true)
                 ? mini_verify_limit(packed_decode) : 0U;
@@ -159,7 +161,7 @@ inline MiniServeCohort make_mini_device_cohort(
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
-                packed_decode, MiniResidentBackend::resolve_step_graphs(),
+                packed_decode, resident_draft || MiniResidentBackend::resolve_step_graphs(),
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
@@ -182,8 +184,10 @@ inline MiniServeCohort make_mini_device_cohort(
                                            MiniPromptExecution{scope.cost_device, opt.context, chunk}))
                 decoder->set_moe_w4a4(moe_core::grouped_w4a4::Activations::iu4_rot);
 #endif
+            const auto draft_verify_rows = kServeHip && resident_draft && opt.tier != profile::Name::standard
+                ? std::max(opt.verify_rows, 1U) : opt.verify_rows;
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
-                                            opt.attn_projected_bias, opt.screened_head, opt.verify_rows,
+                                            opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
                                             opt.route_prune, opt.dense_a4w4);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).

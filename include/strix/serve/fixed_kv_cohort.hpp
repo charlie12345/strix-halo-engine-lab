@@ -112,6 +112,9 @@ public:
     virtual void tune(spec::BlockConfig& /*config*/) const {}
     virtual void seed(spec::BlockDrafter& /*drafter*/) const {}
     [[nodiscard]] virtual bool ready(std::uint32_t lane) const = 0;
+    [[nodiscard]] virtual bool resident_draft_available() const { return false; }
+    [[nodiscard]] virtual exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t, std::uint32_t,
+        std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // A served drafter may also supply the ordinary verify planner's round proposals.
     [[nodiscard]] virtual bool round_drafts() const { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
@@ -527,6 +530,18 @@ public:
     }
     [[nodiscard]] bool lane_speculation_ready(std::uint32_t lane) const override {
         return lanes_binding_ ? lanes_binding_->ready(lane) : CohortBackend::lane_speculation_ready(lane);
+    }
+
+    [[nodiscard]] bool resident_draft_available() const override {
+        return lanes_binding_ && lanes_binding_->resident_draft_available();
+    }
+    [[nodiscard]] exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
+        std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops, TokenSampler* sampler) override {
+        if (!lanes_binding_) return {};
+        require_prefill_idle();
+        discard_staged();
+        withdraw();
+        return lanes_binding_->resident_draft_step(lane, anchor, position, room, stops, sampler);
     }
 
     // The lane is free: its pending results (first id, score row) are withdrawn; a released row of a pending window

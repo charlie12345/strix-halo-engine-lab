@@ -5,6 +5,7 @@
 #include "inkling2_mini_resident_dspark.hpp"
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_verify_cost.hpp"
+#include "spec/verify/resident_block_pass.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 
 #include <algorithm>
@@ -26,13 +27,16 @@ public:
     MiniServeLaneBinding(MiniResidentDecoder& decoder, unsigned positions, const std::string& dspark,
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
                          bool mixed_dspark, bool mixed_dflash)
-        : decoder_(decoder), block_wins_ties_(block_wins_ties), mixed_dspark_(mixed_dspark), mixed_dflash_(mixed_dflash) {
+        : decoder_(decoder), block_wins_ties_(block_wins_ties), mixed_dspark_(mixed_dspark), mixed_dflash_(mixed_dflash),
+          tier_(tier) {
         if (!dspark.empty()) dspark_.emplace(decoder, positions, dspark, mixed_dspark ? lane_slots : 1U);
         if (!dflash.empty())
             dflash_.emplace(MiniDFlashTarget{decoder}, dflash, tier, spec::dflash::BlockSplitQualification{},
                             mixed_dflash ? lane_slots : 1U);
         if (!dspark_ && !dflash_) throw std::invalid_argument("served lane binding: no drafter");
     }
+
+    ~MiniServeLaneBinding() override { resident_owner_.report(dflash_ && !dflash_->failed() ? "dflash" : "dspark"); }
 
     // Every healthy model drafter is offered alongside the lookup arm.
     [[nodiscard]] std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor,
@@ -65,6 +69,23 @@ public:
     [[nodiscard]] std::uint64_t round_bytes_per_slot(unsigned tap_rows) const {
         return (mixed_dflash_ && dflash_ ? dflash_->lane_context_bytes() : 0U) +
                (mixed_dspark_ && dspark_ ? mini_dspark_context_bytes(tap_rows) : 0U);
+    }
+
+    [[nodiscard]] bool resident_draft_available() const override {
+        return exec::resident_draft_verify_requested();
+    }
+
+    [[nodiscard]] exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
+        std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops, TokenSampler* sampler) override {
+        if (!resident_draft_available() || !restart(lane, position) || !decoder_.admits_resident_draft_verify() ||
+            !spec::resident_block_sampler_supported(sampler,
+                tier_ == profile::Name::fast || tier_ == profile::Name::turbo)) return {};
+        const auto first = static_cast<std::uint32_t>(position);
+        if (dflash_ && !dflash_->failed())
+            return resident_owner_.step(decoder_, *dflash_, anchor, first, room, stops, sampler);
+        if (dspark_ && !dspark_->failed())
+            return resident_owner_.step(decoder_, *dspark_, anchor, first, room, stops, sampler);
+        return {};
     }
 
     [[nodiscard]] bool round_drafts() const override {
@@ -184,6 +205,8 @@ private:
     bool block_wins_ties_;
     bool mixed_dspark_;
     bool mixed_dflash_;
+    profile::Name tier_;
+    spec::ResidentBlockOwner resident_owner_;
     bool block_declined_ = false;
     bool reported_block_round_ = false;
     bool reported_sidecar_round_ = false;

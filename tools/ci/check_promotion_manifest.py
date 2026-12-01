@@ -128,8 +128,14 @@ def validate(entry):
     if chunk == "request":
         check(capacity == "request" and prefill_rows == "0" and entry["phase"] == "decode",
               f"{key}: a request-sized chunk belongs to a request-sized decode band")
-    check(tag(product, re.escape(entry["device"]) + rf"(?::[^|]+)?\|[^|]+\|cu[1-9]\d*\|mem[1-9]\d*\|clk[1-9]\d*\|{backend}\d+\|drv\d+"),
+    arch, separator, device_name = entry["device"].partition("/")
+    check(tag(product, re.escape(arch) + rf"(?::[^|]+)?\|[^|]+\|cu[1-9]\d*\|mem[1-9]\d*\|clk[1-9]\d*\|{backend}\d+\|drv\d+"),
           f"{key}: expected a full device product identity")
+    # Engine-defined classes can narrow an architecture to whole words of the native product name.
+    if separator:
+        name = re.escape(device_name.replace("-", " "))
+        check(device_name and re.search(r"(?:^| )" + name + r"(?: |$)", product.split("|")[1]),
+              f"{key}: device class names another product")
     arm_token = rf"({IDENTITY})=(?:{IDENTITY})?{{{IDENTITY}}}"
     levers = [re.fullmatch(arm_token, token) for token in denominator.split(",")]
     check(all(levers), f"{key}: malformed denominator lever chain")

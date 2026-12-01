@@ -1,6 +1,6 @@
 #pragma once
 // Shared contract of the NVFP4 K/V shadow read by dense decode / verify attention (backend-neutral data and arithmetic;
-// CUDA bodies src/cuda/core/attn_decode_nvfp4.cu, shadow contract strix/attn/cache_shadow.hpp Form::fp4 for the HIP
+// CUDA split providers in src/cuda/core/attn_flash8.cu, shadow contract strix/attn/cache_shadow.hpp Form::fp4 for the HIP
 // layout of the same values).
 //
 // Storage: the shared row-sidecar form strix/kv_storage.hpp Form::nvfp4_g16_row (kv-nvfp4-g16-row-pow2-v1), written by the

@@ -218,8 +218,8 @@ int run(bool int4, bool rne) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
-    for (const auto [int4, rne] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}})
-        if (const int rc = run(int4, rne); rc != 0) return rc;
+    for (const auto& [use_int4, rne] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}})
+        if (const int rc = run(use_int4, rne); rc != 0) return rc;
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

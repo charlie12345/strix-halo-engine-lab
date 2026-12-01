@@ -5,7 +5,7 @@ owns the embedding and layers [0,22), rank 1 owns layers [22,43) and the head
 (final hyper-connection, final RMS, MultiMax, BF16 vocabulary projection). The
 seam is four FP32 residual streams per row (65,536 B) over the shared pair link.
 The default tier is EXACT. The native rank and server use the same profile resolver.
-FAST and TURBO leave the decoded-tile candidate off unless it is explicitly enabled.
+Paired FAST and TURBO select the provisional decoded tile by default.
 
 ## Pair session protocol
 
@@ -67,7 +67,7 @@ to 0–7 tokens, with 0 disabling drafting. `--window-costs` supplies measured
 half-window costs to the shared pipeline selector. With no costs, the solver
 uses `--prefill-window`.
 
-The provisional `--decoded-tile 1` arm requires FAST or TURBO. When the
+The provisional decoded-tile arm requires FAST or TURBO. When the
 MXFP4 layout and row count qualify for grouping, `--expert-grouping 0`
 keeps that arm on the routed sweep for comparison.
 
@@ -103,8 +103,12 @@ so neither cache bounds the context any more.
 
 ## Routed experts in SP2
 
-The native rank and server accept a complete checked expert sidecar with `--profile turbo --expert-pack FILE`.
-Both ranks need the same sidecar and the full checkpoint named by `--model`.
+Paired FAST selects the provisional decoded-tile path without an environment variable. Use
+`--decoded-tile 0` to keep checkpoint arithmetic. Gate v2 for this path is pending.
+
+The native rank and server require a complete checked expert sidecar with `--profile turbo --expert-pack FILE`.
+Both ranks need the same sidecar and the full checkpoint named by `--model`. A TURBO launch without
+an available sidecar exits before device or pair startup.
 The sidecar replaces the three routed projections of each target expert. The shared expert and drafter
 use their checkpoint weights. EXACT and FAST select the checkpoint expert format. FAST qualification
 requires gate v2 and a measured improvement for the intended workload.

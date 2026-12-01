@@ -2,6 +2,7 @@
 // ERNIE 5.5 Flash Preview pair session protocol (host only; no device and no transport dependency).
 // A request header and prompt IDs open a shared layer pipeline prefill, followed by the shared serial decode.
 // The last stage owns the logits. Sampling streams the logits to the lead, which chooses the next input token.
+#include <filesystem>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -254,10 +255,23 @@ inline void resolve_profile(std::vector<std::string>& args, Settings& settings, 
     return draft_decision(settings, environment).enabled ? std::string_view(settings.draft) : "off";
 }
 
-// The single validation: a rank, its checkpoint copy.
+// Both frontends must decline TURBO before startup if no sidecar was selected.
+inline void require_expert_pack(const Settings& settings) {
+    if (permits_expert_sidecar(settings.product.profile) && settings.expert_pack.empty())
+        throw std::invalid_argument("ERNIE TURBO requires --expert-pack FILE, a checked SP2 sidecar on each rank; "
+                                    "use --profile fast for checkpoint weights");
+}
+
+// Validate the local asset before opening the device or the pair transport.
 inline void resolve_settings(const Settings& settings) {
     if (settings.rank > 1U) throw std::invalid_argument("--rank 0|1 is required");
     if (settings.model.empty()) throw std::invalid_argument("--model DIR (this rank's checkpoint copy) is required");
+    require_expert_pack(settings);
+    if (!settings.expert_pack.empty()) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(settings.expert_pack, error))
+            throw std::invalid_argument("ERNIE TURBO SP2 sidecar is unavailable: " + settings.expert_pack);
+    }
 }
 
 // ---- the request loops ------------------------------------------------------------------------------------------------

@@ -3232,6 +3232,14 @@ private:
             if (speculative_round_launches_++ == 0U)
                 std::fprintf(stderr, "%s %s speculative round lanes=%zu rows=%u bucket=%u resident_inputs=%u\n",
                              Model::short_name, Model::backend_kind.data(), lanes.size(), rows, bucket, resident ? 1U : 0U);
+            if (stages_speculative_bucket() && (speculative.captured || speculative.continuation_captured)) {
+                static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
+                if (trace)
+                    std::fprintf(stderr, "strix-decode-graph/v1 model=%s route=speculative-bucket width=%u "
+                        "lanes=%zu rows=%u forward_capture=%u continuation_capture=%u\n",
+                        Model::short_name, bucket, lanes.size(), rows, unsigned{speculative.captured},
+                        unsigned{speculative.continuation_captured});
+            }
         }
         ++mixed_passes_;
         if (graphed) mixed_slot_work_.h2d_bytes += std::size_t{width} * sizeof(exec::CohortTableRow);
@@ -3316,6 +3324,12 @@ private:
                backend_.programs().cohort_step_graphs() && cohort_policy_.enabled && replayable_kv();
     }
 
+    [[nodiscard]] bool stages_speculative_bucket() const {
+        // The fixed forward uses the lane directory for all KV and history
+        // accesses. Eager page metadata remains on its existing capture route.
+        return speculative_bucket_graph_enabled() && !eager_kv();
+    }
+
     template <class Forward>
     void run_mixed_program(Forward& forward, unsigned width, ResidentAppendKind kind, unsigned cohort_width,
                            const exec::CohortTableRow* table) {
@@ -3340,28 +3354,36 @@ private:
                 return false;
         if (speculative_round_histories_.empty()) speculative_round_histories_.resize(slot_capacity_);
 
-        const bool same_slots = speculative_round_history_slots_.size() == lanes.size() &&
-            std::ranges::equal(lanes, speculative_round_history_slots_, {}, &::strix::session::SlotRows::slot);
-        bool rebind = !same_slots;
-        if (!same_slots) {
-            speculative_round_history_slots_.clear();
-            for (const auto& lane : lanes) speculative_round_history_slots_.push_back(lane.slot);
+        const bool staged = stages_speculative_bucket();
+        bool rebind = false;
+        if (staged) {
+            speculative_round_graph_->reserve_history();
+            speculative_round_history_views_.resize(lanes.size());
+        } else {
+            rebind = speculative_round_history_slots_.size() != lanes.size() ||
+                !std::ranges::equal(lanes, speculative_round_history_slots_, {}, &::strix::session::SlotRows::slot);
+            if (rebind) {
+                speculative_round_history_slots_.clear();
+                for (const auto& lane : lanes) speculative_round_history_slots_.push_back(lane.slot);
+            }
         }
         for (std::size_t i = 0U; i < lanes.size(); ++i) {
             const auto& group = staged_groups_[i];
             auto& history = speculative_round_histories_[lanes[i].slot];
             const auto* tape = group.state->convolution_tape_data();
-            if (history.plan && history.tape == tape) continue;
-            std::vector<serve::RoundHistoryRegion> regions;
-            group.state->visit_resident_history(group.history_checkpoint,
-                [&](float* dst, const float* checkpoint, const float* source, unsigned rows, unsigned width) {
-                    regions.push_back({dst, checkpoint, source, rows, width});
-                });
-            history.plan = std::make_unique<serve::SpeculativeRoundHistory>(regions, stream_.get());
-            history.tape = tape;
-            rebind = true;
+            if (!history.plan || history.tape != tape) {
+                std::vector<serve::RoundHistoryRegion> regions;
+                group.state->visit_resident_history(group.history_checkpoint,
+                    [&](float* dst, const float* checkpoint, const float* source, unsigned rows, unsigned width) {
+                        regions.push_back({dst, checkpoint, source, rows, width});
+                    });
+                history.plan = std::make_unique<serve::SpeculativeRoundHistory>(regions, stream_.get());
+                history.tape = tape;
+                rebind = true;
+            }
+            if (staged) speculative_round_history_views_[i] = history.plan->view();
         }
-        if (rebind) ++speculative_round_history_epoch_;
+        if (rebind && !staged) ++speculative_round_history_epoch_;
         return true;
     }
 
@@ -3377,8 +3399,51 @@ private:
         speculative_round_table_.resize(width);
         const auto submission = exec::fill_cohort_window_table(speculative_round_table_, mixed_windows_, ids,
             static_cast<unsigned>(slots_.size()), cohort_context_);
+        const auto enqueue_target = [&](const exec::CohortTableRow* table) {
+            auto lane_view = cohort_lanes(lanes.front().slot, width, table);
+            if (records) {
+                lane_view.tape_group = taped;
+                lane_view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
+            }
+            backend_.programs().with_speculative_round_lanes(lane_view, [&] { forward(table); });
+        };
+        auto& tail = *speculative_round_draft_;
+        const auto enqueue_inputs = [&](auto* table) {
+            if (resident)
+                speculative_round_graph_->enqueue_resident_inputs(tail.resident_inputs(), table, *mixed_greedy_prefix_,
+                                                                 lanes.size());
+        };
+        const auto enqueue_tail = [&](bool capturing) {
+            tail.enqueue(*mixed_greedy_prefix_, greedy_, resident);
+            speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing);
+            tail.enqueue_draft(capturing, resident);
+        };
+        const auto epilogue = screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores;
+        if (stages_speculative_bucket()) {
+            const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;
+            const auto identity = resident_draft_identity();
+            const serve::SpeculativeForwardBinding binding{identity, static_cast<unsigned>(kind), cohort_width, tape_rows};
+            std::size_t history_work = 0U;
+            if (repair_tapes) {
+                speculative_round_graph_->stage_history(speculative_round_history_views_);
+                for (const auto& history : speculative_round_history_views_)
+                    history_work = std::max(history_work, history.elements());
+            }
+            const exec::CohortProgramKey finish_key{.width = width, .step = exec::CohortStepClass::mixed,
+                .epilogue = epilogue, .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | cohort_width,
+                .format = (identity << 8U) | static_cast<std::uint64_t>(kind),
+                .profile = (static_cast<std::uint64_t>(ids.size()) << 32U) | history_work,
+                .arena_epoch = draft_key, .capture_output = true};
+            return speculative_round_graph_->submit_bucket(submission.rows, binding, finish_key, resident, enqueue_inputs,
+                enqueue_target, [&](const auto* table, bool capturing) {
+                    output(resident ? table : nullptr);
+                    if (repair_tapes)
+                        speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);
+                    enqueue_tail(capturing);
+                });
+        }
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
-            .epilogue = screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores,
+            .epilogue = epilogue,
             .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
             .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 2U) |
                       (static_cast<std::uint64_t>(resident) << 1U) |
@@ -3387,23 +3452,13 @@ private:
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
             .arena_epoch = draft_key, .capture_output = true};
         return speculative_round_graph_->submit(submission.rows, key, resident, [&](auto* table, bool capturing) {
-            auto& tail = *speculative_round_draft_;
-            if (resident)
-                speculative_round_graph_->enqueue_resident_inputs(tail.resident_inputs(), table, *mixed_greedy_prefix_,
-                                                                 lanes.size());
-            auto lane_view = cohort_lanes(lanes.front().slot, width, table);
-            if (records) {
-                lane_view.tape_group = taped;
-                lane_view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
-            }
-            backend_.programs().with_speculative_round_lanes(lane_view, [&] { forward(table); });
+            enqueue_inputs(table);
+            enqueue_target(table);
             output(resident ? table : nullptr);
             if (repair_tapes)
                 for (unsigned i = 0U; i < lanes.size(); ++i)
                     speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
-            tail.enqueue(*mixed_greedy_prefix_, greedy_, resident);
-            speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing);
-            tail.enqueue_draft(capturing, resident);
+            enqueue_tail(capturing);
         });
     }
 
@@ -3414,6 +3469,7 @@ private:
         std::unique_ptr<serve::SpeculativeRoundHistory> plan;
     };
     std::vector<RoundHistoryBinding> speculative_round_histories_;
+    std::vector<serve::RoundHistoryView> speculative_round_history_views_;
     std::vector<std::uint32_t> speculative_round_history_slots_, speculative_round_keeps_;
     std::uint64_t speculative_round_history_epoch_ = 0U;
     bool speculative_round_allocation_failed_ = false;

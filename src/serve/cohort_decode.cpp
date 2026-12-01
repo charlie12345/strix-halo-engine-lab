@@ -382,6 +382,7 @@ struct CohortDecoder::StepScratch {
     std::vector<std::uint32_t> decode_ids;  // the lanes that take the round (not a speculator step)
     std::vector<StepLane> step_lanes;
     StepPlan plan;
+    bool decode_due_after_prefill = false;
     std::vector<std::uint64_t> group;
     std::vector<std::uint32_t> others;
     std::vector<GroupCandidate> candidates;
@@ -1320,7 +1321,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         planner_.plan(step_lanes, limits, plan);
     }
-    if (!fill_after_verify)
+    // If an indivisible prefill used the anchors' budget, serve the decoders
+    // before scheduling another separate prefill. A mixed forward can pay it too.
+    const bool decode_due = std::exchange(round.decode_due_after_prefill, false) && !chunked_step &&
+        !plan.decode_lanes.empty();
+    if (decode_due) plan.prompt.clear();
+    if (!fill_after_verify && !decode_due)
         for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
     auto& riders = round.riders;
     auto& rider_run = round.rider_run;
@@ -1341,6 +1347,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     double prompt_ms = 0;
     std::uint64_t prompt_rows = 0;
+    const bool token_limited = config_.max_num_batched_tokens != 0U;
+    const auto prompt_room = token_limited ? step_token_cap - static_cast<std::uint32_t>(plan.decode_lanes.size())
+                                          : step_token_cap;
     // Grouped prompts: when the planner's head is a whole short prompt, other whole short prompts that arrived after
     // it may share its pass (plan_prefill_group: arrival order, one route class, at most one slice of rows).
     auto& group = round.group;
@@ -1353,7 +1362,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return entry.prompt || !lanes_[entry.lane]->decoded;
     });
     bool injected = false;  // the planner held the prompts for the decoders' debt: the oldest waiting prompt heads the group
-    if (!chunked_step && burst_follow && plan.prompt.empty() && (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
+    if (!chunked_step && !decode_due && burst_follow && plan.prompt.empty() &&
+        (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
         std::int64_t oldest = -1;
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& c = lanes_[i];
@@ -1382,13 +1392,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // (a backend that runs the group as several sub-passes, capacity.passes, offers more rows while no lane decodes: the
         // whole burst of waiting prompts then starts decoding together)
         const std::uint64_t passes = wide ? capacity.passes : 1U;
-        const std::uint64_t want = group_window != 0U ? group_window : burst_follow && wide
+        const std::uint64_t wanted = group_window != 0U ? group_window : burst_follow && wide
             ? std::uint64_t{full_slice} * passes : std::min<std::uint64_t>(units[0] * passes, gap_room);
+        const auto want = token_limited ? std::min<std::uint64_t>(wanted, prompt_room) : wanted;
         const bool head_first = wide || group_window != 0U;
         // A whole-prompt group cannot capture a state at an intermediate boundary. Let the ordinary slice stop there
         // so requests already waiting for the checkpoint can restore it in the next admission round.
         if (capacity.members >= 2U && (config_.group_sampled_prompts || !h.sampler) && !h.needs_prefix_checkpoint() && h.prompt_start == 0 && h.prompt_read == 0 &&
-            h.prompt_left() <= head_rows) {
+            h.prompt_left() <= head_rows && (!token_limited || h.prompt_left() <= want)) {
             auto& others = round.others;
             others.clear();
             for (std::size_t i = 0; i < lanes_.size(); ++i) {
@@ -1493,10 +1504,19 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         prompt_rows = config_.prompt_slice_decoding == 0U
             ? prompt_slice_rows(want, units[0], l.prompt_left(), backend_.prompt_tail_rows())
             : piece_rows(l, want, full_slice, bounded_regime, gap_bounded, over);
-        // a waiting request restores this lane's shared boundary (CohortConfig::burst_prefix_rows): the piece ends there
-        if (config_.prompt_slice_decoding == 0U && l.share_at != 0U && !l.share_done && l.prompt_read < l.share_at &&
-            l.prompt_read + prompt_rows > l.share_at)
+        // A shared-prefix boundary already chose this call's exact size. A
+        // budget cut may only subdivide a call whose original geometry is known.
+        const bool prefix_cut = config_.prompt_slice_decoding == 0U && l.share_at != 0U && !l.share_done &&
+            l.prompt_read < l.share_at && l.prompt_read + prompt_rows > l.share_at;
+        if (prefix_cut) {
             prompt_rows = l.share_at - l.prompt_read;
+        } else if (token_limited && backend_.prompt_piece_rule().cuttable() &&
+                   (prompt_rows > prompt_room || (config_.prompt_slice_decoding == 0U && l.prompt_read < l.region_end))) {
+            prompt_rows = piece_rows(l, std::min<std::uint64_t>(want, prompt_room), full_slice, bounded_regime, true, over);
+        }
+        if (token_limited && prompt_rows > step_token_cap && config_.trace_steps)
+            std::fprintf(stderr, "cohort token budget: standalone prefill rows=%llu cap=%u\n",
+                         static_cast<unsigned long long>(prompt_rows), step_token_cap);
         account_gap(prompt_rows, over);  // a piece the target cannot hold (the floor, a piece above the grant)
         // a call of ONE backend pass (a chunk or a piece of one) prices the next piece; a region of two chunks (alone,
         // 8192 + 16) carries two fixed costs and is not a sample
@@ -1550,6 +1570,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             hold = c && ride[i] == 0 && c->prompt_read == 0 && c->prompt_left() > 0;
         }
         if (hold) plan.decode_lanes.clear();
+    }
+
+    const auto decode_tokens = !token_limited ? step_token_cap :
+        step_token_cap - static_cast<std::uint32_t>(std::min<std::uint64_t>(step_token_cap, prompt_rows));
+    if (decode_tokens < plan.decode_lanes.size()) {
+        round.decode_due_after_prefill = true;
+        plan.decode_lanes.clear();
     }
 
     // 2. Lone-lane speculation (CohortConfig::lane_speculation): while at most max_live requests are live, a greedy
@@ -1612,7 +1639,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             return !lane.sampler && !lane.request.selection;
         });
     auto joint_rows = batch_policy
-        ? std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), step_token_cap}) : 0U;
+        ? std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_tokens}) : 0U;
     if (batch_policy && lane_speculation.single_verify_pass)
         joint_rows = std::min(joint_rows, backend_.max_batch_verify_rows());
     const bool batch_available = (!any_ride || (config_.unified_token_budget && mixed_windows)) && !plan.decode_lanes.empty() &&
@@ -1672,7 +1699,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     auto spec_rows = speculate ? 1U + spec::draft_depth_for_lanes(
         lane_speculation.max_draft_by_live, live_lanes, lane_speculation.max_rows - 1U) : 0U;
     if (speculate && !batch_policy && !plan.decode_lanes.empty())
-        spec_rows = std::min(spec_rows, step_token_cap / static_cast<std::uint32_t>(plan.decode_lanes.size()));
+        spec_rows = std::min(spec_rows, decode_tokens / static_cast<std::uint32_t>(plan.decode_lanes.size()));
     const bool resident_scope = speculate && !batch_policy && live_lanes == 1U && !any_ride;
     for (const auto id : plan.decode_lanes) {
         Lane& l = *lanes_[id];
@@ -1781,7 +1808,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // Legacy riding fills the forward after the lane plan. Chunked service already got its grants from StepPlanner.
     if (any_ride && !co_forward) {
         const std::uint32_t forward_rows = backend_.rows_per_forward();
-        const auto cap = std::min(forward_rows, step_token_cap - spec_physical);
+        const auto cap = std::min(forward_rows, decode_tokens - spec_physical);
         std::uint64_t room = std::min<std::uint64_t>(fwd.rows, cap > run.size() ? cap - run.size() : 0U);
         auto& candidates = round.others;
         candidates.clear();
@@ -1892,7 +1919,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return;
     }
     const std::size_t n = run.size();
-    const auto decode_cap = step_token_cap - spec_physical;
+    const auto decode_cap = decode_tokens - spec_physical;
     const auto native_verify_rows = adaptive_geometry
         ? std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_cap}) : 0U;
     const bool adaptive = adaptive_geometry && riders.empty() &&

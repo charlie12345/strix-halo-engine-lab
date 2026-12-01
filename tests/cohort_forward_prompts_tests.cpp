@@ -61,6 +61,7 @@ public:
     bool supports_kv_recompute() const override { return true; }
 
     ForwardPromptRows forward_prompt_rows() const override { return limits_; }
+    PromptPieceRule prompt_piece_rule() const override { return pieces; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         append(lane, tokens, first);
@@ -139,6 +140,7 @@ public:
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
     bool reject_forward = false, offer_drafts = false;
+    PromptPieceRule pieces{};
     std::size_t last_mixed_verify_rows = 0, last_mixed_decode_lanes = 0;
     std::size_t max_members = 0, max_mixed_rows = 0;
     std::uint64_t forwards = 0, mixed_forwards = 0, mixed_with_groups = 0, prompt_passes = 0, prompt_pass_rows = 0,
@@ -328,6 +330,53 @@ void unified_token_budget() {
                     check(result.error.empty() && result.ids == solo(*q), "unified windows preserve the solo IDs");
             }
         }
+    }
+}
+
+void separate_prefill_budget(bool unified, bool cuttable, unsigned prompt_size) {
+    constexpr std::uint32_t budget = 6U;
+    MixBackend be(3U, 12U, {}, true);
+    be.offer_drafts = true;
+    if (cuttable) be.pieces = {2U, 1U};
+    CohortConfig cfg;
+    cfg.forward_prompts = false;
+    cfg.unified_token_budget = unified;
+    cfg.max_num_batched_tokens = budget;
+    cfg.prompt_slice = 64U;
+    cfg.prompt_share = 0.0;
+    cfg.max_draft = 5U;
+    cfg.verify_first_device_draft = true;
+    cfg.context_draft = false;
+    cfg.prior = {10.0, 0.1, 0.1, 0.0};
+    const auto anchor = request(1U, 2U, 50U, 1U);
+    const auto prompt = request(2U, prompt_size, 8U, 5U);
+    CohortDecoder dec(be, cfg);
+    dec.submit(anchor);
+    dec.step();
+    dec.submit(prompt);
+    const auto prompt_before = dec.prefill_rows();
+    dec.step();
+    const auto prefill = dec.prefill_rows() - prompt_before;
+    const auto verify = dec.physical_rows();
+    if (!unified) {
+        check(prefill + verify > budget, "OFF preserves independent prefill and verify budgets");
+    } else if (cuttable) {
+        check(prefill == 4U && verify != 0U && prefill + verify <= budget,
+              "separate prefill cuts only at a certified position and shares the token budget");
+    } else if (prompt_size == budget) {
+        check(prefill == budget && verify == 0U, "a full indivisible prefill takes the step by itself");
+        dec.submit(request(3U, budget, 3U, 4U));
+        dec.step();
+        check(dec.prefill_rows() == prompt_before + prefill && dec.physical_rows() != 0U,
+              "the decoder runs before another separate prefill");
+    } else {
+        check(prefill == prompt_size && verify != 0U && prefill + verify <= budget,
+              "a separate prefill is charged before buying draft rows");
+    }
+    dec.run();
+    for (const auto& result : dec.take_finished()) {
+        const auto* expected = result.id == anchor.id ? &anchor : result.id == prompt.id ? &prompt : nullptr;
+        if (expected) check(result.error.empty() && result.ids == solo(*expected), "separate prefill preserves IDs");
     }
 }
 
@@ -716,6 +765,10 @@ int main() {
     chunked_sampled_identity();
     for (bool whole : {false, true}) pressure_recomputes_committed_rows(whole);
     unified_token_budget();
+    separate_prefill_budget(false, false, 4U);
+    separate_prefill_budget(true, false, 4U);
+    separate_prefill_budget(true, false, 6U);
+    separate_prefill_budget(true, true, 12U);
     partial_mixed_admission();
     mixed_terminal_score_budget();
     wide_unified_token_budget(64U, 512U, false);

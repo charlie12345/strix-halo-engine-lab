@@ -117,7 +117,7 @@ protected:
 class ResidentLaneFixture : public FakeBackend {
 public:
     ResidentLaneFixture() : FakeBackend(1U, 8U, 23U) {}
-    [[nodiscard]] bool resident_draft_available() const override { return true; }
+    [[nodiscard]] bool resident_draft_available(bool sampled) const override { return sampled; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
     [[nodiscard]] bool samples_on_device() const override { return true; }
 
@@ -179,6 +179,15 @@ void test_sampled_resident_lane() {
     check(backend.native_passes > 0U && backend.forwards > 0U && results.size() == 1U &&
           results.front().drafted > 0U && results.front().lane_speculation.find("resident") != std::string::npos,
           "resident sampled lane reports actual drafts");
+    ResidentLaneFixture off;
+    cfg.sampled_drafts = false;
+    CohortDecoder plain(off, cfg);
+    plain.submit(request);
+    plain.run();
+    const auto control = plain.take_finished();
+    check(control.size() == 1U && control.front().error.empty() && control.front().ids == solo(request, 23U) &&
+          control.front().drafted == 0U && off.native_passes == 0U,
+          "the sampled draft off switch also covers the resident owner");
     backend.fail = true;
     ++request.id;
     decoder.submit(request);

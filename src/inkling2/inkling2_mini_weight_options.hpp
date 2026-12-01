@@ -571,6 +571,10 @@ inline bool mini_speculation(const profile::Resolution& tier) {
     throw std::invalid_argument("STRIX_INK_SPECULATION must be off or auto");
 }
 
+inline bool mini_resident_sampling_tier(profile::Name tier) noexcept {
+    return tier == profile::Name::fast || tier == profile::Name::turbo;
+}
+
 // The verify rows level a speculating run selects: its verify windows take the rows body (level >= 1, an exact lever);
 // a run that does not speculate keeps the row's own level.
 inline unsigned mini_speculation_verify_rows(unsigned verify_rows, bool speculating) noexcept {

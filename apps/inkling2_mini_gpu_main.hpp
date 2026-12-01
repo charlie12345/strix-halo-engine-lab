@@ -212,14 +212,12 @@ public:
     }
 
     [[nodiscard]] bool admits_resident_speculation(const TokenSampler* sampler) const override {
-        if (!exec::resident_draft_verify_requested() || (!dflash_ && !drafter_)) return false;
-        const bool sampling_allowed = spec::resident_block_sampler_supported(
-            sampler, tier_ == profile::Name::fast || tier_ == profile::Name::turbo);
-        const bool admitted = sampling_allowed && (can_resident_dflash() || (drafter_ && !drafter_->failed())) &&
+        if ((!dflash_ && !drafter_) || !spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_)))
+            return false;
+        const bool admitted = (can_resident_dflash() || (drafter_ && !drafter_->failed())) &&
                               decoder_.admits_resident_draft_verify();
         if (!admitted)
-            std::cerr << "strix-resident-draft/v1 effective=off reason="
-                      << (sampling_allowed ? "target-window-unavailable" : "sampling-policy") << '\n';
+            std::cerr << "strix-resident-draft/v1 effective=off reason=target-window-unavailable\n";
         return admitted;
     }
 
@@ -680,11 +678,12 @@ int main(int argc, char** argv) {
         auto early = resolve_weights(options.gate_manifest ? gate_extent : strix::weight::WeightLoadExtent{});
         std::optional<ResolvedWeights> loaded;
         auto& weights = early.plan;
-        const bool resident_candidate = strix::exec::resident_draft_verify_requested() &&
-            !options.gate_manifest && options.generation.speculation == serve::CliSpeculation::automatic;
-        const bool resident_sampling = resident_candidate &&
-            (options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
-            device_draft_sampling_enabled(options.generation.sampling);
+        const bool auto_speculation = !options.gate_manifest &&
+            options.generation.speculation == serve::CliSpeculation::automatic;
+        const bool resident_sampling = auto_speculation && strix::spec::resident_block_sampling_requested(
+            options.generation.sampling, options.generation.sampler_options, mini_resident_sampling_tier(options.tier.profile));
+        const bool resident_candidate = resident_sampling ||
+            (auto_speculation && strix::exec::resident_draft_verify_requested());
         const auto step_graphs = options.step_graphs.value_or(
             resident_candidate || MiniResidentBackend::resolve_step_graphs());
         const bool route_prune = mini_route_prune(options.tier);

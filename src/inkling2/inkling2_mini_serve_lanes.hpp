@@ -71,15 +71,14 @@ public:
                (mixed_dspark_ && dspark_ ? mini_dspark_context_bytes(tap_rows) : 0U);
     }
 
-    [[nodiscard]] bool resident_draft_available() const override {
-        return exec::resident_draft_verify_requested();
+    [[nodiscard]] bool resident_draft_available(bool sampled) const override {
+        return (!sampled || mini_resident_sampling_tier(tier_)) && exec::resident_draft_verify_requested(sampled);
     }
 
     [[nodiscard]] exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops, TokenSampler* sampler) override {
-        if (!resident_draft_available() || !restart(lane, position) || !decoder_.admits_resident_draft_verify() ||
-            !spec::resident_block_sampler_supported(sampler,
-                tier_ == profile::Name::fast || tier_ == profile::Name::turbo)) return {};
+        if (!spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_)) ||
+            !decoder_.admits_resident_draft_verify() || !restart(lane, position)) return {};
         const auto first = static_cast<std::uint32_t>(position);
         if (dflash_ && !dflash_->failed())
             return resident_owner_.step(decoder_, *dflash_, anchor, first, room, stops, sampler);

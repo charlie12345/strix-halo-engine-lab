@@ -112,7 +112,7 @@ public:
     virtual void tune(spec::BlockConfig& /*config*/) const {}
     virtual void seed(spec::BlockDrafter& /*drafter*/) const {}
     [[nodiscard]] virtual bool ready(std::uint32_t lane) const = 0;
-    [[nodiscard]] virtual bool resident_draft_available() const { return false; }
+    [[nodiscard]] virtual bool resident_draft_available(bool /*sampled*/) const { return false; }
     [[nodiscard]] virtual exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t, std::uint32_t,
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // A served drafter may also supply the ordinary verify planner's round proposals.
@@ -573,8 +573,8 @@ public:
         return lanes_binding_ ? lanes_binding_->ready(lane) : CohortBackend::lane_speculation_ready(lane);
     }
 
-    [[nodiscard]] bool resident_draft_available() const override {
-        return lanes_binding_ && lanes_binding_->resident_draft_available();
+    [[nodiscard]] bool resident_draft_available(bool sampled) const override {
+        return lanes_binding_ && lanes_binding_->resident_draft_available(sampled);
     }
     [[nodiscard]] exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops, TokenSampler* sampler) override {

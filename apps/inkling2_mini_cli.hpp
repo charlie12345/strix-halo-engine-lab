@@ -5,7 +5,7 @@
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/exec/route_capabilities.hpp"
-#include "strix/exec/draft_graph.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
 #include "strix/session/gate_order_null.hpp"
 #include "strix/session/head_gate_cli.hpp"
@@ -154,8 +154,8 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (!generation.speculation_requested && !gate && !generation.tokenize_file && family.supports_speculation &&
         mini_speculation(options.tier))
         options.generation.speculation = serve::CliSpeculation::automatic;
-    const bool resident_sampling = native && exec::resident_draft_verify_requested() &&
-        (options.tier.profile == profile::Name::fast || options.tier.profile == profile::Name::turbo);
+    const bool resident_sampling = native && spec::resident_block_sampling_requested(generation.sampling,
+        generation.sampler_options, mini_resident_sampling_tier(options.tier.profile));
     if (options.dspark) {
         if (gate || generation.tokenize_file || generation.speculation != serve::CliSpeculation::automatic ||
             (token_sampling_enabled(generation.sampling) && !resident_sampling))

@@ -7,8 +7,19 @@
 
 namespace strix::exec {
 
-[[nodiscard]] inline bool resident_draft_verify_requested() {
-    return envcfg::flag("STRIX_RESIDENT_DRAFT_VERIFY", false, EnvFlagMatch::exact);
+// The sampled path needs this pass to keep proposal distributions and target
+// decisions on the device. Greedy already has its own qualified verifier.
+[[nodiscard]] inline bool resident_draft_verify_requested(bool sampled_default = false) {
+    enum class Mode { off, all, sampled };
+    static const auto mode = [] {
+        constexpr auto name = "STRIX_RESIDENT_DRAFT_VERIFY";
+        const char* value = envcfg::lookup_unrecorded(name);
+        const auto selected = !value || !*value ? Mode::sampled
+            : envcfg::parse_flag(value, false, EnvFlagMatch::exact) ? Mode::all : Mode::off;
+        envcfg::record(name, value, selected == Mode::sampled ? "sampled" : selected == Mode::all ? "1" : "0");
+        return selected;
+    }();
+    return mode == Mode::all || (mode == Mode::sampled && sampled_default);
 }
 
 [[nodiscard]] inline bool resident_draft_graph_requested() {

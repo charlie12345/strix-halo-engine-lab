@@ -324,10 +324,9 @@ public:
                       std::ranges::any_of(job.prompt, [](auto id) { return id >= kVocabulary; }))
                       throw std::invalid_argument("invalid Inkling prompt");
               };
-              if (device_.backend->resident_draft_available())
-                  hooks.prepare = [sampler = selection.sampler_options](const serve::GenerationJob&, serve::CohortRequest& request) {
-                      request.sampler_options = sampler;
-                  };
+              hooks.prepare = [sampler = selection.sampler_options](const serve::GenerationJob&, serve::CohortRequest& request) {
+                  request.sampler_options = sampler;
+              };
               return hooks;
           }()),
           api_(api_config(selection, opt, std::move(chat)), tokenizer_, queue_, device_.backend->max_positions(),

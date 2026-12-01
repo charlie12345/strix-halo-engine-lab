@@ -152,7 +152,7 @@ public:
                         unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U, bool paged_kv = false,
                         MiniTensorWeights tensor_formats = {},
                         weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
-                        const std::filesystem::path& affine_dir = {})
+                        const std::filesystem::path& affine_dir = {}, bool resident_draft_window = false)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -166,6 +166,7 @@ public:
                               decode_rows_, mixed_verify_rows_})),
           layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows, paged_kv),
                   kv_host_tail_rows, paged_kv ? kHeadWidth : 0U),
+          resident_draft_window_(resident_draft_window && !eager_kv() && cold_layers == 0U),
           weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers, tensor_formats,
                                    narrow_policy, affine_dir)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
@@ -1332,7 +1333,7 @@ public:
 #if defined(__HIPCC__)
         if (!verify_rows_) return false;
 #endif
-        return backend_.step_graphs() && backend_.admits_resident_window() && !eager_kv() && tape_rows_ >= 2U &&
+        return (resident_draft_window_ || backend_.step_graphs()) && backend_.admits_resident_window() && tape_rows_ >= 2U &&
                !slot_directory_.span().empty() && slot0_taps_complete();
     }
 
@@ -2708,6 +2709,7 @@ private:
 
     unsigned prefill_rows_, tail_rows_, decode_rows_, mixed_verify_rows_, slot_capacity_, verify_limit_, max_rows_;
     MiniSessionStatePlan layout_;
+    const bool resident_draft_window_;
     MiniResidentWeightPlan weight_plan_;
     mini_gpu::StreamOwner stream_;
     mini_gpu::Buffer<std::uint8_t> weight_storage_;
@@ -3037,7 +3039,7 @@ private:
     // incumbent cohort body; STRIX_INKLING_HIP_LANES=0 keeps one launch per lane for those stages.
     const bool hip_eager_lanes_{!layout_.paged() && strix::envcfg::flag("STRIX_INKLING_HIP_LANES", true)};
     const bool hip_cohort_graphs_{strix::envcfg::flag("STRIX_COHORT_GRAPHS", true)};
-    mini_gpu::Buffer<state::SlotEntry> slot_directory_{(hip_eager_lanes_ || backend_.step_graphs()) ?
+    mini_gpu::Buffer<state::SlotEntry> slot_directory_{(hip_eager_lanes_ || backend_.step_graphs() || resident_draft_window_) ?
         std::size_t{kMiniLaneStates} * slot_capacity_ : 0U};
 #else
     mini_gpu::Buffer<state::SlotEntry> slot_directory_{std::size_t{kMiniLaneStates} * slot_capacity_};

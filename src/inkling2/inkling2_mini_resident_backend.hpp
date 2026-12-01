@@ -822,7 +822,8 @@ public:
     template <class Work>
     bool try_window_graph(MiniResidentChunk chunk, Work& work, bool taped) {
         window_replayed_ = false;
-        if (!window_program_ || !step_graphs_ || window_program_->block.h.rows != chunk.rows) return false;
+        if (!window_program_ || (!step_graphs_ && !window_program_->resident_submit) ||
+            window_program_->block.h.rows != chunk.rows) return false;
 #if defined(__HIPCC__)
         if (chunk.rows > 1U && (!taped || !verify_lanes_ || chunk.rows > attn_core::dense::kMaxPreparedBf16Lanes))
             return false;

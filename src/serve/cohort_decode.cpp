@@ -157,6 +157,23 @@ std::uint32_t sample_window_row(CohortBackend& backend, std::uint32_t lane, std:
     if (backend.samples_on_device()) return backend.sample_row(lane, row, sampler, position);
     return sampler.decide(backend.read_row_logits(lane, row), position, nullptr).token;
 }
+
+bool can_sample_round_drafts(const CohortBackend& backend, SampledAcceptance acceptance) {
+    return backend.device_drafts() && backend.reads_window_rows() &&
+        (acceptance == SampledAcceptance::coupled || !backend.samples_on_device());
+}
+
+TokenDecision reject_or_sample_round_draft(CohortBackend& backend, std::uint32_t lane, std::uint32_t row,
+    TokenSampler& sampler, std::uint64_t position, const std::uint32_t* draft) {
+    const auto logits = backend.read_row_logits(lane, row);
+    if (!draft) return sampler.decide(logits, position, nullptr);
+    // The round API offers a chosen ID, independent of the target draws.
+    // The confidence accompanying the ID is only for scheduling.
+    constexpr double mass = 1.0;
+    const TokenDraft proposal{position, *draft,
+        make_token_distribution_from_probabilities(std::span(draft, 1U), std::span(&mass, 1U)), {}};
+    return sampler.decide(logits, position, &proposal);
+}
 // The lane's counters of one request (CohortResult::lane_speculation): integers and booleans only.
 struct LaneSpecCounts {
     std::uint64_t steps = 0, suspends = 0, resumes = 0;
@@ -475,7 +492,8 @@ double CohortDecoder::now_ms() {
 
 std::optional<std::uint64_t> CohortDecoder::reserved_bytes(const CohortRequest& r) const {
     const bool may_draft = !token_sampling_enabled(r.sampling) ||
-        (config_.sampled_drafts && backend_.reads_window_rows() && backend_.device_drafts());
+        (config_.sampled_drafts && (can_sample_round_drafts(backend_, r.sampler_options.acceptance) ||
+                                   (config_.lane_speculation.enabled && backend_.resident_draft_available(true))));
     const std::uint64_t positions = r.prompt.size() + token_limit(r) + 1U + (may_draft ? config_.max_draft : 0U);
     if (config_.position_page_bytes != 0U)
         return cohort_lane_bytes(positions, config_.position_page_rows, config_.position_page_bytes, config_.lane_bytes);
@@ -652,9 +670,7 @@ void CohortDecoder::admit() {
             // options carry it: the default identity, or the one the engine's own job sampler would have drawn).
             lane->sampler = std::make_shared<TokenSampler>(lane->request.sampling, lane->request.sampler_options);
             lane->result.sampling = "sampling-v1";
-            // coupled acceptance keeps the ids of the run without drafts; rejection acceptance keeps one row
-            if (config_.sampled_drafts && lane->sampler->coupled() && backend_.reads_window_rows() &&
-                backend_.device_drafts()) {
+            if (config_.sampled_drafts && can_sample_round_drafts(backend_, lane->sampler->options().acceptance)) {
                 lane->sampled_drafts = true;
                 lane->tried.assign(config_.max_draft, 0.0);
                 lane->kept.assign(config_.max_draft, 0.0);
@@ -1401,7 +1417,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const auto spec_rows = speculate ? 1U + spec::draft_depth_for_lanes(
         lane_speculation.max_draft_by_live, live_lanes, lane_speculation.max_rows - 1U) : 0U;
-    const bool resident_draft = speculate && live_lanes == 1U && !any_ride && backend_.resident_draft_available();
+    const bool resident_scope = speculate && !batch_policy && live_lanes == 1U && !any_ride;
     for (const auto id : plan.decode_lanes) {
         Lane& l = *lanes_[id];
         l.decoded = true;  // a decode pass (round or speculator step) runs for it in this step
@@ -1410,7 +1426,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             decode_ids.push_back(id);
             continue;
         }
-        if (speculate && !batch_policy && !l.request.selection && (greedy || resident_draft)) {
+        const bool try_resident = resident_scope && (!l.sampler || config_.sampled_drafts) &&
+            backend_.resident_draft_available(l.sampler != nullptr);
+        if (speculate && !batch_policy && !l.request.selection && (greedy || try_resident)) {
             const double s0 = now_ms();
             const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
             const std::uint64_t room_pos = backend_.max_positions() - l.position;
@@ -1418,7 +1436,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             const auto room = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>({left, room_pos, lane_spec_rows_, window, spec_rows}));
             exec::ResidentDraftVerifyOutput native{};
-            if (resident_draft && room > 1U) {
+            if (try_resident && room > 1U) {
                 try {
                     native = backend_.resident_draft_step(id, l.pending, l.position, room, l.request.stop, l.sampler.get());
                 } catch (const std::runtime_error& ex) {
@@ -2007,6 +2025,17 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     if (rows == 1U) {
                         top[base] = sampled[k] != 0U ? samples[sampled[k] - 1U].token
                                                      : sample_lane(backend_, groups[k].lane, *sampler, l.position + 1U);
+                    } else if (!sampler->coupled()) {
+                        for (std::uint32_t r = 1; r < rows; ++r) sampler->count_draft();
+                        for (a = 0U; a < rows;) {
+                            const auto* draft = a + 1U < rows ? &tokens[base + a + 1U] : nullptr;
+                            const auto decision = reject_or_sample_round_draft(backend_, groups[k].lane, a, *sampler,
+                                l.position + 1U + a, draft);
+                            top[base + a] = decision.token;
+                            ++a;
+                            if (!decision.accepted || std::ranges::find(l.request.stop, decision.token) != l.request.stop.end())
+                                break;
+                        }
                     } else {
                         // Sampled drafts (coupled): row r is decided as without a draft at its position, so a draft row is
                         // kept while it equals the id before it; rows after a rejection or a stop id are not decided.

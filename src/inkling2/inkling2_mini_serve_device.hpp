@@ -142,7 +142,11 @@ inline MiniServeCohort make_mini_device_cohort(
             if (calibrated && weight_selection.per_request && !route)
                 throw std::runtime_error("request weight residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
-            const bool resident_draft = wants_windows && draft_taps && exec::resident_draft_verify_requested();
+            const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U &&
+                !opt.kv_paged && !opt.kv.changes_output() && opt.kv_host_tail_rows == 0U &&
+                exec::resident_draft_verify_requested(mini_resident_sampling_tier(opt.tier));
+            const bool step_graphs = MiniResidentBackend::resolve_step_graphs() ||
+                (resident_draft && exec::resident_draft_verify_requested());
 
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its
@@ -161,13 +165,13 @@ inline MiniServeCohort make_mini_device_cohort(
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
-                packed_decode, resident_draft || MiniResidentBackend::resolve_step_graphs(),
+                packed_decode, step_graphs,
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats, opt.expert_nvfp4_policy,
-                opt.expert_affine4_dir);
+                opt.expert_affine4_dir, resident_draft);
             decoder->set_integer_projection(integer, opt.tier);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {

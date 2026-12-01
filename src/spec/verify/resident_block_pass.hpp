@@ -4,7 +4,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
-#include "strix/token_sampling_device.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 
 #if defined(__HIPCC__)
 #include "strix/hip_token_sampling_device.hpp"
@@ -302,12 +302,6 @@ private:
     std::uint64_t eager_passes_ = 0U;
 };
 
-[[nodiscard]] inline bool resident_block_sampler_supported(const TokenSampler* sampler, bool sampled_tier) {
-    return !sampler || (sampled_tier && !sampler->keyed() && !sampler->options().trace_rng &&
-        device_draft_sampling_enabled(sampler->policy()) &&
-        sampler->options().force_reject_row == TokenSamplerOptions::forced_rejection_off);
-}
-
 // A slot owner binds the target's state and one drafter. Geometry and
 // request leases select the pass before any GPU work is submitted.
 class ResidentBlockOwner {
@@ -368,8 +362,13 @@ public:
 private:
     static void count_decisions(TokenSampler& sampler, const exec::ResidentDraftVerifyOutput& reply) {
         for (unsigned row = 0U; row < reply.proposed; ++row) sampler.count_draft();
-        for (unsigned row = 0U; row < reply.keep; ++row)
-            sampler.count({.token = reply.ids[row], .drafted = row < reply.proposed, .accepted = row < reply.accepted});
+        const auto first = std::uint64_t{reply.frontier} - reply.keep + 1U;
+        const bool trace = sampler.rng_digest().has_value();
+        for (unsigned row = 0U; row < reply.keep; ++row) {
+            const bool drafted = row < reply.proposed;
+            if (trace) (void)sampler.uniforms(first + row, drafted);
+            sampler.count({.token = reply.ids[row], .drafted = drafted, .accepted = row < reply.accepted});
+        }
     }
 
     std::array<std::optional<ResidentBlockPass>, 2> passes_;

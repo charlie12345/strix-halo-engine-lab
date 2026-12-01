@@ -14,8 +14,8 @@
 //   rank 1 receives the same round calls in the same order.
 // - Sampled drafts (CohortConfig::sampled_drafts, coupled acceptance): a sampled lane that verifies device drafts emits
 //   the ids and receipt of its run without drafts (host and device sampling, both prefill sites, C1 == C4), decides
-//   no row after a rejected draft, and drafts nothing under rejection acceptance; replicated with collective_reads,
-//   rank 1 gets the same window-row calls in the same order.
+//   no row after a rejected draft. Rejection verifies point-mass proposals when logits are host-readable.
+//   Replicated with collective_reads, rank 1 gets the same window-row calls in the same order.
 #include "strix/serve/replicated_cohort.hpp"
 
 #include <algorithm>
@@ -409,11 +409,20 @@ void sampled_drafts(bool device, bool emits_first) {
         alone.push_back(run(one, {r}).front());
     }
     same_results(alone, drafted, n + " C1 == C4");
-    // rejection acceptance keeps one row per step
+    // At top-k 1 both policies select the unique target token. The host can
+    // verify point-mass proposals. The device fixture only binds coupled rows.
     Backend rej(device, emits_first);
     rej.drafts_ = true;
     const auto rejected = run(rej, drafted_requests(false));
-    check(sum_of(rejected, &CohortResult::drafted) == 0U, n + ": rejection acceptance drafts nothing");
+    check(rejected.size() == plain.size(), n + ": all rejection requests finished");
+    for (std::size_t i = 0; i < std::min(rejected.size(), plain.size()); ++i) {
+        check(rejected[i].error.empty(), n + ": served rejection request");
+        if (i % 2U == 0U)
+            check(rejected[i].ids == plain[i].ids, n + ": rejection keeps the target's top-k 1 IDs");
+    }
+    check((sum_of(rejected, &CohortResult::drafted) > 0U &&
+           sum_of(rejected, &CohortResult::accepted) > 0U) == !device,
+          n + ": rejection verifies round drafts on scored host windows");
 }
 
 // In-pass sampling (CohortBackend::bind_sampler): a backend that samples every sampled lane's window inside its own

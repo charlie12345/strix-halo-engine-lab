@@ -1,6 +1,7 @@
 #include "strix/speculation_rng.hpp"
 #include "strix/speculation.hpp"
 #include "strix/speculation_sampling.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/token_sampling_device.hpp"
 
@@ -9,10 +10,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -79,6 +82,77 @@ void check_resident_sparse_distribution() {
     expect(!valid_resident_token_draft({position, 0U, {ids.data(), incomplete.data(), 3U}}, position, 4U) &&
            !valid_resident_token_draft({position, 2U, {ids.data(), probabilities.data(), 3U}}, position, 4U),
            "resident sparse q rejects incomplete mass and an impossible draw");
+}
+
+void check_filtered_compact_distribution() {
+    using namespace strix;
+    constexpr std::array<float, 8> target{0.9F, 1.6F, 0.2F, 0.0F, -0.2F, -1.0F, 1.0F, -2.0F};
+    constexpr std::array<float, 5> logits{1.2F, 0.5F, -0.5F, 0.1F, 1.8F};
+    constexpr std::array<std::uint32_t, 5> candidates{6U, 1U, 3U, 7U, 2U};
+    constexpr std::uint64_t position = 8231U;
+    constexpr std::uint64_t trials = 60000U;
+    for (const float temperature : {0.6F, 1.0F}) {
+        for (const std::uint32_t top_k : {0U, 4U}) {
+            const TokenSamplingPolicy policy{.temperature = temperature, .top_k = top_k, .top_p = 0.95F,
+                .min_p = top_k == 0U ? 0.0F : 0.05F, .seed = 37U};
+            const auto distribution = make_token_distribution(target, {}, policy);
+            std::array<std::uint64_t, target.size()> plain_counts{}, spec_counts{};
+            std::uint64_t accepted = 0U;
+            for (std::uint64_t request = 1U; request <= trials; ++request) {
+                TokenSampler sampler(policy, {.request_identity = request});
+                const auto key = speculation_rng_detail::identity_key(sampler.rng_identity());
+                const auto uniform = sampler.draft_uniform(position);
+                std::array<std::uint32_t, candidates.size()> tokens{};
+                std::array<double, candidates.size()> probabilities{};
+                ResidentTokenDraft compact;
+                const auto chosen = sample_compact_draft_row(logits.data(), candidates.data(),
+                    static_cast<unsigned>(candidates.size()), static_cast<unsigned>(target.size()),
+                    temperature, false, uniform, position, tokens.data(), probabilities.data(), compact);
+                if (chosen >= candidates.size()) {
+                    expect(false, "compact producer published a complete proposal");
+                    return;
+                }
+                const TokenDraft proposal{position, compact.token,
+                    make_token_distribution_from_probabilities(tokens, probabilities), {}};
+                const auto draws = resident_token_uniforms(key, position, true);
+                const auto decision = decide_token(distribution, &proposal, draws.plain, draws.accept, draws.residual);
+                const auto plain = sampler.decide(target, position, nullptr);
+                ++plain_counts[plain.token];
+                ++spec_counts[decision.token];
+                accepted += decision.accepted ? 1U : 0U;
+            }
+            double chi_squared = 0.0;
+            for (std::size_t id = 0; id < target.size(); ++id) {
+                const auto count = plain_counts[id] + spec_counts[id];
+                if (distribution.probability(static_cast<std::uint32_t>(id)) == 0.0)
+                    expect(count == 0U, "plain and speculative draws respect target filters");
+                if (count == 0U) continue;
+                const auto delta = static_cast<double>(plain_counts[id]) - static_cast<double>(spec_counts[id]);
+                chi_squared += delta * delta / static_cast<double>(count);
+            }
+            std::cout << "Compact proposal vs serial T=" << temperature << " top_k=" << top_k
+                      << " chi-square=" << chi_squared << " accepted=" << accepted << '/' << trials << '\n';
+            expect(chi_squared < 32.0 && accepted > 0U && accepted < trials,
+                   "compact proposal rejection and residual preserve the serial distribution");
+        }
+    }
+}
+
+void check_resident_default_policy() {
+    using namespace strix;
+    constexpr TokenSamplingPolicy policy{.temperature = 0.6F};
+    constexpr TokenSamplerOptions options;
+    const TokenSampler sampler(policy, options);
+    const char* mode = std::getenv("STRIX_RESIDENT_DRAFT_VERIFY");
+    const bool automatic = !mode || !*mode;
+    const bool forced = mode && std::string_view(mode) == "1";
+    expect(spec::resident_block_pass_requested(nullptr, true) == forced,
+           "greedy resident verification requires the explicit override");
+    expect(!spec::resident_block_pass_requested(&sampler, false),
+           "resident sampled verification requires an admitted target tier");
+    expect(spec::resident_block_pass_requested(&sampler, true) ==
+           ((automatic || forced) && device_draft_sampling_enabled(policy)),
+           "sampled resident verification applies by default when the device path is available");
 }
 
 struct Interval {
@@ -447,12 +521,11 @@ int main() {
             "identical target/draft distributions accept every draft sample");
     }
 
-    if (failures == 0) {
-        std::cout
-            << "speculation sampling distribution tests passed\n";
-    }
     check_chain_joint();
     check_resident_sparse_distribution();
+    check_filtered_compact_distribution();
+    check_resident_default_policy();
     print_coupling_table();
+    if (failures == 0) std::cout << "speculation sampling distribution tests passed\n";
     return failures == 0 ? 0 : 1;
 }

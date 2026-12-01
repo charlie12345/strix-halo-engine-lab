@@ -40,9 +40,9 @@
 // with its slowest lane, so plan_rows paces the lanes (RowLimits::drain): a lane that ends first anyway buys no drafts.
 //
 // Greedy requests verify shared context drafts (merged with the backend's device drafts when it has a drafter)
-// against the target's greedy choice; a per-lane selection transaction (JSON, thinking budget) may cut the window. Sampled requests use a single
-// row per lane per step, or, with coupled acceptance and a backend that decides every window row, the device drafts
-// (CohortConfig::sampled_drafts). Every request's ids equal its solo run under the backend's batch invariance contract.
+// against the target's greedy choice; a per-lane selection transaction (JSON, thinking budget) may cut the window.
+// Sampled requests can verify drafts when the backend exposes scored rows or a native verifier
+// (CohortConfig::sampled_drafts). Coupled acceptance preserves solo IDs under the backend's batch invariance contract.
 //
 // Lone-lane speculation (CohortConfig::lane_speculation, off by default): while at most max_live requests are live,
 // each greedy decoding lane runs the command line's speculator step instead of the round (spec::BlockSpeculator over a
@@ -271,7 +271,7 @@ public:
     // sample_final per entry in order.
     [[nodiscard]] virtual bool samples_in_round() const { return false; }
     virtual void sample_round(std::span<CohortSample> lanes);
-    // Sampled-lane drafts (CohortConfig::sampled_drafts, coupled acceptance only): true when any row of a sampled
+    // Sampled-lane drafts (CohortConfig::sampled_drafts): true when any row of a sampled
     // lane's pending window can be decided, not only its last: read_row_logits(lane, row) returns the final logits of
     // row `row` (0-based in the lane's group of the last verify; valid until the next backend call), and with
     // samples_on_device sample_row(lane, row, sampler, position) returns the id sample_final would return for that row
@@ -410,7 +410,7 @@ public:
     // A native slot can draft, verify and commit on its own ordered stream.
     // An empty result declines before submission. A nonempty reply is the
     // already-committed prefix for this request, including a stop draw.
-    [[nodiscard]] virtual bool resident_draft_available() const { return false; }
+    [[nodiscard]] virtual bool resident_draft_available(bool /*sampled*/) const { return false; }
     [[nodiscard]] virtual exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t, std::uint32_t,
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // (Appended last.) Lane state for the shared KV home (CohortConfig::lane_home, serve/cohort_lane_store.hpp): the
@@ -630,11 +630,10 @@ struct CohortConfig {
     // Explicit speculative arm of a split-round A/B. Verify the first device
     // proposal per eligible lane when the budget holds a depth-one round.
     bool verify_first_device_draft = false;
-    // Drafts on sampled lanes (default on; false = the off switch): a sampled request whose sampler uses COUPLED
-    // acceptance (TokenSamplerOptions::acceptance) takes the backend's device drafts when the backend has a drafter
-    // and can decide every row of its window (CohortBackend::reads_window_rows). Row r is decided as without a draft
-    // at its position and a draft row is kept while it equals the id before it, so the lane's ids equal its run
-    // without drafts; rows after a rejected draft or a stop id are not decided. Rejection acceptance keeps one row.
+    // Drafts on sampled lanes (default on; false = the off switch). A resident owner supplies its proposal
+    // distributions and commits the window. In the round, coupled acceptance uses the backend's per-row sampler.
+    // Rejection acceptance can verify round proposals on host-readable rows, treating each offered ID as a point
+    // mass. Round offers for that route must be independent of the target acceptance and residual draws.
     bool sampled_drafts = true;
     // Lone-lane speculation (off by default: every engine keeps the round). While live() <= max_live, a greedy decoding
     // lane (no sampler, no selection policy) runs one spec::BlockSpeculator step per scheduler step instead of the round:

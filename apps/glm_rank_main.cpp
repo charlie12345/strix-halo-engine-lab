@@ -1202,7 +1202,9 @@ int main(int argc, char** argv) {
                 }
                 const auto picked = strix::serve::decide_pair_window(sampling_lead, follower_width, sampling_vocab,
                     sample, first, proposals, rows, {}, read_row, sample_exchange, sample_exchange);
-                std::ranges::copy(picked.tokens, ids.begin());
+                const auto count = picked.tokens.size();
+                if (count > ids.size()) throw std::logic_error("sampled GLM window exceeds output capacity");
+                std::copy_n(picked.tokens.begin(), count, ids.begin());
                 return sp::DecodePolicy::Picked{picked.accepted};
             };
             const auto pick_plain = [&](std::uint64_t position) {

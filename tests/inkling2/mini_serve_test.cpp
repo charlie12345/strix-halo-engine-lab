@@ -848,9 +848,8 @@ void profile_parity() {
                 require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
                 const auto limit = mini::mini_serve_speculation_limit(*loaded, packed, offered);
                 const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, limit);
-                const auto admitted = std::min(offered, loaded->lane_max_live);
-                require(spec.enabled && spec.max_live == admitted && spec.select_by_live == (admitted > 1U),
-                        "the model's default bounds the admitted mixed regime");
+                require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
+                        "the model defaults to one speculative lane");
                 set_env(mixed_switch, "0");
                 require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == 1U,
                         "the mixed off switch restores one-lane speculation");
@@ -906,6 +905,28 @@ void profile_parity() {
         const auto explicit_geometry = mini::mini_serve_geometry(*loaded);
         require(explicit_geometry.slot_cap == 128U && explicit_geometry.chunk_slot_floor == 0U,
                 "explicit capacity preserves the original chunk admission rule");
+    }
+    {
+        constexpr auto rows_switch = "STRIX_CUDA_COHORT_ROWS";
+        constexpr auto legacy_switch = "STRIX_INKLING_CUDA_COHORT64";
+        mini::MiniServeOptions options;
+        options.tier = strix::profile::Name::standard;
+        options.slots = 128U;
+        set_env(rows_switch, nullptr);
+        set_env(legacy_switch, nullptr);
+        const auto incumbent = mini::mini_cuda_cohort_capacity(options, true);
+        require(incumbent.rows == 32U && incumbent.slots == 64U, "CUDA keeps the default packed capacity");
+        set_env(legacy_switch, "1");
+        const auto legacy = mini::mini_cuda_cohort_capacity(options, true);
+        require(legacy.rows == 64U && legacy.slots == 64U, "CUDA keeps the explicit EXACT 64-row route");
+        set_env(rows_switch, "32");
+        const auto short_pass = mini::mini_cuda_cohort_capacity(options, true);
+        set_env(rows_switch, "512");
+        const auto wide_pass = mini::mini_cuda_cohort_capacity(options, true);
+        require(short_pass.rows == 32U && wide_pass.rows == 128U && short_pass.slots == wide_pass.slots,
+                "the CUDA row override preserves the explicit reservation across A/B arms");
+        set_env(rows_switch, nullptr);
+        set_env(legacy_switch, nullptr);
     }
     {
         sample_capable = true;

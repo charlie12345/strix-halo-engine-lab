@@ -1,5 +1,5 @@
 #include "attn_core/causal_gqa_reference.hpp"
-#include "strix/attn/hip_decode_wmma.hpp"
+#include "attn_core/hip_decode_wmma_plan.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/attn/long_context_plan.hpp"
 
@@ -226,6 +226,28 @@ void test_hip_decode_wmma_policy() {
     constexpr auto turbo = HipDecodeWmma::resolve(Name::turbo, "gfx1151", true);
     static_assert(turbo.admits(Form::int8_token) && !turbo.admits(Form::int4_g16) && !turbo.admits(Form::nvfp4_g16_paged));
     static_assert(turbo.for_decode(true).enabled && !turbo.for_decode(false).enabled);
+    static_assert(!turbo.for_window(1U, 2047U).enabled && turbo.for_window(1U, 2048U).enabled);
+    static_assert(turbo.for_window(2U, 128U).enabled);
+    static_assert(!HipDecodeWmma::resolve(Name::standard, "gfx1151", true).for_window(8U, 4096U).enabled);
+
+    using Tile = ac::HipDecodeWmmaTile<3U>;
+    static_assert(Tile::panel_rows == 5U && Tile::tile_rows == 10U);
+    static_assert(!Tile::uses_two_panels(5U) && Tile::uses_two_panels(6U));
+    // Adjacent independent decode rows, an unaligned 8-row verify window,
+    // a 12-row window spanning tiles, and an independent padding row.
+    constexpr auto continues = [](unsigned row) { return (row >= 3U && row < 10U) || (row >= 11U && row < 22U); };
+    constexpr std::array<unsigned, 23U> expected{1U, 1U, 8U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+        10U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 2U, 0U, 1U};
+    for (unsigned row = 0U; row < expected.size(); ++row)
+        require(Tile::count(row, static_cast<unsigned>(expected.size()), continues) == expected[row],
+                "query tile must cover each verify window exactly once with its own KV cache");
+    require(Tile::count(2U, 8U, continues) == 6U, "query tile must stop at the current launch boundary");
+    require(ac::hip_decode_wmma_chunk(8U, 23U, continues) == 2U, "eager chunk must keep the next verify window intact");
+    require(ac::hip_decode_wmma_chunk(8U, 13U, [&](unsigned i) { return continues(10U + i); }) == 8U,
+            "a window taller than the eager workspace must make progress");
+    const auto verify = ac::hip_decode_wmma_window(turbo, 10U, 257U, continues);
+    require(verify.enabled && verify.max_window_rows == 8U, "launch bound is the longest same-cache window");
+    require(!ac::hip_decode_wmma_window(turbo, 2U, 257U, continues).enabled, "short independent lanes use the incumbent");
     std::puts("HIP_DECODE_WMMA_POLICY PASS");
 }
 

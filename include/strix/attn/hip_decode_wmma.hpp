@@ -6,11 +6,13 @@
 namespace strix::attn {
 
 struct HipDecodeWmma {
-    static constexpr unsigned query_pack = 32U;
-    static constexpr auto identity = "attn.hip.decode-wmma-bq32@1";
+    static constexpr unsigned panel_queries = 16U;
+    static constexpr unsigned query_pack = 2U * panel_queries;
+    static constexpr auto identity = "attn.hip.decode-wmma-bq32@2";
 
     bool enabled = false;
     bool independent_rows = false;
+    unsigned max_window_rows = 0U;  // Zero when the launch only knows its total row count.
 
     [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial) {
         return {(tier == profile::Name::fast || tier == profile::Name::turbo) && arch == "gfx1151" && trial};
@@ -24,9 +26,15 @@ struct HipDecodeWmma {
         return {enabled && decoding, independent};
     }
 
-    [[nodiscard]] constexpr unsigned panels(unsigned rows, unsigned queries_per_row) const noexcept {
-        constexpr unsigned queries_per_panel = query_pack / 2U;
-        return independent_rows || rows <= queries_per_panel / queries_per_row ? 1U : 2U;
+    // A verified row can reuse the same keys even in a short context.
+    // For ordinary one-row decode, reserve the trial for long key spans.
+    // Independent queries share no window: each one packs as a single row.
+    [[nodiscard]] constexpr HipDecodeWmma for_window(unsigned rows, unsigned visible_keys) const {
+        constexpr unsigned min_decode_keys = 2048U;
+        auto result = *this;
+        result.enabled = enabled && (rows > 1U || visible_keys >= min_decode_keys);
+        result.max_window_rows = independent_rows ? 1U : rows;
+        return result;
     }
 };
 

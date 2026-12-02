@@ -207,7 +207,7 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
         a(rows_per_prefill * width), b(rows_per_prefill * width);
     kv_q_cases::Buffer<Runtime, std::uint16_t> legacy_k(slots * 128U), legacy_v(slots * 128U), zero(128U);
     const auto lane_workspace = dense::lane_workspace_floats(heads, 128U);
-    const auto workspace_size = (wrapped ? 8U : 16U) * lane_workspace;
+    const auto workspace_size = (wrapped && !wmma.enabled ? 8U : 16U) * lane_workspace;
     kv_q_cases::Buffer<Runtime, float> scratch(workspace_size);
     const std::span<float> workspace(scratch.get(), workspace_size);
     kv_q_cases::Buffer<Runtime, unsigned> failure(1U);
@@ -268,6 +268,11 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
         reference(image(first + row, 1U, row, b.get()));
     Runtime::synchronize();
     if (!same_output(decode_rows)) return false;
+    if (wmma.enabled && !wrapped) {
+        append(image(first, 8U, 0U, a.get()), batch_pages, wmma);
+        Runtime::synchronize();
+        if (!same_output(8U)) return false;
+    }
     if (wmma.enabled && !wrapped && form == strix::kv::Form::bf16) {
         constexpr unsigned rows = 8U;
         std::array<dense::PreparedBf16Lane, rows> linear{};
@@ -280,7 +285,7 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
     }
 
     if (!bench && slots == 512U && form != strix::kv::Form::e4m3_e8m0_g32) {
-        const unsigned graph_rows = wmma.enabled ? 8U : 3U;
+        const unsigned graph_rows = wmma.enabled ? 10U : 3U;
         const unsigned padding = graph_rows - 1U;
         kv_q_cases::Buffer<Runtime, unsigned> descriptor(3U * graph_rows);
         auto* const pos = descriptor.get();
@@ -294,11 +299,21 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
         entry.get()[1] = {reinterpret_cast<std::uintptr_t>(solo_table.get()), 0U, 0U, blocks, 0U};
         const dense::PreparedPagedStepLanes step{{pos, slot, writes, entry.get(), 1U, 2U, graph_rows},
             {0U, 0U}, batch_pages, slots, true};
-        const auto copy_slot = [&](unsigned index) {
-            for (const bool value : {false, true})
-                std::memcpy(solo_pages.row(index, value, stride), batch_pages.row(index, value, stride), stride);
-        };
-        for (unsigned index = 0U; index < slots; ++index) copy_slot(index);
+        kv_q_cases::Buffer<Runtime, std::uint8_t> reference_storage(4U * blocks * plane_bytes);
+        kv_q_cases::Buffer<Runtime, std::uintptr_t> reference_table(2U * blocks);
+        for (unsigned block = 0U; block < 2U * blocks; ++block)
+            reference_table[block] = reinterpret_cast<std::uintptr_t>(reference_storage.get() + 2U * block * plane_bytes);
+        const std::array active{batch_pages, solo_pages};
+        const std::array oracle{
+            grouped::Pages{reference_table.get(), 0U, plane_bytes, {}, block_rows},
+            grouped::Pages{reference_table.get() + blocks, 0U, plane_bytes, {}, block_rows}};
+        for (unsigned index = 0U; index < slots; ++index) {
+            for (const bool value : {false, true}) {
+                const auto* src = batch_pages.row(index, value, stride);
+                std::memcpy(solo_pages.row(index, value, stride), src, stride);
+                for (const auto& pages : oracle) std::memcpy(pages.row(index, value, stride), src, stride);
+            }
+        }
         bool identical = true;
         for (const bool cohort : {false, true}) {
             hipStream_t stream{};
@@ -323,23 +338,24 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
                 const unsigned at = first + repeat * grouped::page_rows;
                 for (unsigned row = 0U; row < padding; ++row) {
                     pos[row] = at + row;
-                    slot[row] = cohort ? repeat : 0U;
+                    const bool independent_anchor = wmma.enabled && row == 0U;
+                    slot[row] = cohort ? repeat ^ static_cast<unsigned>(independent_anchor) : 0U;
                 }
-                const auto eager_pages = slot[0] == 0U ? solo_pages : batch_pages;
                 std::fill_n(a.get() + padding * width, width, -99.0F);
                 Runtime::check(hipGraphLaunch(executable, stream));
                 Runtime::check(hipStreamSynchronize(stream));
                 for (unsigned row = 0U; row < count; ++row)
-                    append(image(at + row, 1U, row, b.get()), eager_pages);
+                    append(image(at + row, 1U, row, b.get()), oracle[slot[row]]);
                 Runtime::synchronize();
                 identical = identical && same_output(count);
                 if (cohort)
                     identical = identical && std::all_of(a.get() + padding * width, a.get() + graph_rows * width,
                                                          [](float value) { return value == 0.0F; });
-                for (unsigned row = 0U; row < slots; ++row)
-                    for (const bool value : {false, true})
-                        identical = identical && std::memcmp(batch_pages.row(row, value, stride),
-                            solo_pages.row(row, value, stride), stride) == 0;
+                for (unsigned lane = 0U; lane < active.size(); ++lane)
+                    for (unsigned row = 0U; row < slots; ++row)
+                        for (const bool value : {false, true})
+                            identical = identical && std::memcmp(active[lane].row(row, value, stride),
+                                oracle[lane].row(row, value, stride), stride) == 0;
             }
             Runtime::check(hipGraphExecDestroy(executable));
             Runtime::check(hipGraphDestroy(graph));
@@ -372,6 +388,9 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
             std::printf("prepared paged %.*s: %.3f us / 1 row, position %u\n",
                         static_cast<int>(name.size()), name.data(),
                         measure([&] { append(image(first, 1U, 0U, a.get()), batch_pages, wmma); }), first);
+            std::printf("prepared paged %.*s: %.3f us / 8 rows, position %u\n",
+                        static_cast<int>(name.size()), name.data(),
+                        measure([&] { append(image(first, 8U, 0U, a.get()), batch_pages, wmma); }), first);
             std::printf("prepared paged %.*s: %.3f us / 32 rows, position %u\n",
                         static_cast<int>(name.size()), name.data(), measure([&] {
                             Runtime::check(dense::append_prepared_paged_lanes<Policy, true>(
@@ -422,6 +441,14 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::strcmp(argv[1], "--paged-store") == 0)
         return props.warpSize != 32 ? 77 : (paged_store_fixture::run<Runtime>() ? 0 : 1);
+    if (argc == 2 && std::strcmp(argv[1], "--wmma-exact-fixture") == 0) {
+        const auto exact = strix::attn_core::dense::packed_decode::resolve_hip_decode_wmma(strix::profile::Name::standard);
+        if (!native) return 77;
+        if (exact.enabled || !prepared_row_pages<WmmaPolicy>(strix::kv::Form::bf16, false, 4160U, 0U, exact) ||
+            !prepared_row_pages<WmmaPolicy>(strix::kv::Form::bf16, false, 512U, 257U, exact)) return 1;
+        std::puts("prepared EXACT BF16 cohort, scalar and replay bits PASS");
+        return 0;
+    }
     if (argc == 2 && (std::strcmp(argv[1], "--wmma-fixture") == 0 ||
                       std::strcmp(argv[1], "--bench-wmma-4k") == 0)) {
         const std::string_view arch(props.gcnArchName);

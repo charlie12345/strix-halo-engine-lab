@@ -46,7 +46,7 @@ struct HttpConstraintRequests {
 struct MtpServeResult : serve::GenerationStats {
     std::uint64_t restored_tokens=0, final_state_position=3;
     double prompt_ms=1;
-    std::string error, cache_refusal="native-only", final_state_digest="final", final_target_state_digest, prompt_state_digest="prompt", final_state_components="{\"a\":1}";
+    std::string error, cache_refusal="native-only", final_state_digest="final", final_target_state_digest, prompt_state_digest="prompt", final_state_components="{\"a\":1}", rtx_import_json;
     Receipt shared_execution;
     unsigned service=3;
 };

@@ -399,6 +399,7 @@
 {"src/xport/hip_channel_runtime.hpp", 0xda60f058e0c8c75bULL},
 {"src/xport/hip_pipe_staging.hpp", 0x14191e4d8c17dd8fULL},
 {"src/xport/hip_state_staging.hpp", 0xd4194a66a242801cULL},
+{"src/xport/hip_tp_serve_gather.hip", 0x1f788f9ea20fc865ULL},
 {"src/xport/kvshard_channel.hpp", 0x3adc3f24401e4120ULL},
 {"src/xport/kvshard_channel_hip.hpp", 0xe1b3cbb887978c39ULL},
 {"src/xport/kvshard_oracle.hpp", 0x4d697e20834544d7ULL},

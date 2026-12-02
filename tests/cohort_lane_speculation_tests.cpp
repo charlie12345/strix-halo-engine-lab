@@ -905,18 +905,23 @@ void test_native_tail() {
     }), "the surviving nonzero slot continues using its native drafter");
 }
 
-void test_native_budget(unsigned width, bool packed) {
+void test_native_budget(unsigned width, bool packed, MixedVerifyPass pass = MixedVerifyPass::single,
+                        bool anchors_only = false) {
     const ScopedLaneLimit limit(width);
     constexpr unsigned physical_rows = 16U;
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = physical_rows;
     engine.mixed_rows = physical_rows;
-    engine.split_rows = packed ? physical_rows : width * 8U;
+    engine.split_rows = packed ? physical_rows : anchors_only ? width : width * 8U;
     auto config = batch_config(8U);
     config.lane_speculation.max_live = width;
-    config.lane_speculation.single_verify_pass = true;
+    config.lane_speculation.verify_pass = pass;
     config.lane_speculation.select_by_live = true;
+    if (pass == MixedVerifyPass::prefer_single) {
+        config.max_draft_by_live = {7U, 2U};
+        config.lane_speculation.max_draft_by_live = config.max_draft_by_live;
+    }
     if (packed) {
         config.lane_speculation = {};
         config.price_mixed_rows = true;
@@ -934,12 +939,23 @@ void test_native_budget(unsigned width, bool packed) {
     for (const auto& done : results)
         check(done.error.empty() && done.ids == expected.at(done.id), "physical draft budget preserves solo IDs");
     check(!engine.group_rows.empty(), "physical draft budget runs the target");
+    if (engine.group_rows.empty()) return;
     const auto& first = engine.group_rows.front();
-    check(first.size() == width && std::accumulate(first.begin(), first.end(), 0U) <= physical_rows,
-          "first target round fits one physical pass");
-    if (width == physical_rows) {
+    const auto first_rows = std::accumulate(first.begin(), first.end(), 0U);
+    const bool split = pass == MixedVerifyPass::prefer_single && width >= physical_rows && !anchors_only;
+    const auto limit_rows = split ? engine.split_rows : std::max(width, physical_rows);
+    const auto label = " at width " + std::to_string(width);
+    check(first.size() == width && first_rows <= limit_rows, "first target round fits the admitted budget" + label);
+    if (split) {
+        check(first_rows > width && !engine.native_rooms.empty() &&
+                  engine.native_rooms.front().size() == width &&
+                  std::ranges::all_of(engine.native_rooms.front(), [](auto room) { return room <= 2U; }),
+              "a full physical pass verifies per-lane model drafts within the depth cap");
+        check(std::ranges::all_of(results, [](const auto& result) { return result.accepted != 0U; }),
+              "each lane of the split round commits accepted drafts");
+    } else if (width >= physical_rows || anchors_only) {
         check(first == std::vector<std::uint32_t>(width, 1U) && engine.native_rooms.empty(),
-              "a full target runs its anchors and skips the drafter");
+              "a full target runs its anchors and skips the drafter" + label);
     } else {
         check(!engine.native_rooms.empty() && engine.native_rooms.front() == std::vector<std::uint32_t>(width, 1U),
               "the drafter receives one offer per lane before verification");
@@ -1069,6 +1085,11 @@ int main() {
     test_native_budget(8U, false);
     test_native_budget(16U, false);
     test_native_budget(8U, true);
+    test_native_budget(8U, false, MixedVerifyPass::prefer_single);
+    test_native_budget(32U, false, MixedVerifyPass::prefer_single);
+    test_native_budget(64U, false, MixedVerifyPass::prefer_single);
+    test_native_budget(32U, false);
+    test_native_budget(64U, false, MixedVerifyPass::prefer_single, true);
     test_adaptive_depth(8U, 16U, true);
     test_adaptive_depth(64U, 16U, false);
     test_joint_failure();

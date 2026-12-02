@@ -667,6 +667,8 @@ struct CohortConfig;
 
 class NativeLaneDraftPolicy;
 
+enum class MixedVerifyPass { split, single, prefer_single };
+
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
         MtpContextDraftConfig c;
@@ -788,9 +790,9 @@ struct CohortConfig {
         // Put the lanes' greedy offers in one physical verify when the backend
         // advertises mixed windows. The ordinary arm keeps one row per lane.
         bool batch_verify = false;
-        // Prefer a single physical verify pass at widths that can leave room
-        // for drafts in it. The plain decode still has its ordinary round capacity.
-        bool single_verify_pass = false;
+        // Prefer one pass while it has draft room. A full pass may use split
+        // verify for greedy model drafts. Plain decode keeps its own capacity.
+        MixedVerifyPass verify_pass = MixedVerifyPass::split;
         // Explicit model source. A declined resident append returns the lane
         // to ordinary decode without starting the foreground lookup selector.
         bool model_only = false;

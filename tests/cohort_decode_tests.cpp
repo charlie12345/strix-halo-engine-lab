@@ -8,6 +8,7 @@
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/round_frontier.hpp"
+#include "strix/spec/round_receipt.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
@@ -2847,9 +2848,23 @@ void test_decode_overlap() {
     check(calls == 1U && active == nullptr, "overlap consumes a continuation once and clears the binding on failure");
 }
 
+void test_spec_round_receipt() {
+    const std::array lanes{strix::spec::RoundLaneReceipt{3U, 17U, 82U, 4U, 3U, 2U, 3U},
+                           strix::spec::RoundLaneReceipt{7U, 22U, 51U, 2U, 2U, 0U, 0U}};
+    const auto receipt = strix::spec::format_round_receipt({.step = 9U, .route = "resident", .lanes = lanes,
+        .passes = 1U, .physical_rows = 8U, .pass_rows = 8U, .draft_ms = 1.0, .verify_ms = 2.0,
+        .accept_repair_ms = 0.5, .host_ms = 0.25, .total_ms = 3.75, .device = {}});
+    check(receipt.starts_with("strix-spec-round/v1 {\"step\":9,") &&
+        receipt.find("\"pass_rows\":8") != std::string::npos && receipt.find("\"accept_repair_ms\":0.500000") != std::string::npos &&
+        receipt.find("\"slot\":3,\"generation\":17,\"position\":82,\"offered\":4,\"verified\":3,\"accepted\":2,\"emitted\":3") != std::string::npos &&
+        receipt.find("\"slot\":7,\"generation\":22,\"position\":51,\"offered\":2,\"verified\":2,\"accepted\":0,\"emitted\":0") != std::string::npos,
+        "spec round receipt preserves both lane frontiers and the verified and accepted drafts");
+}
+
 }  // namespace
 
 int main() {
+    test_spec_round_receipt();
     test_decode_overlap();
     test_lane_spec_regime();
     test_deterministic_mixed_rounds();

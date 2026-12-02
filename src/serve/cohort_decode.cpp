@@ -10,6 +10,7 @@
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/lane/propose_round.hpp"
+#include "strix/spec/round_receipt.hpp"
 
 #include "strix/serve/short_first.hpp"
 #include "strix/session/kv.hpp"
@@ -448,6 +449,7 @@ struct CohortDecoder::StepScratch {
     std::map<DepthKey, spec::RoundDepth> draft_depths;
     std::optional<DepthKey> last_depth_key;
     spec::RoundDepth* last_depth_policy = nullptr;
+    std::vector<spec::RoundLaneReceipt> spec_receipts;
     std::vector<CohortChainDraft> chain_jobs;
     std::vector<CohortProposal> proposals;  // the round's device proposal (CohortBackend::propose_round)
     std::vector<CohortSample> samples;      // the round's sampled lanes (CohortBackend::sample_round)
@@ -1176,7 +1178,8 @@ void CohortDecoder::observe_cost(std::uint32_t rows, std::uint32_t lanes, double
 void CohortDecoder::step(std::uint64_t external_queued) {
     using Clock = std::chrono::steady_clock;
     const bool receipt_on = cycle_receipt_enabled();
-    const auto stamp = [timed = receipt_on || config_.trace_steps] {
+    const bool spec_receipt_on = spec::round_receipt_enabled();
+    const auto stamp = [timed = receipt_on || spec_receipt_on || config_.trace_steps] {
         return timed ? Clock::now() : Clock::time_point{};
     };
     const auto millis = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
@@ -2014,6 +2017,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 l.result.steps += 1;
                 l.result.drafted += record.rows - 1U;
                 l.result.accepted += record.accepted;
+                const auto position = l.position;
+                const auto emitted_before = l.result.ids.size();
                 l.position += out.size();
                 step_emitted += out.size();
                 if (l.drafter) {
@@ -2022,6 +2027,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 }
                 if (deliver(l, out, id)) done.emplace_back(&l, std::string());
                 const double elapsed = now_ms() - s0;
+                if (spec_receipt_on) {
+                    const spec::RoundLaneReceipt lane{id, l.order + 1U, position,
+                        native.keep != 0U ? native.proposed : record.proposed, record.rows - 1U,
+                        record.accepted, static_cast<std::uint32_t>(l.result.ids.size() - emitted_before)};
+                    const bool timed_solo = native.keep == 0U;
+                    spec::write_round_receipt({.step = steps_, .route = "solo", .lanes = std::span(&lane, 1U),
+                        .passes = 1U, .physical_rows = record.rows, .pass_rows = record.rows,
+                        .draft_ms = timed_solo ? std::optional(record.draft_ms) : std::nullopt,
+                        .verify_ms = timed_solo ? std::optional(record.verify_ms) : std::nullopt,
+                        .accept_repair_ms = {}, .host_ms = {}, .total_ms = elapsed,
+                        .prompt = prompt_rows != 0U, .device = {}});
+                }
                 spec_ms += elapsed;
                 ++decode_passes_;
                 timeline("decode", l, record.rows, s0, elapsed);
@@ -3151,8 +3168,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                      priced.lane_ms);
     }
 
+    auto& spec_receipts = round.spec_receipts;
+    if (spec_receipt_on) spec_receipts.clear();
     for (std::size_t k = 0; k < n; ++k) {
         Lane& l = *run[k];
+        spec::RoundLaneReceipt* lane_receipt = nullptr;
+        if (spec_receipt_on) {
+            spec_receipts.push_back({groups[k].lane, groups[k].generation, groups[k].position,
+                static_cast<std::uint32_t>(round.decode[k].drafts.size()),
+                (resident_drafts ? round.resident_usable[k] : groups[k].rows) - 1U,
+                keep[k] > 0U ? keep[k] - 1U : 0U, 0U});
+            lane_receipt = &spec_receipts.back();
+        }
         timeline("decode", l, groups[k].rows, t0, decode_ms);
         auto& picked = round.decode[k];
         if (l.result.cancelled) {
@@ -3196,7 +3223,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         l.result.drafted += delivered;
         l.result.accepted += keep[k] - 1U;
         l.position += keep[k];
+        const auto emitted_before = l.result.ids.size();
         if (deliver(l, emitted, groups[k].lane)) done.emplace_back(&l, std::string());
+        if (lane_receipt) lane_receipt->emitted = static_cast<std::uint32_t>(l.result.ids.size() - emitted_before);
+    }
+    if (spec_receipt_on) {
+        const double wall = millis(stamp() - draft_begin);
+        const double accept_ms = decision_ms + commit_ms;
+        spec::write_round_receipt({.step = steps_, .route = resident_drafts ? "resident" : "cohort",
+            .lanes = spec_receipts, .passes = work.passes, .physical_rows = work.physical_rows,
+            .pass_rows = work.max_pass_rows, .draft_ms = receipt.draft_ms, .verify_ms = receipt.verify_ms,
+            .accept_repair_ms = accept_ms, .host_ms = std::max(0.0, wall - receipt.draft_ms - receipt.verify_ms - accept_ms),
+            .total_ms = wall, .prompt = prompt_rows != 0U || rider_rows != 0U, .captured = captured, .device = {}});
     }
     receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + std::max(1U, work.passes);
     write_receipt(static_cast<std::uint32_t>(n + spec_lanes), total_rows - (co_forward ? 0U : rider_rows) + spec_physical,

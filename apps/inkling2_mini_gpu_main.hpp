@@ -7,6 +7,7 @@
 #include "strix/session/kv_form_matrix.hpp"
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
+#include "serve/expert_calibration.hpp"
 #include "inkling2/inkling2_mini_resident_model.hpp"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 #include "inkling2/inkling2_mini_program_cuda.hpp"
@@ -348,7 +349,16 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         if (const auto problem = mini_dflash_asset_problem(options.dflash); !problem.empty())
             throw std::invalid_argument("--dflash " + std::string(options.dflash) + ": " + problem);
     }
+    const char* calibration = envcfg::text("STRIX_CALIB_EXPERT_MOMENTS");
+    if (calibration && (mode != session::HeadGateMode::prefill || options.generation.packed_decode ||
+                        options.tier.profile != profile::Name::standard || options.dflash || options.gate_order_null))
+        throw std::invalid_argument("expert calibration requires an exact grouped prefill without a draft or null arm");
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+    if (calibration && step_program) throw std::invalid_argument("expert calibration requires the resident path (--no-step-graph)");
+#endif
     const auto route_config = moe::route_tap_config_from_env();
+    if (calibration && (!route_config.in_path.empty() || !route_config.out_path.empty()))
+        throw std::invalid_argument("expert calibration requires free routes with route files disabled");
     if (route_config.null_on)
         throw std::invalid_argument("use --gate-order-null for the Inkling evaluation-order null");
     constexpr std::string_view case_marker = "{case}";
@@ -391,6 +401,10 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         return decoder;
     });
     auto& decoder = *resident;
+    if (calibration) {
+        serve::capture_expert_windows(decoder, windows, calibration, std::cerr);
+        return;
+    }
     std::unique_ptr<MiniResidentDFlash> draft;
     if (options.dflash) {
         draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder}, options.dflash, options.tier.profile);

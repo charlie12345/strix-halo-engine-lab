@@ -5,6 +5,7 @@
 //    B: b_i = column g, k 8 t + 32 i + j; scale of A row m from lane 4 (m % 8) + m / 8, of B column n from lane 4 n; byte b of
 //    a scale word = inputs 16 b ..), give every live (row, output) exactly once, equal (double, same k order) to the scalar
 //    product of the canonical operands; padding rows are zero and never stored.
+#include "moe_core/grouped_calibration.hpp"
 #include "moe_core/grouped_dispatch.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/core/dense_prefill.hpp"
@@ -34,6 +35,31 @@ void check(bool ok, const char* what) {
         ++failures;
         std::printf("FAIL %s\n", what);
     }
+}
+
+void expert_calibration() {
+    namespace cal = strix::weight::calib;
+    cal::MomentSet moments(1U, cal::MomentLayout::diagonal);
+    constexpr std::array ids{1U, 2U};
+    const strix::moe_core::grouped_dispatch::ExpertCalibration capture{moments, moments.add_window(ids), "expert."};
+    constexpr std::array offsets{0U, 2U, 2U, 3U};
+    constexpr std::array gather{1U, 0U, 1U};
+    using strix::weight::scalar_float::bf16_encode;
+    const std::array gate{bf16_encode(1.0F), bf16_encode(2.0F), bf16_encode(3.0F), bf16_encode(4.0F)};
+    const std::array down{bf16_encode(5.0F), bf16_encode(6.0F), bf16_encode(7.0F)};
+    capture.record(false, 2U, offsets, gather, gate);
+    capture.record(true, 1U, offsets, {}, down);
+    const auto& inputs = moments.inputs();
+    check(inputs.size() == 4U, "only nonempty expert inputs captured");
+    if (inputs.size() != 4U) return;
+    check(inputs[0].consumers == std::vector<std::string>{"expert.0.gate.weight", "expert.0.up.weight"} &&
+          inputs[0].rows == 2U && inputs[0].diagonal(0) == 10.0 && inputs[0].diagonal(1) == 20.0 &&
+          inputs[1].name == "expert.2.gate.weight" && inputs[1].rows == 1U &&
+          inputs[1].diagonal(0) == 9.0 && inputs[1].diagonal(1) == 16.0,
+          "gate operand gathered by expert and attributed to both consumers");
+    check(inputs[2].name == "expert.0.down.weight" && inputs[2].window_rows[0] == 2U &&
+          inputs[2].diagonal(0) == 61.0 && inputs[3].diagonal(0) == 49.0,
+          "down operand already arranged in expert order");
 }
 
 double e2m1(unsigned nibble) {
@@ -661,6 +687,7 @@ void mxfp8_layout_round_trip() {
 }  // namespace
 
 int main() {
+    expert_calibration();
     mxfp8_vectors();
     mxfp8_layout_round_trip();
     admission();

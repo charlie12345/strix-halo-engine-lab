@@ -1285,6 +1285,7 @@ public:
     void set_request_compact_weights(bool enabled) noexcept { backend_.set_request_compact_weights(enabled); }
     void set_gate_route_tap(moe::RouteTap* tap) { backend_.set_gate_route_tap(tap); }
     void set_calibration_moments(weight::calib::MomentSet* moments) { backend_.set_calibration_moments(moments); }
+    void set_expert_calibration(weight::calib::MomentSet* moments) { backend_.set_expert_calibration(moments); }
     void set_calibration_window(std::optional<std::size_t> window) { backend_.set_calibration_window(window); }
     void set_gate_order_null(bool enabled) { backend_.set_gate_order_null(enabled); }
     // Served held-back route (CUDA): every prefill row on the grouped tile (Backend::keep_prefill_grouped);

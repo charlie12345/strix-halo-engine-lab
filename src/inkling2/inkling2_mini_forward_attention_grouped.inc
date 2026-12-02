@@ -73,12 +73,14 @@
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
         namespace dense = attn_core::dense;
-        const auto attention_wmma = hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill);
+        const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
+        const auto attention_wmma = hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill,
+            cohort && cohort->independent_queries);
         const auto& front_kv = visits.front().state.kv;
         const bool cohort_capture = programs_.cohort_capturing();
         const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
         const auto* indirect = programs_.active_window_lanes() ? programs_.active_window_lanes() :
-            (programs_.active_cohort_lanes() && (cohort_capture || paged_bf16) ? &*programs_.active_cohort_lanes() : nullptr);
+            (cohort_capture || paged_bf16 ? cohort : nullptr);
         const auto host_attention_positions = [&] {
             return !step && !device_position && !programs_.active_window_lanes() && !cohort_capture;
         };
@@ -331,9 +333,6 @@
                                         group.state.history[0].data(), group.state.history[1].data(),
                                         tape_rows(group.state.tape[0]), tape_rows(group.state.tape[1])});
         }
-#if defined(__HIPCC__)
-        const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
-#endif
         std::optional<attn_core::PreparedGqaStepLanes> prep_step;
         if (cohort) {
             const auto& front = visits.front().state;

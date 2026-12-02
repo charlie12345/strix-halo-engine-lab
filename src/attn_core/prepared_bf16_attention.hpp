@@ -663,7 +663,7 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
         if constexpr (packed_decode::wmma_supported<Policy>) {
             used_wmma = packed && wmma.admits(packed_decode::wmma_kv_form<Policy>);
             if (used_wmma) {
-                status = packed_decode::launch_wmma<Policy>(base, lanes, count, splits, stream, workspace, lane_ws);
+                status = packed_decode::launch_wmma<Policy>(base, lanes, count, splits, stream, workspace, lane_ws, wmma);
             }
         }
         if (packed && !used_wmma) {
@@ -853,7 +853,16 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
     const unsigned visible = window == 0U ? lanes.cache_slots : std::min(window, lanes.cache_slots);
     const unsigned splits = eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
     const auto lane_ws = lane_workspace_floats(heads, dim);
-    const unsigned per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
+    auto per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
+    if constexpr (packed_decode::wmma_supported<Policy>) {
+        if (wmma.independent_rows && wmma.admits(packed_decode::wmma_kv_form<Policy>) &&
+            packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>)) {
+            // Device descriptors have no inline lane array. One grid can
+            // cover all independent queries whose private split buffers fit.
+            const auto fit = lane_ws == 0U ? 0U : workspace.size() / lane_ws;
+            per_launch = splits <= 1U ? image.count : static_cast<unsigned>(std::min<std::size_t>(image.count, fit));
+        }
+    }
     if (per_launch == 0U) return hipErrorInvalidValue;
     constexpr bool paged = std::is_same_v<Lanes, PreparedPagedStepLanes>;
     const auto enqueue_paged = [&](unsigned begin, unsigned count) {

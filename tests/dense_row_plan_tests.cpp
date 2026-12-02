@@ -901,9 +901,11 @@ static bool check_resident_dense_rows() {
     static_assert(exact.graph_width(1U, 64U) == 64U && off.graph_width(32U, 64U) == 64U);
     static_assert(fast_cuda.graph_width(1U, 64U) == 1U && fast_cuda.graph_width(32U, 64U) == 64U);
     static_assert(fast_cuda.graph_width(1U, 0U) == 0U && fast_cuda.graph_width(8U, 16U) == 16U);
-    static_assert(fast_cuda.graph_width(33U, 64U) == 64U && fast_hip.graph_width(32U, 64U) == 32U);
+    static_assert(fast_cuda.graph_width(33U, 64U) == 64U && fast_hip.graph_width(32U, 64U) == 64U);
+    static_assert(fast_hip.graph_width(31U, 32U) == 31U);
     static_assert(!exact.prefers_candidate(64U) && !off.prefers_candidate(64U) && fast_cuda.prefers_candidate(64U));
-    static_assert(!exact_hip.prefers_candidate(64U) && !fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
+    static_assert(!exact_hip.prefers_candidate(32U) && !exact_hip.prefers_candidate(64U));
+    static_assert(!fast_hip.prefers_candidate(31U) && fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
     static_assert(!exact.cuda_candidate() && !fast_hip.cuda_candidate());
     static_assert(!fast_cuda.prefers_cuda_router(31U) && fast_cuda.prefers_cuda_router(32U));
     static_assert(fast_cuda.prefers_cuda_router(64U) && !fast_cuda.prefers_cuda_router(65U));
@@ -922,8 +924,8 @@ static bool check_resident_dense_rows() {
     using strix::core::Bf16RowProjection;
     using strix::core::fma_rows::plan_wide_bf16_verify;
     using strix::core::fma_rows::WideBf16Verify;
-    const auto plan = [&](const auto& group, bool candidate) {
-        return plan_wide_bf16_verify(input.data(), 64U, 33U, group, 32U, true, true, false, candidate);
+    const auto plan = [&](const auto& group, unsigned rows, bool candidate) {
+        return plan_wide_bf16_verify(input.data(), 64U, rows, group, 32U, true, true, false, candidate);
     };
     const std::array valid{Bf16RowProjection{weights.data(), 32U, output.data()}};
     const std::array scalar{Bf16RowProjection{weights.data() + 1U, 32U, output.data()}};
@@ -933,10 +935,11 @@ static bool check_resident_dense_rows() {
         fused_bf16_rows_admitted({input.data(), 64U, valid}, 1025U) ||
         fused_bf16_rows_admitted({input.data(), 64U, scalar}, 1024U) ||
         fused_bf16_rows_admitted({input.data(), 64U, alias}, 1024U)) return false;
-    return plan(valid, false) == WideBf16Verify::tight &&
-        plan(valid, true) == WideBf16Verify::automatic &&
-        plan(scalar, true) == WideBf16Verify::tight &&
-        plan(alias, true) == WideBf16Verify::refused;
+    return plan(valid, 32U, false) == WideBf16Verify::tight &&
+        plan(valid, 32U, fast_hip.prefers_candidate(32U)) == WideBf16Verify::automatic &&
+        plan(valid, 64U, fast_hip.prefers_candidate(64U)) == WideBf16Verify::automatic &&
+        plan(scalar, 64U, true) == WideBf16Verify::tight &&
+        plan(alias, 64U, true) == WideBf16Verify::refused;
 }
 
 int main() {

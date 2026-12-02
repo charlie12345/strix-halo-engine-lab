@@ -286,7 +286,7 @@ __global__ __launch_bounds__(Panels * wave_width) void flash_wmma(
 
 template <class Policy, class BaseArgs, class Lanes>
 hipError_t launch_wmma(BaseArgs base, Lanes lanes, unsigned count, unsigned splits, hipStream_t stream,
-                       float* workspace, std::size_t lane_ws) {
+                       float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma = {}) {
     const dim3 grid(count, base.kv_heads, splits);
     const auto launch = [&]<unsigned Panels> {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_wmma<Panels, Policy, BaseArgs, Lanes>),
@@ -295,7 +295,8 @@ hipError_t launch_wmma(BaseArgs base, Lanes lanes, unsigned count, unsigned spli
         if (status == hipSuccess) note_hip_decode_wmma<wmma_kv_form<Policy>, Panels * columns>();
         return status;
     };
-    return count > columns / Policy::Shape::group ? launch.template operator()<2U>() : launch.template operator()<1U>();
+    return wmma.panels(count, Policy::Shape::group) == 1U
+        ? launch.template operator()<1U>() : launch.template operator()<2U>();
 }
 
 } // namespace strix::attn_core::dense::packed_decode

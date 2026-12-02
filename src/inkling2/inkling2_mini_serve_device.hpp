@@ -54,6 +54,7 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto cohort_override = exec::cuda_cohort_row_override();
     const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
     const bool wide_rows = packed_decode && serve::wide_cohort_rows_enabled(wide_grouped_moe.register_wmma);
+    const auto live_tiles = serve::LiveCohortTiles::from_env(opt.tier, kServeHip, wide_rows, slot_cap);
     // Bind the same resolved sidecars as the CLI before sizing the verify rows.
     const auto block_arm = mini_block_arm(opt.tier);
     MiniDrafters drafters;
@@ -212,6 +213,7 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->step_program_backend().bind_hip_attention_profile(opt.tier);
 #endif
             decoder->set_wide_served_rows(wide_rows);
+            decoder->bind_live_cohort_tiles(live_tiles);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
@@ -484,6 +486,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_reservation " << (wide ? "on" : "off")
               << " verify_rows " << cohort->max_batch_verify_rows()
               << " wide_cohort " << ((wide_rows || !kServeHip) && cohort->rows_per_forward() > exec::kStepMaskRows ? "on" : "off")
+              << " live_row_tiles " << (live_tiles.enabled ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
               << " prefill_chunk " << chunk_rows
               << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")
@@ -491,7 +494,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " moe_decode " << mini_decode_form_name(packed_decode)
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
-              << " wide_dense_candidate " << (dense_policy.candidate ? serve::ResidentDensePolicy::candidate_identity : "off")
+              << " wide_dense_candidate " << dense_policy.candidate_name()
               << " cuda_router_mma " << (dense_policy.cuda_router != serve::ResidentCudaRouterBand::off
                     ? serve::ResidentDensePolicy::cuda_router_identity : "off")
               << " cuda_controller_split_k " << (serve::controller_fusion_enabled() &&

@@ -897,9 +897,11 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                                              screen_ ? screen_->max_lanes() : 0U);
         Forward forward(backend_, workspace());
         auto physical_rows = rows;
-        // Short passes can reuse width classes. Wide packed passes use exactly
-        // their live rows, without padding to the reservation or declining replay.
-        const auto replay_capacity = capacity_of(rows);
+        // Short passes can reuse width classes. A wide candidate may reuse the
+        // tile of the live rows when the graph policy allows classes.
+        const auto replay_capacity = live_cohort_tiles_.enabled
+            ? std::min(decode_rows_, LiveCohortTiles::ceiling(rows))
+            : capacity_of(rows);
         const auto pass_slots = slots.subspan(first, rows);
         const bool incumbent_cohort = !backend_.lowbit_applies(kind, rows, lanes);
         const bool can_advance = split || (!reads_scores && rows == lanes &&

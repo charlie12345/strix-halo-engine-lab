@@ -66,6 +66,7 @@ struct ResidentDensePolicy {
     static constexpr auto candidate_control = "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE";
     static constexpr auto cuda_candidate_identity = "resident-wide-dense-gemm-candidate@4";
     static constexpr auto candidate_identity = "resident-wide-dense-gemm-candidate@1";
+    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@2";
 
     static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
     static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@1";
@@ -136,7 +137,11 @@ struct ResidentDensePolicy {
 
     // The HIP tight-row dot and the CUDA FP32 router have their own reduction order.
     [[nodiscard]] constexpr bool prefers_candidate(unsigned rows) const {
-        return candidate && rows > short_rows;
+        return candidate && (rows > short_rows || (hip && rows == short_rows));
+    }
+
+    [[nodiscard]] constexpr const char* candidate_name() const {
+        return candidate ? (hip ? hip_candidate_identity : candidate_identity) : "off";
     }
 
     [[nodiscard]] constexpr bool prefers_cuda_router(unsigned rows) const {

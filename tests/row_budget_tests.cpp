@@ -1,4 +1,5 @@
 // Host-only tests for the shared row budget planner.
+#include "strix/attn/hip_decode_wmma.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/serve/cohort_passes.hpp"
@@ -539,6 +540,45 @@ void hip_decode_pass_widths() {
     }
 }
 
+void hip_live_cohort_tiles() {
+    using strix::profile::Name;
+    constexpr auto tiles = LiveCohortTiles::resolve(Name::fast, true, true, 64U, true);
+    static_assert(tiles.enabled && LiveCohortTiles::resolve(Name::turbo, true, true, 32U, true).enabled);
+    static_assert(!LiveCohortTiles::resolve(Name::standard, true, true, 64U, true).enabled);
+    static_assert(!LiveCohortTiles::resolve(Name::fast, false, true, 64U, true).enabled);
+    static_assert(!LiveCohortTiles::resolve(Name::fast, true, false, 64U, true).enabled);
+    static_assert(!LiveCohortTiles::resolve(Name::fast, true, true, 64U, false).enabled);
+    static_assert(!LiveCohortTiles::resolve(Name::fast, true, true, 65U, true).enabled);
+    static_assert(!LiveCohortTiles::resolve(Name::fast, true, true, 1U, true).enabled);
+
+    static_assert(tiles.program_rows(1U, 64U, 1U, true) == 1U);
+    static_assert(tiles.program_rows(8U, 64U, 0U, true) == 0U);
+    static_assert(tiles.program_rows(8U, 64U, 8U, false) == 8U);
+    static_assert(tiles.program_rows(8U, 64U, 64U, false) == 16U);
+    static_assert(tiles.program_rows(8U, 64U, 8U, true) == 16U);
+    static_assert(tiles.program_rows(8U, 8U, 8U, true) == 8U);
+    static_assert(tiles.program_rows(17U, 64U, 32U, true) == 32U);
+    static_assert(tiles.program_rows(33U, 64U, 33U, true) == 64U);
+    static_assert(tiles.program_rows(64U, 64U, 64U, true) == 64U);
+    static_assert(tiles.verify_rows(1U, 64U) == 64U && tiles.verify_rows(8U, 64U) == 16U);
+    static_assert(tiles.verify_rows(9U, 64U) == 32U && tiles.verify_rows(32U, 64U) == 64U);
+    static_assert(tiles.verify_rows(8U, 12U) == 12U && tiles.verify_rows(64U, 512U) == 64U);
+    static_assert(!LiveCohortTiles{}.eager_lane_rows(64U) && tiles.eager_lane_rows(64U));
+
+    constexpr auto wmma = strix::attn::HipDecodeWmma::resolve(Name::fast, "gfx1151", true);
+    static_assert(wmma.enabled && !wmma.for_decode(false, true).enabled);
+    static_assert(wmma.panels(5U, 3U) == 1U && wmma.panels(8U, 3U) == 2U);
+    static_assert(wmma.for_decode(true, true).panels(64U, 3U) == 1U);
+
+    std::array<strix::exec::CohortLane, 64> lanes{};
+    for (unsigned row = 0; row < lanes.size(); ++row) lanes[row] = {row, row + 1U, row + 2U};
+    const auto block = strix::exec::make_cohort_step(lanes, 64U, 64U, 128U);
+    const auto view = strix::exec::step_lane_view(&block, nullptr, 64U, 64U);
+    check(strix::exec::step_active_rows(block) == 64U && strix::state::lane_writes(view, 63U) &&
+          strix::state::lane_slot(view, 63U) == 63U && !strix::state::lane_continues_window(view, 63U),
+          "the eager descriptor exposes independent rows beyond the 32-bit mask");
+}
+
 void resident_window_program_budget_tests() {
     constexpr ResidentKvBudget budget{0U, 0U, 8U};
     constexpr ResidentSlotFootprint linear{100U, 100U};
@@ -595,6 +635,7 @@ int main() {
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
     plane_slot_tests(); secondary_target_capacity_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
     hip_decode_pass_widths();
+    hip_live_cohort_tiles();
     resident_window_program_budget_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;

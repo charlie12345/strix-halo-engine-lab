@@ -11,6 +11,7 @@
 //      released.
 #include "strix/serial_request.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/spec/arm_selector.hpp"
@@ -141,6 +142,9 @@ public:
     std::uint32_t rows_per_round() const override { return split_rows == 0U ? physical_rows : split_rows; }
     std::uint32_t max_batch_verify_rows() const override { return mixed_rows; }
     std::uint32_t max_round_verify_rows() const override { return split_rows == 0U ? mixed_rows : split_rows; }
+    std::uint32_t limit_verify_rows(std::uint32_t live, std::uint32_t offered) const override {
+        return live_tiles.verify_rows(live, offered);
+    }
     void draft_chains(std::span<const CohortChainDraft> jobs) override {
         batch_sizes.push_back(jobs.size());
         CohortBackend::draft_chains(jobs);
@@ -324,6 +328,7 @@ public:
     bool lane_speculation_ready(std::uint32_t lane) const override { return ready.at(lane); }
 
     std::uint32_t physical_rows = 16, mixed_rows = 0;
+    LiveCohortTiles live_tiles;
     std::uint32_t split_rows = 0U;
     bool native_drafts = false, native_single = false;
     unsigned resident_passes = 0;
@@ -996,6 +1001,42 @@ void test_native_budget(unsigned width, bool packed, MixedVerifyPass pass = Mixe
         check(decoder.round_arms_receipt(width).empty(), "a batched lane probe has no inner round selector");
 }
 
+void test_live_verify_budget() {
+    constexpr unsigned live = 8U;
+    const ScopedLaneLimit limit(live);
+    const auto run = [](bool enabled) {
+        SpecBackend engine(64U, false, false);
+        engine.physical_rows = engine.mixed_rows = 64U;
+        engine.native_drafts = true;
+        engine.live_tiles.enabled = enabled;
+        auto config = batch_config(8U);
+        config.lane_speculation.max_live = live;
+        CohortDecoder decoder(engine, config);
+        std::map<std::uint64_t, std::vector<std::uint32_t>> expected;
+        for (unsigned lane = 0; lane < live; ++lane) {
+            const auto req = request(lane + 1U, {3U, lane, 1U}, 24U);
+            expected.emplace(req.id, solo(req));
+            decoder.submit(req);
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == live, "the live verify cap keeps every anchor");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == expected.at(result.id), "live verify emits solo IDs");
+        if (engine.native_rooms.empty() || engine.group_rows.empty()) return std::pair{0U, 0U};
+        const auto& rooms = engine.native_rooms.front();
+        const auto& target = engine.group_rows.front();
+        check(target.size() == live, "the first dynamic verify round includes every live lane");
+        return std::pair{std::accumulate(rooms.begin(), rooms.end(), 0U),
+                         std::accumulate(target.begin(), target.end(), 0U)};
+    };
+    const auto [prior_rooms, prior_rows] = run(false);
+    const auto [bounded_rooms, bounded_rows] = run(true);
+    check(prior_rooms > live && prior_rows > 16U, "the 64-row reservation can admit a wider C8 verify");
+    check(bounded_rooms != 0U && bounded_rooms <= live && bounded_rows > live && bounded_rows <= 16U,
+          "the live C8 tile caps proposal and verify rows before execution");
+}
+
 void test_resident_single_lane(LaneCostPolicy policy = LaneCostPolicy::legacy) {
     SpecBackend engine(1, true, false);
     auto config = spec_config();
@@ -1195,6 +1236,7 @@ int main() {
     test_native_budget(64U, false, MixedVerifyPass::prefer_single);
     test_native_budget(32U, false);
     test_native_budget(64U, false, MixedVerifyPass::prefer_single, true);
+    test_live_verify_budget();
     test_adaptive_depth(8U, 16U, true);
     test_adaptive_depth(64U, 16U, false);
     test_adaptive_depth(2U, 16U, true, true);

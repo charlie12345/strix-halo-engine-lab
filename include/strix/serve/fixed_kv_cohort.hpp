@@ -761,6 +761,12 @@ public:
         return CohortBackend::max_round_verify_rows();
     }
 
+    [[nodiscard]] std::uint32_t limit_verify_rows(std::uint32_t live, std::uint32_t offered) const override {
+        if constexpr (kMixed && requires(const Decoder& decoder) { decoder.limit_verify_rows(live, offered); })
+            return decoder_->limit_verify_rows(live, offered);
+        return offered;
+    }
+
     [[nodiscard]] CohortVerifyWork verify_work() const override { return verify_work_; }
     using DecodeRoundTrace = std::function<void(std::uint64_t, const CohortVerifyWork&, std::size_t, unsigned)>;
     void bind_decode_round_trace(DecodeRoundTrace trace) { decode_round_trace_ = std::move(trace); }

@@ -10,6 +10,7 @@ struct HipDecodeWmma {
     static constexpr auto identity = "attn.hip.decode-wmma-bq32@1";
 
     bool enabled = false;
+    bool independent_rows = false;
 
     [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial) {
         return {(tier == profile::Name::fast || tier == profile::Name::turbo) && arch == "gfx1151" && trial};
@@ -19,8 +20,13 @@ struct HipDecodeWmma {
         return enabled && (form == kv::Form::bf16 || form == kv::Form::int8_token);
     }
 
-    [[nodiscard]] constexpr HipDecodeWmma for_decode(bool decoding) const {
-        return {enabled && decoding};
+    [[nodiscard]] constexpr HipDecodeWmma for_decode(bool decoding, bool independent = false) const {
+        return {enabled && decoding, independent};
+    }
+
+    [[nodiscard]] constexpr unsigned panels(unsigned rows, unsigned queries_per_row) const noexcept {
+        constexpr unsigned queries_per_panel = query_pack / 2U;
+        return independent_rows || rows <= queries_per_panel / queries_per_row ? 1U : 2U;
     }
 };
 

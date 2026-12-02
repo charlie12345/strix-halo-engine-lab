@@ -232,6 +232,8 @@ public:
     [[nodiscard]] virtual std::uint32_t max_round_verify_rows() const {
         return std::min(rows_per_forward(), max_batch_verify_rows());
     }
+    // Optional live cap for a target-only mixed round, within its admitted grant.
+    [[nodiscard]] virtual std::uint32_t limit_verify_rows(std::uint32_t, std::uint32_t offered) const { return offered; }
     [[nodiscard]] virtual std::uint32_t max_positions() const = 0;     // positions one lane can hold
     // Starts or continues the lane's prompt: appends `tokens` to the lane's committed state (no logits needed).
     // first = true resets the lane before the rows.

@@ -1356,6 +1356,11 @@ public:
         backend_.set_wide_served_rows(enabled);
     }
 
+    void bind_live_cohort_tiles(LiveCohortTiles tiles) noexcept { live_cohort_tiles_ = tiles; }
+    [[nodiscard]] unsigned limit_verify_rows(unsigned live, unsigned offered) const noexcept {
+        return live_cohort_tiles_.verify_rows(live, offered);
+    }
+
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
     void enable_block_scaled_moe_decode()
         requires requires(Backend& backend) { backend.enable_block_scaled_moe_decode(); }
@@ -1575,8 +1580,16 @@ private:
         for (unsigned row = 0; row < rows; ++row)
             cohort_lanes_.push_back({slots[row], groups[row].state->committed(), ids[row]});
         const auto slot_count = static_cast<std::uint32_t>(slots_.size());
-        auto width = dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, capacity));
+        auto width = cohort_policy_.decode_width(rows, capacity);
+        width = live_cohort_tiles_.program_rows(rows, capacity, width,
+                                                cohort_policy_.widths == exec::CohortWidthMode::classes);
+        width = dense_policy_.graph_width(rows, width);
         if (kind == ResidentAppendKind::verify && width > kMaxVerifyRows) width = rows;
+        const auto plain_lanes = [&](unsigned physical, const exec::CohortTableRow* table = nullptr) {
+            auto view = cohort_lanes(slots.front(), physical, table);
+            view.independent_queries = true;
+            return view;
+        };
         bool ran = false;
         if (width != 0U && backend_.programs().cohort_step_graphs()) {
             backend_.prepare_route(width, kind, cohort_width);
@@ -1593,9 +1606,9 @@ private:
                 const auto program = [&] { work(width, capture_head); };
                 const auto bind = [&] {
                     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input)>, exec::CohortTableSubmission>)
-                        return cohort_lanes(slots.front(), width, graphs.block());
+                        return plain_lanes(width, graphs.block());
                     else
-                        return cohort_lanes(slots.front(), width);
+                        return plain_lanes(width);
                 };
                 ran = backend_.programs().try_bound_cohort_graph(graphs, true, input, bind, program, key);
                 if (ran) {
@@ -1618,9 +1631,10 @@ private:
         }
         if (!ran) {
             const auto eager = [&] { work(rows, false); };
-            if (rows <= exec::kStepMaskRows) {
+            if (live_cohort_tiles_.eager_lane_rows(rows)) {
                 const auto input = exec::make_cohort_step(cohort_lanes_, rows, slot_count, cohort_context_);
-                backend_.programs().run_eager_lanes(input, cohort_lanes(slots.front(), rows), eager);
+                backend_.programs().run_eager_lanes(input, plain_lanes(rows), eager);
+                if (rows > exec::kStepMaskRows) decode_slot_work_.h2d_bytes += exec::step_block_bytes(rows);
             } else {
                 eager();
             }
@@ -2529,6 +2543,11 @@ private:
         if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() ||
             !cohort_policy_.enabled || lanes.size() < 2U || slot_directory_.span().empty() || !kv_windows_supported()) return 0U;
         if (cheap_mixed_verify_) return serve::forward_graph_width(rows, mixed_verify_rows_, false);
+        if (live_cohort_tiles_.enabled) {
+            const auto admitted = cohort_policy_.decode_width(rows, mixed_verify_rows_);
+            return live_cohort_tiles_.program_rows(rows, mixed_verify_rows_, admitted,
+                                                  cohort_policy_.widths == exec::CohortWidthMode::classes);
+        }
         if (cohort_policy_.widths != exec::CohortWidthMode::exact) {
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
@@ -2901,6 +2920,7 @@ private:
     serve::CohortVerifyWork decode_slot_work_{};
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs(backend_.packed_decode())};
     ResidentDensePolicy dense_policy_{};
+    LiveCohortTiles live_cohort_tiles_{};
     // Packed decode and wide serving replay the mixed pass by default.
     const bool mixed_graphs_enabled_{serve::mixed_forward_graphs_enabled(backend_.packed_decode() || wide_serve_)};
     std::vector<exec::CohortTableRow> cohort_table_;

@@ -1779,6 +1779,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 std::ranges::all_of(plan.decode_lanes, greedy_lane);
             if (!split_greedy) joint_rows = std::min(joint_rows, physical_rows);
         }
+        if (!any_ride)
+            joint_rows = backend_.limit_verify_rows(static_cast<std::uint32_t>(plan.decode_lanes.size()), joint_rows);
     }
     const bool batch_available = (!any_ride || (config_.unified_token_budget && mixed_windows)) && !plan.decode_lanes.empty() &&
                                  joint_rows > plan.decode_lanes.size();
@@ -2098,7 +2100,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const std::size_t n = run.size();
     const auto decode_cap = decode_tokens - spec_physical;
     const auto native_verify_rows = adaptive_geometry
-        ? std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_cap}) : 0U;
+        ? backend_.limit_verify_rows(static_cast<std::uint32_t>(n),
+            std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_cap})) : 0U;
     const bool priced_depth = cost_controlled && batch_speculate;
     const bool adaptive = priced_depth || (!cost_controlled && adaptive_geometry && riders.empty() &&
         (batch_speculate || (!batch_policy && !speculate && native_verify_rows > n &&
@@ -2140,6 +2143,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             verify_budget = std::min(verify_budget, cap - (active_lanes - width));
         }
     }
+    if (!co_forward) verify_budget = backend_.limit_verify_rows(width, verify_budget);
     const auto spare = verify_budget > width ? verify_budget - width : 0U;
     // The adaptive policy reserves the anchors itself and buys depth within
     // the same spare rows, so it starts from the configured maximum.

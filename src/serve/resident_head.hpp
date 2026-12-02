@@ -1,6 +1,10 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "core/screened_head_candidates.hpp"
+#include "strix/lowprec/row_weight.hpp"
+#include "strix/lowprec/tensor_projection.hpp"
+#include "strix/weight/resident_slices.hpp"
 
 #include <array>
 
@@ -27,6 +31,32 @@ inline constexpr unsigned kLegacyResidentScreenRows = 32U;
 
 [[nodiscard]] constexpr unsigned resident_head_batches(unsigned rows, unsigned capacity) noexcept {
     return rows == 0U || capacity == 0U ? 0U : 1U + (rows - 1U) / capacity;
+}
+
+inline bool packed_candidate_head_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_RESIDENT_PACKED_HEAD_SCREEN", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool supports_packed_candidate_head(lowprec::TensorWeight format) {
+    return format == lowprec::TensorWeight::int8_row || format == lowprec::TensorWeight::w6_group32;
+}
+
+inline core::screened_head_candidates::View packed_candidate_rows(const weight::ResidentMatrixView& matrix,
+                                                                  lowprec::TensorWeight format) {
+    namespace packed = core::screened_head_candidates;
+    if (format == lowprec::TensorWeight::w6_group32) {
+        const auto row = lowprec::w6::storage_bytes(1U, static_cast<unsigned>(matrix.columns));
+        if (row != 0U && matrix.row_bytes == row && matrix.rows <= matrix.bytes.size() / row)
+            return {matrix.bytes.data(), nullptr, packed::Format::q6p32};
+    }
+    if (format == lowprec::TensorWeight::int8_row) {
+        const auto layout = lowprec::row_weight_image_layout(lowprec::int8_row_weight, matrix.rows, matrix.columns);
+        if (layout.bytes != 0U && layout.bytes <= matrix.bytes.size() && matrix.row_bytes == matrix.columns)
+            return {matrix.bytes.data(), reinterpret_cast<const float*>(matrix.bytes.data() + layout.scale_offset),
+                    packed::Format::int8_row};
+    }
+    return {};
 }
 
 enum class ResidentHeadPath { screened, bf16, compact, tensor, per_row };

@@ -7,6 +7,7 @@
 #include "strix/device/decode_geometry.hpp"
 #include "core/byte_range.hpp"
 #include "core/screened_head.hpp"
+#include "core/screened_head_candidates.hpp"
 #include "strix/env_flags.hpp"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -48,6 +50,7 @@ struct HeadSpec {
     const std::uint16_t* weights;  // incumbent BF16 rows [>= rows][width], 16-byte aligned
     unsigned rows, width;
     float softcap;
+    screened_head_candidates::View candidates{};
 };
 
 struct Grids {
@@ -72,12 +75,12 @@ constexpr ScratchLayout scratch_layout(unsigned rows, unsigned capacity) noexcep
 // monotone).
 // The rows / width / plane part of the shape, whatever the post-transform (the unimodal hinge screen checks its own
 // transform with screened_head::prove_unimodal; HeadSpec.softcap is unused there). HIP only: no CUDA body takes it.
-inline bool head_shape_supported(const std::uint16_t* device_weights, unsigned rows, unsigned width,
+inline bool head_shape_supported(const void* device_weights, unsigned rows, unsigned width,
                                  unsigned bits) noexcept {
     return device_weights && rows != 0U && width <= kMaxWidth && width % 16U == 0U &&
            screened_head::layout_supported(width, bits) && rows < (1U << 30U);
 }
-inline bool shape_supported(const std::uint16_t* device_weights, unsigned rows, unsigned width, float softcap,
+inline bool shape_supported(const void* device_weights, unsigned rows, unsigned width, float softcap,
                             unsigned bits) noexcept {
     return head_shape_supported(device_weights, rows, width, bits) && softcap > 0.0F && std::isfinite(softcap);
 }
@@ -85,11 +88,17 @@ inline bool shape_supported(const std::uint16_t* device_weights, unsigned rows, 
 // Launch-argument contract shared by every backend (all pointers are device pointers; alignment is checked on the value).
 inline bool launch_args_valid(const PlaneView& plane, const screened_head::Bound& bound, const HeadSpec& head,
                               const float* x, const std::uint8_t* scratch, unsigned capacity, const Grids& grids) noexcept {
-    return !(!x || !scratch || !head.weights || capacity == 0U || plane.rows != head.rows ||
+    const bool packed = head.candidates.format != screened_head_candidates::Format::none;
+    const void* weights = head.weights;
+    if (packed) {
+        if (!screened_head_candidates::valid(head.candidates, head.width)) return false;
+        weights = head.candidates.data;
+    }
+    return !(!x || !scratch || !weights || capacity == 0U || plane.rows != head.rows ||
              plane.width != head.width || bound.width != head.width || head.width > kMaxWidth ||
              !screened_head::layout_supported(head.width, plane.bits) || head.width % 16U != 0U ||
              reinterpret_cast<std::uintptr_t>(x) % 16U != 0U ||
-             reinterpret_cast<std::uintptr_t>(head.weights) % 16U != 0U ||
+             reinterpret_cast<std::uintptr_t>(weights) % 16U != 0U ||
              reinterpret_cast<std::uintptr_t>(plane.data) % 16U != 0U || plane.row_bytes % 16U != 0U ||
              reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U || grids.pass1 == 0U || grids.compact == 0U ||
              grids.pass2 == 0U || head.rows >= (1U << 30U));
@@ -116,6 +125,55 @@ inline ResidentPlan plan_resident(std::span<const std::uint16_t> host_weights, u
     plan.bound = screened_head::make_bound(width);
     plan.usable = true;
     return plan;
+}
+
+// The four-bit estimate is cheap enough to precede either packed image.
+inline constexpr unsigned kPackedPlaneBits = 4U;
+inline constexpr std::string_view kPackedCandidateIdentity = "packed-candidate-screen@1";
+
+inline ResidentPlan plan_packed_resident(screened_head_candidates::View candidate_rows, unsigned rows, unsigned width) {
+    namespace packed = screened_head_candidates;
+    ResidentPlan plan;
+    if (!packed::valid(candidate_rows, width) || !head_shape_supported(candidate_rows.data, rows, width, kPackedPlaneBits))
+        return plan;
+    const auto threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
+    const auto stride = packed::row_bytes(candidate_rows.format, width);
+    plan.plane = screened_head::build_plane_rows(width, rows, kPackedPlaneBits, threads,
+        [&](unsigned row, std::span<float> values) {
+            const auto* source = candidate_rows.data + std::size_t{row} * stride;
+            if (candidate_rows.format == packed::Format::int8_row) {
+                for (unsigned i = 0; i < width; ++i)
+                    values[i] = static_cast<float>(packed::int8_code(source[i])) * candidate_rows.scales[row];
+            } else {
+                for (unsigned i = 0; i < width; ++i) values[i] = lowprec::w6::scalar_value(source, width, i);
+            }
+        });
+    if (!plan.plane.usable) return plan;
+    // Use an eight-standard-deviation radius for the projection of an
+    // isotropic residual. Alignment with real activations is measured
+    // by the held-out quality gate for this packed-screen identity.
+    const float radius = std::min(1.0F, 8.0F / std::sqrt(static_cast<float>(width)));
+    for (unsigned row = 0; row < rows; ++row) {
+        // The narrow projection uses BF16 activations, while pass 1
+        // reads FP32. Allow one BF16 rounding radius in the shortlist.
+        plan.plane.residual[row] = plan.plane.residual[row] * radius + plan.plane.amplitude[row] * 0x1p-8F;
+    }
+    plan.layout = scratch_layout(rows, kCapacity);
+    plan.bound = screened_head::make_bound(width);
+    plan.usable = true;
+    return plan;
+}
+
+// read completes the device-to-host copy before returning.
+template <class Read>
+inline ResidentPlan read_packed_resident(screened_head_candidates::View source, unsigned rows, unsigned width,
+                                        Read read) {
+    namespace packed = screened_head_candidates;
+    std::vector<std::uint8_t> codes(std::size_t{rows} * packed::row_bytes(source.format, width));
+    std::vector<float> scales(source.scales ? rows : 0U);
+    read(codes.data(), source.data, codes.size());
+    if (!scales.empty()) read(scales.data(), source.scales, scales.size() * sizeof(float));
+    return plan_packed_resident({codes.data(), scales.empty() ? nullptr : scales.data(), source.format}, rows, width);
 }
 
 // The device view of an uploaded plan.

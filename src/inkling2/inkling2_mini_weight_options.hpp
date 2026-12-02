@@ -187,6 +187,7 @@ struct MiniLowBitRows {
     core::LowBitArithmetic arithmetic = kMiniLowBitArithmetic;
     std::optional<MiniLowBitTiming> timing{};
     unsigned sp4_split_k_units{};
+    bool inherited_pack{};
 };
 
 inline weight::WeightLoadPlan mini_lowbit_receipt_plan(
@@ -250,6 +251,12 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     const bool other_arm = options.qualify != nullptr || options.qualify_q8 || options.lowbit_turbo || options.disable_q8;
     if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
+    const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target()};
+    const auto roles = profile::resolve_resident_weight_roles(mini_tensor_weights(tier, hip), pack, !explicit_arm);
+    if (!roles.has_compact()) {
+        std::cerr << "strix-weight-roles/v1 compact " << policy->id.name << " replaced by tensor head/attention roles\n";
+        return;
+    }
     options.qualify = policy;
     options.qualify_decode_only = true;
     options.governed_sp4 = !explicit_arm && policy == &weight::kAttentionHeadSP4TPolicy;
@@ -1139,6 +1146,15 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
         const auto* entry = decoded.find(kMiniLowBitHead);
         if (!entry) return {};
         if (!mini_lowbit_head_explicit(*entry)) apply_mini_lowbit_head(options, decoded, hip);
+        if (mini_lowbit_head_policy(decoded, hip) && options.qualify == nullptr) {
+            auto effective = *entry;
+            effective.requested = effective.value;
+            effective.value = "0";
+            effective.status = profile::Status::off;
+            effective.reason = "compact roles superseded by resident tensor formats or another weight arm";
+            effective.ladder.clear();
+            return effective;
+        }
         return *entry;
     }
     const auto* entry = decoded.find(kMiniCudaSp4);
@@ -1384,7 +1400,8 @@ auto load_mini_weight_pack(weight::WeightLoadPlan& plan, profile::Name tier, con
     if (path.empty() && !decode_only) return load(MiniLowBitRows{});
     try {
         if (path.empty()) throw std::runtime_error("--qualify-decode-weights requires STRIX_LOWBIT_PACK");
-        const auto rows = open_mini_weight_pack(path, incumbent_scope.checkpoint, decode_only, measured);
+        auto rows = open_mini_weight_pack(path, incumbent_scope.checkpoint, decode_only, measured);
+        rows.inherited_pack = options.governed_sp4;
         auto loaded = load(rows);
         if (const auto checked = rows.admitted->verify_identity(); !checked) throw std::runtime_error(checked.detail);
         return loaded;

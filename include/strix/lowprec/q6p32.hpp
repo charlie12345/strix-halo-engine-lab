@@ -3,6 +3,8 @@
 #include "strix/engine_profile.hpp"
 #include "strix/lowprec/capability.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/weight/formats/ieee_half.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 
 #include <cstddef>
 #include <limits>
@@ -52,5 +54,31 @@ struct Options {
     weights.rows = outputs;
     return weights;
 }
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRIX_W6_VALUE_HD __host__ __device__ inline
+#else
+#define STRIX_W6_VALUE_HD inline
+#endif
+
+// A scalar reader only fetches the two code bytes that hold its element.
+// The tile decoder still defines the bit fields inside those bytes.
+STRIX_W6_VALUE_HD float scalar_value(const std::uint8_t* row, unsigned width, unsigned column) noexcept {
+    const auto offset = q6p::block_offsets(width, column / 32U);
+    const unsigned half = (column / 16U) % 2U;
+    const unsigned element = column % 16U;
+    const unsigned byte = element % 4U;
+    const auto low = row[offset.qs + 8U * half + 4U * (element / 8U) + byte];
+    const auto high = row[offset.qh + 4U * half + byte];
+    const auto scale_bits = static_cast<std::uint16_t>(unsigned{row[offset.d]} | (unsigned{row[offset.d + 1U]} << 8U));
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float scale = static_cast<float>(__builtin_bit_cast(_Float16, scale_bits));
+#else
+    const float scale = weight::ieee_half::decode(scale_bits);
+#endif
+    return weight::scalar_float::bf16_round(scale * static_cast<float>(q6p::tile_code(low, high, element - byte)));
+}
+
+#undef STRIX_W6_VALUE_HD
 
 }  // namespace strix::lowprec::w6

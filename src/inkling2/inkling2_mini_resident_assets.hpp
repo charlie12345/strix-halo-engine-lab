@@ -42,10 +42,12 @@ public:
                                                           MiniTensorWeights tensor_formats,
                                                           weight::microscaled::Nvfp4ScaleSearch narrow_policy,
                                                           const std::filesystem::path& affine_dir) {
-        if ((tensor_formats.attention() && (storage.attention != weight::kBf16WeightStorage ||
-                                            storage.gate != weight::kBf16WeightStorage)) ||
-            (tensor_formats.head != lowprec::TensorWeight::bf16 && storage.head != weight::kBf16WeightStorage))
-            throw std::invalid_argument("tensor formats require BF16 source storage for the selected roles");
+        const auto roles = profile::resolve_resident_weight_roles(tensor_formats, storage, lowbit.inherited_pack);
+        const bool pack_replaced = roles.head_replaced || roles.attention_replaced || roles.gate_replaced;
+        if (pack_replaced) {
+            std::cerr << "strix-weight-roles/v1 tensor_over_compact head=" << roles.head_replaced
+                      << " attention=" << roles.attention_replaced << " gate=" << roles.gate_replaced << '\n';
+        }
 #if !defined(__HIPCC__)
         if (sp3_experts || !affine_dir.empty()) throw std::invalid_argument("Inkling 2 Mini: SP3/affine4 expert decode requires HIP");
 #else
@@ -56,8 +58,8 @@ public:
         MiniTextWeights source;
         const auto status = source.open(path);
         if (!status) throw std::runtime_error(status.detail);
-        const auto* pack = lowbit.admitted.get();
-        auto plan = MiniResidentWeightPlan::make(source, storage, MiniForwardBackend::resident_row_pitch_rule(),
+        const auto* pack = pack_replaced && !roles.has_compact() ? nullptr : lowbit.admitted.get();
+        auto plan = MiniResidentWeightPlan::make(source, roles.compact, MiniForwardBackend::resident_row_pitch_rule(),
                                                  narrow_experts, pack, lowbit.decode_only,
                                                  narrow_policy, sp3_experts, cold_layers,
                                                  mini_replaced_tensor_weights(tensor_formats), affine_dir);

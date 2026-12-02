@@ -132,16 +132,7 @@ struct ScalarMatrix {
 
     __device__ float load(std::size_t row, unsigned column) const {
         const auto* data = weights.base + row * (weights.cols / 32U) * 26U;
-        const auto offset = q6p::block_offsets(weights.cols, column / 32U);
-        const unsigned in = column % 16U;
-        const unsigned half = (column / 16U) % 2U;
-        std::uint32_t low, high;
-        std::uint16_t scale;
-        __builtin_memcpy(&low, data + offset.qs + 8U * half + 4U * (in / 8U), sizeof(low));
-        __builtin_memcpy(&high, data + offset.qh + 4U * half, sizeof(high));
-        __builtin_memcpy(&scale, data + offset.d, sizeof(scale));
-        return core::row_transforms::bf16_round(static_cast<float>(__builtin_bit_cast(_Float16, scale)) *
-                                                static_cast<float>(q6p::tile_code(low, high, in)));
+        return lowprec::w6::scalar_value(data, weights.cols, column);
     }
 };
 

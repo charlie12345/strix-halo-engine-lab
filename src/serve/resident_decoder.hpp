@@ -202,22 +202,26 @@ public:
         backend_.programs().invalidate_width_graphs();
         screened_graph_ = false;
         screen_.reset();
-        head_ = Model::select_head(selected && !has_tensor_head(), [&] { return build_screen(); });
+        head_ = Model::select_head(selected && (!has_tensor_head() || admit_packed_candidate_head()), [&] { return build_screen(); });
 #endif
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
-        if (head_.screened && screen_) std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+        if (head_.screened && screen_) {
+            std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+            if (has_tensor_head())
+                std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
+                          << " identity " << core::screened_head_plan::kPackedCandidateIdentity;
+        }
         std::cerr << '\n';
         return head_;
     }
     [[nodiscard]] HeadSelection head() const noexcept { return head_; }
-    // Device bytes of the plane the lever built (0: none; HIP's own binding is not the lever's and reports 0), for the
-    // The served slot budget keeps this plane when it costs no KV slot.
+    // The slot budget can reclaim an optional plane before serving. HIP's
+    // incumbent BF16 binding retains its existing allocation policy.
     [[nodiscard]] std::uint64_t screen_device_bytes() const noexcept {
-        return head_.reason == HeadReason::lever && screen_ ? screen_->device_bytes() : 0U;
+        return screen_ && (head_.reason == HeadReason::lever || packed_head_screen_active()) ? screen_->device_bytes() : 0U;
     }
-    // Frees the lever's plane before the first served pick (the full head picks the same tokens).
     void release_screen() {
-        if (head_.reason != HeadReason::lever) return;
+        if (screen_device_bytes() == 0U) return;
         backend_.programs().abandon_capture();
         backend_.programs().invalidate_width_graphs();
         screened_graph_ = false;
@@ -1152,8 +1156,7 @@ public:
         pass.bind_history(state, ws.convolution_checkpoint);
         const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
         const bool screened = served_block && spec::served_block_screened_head_enabled() && pass.greedy_head() &&
-            !has_tensor_head() &&
-            !backend_.lowbit_applies(ResidentAppendKind::verify, width) && screen_ &&
+            !screen_replaced_by_compact(ResidentAppendKind::verify, width) && screen_ &&
 #if defined(__HIPCC__)
             verify_lanes_pick_ && width <= verify_screen_lanes();
 #else
@@ -1372,6 +1375,19 @@ public:
     // attention projections on their rotated images. True when active (HIP builds the images; CUDA declines).
     bool set_dense_a4w4(unsigned roles) { return backend_.set_dense_a4w4(roles); }
     [[nodiscard]] std::uint64_t gate_null_applications() const { return backend_.gate_null_applications(); }
+
+    [[nodiscard]] bool packed_head_screen_active() const noexcept {
+        return head_.screened && screen_ && has_tensor_head();
+    }
+
+    // Decode-gate observer, called immediately after a scored teacher row.
+    [[nodiscard]] unsigned gate_packed_head_pick() {
+        if (!packed_head_screen_active())
+            throw std::logic_error("packed head screen is unavailable for the decode gate");
+        enqueue_screened_rows(hidden_.data(), 1U, greedy_);
+        device::native::synchronize(stream_.get());
+        return greedy_.token(0U);
+    }
 
     void prefill_gate_rows(std::span<const unsigned> prompt, std::span<float> logits);
 
@@ -1785,6 +1801,17 @@ private:
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
+    [[nodiscard]] bool admit_packed_candidate_head() const noexcept {
+        return has_tensor_head() && packed_candidate_head_enabled() && !tensor_formats_.activation8 &&
+            supports_packed_candidate_head(tensor_weights_->head->format());
+    }
+
+    // An alternative attention image can coexist with a packed head. Only a
+    // change of the head itself disqualifies its screen.
+    [[nodiscard]] bool screen_replaced_by_compact(ResidentAppendKind kind, unsigned rows) const noexcept {
+        return !has_tensor_head() && backend_.lowbit_applies(kind, rows);
+    }
+
     [[nodiscard]] bool tensor_head_w8a8(unsigned rows) const noexcept {
         return has_tensor_head() && tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16;
     }
@@ -1892,30 +1919,48 @@ private:
 
     // Counts a greedy pick that ran screened; the lever's first one is reported once (the route ran, not only built).
     void note_screened_pick() {
-        if (screened_picks_++ == 0U && head_.reason == HeadReason::lever)
+        if (screened_picks_++ == 0U && (head_.reason == HeadReason::lever || has_tensor_head()))
             std::cerr << Model::log_name << " head screened first pick\n";
     }
 
+    void bind_screen(unsigned lanes) {
+        if (has_tensor_head()) {
+            const auto& image = *tensor_weights_->head;
+            screen_.emplace(packed_candidate_rows(image.matrix(), image.format()), Model::output_vocabulary,
+                            Model::hidden_width, Model::logit_softcap, stream_.get(), lanes);
+        } else {
+            screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width,
+                            Model::logit_softcap, stream_.get(), 8U, lanes);
+        }
+    }
+
+    bool build_screen(unsigned lanes) {
 #if !defined(__HIPCC__)
-    // The lever's plane over the BF16 head (true: built and usable). A compact (Q8_0) head has its own full head; a
-    // plane that cannot be built (e.g. no device memory left for it) keeps the full head and says why.
-    bool build_screen() {
-        if (weights_.compact()) return false;
+        if (weights_.compact() && !has_tensor_head()) return false;
+#endif
         try {
-            // Scratch for a whole verify window (the lanes pick of append) and a whole cohort pass (decode_cohort, one
-            // row per slot); the one-row pick uses lane 0.
-            screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width, Model::logit_softcap,
-                            stream_.get(), 8U, std::min(Model::screen_lanes(max_verify_rows(), decode_rows_),
-                                                       resident_screen_capacity(core::screened_head_plan::kMaxLanes)));
+            bind_screen(lanes);
         } catch (const std::exception& error) {
-            screen_.reset();
+#if defined(__HIPCC__)
+            if (!has_tensor_head()) throw;
+            static_cast<void>(hipGetLastError());
+#else
             static_cast<void>(cudaGetLastError());
+#endif
+            screen_.reset();
             std::cerr << Model::log_name << " head screened plane not built: " << error.what() << '\n';
             return false;
         }
         if (screen_->usable()) return true;
         screen_.reset();
+        if (has_tensor_head()) std::cerr << Model::log_name << " head packed screen declined: unsupported shape or plane\n";
         return false;
+    }
+
+#if !defined(__HIPCC__)
+    bool build_screen() {
+        return build_screen(std::min(Model::screen_lanes(max_verify_rows(), decode_rows_),
+                                    resident_screen_capacity(core::screened_head_plan::kMaxLanes)));
     }
 #endif
 
@@ -1951,15 +1996,6 @@ private:
     }
 
 #if defined(__HIPCC__)
-    // The BF16 EXACT screened head, its scratch sized for `lanes` rows per enqueue_lanes call (1: the one-row pick).
-    void emplace_screen(unsigned lanes) {
-        screen_.reset();
-        screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width, Model::logit_softcap,
-                        stream_.get(), 8U, lanes);
-        if (!screen_->usable()) screen_.reset();
-        head_.screened = screen_.has_value();
-    }
-
     // Verify rows level 2: rebuild the screened head with as many lanes as one pass-1 group holds on this device (the
     // plane is read once for all of them, screened_head_plan::pass1_lanes against the shared memory of the device the
     // screen launches on); the served route sizes it for its cohort width (Model::screen_lanes: its pass-1 groups read the

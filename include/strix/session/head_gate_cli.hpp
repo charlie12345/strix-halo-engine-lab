@@ -77,9 +77,13 @@ inline std::vector<HeadGateWindow> read_head_gate_manifest(
 
 // Each output row follows consumption of its teacher token. The reducer labels
 // it with the next prompt ID and discards the unlabeled final row.
-template <class Decoder>
+struct HeadGateNoObserver {
+    void operator()(std::size_t) const noexcept {}
+};
+
+template <class Decoder, class Observe = HeadGateNoObserver>
 void run_head_gate_window(Decoder& decoder, std::span<const unsigned> ids, HeadGateMode mode,
-                          unsigned rows, unsigned vocabulary, std::span<float> logits) {
+                          unsigned rows, unsigned vocabulary, std::span<float> logits, Observe observe = {}) {
     if (rows < 2U || vocabulary == 0U || ids.size() < rows ||
         logits.size() % vocabulary != 0 || logits.size() / vocabulary != rows ||
         (mode == HeadGateMode::decode && ids.size() == rows))
@@ -91,8 +95,10 @@ void run_head_gate_window(Decoder& decoder, std::span<const unsigned> ids, HeadG
     }
     const auto split = ids.size() - rows;
     (void)decoder.prefill(ids.first(split), {});
-    for (std::size_t row = 0; row < rows; ++row)
+    for (std::size_t row = 0; row < rows; ++row) {
         (void)decoder.decode(ids[split + row], logits.subspan(row * vocabulary, vocabulary));
+        observe(row);
+    }
 }
 
 // A draft anchor is the next input at the committed target frontier.

@@ -162,7 +162,7 @@ void run_case(lp::GemmQContract contract, lp::MatrixClass matrix, lp::Body body,
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count == 0) return 77;
     int device = 0;
@@ -171,6 +171,13 @@ int main() try {
     hip_check(hipGetDeviceProperties(&properties, device), "read fixture device properties");
     if (strix::hip::arch::base_name(properties.gcnArchName) != "gfx1151" || properties.warpSize != 32) return 77;
     const Stream stream;
+    if (argc > 1) {
+        const std::string_view mode(argv[1]);
+        if (mode != "--packed-head" && mode != "--packed-head-bench")
+            throw std::invalid_argument("expected --packed-head or --packed-head-bench");
+        strix::test::packed_head_fixture(lp::TensorWeight::w6_group32, stream.handle, mode == "--packed-head-bench");
+        return 0;
+    }
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
                                            lp::TensorSchedule::w6_attention_output);

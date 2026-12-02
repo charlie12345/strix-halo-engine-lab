@@ -7,8 +7,8 @@ namespace strix::profile {
 inline constexpr std::string_view kTensorW6Identity = "tensor-q6p32-a16@1";
 
 [[nodiscard]] constexpr Lever tensor_w6_lever(std::string_view name, std::string_view env,
-    std::span<const LadderRow> bands) {
-    auto lever = tensor_weight_lever(name, env, kTensorW6Identity, bands);
+    std::span<const LadderRow> bands, std::string_view identity = kTensorW6Identity) {
+    auto lever = tensor_weight_lever(name, env, identity, bands);
     lever.value[static_cast<unsigned>(Name::fast)] = "";
     lever.ready[static_cast<unsigned>(Name::fast)] = false;
     lever.runnable[static_cast<unsigned>(Name::fast)] = false;

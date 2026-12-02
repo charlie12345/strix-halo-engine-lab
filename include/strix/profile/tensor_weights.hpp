@@ -2,6 +2,7 @@
 
 #include "strix/engine_profile.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/weight/levers.hpp"
 
 namespace strix::profile {
 
@@ -15,6 +16,36 @@ struct TensorWeights {
 
     [[nodiscard]] bool target() const noexcept { return head != lowprec::TensorWeight::bf16 || attention(); }
 };
+
+// The role loader only stages the incumbent or compact pack. A selected
+// tensor image owns its role and is staged independently from the checkpoint.
+struct ResidentWeightRoles {
+    weight::RoleStorage compact;
+    bool head_replaced{}, attention_replaced{}, gate_replaced{};
+
+    [[nodiscard]] constexpr bool has_compact() const noexcept {
+        constexpr auto bf16 = weight::kBf16WeightStorage;
+        return !weight::same_id(compact.head, bf16) || !weight::same_id(compact.attention, bf16) ||
+               !weight::same_id(compact.gate, bf16);
+    }
+};
+
+[[nodiscard]] inline ResidentWeightRoles resolve_resident_weight_roles(TensorWeights tensor, weight::RoleStorage compact,
+                                                                        bool inherited_pack) {
+    ResidentWeightRoles out{compact};
+    const auto select = [inherited_pack](bool tensor_selected, weight::FormatId& source, std::string_view role) {
+        if (!tensor_selected || weight::same_id(source, weight::kBf16WeightStorage)) return false;
+        if (!inherited_pack)
+            throw std::invalid_argument("conflicting explicit tensor and " + std::string(source.name) +
+                                        " formats for " + std::string(role));
+        source = weight::kBf16WeightStorage;
+        return true;
+    };
+    out.head_replaced = select(tensor.head != lowprec::TensorWeight::bf16, out.compact.head, "head");
+    out.attention_replaced = select(tensor.attention(), out.compact.attention, "attention projections");
+    out.gate_replaced = select(tensor.qkvr != lowprec::TensorWeight::bf16, out.compact.gate, "attention output gate");
+    return out;
+}
 
 struct TensorWeightLevers {
     std::string_view head, attention, drafter, activation8;

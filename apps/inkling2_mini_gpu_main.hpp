@@ -425,6 +425,12 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
 #endif
     session::write_load_timing(std::cout, load_start);
     std::vector<float> logits(std::size_t{options.gate_rows} * kOutputVocabulary);
+    const bool observe_packed_head = !draft && mode == session::HeadGateMode::decode && decoder.packed_head_screen_active();
+    std::vector<unsigned> screened_ids(observe_packed_head ? options.gate_rows : 0U);
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+    if (observe_packed_head && program)
+        throw std::invalid_argument("packed-head gate requires the resident decoder");
+#endif
     for (const auto& window : windows) {
         if (!kMiniProfile.ladder.empty()) {
             const auto prompt_tokens = mode == session::HeadGateMode::decode ? window.ids.size() - options.gate_rows : window.ids.size();
@@ -434,7 +440,9 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         const auto dump = out / (window.name + "-" + options.gate_arm + ".f32");
         const auto ids_dump = out / (window.name + "-" + options.gate_arm + ".ids");
         const auto log = out / "log" / (window.name + "." + options.gate_arm + ".stderr");
-        if (fs::exists(dump) || fs::exists(ids_dump) || fs::exists(log))
+        const auto screened_dump = out / (window.name + "-" + options.gate_arm + ".screened.ids");
+        if (fs::exists(dump) || fs::exists(ids_dump) || fs::exists(log) ||
+            (observe_packed_head && fs::exists(screened_dump)))
             throw std::runtime_error("gate output already exists for " + window.name);
         std::optional<moe::RouteTap> tap;
         if (per_window_routes) {
@@ -465,7 +473,10 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
             session::run_head_gate_window(*program, window.ids, mode, options.gate_rows, kOutputVocabulary, logits);
 #endif
         else
-            session::run_head_gate_window(decoder, window.ids, mode, options.gate_rows, kOutputVocabulary, logits);
+            session::run_head_gate_window(decoder, window.ids, mode, options.gate_rows, kOutputVocabulary, logits,
+                [&](std::size_t row) {
+                    if (observe_packed_head) screened_ids[row] = decoder.gate_packed_head_pick();
+                });
         set_tap(nullptr);
         if (!std::ranges::all_of(logits, [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("non-finite gate logits for " + window.name);
@@ -477,6 +488,12 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         }
         ids.close();
         if (!ids) throw std::runtime_error("could not write gate token IDs: " + ids_dump.string());
+        if (observe_packed_head) {
+            std::ofstream screened(screened_dump);
+            for (const auto id : screened_ids) screened << id << '\n';
+            screened.close();
+            if (!screened) throw std::runtime_error("could not write screened gate IDs: " + screened_dump.string());
+        }
 
         auto routes = tap ? tap->receipt() : std::string{"{\"version\":1}"};
         if (options.gate_order_null)

@@ -266,6 +266,26 @@ __global__ void __launch_bounds__(plan::kCompactThreads) compact_kernel(const fl
     }
 }
 
+namespace candidates = ::strix::core::screened_head_candidates;
+
+struct PackedWarpSum {
+    __device__ float operator()(float value) const { return ::strix::cuda_core::warp_sum_xor(value); }
+};
+
+struct PackedSoftcap {
+    float cap;
+    __device__ float operator()(float value) const { return head_transform(value, cap); }
+};
+
+template <candidates::Format Format>
+__global__ void __launch_bounds__(128) packed_pass2_kernel(HeadSpec head, const float* x, float* y,
+    const std::uint32_t* ids, const State* state, unsigned capacity, Strides strides) {
+    const std::size_t row = blockIdx.y;
+    candidates::rescore<Format>(head.candidates, head.width, head.rows, capacity, x + row * strides.x,
+        y + row * strides.y, ids + row * strides.ids, state[row].count,
+        PackedWarpSum{}, PackedSoftcap{head.softcap});
+}
+
 // y already holds G(y) (stored by the mapped pass 2 like the incumbent's softcap store): fold with the shared rule
 // (P = ha::Pick, or ha::Pick2 for the runner-up trait). blockIdx.x = lane; emit(lane, P).
 template <class Emit, class P>
@@ -434,6 +454,14 @@ inline cudaError_t launch_compact(const Launch& a, cudaStream_t stream) {
 inline cudaError_t launch_pass2(const Launch& a, cudaStream_t stream) {
     const auto p = detail::parts(a);
     const auto geometry = plan::pass2_grid(a);
+    using enum detail::candidates::Format;
+    if (a.head.candidates.format != none) {
+        const auto kernel = a.head.candidates.format == int8_row
+            ? detail::packed_pass2_kernel<int8_row> : detail::packed_pass2_kernel<q6p32>;
+        kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(
+            a.head, a.x, p.y, p.ids, p.state, a.capacity, p.strides);
+        return cudaGetLastError();
+    }
     const ::strix::cuda_core::MappedLaneStrides lanes{p.strides.x, p.strides.y, p.strides.ids,
                                                       sizeof(State) / sizeof(std::uint32_t)};
     return ::strix::cuda_core::dense_bf16_fp32_r1_mapped_epilogue(
@@ -513,32 +541,49 @@ public:
         if (!plan::shape_supported(device_weights, rows, width, softcap, bits) || max_lanes == 0U ||
             max_lanes > plan::kMaxLanes)
             return;
-        int device = 0;
-        check(cudaGetDevice(&device));
-        shared_limit_ = detail::shared_limit(device);
-        if (plan::pass1_lanes(width, 1U, shared_limit_) == 0U) return;
         std::vector<std::uint16_t> host(std::size_t{rows} * width);
         check(cudaMemcpyAsync(host.data(), device_weights, host.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost,
                               stream));
         check(cudaStreamSynchronize(stream));
         const auto built = plan::plan_resident(host, rows, width, bits);
         host = {};
+        build(built, {device_weights, rows, width, softcap}, max_lanes);
+    }
+
+    ResidentScreen(detail::candidates::View candidates, unsigned rows, unsigned width, float softcap,
+                   cudaStream_t stream, unsigned max_lanes) {
+        if (!detail::candidates::valid(candidates, width) ||
+            !plan::shape_supported(candidates.data, rows, width, softcap, plan::kPackedPlaneBits) ||
+            max_lanes == 0U || max_lanes > plan::kMaxLanes) return;
+        check(cudaStreamSynchronize(stream));
+        const auto built = plan::read_packed_resident(candidates, rows, width, [](void* dst, const void* src, std::size_t n) {
+            check(cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost));
+        });
+        build(built, {nullptr, rows, width, softcap, candidates}, max_lanes);
+    }
+
+private:
+    void build(const plan::ResidentPlan& built, HeadSpec head, unsigned max_lanes) {
         if (!built.usable) return;
+        int device = 0;
+        check(cudaGetDevice(&device));
+        shared_limit_ = detail::shared_limit(device);
+        if (plan::pass1_lanes(head.width, 1U, shared_limit_) == 0U) return;
         const auto& plane = built.plane;
         data_ = upload(plane.data.data(), plane.data.size());
         residual_ = upload(plane.residual.data(), plane.residual.size() * sizeof(float));
         amplitude_ = upload(plane.amplitude.data(), plane.amplitude.size() * sizeof(float));
-        const auto layout = plan::lanes_layout(rows, kCapacity, max_lanes);
+        const auto layout = plan::lanes_layout(head.rows, kCapacity, max_lanes);
         scratch_ = allocate(layout.bytes);
         bytes_ = plane.bytes() + layout.bytes;
         max_lanes_ = max_lanes;
-        view_ = plan::make_view(built, data_.get(), residual_.get(), amplitude_.get(), rows, width, bits);
+        view_ = plan::make_view(built, data_.get(), residual_.get(), amplitude_.get(), head.rows, head.width, plane.layout.bits);
         bound_ = built.bound;
-        head_ = {device_weights, rows, width, softcap};
+        head_ = head;
         grids_ = default_grids(device);
         for (const bool second : {false, true}) {
             const auto prepare = [&](unsigned lanes) {
-                const auto a = launch({}, lanes, width, second);
+                const auto a = launch({}, lanes, head.width, second);
                 check(prepare_pass1(a, resident_[second ? 1 : 0][form_index(a.pass1_lanes)]));
             };
             for (unsigned lanes = 1U; lanes <= max_lanes; lanes *= 2U) prepare(lanes);
@@ -546,6 +591,7 @@ public:
         }
     }
 
+public:
     [[nodiscard]] bool usable() const noexcept { return scratch_ != nullptr; }
     [[nodiscard]] std::size_t device_bytes() const noexcept { return bytes_; }
     [[nodiscard]] unsigned max_lanes() const noexcept { return max_lanes_; }

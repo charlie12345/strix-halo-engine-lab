@@ -2,8 +2,19 @@
 
 #include "core/lowprec_resident_projection.hpp"
 
+#include "core/resident_greedy.hpp"
+#include "serve/resident_head.hpp"
+#include "strix/logit_rows.hpp"
+#if defined(__HIPCC__)
+#include "core/hip_screened_head.hpp"
+#else
+#include "cuda/core/head_screened.cuh"
+#endif
+
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -125,6 +136,105 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             }
         }
     }
+}
+
+inline void packed_head_fixture(lowprec::TensorWeight format, device::native::Stream stream, bool bench) {
+    namespace lp = lowprec;
+    namespace rp = lp::resident_projection;
+    namespace gpu = device::native;
+    namespace plan = core::screened_head_plan;
+#if defined(__HIPCC__)
+    using Screen = core::hip_screened_head::ResidentScreen;
+#else
+    using Screen = cuda::core::head_screened::ResidentScreen;
+#endif
+    constexpr unsigned max_lanes = 64U;
+    constexpr float cap = 30.0F;
+    const unsigned vocabulary = bench ? 200058U : plan::kCapacity + 1U;
+    const unsigned width = bench ? 2304U : 256U;
+    const auto pitch = static_cast<unsigned>(head::logit_row_pitch(vocabulary));
+    const auto image = [&] {
+        std::vector<std::uint16_t> source(std::size_t{vocabulary} * width);
+        for (unsigned row = 0U; row < vocabulary; ++row) {
+            auto* weights = source.data() + std::size_t{row} * width;
+            if (row == 3U || row == 7U || row == 17U) {
+                weights[width - 1U] = weight::scalar_float::bf16_encode(row == 17U ? -1.0F : 1.0F);
+            } else if (bench) {
+                for (unsigned k = 0U; k < width - 1U; ++k) {
+                    const auto h = (row * 1597334677U) ^ (k * 3812015801U);
+                    const int code = static_cast<int>((h ^ (h >> 16U)) % 15U) - 7;
+                    weights[k] = weight::scalar_float::bf16_encode(static_cast<float>(code) / 4096.0F);
+                }
+            }
+        }
+        const auto bytes = std::as_bytes(std::span<const std::uint16_t>(source));
+        const weight::Slice slice{weight::memory_source(bytes), {0U, bytes.size()}};
+        return rp::Image::load(format, rp::Device::current(), slice, vocabulary, width, stream, false,
+            format == lp::TensorWeight::w6_group32 ? lp::TensorSchedule::w6_decode : lp::TensorSchedule::incumbent);
+    }();
+    const Screen screen(serve::packed_candidate_rows(image->matrix(), format), vocabulary, width, cap, stream, max_lanes);
+    if (!screen.usable()) throw std::runtime_error("packed head fixture did not build its screen");
+
+    std::vector<float> input(std::size_t{max_lanes} * width);
+    for (unsigned lane = 0U; lane < max_lanes; ++lane) {
+        auto* row = input.data() + std::size_t{lane} * width;
+        if (bench) {
+            for (unsigned k = 0U; k < width - 1U; ++k)
+                row[k] = (k % (lane + 2U) == 0U ? 1.0F : -1.0F) / 32.0F;
+        }
+        // In the small fixture lane 2 sends every row to the compactor,
+        // overflowing its list and exercising full packed replay.
+        row[width - 1U] = !bench && lane == 2U ? 0.0F : (lane % 2U == 0U ? 1.0F : -1.0F);
+    }
+    const gpu::Buffer<float> x(input.size()), y(std::size_t{max_lanes} * pitch);
+    gpu::copy(x.data(), input.data(), input.size() * sizeof(float), gpu::host_to_device, stream);
+    rp::WorkspaceShape shape;
+    image->include_workspace(shape, max_lanes);
+    rp::Workspace workspace(shape);
+    core::ResidentGreedy full(max_lanes, vocabulary), screened(max_lanes, vocabulary);
+
+    for (unsigned lanes : {1U, 8U, 32U, 64U}) {
+        const auto project = [&] {
+            gpu::check(image->project(x.data(), lanes, y.data(), pitch, lp::TensorEpilogue::bf16_softcap,
+                workspace, stream, cap), "run full packed head");
+            full.enqueue_rows(y.span(), lanes, pitch, stream);
+        };
+        const auto shortlist = [&] {
+#if defined(__HIPCC__)
+            screened.enqueue_produced_rows(lanes, [&](HipGreedyRowsReply* replies) {
+                return screen.enqueue_lanes(x.data(), lanes, width, replies, stream, true);
+            });
+#else
+            screened.enqueue_produced_rows(lanes, [&](std::uint32_t* tokens) {
+                return screen.enqueue(x.data(), cuda::core::head_argmax::EmitIndexOrNone{tokens}, stream, lanes, width);
+            }, stream);
+#endif
+        };
+        project();
+        shortlist();
+        gpu::synchronize(stream);
+        for (unsigned lane = 0U; lane < lanes; ++lane) {
+            const unsigned expected = !bench && lane == 2U ? 0U : (lane % 2U == 0U ? 3U : 17U);
+            if (full.token(lane) != expected || screened.token(lane) != expected)
+                throw std::runtime_error("packed head fixture disagrees on the selected row");
+        }
+        if (!bench) continue;
+        const auto elapsed_us = [&](const auto& operation) {
+            constexpr unsigned samples = 12U;
+            const auto start = std::chrono::steady_clock::now();
+            for (unsigned i = 0U; i < samples; ++i) operation();
+            gpu::synchronize(stream);
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / samples;
+        };
+        const double a = elapsed_us(project);
+        const double b = elapsed_us(shortlist);
+        const double b2 = elapsed_us(shortlist);
+        const double a2 = elapsed_us(project);
+        const auto name = image->matrix().storage.name;
+        std::printf("packed-head %.*s lanes=%u full/screened/screened/full %.1f/%.1f/%.1f/%.1f us\n",
+            static_cast<int>(name.size()), name.data(), lanes, a, b, b2, a2);
+    }
+    std::puts("PACKED_HEAD PASS");
 }
 
 } // namespace strix::test

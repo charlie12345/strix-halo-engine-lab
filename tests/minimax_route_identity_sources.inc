@@ -68,7 +68,7 @@
 {"include/strix/session/engine.hpp", 0xd00da25f2846a34aULL},
 {"include/strix/session/gate_order_null.hpp", 0xb8874ba389ab103dULL},
 {"include/strix/session/growing_visit_checkpoint.hpp", 0x2804db6d886d1781ULL},
-{"include/strix/session/head_gate_cli.hpp", 0xe2d24723c4721561ULL},
+{"include/strix/session/head_gate_cli.hpp", 0x418c6cc9677f587fULL},
 {"include/strix/session/host_cache_lease.hpp", 0x21f34619f0e395deULL},
 {"include/strix/session/kv.hpp", 0x9935ab6854f31fb5ULL},
 {"include/strix/session/kv_block_pool.hpp", 0x39d17c61eab16c6cULL},

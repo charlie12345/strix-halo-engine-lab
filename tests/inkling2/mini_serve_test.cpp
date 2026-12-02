@@ -766,33 +766,34 @@ void profile_parity() {
         const auto fallback = lane_policy(absent, false, wide_pass.slots);
         require(fallback.max_live == 1U && !fallback.served_block,
                 "a missing sidecar keeps one speculative lane and the incumbent selector");
-        const auto unqualified = lane_policy(discovered, true, 64U);
-        require(unqualified.cost_policy == sv::LaneCostPolicy::unqualified && unqualified.max_live == 1U &&
-                unqualified.served_block && !unqualified.native_block_round,
-                "automatic mixed drafting stays plain before native qualification");
-        set_env(cost_switch, "1");
         for (const auto hip : {false, true}) {
             for (const auto slots : {1U, 2U, 8U, 32U, 64U, 128U}) {
                 const auto policy = lane_policy(discovered, hip, slots);
                 const auto expected = std::min(slots, hip ? 8U : 64U);
-                require(policy.max_live == expected && policy.served_block && !policy.model_only &&
-                        policy.automatic_block && policy.native_block_round == (expected > 1U),
-                        "auto DFlash enters served verify and uses the backend live-width limit");
+                require(policy.cost_policy == sv::LaneCostPolicy::measured && policy.max_live == expected &&
+                        !policy.served_block && !policy.model_only && policy.automatic_block &&
+                        policy.native_block_round == (expected > 1U),
+                        "auto DFlash defaults to measured batching and keeps the singleton chain");
                 require(policy.limit(false, slots) == 1U && policy.limit(true, slots, 2U) == 1U,
                         "mixed rounds require matching arithmetic and extra verification rows");
             }
         }
-        const auto exact_lanes = sv::resolve_served_lane_policy(true, discovered, 64U, true, true);
-        require(exact_lanes.cost_policy == sv::LaneCostPolicy::exact && exact_lanes.max_live == 1U &&
-                exact_lanes.served_block && !exact_lanes.native_block_round,
-                "EXACT keeps the singleton drafter and declines automatic batched drafting at load");
-        set_env(cost_switch, "0");
-        const auto cost_off = lane_policy(discovered, true, 64U);
-        require(cost_off.cost_policy == sv::LaneCostPolicy::off && cost_off.max_live == 1U &&
-                cost_off.served_block && !cost_off.native_block_round,
-                "the cost gate off arm keeps the singleton and does not reserve mixed drafting");
-        require(lane_policy(named, true, 64U).cost_policy == sv::LaneCostPolicy::legacy,
-                "a named drafter preserves its explicit admission");
+        // A single request runs on the same loaded geometry as a busy cohort.
+        constexpr unsigned slots = 8U, chunk = 128U, context = 4096U;
+        const auto singleton_taps = [&](bool exact) {
+            const auto policy = sv::resolve_served_lane_policy(true, discovered, slots, true, exact);
+            const auto spec_limit = policy.limit(true, slots);
+            const auto plan = sv::plan_cohort_rows({slots, 16U, 64U, 16U, slots, true, false, true},
+                                                  {}, spec_limit > 1U);
+            const auto mixed_rows = plan.mixed_rows(chunk, spec_limit, mini::kMiniMaxVerifyRows);
+            const unsigned round_tap_rows = spec_limit > 1U && mixed_rows > spec_limit ? context : 0U;
+            require(spec_limit == slots && round_tap_rows != 0U && !policy.served_block,
+                    "HIP C1 retains DFlash taps and uses the chain on a multi-slot load");
+            return policy.cost_policy;
+        };
+        require(singleton_taps(true) == sv::LaneCostPolicy::exact &&
+                singleton_taps(false) == sv::LaneCostPolicy::measured,
+                "the unset gate admits measured scheduling outside EXACT");
         {
             // EXACT admission, any drafter source: a mixed round needs verify
             // rows beyond one anchor per lane (the C1/C8 64-row verify trap).
@@ -830,15 +831,25 @@ void profile_parity() {
             set_env(block_switch, nullptr);
         }
         set_env(cost_switch, "1");
+        require(singleton_taps(true) == sv::LaneCostPolicy::exact,
+                "an explicit measured gate keeps EXACT scheduling deterministic");
+        set_env(cost_switch, "0");
+        require(singleton_taps(false) == sv::LaneCostPolicy::off,
+                "the plain multi-lane control keeps the singleton workspace");
+        const auto named_policy = lane_policy(named, true, 64U);
+        require(named_policy.cost_policy == sv::LaneCostPolicy::legacy &&
+                named_policy.served_block && named_policy.model_only,
+                "a named drafter preserves its explicit resident block route");
+        set_env(cost_switch, nullptr);
         set_env("STRIX_SERVE_BLOCK_VERIFY", "0");
-        const auto block_off = lane_policy(discovered, false, 32U);
+        const auto block_off = lane_policy(named, false, 32U);
         require(!block_off.served_block && block_off.native_block_round,
                 "the served-block off arm preserves multi-lane availability");
         set_env("STRIX_SERVE_BLOCK_VERIFY", nullptr);
         set_env(mixed_switch, "0");
         const auto mixed_off = lane_policy(discovered, false, 32U);
-        require(mixed_off.max_live == 1U && mixed_off.served_block && !mixed_off.native_block_round,
-                "the mixed off arm preserves served singleton verify");
+        require(mixed_off.max_live == 1U && !mixed_off.served_block && !mixed_off.native_block_round,
+                "the mixed off arm keeps the foreground singleton chain");
         set_env(mixed_switch, nullptr);
         set_env(block_switch, "0");
         require(lane_policy(named, false, 32U).max_live == 1U,

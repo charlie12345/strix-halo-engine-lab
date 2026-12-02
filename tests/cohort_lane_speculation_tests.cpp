@@ -1067,6 +1067,40 @@ void test_resident_single_lane(LaneCostPolicy policy = LaneCostPolicy::legacy) {
     }
 }
 
+void test_singleton_bypasses_lane_cost_gate(LaneCostPolicy policy) {
+    constexpr unsigned slots = 8U;
+    auto config = batch_config(kRows);
+    config.lane_speculation.cost_policy = policy;
+    config.exact_schedule = policy == LaneCostPolicy::exact;
+    const auto req = request(1U, kPromptA, 120U);
+    SpecBackend engine(slots, true, false);
+    engine.mixed_rows = engine.physical_rows;
+    engine.native_drafts = true;
+    CohortDecoder decoder(engine, config);
+    decoder.submit(req);
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 1U && results.front().error.empty() && results.front().ids == solo(req) &&
+          results.front().drafted != 0U && results.front().accepted != 0U,
+          "C1 with a batched drafter verifies model drafts and emits the complete plain ID stream");
+    check(engine.chain_starts.front() == 1U && engine.drafts.front() != 0U &&
+          engine.native_rounds.empty() && decoder.lane_speculation_lookup_only() == 0U,
+          "C1 uses the chain even when batched drafting is provisioned");
+
+    // An ordinary singleton round with only context drafts must also keep
+    // that configured source when a wider lane policy is set.
+    SpecBackend lookup(slots, false, false);
+    config.lane_speculation.enabled = false;
+    config.lane_speculation.batch_verify = false;
+    CohortDecoder fallback(lookup, config);
+    fallback.submit(req);
+    fallback.run();
+    const auto ordinary = fallback.take_finished();
+    check(ordinary.size() == 1U && ordinary.front().error.empty() && ordinary.front().ids == solo(req) &&
+          ordinary.front().drafted != 0U && ordinary.front().accepted != 0U,
+          "C1 keeps context drafts and the complete plain ID stream on the ordinary route");
+}
+
 void test_adaptive_depth(unsigned width, unsigned physical, bool wins, bool served_block = false) {
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
@@ -1318,6 +1352,9 @@ int main() {
     test_resident_single_lane();
     test_resident_single_lane(LaneCostPolicy::exact);
     test_resident_single_lane(LaneCostPolicy::off);
+    for (const auto policy : {LaneCostPolicy::exact, LaneCostPolicy::unqualified, LaneCostPolicy::off,
+                              LaneCostPolicy::measured})
+        test_singleton_bypasses_lane_cost_gate(policy);
     test_native_budget(8U, false);
     test_native_budget(16U, false);
     test_native_budget(8U, true);
@@ -1343,6 +1380,7 @@ int main() {
     test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::off);
     for (const auto width : {1U, 8U, 32U, 64U}) test_qualified_schedule(width);
     test_cached_depth_and_paid_proposal();
+    test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::unqualified);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

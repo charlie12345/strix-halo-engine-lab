@@ -526,8 +526,6 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     auto& lane_spec = config_.lane_speculation;
     if (lane_spec.cost_policy == LaneCostPolicy::measured && config_.exact_schedule)
         lane_spec.cost_policy = LaneCostPolicy::exact;
-    if (lane_spec.cost_policy != LaneCostPolicy::legacy && lane_spec.cost_policy != LaneCostPolicy::measured)
-        lane_spec.max_live = 1U;
     if (const auto live = lane_spec.cost_policy == LaneCostPolicy::legacy
             ? lane_speculation_max_live(lane_spec.max_live) : lane_spec.max_live;
         live != lane_spec.max_live) {
@@ -535,7 +533,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n", live);
     }
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
-    if (lane_spec.model_only || lane_spec.cost_policy != LaneCostPolicy::legacy) config_.context_draft = false;
+    if (lane_spec.model_only) config_.context_draft = false;
     if (lane_spec.cost_policy != LaneCostPolicy::legacy) {
         std::fprintf(stderr, "strix-lane-cost/v1 mode=%s max_live=%u max_window_rows=%u max_pass_rows=%u\n",
                      lane_cost_mode(lane_spec.cost_policy), lane_spec.max_live,

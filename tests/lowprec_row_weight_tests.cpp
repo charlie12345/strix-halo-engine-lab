@@ -189,29 +189,47 @@ void tensor_projection_capabilities() {
 void cuda_head_width_bands() {
     using enum lp::CudaRowWeightRoute;
     using enum lp::CudaRowWeightRole;
+    using Choice = strix::serve::ResidentHeadChoice;
     constexpr strix::profile::TensorWeights cuda{.head = lp::TensorWeight::int8_row, .cuda_head_activation8 = true};
+    constexpr strix::profile::TensorWeights combined{.head = lp::TensorWeight::int8_row,
+        .qkvr = lp::TensorWeight::e4m3_row, .wo = lp::TensorWeight::e4m3_row, .cuda_head_activation8 = true};
+    constexpr strix::profile::TensorWeights attention_only{.qkvr = lp::TensorWeight::e4m3_row,
+        .wo = lp::TensorWeight::e4m3_row};
     constexpr strix::profile::TensorWeights all_rows{.head = lp::TensorWeight::int8_row,
         .cuda_head_activation8 = true, .cuda_head_all_rows = true};
     constexpr strix::profile::TensorWeights hip{.head = lp::TensorWeight::int8_row};
     constexpr strix::profile::TensorWeights exact{};
     require(cuda.retain_bf16_head() && !all_rows.retain_bf16_head() && !hip.retain_bf16_head(),
             "only the banded CUDA head keeps the incumbent weights");
-    require(!cuda.tensor_head_rows(0U) && !all_rows.tensor_head_rows(0U), "zero rows have no tensor route");
+    require(cuda.head_policy().workspace_rows(1U) == 32U &&
+            combined.head_policy().workspace_rows(64U) == 32U && hip.head_policy().workspace_rows(8U) == 8U,
+            "head workspace covers the full admitted band independently of attention");
+    require(cuda.head_policy().choose(0U) == Choice::incumbent &&
+            all_rows.head_policy().choose(0U) == Choice::incumbent &&
+            !combined.head_policy().screen_matches(0U), "zero rows have no tensor or screened launch");
     constexpr strix::profile::TensorWeights fixed{.head = lp::TensorWeight::int8_row,
         .cuda_head_activation8 = true, .fixed_cuda_a16 = true};
     require(!fixed.banded_cuda_head() && !fixed.retain_bf16_head() && !fixed.head_activation8(),
             "FAST CUDA fixed A16 binds the INT8 head without the width band");
     for (unsigned rows : {1U, 16U, 17U, 32U, 33U})
-        require(fixed.tensor_head_rows(rows), "fixed A16 head takes one route at every width");
-    for (unsigned rows : {1U, 8U, 16U, 17U, 32U, 33U, 64U, std::numeric_limits<unsigned>::max()}) {
+        require(fixed.head_policy().choose(rows) != Choice::incumbent, "fixed A16 head always uses the tensor");
+    // Consecutive epilogues can leave and reenter the band on a single load.
+    for (unsigned rows : {1U, 32U, 64U, 8U, 16U, 17U, 33U, std::numeric_limits<unsigned>::max(), 1U}) {
         const bool wide = rows > lp::kTensorW8A16MaxRows;
         const bool band = wide && rows <= lp::kTensorCudaHeadW8A8MaxRows;
         require(lp::tensor_cuda_row_weight_route(dense, rows) == (wide ? w8a8 : w8a16) &&
                 lp::tensor_cuda_row_weight_route(head, rows) == (band ? w8a8 : incumbent) &&
                 lp::tensor_cuda_row_weight_route(head, rows, true) == (wide ? w8a8 : w8a16),
                 "dense and head width bands");
-        require(cuda.tensor_head_rows(rows) == band && all_rows.tensor_head_rows(rows) &&
-                hip.tensor_head_rows(rows) && !exact.tensor_head_rows(rows), "resident head admission by backend and width");
+        const auto choice = band ? Choice::w8a8 : Choice::incumbent;
+        require(cuda.head_policy().choose(rows) == choice && combined.head_policy().choose(rows) == choice &&
+                cuda.head_policy().screen_matches(rows) == !band &&
+                combined.head_policy().screen_matches(rows) == !band, "head route and screen are independent of attention");
+        require(all_rows.head_policy().choose(rows) == (wide ? Choice::w8a8 : Choice::w8a16) &&
+                hip.head_policy().choose(rows) == Choice::tensor && hip.head_policy().screen_matches(rows) &&
+                exact.head_policy().choose(rows) == Choice::incumbent &&
+                attention_only.head_policy().choose(rows) == Choice::incumbent &&
+                combined.head_policy(false).choose(rows) == Choice::incumbent, "head OFF, missing image and backend rules");
     }
 }
 

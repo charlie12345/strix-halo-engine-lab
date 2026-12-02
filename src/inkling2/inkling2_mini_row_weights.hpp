@@ -77,7 +77,8 @@ public:
         };
         using enum lowprec::TensorSchedule;
         if (formats.head != lowprec::TensorWeight::bf16)
-            head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth, head_rows,
+            head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth,
+                        formats.head_policy().workspace_rows(head_rows),
                         formats.w6_head ? w6_decode : incumbent, formats.head_activation8());
         bool native_fp8_attention = false;
 #if !defined(__HIPCC__)

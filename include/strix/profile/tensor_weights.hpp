@@ -3,6 +3,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/serve/resident_head_policy.hpp"
 #include "strix/weight/levers.hpp"
 
 namespace strix::profile {
@@ -15,19 +16,16 @@ struct TensorWeights {
     bool cuda_head_all_rows{};
     bool fixed_cuda_a16{};
 
+    [[nodiscard]] constexpr serve::ResidentHeadPolicy head_policy(bool image_bound = true) const noexcept {
+        return {image_bound ? head : lowprec::TensorWeight::bf16, cuda_head_activation8, cuda_head_all_rows, fixed_cuda_a16};
+    }
+
     [[nodiscard]] constexpr bool banded_cuda_head() const noexcept {
-        // fx_cudainv: FAST CUDA binds A16 at load, so the width band (A8 past M16) only serves other tiers.
-        return cuda_head_activation8 && !fixed_cuda_a16 && head == lowprec::TensorWeight::int8_row;
+        return head_policy().banded_cuda();
     }
 
     [[nodiscard]] constexpr bool retain_bf16_head() const noexcept {
-        return banded_cuda_head() && !cuda_head_all_rows;
-    }
-
-    [[nodiscard]] constexpr bool tensor_head_rows(unsigned rows) const noexcept {
-        if (rows == 0U || head == lowprec::TensorWeight::bf16) return false;
-        return !banded_cuda_head() || lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head,
-            rows, cuda_head_all_rows) != lowprec::CudaRowWeightRoute::incumbent;
+        return head_policy().retain_bf16();
     }
     [[nodiscard]] bool head_activation8() const noexcept {
         return activation8 || banded_cuda_head();

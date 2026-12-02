@@ -1246,7 +1246,7 @@ public:
         pass.bind_history(state, ws.convolution_checkpoint);
         const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
         const bool can_screen = spec::served_block_screened_head_enabled() && pass.greedy_head() && screen_ &&
-            !screen_replaced_by_compact(ResidentAppendKind::verify, width) && !tensor_head_replaces_bf16_screen(width);
+            !screen_replaced_by_compact(ResidentAppendKind::verify, width) && head_policy().screen_matches(width);
 #if defined(__HIPCC__)
         const bool screened = resident_screened_rows(can_screen && served_block && verify_lanes_pick_,
                                                      false, width, verify_screen_lanes());
@@ -2039,16 +2039,16 @@ private:
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
+    [[nodiscard]] ResidentHeadPolicy head_policy() const noexcept {
+        return tensor_formats_.head_policy(has_tensor_head());
+    }
+
     [[nodiscard]] bool tensor_head_preferred(unsigned rows) const noexcept {
-        return has_tensor_head() && tensor_formats_.tensor_head_rows(rows);
+        return head_policy().choose(rows) != ResidentHeadChoice::incumbent;
     }
 
     [[nodiscard]] bool uses_packed_screen_weights() const noexcept {
-        return has_tensor_head() && !tensor_formats_.retain_bf16_head();
-    }
-
-    [[nodiscard]] bool tensor_head_replaces_bf16_screen(unsigned rows) const noexcept {
-        return tensor_formats_.retain_bf16_head() && tensor_head_preferred(rows);
+        return head_policy().packed_screen();
     }
 
 #if defined(__HIPCC__)
@@ -2062,14 +2062,16 @@ private:
             supports_packed_candidate_head(tensor_weights_->head->format());
     }
 
-    // An alternative attention image can coexist with a packed head. Only a
-    // change of the head itself disqualifies its screen.
-    [[nodiscard]] bool screen_replaced_by_compact(ResidentAppendKind kind, unsigned rows) const noexcept {
-        return !has_tensor_head() && backend_.compact_weight_format(kind, rows) == ResidentCompactWeights::all;
+    [[nodiscard]] bool screen_replaced_by_compact(ResidentAppendKind kind, unsigned forward_rows) const noexcept {
+        return !uses_packed_screen_weights() && weights_.compact_head_bound() &&
+            backend_.compact_weight_format(kind, forward_rows) == ResidentCompactWeights::all;
     }
 
     [[nodiscard]] bool tensor_head_w8a8(unsigned rows) const noexcept {
-        return tensor_head_preferred(rows) && tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16;
+        const auto choice = head_policy().choose(rows);
+        return choice == ResidentHeadChoice::w8a8 ||
+            (choice == ResidentHeadChoice::tensor &&
+             tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16);
     }
 
     void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches) {
@@ -2089,14 +2091,14 @@ private:
     }
 
     bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
-                             unsigned pitch, bool softcap) {
+                             unsigned pitch, bool softcap, bool report = true) {
         if (!tensor_head_preferred(rows)) return false;
         if (output.size() < ::strix::head::logit_rows_elements(rows, Model::output_vocabulary, pitch))
             throw std::invalid_argument("invalid tensor head output extent");
         backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
             softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
             *tensor_weights_->workspace, stream_.get(), Model::logit_softcap));
-        if (softcap)
+        if (softcap && report)
             note_resident_head(ResidentHeadPath::tensor, rows, resident_head_batches(
                 rows, lowprec::tensor_projection_chunk_rows(tensor_weights_->head->activation(rows))));
         return true;
@@ -2168,6 +2170,7 @@ private:
 
 #if !defined(__HIPCC__)
     void project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores);
+    void prepare_banded_head();
 #endif
 
     // `rows` consecutive input rows (rows > 1 only without the softcap) into rows x vocabulary scores.
@@ -2209,7 +2212,7 @@ private:
 
     bool build_screen(unsigned lanes) {
 #if !defined(__HIPCC__)
-        if (weights_.compact() && !uses_packed_screen_weights()) return false;
+        if (!uses_packed_screen_weights() && weights_.compact_head_bound() && !weights_.bf16_bound()) return false;
 #endif
         try {
             bind_screen(lanes);
@@ -2250,6 +2253,13 @@ private:
         if (pending_scores_.rows == 0U) return;
         const auto pending = pending_scores_;
         const auto scores = std::span<float>(pending.scores, std::size_t{pending.rows} * kLogitPitch);
+#if !defined(__HIPCC__)
+        if (head_policy().retain_bf16()) {
+            project_cuda_cohort_scores(pending.input, pending.rows, scores, true);
+            pending_scores_ = {};
+            return;
+        }
+#endif
         if (!try_project_batched_head(pending.input, pending.rows, scores)) {
             for (unsigned row = 0; row < pending.rows; ++row)
                 project_head(pending.input + std::size_t{row} * Model::hidden_width,

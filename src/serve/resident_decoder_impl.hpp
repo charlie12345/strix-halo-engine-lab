@@ -113,6 +113,8 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
 #endif
 #if !defined(__HIPCC__)
     if (!replayable_kv()) cohort_policy_.enabled = false;
+    if (head_policy().retain_bf16())
+        measure_startup("head_prepare", [&] { prepare_banded_head(); });
 #endif
     cohort_context_ = max_positions;
     allocate_slots(1U);
@@ -481,16 +483,17 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     if (!group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * Model::hidden_width);
     backend_.programs().set_step_token(std::nullopt);
     // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
-    const bool screened = !screen_replaced_by_compact(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
-        resident_screened_pick(screen_.has_value(), true, false, false);
-    const bool batch_screened = sliced_prefill_group_ && screened && members <= screen_->max_lanes();
     const auto heads = static_cast<unsigned>(members);
+    const bool screened = !screen_replaced_by_compact(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
+        resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U), true, false, false);
+    const bool batch_screened = sliced_prefill_group_ && screened && head_policy().screen_matches(heads) &&
+        members <= screen_->max_lanes();
 #if defined(__HIPCC__)
     // Collect each prompt's final activation, then project the full W6 head over the group.
     const bool batch_full = !batch_screened && has_w6_head() &&
                             heads > packed_head_screen_capacity(heads, packed_head_screen_lane_limit());
 #else
-    constexpr bool batch_full = false;
+    const bool batch_full = head_policy().retain_bf16() && tensor_head_preferred(heads);
 #endif
     std::size_t shared_passes = 0U, slices = 0U;
     for (const auto& pass : passes) {
@@ -563,10 +566,13 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
             greedy_.enqueue_rows(scores, heads, kLogitPitch, stream_.get());
         }
 #else
-        greedy_.enqueue_produced_rows(heads, [&](std::uint32_t* device_tokens) {
-            return screen_->enqueue(group_heads_->data(),
-                ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), heads, Model::hidden_width);
-        }, stream_.get());
+        if (batch_screened) {
+            enqueue_screened_rows(group_heads_->data(), heads, greedy_);
+        } else {
+            const auto scores = logits_.span().first(std::size_t{heads} * kLogitPitch);
+            project_cuda_cohort_scores(group_heads_->data(), heads, scores, true);
+            greedy_.enqueue_rows(scores, heads, kLogitPitch, stream_.get());
+        }
 #endif
         device::native::synchronize(stream_.get());
         for (std::size_t m = 0; m < members; ++m) {
@@ -1111,8 +1117,11 @@ void ResidentDecoder<Binding>::prefill_gate_rows(std::span<const unsigned> promp
     const auto first_tail_row = prompt.size() - rows;
     const auto score_rows = static_cast<unsigned>(std::min<std::size_t>(prefill_rows_, rows));
     // Capture the candidate's wide arithmetic on held-out teacher-forced rows.
-    const bool wide_scores_needed = tensor_head_w8a8(score_rows) || wide_bf16_head(score_rows);
-    device::native::Buffer<float> wide_scores(wide_scores_needed ? std::size_t{score_rows} * kLogitPitch : 0U);
+    const auto tensor_rows = head_policy().retain_bf16()
+        ? std::min(score_rows, head_policy().workspace_rows(score_rows)) : score_rows;
+    const auto scratch_rows = std::max(tensor_head_w8a8(tensor_rows) ? tensor_rows : 0U,
+                                      wide_bf16_head(score_rows) ? score_rows : 0U);
+    device::native::Buffer<float> wide_scores(std::size_t{scratch_rows} * kLogitPitch);
     (void)state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool /*last*/) {
         const auto first = std::size_t{state.committed() - start};
         const auto end = first + chunk.size();
@@ -1226,11 +1235,11 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     // incumbent full-head token and status): the plane is read once for the cohort instead of the full BF16 head
     // once per lane. The score rows stay deferred (pending_scores_) and are projected from hidden_ only on a
     // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head.
-    const bool compact_head = backend_.cuda_sp4_decode_bound() ||
-        (weights_.compact_head_bound() && backend_.lowbit_chunk());
+    const bool compact_head = weights_.compact_head_bound() &&
+        (backend_.cuda_sp4_decode_bound() || backend_.lowbit_chunk());
     const bool lanes_screened = resident_screened_rows(
         screen_ && head_.reason == HeadReason::lever && !compact_head && !wide_bf16_head(rows) &&
-            !tensor_head_replaces_bf16_screen(rows),
+            head_policy().screen_matches(rows),
         reads_scores, rows, exec::kCohortTableMaxRows);
     cohort_lanes_.clear();
     for (unsigned row = 0; row < rows; ++row)
@@ -1469,6 +1478,22 @@ void ResidentDecoder<Binding>::project_head_rows(const float* input, unsigned ro
 
 #if !defined(__HIPCC__)
 template <class Binding>
+void ResidentDecoder<Binding>::prepare_banded_head() {
+    // Prime the scored BF16 route and the two tensor epilogues independently
+    // of which projection the server's ordinary warm-up happens to exercise.
+    constexpr auto tensor_rows = lowprec::kTensorW8A16MaxRows + 1U;
+    constexpr auto pitch = static_cast<unsigned>(kLogitPitch);
+    device::native::Buffer<float> inputs(std::size_t{tensor_rows} * Model::hidden_width);
+    device::native::Buffer<float> scores(std::size_t{tensor_rows} * pitch);
+    device::native::clear(inputs.data(), inputs.span().size_bytes(), stream_.get());
+    reserve_staged_logits(Model::output_vocabulary);
+    backend_.check(Model::logits_cuda(Model::unembed(weights_).data(), inputs.data(), scores.data(), 1U, stream_.get()));
+    (void)project_tensor_head(inputs.data(), tensor_rows, scores.span(), pitch, false, false);
+    (void)project_tensor_head(inputs.data(), tensor_rows, scores.span(), pitch, true, false);
+    device::native::synchronize(stream_.get());
+}
+
+template <class Binding>
 void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
     if (try_project_batched_head(input, rows, logits)) return;
     const bool packed_head = tensor_head_preferred(rows);
@@ -1574,6 +1599,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const auto context = kind == ResidentAppendKind::verify ? 0U : state.committed() + rows;
     select_lowbit_arithmetic(kind, context, {.live_lanes = 1U, .physical_rows = rows});
     const bool multi_pick = verify_top.size() > 1U;
+    const auto head_rows = !verify_top.empty() ? static_cast<unsigned>(verify_top.size()) :
+        (pick_next ? 1U : static_cast<unsigned>(host_logits.size() / Model::output_vocabulary));
     if (multi_pick && !verify_greedy_) {
         if (!verify_logits_) verify_logits_.emplace(std::size_t{max_verify_rows()} * kLogitPitch);
         verify_greedy_.emplace(max_verify_rows(), Model::output_vocabulary);
@@ -1589,26 +1616,25 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool compact_head = screen_replaced_by_compact(kind, rows);
     // A captured step graph replays its bound head. A change of head drops the graph for recapture.
 #if defined(__HIPCC__)
-    bool need_scores = !host_logits.empty() || (has_tensor_head() && scores_read);
+    bool need_scores = !host_logits.empty() || (tensor_head_preferred(head_rows) && scores_read);
     // Level 2 keeps the full single-row head for announced score reads and screens unread verify windows in lanes.
     need_scores = need_scores || (verify_lanes_pick_ && scores_read);
     const bool lanes_screened = resident_screened_rows(
-        !compact_head && verify_lanes_pick_ && pick_next && multi_pick,
+        !compact_head && verify_lanes_pick_ && pick_next && multi_pick && head_policy().screen_matches(head_rows),
         need_scores, static_cast<unsigned>(verify_top.size()), verify_screen_lanes());
 #else
     // A CUDA verify window whose scores nobody reads (no host rows, no announced read) picks every row through the
     // lanes form of the EXACT screened head (cuda/core/head_screened.cuh: lane l is the R=1 head of its row, the
     // incumbent full-head token and status): the plane is read once for the window instead of the full BF16 head
     // once per row. Under the screened-head lever only, like the one-row pick.
-    const auto pick_rows = multi_pick ? static_cast<unsigned>(verify_top.size()) : 1U;
     const bool need_scores = !host_logits.empty() ||
-        (scores_read && (tensor_head_preferred(pick_rows) || kind == ResidentAppendKind::verify));
+        (scores_read && (tensor_head_preferred(head_rows) || kind == ResidentAppendKind::verify));
     const bool lanes_screened = resident_screened_rows(
         !compact_head && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever &&
-            !tensor_head_replaces_bf16_screen(pick_rows),
-        need_scores || scores_read, pick_rows, screen_ ? screen_->max_lanes() : 0U);
+            head_policy().screen_matches(head_rows),
+        need_scores || scores_read, head_rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
-    const bool screened = resident_screened_pick(!compact_head && screen_,
+    const bool screened = resident_screened_pick(!compact_head && screen_ && head_policy().screen_matches(head_rows),
                                                  pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
@@ -1660,14 +1686,11 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
         forward.append({state.committed(), rows}, embeddings, hidden_.span().first(elements),
             [&](session::KvAppendChunk, ConstRows hidden) {
                 if (!pick_next && host_logits.empty()) return;
-                const auto head_rows = !verify_top.empty() ? verify_top.size() :
-                    (pick_next ? std::size_t{1} : host_logits.size() / Model::output_vocabulary);
-                const auto tail = hidden.last(head_rows * Model::hidden_width);
-                const auto count = static_cast<unsigned>(head_rows);
+                const auto tail = hidden.last(std::size_t{head_rows} * Model::hidden_width);
                 if (!gate_head_scores.empty() &&
-                    ((tensor_head_w8a8(count) && project_tensor_head(tail.data(), count, gate_head_scores,
+                    ((tensor_head_w8a8(head_rows) && project_tensor_head(tail.data(), head_rows, gate_head_scores,
                                                                     static_cast<unsigned>(kLogitPitch), true)) ||
-                     (wide_bf16_head(count) && try_project_batched_head(tail.data(), count, gate_head_scores)))) {
+                     (wide_bf16_head(head_rows) && try_project_batched_head(tail.data(), head_rows, gate_head_scores)))) {
                     for (std::size_t row = 0U; row < head_rows; ++row)
                         device::native::copy(staged_logits_.get() + row * Model::output_vocabulary,
                             gate_head_scores.data() + row * kLogitPitch, Model::output_vocabulary * sizeof(float),
@@ -1700,8 +1723,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 }
 #endif
                 if (multi_pick && !rows_head) {
-                    rows_head = try_project_batched_head(tail.data(), count, scores) ||
-                        project_tensor_head(tail.data(), count, scores, static_cast<unsigned>(kLogitPitch), true);
+                    rows_head = try_project_batched_head(tail.data(), head_rows, scores) ||
+                        project_tensor_head(tail.data(), head_rows, scores, static_cast<unsigned>(kLogitPitch), true);
                 }
                 for (std::size_t row = 0; row < head_rows; ++row) {
                     const auto* input = tail.data() + row * Model::hidden_width;
@@ -1774,6 +1797,9 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     if (lanes_screened) ++lanes_picks_;
     if (has_w6_head() && (screened || lanes_screened))
         note_resident_head(ResidentHeadPath::screened, screened ? 1U : static_cast<unsigned>(verify_top.size()), 1U);
+#else
+    if (lanes_screened)
+        note_resident_head(ResidentHeadPath::screened, head_rows, 1U);
 #endif
     return token;
 }
@@ -1919,7 +1945,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
 #else
     const bool lanes_screened = resident_screened_rows(
         mixed_screened_head_enabled() && screen_ && head_.reason == HeadReason::lever &&
-            !(weights_.compact_head_bound() && backend_.lowbit_chunk()) && !tensor_head_replaces_bf16_screen(rows),
+            !(weights_.compact_head_bound() && backend_.lowbit_chunk()) && head_policy().screen_matches(rows),
         reads_scores, rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
     const auto width = dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));

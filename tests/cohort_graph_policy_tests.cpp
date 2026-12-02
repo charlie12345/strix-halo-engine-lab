@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
           "partial wide cohort lost its replay or changed physical width");
     check(policy.decode_width(64U, 64U) == (cohort ? 64U : 0U), "record C64 cohort lost its replay");
     check(policy.capture_output == output, "cohort output capture setting changed");
+    check(policy.capture_unpadded_output(32U, 32U) == output, "exact-width output capture setting changed");
+    check(!policy.capture_unpadded_output(31U, 32U), "output capture admitted padding");
+    check(!policy.capture_unpadded_output(0U, 0U), "empty forward admitted output capture");
     if (widths == "auto") {
         check(strix::exec::resolve_cohort_programs(false).widths == strix::exec::CohortWidthMode::exact,
               "automatic mode padded a binding that does not admit padding");

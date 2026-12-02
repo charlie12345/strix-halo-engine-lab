@@ -57,6 +57,10 @@ struct CohortProgramPolicy {
         return enabled && (step_replay || (auto_hip_replay && serve::forward_graphs_enabled()));
     }
 
+    [[nodiscard]] constexpr bool capture_unpadded_output(std::uint32_t rows, std::uint32_t width) const noexcept {
+        return capture_output && rows != 0U && rows == width;
+    }
+
     [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
         return decode_width(lanes, std::min(capacity, kStepMaskRows));
     }

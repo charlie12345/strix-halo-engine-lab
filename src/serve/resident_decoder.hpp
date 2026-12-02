@@ -1522,14 +1522,21 @@ private:
     }
 
 #if defined(__HIPCC__)
+    struct HipCohortHead {
+        exec::CohortEpilogue epilogue;
+        unsigned score_row;
+        bool device_only;
+    };
+
     template <class Work, class BindReplay = std::nullptr_t>
     unsigned submit_hip_cohort(std::span<const unsigned> slots, std::span<const unsigned> ids,
                                std::span<const AppendGroup> groups, ResidentAppendKind kind,
-                               unsigned cohort_width, unsigned capacity, Work&& work, BindReplay bind_replay = nullptr) {
+                               unsigned cohort_width, unsigned capacity, Work&& work, BindReplay bind_replay = nullptr,
+                               const HipCohortHead* head = nullptr) {
         const auto rows = static_cast<unsigned>(slots.size());
         const bool stable = hip_eager_lanes_ && rows > 1U && backend_.programs().admits_eager_lanes();
         if (!stable) {
-            work(rows);
+            work(rows, false);
             ++decode_slot_work_.eager;
             return rows;
         }
@@ -1543,11 +1550,17 @@ private:
         bool ran = false;
         if (width != 0U && backend_.programs().cohort_step_graphs()) {
             backend_.prepare_route(width, kind, cohort_width);
+            const bool capture_head = head && cohort_policy_.capture_unpadded_output(rows, width);
+            // A split pass writes into its logical slice of the stable score arena.
+            const auto score_layout = capture_head ? std::uint64_t{head->score_row} << 32U : 0U;
             const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
-                .layout = static_cast<std::uint64_t>(kind), .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
+                .epilogue = capture_head ? head->epilogue : exec::CohortEpilogue::picks,
+                .layout = score_layout | static_cast<std::uint64_t>(kind),
+                .format = static_cast<std::uint64_t>(backend_.lowbit_chunk()),
+                .profile = static_cast<std::uint64_t>(capture_head && head->device_only), .capture_output = capture_head};
             const auto launch = [&](auto& graphs, const auto& input) {
                 const auto before = graphs.instantiations();
-                const auto program = [&] { work(width); };
+                const auto program = [&] { work(width, capture_head); };
                 const auto bind = [&] {
                     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input)>, exec::CohortTableSubmission>)
                         return cohort_lanes(slots.front(), width, graphs.block());
@@ -1559,7 +1572,7 @@ private:
                     if (graphs.instantiations() != before) ++decode_slot_work_.captures;
                     else ++decode_slot_work_.replays;
                     if constexpr (!std::is_same_v<BindReplay, std::nullptr_t>)
-                        bind_replay(graphs, width);
+                        bind_replay(graphs, width, capture_head);
                 }
             };
             if (width > exec::kStepMaskRows) {
@@ -1574,7 +1587,7 @@ private:
             }
         }
         if (!ran) {
-            const auto eager = [&] { work(rows); };
+            const auto eager = [&] { work(rows, false); };
             if (rows <= exec::kStepMaskRows) {
                 const auto input = exec::make_cohort_step(cohort_lanes_, rows, slot_count, cohort_context_);
                 backend_.programs().run_eager_lanes(input, cohort_lanes(slots.front(), rows), eager);

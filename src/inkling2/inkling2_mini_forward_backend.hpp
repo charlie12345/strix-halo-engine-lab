@@ -38,6 +38,7 @@
 
 #if defined(__HIPCC__)
 #include "core/controller_block_rows.hpp"
+#include "core/residual_transition_hip.hpp"
 #include "core/short_convolution_residual_hip.hpp"
 #include "exec/hip_decode_small_ops.hpp"
 #include "inkling2_mini_attention_hip.hpp"
@@ -757,6 +758,30 @@ public:
         check(launch_mini_residual_read(weights_, blocks, current, site, output, stream_));
     }
 
+#if defined(__HIPCC__)
+    bool try_layer_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
+                             std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
+                             LayerVisit visit, MessagePath first_path) {
+        if (visit.pass != 0U || !residual_read_norm_enabled(current)) return false;
+        constexpr std::array paths{MessagePath::query, MessagePath::key, MessagePath::value};
+        std::array<const std::uint16_t*, paths.size()> gains{};
+        for (std::size_t q = 0; q < raw.size(); ++q) {
+            const auto path = first_path == MessagePath::moe ? first_path : paths[q];
+            gains[q] = weights_.bf16(mini_layer_parameter(
+                visit.physical_layer, mini_input_norm_suffix(visit, path))).data();
+        }
+        return try_residual_read_norm(blocks, current, site, raw, normalized, std::span(gains).first(raw.size()));
+    }
+
+    bool try_output_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current,
+                              MiniMutableRows raw, MiniMutableRows normalized) {
+        if (!residual_read_norm_enabled(current)) return false;
+        const auto* gain = weights_.bf16("norm.weight").data();
+        return try_residual_read_norm(blocks, current, "attn_res.output_query",
+                                      std::span(&raw, 1U), std::span(&normalized, 1U), std::span(&gain, 1U));
+    }
+#endif
+
     void capture_message_bank(const std::array<MiniConstRows, 2>& bank,
                               const std::array<MiniMutableRows, 2>& normalized) {
         check(launch_mini_capture_message_bank(bank, normalized, stream_));
@@ -861,6 +886,24 @@ public:
     }
 
 private:
+#if defined(__HIPCC__)
+    bool residual_read_norm_enabled(MiniConstRows current) const {
+        return chunk_kind_ != serve::ResidentAppendKind::prefill && current.size() == kHiddenWidth &&
+               exec::hip_decode::residual_fusion_enabled();
+    }
+
+    bool try_residual_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
+                                std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
+                                std::span<const std::uint16_t* const> gains) {
+        const auto result = core::residual_mix::try_launch_residual_read_norm(
+            blocks, current, weights_.f32(site), raw, normalized, gains, kHiddenWidth, 1e-6F, kMiniHipRmsEpsilon,
+            stream_);
+        if (!result) return false;
+        check(*result);
+        return true;
+    }
+#endif
+
     // Key / value convolution tape of a staged append (bound only for verify windows), or none.
     static float* tape_rows(std::span<float> tape) { return tape.empty() ? nullptr : tape.data(); }
 
@@ -909,6 +952,20 @@ public:
             convolution_first, round_sum, stream_));
         return true;
     }
+
+    template <class Groups>
+    bool try_convolve_add_lanes(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
+                                const Groups& groups, MiniMutableRows convolution, MiniConstRows residual,
+                                MiniMutableRows sum, bool convolution_first, bool round_sum) {
+        if (!programs_.active_cohort_lanes() || !exec::hip_decode::residual_fusion_enabled() ||
+            chunk_kind_ == serve::ResidentAppendKind::prefill) return false;
+        if (residual.size() != input.size() || sum.size() != input.size())
+            throw std::invalid_argument("Inkling 2 Mini: incompatible lane residual rows");
+        const auto* lhs = convolution_first ? convolution.data() : residual.data();
+        const auto* rhs = convolution_first ? residual.data() : convolution.data();
+        convolve_lanes(visit, path, input, groups, convolution, {lhs, rhs, sum.data(), sum.size(), round_sum});
+        return true;
+    }
 #endif
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
@@ -916,7 +973,8 @@ public:
     // `groups`: the visit's append groups (the windows of a mixed step), whose bound tapes give the tape plane.
     template <class Groups>
     void convolve_lanes(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
-                        const Groups& groups, MiniMutableRows output) {
+                        const Groups& groups, MiniMutableRows output,
+                        [[maybe_unused]] core::residual_mix::AddArgs add = {}) {
         if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: lane convolution without groups");
         const auto stream = static_cast<unsigned>(path);
         const auto history = groups.front().state.history[stream];
@@ -928,6 +986,14 @@ public:
         const state::LaneState<float> lanes{programs_.active_cohort_lanes()->lanes, programs_.active_cohort_lanes()->plane(kResidentLaneHistory, history.data()),
                                             programs_.active_cohort_lanes()->tape_plane(groups, stream)};
 #if defined(__HIPCC__)
+        if (add.output) {
+            constexpr auto plan = attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>();
+            check(core::causal_conv::launch_lanes_with_residual<attn_core::kPreparedGqaPostConvolutionRound,
+                                                               core::causal_conv::OrderedOps>(
+                plan, core::causal_conv::LaneArgs{rows_of(input), input.data(), weights, nullptr, lanes, output.data()},
+                add, stream_));
+            return;
+        }
         check(attn_core::enqueue_prepared_gqa_post_convolution_lanes<MiniPreparedGqaShape>(
             detail::MiniPreparedHipBackend{{stream_}}, rows_of(input), weights, input.data(), lanes, output.data()));
 #else

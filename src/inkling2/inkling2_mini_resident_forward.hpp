@@ -308,8 +308,13 @@ private:
             }
             MiniLayers::run(*this, first, last);
             if (last != kLogicalVisits) return;
-            residual_read(hidden_, "attn_res.output_query", 1);
-            backend_.norm(MiniConstRows(readout_[0]), "norm.weight", output);
+            bool output_ready = false;
+            if constexpr (requires { backend_.try_output_read_norm(blocks(), hidden_, readout_[0], output); })
+                output_ready = backend_.try_output_read_norm(blocks(), hidden_, readout_[0], output);
+            if (!output_ready) {
+                residual_read(hidden_, "attn_res.output_query", 1);
+                backend_.norm(MiniConstRows(readout_[0]), "norm.weight", output);
+            }
             capture_draft_tap(kLogicalVisits, output);
             capture_calibration(MiniCalibrationInput::head, 0U, MiniConstRows(output));
         }
@@ -353,15 +358,23 @@ private:
                     backend_.bind_paged_attention(visit, *session_, 0U, visit_state_.kv);
             }
 
-            if (physical != 0U) {
-                residual_read(hidden_, "attn_res.attn_queries." + std::to_string(physical - 1U), full ? 3U : 1U);
-            }
-            const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
-            backend_.layer_input(visit, MessagePath::query, q_raw, previous, attention_input_[0]);
             const bool separate = full || visit.pass != 0U;
-            if (separate) {
-                backend_.layer_input(visit, MessagePath::key, full ? readout_[1] : q_raw, previous, attention_input_[1]);
-                backend_.layer_input(visit, MessagePath::value, full ? readout_[2] : q_raw, previous, attention_input_[2]);
+            bool input_ready = false;
+            if (physical != 0U) {
+                const auto site = "attn_res.attn_queries." + std::to_string(physical - 1U);
+                const auto queries = full ? 3U : 1U;
+                input_ready = try_layer_read_norm(hidden_, site, queries, visit, MessagePath::query);
+                if (!input_ready) residual_read(hidden_, site, queries);
+            }
+            if (!input_ready) {
+                const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
+                backend_.layer_input(visit, MessagePath::query, q_raw, previous, attention_input_[0]);
+                if (separate) {
+                    backend_.layer_input(visit, MessagePath::key, full ? readout_[1] : q_raw, previous,
+                                         attention_input_[1]);
+                    backend_.layer_input(visit, MessagePath::value, full ? readout_[2] : q_raw, previous,
+                                         attention_input_[2]);
+                }
             }
             const MiniConstRows query = attention_input_[0], key = attention_input_[separate ? 1U : 0U],
                                 value = attention_input_[separate ? 2U : 0U];
@@ -399,9 +412,12 @@ private:
                              residual_, true, false);
             }
 
-            residual_read(residual_, "attn_res.mlp_queries." + std::to_string(physical), 1);
             // Attention has retired its reads before these scratch images are reused.
-            backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
+            const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
+            if (!try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
+                residual_read(residual_, mlp_site, 1U);
+                backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
+            }
             if constexpr (!Batched && requires { backend_.moe_tail_enabled(); }) {
                 const auto path = static_cast<unsigned>(MiniConvolutionStream::moe);
                 if (chunk_.rows == 1U && visit_state_.tape[path].empty() && backend_.moe_tail_enabled()) {
@@ -460,9 +476,22 @@ private:
             }
         }
 
+        auto blocks() const { return std::span<const MiniConstRows>(blocks_).first(block_count_); }
+
         void residual_read(MiniConstRows current, std::string_view name, unsigned queries) {
-            backend_.residual_read(std::span<const MiniConstRows>(blocks_).first(block_count_), current, name,
-                                   std::span<const MiniMutableRows>(readout_).first(queries));
+            backend_.residual_read(blocks(), current, name, std::span(readout_).first(queries));
+        }
+
+        bool try_layer_read_norm(MiniConstRows current, std::string_view site, unsigned queries,
+                                 LayerVisit visit, MessagePath path) {
+            if constexpr (requires {
+                backend_.try_layer_read_norm(blocks(), current, site, std::span(readout_), std::span(attention_input_),
+                                             visit, path);
+            }) {
+                return backend_.try_layer_read_norm(blocks(), current, site, std::span(readout_).first(queries),
+                                                    std::span(attention_input_).first(queries), visit, path);
+            }
+            return false;
         }
 
         void convolve(LayerVisit visit, MiniConvolutionStream stream, MiniConstRows input,
@@ -497,6 +526,13 @@ private:
                           MiniMutableRows convolution, MiniConstRows residual, MiniMutableRows sum,
                           bool convolution_first, bool round_sum) {
             const auto try_fused = [&] {
+                if constexpr (Batched && requires {
+                    backend_.try_convolve_add_lanes(visit, stream, input, visit_groups_, convolution, residual, sum,
+                                                    convolution_first, round_sum);
+                }) {
+                    return backend_.try_convolve_add_lanes(visit, stream, input, visit_groups_, convolution, residual,
+                                                            sum, convolution_first, round_sum);
+                }
                 if constexpr (!Batched && requires {
                     backend_.try_convolve_add(visit, stream, input, visit_state_.history[0], convolution, residual, sum,
                                               convolution_first, round_sum);

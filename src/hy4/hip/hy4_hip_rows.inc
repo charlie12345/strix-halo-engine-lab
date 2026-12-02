@@ -131,7 +131,7 @@ void allocate_verify() {
         vr.engram_window_host = static_cast<std::uint8_t*>(vr.engram_window_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
     if (verify_window && vr.max > kIdxRatio && strix::envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false)) {
         std::vector<std::uint32_t> starts(context / kIdxRatio);
-        for (std::size_t g = 0; g < starts.size(); ++g) starts[g] = static_cast<std::uint32_t>(g * kIdxRatio);
+        for (std::size_t group = 0; group < starts.size(); ++group) starts[group] = static_cast<std::uint32_t>(group * kIdxRatio);
         if (!starts.empty()) {
             vr.group_positions = alloc<std::uint32_t>(starts.size());
             vr.group_output = alloc<float>(((R + kIdxRatio - 1U) / kIdxRatio) * kIdxDim);

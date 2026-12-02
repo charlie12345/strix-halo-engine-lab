@@ -5,6 +5,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -303,6 +304,73 @@ void test_canonical(const Fixture& f, unsigned first) {
     std::printf("LONGKV_HIP_POSITION first=%u rows=%u paged_bitwise=PASS width_bitwise=PASS\n", first, kDecodeRows);
 }
 
+void test_paged_million() {
+    namespace grouped = strix::attn::kv_grouped_rows;
+    constexpr auto form = strix::kv::Form::bf16;
+    static_assert(dense::packed_decode::supported<dense::PreparedPagedRowPolicy<Decode, form>>);
+    constexpr unsigned context = 1U << 20U, rows = 3U, first = context - rows;
+    constexpr unsigned page_rows = grouped::page_rows_for(form);
+    constexpr unsigned page_count = context / page_rows;
+    constexpr std::size_t plane_elements = std::size_t{page_rows} * kKvWidth;
+    constexpr std::size_t plane_bytes = plane_elements * sizeof(std::uint16_t);
+    constexpr std::size_t output_elements = std::size_t{rows} * kQWidth;
+    const auto splits = dense::lane_key_splits(context - 1U, 0U);
+    if (splits != dense::kKeySplitMaxChunks) throw std::runtime_error("1M fixture must exercise the split limit");
+
+    // Publish a full logical directory. Two read-only prefix pages are aliased
+    // throughout it, and the final page is private to the three appended rows.
+    std::vector<std::uint16_t> image(6U * plane_elements);
+    for (std::size_t i = 0U; i < image.size(); ++i) image[i] = encode(sample(static_cast<std::uint32_t>(i) ^ 53U));
+    const auto storage = upload(image);
+    std::vector<std::uintptr_t> addresses(page_count);
+    for (unsigned p = 0U; p + 1U < page_count; ++p) {
+        addresses[p] = reinterpret_cast<std::uintptr_t>(storage.get() + 2U * (p % 2U) * plane_elements);
+    }
+    addresses.back() = reinterpret_cast<std::uintptr_t>(storage.get() + 4U * plane_elements);
+    const auto table = upload(addresses);
+    const grouped::Pages pages{table.get(), 0U, plane_bytes, {}, page_rows};
+    std::array<grouped::Lane, rows> lanes{};
+    for (unsigned r = 0U; r < rows; ++r) lanes[r] = {pages, first + r};
+
+    const auto q = upload(samples(output_elements, 15U));
+    const auto k = upload(samples(rows * kKvWidth, 11U));
+    const auto v = upload(samples(rows * kKvWidth, 63U));
+    const auto bias = upload(samples(rows * kHeads * ink::kRelativeExtent, 32U));
+    const auto sinks = upload(samples(rows * kHeads, 81U));
+    const auto zero = upload(std::vector<std::uint16_t>(kDim));
+    const auto failure = upload(std::vector<unsigned>{0U});
+    const auto expected = allocate<float>(output_elements);
+    const auto output = allocate<float>(output_elements);
+    const auto scratch_size = rows * dense::lane_workspace_floats(kHeads, kDim);
+    const auto scratch = allocate<float>(scratch_size);
+    const std::span<float> workspace(scratch.get(), scratch_size);
+    const dense::PreparedBf16Cache cache{nullptr, nullptr, zero.get(), context, false};
+    const auto input = [&](unsigned r, unsigned count, float* dst) {
+        return strix::attn_core::PreparedGqaAttentionRows{q.get() + r * kQWidth, k.get() + r * kKvWidth,
+            v.get() + r * kKvWidth, bias.get() + r * kHeads * ink::kRelativeExtent, sinks.get() + r * kHeads,
+            dst + r * kQWidth, first + r, count};
+    };
+    check(hipMemset(expected.get(), 0xff, output_elements * sizeof(float)));
+    check(hipMemset(output.get(), 0xff, output_elements * sizeof(float)));
+    for (unsigned r = 0U; r < rows; ++r) {
+        check(dense::append_prepared_paged_rows<Decode, true>(kKvHeads, 0U, ink::kRelativeExtent,
+            input(r, 1U, expected.get()), cache, pages, form, failure.get(), nullptr, workspace, splits));
+    }
+    check(dense::append_prepared_paged_lanes<Decode, true>(kKvHeads, 0U, ink::kRelativeExtent,
+        input(0U, rows, output.get()), cache, lanes, form, failure.get(), nullptr, workspace));
+    check(hipDeviceSynchronize());
+
+    unsigned failed = 0U;
+    std::vector<float> a(output_elements), b(output_elements);
+    check(hipMemcpy(&failed, failure.get(), sizeof(failed), hipMemcpyDeviceToHost));
+    check(hipMemcpy(a.data(), expected.get(), a.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(b.data(), output.get(), b.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (failed || !std::ranges::all_of(a, [](float x) { return std::isfinite(x); }) || !same_bits(a, b))
+        throw std::runtime_error("1M paged BF16 cohort differs from serial Split-KV");
+    std::printf("LONGKV_HIP_1M context=%u rows=%u splits=%u packed=%u serial_bitwise=PASS\n",
+                context, rows, splits, static_cast<unsigned>(dense::packed_hip_decode_attention_enabled()));
+}
+
 void test_decode(const Fixture& f, unsigned context) {
     const auto a = f.args(context - 1U, 1U);
     const auto p = f.paged<Paged>(a);
@@ -354,6 +422,10 @@ int main(int argc, char** argv) {
             const std::string_view mode(argv[1]);
             if (mode == "--single-query-smoke" || mode == "--single-query-bench") {
                 single_query_fixture(mode == "--single-query-bench");
+                return 0;
+            }
+            if (mode == "--paged-1m-smoke") {
+                test_paged_million();
                 return 0;
             }
             throw std::runtime_error("unknown attention fixture mode");

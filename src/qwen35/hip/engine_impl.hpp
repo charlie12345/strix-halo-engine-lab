@@ -439,6 +439,7 @@ struct HipEngine::Impl {
         // Split MTP drafter (STRIX_TP_SPLIT_DRAFT): the MTP layer and the draft head by the trunk's shares + split argmax.
         bool split_draft = false;
         int* didx = nullptr;  // kMaxRows: joined subset argmax (compact column) before the id map
+        std::vector<strix::pair::tp::Segment> qkv_channels, value_heads;
         std::vector<double> rates;
         std::uint64_t gathers = 0;
         std::string receipt;
@@ -500,6 +501,7 @@ struct HipEngine::Impl {
     }
 
     void enable_tp(unsigned rank, const std::vector<double>& rates, HipEngine::TpGather gather, bool full_logits);
+    void slice_tp_state();
 
     HipRowsOut run_tp(const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer);
 

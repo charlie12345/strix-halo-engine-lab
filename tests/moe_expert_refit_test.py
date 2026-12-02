@@ -79,6 +79,54 @@ def score(parts, physical_ref, rows, diagonal):
     return score
 
 
+def check_mxfp8_seed(refit, capture, root, manifest):
+    # Powers of two encoded independently as E4M3, with distinct scales and row order.
+    checkpoint = root / "mxfp8.safetensors"
+    row = bytes([0x38, 0x40, 0xc4, 0x44, 0x48, 0xcb, 0x4d, 0xcf] * 4)
+    values = [1.0, 2.0, -3.0, 3.0, 4.0, -5.5, 6.5, -7.5] * 4
+    mxfp8_scales = [122, 123, 124, 125]
+    logical = [value * 2.0 ** (exp - 127) for exp in mxfp8_scales for value in values]
+    physical = [logical[r * 32 + c] for r in (0, 2, 1, 3) for c in range(32)]
+    safetensors(checkpoint, {
+        "mxfp8": ("F8_E4M3", [2, 4, 32], row * 8),
+        "scales": ("U8", [2, 4, 1], bytes(mxfp8_scales * 2)),
+    })
+    plan = root / "mxfp8-plan.json"
+    seed = root / "mxseed"
+    plan.write_text(json.dumps({
+        "format": "strix-moe-affine4-refit/v1",
+        "banks": [{"source": "mxseed/layer.safetensors", "metadata": {"source": "mx"},
+                   "projections": [{"prefix": "mix", "reference": checkpoint.name, "tensor": "mxfp8",
+                                    "reference_scales": "scales", "consumer": "mix.{expert}.gate",
+                                    "shared_consumer": "mix.{expert}.up",
+                                    "reference_order": "split-to-interleaved"}]}],
+    }))
+    run(refit, "seed", plan, seed)
+    repeat = root / "seed4"
+    run(refit, "seed", plan, repeat, "--threads", "4")
+    assert (seed / "layer.safetensors").read_bytes() == (repeat / "layer.safetensors").read_bytes()
+    assert (seed / "seed.json").read_bytes() == (repeat / "seed.json").read_bytes()
+    header, parts = read_tensors(seed / "layer.safetensors")
+    assert header["__metadata__"] == {"source": "mx"}
+    receipt = json.loads((seed / "seed.json").read_bytes())["banks"][0]["projections"][0]
+    assert receipt["values"] == 256
+    assert receipt["energy"] == 2 * sum(value * value for value in physical)
+    assert abs(receipt["squared_error"] - 2 * score(parts, physical, 4, [1.0] * 32)) < 1e-8
+
+    fit = moments(capture, root, "mxfp8-fit", [121, 122], [[1.0] * 32])
+    out = root / "mxout"
+    run(refit, plan, fit, manifest, out)
+    after = json.loads((out / "refit.json").read_bytes())["banks"][0]["projections"][0]
+    assert after["fitted"] == 1 and after["fit_after"] <= after["fit_before"]
+    assert abs(after["fit_before"] - receipt["squared_error"] / 2) < 1e-8
+
+    safetensors(checkpoint, {"mxfp8": ("F8_E4M3", [2, 4, 32], row * 8),
+                             "scales": ("U8", [2, 4, 1], bytes([255] * 8))})
+    bad = root / "bad-seed"
+    run(refit, "seed", plan, bad, fail="block scale must be finite")
+    assert not bad.exists() and not (root / "bad-seed.tmp").exists()
+
+
 def check_full_expert_inventory(refit, capture, root, manifest):
     # Exercise strict coverage and all banks with a small projection geometry.
     data = root / "inventory"
@@ -198,6 +246,7 @@ def main():
         run(refit, plan, fit, manifest, out, fail="already exists")
         assert seed.read_bytes() == immutable_seed
         check_full_expert_inventory(refit, capture, root, manifest)
+        check_mxfp8_seed(refit, capture, root, manifest)
 
 
 if __name__ == "__main__":

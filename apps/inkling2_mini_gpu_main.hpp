@@ -727,7 +727,9 @@ int main(int argc, char** argv) {
             tensor_formats.target() ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
-                 return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention) &&
+                 const bool w6 = options.tier.profile == strix::profile::Name::turbo &&
+                     (band.lever == kMiniW6Head || band.lever == kMiniW6Attention);
+                 return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention || w6) &&
                         band.device == early.scope.device_class;
              }));
         if (needs_resident && (program_options.requested || program_options.latency_forms_set ||

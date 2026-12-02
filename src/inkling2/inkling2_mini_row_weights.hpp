@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/lowprec_resident_projection.hpp"
+#include "strix/env_flags.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_checkpoint.hpp"
 #include "inkling2_mini_resident_weights.hpp"
@@ -50,10 +51,13 @@ public:
         if (const auto status = source.open(checkpoint); !status) throw std::runtime_error(status.detail);
         const auto device = tensor_projection::Device::current();
         tensor_projection::WorkspaceShape scratch;
+        lowprec::w6::Pack w6_pack(formats.w6_head || formats.w6_attention
+            ? envcfg::text("STRIX_TENSOR_W6_TARGET_PACK") : nullptr);
         std::size_t packed_bytes = 0U, source_bytes = 0U;
         const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k,
-                              unsigned projection_rows) {
-            const auto* tensor = source.find(std::string(kMiniTextTensorPrefix) + std::string(name));
+                              unsigned projection_rows, lowprec::TensorSchedule schedule) {
+            const auto full_name = std::string(kMiniTextTensorPrefix) + std::string(name);
+            const auto* tensor = source.find(full_name);
             if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
                 tensor->shape.dims[1] != k || tensor->shape.dims[0] < n)
                 throw std::invalid_argument("invalid BF16 source for tensor format " + std::string(name));
@@ -61,14 +65,18 @@ public:
             if (const auto status = weight::subslice(tensor->payload, {0U, std::uint64_t{n} * k * sizeof(std::uint16_t)},
                                                      rows); !status)
                 throw std::runtime_error(status.detail);
-            auto image = Image::load(format, device, rows, n, k, stream, formats.activation8);
+            const auto packed = schedule != lowprec::TensorSchedule::incumbent
+                ? w6_pack.find(full_name, *tensor, n, k) : std::nullopt;
+            auto image = Image::load(format, device, rows, n, k, stream, formats.activation8, schedule, packed);
             image->include_workspace(scratch, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
             return image;
         };
+        using enum lowprec::TensorSchedule;
         if (formats.head != lowprec::TensorWeight::bf16)
-            head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth, head_rows);
+            head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth, head_rows,
+                        formats.w6_head ? w6_decode : incumbent);
         if (formats.attention()) {
             for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
                 const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -78,8 +86,10 @@ public:
                     const auto format = mini_projection_format(formats, role);
                     if (format == lowprec::TensorWeight::bf16) continue;
                     const auto spec = mini_attention_projection_spec(role);
+                    const auto schedule = !formats.w6_attention ? incumbent :
+                        role == MiniAttentionProjection::output ? w6_attention_output : w6_decode;
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
-                                       spec.output_width, spec.input_width, max_rows);
+                                       spec.output_width, spec.input_width, max_rows, schedule);
                 }
             }
         }

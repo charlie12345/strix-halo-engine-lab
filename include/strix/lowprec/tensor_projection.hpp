@@ -15,6 +15,16 @@ namespace strix::lowprec {
 // accumulator are shared across the head, attention and draft projections.
 enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
+enum class TensorSchedule : std::uint8_t { incumbent, w6_decode, w6_attention_output };
+inline constexpr unsigned kTensorW6SmallRows = 16U;
+inline constexpr unsigned kTensorW6HipTile = 64U;
+
+[[nodiscard]] constexpr unsigned tensor_projection_live_splits(TensorSchedule schedule, unsigned rows,
+    unsigned inputs, unsigned incumbent) noexcept {
+    if (schedule != TensorSchedule::w6_attention_output) return incumbent;
+    return rows != 0U && rows <= kTensorW6SmallRows && inputs != 0U && inputs % (4U * 32U) == 0U ? 4U : 1U;
+}
+
 
 [[nodiscard]]
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -66,6 +76,7 @@ inline constexpr std::array kTensorProjectionCapabilities{
     TensorProjectionCapability{"e4m3-row-bf16-mma@1", TensorWeight::e4m3_row, InstructionFamily::nv_blackwell, 0, true, true},
     TensorProjectionCapability{"int8-row-bf16-wmma@1", TensorWeight::int8_row, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"e4m3-row-bf16-wmma@1", TensorWeight::e4m3_row, InstructionFamily::rdna_wmma, 32, true, false},
+    TensorProjectionCapability{"q6p32-bf16-mma@1", TensorWeight::w6_group32, InstructionFamily::nv_blackwell, 32, true, true},
     TensorProjectionCapability{"q6p32-bf16-wmma@1", TensorWeight::w6_group32, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"q8-0-bf16-wmma@1", TensorWeight::w8_group32, InstructionFamily::rdna_wmma, 32, true, false},
 };

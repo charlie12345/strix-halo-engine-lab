@@ -255,7 +255,7 @@ template <class Schedule, TensorWeight Format, bool Split>
 __global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const std::uint16_t* a16, unsigned rows,
                                                           unsigned splits, float* partials) {
     auto projection = group.projections[Split ? 0U : blockIdx.z];
-    const unsigned column = blockIdx.x * tile::kBN;
+    const unsigned column = blockIdx.x * Schedule::kColumns;
     if (column >= projection.outputs) return;
     unsigned first = 0U;
     tile::Args shape{};
@@ -299,7 +299,7 @@ struct Reduce {
 template <class Schedule, TensorWeight Format, bool Split>
 hipError_t launch(Group group, const std::uint16_t* activations, unsigned rows, unsigned columns, unsigned count,
                   hipStream_t stream, unsigned splits, float* partials) {
-    const dim3 grid(1U + (columns - 1U) / tile::kBN, 1U + (rows - 1U) / Schedule::kRows, Split ? splits : count);
+    const dim3 grid(1U + (columns - 1U) / Schedule::kColumns, 1U + (rows - 1U) / Schedule::kRows, Split ? splits : count);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm<Schedule, Format, Split>), grid, dim3(Schedule::kThreads), 0U, stream,
                          group, activations, rows, splits, partials);
     return hipGetLastError();
@@ -308,8 +308,17 @@ hipError_t launch(Group group, const std::uint16_t* activations, unsigned rows, 
 template <TensorWeight Format, bool Split>
 hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows, unsigned width,
                     unsigned columns, unsigned count, hipStream_t stream, unsigned splits = 1U,
-                    float* partials = nullptr) {
+                    float* partials = nullptr, bool narrow = false) {
     const unsigned partition = width / splits;
+    if constexpr (Format == TensorWeight::w6_group32) {
+        if (narrow && rows <= kTensorW6SmallRows) {
+            if (partition % 64U == 0U)
+                return launch<tile::TileSchedule<1U, 1U, 64U, 64U>, Format, Split>(
+                    group, activations, rows, columns, count, stream, splits, partials);
+            return launch<tile::TileSchedule<1U, 1U, 32U, 64U>, Format, Split>(
+                group, activations, rows, columns, count, stream, splits, partials);
+        }
+    }
     if (rows <= 16U && partition % 64U == 0U)
         return launch<tile::TileSchedule<1U, 1U, 64U>, Format, Split>(
             group, activations, rows, columns, count, stream, splits, partials);
@@ -352,7 +361,7 @@ hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows
 // One projection with optional split-K and an explicit destination row pitch.
 [[nodiscard]] inline hipError_t project_packed(detail::PackedProjection projection,
     const std::uint16_t* activations, unsigned rows, unsigned splits, TensorWeight format,
-    std::span<float> partials, hipStream_t stream) {
+    std::span<float> partials, hipStream_t stream, bool narrow = false) {
     const auto plan = row_weight_plan(rows, projection.outputs, projection.width, splits);
     if (!plan || !projection.bytes || !projection.output || projection.pitch < projection.outputs || !activations ||
         !policy::rows_admitted(rows) || projection.width % splits != 0U || projection.width / splits % 32U != 0U ||
@@ -362,9 +371,9 @@ hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows
     const auto launch = [&]<TensorWeight Format>() {
         if (splits == 1U)
             return detail::dispatch<Format, false>(group, activations, rows, projection.width,
-                projection.outputs, 1U, stream);
+                projection.outputs, 1U, stream, 1U, nullptr, narrow);
         const auto result = detail::dispatch<Format, true>(group, activations, rows, projection.width,
-            projection.outputs, 1U, stream, splits, partials.data());
+            projection.outputs, 1U, stream, splits, partials.data(), narrow);
         if (result != hipSuccess) return result;
         return core::pointwise::elements(std::size_t{rows} * projection.outputs,
             detail::Reduce<Format>{projection, partials.data(), std::size_t{rows} * projection.outputs, splits}, stream);

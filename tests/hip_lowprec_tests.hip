@@ -172,11 +172,16 @@ int main() try {
     if (strix::hip::arch::base_name(properties.gcnArchName) != "gfx1151" || properties.warpSize != 32) return 77;
     const Stream stream;
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                           lp::TensorSchedule::w6_attention_output);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                           lp::TensorSchedule::w6_attention_output, 1184U);
     strix::test::tensor_projection_fixture(lp::TensorWeight::w8_group32, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, stream.handle, true);
     strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, stream.handle);
-    strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, stream.handle, false, 256U);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, stream.handle, false,
+                                           lp::TensorSchedule::incumbent, 256U);
     std::cout << "TENSOR_PROJECTION HIP PASS\n";
 
 

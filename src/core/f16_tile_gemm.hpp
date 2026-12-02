@@ -105,25 +105,27 @@ inline bool fits(const Args& p) {
 // register prefetch of the next stage, WMMAs. Every form runs one
 // WMMA chain per output from +0 over the K16 units in ascending order with rows at (row % 16), columns at (column % 16) and
 // k at (k % 16) of each fragment, so all forms store the same bits.
-template <unsigned RowTiles = 2, unsigned WavesM = 4, unsigned StageK = kBK>
+template <unsigned RowTiles = 2, unsigned WavesM = 4, unsigned StageK = kBK, unsigned Columns = kBN>
 struct TileSchedule {
     // 1-tile rows and 1..2 row waves serve decode-height expert tiles (grouped_microscaled::NarrowSchedule).
     static_assert((RowTiles == 1U || RowTiles == 2U || RowTiles == 4U) &&
                   (WavesM == 1U || WavesM == 2U || WavesM == 4U || WavesM == 8U) && (StageK == 32U || StageK == 64U));
     static constexpr unsigned kRowTiles = RowTiles, kWavesM = WavesM, kStageK = StageK;
-    static constexpr unsigned kRows = 16U * RowTiles * WavesM, kThreads = 64U * WavesM, kUnits = StageK / 16U;
+    static_assert(Columns == kBN || Columns == 64U);
+    static constexpr unsigned kColumns = Columns;
+    static constexpr unsigned kRows = 16U * RowTiles * WavesM, kThreads = (Columns / 2U) * WavesM, kUnits = StageK / 16U;
     static constexpr unsigned kPitch = StageK / 2U + 4U;  // dwords per LDS row: data + 4 pad
-    static constexpr unsigned kAChunks = kRows * kUnits / kThreads, kWChunks = kBN * kUnits / kThreads;  // per thread
-    static_assert(kRows * kUnits % kThreads == 0U && kBN * kUnits % kThreads == 0U && kWChunks >= 1U);
+    static constexpr unsigned kAChunks = kRows * kUnits / kThreads, kWChunks = Columns * kUnits / kThreads;  // per thread
+    static_assert(kRows * kUnits % kThreads == 0U && Columns * kUnits % kThreads == 0U && kWChunks >= 1U);
     // Descriptor shapes the schedule takes: every K16 step of a stage exists (inputs a multiple of StageK, so no stage
     // reads past an activation row or packed weight column) and whole 128-output CTAs. gemm_packed_bf16 refuses any
     // other shape before the grid.
     static constexpr bool admits(unsigned inputs, unsigned outputs) {
-        return inputs >= StageK && inputs % StageK == 0U && outputs >= kBN && outputs % kBN == 0U;
+        return inputs >= StageK && inputs % StageK == 0U && outputs >= Columns && outputs % Columns == 0U;
     }
     struct alignas(16) Storage {
         std::uint32_t a[kRows][kPitch];  // row r: StageK FP16 / BF16 values of k (low half first)
-        std::uint32_t b[kBN][kPitch];    // column n: StageK values of k
+        std::uint32_t b[Columns][kPitch];    // column n: StageK values of k
     };
     // The paired epilogue exchanges 2 x 8 rows x 64 columns FP32 per wave through the stage memory.
     static_assert(sizeof(Storage) >= 2U * WavesM * 8U * 64U * sizeof(float) && sizeof(Storage) <= 65536U);

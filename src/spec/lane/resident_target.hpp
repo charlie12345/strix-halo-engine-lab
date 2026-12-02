@@ -10,6 +10,7 @@
 #include "core/gemv_rows.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #else
+#include "cuda/core/lowprec/row_weight.cuh"
 #include "strix/cuda_core/types.hpp"
 #endif
 
@@ -125,6 +126,11 @@ public:
 #if defined(__HIPCC__)
             if (const auto view = head.w6_weights(); view.base) {
                 run(lowprec::hip_backend::w6::ScalarMatrix{view});
+                return;
+            }
+#else
+            if (const auto view = head.w6_weights(); view.base) {
+                run(cuda::core::lowprec::Q6P32ScalarMatrix{view});
                 return;
             }
 #endif

@@ -3,6 +3,7 @@
 #include "gemm_q.cuh"
 #include "../common.cuh"
 #include "core/row_transforms.hpp"
+#include "strix/lowprec/q6p32.hpp"
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 
@@ -27,6 +28,38 @@ __device__ std::uint32_t pair_bytes(lp::OperandView view, std::size_t row, std::
     const auto lo = lp::operand::raw_code(bound, row, k);
     const auto hi = end - k >= 2U ? lp::operand::raw_code(bound, row, k + 1U) : 0U;
     return lo | (hi << 8U);
+}
+
+// Every W6 K16 fragment uses one group scale and the same chunked
+// low/high planes consumed by HIP. A row with an even number of groups
+// keeps both code planes dword aligned.
+struct Group6Pair {
+    const std::uint8_t* row;
+    q6p::BlockOffsets offset;
+    float scale;
+    bool aligned;
+
+    __device__ std::uint32_t word(const std::uint8_t* bytes) const {
+        return aligned ? __ldg(reinterpret_cast<const std::uint32_t*>(bytes)) : load_word<4>(bytes);
+    }
+
+    __device__ std::uint32_t bf16(unsigned pair) const {
+        const auto half = pair / 16U;
+        const auto in = pair % 16U;
+        const auto low = word(row + offset.qs + half * 8U + (in / 8U) * 4U);
+        const auto high = word(row + offset.qh + half * 4U);
+        const auto lo = scale * static_cast<float>(q6p::tile_code(low, high, in));
+        const auto hi = scale * static_cast<float>(q6p::tile_code(low, high, in + 1U));
+        return std::uint32_t{formats::scalar_float::bf16_encode(lo)} |
+               (std::uint32_t{formats::scalar_float::bf16_encode(hi)} << 16U);
+    }
+};
+
+__device__ inline Group6Pair group6_pair(lp::OperandView view, std::size_t row, std::size_t width, std::size_t k) {
+    const auto* data = static_cast<const std::uint8_t*>(view.data) + row * view.row_stride_bytes;
+    const auto offset = q6p::block_offsets(width, k / 32U);
+    const auto scale = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const std::uint16_t*>(data + offset.d))));
+    return {data, offset, scale, (view.row_stride_bytes % 4U == 0U || row % 2U == 0U)};
 }
 
 template <lp::Format A, lp::Format W>
@@ -59,11 +92,13 @@ __device__ inline float finish_row_weight(float value, lp::RowWeightEpilogue epi
     return value;
 }
 
-template <bool AlignedFp32 = false>
+template <bool AlignedFp32 = false, bool Group6 = false>
 __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contract, lp::RowWeightEpilogue epilogue,
                                     float softcap, std::size_t row, std::size_t col, float dot) {
     const float scale = [&] {
-        if constexpr (AlignedFp32) {
+        if constexpr (Group6) {
+            return 1.0F;
+        } else if constexpr (AlignedFp32) {
             const auto* scales = static_cast<const std::uint8_t*>(args.b.scales);
             return *reinterpret_cast<const float*>(scales + col * args.b.scale_row_stride_bytes);
         } else {
@@ -79,7 +114,7 @@ __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contrac
     }
 }
 
-template <lp::Format A, lp::Format W, unsigned TilesM = 1U>
+template <lp::Format A, lp::Format W, unsigned TilesM = 1U, bool Group6 = false>
 __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t n_tiles,
                                    std::size_t tile_count, std::size_t splits, float* partials,
                                    lp::RowWeightEpilogue epilogue, float softcap) {
@@ -100,7 +135,16 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
     const unsigned live = args.m - tile.m > kTileM ? TilesM : 1U;
     for (auto base = range.first; base < range.end; base += 16U) {
         std::uint32_t b[2];
-        tile.weights<2U>(b, [&](std::size_t row, unsigned j) {
+        if constexpr (Group6) {
+            const auto col = tile.n + tile.group;
+            b[0] = b[1] = 0U;
+            if (col < args.n) {
+                const auto group = group6_pair(args.b, col, args.k, base);
+                const auto pair = static_cast<unsigned>(base % 32U) + 2U * tile.lane_in_group;
+                b[0] = group.bf16(pair);
+                b[1] = group.bf16(pair + 8U);
+            }
+        } else tile.weights<2U>(b, [&](std::size_t row, unsigned j) {
             if constexpr (TilesM == 1U) {
                 return mixed_word<A, W>(pair_bytes<W>(args.b, row, args.n, base + j, range.end));
             } else {
@@ -137,7 +181,7 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
         for (unsigned slot = 0U; slot < 4U; ++slot) {
             const auto row = tile.m + m * kTileM + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
             if (row >= args.m || col >= args.n) continue;
-            if (splits == 1U) store_mixed<TilesM != 1U>(args, contract, epilogue, softcap, row, col, acc[m][slot]);
+            if (splits == 1U) store_mixed<TilesM != 1U, Group6>(args, contract, epilogue, softcap, row, col, acc[m][slot]);
             else partials[(split * args.m + row) * args.n + col] = acc[m][slot];
         }
     }
@@ -154,7 +198,7 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
 #endif
 }
 
-template <class = void>
+template <bool Group6 = false>
 __global__ void row_weight_reduce(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t splits,
                                   const float* partials, lp::RowWeightEpilogue epilogue, float softcap) {
     const auto cell = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
@@ -165,7 +209,7 @@ __global__ void row_weight_reduce(lp::GemmQArgs args, lp::GemmQContract contract
     float dot = partials[cell];
     for (std::size_t split = 1U; split < splits; ++split)
         dot = __fadd_rn(dot, partials[split * cells + cell]);
-    store_mixed(args, contract, epilogue, softcap, cell / args.n, cell % args.n, dot);
+    store_mixed<false, Group6>(args, contract, epilogue, softcap, cell / args.n, cell % args.n, dot);
 }
 
 template <class Tile>
@@ -194,6 +238,17 @@ cudaError_t dispatch_mixed(bool pdl, void (*kernel)(KArgs...), unsigned blocks, 
 
 } // namespace detail
 
+struct Q6P32ScalarMatrix {
+    q6p::Tensor weights;
+
+    __device__ float load(std::size_t row, unsigned column) const {
+        const lp::OperandView view{.data = weights.base, .row_stride_bytes = q6p::q6p32_bytes(1U, weights.cols)};
+        const auto group = detail::group6_pair(view, row, weights.cols, column);
+        const auto bits = group.bf16((column % 32U) & ~1U);
+        return __uint_as_float((column % 2U == 0U ? bits : bits >> 16U) << 16U);
+    }
+};
+
 struct RowWeightLaunch {
     using Producer = void (*)(lp::GemmQArgs, lp::GemmQContract, std::size_t, std::size_t, std::size_t, float*,
                               lp::RowWeightEpilogue, float);
@@ -203,6 +258,7 @@ struct RowWeightLaunch {
     bool pdl{};
     Producer reuse_producer{};
     unsigned reuse_min_blocks{};
+    bool group6{};
 };
 
 // Keep the pack identity and image generation alongside this body identity.
@@ -211,7 +267,7 @@ inline std::string row_weight_execution_identity(const RowWeightLaunch& launch, 
     if (!launch.producer || !launch.plan) return {};
     using enum lp::Format;
     const auto& contract = launch.contract;
-    const std::string_view w = contract.b.format == int8 ? "int8" : "e4m3";
+    const std::string_view w = launch.group6 ? "q6p32" : contract.b.format == int8 ? "int8" : "e4m3";
     const std::string_view a = lp::format_info(contract.a.format).name;
     const std::string_view out = lp::format_info(contract.output).name;
     const std::string_view tail = epilogue == lp::RowWeightEpilogue::bf16_softcap ? "bf16-softcap" :
@@ -219,6 +275,29 @@ inline std::string row_weight_execution_identity(const RowWeightLaunch& launch, 
     return "row-mma-splitk@1/" + std::string(w) + "/" + std::string(a) + "/" + std::string(out) +
            "/" + std::string(tail) + "/" + std::to_string(launch.plan.k) + "/" + std::to_string(launch.plan.splits);
 }
+
+namespace detail {
+inline cudaError_t bind_row_weight_kernels(const lp::GemmQContract& contract, lp::RowWeightPlan plan,
+    lp::DeviceCaps caps, bool request_pdl, RowWeightLaunch& output, unsigned reuse_min_blocks,
+    RowWeightLaunch::Producer producer, RowWeightLaunch::Producer reuse, bool group6 = false) {
+    cudaFuncAttributes image{};
+    if (const auto error = cudaFuncGetAttributes(&image, producer); error != cudaSuccess) return error;
+    if (image.ptxVersion < 80) return cudaErrorNotSupported;
+    bool pdl = request_pdl && image.ptxVersion >= 90 && cuda_core::pdl_enabled() &&
+               (caps.family == lp::InstructionFamily::nv_wgmma || caps.family == lp::InstructionFamily::nv_blackwell);
+    if (pdl && plan.splits > 1U) {
+        if (const auto error = cudaFuncGetAttributes(&image, (group6 ? detail::row_weight_reduce<true> : detail::row_weight_reduce<>)); error != cudaSuccess)
+            return error;
+        pdl = image.ptxVersion >= 90;
+    }
+    if (reuse) {
+        if (const auto error = cudaFuncGetAttributes(&image, reuse); error != cudaSuccess) return error;
+        if (image.ptxVersion < (pdl ? 90 : 80)) reuse = nullptr;
+    }
+    output = {producer, contract, plan, pdl, reuse, reuse_min_blocks, group6};
+    return cudaSuccess;
+}
+} // namespace detail
 
 // Bind the operation and image outside stream capture. A mixed body requires
 // the actual A16 matrix class, even when the device also advertises INT8/FP8.
@@ -239,24 +318,21 @@ inline cudaError_t prepare_row_weight(const lp::GemmQContract& contract, lp::Row
         return contract.b.format == int8 ? row_weight_produce<fp16, int8, TilesM> :
                                           row_weight_produce<fp16, fp8_e4m3, TilesM>;
     };
-    const auto producer = select.template operator()<1U>();
-    cudaFuncAttributes image{};
-    if (const auto error = cudaFuncGetAttributes(&image, producer); error != cudaSuccess) return error;
-    if (image.ptxVersion < 80) return cudaErrorNotSupported;
-    bool pdl = request_pdl && image.ptxVersion >= 90 && cuda_core::pdl_enabled() &&
-               (caps.family == lp::InstructionFamily::nv_wgmma || caps.family == lp::InstructionFamily::nv_blackwell);
-    if (pdl && plan.splits > 1U) {
-        if (const auto error = cudaFuncGetAttributes(&image, detail::row_weight_reduce<>); error != cudaSuccess)
-            return error;
-        pdl = image.ptxVersion >= 90;
-    }
-    auto reuse = reuse_min_blocks == 0U ? nullptr : select.template operator()<2U>();
-    if (reuse) {
-        if (const auto error = cudaFuncGetAttributes(&image, reuse); error != cudaSuccess) return error;
-        if (image.ptxVersion < (pdl ? 90 : 80)) reuse = nullptr;
-    }
-    output = {producer, contract, plan, pdl, reuse, reuse_min_blocks};
-    return cudaSuccess;
+    return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse_min_blocks,
+        select.template operator()<1U>(), reuse_min_blocks == 0U ? nullptr : select.template operator()<2U>());
+}
+
+inline cudaError_t prepare_q6p_row_weight(lp::RowWeightPlan plan, lp::DeviceCaps caps, bool request_pdl,
+    RowWeightLaunch& output, unsigned reuse_min_blocks) {
+    if (!plan || plan.k % plan.splits != 0U || plan.k / plan.splits % 32U != 0U ||
+        lp::row_weight_plan(plan.m, plan.n, plan.k, plan.splits) != plan) return cudaErrorInvalidValue;
+    if (!caps.supports(lp::MatrixClass::bf16)) return cudaErrorNotSupported;
+    constexpr lp::GemmQContract contract{.a = {lp::Format::bf16}, .output = lp::Format::fp32};
+    using detail::row_weight_produce;
+    using enum lp::Format;
+    return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse_min_blocks,
+        row_weight_produce<bf16, bf16, 1U, true>,
+        reuse_min_blocks == 0U ? nullptr : row_weight_produce<bf16, bf16, 2U, true>, true);
 }
 
 struct RowWeightA8Launch {
@@ -322,14 +398,10 @@ inline cudaError_t enqueue_row_weight_a8(const RowWeightA8Launch& launch, lp::Ge
 // The owner supplies disjoint device buffers and enough scratch for every
 // concurrent launch. The reducer applies the output scale once, in FP32,
 // before the requested boundary. Only live outputs are written.
-inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::Resolution<lp::GemmQContract>& resolution,
-                                      lp::GemmQArgs args, std::span<float> scratch, cudaStream_t stream,
-                                      lp::RowWeightEpilogue epilogue = lp::RowWeightEpilogue::raw, float softcap = 0.0F) {
-    if (resolution.body != lp::Body::native || resolution.candidate.contract != launch.contract ||
-        resolution.candidate.matrix != lp::row_weight_matrix(launch.contract) || !launch.producer ||
-        resolution.candidate.minimum_tier == lp::Tier::exact) return cudaErrorNotSupported;
+inline cudaError_t enqueue_bound_row_weight(const RowWeightLaunch& launch, lp::GemmQArgs args,
+    std::span<float> scratch, cudaStream_t stream, lp::RowWeightEpilogue epilogue, float softcap) {
     const auto& plan = launch.plan;
-    if (!plan || args.m != plan.m || args.n != plan.n || args.k != plan.k || !detail::bind_args(launch.contract, args) ||
+    if (!plan || args.m != plan.m || args.n != plan.n || args.k != plan.k ||
         scratch.size() < plan.scratch_bytes / sizeof(float) ||
         (plan.scratch_bytes != 0U &&
          (!scratch.data() || reinterpret_cast<std::uintptr_t>(scratch.data()) % alignof(float) != 0U ||
@@ -350,9 +422,10 @@ inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::R
     const bool aligned = launch.contract.output == lp::Format::fp32 &&
         args.k % plan.splits == 0U && args.k / plan.splits % 16U == 0U &&
         args.a.column_stride_bytes == 2U && args.a.row_stride_bytes % 4U == 0U &&
-        reinterpret_cast<std::uintptr_t>(args.a.data) % 4U == 0U && args.b.column_stride_bytes == 1U &&
-        args.b.row_stride_bytes % 2U == 0U && reinterpret_cast<std::uintptr_t>(args.b.data) % 2U == 0U &&
-        args.b.scale_row_stride_bytes % 4U == 0U && reinterpret_cast<std::uintptr_t>(args.b.scales) % 4U == 0U &&
+        reinterpret_cast<std::uintptr_t>(args.a.data) % 4U == 0U &&
+        (launch.group6 || (args.b.column_stride_bytes == 1U &&
+         args.b.row_stride_bytes % 2U == 0U && reinterpret_cast<std::uintptr_t>(args.b.data) % 2U == 0U &&
+         args.b.scale_row_stride_bytes % 4U == 0U && reinterpret_cast<std::uintptr_t>(args.b.scales) % 4U == 0U)) &&
         args.output.row_stride_bytes % 4U == 0U && reinterpret_cast<std::uintptr_t>(args.output.data) % 4U == 0U;
     const bool reuse = launch.reuse_producer && aligned && m_tiles > 1U && paired <= grid_tile_limit &&
         detail::ceil_div(paired * n_tiles * plan.splits, detail::kWarpsPerBlock) >= launch.reuse_min_blocks;
@@ -367,9 +440,39 @@ inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::R
         detail::kWarpsPerBlock * detail::kWarpSize, stream, args, launch.contract, n_tiles, tiles, plan.splits,
         scratch.data(), epilogue, softcap);
     if (status != cudaSuccess || plan.splits == 1U) return status;
-    return detail::dispatch_mixed(launch.pdl, detail::row_weight_reduce<>, static_cast<unsigned>(reduce_blocks),
+    const auto reduce = launch.group6 ? detail::row_weight_reduce<true> : detail::row_weight_reduce<>;
+    return detail::dispatch_mixed(launch.pdl, reduce, static_cast<unsigned>(reduce_blocks),
         reduce_threads, stream, args, launch.contract, plan.splits, static_cast<const float*>(scratch.data()),
         epilogue, softcap);
+}
+
+inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::Resolution<lp::GemmQContract>& resolution,
+                                      lp::GemmQArgs args, std::span<float> scratch, cudaStream_t stream,
+                                      lp::RowWeightEpilogue epilogue = lp::RowWeightEpilogue::raw, float softcap = 0.0F) {
+    if (launch.group6 || resolution.body != lp::Body::native || resolution.candidate.contract != launch.contract ||
+        resolution.candidate.matrix != lp::row_weight_matrix(launch.contract) || !launch.producer ||
+        resolution.candidate.minimum_tier == lp::Tier::exact) return cudaErrorNotSupported;
+    const auto& plan = launch.plan;
+    if (!plan || args.m != plan.m || args.n != plan.n || args.k != plan.k ||
+        !detail::bind_args(launch.contract, args)) return cudaErrorInvalidValue;
+    return enqueue_bound_row_weight(launch, args, scratch, stream, epilogue, softcap);
+}
+
+inline cudaError_t enqueue_q6p_row_weight(const RowWeightLaunch& launch, q6p::Tensor weights, lp::GemmQArgs args,
+    std::span<float> scratch, cudaStream_t stream, lp::RowWeightEpilogue epilogue, float softcap) {
+    if (!launch.group6 || !launch.producer) return cudaErrorNotSupported;
+    const auto& plan = launch.plan;
+    lp::operand::Bound a;
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    if (!plan || args.m != plan.m || args.n != plan.n || args.k != plan.k || args.n > max / sizeof(float) ||
+        plan.k % plan.splits != 0U || plan.k / plan.splits % 32U != 0U ||
+        weights.rows != args.n || weights.cols != args.k || weights.kind != q6p::Kind::q6p32 ||
+        !weights.base || reinterpret_cast<std::uintptr_t>(weights.base) % 4U != 0U ||
+        !args.output.data || !detail::bind_output_stride(args.output, args.n * sizeof(float), args.m) ||
+        !lp::operand::bind(launch.contract.a, args.a, args.m, args.k, a)) return cudaErrorInvalidValue;
+    args.a = a.view;
+    args.b = {.data = weights.base, .row_stride_bytes = q6p::q6p32_bytes(1U, weights.cols)};
+    return enqueue_bound_row_weight(launch, args, scratch, stream, epilogue, softcap);
 }
 
 // Mixed and fixed-storage fallback share the usual resolved GEMM entry

@@ -133,6 +133,16 @@ void tensor_projection_capabilities() {
     const auto* w6 = lp::tensor_projection_capability(w6_group32, halo, 2304);
     require(int8 && int8->split_k && int8->pdl && int8->k_alignment == 0U &&
             w6 && w6->split_k && !w6->pdl && w6->k_alignment == 32U, "native projection contract");
+    const auto* cuda_w6 = lp::tensor_projection_capability(w6_group32, cuda, 2304);
+    require(cuda_w6 && cuda_w6->split_k && cuda_w6->pdl && cuda_w6->k_alignment == 32U &&
+            !lp::tensor_projection_capability(w6_group32, cuda, 2305U), "CUDA W6 split-K and K alignment");
+    using enum lp::TensorSchedule;
+    require(lp::tensor_projection_live_splits(w6_attention_output, 1U, 3072U, 8U) == 4U &&
+            lp::tensor_projection_live_splits(w6_attention_output, 16U, 3072U, 8U) == 4U &&
+            lp::tensor_projection_live_splits(w6_attention_output, 17U, 3072U, 8U) == 1U &&
+            lp::tensor_projection_live_splits(w6_attention_output, 4U, 1152U + 32U, 8U) == 1U &&
+            lp::tensor_projection_live_splits(w6_decode, 1U, 2304U, 8U) == 8U &&
+            lp::tensor_projection_live_splits(incumbent, 17U, 3072U, 8U) == 8U, "W6 output split-K regime");
     require(hip_int8 && hip_int8->split_k && !hip_int8->pdl &&
             !lp::tensor_projection_capability(int8_row, halo, 2305), "HIP row INT8 WMMA uses aligned K");
     require(hip_e4m3 && hip_e4m3->split_k && !hip_e4m3->pdl && hip_e4m3->k_alignment == 32U &&

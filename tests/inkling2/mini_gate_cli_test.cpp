@@ -150,7 +150,28 @@ void test_tensor_projection_profiles() {
         };
         return strix::inkling2::mini_tensor_weights({.tier = inputs}, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
     };
+    const auto select_w6 = [](Name tier, bool hip, std::string_view flag, const char* value) {
+        strix::profile::Inputs inputs;
+        inputs.profile = tier;
+        inputs.env = [=](const char* name) -> const char* { return flag == name ? value : nullptr; };
+        return strix::inkling2::mini_tensor_weights(inputs, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
+    };
     for (const bool hip : {false, true}) {
+        for (const auto tier : {Name::standard, Name::fast}) {
+            bool refused = false;
+            try { (void)select_w6(tier, hip, "STRIX_INK_W6_ATTENTION", "1"); }
+            catch (const std::invalid_argument&) { refused = true; }
+            require(refused, "EXACT and FAST must refuse the TURBO W6 candidate");
+        }
+        const auto head = select_w6(Name::turbo, hip, "STRIX_INK_W6_HEAD", "1");
+        const auto attn = select_w6(Name::turbo, hip, "STRIX_INK_W6_ATTENTION", "1");
+        const auto draft = select_w6(Name::turbo, hip, "STRIX_INK_W6_DRAFT", "1");
+        const auto off = select_w6(Name::turbo, hip, "STRIX_INK_W6_ATTENTION", "0");
+        require(head.w6_head && head.head == TensorWeight::w6_group32 && !head.attention() &&
+                attn.w6_attention && attn.qkvr == TensorWeight::w6_group32 &&
+                attn.wo == TensorWeight::w6_group32 && attn.head == TensorWeight::bf16 &&
+                draft.drafter == TensorWeight::w6_group32 && !draft.target() && !off.target(),
+                "W6 roles and explicit OFF");
         for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto baseline = select(tier, hip, nullptr);
             require(!baseline.target() && baseline.drafter == TensorWeight::bf16, "ungated tensor format became default");

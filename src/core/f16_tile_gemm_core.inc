@@ -15,6 +15,7 @@ __device__ __forceinline__ void core(const Args& p, typename Sched::Storage& lds
                                      const Weights& weights, const Pair& pair = {}, const Rows& source = {},
                                      PackedTileOrigin origin = {}) {
     static_assert(kA16 && L == Layout::NK && (!kBoundOrigin || !Pair::kPaired));
+    static_assert(!Pair::kPaired || Sched::kColumns == kBN);
 #elif defined(STRIX_F16_TILE_PLAIN_BF16)
 // Test hook: apply(sum, row, output column of the projection) sees each completed sum before the projection epilogue;
 // the identity default leaves production launches unchanged. A fixture substitutes sums to put chosen payloads through
@@ -78,13 +79,14 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
 #endif
     const RawStore store{projection.output + (left != 0U ? col0 : 0U), projection.outputs, 0U};
 #else
-    const unsigned nt = p.N / kBN;
 #if defined(STRIX_F16_TILE_PACKED_OPERANDS)
-    const unsigned n0 = kBoundOrigin ? origin.column : (p.order == 2U ? blockIdx.x % nt : blockIdx.x) * kBN;
+    const unsigned nt = p.N / Sched::kColumns;
+    const unsigned n0 = kBoundOrigin ? origin.column : (p.order == 2U ? blockIdx.x % nt : blockIdx.x) * Sched::kColumns;
     const unsigned r0 = kBoundOrigin ? origin.row : (p.order == 1U ? blockIdx.z : blockIdx.y) * Sched::kRows;
     const unsigned b = kBoundOrigin ? 0U : p.order == 0U ? blockIdx.z : p.order == 1U ? blockIdx.y :
                        blockIdx.z * p.group + blockIdx.x / nt;
 #else
+    const unsigned nt = p.N / kBN;
     const unsigned n0 = (p.order == 2U ? blockIdx.x % nt : blockIdx.x) * kBN;
     const unsigned r0 = (p.order == 1U ? blockIdx.z : blockIdx.y) * kBM;
     const unsigned b = p.order == 0U ? blockIdx.z : p.order == 1U ? blockIdx.y : blockIdx.z * p.group + blockIdx.x / nt;

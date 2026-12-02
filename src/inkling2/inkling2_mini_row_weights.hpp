@@ -94,6 +94,13 @@ public:
                                        spec.output_width, spec.input_width, max_rows, schedule);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
                 }
+#if defined(__HIPCC__)
+                using Role = MiniAttentionProjection;
+                const auto image = [&](Role role) { return bindings[static_cast<std::size_t>(role)].get(); };
+                const std::array<const Image*, 6> qkvr{image(Role::query), image(Role::relative), image(Role::sink),
+                    image(Role::output_gate), image(Role::key), image(Role::value)};
+                Image::include_group_workspace(scratch, max_rows, qkvr);
+#endif
             }
         }
         workspace = std::make_unique<tensor_projection::Workspace>(scratch);

@@ -4,6 +4,7 @@
 #include "core/dense_row_plan.hpp"
 #include "core/f16_tile_gemm.hpp"
 #include "core/gemv_rows.hpp"
+#include "strix/core/rows.hpp"
 #include "strix/device/lowbit_rows.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
 #include "strix/weight/lowbit_rows_select_profile.hpp"
@@ -271,6 +272,15 @@ constexpr LowBitRoute plan_lowbit_rows(unsigned rows, const LowBitRowPlan& plan)
 // 32-row blocks of the small-M schedule for this launch (speed only: both blocks give the same bits per row).
 constexpr bool lowbit_wide_block(unsigned rows, unsigned panels, const LowBitRowPlan& plan) {
     return plan.wide_panels != 0U && rows > 16U && rows <= 32U && panels >= plan.wide_panels;
+}
+
+// SP4 already has one K chain per output under both tile heights. Reuse its
+// panel across both M16 halves when the smaller grid can cover the device.
+constexpr bool sp4_m32_rows(unsigned live_rows, unsigned panels, unsigned compute_units) {
+    if (live_rows <= 16U || live_rows > rows::kWideVerifyRows || panels == 0U || compute_units == 0U)
+        return false;
+    const unsigned row_blocks = (live_rows + 31U) / 32U;
+    return std::uint64_t{panels} * row_blocks >= compute_units;
 }
 
 // The plan bound to a runtime device ordinal (the backend's own device index), or the empty plan.

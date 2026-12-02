@@ -15,7 +15,7 @@ __device__ __forceinline__ void core(const Args& p, typename Sched::Storage& lds
                                      const Weights& weights, const Pair& pair = {}, const Rows& source = {},
                                      PackedTileOrigin origin = {}) {
     static_assert(L == Layout::NK && (!kBoundOrigin || !Pair::kPaired));
-    static_assert(!Pair::kPaired || Sched::kColumns == kBN);
+    static_assert(!Pair::kPaired || (Sched::kColumns == kBN && Sched::kWaveColumns == 64U));
 #elif defined(STRIX_F16_TILE_PLAIN_BF16)
 // Test hook: apply(sum, row, output column of the projection) sees each completed sum before the projection epilogue;
 // the identity default leaves production launches unchanged. A fixture substitutes sums to put chosen payloads through
@@ -51,6 +51,7 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
     // and kWC W chunks of 16 inputs staged per thread and stage, kRowStep rows (columns) between a thread's chunks.
     constexpr unsigned kRT = Sched::kRowTiles, kWM = Sched::kWavesM, kSK = Sched::kStageK, kU = Sched::kUnits;
     constexpr unsigned kAC = Sched::kAChunks, kWC = Sched::kWChunks, kRowStep = Sched::kThreads / kU;
+    constexpr unsigned kCT = Sched::kWaveColumns / 16U;
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, wm = wave % kWM, wn = wave / kWM;
 #else
 #if !defined(STRIX_F16_TILE_PLAIN_BF16)
@@ -158,6 +159,17 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
     const auto load = [&](unsigned k0) __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned j = 0; j < kAC; ++j) {
+            if constexpr (Sched::kRows % kRowStep != 0U)
+                if (ar + kRowStep * j >= Sched::kRows) continue;
+            if constexpr (Sched::kWaveColumns == 16U) {
+                if (r0 + ar + kRowStep * j >= p.rows) {
+                    if constexpr (kA16) ra16[j][0] = ra16[j][1] = U4{};
+                    else
+#pragma unroll
+                        for (unsigned i = 0U; i < 4U; ++i) ra32[j][i] = Float4{};
+                    continue;
+                }
+            }
             if constexpr (kA16) {
                 ra16[j][0] = *reinterpret_cast<const U4*>(ap[j] + k0);
                 ra16[j][1] = *reinterpret_cast<const U4*>(ap[j] + k0 + 8U);
@@ -174,6 +186,8 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
     const auto publish = [&]() __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned j = 0; j < kAC; ++j) {
+            if constexpr (Sched::kRows % kRowStep != 0U)
+                if (ar + kRowStep * j >= Sched::kRows) continue;
             auto* dst = &lds.a[ar + kRowStep * j][ak / 2U];
             if constexpr (kA16) {
                 *reinterpret_cast<U4*>(dst) = ra16[j][0];
@@ -196,7 +210,7 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
             *reinterpret_cast<U4*>(&lds.b[ar + kRowStep * j][ak / 2U + 4U]) = U4{words[4], words[5], words[6], words[7]};
         }
     };
-    Float8 acc[kRT][4] = {};
+    Float8 acc[kRT][kCT] = {};
     load(0U);
     for (unsigned k0 = 0; k0 < p.K; k0 += kSK) {
         __syncthreads();  // every wave finished reading the previous stage
@@ -207,16 +221,17 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
         if (live_tiles == 0) continue;
 #pragma unroll
         for (unsigned u = 0; u < kU; ++u) {
-            Frag fa[kRT], fb[4];
+            Frag fa[kRT], fb[kCT];
 #pragma unroll
             for (unsigned m = 0; m < kRT; ++m)
                 if (m < live_tiles) fa[m] = detail::fragment(&lds.a[16U * kRT * wm + 16U * m + c][8U * u]);
 #pragma unroll
-            for (unsigned t = 0; t < 4U; ++t) fb[t] = detail::fragment(&lds.b[64U * wn + 16U * t + c][8U * u]);
+            for (unsigned t = 0; t < kCT; ++t)
+                fb[t] = detail::fragment(&lds.b[Sched::kWaveColumns * wn + 16U * t + c][8U * u]);
 #pragma unroll
             for (unsigned m = 0; m < kRT; ++m)
 #pragma unroll
-                for (unsigned t = 0; t < 4U; ++t)
+                for (unsigned t = 0; t < kCT; ++t)
                     if (m < live_tiles) {
                         namespace ops = strix::attn_core::tile;
                         acc[m][t] = ops::mma<ops::Operand::bf16>(
@@ -490,6 +505,9 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
                     }
 #endif
                 }
+#elif defined(STRIX_F16_TILE_PACKED_OPERANDS)
+                for (unsigned t = 0; t < kCT; ++t)
+                    store.put(b, r, n0 + Sched::kWaveColumns * wn + 16U * t + c, acc[m][t][j]);
 #else
                 for (unsigned t = 0; t < 4U; ++t) store.put(b, r, n0 + 64U * wn + 16U * t + c, acc[m][t][j]);
 #endif

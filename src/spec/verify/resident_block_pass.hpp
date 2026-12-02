@@ -622,8 +622,9 @@ public:
                           target.decode_committed_row(anchor, std::span<float>{});
                           target.admits_resident_width_pricing(first, width);
                       }) {
-            // Greedy verification and direct decode commit the same target IDs.
-            if (served_block && !sampler && served_block_adaptive_width_enabled() &&
+            // Probing new widths can discard the next draft produced by the
+            // current width's resident graph. Keep the incumbent width in auto.
+            if (served_block && !sampler && served_block_adaptive_width_enabled(false) &&
                 target.admits_resident_width_pricing(first, width)) {
                 if (lease.generation != depth_generation_) {
                     depth_prices_ = {};

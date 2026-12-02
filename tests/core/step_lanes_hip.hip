@@ -7,11 +7,13 @@
 //   clip  l2_clip_bf16_rows vs l2_clip_bf16 at first = the lane position, with and without position scale
 // The engine floating-point options (no FMA contraction, IEEE division / sqrt), gfx1151.
 #include "core/row_transforms.hpp"
-#include "core/short_convolution.hpp"
+#include "core/short_convolution_residual_hip.hpp"
 #include "strix/exec/step_lanes.hpp"
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -140,6 +142,51 @@ bool conv_case(const char* name, std::size_t channels, bool dynamic, std::vector
     return ok;
 }
 
+// Exercise the two Inkling destination layouts with a two-row taped
+// window, an independent row, and padding in one launch.
+bool residual_window_case(bool convolution_first) {
+    namespace mix = strix::core::residual_mix;
+    constexpr unsigned slots = 2U, lanes = 4U, channels = 2304U, history = 3U * channels;
+    constexpr strix::core::ShortConvolution plan{channels, 4U, 0U, 1.0F, 2.0F};
+    constexpr ex::CohortWindow windows[] = {{1U, 17U, 2U, true}, {0U, 5U, 1U, false}};
+    constexpr std::uint32_t tokens[] = {7U, 8U, 9U};
+    Values values(42U);
+    const Device<float> input(values.make(lanes * channels, 2.0F)), weights(values.make(4U * channels, 1.0F));
+    const Device<float> residual(values.make(lanes * channels, 2.0F));
+    const auto histories = values.make(slots * history, 1.0F);
+    const std::vector<float> tapes(slots * lanes * channels, -7.0F);
+    const Device<ex::StepBlock> block(std::vector{ex::make_cohort_window_step(windows, tokens, lanes, slots, 4096U)});
+    const auto arm = [&](bool fused) {
+        const Device<float> h(histories), t(tapes), convolution(lanes * channels), output(lanes * channels);
+        const Device<strix::state::SlotEntry> directory(std::vector<strix::state::SlotEntry>{
+            {reinterpret_cast<std::uintptr_t>(h.data()), 0U, 0U, 0U, 0U},
+            {reinterpret_cast<std::uintptr_t>(h.data() + history), 0U, 0U, 0U, 0U},
+            {reinterpret_cast<std::uintptr_t>(t.data()), 0U, 0U, 0U, 0U},
+            {reinterpret_cast<std::uintptr_t>(t.data() + lanes * channels), 0U, 0U, 0U, 0U}});
+        const strix::state::LaneState<float> state{
+            ex::step_lane_view(block.data(), directory.data(), slots, lanes), {0U, 0U}, {1U, 0U}};
+        const conv::LaneArgs args{lanes, input.data(), weights.data(), nullptr, state, convolution.data()};
+        auto* sum = convolution_first ? convolution.data() : output.data();
+        const mix::AddArgs add{convolution_first ? convolution.data() : residual.data(),
+                               convolution_first ? residual.data() : convolution.data(),
+                               sum, lanes * channels, !convolution_first};
+        if (fused) {
+            check(conv::launch_lanes_with_residual<true, conv::OrderedOps>(plan, args, add, nullptr), "fused conv/add");
+        } else {
+            check(conv::launch_lanes<true, false, conv::OrderedOps>(plan, args, nullptr), "split conv");
+            check(mix::launch_add(add, nullptr), "split add");
+        }
+        check(hipDeviceSynchronize(), "sync conv/add");
+        return std::array{h.download(), t.download(), convolution.download(),
+                          convolution_first ? convolution.download() : output.download()};
+    };
+    const auto split = arm(false);
+    const auto fused = arm(true);
+    const bool ok = std::ranges::equal(split, fused, [](const auto& a, const auto& b) { return same_bytes(a, b); });
+    std::printf("step-lanes-hip residual-window-%s %s\n", convolution_first ? "in-place" : "rounded", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 // clip: one row per lane at its own device position == the one-row clip at that host position.
 bool clip_case(const char* name, bool scale, unsigned groups, unsigned width, std::vector<std::uint32_t> positions,
                std::uint32_t seed) {
@@ -196,6 +243,8 @@ int main() {
     run(conv_case<true, false>("post-8of8", 2304, false, first_slots(8, 7), 8, 27));
     run(conv_case<true, false>("post-16of16", 2304, false, first_slots(16, 1), 16, 28));
     run(conv_case<true, false>("post-3of4-pad", 2304, false, {9, 2, 16}, 4, 29));
+    run(residual_window_case(true));
+    run(residual_window_case(false));
     // Position-scaled clips: positions below / at / far past the scale floor (query 24 x 128, relative 24 x 16).
     run(clip_case("query-scaled", true, 24, 128, {0, 7, 8, 9, 300, 4095, 70000, 12}, 31));
     run(clip_case("query-plain", false, 24, 128, {0, 7, 8, 9}, 32));

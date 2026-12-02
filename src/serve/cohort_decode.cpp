@@ -1718,7 +1718,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                                fwd.unified_verify_rows == 0U ? mixed_budget : fwd.unified_verify_rows});
     } else if (ordinary_batch_policy) {
         joint_rows = std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_tokens});
-        if (lane_speculation.single_verify_pass) joint_rows = std::min(joint_rows, backend_.max_batch_verify_rows());
+        if (lane_speculation.verify_pass != MixedVerifyPass::split) {
+            const auto physical_rows = backend_.max_batch_verify_rows();
+            const auto decoding = plan.decode_lanes.size();
+            const bool full_pass = physical_rows > 1U && physical_rows <= decoding;
+            const bool split_greedy = speculate && lane_speculation.verify_pass == MixedVerifyPass::prefer_single &&
+                full_pass && joint_rows > decoding && !any_ride && backend_.device_drafts() &&
+                std::ranges::all_of(plan.decode_lanes, greedy_lane);
+            if (!split_greedy) joint_rows = std::min(joint_rows, physical_rows);
+        }
     }
     const bool batch_available = (!any_ride || (config_.unified_token_budget && mixed_windows)) && !plan.decode_lanes.empty() &&
                                  joint_rows > plan.decode_lanes.size();
@@ -2502,7 +2510,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const bool advance_greedy = decode_advance_enabled() && !round.lookahead.empty() &&
         riders.empty() && waiting_.empty() && external_queued == 0U && tokens.size() == n &&
-        (!backend_.live_decode_weight_routes() || n > 1U) &&
+        (!backend_.live_decode_weight_routes() || backend_.incumbent_decode_weight_route()) &&
         std::ranges::none_of(lanes_, [](const auto& lane) { return lane && (lane->prompt_left() || lane->first_due); }) &&
         std::ranges::all_of(run, [&](const Lane* lane) {
             return !lane->sampler && !lane->request.selection && !lane->speculator && !lane->drafter &&

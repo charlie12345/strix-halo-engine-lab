@@ -59,6 +59,7 @@ public:
     std::uint32_t max_positions() const override { return 4096; }
     bool supports_decode_overlap() const override { return record_advance; }
     void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        check(!overlap.advances_greedy() || !compact_active_, "decode advance needs incumbent weights");
         advance.push_back(overlap.advances_greedy());
         forward();
         overlap.prepare_next();
@@ -183,11 +184,13 @@ public:
     }
 
     bool live_decode_weight_routes() const override { return live_weights; }
+    bool incumbent_decode_weight_route() const override { return !compact_active_; }
     bool supports_decode_independent_prompt_kv() const override { return stable_prompt_kv; }
     const char* request_weight_route_scoped(std::uint32_t lane, const CohortPrefillScope& scope) override {
         if (!live_weights) return CohortBackend::request_weight_route_scoped(lane, scope);
         check(scope.final, "live weight routes are selected at decode");
-        return scope.live_lanes == 1U ? "compact" : "incumbent";
+        compact_active_ = compact_singleton && scope.live_lanes == 1U;
+        return compact_active_ ? "compact" : "incumbent";
     }
 
     std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
@@ -257,6 +260,7 @@ public:
     unsigned prefix_captures = 0U;
     bool reject_prefix_restore = false;
     bool live_weights = false, stable_prompt_kv = false;
+    bool compact_singleton = true;
     std::vector<std::uint32_t> restored_lanes;
     bool drafts_on = false, track_weight_routes = false, in_pass = false;
     bool record_advance = false;
@@ -277,6 +281,7 @@ public:
 
 private:
     std::uint32_t lanes_, rows_;
+    bool compact_active_ = false;
     std::vector<std::vector<std::uint32_t>> ctx_;
     std::vector<bool> decoded_;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
@@ -399,33 +404,45 @@ void test_decode_advance_admission() {
           "decode advance: keep host sampling on its normal completion");
 }
 
-void test_decode_advance_live_weights() {
-    HookBackend backend(2, 16);
+void test_decode_advance_live_weights(std::uint32_t width, bool compact_tail) {
+    HookBackend backend(width, width);
     backend.record_advance = true;
     backend.live_weights = true;
+    backend.compact_singleton = compact_tail;
+    backend.group_members = width;
     CohortConfig config;
     config.context_draft = false;
+    config.prompt_slice = 4U * width;
+    config.prompt_group.max_members = width;
     CohortDecoder decoder(backend, config);
-    const auto short_request = request(98U, 3U, 6U, 4U);
-    const auto long_request = request(99U, 3U, 10U, 5U);
-    decoder.submit(short_request);
-    decoder.submit(long_request);
+    std::vector<CohortRequest> requests;
+    for (std::uint32_t lane = 0; lane < width; ++lane) {
+        const auto tokens = lane + 1U == width ? 10U : 6U;
+        requests.push_back(request(98U + lane, 3U, tokens, lane));
+        decoder.submit(requests.back());
+    }
     const auto result = run_all(decoder);
     const bool expect_advance = decode_advance_enabled() && strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE");
-    check(backend.verify_shapes.size() == backend.advance.size(), "live weights: one advance decision per verify");
-    bool advanced = false;
+    check(!expect_advance || backend.verify_shapes.size() == backend.advance.size(),
+          "live weights: one advance decision per verify");
+    bool advanced_wide = false, advanced_tail = false;
     for (std::size_t step = 0; step < backend.advance.size(); ++step) {
         if (!backend.advance[step]) continue;
-        check(backend.verify_shapes[step].size() == 2U, "live weights: only wide incumbent rounds may advance");
-        advanced = true;
+        const auto lanes = backend.verify_shapes[step].size();
+        check(lanes == width || lanes == 1U, "live weights: fixture reaches full width or the singleton tail");
+        if (lanes == 1U) advanced_tail = true;
+        else advanced_wide = true;
     }
-    check(advanced == expect_advance, "live weights: advance through the stable wide regime");
-    const auto& wide = result.at(short_request.id);
-    const auto& tail = result.at(long_request.id);
-    check(wide.ids == solo(short_request) && tail.ids == solo(long_request), "live weights: IDs through a width change");
-    check(wide.weight_route && std::string_view(wide.weight_route) == "incumbent" &&
-          tail.weight_route && std::string_view(tail.weight_route) == "mixed",
-          "live weights: incumbent cohort snapshots switch to the compact singleton");
+    check(advanced_wide == (expect_advance && width > 1U), "live weights: advance through the incumbent cohort");
+    check(advanced_tail == (expect_advance && !compact_tail), "live weights: advance only an incumbent singleton");
+    for (const auto& req : requests) {
+        const auto& outcome = result.at(req.id);
+        const auto route = compact_tail && req.id == requests.back().id
+            ? (width == 1U ? "compact" : "mixed") : "incumbent";
+        check(outcome.ids == solo(req), "live weights: IDs through a width change");
+        check(outcome.weight_route && std::string_view(outcome.weight_route) == route,
+              "live weights: receipt reflects the selected image");
+    }
 }
 
 void test_device_drafts(bool context) {
@@ -725,7 +742,10 @@ void test_selection_refusal() {
 
 int main() {
     test_decode_advance_admission();
-    test_decode_advance_live_weights();
+    for (const auto width : {1U, 32U, 64U}) {
+        test_decode_advance_live_weights(width, true);
+        test_decode_advance_live_weights(width, false);
+    }
     test_device_drafts(false);
     test_device_drafts(true);
     test_uniform_verify_windows(64, 5);

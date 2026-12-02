@@ -144,6 +144,9 @@ inline ResidentPlan plan_packed_resident(screened_head_candidates::View candidat
             if (candidate_rows.format == packed::Format::int8_row) {
                 for (unsigned i = 0; i < width; ++i)
                     values[i] = static_cast<float>(packed::int8_code(source[i])) * candidate_rows.scales[row];
+            } else if (candidate_rows.tiled) {
+                for (unsigned i = 0; i < width; ++i)
+                    values[i] = lowprec::w6::tiled_scalar_value(candidate_rows.data, width, row, i);
             } else {
                 for (unsigned i = 0; i < width; ++i) values[i] = lowprec::w6::scalar_value(source, width, i);
             }
@@ -169,11 +172,13 @@ template <class Read>
 inline ResidentPlan read_packed_resident(screened_head_candidates::View source, unsigned rows, unsigned width,
                                         Read read) {
     namespace packed = screened_head_candidates;
-    std::vector<std::uint8_t> codes(std::size_t{rows} * packed::row_bytes(source.format, width));
+    const unsigned stored_rows = source.tiled ? lowprec::w6::tiled_outputs(rows) : rows;
+    std::vector<std::uint8_t> codes(std::size_t{stored_rows} * packed::row_bytes(source.format, width));
     std::vector<float> scales(source.scales ? rows : 0U);
     read(codes.data(), source.data, codes.size());
     if (!scales.empty()) read(scales.data(), source.scales, scales.size() * sizeof(float));
-    return plan_packed_resident({codes.data(), scales.empty() ? nullptr : scales.data(), source.format}, rows, width);
+    return plan_packed_resident({codes.data(), scales.empty() ? nullptr : scales.data(), source.format, source.tiled},
+                                rows, width);
 }
 
 // The device view of an uploaded plan.

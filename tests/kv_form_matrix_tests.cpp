@@ -11,6 +11,7 @@
 #include "strix/session/kv_row_append.hpp"
 #include "strix/serve/paged_attention_metadata.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
 
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/ernie/pair_session.hpp"
@@ -793,6 +794,98 @@ void paged_inkling_policy() {
     check(refused, "linear layout refuses a page-only form with the activation switch");
 }
 
+// RTX ticket i30-e3_kvgate faulted (illegal address, nvlddmkm 153) on CUDA int8 paged128 KV: context 4096, 512-row
+// rounds, a 2074-row prompt, 300 tokens and 8-row verify windows with one lookahead round. The host geometry of that
+// run (writer row bytes, plan stride, scale placement, page directory) is replayed here and stays in bounds, and the
+// CUDA runtime declines the form at startup until a device memcheck receipt localises the fault.
+void cuda_paged_quantized_decline() {
+    namespace ss = strix::session;
+    namespace grouped = strix::attn::kv_grouped_rows;
+    using Form = strix::kv::Form;
+    using strix::serve::ResidentKvDecline;
+    using strix::serve::admit_resident_kv_form;
+    using strix::serve::resident_kv_backend_decline;
+    for (const auto form : {Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16, Form::nvfp4_g16_row,
+                            Form::nvfp4_g16_paged}) {
+        check(resident_kv_backend_decline(form, true, true, false) == ResidentKvDecline::cuda_paged_quantized,
+              "CUDA paged quantised KV is declined");
+        check(resident_kv_backend_decline(form, true, true, true) == ResidentKvDecline::none,
+              "the probe switch admits CUDA paged quantised KV for its qualification run");
+        check(resident_kv_backend_decline(form, true, false, false) == ResidentKvDecline::none,
+              "HIP paged quantised KV keeps its path");
+        check(admit_resident_kv_form(form, true, false) == form, "HIP admission returns the form unchanged");
+    }
+    check(resident_kv_backend_decline(Form::bf16, true, true, false) == ResidentKvDecline::none &&
+              resident_kv_backend_decline(Form::bf16, false, true, false) == ResidentKvDecline::none &&
+              resident_kv_backend_decline(Form::e4m3_e8m0_g32, false, true, false) == ResidentKvDecline::none,
+          "CUDA BF16 pages and every linear form are unchanged");
+    check(admit_resident_kv_form(Form::bf16, true, true) == Form::bf16, "CUDA paged BF16 is admitted");
+    if (!strix::serve::cuda_paged_quantized_kv_probe()) {
+        bool declined = false;
+        try {
+            (void)admit_resident_kv_form(Form::int8_token, true, true);
+        } catch (const std::invalid_argument&) {
+            declined = true;
+        }
+        check(declined, "CUDA paged INT8 refuses at startup instead of faulting");
+    }
+
+    // Inkling head geometry: the writer's row equals the plan stride and every head's scales stay inside the row.
+    namespace dims = strix::model_data::inkling2_mini::dims;
+    constexpr auto heads = static_cast<unsigned>(dims::kv_heads);
+    constexpr auto dim = static_cast<unsigned>(dims::head_dim);
+    for (const auto form : {Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16, Form::nvfp4_g16_row,
+                            Form::nvfp4_g16_paged}) {
+        const bool ok = grouped::dispatch(form, [&]<Form F>() {
+            const grouped::Row<F> row{heads, dim};
+            std::vector<std::uint8_t> bytes(row.bytes());
+            auto* base = bytes.data();
+            const auto last_scales = static_cast<std::size_t>(row.scales(base, heads - 1U) - base);
+            const auto last_codes = static_cast<std::size_t>(row.codes(base, heads - 1U) - base);
+            return row.bytes() == grouped::stride(F, heads * dim, dim) && row.bytes() % 16U == 0U &&
+                   last_codes + row.codes_per_head() <= row.bytes() &&
+                   last_scales + row.scales_per_head() <= row.bytes();
+        }, false);
+        check(ok, "Inkling row bytes match the plan stride and hold every head's scales");
+    }
+
+    // Page directory replay at the failing context, round rows and positions (prompt, decode, verify, lookahead).
+    using Plan = ss::VisitCachePlan<PagedTraits>;
+    const Plan plan(4096U, 512U, Form::int8_token, 0U, 32U);
+    const auto groups = plan.page_groups();
+    std::vector<std::uintptr_t> directory(plan.page_entries());
+    std::uintptr_t next = std::uintptr_t{1} << 20U;
+    for (const auto& group : groups)
+        for (unsigned block = 0U; block < group.blocks(); ++block) {
+            directory[group.directory_offset + block] = next;
+            next += static_cast<std::uintptr_t>(group.block_bytes);
+        }
+    constexpr unsigned written = 2074U + 300U + 8U + 8U;
+    for (const auto visit : Plan::visits()) {
+        const auto& layout = plan.visit(visit);
+        const auto& group = groups[layout.page_group];
+        const auto stride = layout.kv_row_words() * sizeof(std::uint16_t);
+        const auto key = static_cast<std::size_t>(layout.page_key_offset);
+        const auto value = key + std::size_t{group.block_rows} * stride;
+        const grouped::Pages pages{directory.data() + group.directory_offset, key, value, {}, group.block_rows};
+        const unsigned ring = layout.kv.ring != 0U ? layout.kv_rows : 0U;
+        bool inside = stride == grouped::Row<Form::int8_token>{1U, 32U}.bytes();
+        for (unsigned position = 0U; position < written; ++position) {
+            const auto page = grouped::physical_slot(position, ring) / group.block_rows;
+            if (page >= group.blocks()) {
+                inside = false;
+                break;
+            }
+            const auto lo = directory[group.directory_offset + page];
+            for (const bool plane : {false, true}) {
+                const auto row = reinterpret_cast<std::uintptr_t>(grouped::Lane{pages, position}.write(ring, plane, stride));
+                inside = inside && row >= lo && row + stride <= lo + group.block_bytes;
+            }
+        }
+        check(inside, "i30-e3 page replay keeps every K/V row inside its page block");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -809,6 +902,7 @@ int main() {
     grouped_read_pieces();
     paged_inkling_policy();
     compact_paged_nvfp4();
+    cuda_paged_quantized_decline();
     if (failures != 0) {
         std::fprintf(stderr, "strix-kv-form-matrix-tests: %d failure(s)\n", failures);
         return 1;

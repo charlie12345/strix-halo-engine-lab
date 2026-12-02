@@ -346,6 +346,11 @@ int main() {
             return 1;
         }
     }
+    if (!compare_few_rows(48U, 2U, 56U, {1536U}, false, false, random, true) ||
+        !compare_few_rows(48U, 5U, 48U, {768U}, true, false, random, true)) {
+        std::printf("bf16-packed-verify: FAIL intermediate buckets\n");
+        return 1;
+    }
     std::printf("bf16-packed-verify: PASS byte equality and output canaries\n");
     return 0;
 }

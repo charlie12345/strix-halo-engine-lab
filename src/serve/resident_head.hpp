@@ -7,6 +7,7 @@
 #include "strix/weight/resident_slices.hpp"
 
 #include <array>
+#include <limits>
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include "core/resident_q8_rows.hpp"
@@ -46,9 +47,19 @@ inline core::screened_head_candidates::View packed_candidate_rows(const weight::
                                                                   lowprec::TensorWeight format) {
     namespace packed = core::screened_head_candidates;
     if (format == lowprec::TensorWeight::w6_group32) {
-        const auto row = lowprec::w6::storage_bytes(1U, static_cast<unsigned>(matrix.columns));
-        if (row != 0U && matrix.row_bytes == row && matrix.rows <= matrix.bytes.size() / row)
-            return {matrix.bytes.data(), nullptr, packed::Format::q6p32};
+        if (matrix.rows > std::numeric_limits<unsigned>::max() || matrix.columns > std::numeric_limits<unsigned>::max())
+            return {};
+        const auto inputs = static_cast<unsigned>(matrix.columns);
+        const auto rows = static_cast<unsigned>(matrix.rows);
+#if defined(__HIPCC__)
+        const bool tiled = matrix.storage == lowprec::w6::kTiledStorage;
+#else
+        constexpr bool tiled = false;
+#endif
+        const auto stride = tiled ? 0U : lowprec::w6::storage_bytes(1U, inputs);
+        const auto bytes = lowprec::w6::storage_bytes(tiled ? lowprec::w6::tiled_outputs(rows) : rows, inputs);
+        if (bytes != 0U && bytes <= matrix.bytes.size() && matrix.row_bytes == stride)
+            return {matrix.bytes.data(), nullptr, packed::Format::q6p32, tiled};
     }
     if (format == lowprec::TensorWeight::int8_row) {
         const auto layout = lowprec::row_weight_image_layout(lowprec::int8_row_weight, matrix.rows, matrix.columns);

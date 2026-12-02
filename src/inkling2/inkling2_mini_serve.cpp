@@ -298,20 +298,21 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
                                     mini_serve_named_block_rounds(opt, backend.lanes());
     const auto spec_lanes = mixed_rounds
         ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
+    const bool hip = opt.weight_options.tier.backend == "hip";
+    const bool full_round_depth = mixed_rounds && (!hip || native_block_round);
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
-                                                         backend.max_window(0U), mixed_rounds);
+                                                         backend.max_window(0U), full_round_depth);
     config.lane_speculation.batch_verify = mixed_rounds;
     config.lane_speculation.model_only = windows && spec::served_block_verify_enabled(!opt.dflash.empty());
-    config.lane_speculation.single_verify_pass = serve::mixed_single_pass_enabled(
-        opt.weight_options.tier.backend == "hip" &&
-            !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots), native_block_round);
+    config.lane_speculation.verify_pass = serve::mixed_verify_pass(
+        hip && !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots) && !native_block_round);
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
-        config.max_draft_by_live = mini_served_draft_by_live(mixed_rounds);
+        config.max_draft_by_live = mini_served_draft_by_live(full_round_depth);
         config.max_draft = backend.max_window(0U) - 1U;
     }
     return config;

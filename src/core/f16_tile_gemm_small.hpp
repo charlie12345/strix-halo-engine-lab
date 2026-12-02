@@ -28,6 +28,8 @@
 #include "strix/core/sp4_split_k_plan.hpp"
 #include "strix/env_flags.hpp"
 
+#include <type_traits>
+
 #if defined(__HIPCC__)
 namespace strix::core::f16_tile_gemm::small_m {
 
@@ -44,6 +46,9 @@ struct Schedule {
     static_assert(kRows * kChunksPerRow % kThreads == 0U);
     struct alignas(16) Storage {
         std::uint32_t a[kRows][kPitch];
+    };
+    struct alignas(16) SingleRowStorage {
+        std::uint32_t a[1][kStageK / 2U];
     };
 };
 
@@ -138,13 +143,15 @@ struct Sp4Operand {
 // before_store() runs on every thread before the stores. The CTA covers rows 16 RowTiles row_block .. + 16 RowTiles.
 template <class Operand> inline constexpr bool folded_operand = requires { requires Operand::kFolded; };
 
-template <class Operand, unsigned RowTiles, bool LiveRowsOnly = false, class Tile>
+template <class Operand, unsigned RowTiles, bool LiveRowsOnly = false, bool SingleRow = false, class Tile>
 __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsigned col0) {
     constexpr unsigned kDepth = kPrefetch, kStageGroups = 64U * kGroups / Operand::kGroup;
     using Sched = Schedule<RowTiles>;
     using Words = typename Operand::Words;
     static_assert(Operand::kSuperK == Sched::kStageK);
-    __shared__ typename Sched::Storage lds;
+    static_assert(!SingleRow || (RowTiles == 1U && !LiveRowsOnly));
+    using Storage = std::conditional_t<SingleRow, typename Sched::SingleRowStorage, typename Sched::Storage>;
+    __shared__ Storage lds;
     const unsigned tid = threadIdx.x, lane = tid & 31U, wn = tid >> 5U;
     const unsigned c = lane & 15U;
     const unsigned K = tile.K, rows = tile.rows;
@@ -160,25 +167,47 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
 
     // A stager: 8-element chunk q = tid + 128 j of stage t = row q / kChunksPerRow, k kStageK t + 8 (q % kChunksPerRow).
     // Rows past `rows` stage zeros.
-    typename Tile::AChunk ra[Sched::kAChunks];
+    typename Tile::AChunk ra[SingleRow ? 1U : Sched::kAChunks];
     const auto load_a = [&](unsigned t) __attribute__((always_inline)) {
+        if constexpr (SingleRow) {
+            ra[0] = tile.load_a(0U, Sched::kStageK * t, 8U * c, lane < 16U);
+        } else {
 #pragma unroll
-        for (unsigned j = 0; j < Sched::kAChunks; ++j) {
-            const unsigned q = tid + Sched::kThreads * j, row = q / Sched::kChunksPerRow;
-            ra[j] = tile.load_a(r0 + row, Sched::kStageK * t, 8U * (q % Sched::kChunksPerRow), row < live_rows);
+            for (unsigned j = 0; j < Sched::kAChunks; ++j) {
+                const unsigned q = tid + Sched::kThreads * j, row = q / Sched::kChunksPerRow;
+                ra[j] = tile.load_a(r0 + row, Sched::kStageK * t, 8U * (q % Sched::kChunksPerRow), row < live_rows);
+            }
         }
     };
     const auto publish_a = [&]() __attribute__((always_inline)) {
+        if constexpr (SingleRow) {
+            if (lane < 16U) *reinterpret_cast<U4*>(&lds.a[0][4U * c]) = Tile::pack_a(ra[0]);
+        } else {
 #pragma unroll
-        for (unsigned j = 0; j < Sched::kAChunks; ++j) {
-            const unsigned q = tid + Sched::kThreads * j, row = q / Sched::kChunksPerRow;
-            if constexpr (LiveRowsOnly)
-                if (row >= live_rows) continue;
-            const unsigned dword = 4U * (q % Sched::kChunksPerRow);
-            if constexpr (requires { tile.pack_a(ra[j], row); })
-                *reinterpret_cast<U4*>(&lds.a[row][dword]) = tile.pack_a(ra[j], row);
-            else
-                *reinterpret_cast<U4*>(&lds.a[row][dword]) = Tile::pack_a(ra[j]);
+            for (unsigned j = 0; j < Sched::kAChunks; ++j) {
+                const unsigned q = tid + Sched::kThreads * j, row = q / Sched::kChunksPerRow;
+                if constexpr (LiveRowsOnly)
+                    if (row >= live_rows) continue;
+                const unsigned dword = 4U * (q % Sched::kChunksPerRow);
+                if constexpr (requires { tile.pack_a(ra[j], row); })
+                    *reinterpret_cast<U4*>(&lds.a[row][dword]) = tile.pack_a(ra[j], row);
+                else
+                    *reinterpret_cast<U4*>(&lds.a[row][dword]) = Tile::pack_a(ra[j]);
+            }
+        }
+    };
+
+    const auto fragment_a = [&](unsigned m, unsigned unit) __attribute__((always_inline)) {
+        // The singleton wave broadcasts row zero. The other dot products cannot affect row zero.
+        return detail::fragment(&lds.a[SingleRow ? 0U : 16U * m + c][8U * unit]);
+    };
+    const auto sync_a = []() __attribute__((always_inline)) {
+        if constexpr (SingleRow) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+        } else {
+            __syncthreads();
         }
     };
 
@@ -197,9 +226,9 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
         for (unsigned p = 0; p < kDepth; ++p) {
             const unsigned t = t0 + p;
             if (t >= stages) break;  // uniform
-            __syncthreads();  // every wave finished reading the previous stage
+            sync_a();  // finish reading the previous stage before overwriting it
             publish_a();
-            __syncthreads();
+            sync_a();
             if (t + 1U < stages) load_a(t + 1U);  // in flight across this stage's WMMAs
             const Words w = ring[p];
             if (t + kDepth < stages) ring[p] = Operand::load(wrow, t + kDepth);
@@ -211,7 +240,7 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
                     const Frag fb{words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]};
 #pragma unroll
                     for (unsigned m = 0; m < RowTiles; ++m)
-                        if (m < live_tiles) acc[m] = detail::LowBitMma{}(detail::fragment(&lds.a[16U * m + c][8U * v]), fb, acc[m]);
+                        if (m < live_tiles) acc[m] = detail::LowBitMma{}(fragment_a(m, v), fb, acc[m]);
                 }
                 continue;
             }
@@ -226,26 +255,30 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
 #pragma unroll
                     for (unsigned m = 0; m < RowTiles; ++m)
                         if (m < live_tiles)
-                            sum[m].add(detail::fragment(&lds.a[16U * m + c][8U * (Operand::kUnits * gi + u)]), fb);
+                            sum[m].add(fragment_a(m, Operand::kUnits * gi + u), fb);
                 }
                 const auto d = Operand::scale(w, gi);
 #pragma unroll
                 for (unsigned m = 0; m < RowTiles; ++m)
-                    if (m < live_tiles) sum[m].apply(d, acc[m]);
+                    if (m < live_tiles) sum[m].template apply<SingleRow ? 1U : 8U>(d, acc[m]);
             }
         }
     }
     if constexpr (requires { tile.before_store(); }) tile.before_store();
-    if (!live) return;
-    // acc[m][j] -> row r0 + 16 m + 2 j + lane / 16, column col.
+    if constexpr (SingleRow) {
+        if (live && lane < 16U) tile.store(0U, col, acc[0][0]);
+    } else {
+        if (!live) return;
+        // acc[m][j] -> row r0 + 16 m + 2 j + lane / 16, column col.
 #pragma unroll
-    for (unsigned m = 0; m < RowTiles; ++m)
-        if (m < live_tiles)
+        for (unsigned m = 0; m < RowTiles; ++m)
+            if (m < live_tiles)
 #pragma unroll
-            for (unsigned j = 0; j < 8U; ++j) {
-                const unsigned r = 16U * m + 2U * j + (lane >> 4U);
-                if (r < live_rows) tile.store(r0 + r, col, acc[m][j]);
-            }
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const unsigned r = 16U * m + 2U * j + (lane >> 4U);
+                    if (r < live_rows) tile.store(r0 + r, col, acc[m][j]);
+                }
+    }
 }
 
 // Binding of a projection group (dense rows, FP32 activations [rows][K] staged as FP16): panel blockIdx.x of the group,
@@ -302,6 +335,24 @@ void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_byt
     const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel;
     const Sp4ProjectionTile tile{{a, rows, K, w_row_bytes, &projection}, outer.value[index]};
     run<Sp4Operand, RowTiles, LiveRowsOnly>(tile, blockIdx.y, col0);
+}
+
+inline constexpr unsigned kSp4WavesPerPanel = kProjectionPanel / kWaveColumns;
+static_assert(kProjectionPanel % kWaveColumns == 0U);
+
+template <unsigned Capacity>
+__global__ __launch_bounds__(32)
+void sp4_single_wave_kernel(const float* a, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group,
+                            OuterScales<Capacity> outer) {
+    const unsigned panel = blockIdx.x / kSp4WavesPerPanel;
+    unsigned index = 0U;
+    while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
+    const auto& projection = group.projections[index];
+    const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel +
+                          blockIdx.x % kSp4WavesPerPanel * kWaveColumns;
+    if (col0 >= projection.outputs) return;
+    const Sp4ProjectionTile tile{{a, 1U, K, w_row_bytes, &projection}, outer.value[index]};
+    run<Sp4Operand, 1U, false, true>(tile, 0U, col0);
 }
 
 // Reuse the SP4 K loop with a stage-aligned subrange of the full activation and packed weight rows.
@@ -401,12 +452,28 @@ inline bool sp4_stage_live_rows(unsigned rows) {
     return enabled && rows < 16U;
 }
 
+inline bool sp4_single_wave(unsigned rows, unsigned panels) {
+    static const bool enabled = envcfg::flag("STRIX_HIP_SP4_SINGLE_WAVE", false);
+    if (!enabled || rows != 1U || !sp4_stage_live_rows(rows)) return false;
+    namespace arch = ::strix::hip::arch;
+    const auto& device = arch::detail::current_device_caps();
+    const auto units = arch::compute_units_from(device.arch, device.compute_units);
+    // Narrow grids have few independent workgroups. Keep the four-wave schedule on wide projections.
+    return arch::target_from_name(device.arch) == arch::Target::Gfx1151 && panels != 0U &&
+           std::uint64_t{panels} <= 2U * std::uint64_t{units};
+}
+
 template <unsigned Capacity>
 inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
                            const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false) {
     static_assert(Capacity <= 32U);
     const auto w_row_bytes = static_cast<std::size_t>(weight::sp::SP4Storage::row_bytes(K));
-    if (sp4_stage_live_rows(rows)) {
+    const auto panels = group.first_panel[group.count];
+    if (sp4_single_wave(rows, panels)) {
+        const dim3 grid(panels * kSp4WavesPerPanel);
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_single_wave_kernel<Capacity><<<grid, 32, 0, stream>>>(
+            a, K, w_row_bytes, group, outer));
+    } else if (sp4_stage_live_rows(rows)) {
         const dim3 grid(group.first_panel[group.count], 1U);
         STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
     } else if (wide_block) {

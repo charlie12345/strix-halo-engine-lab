@@ -23,9 +23,19 @@ namespace strix::spec {
         envcfg::flag("STRIX_SERVE_BLOCK_VERIFY", true, EnvFlagMatch::exact);
 }
 
-[[nodiscard]] inline bool served_block_adaptive_width_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_ADAPTIVE_WIDTH", true, EnvFlagMatch::exact);
-    return enabled;
+// The cohort scheduler admits adaptive depth for wide decode batches. A
+// single resident lane keeps its incumbent width unless explicitly overridden.
+[[nodiscard]] inline bool served_block_adaptive_width_enabled(bool automatic_default = true) {
+    enum class Mode { automatic, off, on };
+    static const auto mode = [] {
+        constexpr auto name = "STRIX_SERVE_BLOCK_VERIFY_ADAPTIVE_WIDTH";
+        const char* raw = envcfg::lookup_unrecorded(name);
+        const bool on = envcfg::parse_flag(raw, false, EnvFlagMatch::exact);
+        const bool off = !envcfg::parse_flag(raw, true, EnvFlagMatch::exact);
+        envcfg::record(name, raw, on ? "1" : off ? "0" : "auto");
+        return on ? Mode::on : off ? Mode::off : Mode::automatic;
+    }();
+    return mode == Mode::on || (mode == Mode::automatic && automatic_default);
 }
 
 [[nodiscard]] inline bool served_block_screened_head_enabled() {

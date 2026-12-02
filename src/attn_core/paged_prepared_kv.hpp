@@ -1,9 +1,9 @@
 #pragma once
 
 #include "attn_core/kv_pack_head.hpp"
+#include "attn_core/paged_kv_policy.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
-#include "strix/env_flags.hpp"
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <cuda/atomic>
@@ -64,16 +64,11 @@ __global__ __launch_bounds__(kBf16Block) void store_bf16(Append a, Lanes lanes, 
     if (!finite) atomicOr(a.failure, 1U);
 }
 
-enum class StorePass { validate, write, fused };
+enum class StorePass { validate, write, fused, hip_fused_4bit };
 
 template <kv::Form Form>
 inline constexpr bool can_fuse = Form == kv::Form::int8_token || Form == kv::Form::int4_g16 ||
                                  Form == kv::Form::nvfp4_g16_paged;
-
-inline bool fused_store_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_PAGED_KV_FUSED_STORE", true, EnvFlagMatch::exact);
-    return enabled;
-}
 
 struct Bf16Source {
     const float* data;
@@ -98,6 +93,104 @@ __device__ __forceinline__ bool failed_append(unsigned* failure) {
 #endif
 }
 
+#if defined(__HIPCC__)
+// Wave32, 128 columns: keep the rounded source live across the head maximum
+// and emit four adjacent codes per lane. Use the same FP32 scale and quotient
+// as the generic writer, including halfway cases.
+__device__ __forceinline__ void store_int8_head128(Bf16Source source, std::uint8_t* codes,
+                                                  std::uint8_t* scales, unsigned* failure) {
+    namespace codec = kv_pack::codec;
+    namespace i8 = attn::kv_int8_token;
+    const unsigned lane = threadIdx.x;
+    std::uint16_t bits[4];
+    unsigned maximum = 0U;
+#pragma unroll
+    for (unsigned i = 0U; i < 4U; ++i) {
+        bits[i] = source[4U * lane + i];
+        maximum = max(maximum, codec::magnitude(bits[i]));
+    }
+    maximum = kv_pack::warp_max(maximum);
+    if (!codec::finite(maximum)) {
+        if (lane == 0U) atomicOr(failure, 1U);
+        return;
+    }
+    const float scale = i8::scale(codec::sf::u2f(maximum << 16U));
+    if (lane == 0U) *reinterpret_cast<float*>(scales) = scale;
+    std::uint32_t packet = 0U;
+#pragma unroll
+    for (unsigned i = 0U; i < 4U; ++i) {
+        const float x = codec::sf::u2f(unsigned{bits[i]} << 16U);
+        const auto code = static_cast<std::int8_t>(i8::code(x, scale));
+        packet |= std::uint32_t{static_cast<std::uint8_t>(code)} << (8U * i);
+    }
+    reinterpret_cast<std::uint32_t*>(codes)[lane] = packet;
+}
+
+// For D128 each quad owns a G16 block. Keep four rounded inputs per lane
+// across two quad shuffles and write one contiguous 16-bit code packet.
+__device__ __forceinline__ void store_int4_head128(Bf16Source source, std::uint8_t* codes,
+                                                  std::uint8_t* scales, unsigned* failure) {
+    namespace codec = kv_pack::codec;
+    namespace cs = attn::cache_shadow;
+    const unsigned lane = threadIdx.x;
+    std::uint16_t bits[4];
+    unsigned maximum = 0U;
+#pragma unroll
+    for (unsigned i = 0U; i < 4U; ++i) {
+        bits[i] = source[4U * lane + i];
+        maximum = max(maximum, codec::magnitude(bits[i]));
+    }
+    maximum = max(maximum, kv_pack::exchange(maximum, 1));
+    maximum = max(maximum, kv_pack::exchange(maximum, 2));
+    const auto scale = cs::Int4G16::scale_bits(codec::sf::u2f(maximum << 16U));
+    if (__any(!codec::finite(maximum) || cs::half_special(scale))) {
+        if (lane == 0U) atomicOr(failure, 1U);
+        return;
+    }
+    if (lane % 4U == 0U) reinterpret_cast<std::uint16_t*>(scales)[lane / 4U] = scale;
+    const float d = cs::f16_decode(scale);
+    unsigned packet = 0U;
+#pragma unroll
+    for (unsigned i = 0U; i < 4U; ++i) {
+        const float x = codec::sf::u2f(unsigned{bits[i]} << 16U);
+        const auto code = static_cast<unsigned>(cs::Int4G16::code(x, d)) & 15U;
+        packet |= code << (4U * i);
+    }
+    reinterpret_cast<std::uint16_t*>(codes)[lane] = static_cast<std::uint16_t>(packet);
+}
+
+template <kv::Form Form>
+__device__ __forceinline__ void store_hip_head128(Bf16Source source, std::uint8_t* codes,
+                                                 std::uint8_t* scales, unsigned* failure) {
+    if constexpr (Form == kv::Form::int8_token) {
+        store_int8_head128(source, codes, scales, failure);
+    } else if constexpr (Form == kv::Form::int4_g16) {
+        store_int4_head128(source, codes, scales, failure);
+    } else {
+        static_assert(Form == kv::Form::nvfp4_g16_paged);
+        namespace codec = kv_pack::codec;
+        const unsigned col = 2U * threadIdx.x;
+        const auto lo0 = source[col], hi0 = source[col + 1U];
+        const auto lo1 = source[col + 64U], hi1 = source[col + 65U];
+        // Reject the whole head before either group of 64 writes.
+        if (__any(!codec::finite(codec::magnitude(lo0)) || !codec::finite(codec::magnitude(hi0)) ||
+                  !codec::finite(codec::magnitude(lo1)) || !codec::finite(codec::magnitude(hi1)))) {
+            if (threadIdx.x == 0U) atomicOr(failure, 1U);
+            return;
+        }
+        unsigned lo = unsigned{lo0} | (unsigned{lo1} << 16U);
+        unsigned hi = unsigned{hi0} | (unsigned{hi1} << 16U);
+#pragma unroll 1
+        for (unsigned offset = 0U; offset < 128U; offset += 64U) {
+            kv_pack::pack_nvfp4_pair(static_cast<std::uint16_t>(lo), static_cast<std::uint16_t>(hi),
+                                     col + offset, codes, scales);
+            lo >>= 16U;
+            hi >>= 16U;
+        }
+    }
+}
+#endif
+
 template <kv::Form Form, StorePass Pass, class Lanes>
 __global__ void store_lanes(Append a, Lanes block) {
     if constexpr (requires { block.writes(blockIdx.y); }) {
@@ -111,10 +204,10 @@ __global__ void store_lanes(Append a, Lanes block) {
     if constexpr (Pass == StorePass::validate) {
         kv_pack::pack_head<Form, false>(source, a.dim, nullptr, nullptr, nullptr, a.failure);
     } else {
-        if constexpr (Pass == StorePass::fused) {
+        if constexpr (Pass == StorePass::fused || Pass == StorePass::hip_fused_4bit) {
             static_assert(can_fuse<Form>);
             if (failed_append(a.failure)) return;
-            if constexpr (Form != kv::Form::int8_token) {
+            if constexpr (Form != kv::Form::int8_token && Pass != StorePass::hip_fused_4bit) {
                 namespace codec = kv_pack::codec;
                 namespace cs = attn::cache_shadow;
                 const auto maximum = kv_pack::head_max(source, a.dim);
@@ -133,6 +226,15 @@ __global__ void store_lanes(Append a, Lanes block) {
         }
         const rows::Row<Form> layout{a.heads, a.dim};
         auto* row = block[blockIdx.y].write(a.wrapped ? a.slots : 0U, value, layout.bytes());
+#if defined(__HIPCC__)
+        if constexpr (Pass == StorePass::hip_fused_4bit ||
+                      (Form == kv::Form::int8_token && Pass == StorePass::fused)) {
+            if (Pass == StorePass::hip_fused_4bit || a.dim == 128U) {
+                store_hip_head128<Form>(source, layout.codes(row, head), layout.scales(row, head), a.failure);
+                return;
+            }
+        }
+#endif
         kv_pack::pack_head<Form, true>(source, a.dim, layout.codes(row, head), layout.scales(row, head),
                                       layout.outer(row, head), a.failure);
     }
@@ -181,14 +283,32 @@ Error enqueue_quantized(Append a, const Lanes& block, Stream stream, bool fused)
     const dim3 grid(a.heads, block.count, 2U);
     if constexpr (can_fuse<Form>) {
         if (fused) {
-            store_lanes<Form, StorePass::fused><<<grid, 32U, 0U, stream>>>(a, block);
-            return last_error();
+            const auto launch = [&]<StorePass Pass> {
+                store_lanes<Form, Pass><<<grid, 32U, 0U, stream>>>(a, block);
+                const auto status = last_error();
+#if defined(__HIPCC__)
+                if (status == success) note_hip_store<Form, HipStore::fused_append>();
+#endif
+                return status;
+            };
+#if defined(__HIPCC__)
+            if constexpr (hip_paged_4bit(Form)) {
+                if (a.dim == 128U && hip_paged_4bit_store_enabled())
+                    return launch.template operator()<StorePass::hip_fused_4bit>();
+            }
+#endif
+            return launch.template operator()<StorePass::fused>();
         }
     }
     store_lanes<Form, StorePass::validate><<<grid, 32U, 0U, stream>>>(a, block);
     if (const auto status = last_error(); status != success) return status;
     store_lanes<Form, StorePass::write><<<grid, 32U, 0U, stream>>>(a, block);
-    return last_error();
+    const auto status = last_error();
+#if defined(__HIPCC__)
+    if constexpr (can_fuse<Form>)
+        if (status == success) note_hip_store<Form, HipStore::validate_write>();
+#endif
+    return status;
 }
 
 template <kv::Form Form, class Lanes>

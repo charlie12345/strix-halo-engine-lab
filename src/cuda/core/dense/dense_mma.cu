@@ -399,9 +399,9 @@ cudaError_t grouped_by_nt(const MmaGroupArgs& args, std::uint32_t row_count, cud
 
 // Move each of the incumbent eight K chains intact to its owning CTA.
 // The epilogue fold still adds all eight individual partials in warp order.
-constexpr unsigned kMinLiveBf16SplitWidth = kBf16RowsSplitChains * 4U * 32U;
-
-__global__ void __launch_bounds__(256) bf16_r1_k_chains(const __grid_constant__ MmaGroupArgs args, float* scratch) {
+template <int NT, bool Single>
+__global__ void __launch_bounds__(256) bf16_k_chains(const __grid_constant__ MmaGroupArgs args, float* scratch,
+                                                    unsigned row_count) {
     const auto range = rows::split_range(kBf16RowsSplitChains, gridDim.y, blockIdx.y);
     const unsigned chain = range.begin + threadIdx.x / 32U;
     if (chain >= range.end) return;  // uniform for one warp
@@ -410,45 +410,58 @@ __global__ void __launch_bounds__(256) bf16_r1_k_chains(const __grid_constant__ 
     std::uint32_t local;
     decode::locate(args.tiles.first, args.tiles.count, blockIdx.x, member, local);
     const auto& job = args.jobs[member];
-    float sum[1][4]{};
+    const unsigned live = Single ? 1U : row_count;
+    float sum[NT][4]{};
     pdl_trigger();
     pdl_wait();
-    mma_dot<WeightFormat::bf16, 1, 3, 4>(
-        job.w, job.in, local * rows::kTileOut, job.x, 1U, static_cast<int>(chain), g, qd, sum, nullptr, lane);
-    if (qd == 0) {
-        auto* const dst = scratch + (std::size_t{blockIdx.x} * kBf16RowsSplitChains + chain) * rows::kTileOut;
-        dst[g] = sum[0][0];
-        dst[g + 8] = sum[0][2];
+    mma_dot<WeightFormat::bf16, NT, 3, 4>(
+        job.w, job.in, local * rows::kTileOut, job.x, live, static_cast<int>(chain), g, qd, sum, nullptr, lane);
+    auto* const dst = scratch + (std::size_t{blockIdx.x} * kBf16RowsSplitChains + chain) * live * rows::kTileOut;
+#pragma unroll
+    for (unsigned nt = 0; nt < NT; ++nt) {
+        const unsigned r = nt * 8U + static_cast<unsigned>(2 * qd);
+        if (r < live) {
+            dst[r * rows::kTileOut + g] = sum[nt][0];
+            dst[r * rows::kTileOut + g + 8] = sum[nt][2];
+        }
+        if (!Single && r + 1U < live) {
+            dst[(r + 1U) * rows::kTileOut + g] = sum[nt][1];
+            dst[(r + 1U) * rows::kTileOut + g + 8] = sum[nt][3];
+        }
     }
 }
 
-__global__ void bf16_r1_k_fold(const __grid_constant__ MmaGroupArgs args, const float* scratch) {
+template <bool Single>
+__global__ void bf16_k_fold(const __grid_constant__ MmaGroupArgs args, const float* scratch, unsigned row_count) {
     pdl_wait();
     pdl_trigger();
+    const unsigned tile_cells = (Single ? 1U : row_count) * rows::kTileOut;
     const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned tile = idx / rows::kTileOut, col = idx % rows::kTileOut;
+    const unsigned tile = idx / tile_cells, cell = idx % tile_cells;
     if (tile >= args.tiles.first[args.tiles.count]) return;
     unsigned member;
     std::uint32_t local;
     decode::locate(args.tiles.first, args.tiles.count, tile, member, local);
     const auto& job = args.jobs[member];
-    const unsigned out = local * rows::kTileOut + col;
-    const auto* part = scratch + std::size_t{tile} * kBf16RowsSplitChains * rows::kTileOut + col;
+    const auto out = std::size_t{cell / rows::kTileOut} * job.out + local * rows::kTileOut + cell % rows::kTileOut;
+    const auto* part = scratch + std::size_t{tile} * kBf16RowsSplitChains * tile_cells + cell;
     float value = part[0];
 #pragma unroll
-    for (unsigned chain = 1; chain < kBf16RowsSplitChains; ++chain) value = __fadd_rn(value, part[chain * rows::kTileOut]);
+    for (unsigned chain = 1; chain < kBf16RowsSplitChains; ++chain) value = __fadd_rn(value, part[chain * tile_cells]);
     if (job.residual) value = __fadd_rn(job.residual[out], value);
     job.y[out] = job.round_bf16 ? attn::group_indexer::bf16_round(value) : value;
 }
 
-cudaError_t launch_bf16_r1_k_chains(const MmaGroupArgs& args, unsigned splits, float* scratch, cudaStream_t stream) {
+template <int NT, bool Single = false>
+cudaError_t launch_bf16_k_chains(const MmaGroupArgs& args, unsigned row_count, unsigned splits, float* scratch,
+                                cudaStream_t stream) {
     const unsigned cols = args.tiles.total();
     const dim3 grid(cols, splits);
     const dim3 block(static_cast<unsigned>(rows::ceil_div(kBf16RowsSplitChains, splits)) * 32U);
-    const auto status = launch_pdl(bf16_r1_k_chains, grid, block, stream, args, scratch);
+    const auto status = launch_pdl(bf16_k_chains<NT, Single>, grid, block, stream, args, scratch, row_count);
     if (status != cudaSuccess) return status;
-    const auto folds = static_cast<unsigned>(rows::ceil_div(std::uint64_t{cols} * rows::kTileOut, 128U));
-    return launch_pdl(bf16_r1_k_fold, dim3(folds), dim3(128U), stream, args, scratch);
+    const auto folds = static_cast<unsigned>(rows::ceil_div(std::uint64_t{cols} * rows::kTileOut * row_count, 128U));
+    return launch_pdl(bf16_k_fold<Single>, dim3(folds), dim3(128U), stream, args, scratch, row_count);
 }
 
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
@@ -562,11 +575,10 @@ cudaError_t dense_bf16_mma3_r1(const MmaGroupTable& args, cudaStream_t stream) {
 }
 
 std::size_t dense_mma3_rows_split_floats(const rows::Plan& plan) {
-    if (plan.rows() != 1U) return 0U;
     std::size_t floats = 0;
     for (const auto& launch : plan.launches())
         if (launch.jobs[0].w.has_format(weight::kBf16WeightStorage))
-            floats = std::max(floats, std::size_t{launch.tiles.total()} * kBf16RowsSplitChains * rows::kTileOut);
+            floats = std::max(floats, rows::bf16_k_chains(plan, launch, true).scratch_floats);
     return floats;
 }
 
@@ -592,20 +604,24 @@ cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream,
         }
     }
 
+    const auto live = plan.rows();
     const auto target = fill_waves ? plan.target_tiles() : 0U;
     for (const auto& launch : plan.launches()) {
         const MmaGroupArgs args{mma_group_args(launch, kRowsAddResidual, kRowsRoundBf16)};
         const bool bf16 = launch.jobs[0].w.has_format(weight::kBf16WeightStorage);
-        const auto tiles = launch.tiles.total();
-        const auto splits = rows::occupancy_splits(tiles, kBf16RowsSplitChains, target);
-        const auto jobs = std::span(launch.jobs).first(launch.tiles.count);
-        const bool split_bf16 = bf16 && plan.rows() == 1U && splits > 1U &&
-            tiles <= std::numeric_limits<unsigned>::max() / rows::kTileOut &&
-            split_scratch.size() >= std::size_t{tiles} * kBf16RowsSplitChains * rows::kTileOut &&
-            std::ranges::all_of(jobs, [](const auto& job) { return job.in >= kMinLiveBf16SplitWidth; });
-        const auto status = split_bf16 ? launch_bf16_r1_k_chains(args, splits, split_scratch.data(), stream) :
-            bf16 ? grouped_by_nt<WeightFormat::bf16>(args, plan.rows(), stream, target) :
-                   grouped_by_nt<WeightFormat::q8_0>(args, plan.rows(), stream, target);
+        const auto split = bf16 && !split_scratch.empty() ? rows::bf16_k_chains(plan, launch, fill_waves)
+                                                         : rows::Bf16KChains{};
+        cudaError_t status;
+        if (split.ctas_per_tile == 0 || split_scratch.size() < split.scratch_floats) {
+            status = bf16 ? grouped_by_nt<WeightFormat::bf16>(args, live, stream, target) :
+                            grouped_by_nt<WeightFormat::q8_0>(args, live, stream, target);
+        } else if (live == 1U) {
+            status = launch_bf16_k_chains<1, true>(args, live, split.ctas_per_tile, split_scratch.data(), stream);
+        } else if (live <= 8U) {
+            status = launch_bf16_k_chains<1>(args, live, split.ctas_per_tile, split_scratch.data(), stream);
+        } else {
+            status = launch_bf16_k_chains<2>(args, live, split.ctas_per_tile, split_scratch.data(), stream);
+        }
         if (status != cudaSuccess) return status;
     }
     return cudaSuccess;

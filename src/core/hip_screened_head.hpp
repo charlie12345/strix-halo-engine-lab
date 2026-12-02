@@ -269,11 +269,11 @@ __device__ __forceinline__ void pick_body(const float* y, const std::uint32_t* i
 
 namespace candidates = screened_head_candidates;
 
-template <candidates::Format Format>
+template <candidates::Format Format, bool Tiled = false>
 __global__ void __launch_bounds__(128) packed_pass2_kernel(HeadSpec head, const float* x, unsigned stride, float* y,
     const State* state, const std::uint32_t* ids, unsigned capacity, std::size_t y_stride, std::size_t ids_stride) {
     const std::size_t row = blockIdx.y;
-    candidates::rescore<Format>(head.candidates, head.width, head.rows, capacity, x + row * stride,
+    candidates::rescore<Format, Tiled>(head.candidates, head.width, head.rows, capacity, x + row * stride,
         y + row * y_stride, ids + row * ids_stride, state[row].count,
         [](float value) { return dense_linear::wave_sum32(value); }, [](float value) { return value; });
 }
@@ -282,7 +282,8 @@ inline void launch_packed_pass2(HeadSpec head, const float* x, unsigned stride, 
     const std::uint32_t* ids, unsigned capacity, std::size_t y_stride, std::size_t ids_stride, dim3 grid,
     hipStream_t stream) {
     using enum candidates::Format;
-    const auto kernel = head.candidates.format == int8_row ? packed_pass2_kernel<int8_row> : packed_pass2_kernel<q6p32>;
+    const auto kernel = head.candidates.format == int8_row ? packed_pass2_kernel<int8_row> :
+        head.candidates.tiled ? packed_pass2_kernel<q6p32, true> : packed_pass2_kernel<q6p32>;
     kernel<<<grid, 128, 0, stream>>>(head, x, stride, y, state, ids, capacity, y_stride, ids_stride);
 }
 

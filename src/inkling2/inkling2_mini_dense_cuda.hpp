@@ -12,9 +12,9 @@ inline cudaError_t enqueue_mini_cuda_dense_rows(
     cudaStream_t stream, cuda_core::DenseArith arithmetic = cuda_core::DenseArith::mma3,
     cuda_core::BigCtx* context = nullptr, core::Bf16Operand operand = core::Bf16Operand::fp32,
     int* planes_report = nullptr, serve::ResidentDenseRows route = serve::ResidentDenseRows::automatic,
-    const device::Profile* profile = nullptr) {
+    const device::Profile* profile = nullptr, cuda_core::Bf16RowsSplit split = {}) {
     return cuda_core::enqueue_bf16_dense_rows(input, input_width, rows, projections, stream, arithmetic, context,
-                                              profile, operand, planes_report, route);
+                                              profile, operand, planes_report, route, split);
 }
 
 inline cudaError_t enqueue_mini_cuda_rmsnorm(const float* input, const std::uint16_t* gain, float* output,

@@ -11,6 +11,8 @@
 #include "ops/norm/rms_bf16_rows.hpp"
 #include "ops/norm/row_reduction.hpp"
 
+#include <optional>
+
 namespace strix::core::residual_mix {
 namespace detail {
 
@@ -105,6 +107,25 @@ inline Error launch_transition(const TransitionArgs& args, Stream stream) {
     if (args.mix.normalized) detail::transition<true><<<1, threads, 0, stream>>>(args);
     else detail::transition<false><<<1, threads, 0, stream>>>(args);
     return detail::last_error();
+}
+
+// Make the incumbent readout descriptor, then bind each query's wide BF16
+// RMS epilogue. A narrow row has a different standalone RMS reduction.
+inline std::optional<Error> try_launch_residual_read_norm(
+    std::span<const ConstRows> previous, ConstRows current, ConstRows queries, std::span<const MutableRows> raw,
+    std::span<const MutableRows> normalized, std::span<const std::uint16_t* const> gains,
+    unsigned width, float read_epsilon, float norm_epsilon, Stream stream) {
+    if (width <= detail::kTransitionNormLanes || current.size() != width || previous.empty() ||
+        normalized.size() != raw.size() || gains.size() != raw.size()) return std::nullopt;
+    TransitionArgs args{};
+    if (!bind_residual_read(args.mix, previous, current, queries, raw, width, 1U, read_epsilon)) return std::nullopt;
+    args.norm_epsilon = norm_epsilon;
+    for (std::size_t q = 0; q < raw.size(); ++q) {
+        if (normalized[q].size() != width) return std::nullopt;
+        args.norm[q] = {gains[q], normalized[q].data()};
+    }
+    if (!hip_transition_admits(args)) return std::nullopt;
+    return launch_transition(args, stream);
 }
 
 }  // namespace strix::core::residual_mix

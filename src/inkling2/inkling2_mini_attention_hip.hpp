@@ -90,13 +90,13 @@ inline hipError_t enqueue_mini_hip_attention(
 inline hipError_t enqueue_mini_hip_paged_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
     MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits,
-    const std::uint32_t* device_position = nullptr) {
+    const std::uint32_t* device_position = nullptr, bool kv_written = false) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
     namespace dense = attn_core::dense;
     const auto launch = [&]<class Policy>() {
         return dense::append_prepared_paged_rows<Policy, true>(
             kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache,
-            kv.pages, kv.form, failure, stream, workspace, splits, device_position);
+            kv.pages, kv.form, failure, stream, workspace, splits, device_position, {}, kv_written);
     };
     return detail::mini_hip_prefill_rows(rows.count, splits)
         ? launch.template operator()<detail::MiniHipAttentionPrefillPolicy>()

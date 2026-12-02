@@ -380,8 +380,12 @@ public:
     // Ordinary prompt pieces and incumbent wide decode can use their own KV paths.
     void bind_decode_only_weight_routes() noexcept { decode_only_weight_routes_ = true; }
 
+    [[nodiscard]] bool incumbent_decode_weight_route() const {
+        return decode_only_weight_routes_ && !backend_.lowbit_applies(ResidentAppendKind::decode, 1U);
+    }
+
     [[nodiscard]] bool supports_decode_independent_prompt_kv() const {
-        return decode_only_weight_routes_ && !lowbit_timing_ && layout_.kv_form() == kv::Form::bf16 &&
+        return decode_only_weight_routes_ && layout_.kv_form() == kv::Form::bf16 &&
             layout_.host_kv_elements_per_plane() == 0U &&
             paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows;
     }
@@ -432,8 +436,8 @@ public:
     [[nodiscard]] std::uint64_t slot_prefix_bytes(unsigned slot, std::uint64_t rows) {
         auto& owner = *slots_.at(slot);
         const auto* state = owner.active_state();
-        if (layout_.kv_form() != kv::Form::bf16 || lowbit_timing_ ||
-            (calibrated_decode_ && !supports_decode_independent_prompt_kv()) ||
+        if (layout_.kv_form() != kv::Form::bf16 ||
+            ((lowbit_timing_ || calibrated_decode_) && !supports_decode_independent_prompt_kv()) ||
             !state || state->poisoned() || state->staged() || rows == 0U ||
             rows % attn::kv_grouped_rows::prefix_page_rows != 0U || rows != state->committed())
             return 0U;
@@ -853,15 +857,23 @@ public:
     [[nodiscard]] std::span<float> step_program_hidden() noexcept { return hidden_.span().first(Model::hidden_width); }
 #endif
 
-    // The owner supplies the A/B setting. The loaded decoder supplies the
-    // effective KV placement, graph support and the verify route.
-    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled; }
+    // The owner supplies the startup A/B setting. The loaded decoder supplies
+    // the effective KV placement, graph support and the verify route.
+    void set_window_programs(bool enabled) noexcept {
+        window_programs_ = enabled;
+        if (!enabled) {
+            backend_.programs().release_window_graphs();
+            window_program_bytes_ = 0U;
+        }
+    }
     [[nodiscard]] bool window_programs() const noexcept {
         const auto& programs = backend_.programs();
+        // A multi-slot instance already has a graph path for cohort steps.
+        if (slots_.size() > 1U && programs.cohort_step_graphs() && cohort_policy_.enabled) return false;
         const bool available = window_programs_ && programs.step_graphs() && programs.admits_resident_window() &&
                                kv_windows_supported();
 #if defined(__HIPCC__)
-        return available;
+        return available && verify_rows_ && tape_rows_ > 1U;
 #else
         // The CUDA taped program is qualified on device-resident linear BF16 KV.
         return available && !layout_.paged() && !window_integer_projection_ && tape_rows_ > 1U;
@@ -870,7 +882,8 @@ public:
 
     // Capture each supported taped width on the empty first slot. Returns
     // the number of programs cached for this decoder's loaded weight images.
-    unsigned prewarm_window_programs();
+    unsigned prewarm_window_programs(bool allow_allocation_fallback = false);
+    [[nodiscard]] std::uint64_t window_program_bytes() const noexcept { return window_program_bytes_; }
     [[nodiscard]] unsigned window_program_captures() const noexcept {
         return backend_.programs().window_graphs().instantiations();
     }
@@ -1509,14 +1522,21 @@ private:
     }
 
 #if defined(__HIPCC__)
+    struct HipCohortHead {
+        exec::CohortEpilogue epilogue;
+        unsigned score_row;
+        bool device_only;
+    };
+
     template <class Work, class BindReplay = std::nullptr_t>
     unsigned submit_hip_cohort(std::span<const unsigned> slots, std::span<const unsigned> ids,
                                std::span<const AppendGroup> groups, ResidentAppendKind kind,
-                               unsigned cohort_width, unsigned capacity, Work&& work, BindReplay bind_replay = nullptr) {
+                               unsigned cohort_width, unsigned capacity, Work&& work, BindReplay bind_replay = nullptr,
+                               const HipCohortHead* head = nullptr) {
         const auto rows = static_cast<unsigned>(slots.size());
         const bool stable = hip_eager_lanes_ && rows > 1U && backend_.programs().admits_eager_lanes();
         if (!stable) {
-            work(rows);
+            work(rows, false);
             ++decode_slot_work_.eager;
             return rows;
         }
@@ -1530,11 +1550,17 @@ private:
         bool ran = false;
         if (width != 0U && backend_.programs().cohort_step_graphs()) {
             backend_.prepare_route(width, kind, cohort_width);
+            const bool capture_head = head && cohort_policy_.capture_unpadded_output(rows, width);
+            // A split pass writes into its logical slice of the stable score arena.
+            const auto score_layout = capture_head ? std::uint64_t{head->score_row} << 32U : 0U;
             const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
-                .layout = static_cast<std::uint64_t>(kind), .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
+                .epilogue = capture_head ? head->epilogue : exec::CohortEpilogue::picks,
+                .layout = score_layout | static_cast<std::uint64_t>(kind),
+                .format = static_cast<std::uint64_t>(backend_.lowbit_chunk()),
+                .profile = static_cast<std::uint64_t>(capture_head && head->device_only), .capture_output = capture_head};
             const auto launch = [&](auto& graphs, const auto& input) {
                 const auto before = graphs.instantiations();
-                const auto program = [&] { work(width); };
+                const auto program = [&] { work(width, capture_head); };
                 const auto bind = [&] {
                     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input)>, exec::CohortTableSubmission>)
                         return cohort_lanes(slots.front(), width, graphs.block());
@@ -1546,7 +1572,7 @@ private:
                     if (graphs.instantiations() != before) ++decode_slot_work_.captures;
                     else ++decode_slot_work_.replays;
                     if constexpr (!std::is_same_v<BindReplay, std::nullptr_t>)
-                        bind_replay(graphs, width);
+                        bind_replay(graphs, width, capture_head);
                 }
             };
             if (width > exec::kStepMaskRows) {
@@ -1561,7 +1587,7 @@ private:
             }
         }
         if (!ran) {
-            const auto eager = [&] { work(rows); };
+            const auto eager = [&] { work(rows, false); };
             if (rows <= exec::kStepMaskRows) {
                 const auto input = exec::make_cohort_step(cohort_lanes_, rows, slot_count, cohort_context_);
                 backend_.programs().run_eager_lanes(input, cohort_lanes(slots.front(), rows), eager);
@@ -1676,18 +1702,24 @@ private:
         return lowbit_timing_->select(phase, context, lanes, rows, prefill_rows_, route);
     }
 
+    // A selector for a decode-only pack has no effect on a BF16 pass.
+    [[nodiscard]] bool has_incumbent_weight_timing() const {
+        return lowbit_timing_ && !decode_only_weight_routes_;
+    }
+
     void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
-        if (lowbit_timing_) backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, lanes, rows));
+        if (lowbit_timing_ && (!decode_only_weight_routes_ || backend_.lowbit_applies(kind, rows)))
+            backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, lanes, rows));
     }
 
     void select_lowbit_cohort(std::span<const AppendGroup> groups, unsigned lanes) {
-        if (!lowbit_timing_) return;
+        if (!lowbit_timing_ || incumbent_decode_weight_route()) return;
         const auto context = groups.front().state->committed();
         const bool uniform = std::ranges::all_of(groups, [context](const auto& group) {
             return group.state->committed() == context;
         });
-        select_lowbit_arithmetic(ResidentAppendKind::decode, uniform ? context + 1U : 0U,
-                                 lanes, static_cast<unsigned>(groups.size()));
+        backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(ResidentAppendKind::decode,
+            uniform ? context + 1U : 0U, lanes, static_cast<unsigned>(groups.size())));
     }
 
     [[nodiscard]] static unsigned checked_pick(unsigned selected) {
@@ -1714,9 +1746,10 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent_cohort = false) {
-        const bool stable_image = !calibrated_decode_ || (decode_only_weight_routes_ && incumbent_cohort);
-        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() || !stable_image || lowbit_timing_ ||
+    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent = false) {
+        const bool stable_image = decode_only_weight_routes_ ? incumbent : !calibrated_decode_;
+        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() ||
+            !stable_image || has_incumbent_weight_timing() ||
             !draft_taps_.span().empty() || cohort_tap_rows_ != 0U || speculative_round_draft_) return false;
         async_rows_.clear();
         for (const auto slot : slots) {
@@ -2075,7 +2108,7 @@ private:
         GroupFacts facts;
         facts.emits_first_route = served_cli_route_ && prefill_emits_first();
         facts.decode_rows = decode_rows_;
-        facts.lowbit_timing = static_cast<bool>(lowbit_timing_);
+        facts.lowbit_timing = has_incumbent_weight_timing();
         facts.compact_prompt_weights = backend_.lowbit_applies(ResidentAppendKind::prefill, Model::group_solo_rows + 1U);
         // Static integer projections are load-wide. Request-scoped classes are checked per candidate.
         facts.integer_class = backend_.integer_prefill() || (!sliced_prefill_group_ && !prompt_integer_rows_ &&
@@ -2699,7 +2732,8 @@ private:
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&
             std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;
     }
-    bool window_programs_{Backend::kBackendHip};  // Preserve native HIP verify replay for other callers.
+    bool window_programs_ = false;
+    std::uint64_t window_program_bytes_ = 0U;  // device memory charged by the startup warm-up
 #if !defined(__HIPCC__)
     bool window_integer_projection_{false};
 #endif

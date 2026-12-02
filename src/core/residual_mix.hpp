@@ -338,7 +338,7 @@ struct NormalizePair {
     NormalizeArgs operands[2];
 };
 
-static __global__ void normalize_pair(NormalizeArgs first, NormalizeArgs second) {
+[[maybe_unused]] static __global__ void normalize_pair(NormalizeArgs first, NormalizeArgs second) {
     __shared__ float scratch[kThreads];
     normalize_rows(blockIdx.y == 0U ? first : second, scratch);
 }
@@ -815,14 +815,14 @@ inline bool bind_banks(MixArgs& args, std::span<const ConstRows> banks, std::siz
     return true;
 }
 
-inline Error launch_residual_read(std::span<const ConstRows> previous, ConstRows current, ConstRows queries,
-                                  std::span<const MutableRows> outputs, unsigned width, unsigned max_rows,
-                                  float epsilon, Stream stream) {
+inline bool bind_residual_read(MixArgs& mix, std::span<const ConstRows> previous, ConstRows current, ConstRows queries,
+                               std::span<const MutableRows> outputs, unsigned width, unsigned max_rows,
+                               float epsilon) {
     if (width == 0U || current.empty() || current.size() % width != 0U || current.size() / width > max_rows ||
         previous.size() >= kMaxBanks || outputs.empty() || outputs.size() > kMaxQueries ||
-        queries.size() != outputs.size() * std::size_t{width}) return invalid_value;
-    MixArgs mix{};
-    if (!bind_banks(mix, previous, current.size())) return invalid_value;
+        queries.size() != outputs.size() * std::size_t{width}) return false;
+    mix = {};
+    if (!bind_banks(mix, previous, current.size())) return false;
     mix.banks[mix.bank_count++] = current.data();
     mix.queries = queries.data();
     mix.rows = static_cast<unsigned>(current.size() / width);
@@ -830,9 +830,17 @@ inline Error launch_residual_read(std::span<const ConstRows> previous, ConstRows
     mix.query_count = static_cast<unsigned>(outputs.size());
     mix.epsilon = epsilon;
     for (std::size_t i = 0; i < outputs.size(); ++i) {
-        if (outputs[i].size() != current.size()) return invalid_value;
+        if (outputs[i].size() != current.size()) return false;
         mix.output[i] = outputs[i].data();
     }
+    return true;
+}
+
+inline Error launch_residual_read(std::span<const ConstRows> previous, ConstRows current, ConstRows queries,
+                                  std::span<const MutableRows> outputs, unsigned width, unsigned max_rows,
+                                  float epsilon, Stream stream) {
+    MixArgs mix{};
+    if (!bind_residual_read(mix, previous, current, queries, outputs, width, max_rows, epsilon)) return invalid_value;
     return launch_mix(mix, stream);
 }
 

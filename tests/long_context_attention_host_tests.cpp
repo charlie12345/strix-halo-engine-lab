@@ -1,4 +1,5 @@
 #include "attn_core/causal_gqa_reference.hpp"
+#include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/attn/long_context_plan.hpp"
 
 #include <algorithm>
@@ -198,6 +199,21 @@ void test_page_descriptor() {
     }
 }
 
+void test_million_row_page_run() {
+    namespace grouped = strix::attn::kv_grouped_rows;
+    constexpr unsigned context = 1U << 20U;
+    constexpr unsigned blocks = context / grouped::page_rows;
+    constexpr unsigned stride = 1U << 20U;
+    constexpr std::uintptr_t base = 0x1000U;
+    // The affine prefix spans almost 8 GiB. Probe the computed address only.
+    const std::vector<std::uintptr_t> directory(blocks, 0x2000U);
+    const grouped::Pages pages{directory.data(), 0U, 0U, {base, stride, blocks}};
+    require(pages.row_index(context - 1U) == grouped::page_rows - 1U, "last row within 1M page");
+    require(reinterpret_cast<std::uintptr_t>(pages.block(context - 1U)) == 0x1fff01000ULL,
+            "1M affine page address must retain upper bits");
+    std::puts("LONGKV_HOST_PAGE_RUN context=1048576 address64=PASS");
+}
+
 void test_fp32_reassociation() {
     std::array<Partial<float>, 2> parts;
     Partial<float> serial;
@@ -222,8 +238,11 @@ int main() {
             test_span_replay(context, 64U);
             test_far_near(context, 1024U);
         }
+        test_span_replay(1U << 20U, 16U);
+        test_span_replay(1U << 20U, 64U);
         test_far_near(17U, 1024U);
         test_page_descriptor();
+        test_million_row_page_run();
         test_fp32_reassociation();
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "LONGKV_HOST_FAIL %s\n", failure.what());

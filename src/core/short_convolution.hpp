@@ -475,8 +475,13 @@ concept WindowLanes = requires(const History& history, unsigned lane) {
     { history.tape_of(lane) } -> std::convertible_to<float*>;
 };
 
-template <bool Dynamic, bool RoundOutput, bool RoundInput, class Ops, class History>
-__global__ void convolve_lanes(const ShortConvolution plan, const LaneArgs<History> args, const std::size_t group_width) {
+struct NoConvolutionTail {
+    __device__ void operator()(std::size_t) const {}
+};
+
+template <bool Dynamic, bool RoundOutput, bool RoundInput, class Ops, class History, class Tail>
+__device__ __forceinline__ void convolve_lane_rows(const ShortConvolution& plan, const LaneArgs<History>& args,
+                                                  std::size_t group_width, Tail tail) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
@@ -525,12 +530,18 @@ __global__ void convolve_lanes(const ShortConvolution plan, const LaneArgs<Histo
             const auto index = (std::size_t{lane} + row) * plan.channels + channel;
             if constexpr (RoundOutput) args.output[index] = weight::scalar_float::bf16_round(result);
             else args.output[index] = result;
+            tail(index);
             // The tape row is the history row this input becomes (the commit's RoundedRows value).
             if (tapes) tape[std::size_t{row} * plan.channels + channel] = current;
         }
         if (writes)
             commit_channel<RoundInput>(plan, Args{rows, input, args.static_weights, nullptr, history, nullptr}, channel);
     }
+}
+
+template <bool Dynamic, bool RoundOutput, bool RoundInput, class Ops, class History>
+__global__ void convolve_lanes(const ShortConvolution plan, const LaneArgs<History> args, const std::size_t group_width) {
+    convolve_lane_rows<Dynamic, RoundOutput, RoundInput, Ops>(plan, args, group_width, NoConvolutionTail{});
 }
 
 }  // namespace detail

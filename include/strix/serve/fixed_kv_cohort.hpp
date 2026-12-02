@@ -4,6 +4,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/slot_windows.hpp"
@@ -142,8 +143,11 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 [[nodiscard]] inline bool explicit_block_rounds_requested(bool named, std::uint32_t slots) {
     return named && slots > 1U && envcfg::flag("STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", true, EnvFlagMatch::exact);
 }
-[[nodiscard]] inline bool mixed_single_pass_enabled(bool prefer_single, bool native_block_round) {
-    return envcfg::flag("STRIX_SERVE_MIXED_SINGLE_PASS", prefer_single && !native_block_round);
+[[nodiscard]] inline MixedVerifyPass mixed_verify_pass(bool prefer_single) {
+    constexpr auto control = "STRIX_SERVE_MIXED_SINGLE_PASS";
+    constexpr auto match = EnvFlagMatch::first_character;
+    if (!envcfg::flag(control, prefer_single, match)) return MixedVerifyPass::split;
+    return env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
 }
 // Bindings select their graph and pricing defaults. The process-wide switches
 // allow the same physical work to run eagerly and with the incumbent pricing.
@@ -153,6 +157,12 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 [[nodiscard]] inline bool mixed_row_cost_enabled(bool enabled_by_default = false) {
     return envcfg::flag("STRIX_SERVE_MIXED_ROW_COST", enabled_by_default);
 }
+
+struct ResidentWindowPreparation {
+    unsigned captures = 0U;
+    std::uint64_t bytes = 0U;
+    const char* decline = nullptr;
+};
 
 template <class Decoder>
 
@@ -171,12 +181,28 @@ public:
     using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
     using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 
-    unsigned prewarm_window_programs() {
-        if constexpr (requires(Decoder& decoder) { decoder.window_programs(); decoder.prewarm_window_programs(); }) {
-            if (decoder_->window_programs())
-                return measure_startup("verify_graph_warmup", [&] { return decoder_->prewarm_window_programs(); });
+    // Run after the slot allocation and prefix reservation of the selected
+    // service. The pre-slot snapshot prices the full lazy slot promises.
+    template <class Memory, class ReadMemory>
+    ResidentWindowPreparation prepare_window_programs(ResidentKvBudget budget, std::uint64_t admission_free,
+        ResidentSlotFootprint footprint, Memory& memory, ReadMemory read_memory) {
+        if (!decoder_->window_programs()) {
+            decoder_->set_window_programs(false);
+            return {0U, 0U, "resident route"};
         }
-        return 0U;
+        const auto captures = measure_startup("verify_graph_warmup", [&] {
+            return decoder_->prewarm_window_programs(true);
+        });
+        const auto bytes = decoder_->window_program_bytes();
+        memory = read_memory();
+        budget.slots = lanes_;
+        const auto plan = budget.plan(admission_free, memory.total, footprint, 0U, bytes, paged_prefix_budget());
+        if (captures != 0U && plan.slots == lanes_ && plan.keep_window_programs) {
+            return {captures, bytes, nullptr};
+        }
+        decoder_->set_window_programs(false);
+        memory = read_memory();
+        return {0U, bytes, captures == 0U ? "no captured widths" : "resident slot or prefix capacity"};
     }
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,
@@ -209,6 +235,11 @@ public:
         live_decode_weights_ = live_decode;
     }
     [[nodiscard]] bool live_decode_weight_routes() const override { return live_decode_weights_; }
+    [[nodiscard]] bool incumbent_decode_weight_route() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.incumbent_decode_weight_route(); })
+            return decoder_->incumbent_decode_weight_route();
+        return false;
+    }
     [[nodiscard]] bool supports_decode_independent_prompt_kv() const override {
         if constexpr (requires(const Decoder& decoder) { decoder.supports_decode_independent_prompt_kv(); })
             return decoder_->supports_decode_independent_prompt_kv();

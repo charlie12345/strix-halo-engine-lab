@@ -36,6 +36,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
     const MiniE4m3Prefill* e4m3 = nullptr;
     serve::ResidentDenseRows dense_rows = serve::ResidentDenseRows::automatic;
     const device::Profile* rows_profile = nullptr;
+    cuda_core::Bf16RowsSplit rows_split{};
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
@@ -50,7 +51,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
             return core::for_each_bf16_projection_group<cuda_core::kMaxBf16RowProjections>(projections, success,
             [&](std::span<const MiniAttentionLinear> group) {
                 return enqueue_mini_cuda_dense_rows(input, width, rows, group, stream, arithmetic, big_context, operand,
-                                                  planes_report, dense_rows, rows_profile);
+                                                  planes_report, dense_rows, rows_profile, rows_split);
             });
         };
         if (operand != core::Bf16Operand::bf16_exact || arithmetic != cuda_core::DenseArith::mma3)
@@ -81,9 +82,10 @@ inline MiniPreparedCudaBackend mini_attention_backend(cudaStream_t stream, cuda_
                                                       const MiniAttentionCertificate& certificate,
                                                       int* planes_report = nullptr, const MiniE4m3Prefill* e4m3 = nullptr,
                                                       serve::ResidentDenseRows dense_rows = serve::ResidentDenseRows::automatic,
-                                                      const device::Profile* rows_profile = nullptr) {
+                                                      const device::Profile* rows_profile = nullptr,
+                                                      cuda_core::Bf16RowsSplit rows_split = {}) {
     return {{stream}, cuda_core::DenseArith::mma3, big_context, certificate.route(core::Bf16Operand::bf16_exact),
-            planes_report, e4m3, dense_rows, rows_profile};
+            planes_report, e4m3, dense_rows, rows_profile, rows_split};
 }
 
 // The shared preparation issues all linear calls before the first round,

@@ -553,6 +553,9 @@ public:
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,
                                                             std::span<const std::uint32_t>) const noexcept { return 0; }
+    // Whether the selected live route uses the incumbent decode image.
+    // Called after the route has been applied, before arming decode lookahead.
+    [[nodiscard]] virtual bool incumbent_decode_weight_route() const { return false; }
 };
 
 struct CohortRequest;
@@ -663,6 +666,8 @@ struct CohortConfig;
 [[nodiscard]] std::uint32_t max_draft_for_live(const CohortConfig& config, std::uint32_t live) noexcept;
 
 class NativeLaneDraftPolicy;
+
+enum class MixedVerifyPass { split, single, prefer_single };
 
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
@@ -785,9 +790,9 @@ struct CohortConfig {
         // Put the lanes' greedy offers in one physical verify when the backend
         // advertises mixed windows. The ordinary arm keeps one row per lane.
         bool batch_verify = false;
-        // Prefer a single physical verify pass at widths that can leave room
-        // for drafts in it. The plain decode still has its ordinary round capacity.
-        bool single_verify_pass = false;
+        // Prefer one pass while it has draft room. A full pass may use split
+        // verify for greedy model drafts. Plain decode keeps its own capacity.
+        MixedVerifyPass verify_pass = MixedVerifyPass::split;
         // Explicit model source. A declined resident append returns the lane
         // to ordinary decode without starting the foreground lookup selector.
         bool model_only = false;

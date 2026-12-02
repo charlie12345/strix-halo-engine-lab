@@ -112,6 +112,20 @@ PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t tota
     return without > with_plane ? PlaneKvSlots{without, false} : PlaneKvSlots{with_plane, true};
 }
 
+ResidentKvPlan ResidentKvBudget::plan(std::uint64_t free, std::uint64_t total, ResidentSlotFootprint footprint,
+    std::uint64_t plane, std::optional<std::uint64_t> window_program_bytes, std::uint64_t prefix_bytes) const {
+    const auto incumbent = resident_kv_slots_with_plane(free, total, device_limit, kv_limit, footprint, slots, plane);
+    ResidentKvPlan result{incumbent.slots, incumbent.keep_plane, false};
+    if (!window_program_bytes || result.slots == 0U) return result;
+    if (!result.keep_plane) free += std::min(plane, total - free - footprint.first_resident);
+    if (prefix_bytes <= free && *window_program_bytes <= free - prefix_bytes) {
+        const auto remaining = free - prefix_bytes - *window_program_bytes;
+        result.keep_window_programs =
+            resident_kv_slots(remaining, total, device_limit, kv_limit, footprint, slots) == result.slots;
+    }
+    return result;
+}
+
 std::uint32_t ResidentKvBudget::replacement_slots(std::uint64_t free, std::uint64_t total,
     std::uint64_t incumbent_resident, ResidentSlotFootprint candidate, std::uint64_t plane) const {
     if (free > total || incumbent_resident > total - free) return 0U;

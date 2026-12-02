@@ -34,6 +34,15 @@ inline LowBitRowPlan current_lowbit_row_plan(bool allow_profile) {
     int dev = 0;
     return hipGetDevice(&dev) == hipSuccess ? bound_lowbit_row_plan(dev, allow_profile) : LowBitRowPlan{};
 }
+inline bool sp4_wide_block(unsigned live_rows, unsigned panels) {
+    if (live_rows <= 16U) return false;
+    if (lowbit_wide_block(live_rows, panels, current_lowbit_row_plan(false))) return true;
+    static const bool enabled = envcfg::flag("STRIX_HIP_SP4_BATCH_M32", false, EnvFlagMatch::exact);
+    if (!enabled || live_rows > rows::kWideVerifyRows) return false;
+    namespace arch = ::strix::hip::arch;
+    const auto& device = arch::detail::current_device_caps();
+    return sp4_m32_rows(live_rows, panels, arch::compute_units_from(device.arch, device.compute_units));
+}
 // Lever "lowbit.rows-select": this launch runs the FP32 sweep (core/resident_row_plan.hpp kLowBitSweepCells).
 inline bool lowbit_rows_sweep(LowBitArithmetic arithmetic, weight::FormatId storage, unsigned outputs, unsigned width,
                               unsigned rows) {
@@ -93,8 +102,7 @@ inline row_transforms::Status enqueue_resident_lowbit_rows(
         return f16_tile_gemm::small_m::gemm_sp4(input, rows, width, group,
                                                 f16_tile_gemm::small_m::OuterScales<1>{
                                                     {std::ldexp(1.0F, matrix.outer_exponent)}},
-                                                stream, lowbit_wide_block(rows, group.first_panel[group.count],
-                                                                          detail::current_lowbit_row_plan(false)));
+                                                stream, detail::sp4_wide_block(rows, group.first_panel[group.count]));
     arithmetic = admitted_lowbit_arithmetic(arithmetic, matrix);
     return matrix.storage == weight::kQ4G64WeightStorage
                ? detail::launch_lowbit_group<weight::Q4G64Storage>(input, rows, width, group, stream, arithmetic)
@@ -263,7 +271,7 @@ inline row_transforms::Status enqueue_resident_q8_projections(
                 case 2U: status = small::gemm_sp4_split<2U>(input, rows, width, group, outer, sp4_split_k.partials, stream); break;
                 default:
                     status = small::gemm_sp4(input, rows, width, group, outer, stream,
-                        lowbit_wide_block(rows, panels, detail::current_lowbit_row_plan(false)));
+                        detail::sp4_wide_block(rows, panels));
                     break;
             }
             if (status != success) return status;

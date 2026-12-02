@@ -158,6 +158,29 @@ bool run_leaves(const mix::TransitionArgs& args, hipStream_t stream) {
     return true;
 }
 
+bool run_fused(const mix::TransitionArgs& args, hipStream_t stream) {
+    if (args.mix.normalized || mix::has_prologue(args) || mix::norm_count(args) != args.mix.query_count)
+        return ok(mix::launch_transition(args, stream));
+    const auto width = args.mix.width;
+    mix::ConstRows previous[mix::kMaxBanks]{};
+    mix::MutableRows raw[mix::kMaxQueries]{}, normalized[mix::kMaxQueries]{};
+    const std::uint16_t* gain[mix::kMaxQueries]{};
+    const auto banks = args.mix.bank_count;
+    const auto queries = args.mix.query_count;
+    for (unsigned b = 0; b + 1U < banks; ++b) previous[b] = {args.mix.banks[b], width};
+    for (unsigned q = 0; q < queries; ++q) {
+        raw[q] = {args.mix.output[q], width};
+        normalized[q] = {args.norm[q].output, width};
+        gain[q] = args.norm[q].gain;
+    }
+    const auto result = mix::try_launch_residual_read_norm(
+        std::span(previous).first(banks - 1U), {args.mix.banks[banks - 1U], width},
+        {args.mix.queries, std::size_t{queries} * width}, std::span(raw).first(queries),
+        std::span(normalized).first(queries), std::span(gain).first(queries), width,
+        args.mix.epsilon, args.norm_epsilon, stream);
+    return result && ok(*result);
+}
+
 bool run_case(const Case& test, std::uint32_t seed, hipStream_t stream) {
     std::mt19937 random(seed);
     const std::size_t width = test.width;
@@ -178,7 +201,7 @@ bool run_case(const Case& test, std::uint32_t seed, hipStream_t stream) {
         std::printf("residual transition hip %s: FAIL (admission)\n", test.name);
         return false;
     }
-    if (!run_leaves(leaf_args, stream) || !ok(mix::launch_transition(fused_args, stream)) ||
+    if (!run_leaves(leaf_args, stream) || !run_fused(fused_args, stream) ||
         !ok(hipStreamSynchronize(stream))) {
         std::printf("residual transition hip %s: FAIL (launch)\n", test.name);
         return false;
@@ -302,6 +325,7 @@ int main() {
         {"attn-site full 3 queries", 2304, 4, 3, Prologue::add_round_in_place, 0x7, true, false, false},
         {"mlp-site 5 banks", 2304, 5, 1, Prologue::add, 0x1, true, false, false},
         {"block start no prologue", 2304, 3, 1, Prologue::none, 0x1, true, false, false},
+        {"full readout with three RMS consumers", 2304, 4, 3, Prologue::none, 0x7, true, false, false},
         {"readout only (controller pass)", 2304, 4, 1, Prologue::add_round_in_place, 0x0, true, false, false},
         {"some queries normed, no gain", 2304, 3, 3, Prologue::add, 0x5, false, false, false},
         {"normalized banks", 2304, 4, 2, Prologue::none, 0x3, true, true, false},

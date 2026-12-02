@@ -44,6 +44,13 @@ struct AddArgs {
     bool round_bf16{};
 };
 
+// The residual add of a fused convolution epilogue keeps the split chain's operand order.
+constexpr AddArgs ordered_add(const float* convolution, const float* residual, float* sum, std::size_t elements,
+                              bool convolution_first, bool round_bf16) {
+    return {convolution_first ? convolution : residual, convolution_first ? residual : convolution, sum, elements,
+            round_bf16};
+}
+
 struct RoundArgs {
     const float* input{};
     float* output{};

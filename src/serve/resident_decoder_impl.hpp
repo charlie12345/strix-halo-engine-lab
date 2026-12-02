@@ -13,6 +13,13 @@
 
 namespace strix::serve {
 
+// The resident runtime's native backend: HIP when compiled by hipcc, CUDA otherwise (as admits_resident_draft_verify).
+#if defined(__HIPCC__)
+inline constexpr bool kResidentKvCuda = false;
+#else
+inline constexpr bool kResidentKvCuda = true;
+#endif
+
 template <class Binding>
 ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigned max_positions, unsigned max_chunk_rows,
                     bool packed_decode, bool step_graphs,
@@ -42,7 +49,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       wide_serve_(wide_serve),
       layout_(max_positions, wide_serve_ ? std::min(max_positions, std::max(prefill_rows_ + tail_rows_, verify_limit_))
                                          : max_rows_,
-              Model::kv_form(kv_form, kv_host_tail_rows, paged_kv),
+              admit_resident_kv_form(Model::kv_form(kv_form, kv_host_tail_rows, paged_kv), paged_kv, kResidentKvCuda),
               kv_host_tail_rows, paged_kv ? Model::head_width : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows),
               paged_kv ? resident_page_rows(true, kv_form, slot_capacity != 0U) : attn::kv_grouped_rows::page_rows),
       resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),
@@ -565,13 +572,10 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
 }
 
 template <class Binding>
-unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
+unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation_fallback) {
     if (!window_programs()) return 0U;
     auto& state = slots_.front()->state();
     if (state.committed() != 0U || state.staged()) return 0U;
-#if defined(__HIPCC__)
-    if (!verify_rows_) return 0U;
-#endif
     const auto max_rows = taped_window_program_limit(state);
     if (max_rows < 2U) return 0U;
     const auto before = window_program_captures();
@@ -581,6 +585,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
         profile::record_decline({"serve-verify-window-prewarm", "on", "failed", profile::DeclineOrigin::backend,
             "rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
     };
+    synchronize();
+    const auto free_before = device::native::memory_info().free;
     try {
         for (unsigned rows = 2U; rows <= max_rows; ++rows) {
 #if !defined(__HIPCC__)
@@ -590,7 +596,15 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
             (void)forward_rows(ids.data(), rows, LogitRows::all);
             reset_slot(0U);
         }
-        device::native::synchronize(stream_.get());
+        synchronize();
+    } catch (const DeviceAllocationError& error) {
+        record_failure(error.what());
+        if (!allow_allocation_fallback) throw;
+        synchronize();
+        set_window_programs(false);
+        reset_slot(0U);
+        synchronize();
+        return 0U;
     } catch (const std::exception& error) {
         const char* message = error.what();
         record_failure(*message ? message : "device verification failed");
@@ -599,6 +613,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
         record_failure("unknown exception during device verification");
         throw;
     }
+    const auto free_after = device::native::memory_info().free;
+    if (free_before > free_after) window_program_bytes_ += free_before - free_after;
     return window_program_captures() - before;
 }
 
@@ -705,7 +721,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
             for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
         }, [&](auto& work) {
 #if defined(__HIPCC__)
-            submit_hip_cohort(slots, ids, groups_, kind, rows, rows, [&](unsigned) { work(); });
+            submit_hip_cohort(slots, ids, groups_, kind, rows, rows, [&](unsigned, bool) { work(); });
 #else
             work();
 #endif
@@ -781,6 +797,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         const bool can_advance = !reads_scores && rows == lanes &&
             backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots, incumbent_cohort);
         bool head_due = false;
+        bool head_captured = false;
         CohortDecodeReplay replay;
         const auto output = [this, screened, rows, hidden, scores, logits, can_advance] {
             if (screened) {
@@ -794,30 +811,34 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get(), !can_advance);
         };
         AppendState::append_batch(groups, [&] {
-            if (std::exchange(head_due, false)) {
-                if (replay.launch) {
-                    output();
-                    submit_decode_advance(
-                        {greedy_.device_picks(false), replay.block, replay.table, nullptr, Model::output_vocabulary},
-                        [this, replay, rows, output] {
-                            replay.launch(replay.graph, stream_.get(), rows);
-                            output();
-                        });
-                } else if (can_advance) {
-                    output();
-                    queue_decode_reply(DecodeAdvance::current);
-                } else {
-                    backend_.programs().finish_after(output);
-                }
+            const bool run_head = std::exchange(head_due, false);
+            const auto next = std::exchange(replay, {});
+            if (next.launch) {
+                if (run_head) output();
+                submit_decode_advance(
+                    {greedy_.device_picks(false), next.block, next.table, nullptr, Model::output_vocabulary},
+                    [this, next, rows, run_head, output] {
+                        next.launch(next.graph, stream_.get(), rows);
+                        if (run_head) output();
+                    });
+            } else if (run_head && can_advance) {
+                output();
+                queue_decode_reply(DecodeAdvance::current);
+            } else if (run_head) {
+                backend_.programs().finish_after(output);
             } else {
                 backend_.programs().finish();
             }
         }, [&] {
-            physical_rows = submit_hip_cohort(pass_slots, pass_ids, groups, kind, lanes, replay_capacity, [&](unsigned width) {
+            const HipCohortHead head{
+                screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores, first, can_advance};
+            physical_rows = submit_hip_cohort(pass_slots, pass_ids, groups, kind, lanes, replay_capacity,
+                                             [&](unsigned width, bool capture_head) {
                 if (width == rows) {
                     forward.run_batch(groups, rows, embeddings, hidden, [&] {
                         embed(pass_ids, embeddings, rows, kind, lanes);
                     });
+                    if (capture_head) output();
                     return;
                 }
                 padded_groups_.assign(groups.begin(), groups.end());
@@ -826,10 +847,12 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                 const auto padded_embeddings = embeddings_.span().first(elements);
                 forward.run_batch(padded_groups_, width, padded_embeddings, hidden_.span().first(elements),
                     [&] { embed(pass_ids, padded_embeddings, width, kind, lanes); });
-            }, [&](auto& graphs, unsigned width) {
+            }, [&](auto& graphs, unsigned width, bool capture_head) {
+                head_captured = capture_head;
                 if (can_advance && width == rows) replay.bind(graphs);
-            });
-            head_due = true;
+            }, &head);
+            head_due = !head_captured;
+            if (head_captured && !can_advance) greedy_.replayed(rows);
         }, [&] {
             if (!can_advance)
                 for (unsigned row = 0; row < rows; ++row) (void)checked_token(greedy_, row);
@@ -1048,7 +1071,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     Forward forward(backend_, workspace());
     const bool can_advance = !reads_scores && rows == width &&
         reserve_decode_advance(slots, !backend_.lowbit_chunk());
-    const bool capture_output = cohort_policy_.capture_output && rows == width;
+    const bool capture_output = cohort_policy_.capture_unpadded_output(rows, width);
     const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
                                                          : exec::CohortEpilogue::scores;
     const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
@@ -1414,7 +1437,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
         Model::screened_pick(head_.reason, screen_.has_value(), kind, pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
-        backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U));
+        backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U), !lowbit);
     if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_)) {
         backend_.programs().abandon_step_capture();
         screened_graph_ = screened;
@@ -1423,9 +1446,9 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     // The verify program binds its head form. A HIP window can export raw
     // scores after replay, so the graph never binds the resizable host buffer.
     std::optional<WindowProgram> window;
-    if (kind == ResidentAppendKind::verify && !verify_top.empty() && window_programs() &&
+    if (kind == ResidentAppendKind::verify && rows > 1U && !verify_top.empty() && window_programs() &&
 #if defined(__HIPCC__)
-        (rows == 1U || (verify_rows_ && rows <= taped_window_program_limit(state)))
+        rows <= taped_window_program_limit(state)
 #else
         host_logits.empty() && !scores_read && multi_pick && !lowbit && rows <= taped_window_program_limit(state)
 #endif

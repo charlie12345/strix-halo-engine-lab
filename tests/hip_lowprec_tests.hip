@@ -1,6 +1,9 @@
 #include "strix/lowprec/integer_projection.hpp"
 #include <hip/hip_runtime.h>
 
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "core/bf16_lm_head.hpp"
+#include "core/fma_bf16_rows.hpp"
 #include "core/lowprec_hip/gemm_q.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/lowprec/reference.hpp"
@@ -113,6 +116,115 @@ void verify(const std::vector<T>& expected, const std::vector<T>& actual, unsign
     }
 }
 
+void w6_schedule_identity(hipStream_t stream) {
+    namespace w6 = lp::w6;
+    namespace body = backend::w6;
+    constexpr unsigned columns = 131U, inner = 288U, pitch = 136U, max_rows = 64U;
+    std::vector<std::uint16_t> weights, activations;
+    for (const float v : values(columns, inner, 17U))
+        weights.push_back(strix::weight::scalar_float::bf16_encode(v));
+    for (const float v : values(max_rows, inner, 71U))
+        activations.push_back(strix::weight::scalar_float::bf16_encode(v));
+    std::vector<std::uint8_t> canonical(w6::storage_bytes(columns, inner));
+    std::vector<std::uint8_t> tiled(w6::storage_bytes(w6::tiled_outputs(columns), inner));
+    if (!strix::q6p::quantize_bf16_q6p32(weights, columns, inner, canonical) ||
+        !w6::tile_rows(canonical, tiled, columns, inner))
+        throw std::runtime_error("make W6 layout fixture");
+    const DeviceBuffer<std::uint8_t> a{canonical}, b{tiled};
+    const DeviceBuffer<std::uint16_t> x{activations};
+    const std::vector<float> initial(std::size_t{max_rows + 1U} * pitch, -999.0F);
+    DeviceBuffer<float> y0{initial}, y1{initial};
+    DeviceBuffer<float> partial(std::size_t{max_rows} * columns * 3U);
+    for (const unsigned rows : {1U, 15U, 16U, 17U, 32U, 33U, 64U}) {
+        for (const unsigned splits : {1U, 3U}) {
+            const auto project = [&](const std::uint8_t* image, float* out, bool is_tiled) {
+                hip_check(body::project_packed({image, columns, inner, out, pitch, lp::TensorEpilogue::raw, 0.0F},
+                    x.data(), rows, splits, lp::TensorWeight::w6_group32, {partial.data(), partial.size()},
+                    stream, true, is_tiled), "launch W6 layout identity");
+            };
+            project(a.data(), y0.data(), false);
+            project(b.data(), y1.data(), true);
+            hip_check(hipStreamSynchronize(stream), "synchronize W6 layout identity");
+            const auto base = y0.download(), candidate = y1.download();
+            verify(base, candidate, rows, columns, pitch, false);
+            for (std::size_t i = 0U; i < candidate.size(); ++i)
+                if ((i / pitch >= rows || i % pitch >= columns) && candidate[i] != initial[i])
+                    throw std::runtime_error("W6 layout wrote outside its destination");
+        }
+    }
+    std::cout << "W6_LAYOUT_BITWISE PASS\n";
+}
+
+void w6_projection_bench(hipStream_t stream) {
+    namespace rp = lp::resident_projection;
+    namespace core = strix::core;
+    struct Shape { const char* name; unsigned n, k; lp::TensorSchedule schedule; };
+    using enum lp::TensorSchedule;
+    constexpr Shape shapes[]{{"head", 200058U, 2304U, w6_decode}, {"q", 3072U, 2304U, attention},
+        {"kv", 1024U, 2304U, attention}, {"relative", 384U, 2304U, attention},
+        {"sink", 24U, 2304U, attention}, {"wo", 2304U, 3072U, w6_attention_output}};
+    struct Event {
+        hipEvent_t handle{};
+        Event() { hip_check(hipEventCreate(&handle), "create projection event"); }
+        ~Event() { (void)hipEventDestroy(handle); }
+    };
+    Event start, end;
+    const auto sample = [&](const auto& operation) {
+        constexpr unsigned repeat = 5U;
+        hip_check(hipEventRecord(start.handle, stream), "start projection timing");
+        for (unsigned i = 0U; i < repeat; ++i) operation();
+        hip_check(hipEventRecord(end.handle, stream), "end projection timing");
+        hip_check(hipEventSynchronize(end.handle), "wait for projection timing");
+        float ms = 0.0F;
+        hip_check(hipEventElapsedTime(&ms, start.handle, end.handle), "read projection timing");
+        return ms / repeat;
+    };
+    constexpr unsigned max_rows = 64U;
+    for (const auto& shape : shapes) {
+        const auto [name, n, k, schedule] = shape;
+        const bool head = schedule == w6_decode;
+        constexpr float cap = 30.0F;
+        std::vector<std::uint16_t> weights(std::size_t{n} * k);
+        std::uint32_t state = 0xf5962a40U;
+        for (auto& bits : weights) {
+            state = state * 1664525U + 1013904223U;
+            bits = static_cast<std::uint16_t>(0x3c00U | ((state >> 16U) & 0x80ffU));
+        }
+        const auto bytes = std::as_bytes(std::span(weights));
+        const strix::weight::Slice source{strix::weight::memory_source(bytes), {0U, bytes.size()}};
+        const auto image = rp::Image::load(lp::TensorWeight::w6_group32, rp::Device::current(), source, n, k, stream,
+            false, schedule, std::nullopt, !head);
+        const DeviceBuffer<std::uint16_t> bf16{weights};
+        const auto input = values(max_rows, k, 17U);
+        const DeviceBuffer<float> x{input}, y(std::size_t{max_rows} * n);
+        rp::WorkspaceShape scratch;
+        image->include_workspace(scratch, max_rows);
+        rp::Workspace work(scratch);
+        for (const unsigned rows : {1U, 2U, 4U, 8U, 16U, 32U, 64U}) {
+            const core::Bf16RowProjection projection{bf16.data(), n, y.data()};
+            const auto plain = [&] {
+                const auto launch = [&](std::span<const core::Bf16RowProjection> list) {
+                    return core::fma_rows::enqueue_bf16_rows(x.data(), k, rows, list, n, stream);
+                };
+                const auto status = head ? core::enqueue_bf16_softcap_head(rows, projection, cap, stream, launch)
+                                         : launch({&projection, 1U});
+                hip_check(status, "BF16 projection bench");
+            };
+            const auto packed = [&] {
+                const auto tail = head ? lp::TensorEpilogue::bf16_softcap : lp::TensorEpilogue::raw;
+                hip_check(image->project(x.data(), rows, y.data(), n, tail, work, stream, cap), "W6 projection bench");
+            };
+            plain();
+            packed();
+            const float a = sample(plain), b = sample(packed), b2 = sample(packed), a2 = sample(plain);
+            const auto layout = image->matrix().storage.name;
+            std::cout << "W6_PROJECTION " << name << " rows=" << rows << " layout=" << layout
+                      << " bf16_ms=" << a << ',' << a2 << " w6_ms=" << b << ',' << b2
+                      << " ratio=" << (b + b2) / (a + a2) << '\n';
+        }
+    }
+}
+
 template <class T>
 void run_case(lp::GemmQContract contract, lp::MatrixClass matrix, lp::Body body,
               unsigned rows, unsigned cols, unsigned inner, hipStream_t stream, bool pitched = false) {
@@ -177,8 +289,16 @@ int main(int argc, char** argv) try {
             strix::test::projection_bench(argv[2], stream.handle);
             return 0;
         }
+        if (mode == "--w6-layout-identity") {
+            w6_schedule_identity(stream.handle);
+            return 0;
+        }
+        if (mode == "--w6-projection-bench") {
+            w6_projection_bench(stream.handle);
+            return 0;
+        }
         if (mode != "--packed-head" && mode != "--packed-head-bench")
-            throw std::invalid_argument("expected --packed-head, --packed-head-bench or --projection-bench smoke|ab|ba");
+            throw std::invalid_argument("expected --packed-head, --packed-head-bench, --w6-layout-identity, --w6-projection-bench or --projection-bench smoke|ab|ba");
         strix::test::packed_head_fixture(lp::TensorWeight::w6_group32, stream.handle, mode == "--packed-head-bench");
         return 0;
     }

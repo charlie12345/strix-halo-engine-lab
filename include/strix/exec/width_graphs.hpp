@@ -41,6 +41,9 @@ public:
     // Stable for the lifetime of the serial owner.
     [[nodiscard]] DeviceRow* block() { return input_.device_data(); }
 
+    // The owner must retire submissions and invalidate programs using this address first.
+    void release_input() noexcept { input_.reset(); }
+
     // Set on an unused owner. The serial owner may then replay after enqueueing
     // an update directly into block(), without reusing the pinned input.
     void use_external_upload() noexcept { external_upload_ = true; }

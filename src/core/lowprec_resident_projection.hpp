@@ -145,11 +145,15 @@ public:
         if (!body::available(format)) throw std::invalid_argument("tensor projection requires the bound RDNA WMMA layout");
         const bool narrow = (group6 && schedule != TensorSchedule::incumbent) || candidate;
         const auto tile = narrow ? kTensorW6HipTile : core::f16_tile_gemm::kBN;
-        const auto sizes = group6 ? w6_bytes :
+        const auto tiled_bytes = group6 && outputs >= w6::kTileOutputs &&
+            envcfg::flag("STRIX_HIP_Q6P32_TILED", false, EnvFlagMatch::exact)
+            ? w6::storage_bytes(w6::tiled_outputs(outputs), inputs) : 0U;
+        const auto sizes = group6 ? (tiled_bytes != 0U ? tiled_bytes : w6_bytes) :
             format == TensorWeight::w8_group32 ? std::size_t{outputs} * core::onfly::q8_row_bytes(inputs) : layout.bytes;
         auto image = std::unique_ptr<Image>(new Image(format, outputs, inputs,
             tensor_projection_splits(outputs, inputs, device.units, tile), sizes, schedule, candidate, false));
         if (group6) {
+            image->tiled_w6_ = tiled_bytes != 0U;
             image->stage_group6(source, packed_w6, stream);
         } else if (format == TensorWeight::w8_group32) {
             image->stage_group8(source, stream);
@@ -211,7 +215,12 @@ public:
             || format_ == TensorWeight::e4m3_row
 #endif
             ;
-        return attention_candidate_ && rows != 0U && rows <= kTensorW6SmallRows &&
+        const bool fused = attention_candidate_
+#if defined(__HIPCC__)
+            || tiled_w6_
+#endif
+            ;
+        return fused && rows != 0U && rows <= kTensorW6SmallRows &&
             activation(rows) == TensorActivation::bf16 && available &&
             reinterpret_cast<std::uintptr_t>(input) % 16U == 0U &&
             core::disjoint_float_ranges(input, std::size_t{rows} * inputs_, output,
@@ -220,6 +229,8 @@ public:
 
     [[nodiscard]] weight::ResidentMatrixView matrix() const noexcept {
 #if defined(__HIPCC__)
+        if (tiled_w6_)
+            return {{bytes_.data(), storage_bytes_}, w6::kTiledStorage, outputs_, inputs_, 0U};
         const auto row_bytes = packed_.row_stride_bytes != 0U ? packed_.row_stride_bytes : storage_bytes_ / outputs_;
 #else
         const auto row_bytes = format_ == TensorWeight::w6_group32 ? storage_bytes_ / outputs_ : inputs_;
@@ -229,6 +240,9 @@ public:
 
     [[nodiscard]] q6p::Tensor w6_weights() const noexcept {
         if (format_ != TensorWeight::w6_group32) return {};
+#if defined(__HIPCC__)
+        if (tiled_w6_) return {bytes_.data(), outputs_, inputs_, q6p::Kind::q6p32_tiled};
+#endif
         return {bytes_.data(), outputs_, inputs_, q6p::Kind::q6p32};
     }
 
@@ -253,6 +267,28 @@ public:
             shape.a8_scales = std::max<std::size_t>(shape.a8_scales, rows);
         }
     }
+
+#if defined(__HIPCC__)
+    // Reserve the simultaneous partials of one same-input W6 group. Each
+    // member's individual workspace still covers the fallback projections.
+    static void include_group_workspace(WorkspaceShape& shape, unsigned max_rows,
+                                        std::span<const Image* const> images) {
+        if (images.size() < 2U || images.size() > kTensorAttentionGroupMax || !images.front() || max_rows == 0U)
+            return;
+        const unsigned rows = std::min(max_rows, w6::kMaxRows);
+        std::size_t partials = 0U;
+        for (const auto* image : images) {
+            if (!image || !image->attention_candidate_ || !image->tiled_w6_ || image->inputs_ != images.front()->inputs_)
+                return;
+            const auto plan = row_weight_plan(rows, image->outputs_, image->inputs_, image->splits(rows));
+            const auto count = plan.scratch_bytes / sizeof(float);
+            if (!plan || count > std::numeric_limits<std::size_t>::max() / sizeof(float) - partials)
+                throw std::invalid_argument("invalid grouped W6 projection workspace");
+            partials += count;
+        }
+        shape.partials = std::max(shape.partials, partials);
+    }
+#endif
 
     // The logical forward may be wider than the resident workspace. In
     // particular, attention can bind a 64-row workspace and run long prompts.
@@ -283,7 +319,8 @@ public:
         if (wide) return hip_backend::row_weight_a8::enqueue(projection, work.narrow(), rows, stream);
         return body::project_packed(projection, work.activations.data(), rows, splits(rows), format_,
                                     work.partials.span(), stream, attention_candidate_ ||
-                                        (format_ == TensorWeight::w6_group32 && schedule_ != TensorSchedule::incumbent));
+                                        (format_ == TensorWeight::w6_group32 && schedule_ != TensorSchedule::incumbent),
+                                    tiled_w6_);
 #else
         const auto tail = epilogue == TensorEpilogue::bf16_softcap ? RowWeightEpilogue::bf16_softcap :
             epilogue == TensorEpilogue::bf16 ? RowWeightEpilogue::bf16 : RowWeightEpilogue::raw;
@@ -316,7 +353,8 @@ public:
         const body::detail::PackedProjection projection{
             bytes_.data(), outputs_, inputs_, output, output_pitch, epilogue, softcap,
             static_cast<const float*>(packed_.scales)};
-        return body::project_packed(projection, input, rows, splits(rows), format_, work.partials.span(), stream, true);
+        return body::project_packed(projection, input, rows, splits(rows), format_, work.partials.span(), stream,
+                                    true, tiled_w6_);
 #else
         const auto tail = epilogue == TensorEpilogue::bf16_softcap ? RowWeightEpilogue::bf16_softcap :
             epilogue == TensorEpilogue::bf16 ? RowWeightEpilogue::bf16 : RowWeightEpilogue::raw;
@@ -331,15 +369,21 @@ public:
     // Attention linears consuming the same input can launch together. Every
     // projection keeps its K plan, storage and destination. Fall back to the
     // individual bodies if the batch does not fit the active geometry.
-    [[nodiscard]] static std::optional<gpu::Status> project_small_group(const float* input, unsigned first,
+    [[nodiscard]] static std::optional<gpu::Status> project_group(const float* input, unsigned first,
         unsigned rows, std::span<const Image* const> images, std::span<const core::ResidentRowProjection> projections,
         TensorEpilogue epilogue, Workspace& work, gpu::Stream stream) {
         if (!input || images.size() < 2U || images.size() > kTensorAttentionGroupMax ||
-            images.size() != projections.size() || !images.front() || rows == 0U || rows > kTensorW6SmallRows ||
+            images.size() != projections.size() || !images.front() || rows == 0U ||
             epilogue == TensorEpilogue::bf16_softcap) return std::nullopt;
         const auto& first_image = *images.front();
         const auto format = first_image.format_;
         const bool fp8 = first_image.native_fp8_attention_;
+        const bool wide = rows > kTensorW6SmallRows;
+#if defined(__HIPCC__)
+        if (wide && (!first_image.tiled_w6_ || rows > w6::kMaxRows)) return std::nullopt;
+#else
+        if (wide) return std::nullopt;
+#endif
         const auto destination = [&](std::size_t i) {
             return projections[i].output + std::size_t{first} * projections[i].outputs;
         };
@@ -348,17 +392,19 @@ public:
                 images[i]->outputs_ != projections[i].outputs) return std::nullopt;
             const auto& image = *images[i];
             if (!image.attention_candidate_ || image.format_ != format || image.native_fp8_attention_ != fp8 ||
-                (!fp8 && !image.fuse_activation(input, destination(i), image.outputs_, rows))) return std::nullopt;
+                (!wide && !fp8 && !image.fuse_activation(input, destination(i), image.outputs_, rows))) return std::nullopt;
         }
 #if defined(__HIPCC__)
         body::detail::AttentionBatch batch{};
         batch.count = static_cast<unsigned>(images.size());
         for (std::size_t i = 0U; i < images.size(); ++i) {
             const auto& image = *images[i];
+            if (image.tiled_w6_ != first_image.tiled_w6_) return std::nullopt;
             batch.jobs[i] = {{image.bytes_.data(), image.outputs_, image.inputs_, destination(i), image.outputs_,
                 epilogue, 0.0F, static_cast<const float*>(image.packed_.scales)}, image.splits(rows), 0U};
         }
-        return body::project_attention_batch(batch, input, rows, format, work.partials.span(), stream);
+        return body::project_attention_batch(batch, input, rows, format, work.partials.span(), stream,
+                                             first_image.tiled_w6_, work.activations.span());
 #else
         const auto& first_launch = fp8 ? first_image.launch_ : first_image.fused_launch_;
         if (!first_launch.local_producer) return std::nullopt;
@@ -429,7 +475,25 @@ private:
           storage_bytes_(bytes), bytes_(bytes) {}
 
     void stage_group6(const weight::Slice& source, const std::optional<weight::Slice>& packed, gpu::Stream stream) {
+        const auto canonical_bytes = w6::storage_bytes(outputs_, inputs_);
+#if defined(__HIPCC__)
+        const auto row_bytes = canonical_bytes / outputs_;
+        const auto panel_bytes = row_bytes * w6::kTileOutputs;
+        std::vector<std::uint8_t> tiled;
+#endif
         const auto upload = [&](std::size_t offset, std::span<const std::uint8_t> bytes) {
+#if defined(__HIPCC__)
+            if (tiled_w6_) {
+                if (offset % panel_bytes != 0U ||
+                    (bytes.size() % panel_bytes != 0U && bytes.size() != canonical_bytes - offset))
+                    return weight::Status{weight::Error::malformed, "Q6P32 staging split an output panel"};
+                const auto rows = static_cast<unsigned>(bytes.size() / row_bytes);
+                tiled.resize(w6::storage_bytes(w6::tiled_outputs(rows), inputs_));
+                if (!w6::tile_rows(bytes, tiled, rows, inputs_))
+                    return weight::Status{weight::Error::malformed, "invalid tiled Q6P32 staging chunk"};
+                bytes = tiled;
+            }
+#endif
             gpu::copy(bytes_.data() + offset, bytes.data(), bytes.size(), gpu::host_to_device, stream);
             gpu::synchronize(stream);
             return weight::Status{weight::Error::ok, {}};
@@ -439,18 +503,24 @@ private:
             if (!status) throw std::runtime_error("stage Q6P32 tensor projection: " + status.detail);
             return;
         }
-        if (packed->range.bytes != storage_bytes_)
+        if (packed->range.bytes != canonical_bytes)
             throw std::invalid_argument("Q6P32 pack does not match the resident image size");
-        std::vector<std::uint8_t> staging(std::min(storage_bytes_, std::size_t{1} << 20U));
+        std::size_t staging_bytes = std::size_t{1} << 20U;
+#if defined(__HIPCC__)
+        if (tiled_w6_)
+            staging_bytes = std::max(std::size_t{1}, staging_bytes / panel_bytes) * panel_bytes;
+#endif
+        std::vector<std::uint8_t> staging(std::min(canonical_bytes, staging_bytes));
         const auto raw = std::as_writable_bytes(std::span(staging));
-        for (std::size_t offset = 0U; offset < storage_bytes_;) {
-            const auto count = std::min(staging.size(), storage_bytes_ - offset);
+        for (std::size_t offset = 0U; offset < canonical_bytes;) {
+            const auto count = std::min(staging.size(), canonical_bytes - offset);
             weight::Slice chunk;
             if (const auto status = weight::subslice(*packed, {offset, count}, chunk); !status)
                 throw std::runtime_error("slice Q6P32 packed weights: " + status.detail);
             if (const auto status = weight::read_slice(chunk, raw.first(count)); !status)
                 throw std::runtime_error("read Q6P32 packed weights: " + status.detail);
-            (void)upload(offset, std::span(staging).first(count));
+            if (const auto status = upload(offset, std::span(staging).first(count)); !status)
+                throw std::runtime_error("upload Q6P32 packed weights: " + status.detail);
             offset += count;
         }
     }
@@ -467,6 +537,8 @@ private:
     }
 
 #if defined(__HIPCC__)
+    bool tiled_w6_{};
+
     void stage_group8(const weight::Slice& source, gpu::Stream stream) {
         const auto pitch = core::onfly::q8_row_bytes(inputs_);
         constexpr unsigned chunk = 256U;
@@ -564,7 +636,7 @@ template <std::size_t Max, class Find, class Exact>
         for (unsigned first = 0U; first < rows;) {
             const auto live = std::min(limit, rows - first);
             const auto* x = input + std::size_t{first} * width;
-            if (const auto status = Image::project_small_group(x, first, live,
+            if (const auto status = Image::project_group(x, first, live,
                 std::span(images).subspan(begin, i - begin), projections.subspan(begin, i - begin), epilogue, work, stream)) {
                 if (*status != success) return *status;
                 first += live;

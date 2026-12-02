@@ -81,8 +81,8 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
         return launched ? *launched : invalid;
     }
     static float value_rms_epsilon() { return kMiniHipRmsEpsilon; }
-    Status decode_glue(const attn_core::PreparedGqaGlueArgs& glue) const {
-        return attn_core::enqueue_prepared_gqa_glue<MiniPreparedGqaShape>(glue, stream);
+    Status decode_glue(const attn_core::PreparedGqaGlueArgs& glue, attn_core::PreparedPagedKvDestination paged = {}) const {
+        return attn_core::enqueue_prepared_gqa_glue<MiniPreparedGqaShape>(glue, stream, paged);
     }
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,

@@ -1,11 +1,17 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
 
 #include <algorithm>
 #include <cstdint>
 
 namespace strix::serve {
+
+// Keep HIP opt-in until its served window shapes have an identity and speed receipt.
+[[nodiscard]] inline bool resident_window_programs_requested(const char* setting, bool hip) {
+    return envcfg::flag(setting, !hip, EnvFlagMatch::exact);
+}
 
 // The cache is private to the decoder and its loaded weight images. KV
 // placement and the visit range describe the device operands of a window.

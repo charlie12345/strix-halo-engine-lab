@@ -1,6 +1,7 @@
 #include "core/dense_row_plan.hpp"
 #include "core/bf16_rows_plan.hpp"
 #include "core/residual_mix.hpp"
+#include "core/resident_row_plan.hpp"
 #include "core/round_store.hpp"
 #include "core/tall_k_plan.hpp"
 #include "core/weight_certificate.hpp"
@@ -45,6 +46,30 @@ bool check_row_chunks() {
     return for_each_dense_chunk<max_rows - 1U>(max_rows, Status::ok, record) == Status::ok &&
            chunks == decltype(chunks){{0U, max_rows - 1U}, {max_rows - 1U, 1U}};
 }
+
+constexpr bool check_hip_verify_row_batches() {
+    using strix::core::dense_linear::plan_bf16_verify_grid;
+    using strix::core::sp4_m32_rows;
+    constexpr unsigned narrow[] = {768U};
+    constexpr unsigned wide[] = {1536U};
+    constexpr unsigned empty[] = {0U};
+    constexpr auto legacy_grid = plan_bf16_verify_grid(narrow, 1U, 5U, 40U, false);
+    constexpr auto fine_grid = plan_bf16_verify_grid(narrow, 1U, 5U, 40U, true);
+    return legacy_grid.rows_per_block == 1U && legacy_grid.row_blocks == 5U &&
+        fine_grid.rows_per_block == 4U && fine_grid.row_blocks == 2U && fine_grid.reaches_wave_target() &&
+        plan_bf16_verify_grid(wide, 1U, 2U, 40U, false).rows_per_block == 8U &&
+        plan_bf16_verify_grid(wide, 1U, 2U, 40U, true).rows_per_block == 2U &&
+        plan_bf16_verify_grid(narrow, 1U, 32U, 40U, true).rows_per_block == 8U &&
+        plan_bf16_verify_grid(narrow, 1U, 64U, 40U, true).rows_per_block == 16U &&
+        plan_bf16_verify_grid(empty, 1U, 8U, 40U, true).blocks == 0U &&
+        plan_bf16_verify_grid(wide, 1U, 0U, 40U, true).blocks == 0U &&
+        !sp4_m32_rows(16U, 80U, 40U) && !sp4_m32_rows(17U, 20U, 40U) &&
+        sp4_m32_rows(17U, 40U, 40U) && sp4_m32_rows(32U, 40U, 40U) &&
+        sp4_m32_rows(33U, 20U, 40U) && sp4_m32_rows(64U, 20U, 40U) &&
+        !sp4_m32_rows(64U, 19U, 40U) && !sp4_m32_rows(65U, 80U, 40U) &&
+        !sp4_m32_rows(33U, 80U, 0U) && !sp4_m32_rows(32U, 0U, 40U);
+}
+static_assert(check_hip_verify_row_batches());
 
 bool check_projection_groups() {
     using namespace strix::core;

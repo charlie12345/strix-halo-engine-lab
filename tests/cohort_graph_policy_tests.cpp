@@ -1,5 +1,6 @@
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/serve/resident_kv.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -16,17 +17,28 @@ void check(bool ok, const char* message) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 6 && std::string_view(argv[1]) == "hip-resident") {
+    if (argc == 7 && std::string_view(argv[1]) == "hip-resident") {
         const auto on = [&](int arg) { return std::string_view(argv[arg]) == "on"; };
         using strix::serve::resolve_hip_resident_step_replay;
+        using strix::serve::resident_kv_windows_supported;
         using enum strix::kv::Form;
         check(resolve_hip_resident_step_replay(false, false, bf16) == on(2), "scalar HIP replay setting changed");
         check(resolve_hip_resident_step_replay(true, false, bf16) == on(3), "resident request overrode the scalar setting");
         check(resolve_hip_resident_step_replay(false, true, bf16) == on(4), "automatic scalar replay overrode HIP run-ahead");
         check(resolve_hip_resident_step_replay(false, false, int8_token) == on(4),
-              "packed KV unexpectedly admitted automatic scalar replay");
+              "binding without paged KV admission changed scalar replay");
         check(strix::serve::resolve_forward_graph_opt_in("STRIX_DSPARK_GRAPH") == on(5),
               "standalone DSpark graph setting changed");
+        for (const auto form : {int4_g16, int8_token}) {
+            const auto admitted = resident_kv_windows_supported(form, true, false);
+            check(resolve_hip_resident_step_replay(false, false, form, admitted) == on(6),
+                  "admitted paged KV did not follow the scalar replay policy");
+            check(resolve_hip_resident_step_replay(false, true, form, admitted) == on(4),
+                  "automatic paged replay overrode HIP run-ahead");
+            const auto host_tail = resident_kv_windows_supported(form, true, true);
+            check(resolve_hip_resident_step_replay(false, false, form, host_tail) == on(4),
+                  "automatic replay admitted paged KV with a host tail");
+        }
         return 0;
     }
     check(argc == 8, "expected width, graph, cohort, mixed, DFlash, Hy4 and output settings");
@@ -54,6 +66,9 @@ int main(int argc, char** argv) {
           "partial wide cohort lost its replay or changed physical width");
     check(policy.decode_width(64U, 64U) == (cohort ? 64U : 0U), "record C64 cohort lost its replay");
     check(policy.capture_output == output, "cohort output capture setting changed");
+    check(policy.capture_unpadded_output(32U, 32U) == output, "exact-width output capture setting changed");
+    check(!policy.capture_unpadded_output(31U, 32U), "output capture admitted padding");
+    check(!policy.capture_unpadded_output(0U, 0U), "empty forward admitted output capture");
     if (widths == "auto") {
         check(strix::exec::resolve_cohort_programs(false).widths == strix::exec::CohortWidthMode::exact,
               "automatic mode padded a binding that does not admit padding");

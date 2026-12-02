@@ -287,7 +287,6 @@ struct PreparedPagedRowPolicy : Base {
     };
     static constexpr auto kv_form = F;
     static constexpr bool kKvStoreCanSkip = F != kv::Form::bf16;
-    static constexpr auto kv_form = F;
 
     __host__ __device__ static bool valid(const Args& a) {
         if (!a.pages || !Base::valid_geometry(a)) return false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/attn/kv_nvfp4_decode.hpp"
+#include "strix/attn/nvfp4_group_codec.hpp"
 #include "strix/session/kv_row_codec.hpp"
 
 #include "strix/attn/cache_shadow.hpp"

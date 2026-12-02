@@ -1283,9 +1283,11 @@ public:
     // Resolved exact down-image lever; set once after construction. True when the image route is
     // active (HIP, qualified target); every entry point that resolves the profile passes the resolved state.
     bool set_combine_image(bool selected) { return backend_.set_combine_image(selected); }
+#if !defined(__HIPCC__)  // the CUDA packed paged split (the HIP backends have no such knob)
     void set_packed_paged_attention_split(bool selected) {
         backend_.set_packed_paged_attention_split(selected);
     }
+#endif
     // Resolved projected-bias attention lever; set once after construction.
     void set_attention_projected_bias(bool enabled) {
         backend_.set_attention_projected_bias(enabled && !layout_.paged() && kv_windows_supported());

@@ -1,3 +1,4 @@
+#include "strix/serve/forward_graphs.hpp"
 #include <hip/hip_runtime.h>
 #include "device.hpp"
 #include "internal.hpp"

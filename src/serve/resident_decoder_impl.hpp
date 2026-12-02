@@ -553,9 +553,9 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
 }
 
+#if !defined(__HIPCC__)  // declared for the CUDA build only (resident_decoder.hpp)
 template <class Binding>
 unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
-#if !defined(__HIPCC__)
     auto& state = slots_.front()->state();
     if (!window_programs_ || !backend_.programs().step_graphs() || state.committed() != 0U || state.staged()) return 0U;
     const bool screened = !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
@@ -572,10 +572,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
     }
     device::native::synchronize(stream_.get());
     return backend_.programs().window_graphs().instantiations() - before;
-#else
-    return 0U;
-#endif
 }
+#endif
 
 template <class Binding>
 void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,

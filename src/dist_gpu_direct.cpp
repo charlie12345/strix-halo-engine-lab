@@ -871,18 +871,21 @@ private:
             }
         trace("transfer: RX submitted", x.sequence);
         if (const auto lead = rx_lead_us(); lead > 0) {
-            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(lead);
-            while (std::chrono::steady_clock::now() < until) relax();
+            const auto start = std::chrono::steady_clock::now();
+            const auto elapsed = [&] {
+                return std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start).count() >= lead;
+            };
+            if (!dist::wait_until(deadline, elapsed, [&] { check_cancelled(); return false; }, [] { relax(); }))
+                throw std::runtime_error("gpu-direct: RX lead exceeded the exchange deadline");
         }
         // TX: the producer copy is complete as seen by the CPU before the controller may read the slot.
         const auto t0 = std::chrono::steady_clock::now();
         // Poll the scatter's host-mapped record (no HIP call), then confirm with the producer event (C-1 witness).
         if (x.tx) {
-            while (__atomic_load_n(produced_, __ATOMIC_ACQUIRE) < x.sequence) {
-                check_cancelled();
-                if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("gpu-direct: the producer copy did not complete in time");
-                relax();
-            }
+            const auto produced = [&] { return __atomic_load_n(produced_, __ATOMIC_ACQUIRE) >= x.sequence; };
+            if (!dist::wait_until(deadline, produced, [&] { check_cancelled(); return false; }, [] { relax(); }))
+                throw std::runtime_error("gpu-direct: the producer copy did not complete in time");
             if (trace_) times_.produced = trace_wall_ns();
             spin_event(send_ready_[x.slot], "the producer copy", deadline);
             trace("transfer: producer copy complete", x.sequence);

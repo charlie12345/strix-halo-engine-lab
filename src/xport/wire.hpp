@@ -40,11 +40,12 @@ void exchange_frame(Transport& transport, std::byte* tx, std::byte* rx,
 
 // Direct coherent payloads have no trailer-sized padding. Exchange the trailer
 // separately: never write past the payload into the next owner's live rows.
-template<class Transport, class Trailer>
-void exchange_frame_direct(Transport& transport, const std::byte* tx, std::byte* rx,
+enum class DirectFramePart { payload, trailer };
+template<class Wire, class Trailer>
+void exchange_frame_direct(Wire&& wire, const std::byte* tx, std::byte* rx,
                            std::size_t bytes, const Trailer& trailer, Trailer& peer) {
-    transport.exchange(std::span<const std::byte>(tx, bytes), std::span<std::byte>(rx, bytes));
-    HostChannel::exchange_host([&](auto out, auto in) { transport.exchange(out, in); }, trailer, peer);
+    wire(std::span(tx, bytes), std::span(rx, bytes), DirectFramePart::payload);
+    HostChannel::exchange_host([&](auto out, auto in) { wire(out, in, DirectFramePart::trailer); }, trailer, peer);
 }
 
 template<class Traits>

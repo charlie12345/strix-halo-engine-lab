@@ -136,7 +136,12 @@ void direct_wire() {
             }
         }
     } transport{local};
-    strix::xport::exchange_frame_direct(transport, out.data() + 1, in.data() + 1, n, local, peer);
+    const auto wire = [&](auto tx, auto rx, strix::xport::DirectFramePart part) {
+        require(part == (transport.calls == 0 ? strix::xport::DirectFramePart::payload
+                                              : strix::xport::DirectFramePart::trailer));
+        transport.exchange(tx, rx);
+    };
+    strix::xport::exchange_frame_direct(wire, out.data() + 1, in.data() + 1, n, local, peer);
     require(transport.calls == 2 && std::memcmp(&local, &peer, sizeof(Trailer)) == 0);
     require(in.front() == std::byte{0x7b} && in.back() == std::byte{0x7b});
     for (std::size_t i = 1; i <= n; ++i) require(in[i] == std::byte{0x42});

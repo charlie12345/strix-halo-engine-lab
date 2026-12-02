@@ -1761,7 +1761,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         } else {
             std::ranges::fill(usable, 1U);
             resident_sampled_launch_failed_ = true;
-            std::fprintf(stderr, "%s sampled resident round declined: target graph unavailable\n", Model::short_name);
+            profile::record_decline({"serve-resident-sampled-round", "on", "off", profile::DeclineOrigin::backend,
+                "model=" + std::string(Model::model_id), "target graph unavailable"}, std::cerr);
         }
         speculative_round_draft_->finish_sampled_inputs(lanes, usable);
     } else if (resident) {

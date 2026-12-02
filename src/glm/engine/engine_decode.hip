@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/profile/decline.hpp"
 
 namespace strix::glm::engine {
 
@@ -157,8 +158,11 @@ bool Engine::Impl::layers_forward(std::span<const Row> rows, unsigned n_layers, 
     }
     if (units.paused && R > opt.step_rows)
         throw std::logic_error("layers_forward: a prefill piece is paused; only the target row window is free");
-    if (pfc && pf_seqpar && !seqpar && l0 == 0)
-        std::fprintf(stderr, "glm prefill seqpar: rows=%u declined (requires even rows >= 2); legacy path\n", R);
+    if (pfc && pf_seqpar && !seqpar && l0 == 0) {
+        profile::record_decline({"pf-seqpar", "on", "legacy", profile::DeclineOrigin::backend,
+            "phase=prefill rows=" + std::to_string(R) + " rank=" + std::to_string(opt.rank),
+            pf_force_legacy ? "grouped prefill piece uses legacy layout" : "requires even rows >= 2"}, std::cerr);
+    }
     if (pfc && opt.pf_pipeline == 2) {
         if (sp != nullptr || layer_dump != nullptr || null_layer >= 0)
             throw std::logic_error("prefill pipeline 2 does not support spec / layer_dump / null_layer hooks");

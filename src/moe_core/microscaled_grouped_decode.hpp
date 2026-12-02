@@ -484,9 +484,14 @@ template<unsigned Experts, unsigned TopK>
 [[nodiscard]] inline std::optional<microscaled_r1::VerifyUnionError> try_launch(
     weight::microscaled::MatrixFormat format, unsigned rows, const microscaled_r1::Args& args,
     const microscaled_r1::GroupedDecodeWorkspace& scratch, microscaled_r1::VerifyUnionStream stream,
-    bool verify_window = false) {
-    static const bool narrow_verify = envcfg::flag("STRIX_MOE_GROUPED_VERIFY", true, EnvFlagMatch::exact);
-    if (!admit_packed_rows(rows, packed_rows_mode(), verify_window && narrow_verify)) return std::nullopt;
+    bool verify_window = false, bool greedy_slot_window = false) {
+#if defined(__HIPCC__)
+    constexpr bool hip = true;
+#else
+    constexpr bool hip = false;
+#endif
+    const bool narrow_verify = verify_window && narrow_verify_enabled(grouped_verify_mode(), hip, greedy_slot_window);
+    if (!admit_packed_rows(rows, packed_rows_mode(), narrow_verify)) return std::nullopt;
     using enum weight::microscaled::MatrixFormat;
     const auto launch = [&]<weight::microscaled::MatrixFormat Format>()
         -> std::optional<microscaled_r1::VerifyUnionError> {
@@ -495,7 +500,7 @@ template<unsigned Experts, unsigned TopK>
 #if defined(__HIPCC__)
         // A short verify window can retain each expert's weight fragment while
         // all of its routed rows consume it, with no global projection scratch.
-        if (verify_window && narrow_verify && rows <= row_mask::max_rows) {
+        if (narrow_verify && rows <= row_mask::max_rows) {
             if (const auto status = microscaled_r1::try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, true))
                 return status;
         }

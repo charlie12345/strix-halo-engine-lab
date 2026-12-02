@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <string_view>
 
 namespace strix::moe_core::grouped_decode {
 
@@ -18,6 +19,28 @@ enum class PackedRowsMode { automatic, off, on };
 constexpr bool admit_packed_rows(unsigned rows, PackedRowsMode mode, bool narrow_verify = false) {
     return mode != PackedRowsMode::off && rows >= (narrow_verify ? 2U : 8U) &&
            rows <= exec::kCohortTableMaxRows;
+}
+
+constexpr bool narrow_verify_enabled(PackedRowsMode mode, bool hip, bool greedy_slot_window) {
+    // On HIP the serial greedy selector prices this window against a direct
+    // one-row append. Keep the incumbent row launch for that comparison.
+    return mode == PackedRowsMode::on ||
+           (mode == PackedRowsMode::automatic && !(hip && greedy_slot_window));
+}
+
+inline PackedRowsMode grouped_verify_mode() {
+    static const auto mode = [] {
+        constexpr auto* key = "STRIX_MOE_GROUPED_VERIFY";
+        const char* raw = envcfg::lookup_unrecorded(key);
+        const std::string_view setting = raw ? raw : "";
+        if (setting == "0" || setting == "1") {
+            envcfg::record(key, raw, raw);
+            return setting == "0" ? PackedRowsMode::off : PackedRowsMode::on;
+        }
+        envcfg::record(key, raw, "auto");
+        return PackedRowsMode::automatic;
+    }();
+    return mode;
 }
 
 inline PackedRowsMode packed_rows_mode() {

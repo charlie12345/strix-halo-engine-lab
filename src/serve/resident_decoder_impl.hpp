@@ -204,7 +204,9 @@ void ResidentDecoder<Binding>::commit_slot_window(std::uint32_t slot, std::span<
         throw std::logic_error("invalid resident served verify commit");
     staged_window_.reset();
     state.commit_staged(backend_.programs(), keep, [&](unsigned kept) {
-        (void)append(state, ids.first(kept), kept == 1U, {}, ResidentAppendKind::verify);
+        backend_.programs().with_greedy_slot_window(staged_window_score_rows_ == 0U, [&] {
+            (void)append(state, ids.first(kept), kept == 1U, {}, ResidentAppendKind::verify);
+        });
     });
 }
 

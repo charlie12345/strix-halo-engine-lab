@@ -16,13 +16,14 @@ void check(bool ok, const char* message) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    check(argc == 7, "expected width, graph, cohort, mixed, DFlash and Hy4 settings");
-    const bool padded = std::string_view(argv[1]) == "classes";
+    check(argc == 8, "expected width, graph, cohort, mixed, DFlash, Hy4 and output settings");
+    const std::string_view widths = argv[1];
     const bool new_graphs = std::string_view(argv[2]) == "on";
     const bool cohort = std::string_view(argv[3]) == "on";
     const bool mixed = std::string_view(argv[4]) == "on";
     const bool dflash = std::string_view(argv[5]) == "on";
     const bool hy4 = std::string_view(argv[6]) == "on";
+    const bool output = std::string_view(argv[7]) == "on";
 
     constexpr auto capacity = strix::exec::cohort_decode_capacity(
         64U, strix::exec::cuda_cohort_default_rows(true), false);
@@ -33,12 +34,17 @@ int main(int argc, char** argv) {
     check(policy.capture_enabled(true, true) == cohort, "explicit HIP cohort capture changed");
     check(policy.capture_enabled(false, true) == (new_graphs && cohort), "automatic HIP cohort capture changed");
     check(!policy.capture_enabled(false, false), "cohort captured without an enabled backend");
-    check(policy.widths == (padded ? strix::exec::CohortWidths::classes : strix::exec::CohortWidths::exact),
-          "packed cohort width policy changed");
-    check(policy.decode_width(11U, 64U) == (cohort ? (padded ? 16U : 11U) : 0U),
-          "record cohort of 11 lanes lost its replay or changed physical width");
+    check(strix::exec::cohort_widths_name(policy.widths) == widths, "packed cohort width policy changed");
+    check(policy.decode_width(11U, 64U) == (cohort ? (widths == "exact" ? 11U : 16U) : 0U),
+          "narrow cohort lost its replay or changed physical width");
+    check(policy.decode_width(33U, 64U) == (cohort ? (widths == "classes" ? 64U : 33U) : 0U),
+          "partial wide cohort lost its replay or changed physical width");
     check(policy.decode_width(64U, 64U) == (cohort ? 64U : 0U), "record C64 cohort lost its replay");
-    check(!policy.capture_output, "record cohort output capture default changed");
+    check(policy.capture_output == output, "cohort output capture setting changed");
+    if (widths == "auto") {
+        check(strix::exec::resolve_cohort_programs(false).widths == strix::exec::CohortWidthMode::exact,
+              "automatic mode padded a binding that does not admit padding");
+    }
 
     check(strix::serve::capture_eligible({}) == new_graphs, "new forward graph capture changed");
     check(!strix::serve::capture_eligible({.profiling = true}), "capture ignored active profiling");

@@ -75,11 +75,11 @@ void width_classes() {
     CHECK(ex::cohort_program_width(5, 32, W::exact) == 5U && ex::cohort_program_width(5, 32, W::classes) == 8U);
     CHECK(ex::cohort_program_width(5, 4, W::exact) == 0U && ex::cohort_program_width(33, 64, W::exact) == 0U);
     CHECK(ex::cohort_program_width(5, 6, W::classes) == 0U && ex::cohort_program_width(6, 6, W::exact) == 6U);
-    const ex::CohortProgramPolicy off{false, W::exact};
-    const ex::CohortProgramPolicy classes{true, W::classes};
+    using Mode = ex::CohortWidthMode;
+    const ex::CohortProgramPolicy off{false, Mode::exact};
+    const ex::CohortProgramPolicy classes{true, Mode::classes};
     CHECK(off.width(4, 32) == 0U && classes.width(3, 32) == 4U && ex::CohortProgramPolicy{}.width(3, 32) == 3U);
     CHECK(classes.width(5, 6) == 5U && classes.width(7, 6) == 0U);
-    CHECK(ex::cohort_widths_name(W::exact) == "exact" && ex::cohort_widths_name(W::classes) == "classes");
 }
 
 void step_block() {
@@ -187,7 +187,7 @@ void wide_decode_table() {
     CHECK(policy.decode_width(33U, 512U) == 33U);
     CHECK(policy.decode_width(512U, 512U) == 512U);
     CHECK(policy.decode_width(513U, 1024U) == 513U);
-    policy.widths = ex::CohortWidths::classes;
+    policy.widths = ex::CohortWidthMode::classes;
     CHECK(policy.decode_width(33U, 512U) == 64U);
     CHECK(policy.decode_width(65U, 512U) == 96U);
     CHECK(policy.decode_width(97U, 512U) == 128U);
@@ -198,6 +198,25 @@ void wide_decode_table() {
     CHECK(policy.decode_width(33U, 63U) == 33U);
     CHECK(policy.decode_width(63U, 63U) == 63U);
     CHECK(policy.decode_width(64U, 63U) == 0U);
+    CHECK(policy.limit_padding(37U, 48U) == 48U);
+
+    policy.widths = ex::CohortWidthMode::automatic;
+    CHECK(policy.decode_width(0U, 64U) == 0U);
+    CHECK(policy.decode_width(1U, 64U) == 1U);
+    CHECK(policy.decode_width(5U, 64U) == 8U);
+    CHECK(policy.decode_width(5U, 6U) == 5U);
+    for (std::uint32_t rows = 17U; rows <= 32U; ++rows) {
+        CHECK(policy.decode_width(rows, 64U) == 32U);
+    }
+    for (std::uint32_t rows = 33U; rows <= 64U; ++rows) {
+        CHECK(policy.decode_width(rows, 64U) == rows);
+    }
+    CHECK(policy.decode_width(64U, 63U) == 0U);
+    CHECK(policy.decode_width(65U, 512U) == 65U);
+    CHECK(policy.decode_width(1025U, 1025U) == 0U);
+    CHECK(policy.limit_padding(23U, 32U) == 32U);
+    CHECK(policy.limit_padding(37U, 48U) == 37U);
+    CHECK(policy.limit_padding(33U, 0U) == 0U);
     policy.enabled = false;
     CHECK(policy.decode_width(64U, 512U) == 0U);
 

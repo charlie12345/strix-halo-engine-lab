@@ -39,17 +39,26 @@ foreach(name STRIX_COHORT_GRAPHS STRIX_COHORT_WIDTHS STRIX_COHORT_GRAPH_OUTPUT S
 endforeach()
 
 function(check_policy name width graphs cohort mixed dflash hy4)
+    set(output off)
+    if("STRIX_COHORT_GRAPH_OUTPUT=1" IN_LIST ARGN)
+        set(output on)
+    endif()
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${unset_options} ${ARGN} --
-        "${STRIX_COHORT_GRAPH_TEST}" "${width}" "${graphs}" "${cohort}" "${mixed}" "${dflash}" "${hy4}"
+        "${STRIX_COHORT_GRAPH_TEST}" "${width}" "${graphs}" "${cohort}" "${mixed}" "${dflash}" "${hy4}" "${output}"
         RESULT_VARIABLE status ERROR_VARIABLE error)
     if(NOT status STREQUAL "0")
         message(FATAL_ERROR "${name}: ${error}")
     endif()
 endfunction()
 
-check_policy(default classes on on on on on)
+check_policy(default auto on on on on on)
 check_policy(forward-off exact off on off off off STRIX_SERVE_FORWARD_GRAPHS=0)
-check_policy(cohort-off classes on off on on on STRIX_COHORT_GRAPHS=0)
+check_policy(cohort-off auto on off on on on STRIX_COHORT_GRAPHS=0)
+check_policy(capture-output exact on on on on on STRIX_COHORT_GRAPH_OUTPUT=1)
+check_policy(explicit-auto auto on on on on on STRIX_COHORT_WIDTHS=auto)
+check_policy(explicit-auto-forward-off exact off on off off off
+    STRIX_COHORT_WIDTHS=auto STRIX_SERVE_FORWARD_GRAPHS=0)
+check_policy(explicit-classes classes on on on on on STRIX_COHORT_WIDTHS=classes)
 check_policy(legacy-opt-ins exact off on on on on STRIX_SERVE_FORWARD_GRAPHS=0
     STRIX_INKLING_MIXED_PROGRAM=1 STRIX_DFLASH_GRAPH=1 STRIX_HY4_WIDTH_GRAPHS=1)
 check_policy(explicit-width classes off on off off off STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_COHORT_WIDTHS=classes)

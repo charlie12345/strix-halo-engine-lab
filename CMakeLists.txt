@@ -505,6 +505,10 @@ add_executable(strix-lowbit-calib-pack tools/lowbit_calib_pack.cpp)
 target_link_libraries(strix-lowbit-calib-pack PRIVATE strix-weight strix_serve_json)
 target_include_directories(strix-lowbit-calib-pack PRIVATE src include)
 strix_target_warnings(strix-lowbit-calib-pack)
+add_executable(strix-moe-expert-refit tools/moe_expert_refit.cpp)
+target_link_libraries(strix-moe-expert-refit PRIVATE strix-weight strix_serve_json)
+target_include_directories(strix-moe-expert-refit PRIVATE src)
+strix_target_warnings(strix-moe-expert-refit)
 # Recorded input rows of a device tap (any engine) -> per-layer calibration statistics for strix-lowbit-calib-pack.
 add_executable(strix-calib-moments-from-rows tools/calib_moments_from_rows.cpp)
 target_link_libraries(strix-calib-moments-from-rows PRIVATE strix-weight)
@@ -520,9 +524,11 @@ strix_target_warnings(strix-pack)
 # The packers' clip and error-feedback sums choose stored bytes: no floating-point contraction (as strix-weight).
 if(MSVC)
     target_compile_options(strix-lowbit-calib-pack PRIVATE /fp:strict)
+    target_compile_options(strix-moe-expert-refit PRIVATE /fp:strict)
     target_compile_options(strix-pack PRIVATE /fp:strict)
 else()
     target_compile_options(strix-lowbit-calib-pack PRIVATE -ffp-contract=off)
+    target_compile_options(strix-moe-expert-refit PRIVATE -ffp-contract=off)
     target_compile_options(strix-pack PRIVATE -ffp-contract=off)
 endif()
 if(BUILD_TESTING)
@@ -595,6 +601,9 @@ if(BUILD_TESTING)
     endif()
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME strix-moe-expert-refit-test COMMAND "${Python3_EXECUTABLE}" -I
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/moe_expert_refit_test.py" $<TARGET_FILE:strix-moe-expert-refit>
+            $<TARGET_FILE:strix-calib-moments-from-rows>)
         add_test(NAME weight-pack-product COMMAND "${Python3_EXECUTABLE}" -I
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/weight_pack_product_test.py" $<TARGET_FILE:strix-pack>)
         add_test(NAME weight-strixpack-export COMMAND "${Python3_EXECUTABLE}" -B

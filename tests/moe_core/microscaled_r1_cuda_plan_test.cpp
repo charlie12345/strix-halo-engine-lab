@@ -90,6 +90,13 @@ constexpr bool packed_tile_budget() {
 int main() {
     static_assert(expert_tiles());
     static_assert(packed_tile_budget());
+    using strix::moe_core::grouped_decode::hip_nvfp4_register_rows;
+    static_assert(hip_nvfp4_register_rows(8U, 8U, 128U) == 2U);
+    static_assert(hip_nvfp4_register_rows(32U, 8U, 128U) == 2U);
+    static_assert(hip_nvfp4_register_rows(64U, 8U, 128U) == 4U);
+    static_assert(hip_nvfp4_register_rows(16U, 8U, 128U) == 2U);
+    static_assert(hip_nvfp4_register_rows(48U, 6U, 128U) == 4U);
+
     using Geometry = strix::device::LaunchGeometry;
     static_assert(r1::gate_up_launch(1152U, 8U, 8U) == Geometry{{72, 64, 1}, {256, 1, 1}, 0});
     static_assert(r1::down_combine_launch(2304U, 8U) == Geometry{{576, 8, 1}, {256, 1, 1}, 0});

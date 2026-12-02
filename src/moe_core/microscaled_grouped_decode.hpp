@@ -125,15 +125,64 @@ struct TileAssignments {
     }
 };
 
+#if defined(__HIPCC__)
+struct HipCompactExpertRows {
+    unsigned lane;
+    unsigned rows;
+    const unsigned* assignments;
+
+    __device__ __forceinline__ HipCompactExpertRows(const unsigned* slots, unsigned count)
+        : lane(threadIdx.x % kWarp), rows((1U << count) - 1U), assignments(slots) {}
+
+    __device__ __forceinline__ unsigned slots_for(unsigned row) const { return assignments[row]; }
+};
+
+template <unsigned TopK, unsigned PanelRows>
+__device__ __forceinline__ void project_compact_nvfp4_gate(Args args, grouped_decode::Tile tile) {
+    constexpr auto format = packed::MatrixFormat::nvfp4;
+    const unsigned wave = threadIdx.x / kWarp;
+    const unsigned col = gate_first_column(blockIdx.x, wave, 1U);
+    if (col >= args.intermediate) return;
+    __shared__ float partial[PanelRows][kThreads];
+    __shared__ float gate[PanelRows][kWarps];
+    const auto& matrix = args.matrices[tile.expert].gate_up;
+    const moe::SoftcappedSwiglu<activation::DeviceMath> swiglu{args.gate_cap, args.up_cap};
+    for (unsigned first = 0; first < tile.count; first += PanelRows) {
+        const HipCompactExpertRows routed{tile.slots + first, min(PanelRows, tile.count - first)};
+        const auto input = [&](unsigned row) {
+            return args.input + std::size_t{routed.slots_for(row) / TopK} * args.hidden;
+        };
+        project_hip_whole_expert<format>(matrix, col, args.hidden, routed, partial, input,
+            [&](unsigned row, unsigned, float sum) { gate[row][wave] = sum; });
+        project_hip_whole_expert<format>(matrix, col + args.intermediate, args.hidden, routed, partial, input,
+            [&](unsigned row, unsigned assignment, float up) {
+                const auto encoded = args.activation_form == expert_activation::Form::gelu_tanh
+                    ? expert_activation::encode<expert_activation::Form::gelu_tanh, activation::DeviceMath>(
+                          gate[row][wave], up, 0.0F, 0.0F)
+                    : activation::activate_bf16(swiglu, gate[row][wave], up);
+                args.activation[std::size_t{assignment} * args.intermediate + col] = encoded;
+            });
+    }
+}
+#endif
+
 inline constexpr unsigned kStagedCombineThreads = 128U;
 
 // The compact plan is reused across columns and projections. A tile owns its
 // expert's assignments even when they came from different row bands.
-template<packed::MatrixFormat Format, unsigned TopK, bool Gate>
+template<packed::MatrixFormat Format, unsigned TopK, bool Gate, unsigned FixedRows = 0U>
 __global__ __launch_bounds__(kThreads)
 void project_decode_tiles(Args args, grouped_decode::CompactOutput plan, std::uint16_t* projections) {
     const auto tile = grouped_decode::tile(plan, blockIdx.y);
     if (tile.count == 0U) return;
+#if defined(__HIPCC__)
+    if constexpr (Format == packed::MatrixFormat::nvfp4 && Gate && FixedRows != 0U) {
+        constexpr unsigned panel_rows = FixedRows * 4U;
+        static_assert(panel_rows <= grouped_decode::kTileAssignments && panel_rows < kWarp);
+        project_compact_nvfp4_gate<TopK, panel_rows>(args, tile);
+        return;
+    }
+#endif
     const TileAssignments assignments{tile.slots, tile.count};
     const auto project = [&]<unsigned Inputs>() {
         if constexpr (Gate) {
@@ -155,6 +204,9 @@ void project_decode_tiles(Args args, grouped_decode::CompactOutput plan, std::ui
                 });
         }
     };
+    if constexpr (FixedRows != 0U) {
+        project.template operator()<FixedRows>();
+    } else
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     if constexpr (Format == packed::MatrixFormat::nvfp4) {
         switch (grouped_decode::nvfp4_register_rows(tile.count)) {
@@ -379,12 +431,31 @@ template<packed::MatrixFormat Format, unsigned Experts, unsigned TopK>
 #else
     constexpr unsigned stage = 0U;
 #endif
-    detail::project_decode_tiles<Format, TopK, true><<<dim3(gate_x, tiles), threads, stage, stream>>>(
-        args, plan, projections);
-    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
-    detail::project_decode_tiles<Format, TopK, false><<<dim3(down_x, tiles), threads, 0U, stream>>>(
-        args, plan, projections);
-    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+    const auto project = [&]<unsigned FixedRows>(unsigned lds) {
+        detail::project_decode_tiles<Format, TopK, true, FixedRows><<<dim3(gate_x, tiles), threads, lds, stream>>>(
+            args, plan, projections);
+        if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+        detail::project_decode_tiles<Format, TopK, false, FixedRows><<<dim3(down_x, tiles), threads, 0U, stream>>>(
+            args, plan, projections);
+        return verify_union_last_error();
+    };
+    auto project_status = kVerifyUnionSuccess;
+#if defined(__HIPCC__)
+    if constexpr (Format == packed::MatrixFormat::nvfp4) {
+        static const bool width_tile = envcfg::flag("STRIX_HIP_MOE_NVFP4_WIDTH_TILE", true, EnvFlagMatch::exact);
+        if (width_tile) {
+            project_status = grouped_decode::hip_nvfp4_register_rows(rows, TopK, Experts) == 2U
+                ? project.template operator()<2U>(0U)
+                : project.template operator()<4U>(0U);
+        } else {
+            project_status = project.template operator()<0U>(stage);
+        }
+    } else
+#endif
+    {
+        project_status = project.template operator()<0U>(stage);
+    }
+    if (project_status != kVerifyUnionSuccess) return project_status;
     detail::combine_decode_tiles<TopK><<<dim3(combine_x, rows), combine_threads, 0U, stream>>>(args, projections);
     return verify_union_last_error();
 }

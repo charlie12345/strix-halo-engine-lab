@@ -61,6 +61,13 @@ constexpr unsigned nvfp4_register_rows(unsigned assignments) {
     return assignments <= 4U ? 4U : 8U;
 }
 
+// Specialize the HIP staged NVFP4 kernel at launch. A two-row register tile
+// covers the average expert up to two assignments, including sparse C8. The
+// compact descriptor still visits every assignment for skewed route loads.
+constexpr unsigned hip_nvfp4_register_rows(unsigned rows, unsigned top_k, unsigned experts) {
+    return std::uint64_t{rows} * top_k <= std::uint64_t{experts} * 2U ? 2U : 4U;
+}
+
 // The small decode tables have the same expert/row order in both arms.
 inline bool admit(unsigned rows, unsigned min_rows) {
     return rows >= min_rows && selected();

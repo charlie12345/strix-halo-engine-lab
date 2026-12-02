@@ -1890,10 +1890,10 @@ __device__ __forceinline__ void project_hip_expert_rows(
     });
 }
 
-template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, class Input, class Finish>
+template <packed::MatrixFormat Format, unsigned MaxRows, class Routed, class Input, class Finish>
 __device__ __forceinline__ void project_hip_whole_expert(
     const packed::PackedMatrix& matrix, unsigned col, unsigned width,
-    const HipExpertRows<TopK, MaxRows>& routed, float (&partial)[MaxRows][kThreads],
+    const Routed& routed, float (&partial)[MaxRows][kThreads],
     const Input& input, const Finish& finish) {
     const auto each_row = [&](const auto& operation) {
         for (unsigned active = routed.rows; active != 0U; active &= active - 1U) {

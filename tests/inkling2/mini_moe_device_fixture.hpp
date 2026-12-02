@@ -462,10 +462,15 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
 #endif
     }
 #if defined(__HIPCC__)
-    if (rows <= strix::moe::expert_union::max_rows) {
+    namespace grouped_decode = strix::moe_core::grouped_decode;
+    const bool test_dispatch = rows <= r1::kMaxLaunchRows && grouped_decode::short_hip_batch_selected() &&
+        grouped_decode::packed_rows_mode() != grouped_decode::PackedRowsMode::off;
+    if (test_dispatch || rows <= strix::moe::expert_union::max_rows) {
         std::ranges::fill(output.span(), -171.0F);
         std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
-        const auto whole = r1::try_launch_hip_whole_expert<format, top_k>(args, rows, stream, true);
+        const auto whole = test_dispatch ? grouped_decode::try_launch<experts, top_k>(
+            format, rows, args, {activation.size, {}, {}}, stream) :
+            r1::try_launch_hip_whole_expert<format, top_k>(args, rows, stream, true);
         if (!whole) return false;
         Device::require(*whole);
         Device::sync(stream);

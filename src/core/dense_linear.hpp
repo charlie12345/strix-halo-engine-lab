@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -96,6 +97,32 @@ constexpr bool plan_tight_blocks(const unsigned* outputs, unsigned count, unsign
     next.count = count;
     plan = next;
     return true;
+}
+
+constexpr unsigned tight_output_tile(unsigned rows, bool long_decode = false) {
+    return rows == 1U ? 1U : rows <= 8U || long_decode ? 2U : 4U;
+}
+
+// Keep the incumbent shapes for the default schedule. The finer schedule adds
+// two intermediate buckets and caps padding at the next power of two.
+constexpr rows::RowGrid plan_bf16_verify_grid(const unsigned* outputs, unsigned count, unsigned live_rows,
+                                              unsigned compute_units, bool finer_buckets) {
+    if (live_rows == 0U || live_rows > exec::kCohortTableMaxRows) return {};
+    const auto shape = [&](unsigned bucket) {
+        TightBlocks blocks{};
+        const bool valid = plan_tight_blocks(outputs, count, 4U * tight_output_tile(bucket), blocks);
+        return rows::RowGridShape{valid ? blocks.first[count] : 0U, bucket};
+    };
+    const auto target = rows::wave_target(compute_units);
+    if (!finer_buckets) {
+        const std::array shapes{shape(16U), shape(8U), shape(1U)};
+        return rows::row_grid(live_rows, shapes, target);
+    }
+
+    const std::array shapes{shape(16U), shape(8U), shape(4U), shape(2U), shape(1U)};
+    std::size_t first = 0U;
+    while (first + 1U < shapes.size() && shapes[first + 1U].bucket >= live_rows) ++first;
+    return rows::row_grid(live_rows, std::span(shapes).subspan(first), target);
 }
 // Row plan of enqueue_tight_row_chunks (exact prefill windows over a tight view): `chunks` whole 16-row chunks in one
 // grid (grid.y = chunk, launches of at most kMaxGridY chunks), then `tail` (0..15) rows in one enqueue_tight_rows call.
@@ -375,7 +402,7 @@ inline hipError_t enqueue_slot_rows(const SlotRows& g, unsigned projections, uns
 // its own chunk / element order, so the bits match any other tile (cold BF16, T2 -> T1: K2304 x 3072 69 -> 63 us).
 // The long decodes (kLongDecode) keep 2 outputs per wave at 16 rows: 4 x 16 accumulators plus the hoisted decodes spill.
 template <unsigned Rows, weight_decode::Format Format = weight_decode::Format::bf16>
-inline constexpr unsigned kTightTile = Rows == 1U ? 1U : Rows <= 8U || kLongDecode<Format> ? 2U : 4U;
+inline constexpr unsigned kTightTile = tight_output_tile(Rows, kLongDecode<Format>);
 
 // Expert-major rows (MoE experts selected on the device, many rows per expert): the same per-output body as slot rows, but one
 // launch block computes `Rows` slots of ONE expert at once, so the expert's matrix is decoded once per tile instead of once
@@ -504,22 +531,17 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
 template <bool RoundBf16>
 inline hipError_t enqueue_bf16_verify_rows_group(const View* weights, float* const* outputs, unsigned count,
                                                 const float* input, unsigned rows, unsigned compute_units,
-                                                hipStream_t stream) {
+                                                hipStream_t stream, bool finer_buckets = false) {
     if (count == 0U || count > kTightGroupMax || rows == 0U || rows > exec::kCohortTableMaxRows)
         return hipErrorInvalidValue;
     unsigned columns[kTightGroupMax]{};
     for (unsigned p = 0; p < count; ++p) columns[p] = weights[p].outputs;
-    const auto shape = [&]<unsigned Bucket> {
-        TightBlocks blocks{};
-        plan_tight_blocks(columns, count, 4U * kTightTile<Bucket>, blocks);
-        return core::rows::RowGridShape{blocks.total(), Bucket};
-    };
-    const std::array shapes{shape.template operator()<16U>(), shape.template operator()<8U>(),
-                            shape.template operator()<1U>()};
-    const auto grid = core::rows::row_grid(rows, shapes, core::rows::wave_target(compute_units));
+    const auto grid = plan_bf16_verify_grid(columns, count, rows, compute_units, finer_buckets);
     switch (grid.rows_per_block) {
     case 16U: return launch_bf16_tight_rows_group<16U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
     case 8U: return launch_bf16_tight_rows_group<8U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
+    case 4U: return launch_bf16_tight_rows_group<4U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
+    case 2U: return launch_bf16_tight_rows_group<2U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
     case 1U: return launch_bf16_tight_rows_group<1U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
     default: return hipErrorInvalidValue;
     }

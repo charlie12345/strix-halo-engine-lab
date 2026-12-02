@@ -121,13 +121,24 @@ void check_rows(std::mt19937& rng) {
                 throw std::runtime_error("SP4 row " + std::to_string(r) + " col " + std::to_string(c) + " err " +
                                          std::to_string(err) + " > bound " + std::to_string(bound));
         }
-    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 33U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 32U, 33U}) {
         hip_check(core::enqueue_resident_q8_rows(v, n, dx.data, rows, dy.data, nullptr,
                                                  core::LowBitArithmetic::f16_group_scale), "sp4 rows");
         hip_check(hipDeviceSynchronize(), "sync");
         dy.download(std::span(got).first(std::size_t{rows} * n));
         if (std::memcmp(got.data(), one.data(), std::size_t{rows} * n * sizeof(float)) != 0)
             throw std::runtime_error("SP4 rows " + std::to_string(rows) + " differ from the full-tile reference");
+        if (rows > 16U) {
+            namespace tile_gemm = core::f16_tile_gemm;
+            tile_gemm::Q8ProjectionGroup<1U> group{};
+            group.append({w.data, n, dy.data});
+            const tile_gemm::small_m::OuterScales<1U> outer{{std::ldexp(1.0F, m.header.base)}};
+            hip_check(tile_gemm::small_m::gemm_sp4(dx.data, rows, k, group, outer, nullptr, true), "SP4 M32");
+            hip_check(hipDeviceSynchronize(), "SP4 M32 sync");
+            dy.download(std::span(got).first(std::size_t{rows} * n));
+            if (std::memcmp(got.data(), one.data(), std::size_t{rows} * n * sizeof(float)) != 0)
+                throw std::runtime_error("SP4 M32 rows " + std::to_string(rows) + " differ from the M16 reference");
+        }
     }
     // The fp32 sweep has no SP4 form: refused, nothing enqueued.
     if (core::enqueue_resident_q8_rows(v, n, dx.data, 1U, dy.data, nullptr, core::LowBitArithmetic::fp32_sweep) ==
@@ -146,7 +157,7 @@ void check_rows(std::mt19937& rng) {
     if (std::memcmp(got.data(), row.data(), n * sizeof(float)) != 0)
         throw std::runtime_error("SP4 softcap head differs from softcap(rows)");
     std::cout << "sp4 rows check PASS (n " << n << ", k " << k << ", base " << int{m.header.base}
-              << ", worst err/bound " << worst << ", rows 1..17 and 33 bitwise per row)\n";
+              << ", worst err/bound " << worst << ", rows 1..17, 32 and 33 bitwise per row)\n";
 }
 
 // Attention projections of one input as one grouped launch (core::enqueue_resident_q8_projections): q / k / v of

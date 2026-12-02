@@ -469,6 +469,11 @@ inline bool whole_decode_tiles_selected() {
     return enabled;
 }
 
+inline bool short_hip_batch_selected() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_BATCH_ROWS", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 inline bool staged_decode_selected() {
     static const bool enabled = envcfg::flag("STRIX_HIP_MOE_STAGED_DECODE", true, EnvFlagMatch::exact);
     return enabled;
@@ -491,19 +496,28 @@ template<unsigned Experts, unsigned TopK>
     constexpr bool hip = false;
 #endif
     const bool narrow_verify = verify_window && narrow_verify_enabled(grouped_verify_mode(), hip, greedy_slot_window);
-    if (!admit_packed_rows(rows, packed_rows_mode(), narrow_verify)) return std::nullopt;
+    const auto packed_mode = packed_rows_mode();
+    const bool incumbent = admit_packed_rows(rows, packed_mode, narrow_verify);
+#if defined(__HIPCC__)
+    const bool short_batch = packed_mode != PackedRowsMode::off && (!verify_window || narrow_verify) &&
+        microscaled_r1::hip_whole_expert_capacity(short_hip_batch_selected(), rows) != 0U;
+#else
+    constexpr bool short_batch = false;
+#endif
+    if (!incumbent && !short_batch) return std::nullopt;
     using enum weight::microscaled::MatrixFormat;
     const auto launch = [&]<weight::microscaled::MatrixFormat Format>()
         -> std::optional<microscaled_r1::VerifyUnionError> {
         if (!microscaled_r1::fits_grouped_decode<Format, TopK>(args, rows, scratch.activations))
             return std::nullopt;
 #if defined(__HIPCC__)
-        // A short verify window can retain each expert's weight fragment while
+        // A short packed pass can retain each expert's weight fragment while
         // all of its routed rows consume it, with no global projection scratch.
-        if (narrow_verify && rows <= row_mask::max_rows) {
+        if (short_batch || (narrow_verify && rows <= row_mask::max_rows)) {
             if (const auto status = microscaled_r1::try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, true))
                 return status;
         }
+        if (!incumbent) return std::nullopt;
         if (whole_decode_tiles_selected() && staged_decode_selected()) {
             if (const auto status = microscaled_r1::try_launch_whole_decode_tiles<Format, Experts, TopK>(
                     args, rows, scratch, stream))

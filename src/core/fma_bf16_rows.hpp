@@ -119,14 +119,16 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
         }
         if (wide_verify || (packed_window && rows > 1U && rows <= gemv_rows::max_rows &&
                             image_routes_order_free(input, input_width, rows, projections, true))) {
+            static const bool finer_buckets = envcfg::flag("STRIX_HIP_BF16_VERIFY_FINE_BUCKETS", false,
+                                                          EnvFlagMatch::exact);
             namespace arch = ::strix::hip::arch;
             const auto& device = arch::detail::current_device_caps();
             const auto units = arch::compute_units_from(device.arch, device.compute_units);
             return round_bf16
                 ? dense_linear::enqueue_bf16_verify_rows_group<true>(
-                    views, outputs, group.count, input, rows, units, stream)
+                    views, outputs, group.count, input, rows, units, stream, finer_buckets)
                 : dense_linear::enqueue_bf16_verify_rows_group<false>(
-                    views, outputs, group.count, input, rows, units, stream);
+                    views, outputs, group.count, input, rows, units, stream, finer_buckets);
         }
         if (env_flag_default_off("STRIX_DENSE_FMA_ROWS_SPLIT") &&
             bf16_fma_rows_split(input, input_width, rows, projections) && bf16_rows_gfx1151())

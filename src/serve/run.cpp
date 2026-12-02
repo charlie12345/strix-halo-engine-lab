@@ -1,5 +1,6 @@
 #include "strix/token_sampling.hpp"
 #include "strix/profile/all_on.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
@@ -44,6 +45,20 @@ std::string text(const model_description::ModelDescription& d, const char* key) 
 }
 int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& out,
         std::ostream& error, const ServeShell& shell) {
+    std::string startup_family;
+    std::string startup_backend;
+    std::string_view startup_stage;
+    const auto report_failure = [&](std::string_view reason, bool configuration_error) {
+        if (!startup_stage.empty()) {
+            const auto origin = configuration_error || startup_stage == "validate"
+                ? profile::DeclineOrigin::resolver : profile::DeclineOrigin::load;
+            profile::record_decline({"serve-startup", "serve", "failed", origin,
+                "stage=" + std::string(startup_stage) + " family=" + startup_family + " backend=" + startup_backend,
+                reason.empty() ? "service startup failed" : std::string(reason)}, error);
+        }
+        error << "strix-serve: " << reason << '\n';
+        return 2;
+    };
     try {
         // --serve-config FILE: the shell options below, validated and expanded in front of the command line
         using config_file::Kind;
@@ -210,6 +225,12 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (request.backend.empty()) request.backend = std::move(local.backend);
         }
         const std::string_view backend = request.backend.empty() ? "hip" : std::string_view(request.backend);
+        const bool start_service = !request.print && !family_inspect;
+        if (start_service) {
+            startup_family = selection.model.family;
+            startup_backend = request.backend.empty() ? "auto" : request.backend;
+            startup_stage = "validate";
+        }
         const auto native_option = profile::native_profile_option(selection.arguments);
         const auto native_word = native_option ? std::optional<std::string>(*native_option) : std::nullopt;
         const bool migrated = profile::uses_native_resolution(selection.description, backend, request.tier);
@@ -249,6 +270,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             // The native handoff carries the whole query (device count, placement) to the backend launcher, which
             // resolves it again; refuse here first so no launch starts for a form one engine does not execute.
             if (!request.print) profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
+            startup_stage = {};
             return shell.launch(selection, request, out);
         }
         if (!factory) {
@@ -287,8 +309,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         factory->validate(selection);
         if(factory->early_exit) if(auto result=factory->early_exit(selection,out)) return *result;
         if (family_inspect) { factory->inspect(selection, out); return 0; }
+        if (start_service) startup_stage = "load";
         const auto serve_leader = [&](SessionService& service, bool owner_on_caller) {
             service.configure_listener(config);
+            startup_stage = {};
             if (!shell.serve) { serve_session(config, service, owner_on_caller); return; }
             auto& runtime = service.runtime();
             const HttpHandler handler = [&](const HttpRequest& http_request, HttpResponseWriter& writer) {
@@ -304,13 +328,15 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         if (!service) throw std::runtime_error("factory returned no service");
         if (auto result=service->startup()) return *result;
         if (service->role() == ServiceRole::follower) {
+            startup_stage = {};
             try { const int result=service->follow(); service->shutdown(); return result; }
             catch (...) { service->failed(); service->shutdown(); throw; }
         }
         serve_leader(*service, false);
         return 0;
-    } catch (const std::exception& e) { error << "strix-serve: " << e.what() << '\n'; return 2; }
-    catch (...) { error << "strix-serve: service failure\n"; return 2; }
+    } catch (const std::invalid_argument& e) { return report_failure(e.what(), true); }
+    catch (const std::exception& e) { return report_failure(e.what(), false); }
+    catch (...) { return report_failure("service failure", false); }
 }
 int run(int argc, char** argv) {
     ServiceFactories factories;

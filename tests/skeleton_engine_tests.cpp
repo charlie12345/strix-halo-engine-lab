@@ -353,6 +353,40 @@ void native_tier_placement() {
     fs::remove_all(dir);
 }
 
+void startup_declines(const char* root) {
+    const auto invoke = [&](sv::ServiceFactory factory, bool inspect = false) {
+        factory.inspect = [](const sv::ServiceSelection&, std::ostream&) {};
+        sv::ServiceFactories factories;
+        factories.install("skeleton", std::move(factory));
+        std::vector<std::string> arguments{"serve", "--registry-root", root, "--model", "skeleton"};
+        if (inspect) arguments.emplace_back("--family-inspect");
+        std::vector<char*> pointers;
+        for (auto& arg : arguments) pointers.push_back(arg.data());
+        std::ostringstream out, error;
+        CHECK(sv::run(static_cast<int>(pointers.size()), pointers.data(), factories, out, error) == 2);
+        return error.str();
+    };
+
+    sv::ServiceFactory factory;
+    factory.validate = [](const sv::ServiceSelection&) { throw std::invalid_argument("tensor format requires TURBO"); };
+    factory.create_scoped = [](const sv::ServiceSelection&, const sv::ServiceFactory::ServeScoped&) -> int {
+        throw std::runtime_error("expert warmup failed");
+    };
+    const auto inspect_error = invoke(factory, true);
+    CHECK(inspect_error == "strix-serve: tensor format requires TURBO\n");
+
+    const auto validation_error = invoke(factory);
+    CHECK(validation_error.find("strix-decline/v1 lever=serve-startup requested=serve effective=failed origin=resolver "
+                                "regime=\"stage=validate family=skeleton backend=auto\" "
+                                "reason=\"tensor format requires TURBO\"") != std::string::npos);
+
+    factory.validate = [](const sv::ServiceSelection&) {};
+    const auto load_error = invoke(factory);
+    CHECK(load_error.find("strix-decline/v1 lever=serve-startup requested=serve effective=failed origin=load "
+                          "regime=\"stage=load family=skeleton backend=auto\" reason=\"expert warmup failed\"") != std::string::npos);
+    CHECK(load_error.find("strix-serve: expert warmup failed\n") != std::string::npos);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     shell_config_tests();
@@ -360,6 +394,7 @@ int main(int argc, char** argv) {
     multi_device_parity();
     native_handoff();
     native_tier_placement();
+    startup_declines(argv[1]);
     embed_rows();
     sv::ServiceFactories factories;
     skeleton::install_session_service(factories);

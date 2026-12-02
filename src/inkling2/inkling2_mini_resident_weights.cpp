@@ -291,8 +291,8 @@ weight::Status MiniResidentWeightPlan::stage_narrow_cached(unsigned physical, Mi
     if (!narrow_experts_ || physical >= kPhysicalLayers || !narrowed(physical))
         return {weight::Error::unsupported_shape, "no narrow expert image for this layer"};
     const auto& source = expert_slab(physical, projection);
-    const auto tag = projection == MiniExpertProjection::gate_up ? "-gate-up" : "-down";
-    const auto name = std::string(narrow_pack_identity()) + "-layer" + std::to_string(physical) + tag + ".nvfp4";
+    const auto tag = projection == MiniExpertProjection::gate_up ? "gate-up" : "down";
+    const auto name = ms::nvfp4_slab_cache_name(narrow_policy_, physical, tag);
     return ms::stage_cached_nvfp4_slab(source, narrow_policy_, directory / name, slab, require_cache);
 }
 

@@ -170,6 +170,36 @@ void optimal21_rule() {
            empty.scales == std::vector<std::uint8_t>{0, 0}, "optimal21 all-zero matrix uses the amax floor");
 }
 
+void nvfp4_block_scoring_parity() {
+    constexpr std::array midpoints{0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0};
+    for (float outer : {std::numeric_limits<float>::denorm_min(), 0.000123456F, 0.25F, 1.0F, 9.876543F}) {
+        for (unsigned scale = 0; scale <= 0x7eU; ++scale) {
+            const float decoded_scale = sf::e4m3(static_cast<std::uint8_t>(scale));
+            const double step = double{decoded_scale} * double{outer};
+            std::array<float, 16> values{};
+            values[1] = -0.0F;
+            for (std::size_t i = 0; i < midpoints.size(); ++i) {
+                values[2U + 2U * i] = static_cast<float>(step * midpoints[i]);
+                values[3U + 2U * i] = -std::nextafter(values[2U + 2U * i], std::numeric_limits<float>::infinity());
+            }
+            double expected_error = 0.0;
+            std::array<std::uint8_t, 8> expected_codes{}, encoded{};
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                const auto magnitude = ms::detail::nearest_scaled_code<sf::e2m1, 7>(
+                    std::fabs(double{values[i]}), step);
+                const auto code = static_cast<std::uint8_t>(step == 0.0 ? 0U :
+                    magnitude | (std::signbit(values[i]) ? 8U : 0U));
+                const double delta = double{ms::nvfp4_value(code, decoded_scale, outer)} - double{values[i]};
+                expected_error += delta * delta;
+                expected_codes[i / 2U] |= static_cast<std::uint8_t>(code << ((i % 2U) * 4U));
+            }
+            const double error = ms::nvfp4_block_error(values.data(), outer, static_cast<std::uint8_t>(scale),
+                                                      encoded.data());
+            expect(encoded == expected_codes && error == expected_error, "scorer reproduces scalar codes and SSE");
+        }
+    }
+}
+
 void affine4_banks() {
     using namespace strix::lowprec;
     constexpr MoeProjectionContract native{ms::MatrixFormat::nvfp4, MoeProjectionBody::block_scaled};
@@ -527,9 +557,11 @@ void scale_search_and_cache() {
 
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto directory = std::filesystem::temp_directory_path() / ("strix-nvfp4-cache-" + std::to_string(stamp));
-    const auto file = directory / "slab.nvfp4";
+    const auto name = ms::nvfp4_slab_cache_name(mse_optimal21, 20U, "gate-up");
+    expect(name == "nvfp4-weight-mse-optimal21@1-layer20-gate-up.nvfp4", "runtime cache name");
+    const auto file = directory / name;
     ms::Nvfp4Slab prepared, cached;
-    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, prepared, true)),
+    expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, prepared, true, 1U)),
            "prepare an optimal21 cache file");
     expect(std::filesystem::is_regular_file(file), "cache publication leaves a complete file");
     expect(static_cast<bool>(ms::stage_cached_nvfp4_slab(view, mse_optimal21, file, cached, true)) &&
@@ -556,6 +588,7 @@ int main() {
     mse_rule(rng);
     fixed_mse_rule();
     optimal21_rule();
+    nvfp4_block_scoring_parity();
     affine4_banks();
     finite_edges();
     transcode(rng);

@@ -2,6 +2,7 @@
 
 #include "inkling2/inkling2_mini_resident_model.hpp"
 #include "../mixed_verify_repair_device.hpp"
+#include "../spec_round_reply_device_fixture.hpp"
 #if defined(__HIPCC__)
 #include "mini_window_program_device_fixture.hpp"
 #endif
@@ -224,6 +225,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--mixed-repair") {
             serve::test::mixed_verify_repair(8U);
             serve::test::mixed_verify_repair(64U);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--chained-reply") {
+            spec::test::chained_round_reply();
             return 0;
         }
 #if defined(__HIPCC__)

@@ -3,9 +3,12 @@
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
+#include "strix/profile/decline.hpp"
 
 #include <cstdio>
+#include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace strix::serve {
 
@@ -52,6 +55,10 @@ inline kv::Form admit_resident_kv_form(kv::Form form, bool paged, bool cuda) {
                          "ticket=i30-e3_kvgate switch=STRIX_CUDA_PAGED_QKV_PROBE\n",
                  static_cast<int>(name.size()), name.data(), probe ? "admitted=probe" : "declined");
     if (probe) return form;
+    profile::record_decline({"STRIX_CUDA_PAGED_QKV_PROBE", "kv=" + std::string(name) + " layout=paged", "refused",
+                             profile::DeclineOrigin::backend, {},
+                             "unqualified CUDA paged quantised KV device fault (ticket i30-e3_kvgate)"},
+                            std::cerr);
     throw std::invalid_argument("CUDA paged quantised KV is declined until its device fault is qualified; "
                                 "use the BF16 KV or the linear layout");
 }

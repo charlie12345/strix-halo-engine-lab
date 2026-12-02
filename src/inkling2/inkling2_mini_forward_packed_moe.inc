@@ -5,14 +5,34 @@
 #endif
 
     template <class Tail>
-    void STRIX_INK_PACKED_MOE(enqueue_packed_decode)(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
-                               MiniMutableRows output, MiniMoeResidentRouteBuffers route,
-                               std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
+    void STRIX_INK_PACKED_MOE(enqueue_packed_decode)(unsigned layer, unsigned rows, MiniConstRows input,
+#if defined(__HIPCC__)
+                               MiniMutableRows logits,
+#else
+                               MiniConstRows logits,
+#endif
+                               MiniConstRows bias, MiniMutableRows output, MiniMoeResidentRouteBuffers route,
+                               std::span<const MiniMoeExpert> matrices, unsigned* failure,
+#if defined(__HIPCC__)
+                               std::span<const std::uint16_t> router,
+#endif
+                               moe_core::RoutePrune prune,
                                unsigned* packed_ids, float* packed_weights, const Tail& tail,
                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch) {
 #if defined(__HIPCC__)
-        check(moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
-            logits.data(), bias.data(), route.ids.data(), route.weights.data(), failure, rows, stream_));
+        using Traits = moe::RouteWaveTraits<true, true>;
+        // The per-visit failure word was cleared with the chunk flags.
+        const auto fused = moe_core::try_enqueue_bf16_route_topk<MiniRoutePolicy, detail::MiniMoeMath, Traits>(
+            rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(), route.ids.data(),
+            route.weights.data(), failure, stream_);
+        if (fused) {
+            check(*fused);
+        } else {
+            const std::array projection{Projection{router.data(), kExperts, logits.data()}};
+            dense(input.data(), kHiddenWidth, rows, projection);
+            check(moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, Traits>(
+                logits.data(), bias.data(), route.ids.data(), route.weights.data(), failure, rows, stream_));
+        }
         moe_core::route_tap(layer, rows, kExpertsPerToken, kExperts, route.ids.data(),
                             route.weights.data(), stream_, gate_route_tap_);
 #else

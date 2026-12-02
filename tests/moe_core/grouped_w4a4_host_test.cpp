@@ -164,6 +164,12 @@ void decode_binding() {
 void decode_descriptor_geometry() {
     using strix::moe_core::device_grouped::tile_bound;
     using strix::moe_core::grouped_dispatch::block_scaled_descriptor_rows;
+    static_assert(gw::select_decode_tile({}, 2U, true) == gw::Tile{16U, 128U, 2U});
+    static_assert(gw::select_decode_tile({}, 17U, true) == gw::Tile{32U, 128U, 2U});
+    static_assert(gw::select_decode_tile({}, 33U, true) == gw::Tile{64U, 128U, 3U});
+    static_assert(gw::select_decode_tile({}, 65U, true) == gw::Tile{});
+    static_assert(gw::select_decode_tile({}, 2U, false) == gw::Tile{});
+    static_assert(gw::select_decode_tile({64U, 64U, 3U}, 2U, true) == gw::Tile{64U, 64U, 3U});
     constexpr unsigned top_k = 8U, experts = 128U, incumbent = 128U;
     constexpr unsigned capacity = tile_bound(4096U, top_k, experts, incumbent);
     for (const unsigned rows : {1U, 8U, 32U, 64U, 256U})
@@ -188,6 +194,8 @@ struct ResidentPlanProbe {
     moe::device_grouped::Args plan{};
     unsigned submissions = 0U;
     unsigned fail_at = 0U;
+    std::array<gw::Args, 2U> projections{};
+    unsigned next_projection = 0U;
 
     int submit() { return ++submissions == fail_at ? 2 : 0; }
 };
@@ -216,10 +224,14 @@ struct ResidentPlanBackend : dispatch::CudaBackend {
         return gw::fits_mxfp8_image(args.output, args.width) ? probe->submit() : invalid_value;
     }
     static int launch_w4a4(const gw::Args& args, Stream probe) {
-        return args.adaptive_decode_rows && gw::fits(args) ? probe->submit() : invalid_value;
+        if (!args.adaptive_decode_rows || !gw::fits(args)) return invalid_value;
+        probe->projections.at(probe->next_projection++) = args;
+        return probe->submit();
     }
     static int launch_mxfp8_image(const gw::Args& args, Stream probe) {
-        return args.adaptive_decode_rows && gw::fits_mxfp8(args) ? probe->submit() : invalid_value;
+        if (!args.adaptive_decode_rows || !gw::fits_mxfp8(args)) return invalid_value;
+        probe->projections.at(probe->next_projection++) = args;
+        return probe->submit();
     }
     static int gather(const moe::grouped_rows::GatherArgs&, Stream) { return invalid_value; }
     template<packed::MatrixFormat>
@@ -285,9 +297,12 @@ void resident_decode_plan() {
                               &tile_count, &failure, capacity};
     const dispatch::RouteBuffers route{ids, status, scratch, route_weights};
     const auto select = [](auto, auto, auto, unsigned, ResidentPlanProbe* probe) { return probe->submit(); };
-    const auto run = [&](unsigned layer, unsigned rows, std::span<std::uint8_t> bytes, ResidentPlanProbe& probe) {
+    const auto run = [&](unsigned layer, unsigned rows, std::span<std::uint8_t> bytes,
+                         ResidentPlanProbe& probe, unsigned reserved_tiles = 0U) {
+        auto output_plan = planned;
+        if (reserved_tiles != 0U) output_plan.tile_capacity = reserved_tiles;
         return dispatch::enqueue_resident<Config, Backend>(layer, rows, input, logits, bias, output, route,
-            device_bank, tables, planned, {bf16, fp32, {}, bytes}, &probe, dispatch::LogitExtent::at_least,
+            device_bank, tables, output_plan, {bf16, fp32, {}, bytes}, &probe, dispatch::LogitExtent::at_least,
             select, moe::grouped_microscaled::Decode::reference, binding.operands[layer],
             moe::grouped_microscaled::Schedule::automatic, {}, moe::grouped_microscaled::Form::bf16_tile,
             false, nullptr, true);
@@ -308,6 +323,19 @@ void resident_decode_plan() {
                   "resident plan forwards device metadata and complete dispatch");
         }
     }
+    // Match the warm-up transition from NVFP4 to MXFP8 with the exact two-row
+    // descriptor reservation and the same resident arena for both visits.
+    constexpr unsigned warm_rows = 2U, warm_tiles = warm_rows * top_k;
+    ResidentPlanProbe nvfp4_warm, mxfp8_warm;
+    check(run(0U, warm_rows, image, nvfp4_warm, warm_tiles) == Backend::success &&
+          run(1U, warm_rows, image, mxfp8_warm, warm_tiles) == Backend::success,
+          "two-row warm-up transitions between admitted banks without reading device descriptors");
+    const auto& [gate, down_projection] = mxfp8_warm.projections;
+    check(mxfp8_warm.plan.out.tile_capacity == warm_tiles && mxfp8_warm.next_projection == 2U &&
+          gate.tiles.max_tile_rows == warm_rows && down_projection.tiles.max_tile_rows == warm_rows &&
+          gate.activated.codes == image.data() + gw::mxfp8_layout(warm_rows, hidden).bytes &&
+          down_projection.input.codes == gate.activated.codes && down_projection.input.scales == gate.activated.scales,
+          "two-row MXFP8 gate and down share the disjoint assignment image");
     auto& declines = strix::profile::process_declines();
     declines.clear();
     ResidentPlanProbe short_image;

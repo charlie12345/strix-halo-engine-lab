@@ -142,10 +142,12 @@ cudaError_t launch_tile(const contract::Args& args, cudaStream_t stream) {
 }
 template <bool MxFp8, bool Activate>
 cudaError_t launch_block_scaled_tile(const contract::Args& args, cudaStream_t stream) {
+    static_assert(sm120::kRows == contract::kTileRows && sm120::kOutputs == contract::kTileOutputs &&
+                  sm120::kStages == contract::decode_tile_stages(sm120::kRows));
     switch (args.tile.rows) {
-        case 16U: return launch_projection<1U, sm120::kOutputs, 16U, 2U, MxFp8, Activate>(args, stream);
-        case 32U: return launch_projection<1U, sm120::kOutputs, 32U, 2U, MxFp8, Activate>(args, stream);
-        case 64U: return launch_projection<1U, sm120::kOutputs, 64U, 3U, MxFp8, Activate>(args, stream);
+        case 16U: return launch_projection<1U, sm120::kOutputs, 16U, contract::decode_tile_stages(16U), MxFp8, Activate>(args, stream);
+        case 32U: return launch_projection<1U, sm120::kOutputs, 32U, contract::decode_tile_stages(32U), MxFp8, Activate>(args, stream);
+        case 64U: return launch_projection<1U, sm120::kOutputs, 64U, contract::decode_tile_stages(64U), MxFp8, Activate>(args, stream);
         default: return launch_projection<1U, sm120::kOutputs, sm120::kRows, sm120::kStages, MxFp8, Activate>(args, stream);
     }
 }
@@ -167,11 +169,9 @@ cudaError_t launch(const contract::Args& args, cudaStream_t stream) {
     };
     auto selected = args;
     static const bool rows64 = ::strix::env_flag_default_off("STRIX_CUDA_MOE_NVFP4_ROWS64");
-    if (args.adaptive_decode_rows && contract::adaptive_decode_rows_enabled() && args.tile == contract::Tile{}) {
-        selected.tile.rows = contract::decode_tile_rows(args.tiles.max_tile_rows);
-        if (selected.tile.rows != contract::kTileRows)
-            selected.tile.stages = contract::decode_tile_stages(selected.tile.rows);
-    } else if (rows64 && !args.adaptive_decode_rows && args.tile == contract::Tile{} &&
+    selected.tile = contract::select_decode_tile(args.tile, args.tiles.max_tile_rows,
+        args.adaptive_decode_rows && contract::adaptive_decode_rows_enabled());
+    if (rows64 && !args.adaptive_decode_rows && args.tile == contract::Tile{} &&
         ((args.tiles.max_tile_rows != 0U && args.tiles.max_tile_rows <= 64U) ||
          (args.tiles.mean_tile_rows != 0U && args.tiles.mean_tile_rows <= 64U)))
         selected.tile.rows = 64U;
@@ -205,8 +205,8 @@ cudaError_t launch_mxfp8_image(const contract::Args& args, cudaStream_t stream) 
     if (!contract::fits_mxfp8(args)) return cudaErrorInvalidValue;
     if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
     auto selected = args;
-    if (args.adaptive_decode_rows && contract::adaptive_decode_rows_enabled() && args.tile == contract::Tile{})
-        selected.tile.rows = contract::decode_tile_rows(args.tiles.max_tile_rows);
+    selected.tile.rows = contract::select_decode_tile(args.tile, args.tiles.max_tile_rows,
+        args.adaptive_decode_rows && contract::adaptive_decode_rows_enabled()).rows;
     return args.activated.codes ? launch_block_scaled_tile<true, true>(selected, stream)
                                 : launch_block_scaled_tile<true, false>(selected, stream);
 }

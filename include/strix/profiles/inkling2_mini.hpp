@@ -62,13 +62,17 @@ inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
         throw std::invalid_argument("Inkling --kv-host-tail requires CUDA mapped host memory");
 }
 
-[[nodiscard]] inline bool mini_kv_paged(std::string_view backend, profile::Name tier, unsigned host_tail_rows) {
+[[nodiscard]] inline bool mini_kv_paged(std::string_view backend, profile::Name tier, unsigned host_tail_rows,
+                                        const session::kv_precision::Request& request = {}) {
     if (backend.empty()) return false;
     namespace forms = session::kv_forms;
+    namespace kvp = session::kv_precision;
     const auto& row = forms::row(forms::Engine::inkling, backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip);
-    // Promotion is a gated capability-table row. An explicit layout switch
-    // remains authoritative over the promoted profile for same-build A/B.
-    const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", forms::tier_default(row, tier) != row.native);
+    // The layout follows the precision the run reads: the explicit --kv when given (native / bf16 keep the linear
+    // cache: the OFF switch of a promoted tier default), else the tier default of the gated capability table. A form
+    // that only exists in pages selects them. An explicit layout switch remains authoritative for same-build A/B.
+    const kvp::Precision read = request.native ? row.native : request.value.value_or(forms::tier_default(row, tier));
+    const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", read != row.native && (row.paged_only & kvp::bit(read)) != 0U);
     if (paged && host_tail_rows != 0U)
         throw std::invalid_argument("STRIX_INK_KV_PAGED=1 is exclusive with --kv-host-tail");
     return paged;

@@ -145,7 +145,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
-    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows);
+    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request);
     out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
     require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
     if (out.kv_host_tail_rows >= out.context)

@@ -340,8 +340,8 @@ void inkling_fp8_policy() {
         check(refused == !turbo, "Inkling CUDA FP8 is explicit TURBO");
     }
     const auto hip = resolve_mini_kv(Name::turbo, {}, "hip");
-    check(hip.precision == kvp::Precision::bf16 && hip.note.find("fp8 unavailable") != std::string::npos,
-          "Inkling HIP TURBO names the native fallback");
+    check(hip.precision == kvp::Precision::bf16 && hip.note.find("int4 needs the paged KV layout") != std::string::npos,
+          "Inkling HIP TURBO on a linear cache names the native fallback");
     const auto hy4 = kf::resolve(kf::Engine::hy4, kf::Backend::hip, Name::turbo, {});
     check(hy4.receipt().starts_with("kv=bf16 ") && hy4.note.find("fp8 unavailable") != std::string::npos,
           "Hy4 TURBO names the native fallback");
@@ -679,10 +679,39 @@ void compact_paged_nvfp4() {
 void paged_inkling_policy() {
     using strix::inkling2::resolve_mini_kv;
     using strix::profile::Name;
+    using strix::inkling2::mini_kv_paged;
+    // HIP: the gated tier defaults (FAST int8, TURBO int4) read pages; EXACT and an explicit bf16 / native request keep
+    // the linear BF16 cache (the OFF switch); an explicit page-only form selects pages without the layout switch.
+    // CUDA: no gate receipt, BF16 in every tier.
     for (const std::string_view backend : {"cuda", "hip"}) {
-        for (const auto tier : {Name::standard, Name::fast, Name::turbo})
-            check(resolve_mini_kv(tier, {}, backend, true).precision == kvp::Precision::bf16,
-                  "unqualified paged forms do not change defaults");
+        const bool hip = backend == "hip";
+        for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+            const auto want = !hip || tier == Name::standard ? kvp::Precision::bf16
+                              : tier == Name::fast           ? kvp::Precision::int8
+                                                             : kvp::Precision::int4;
+            const bool pages = mini_kv_paged(backend, tier, 0U);
+            check(pages == (want != kvp::Precision::bf16), "tier default selects the paged layout only for a lossy form");
+            const auto selected = resolve_mini_kv(tier, {}, backend, pages);
+            check(selected.precision == want, "gated tier defaults per backend");
+            if (want != kvp::Precision::bf16)
+                check(selected.source == (tier == Name::fast ? kvp::Source::fast_tier : kvp::Source::tier) &&
+                          selected.receipt().find("tier=" + std::string(tier == Name::fast ? "fast" : "turbo")) !=
+                              std::string::npos,
+                      "the receipt names the tier default");
+            for (const std::string_view off : {"bf16", "native"}) {
+                kvp::Request request;
+                kvp::set(request, off);
+                const bool off_pages = mini_kv_paged(backend, tier, 0U, request);
+                check(!off_pages, "the OFF switch keeps the linear cache");
+                check(resolve_mini_kv(tier, request, backend, off_pages).precision == kvp::Precision::bf16,
+                      "the OFF switch reads BF16");
+            }
+            if (hip && tier != Name::standard) {
+                kvp::Request int4;
+                kvp::set(int4, "int4");
+                check(mini_kv_paged(backend, tier, 0U, int4), "an explicit page-only form selects pages");
+            }
+        }
         for (const auto format : {kvp::Precision::fp8, kvp::Precision::int8, kvp::Precision::int4, kvp::Precision::nvfp4}) {
             kvp::Request explicit_form;
             kvp::set(explicit_form, kvp::word(format));

@@ -1677,7 +1677,7 @@ PrefillResult DevicePrefill::run(std::span<const std::uint32_t> tokens) {
     return run_from(tokens, 0U);
 }
 
-PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> tokens) {
+PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots) {
     auto& m = *impl_;
     const auto& startup = pair_defaults::profile_resolution();
     if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return run(tokens);
@@ -1690,12 +1690,13 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     const auto& o = m.options;
     const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
     const bool baseline_on = baseline && *baseline && std::string_view(baseline) != "0";
+    const bool captures_allow_route = snapshots.permits_prefill(m.snap_next.size());
     const bool scope = o.communicator->transport_name().starts_with("usb4-host:") && m.moe_window_auto &&
         m.overlay == nullptr && m.file->size() == pinned_file(PinnedFileKind::target_q2).bytes &&
         m.dense_select && m.split_min_rows == PrefillOptions{}.split_min_rows && !m.moe_joint &&
         m.joint_max_rows == PrefillOptions{}.joint_max_rows && m.async_gather && m.pack &&
         m.overlap && m.moe_persist && m.staged_gather_allowed && m.early_q_b &&
-        m.task == nullptr && m.snap_next.empty() && m.embed_next.empty() &&
+        m.task == nullptr && captures_allow_route && m.embed_next.empty() &&
         !baseline_on;
     // One sequence per forward: a multi-slot server keeps idle group-pass storage (group_members, run_group only), which
     // neither runs here nor changes this pass's arithmetic, so it is not a live lane.
@@ -1726,7 +1727,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
             {!m.moe_joint, "moe-joint"}, {m.joint_max_rows == PrefillOptions{}.joint_max_rows, "joint-max-rows"},
             {m.async_gather, "async-gather"}, {m.pack, "pack"}, {m.overlap, "overlap"}, {m.moe_persist, "moe-persist"},
             {m.staged_gather_allowed, "staged-gather"}, {m.early_q_b, "early-q-b"}, {m.task == nullptr, "task"},
-            {m.snap_next.empty(), "snapshots"}, {m.embed_next.empty(), "embeds"}, {!baseline_on, "baseline"}};
+            {captures_allow_route, "snapshots"}, {m.embed_next.empty(), "embeds"}, {!baseline_on, "baseline"}};
         for (const auto& [ok, name] : terms)
             if (!ok) missing += std::string(" ") + name;
     } else if (!option_decline.empty()) {
@@ -1748,7 +1749,9 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
         strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
     if (peer[0] != mine[0]) throw std::runtime_error("deepseek41 D1: ranks disagree on prompt length");
-    if (!pair_defaults::paired_d1(mine[1], peer[1])) {
+    const bool admitted = pair_defaults::paired_d1(mine[1], peer[1]);
+    const auto deferred = snapshots.release_if_admitted(admitted, m.snap_next);
+    if (!admitted) {
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
         auto previous = run(tokens);
@@ -1774,6 +1777,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     auto result = run(tokens);
     result.profile_route = std::move(route);
+    result.deferred_snapshots = deferred;
     return result;
 }
 

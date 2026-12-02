@@ -959,6 +959,11 @@ public:
                                                        sp_.a_.prefix_inrun_reach, stable);
             ends_ = std::move(plan.ends);
             points_ = std::move(plan.points);
+            const auto& cache = sp_.a_;
+            const bool optional_capture = cache.cache_profile == "agent" && !cache.set_inrun && !cache.set_reach &&
+                                          !cache.prefix_before_tail && !cache.prefix_session;
+            snapshots_ = serve::PrefillSnapshotPolicy::for_request(
+                serve::prefill_snapshot_deferral_enabled(), optional_capture, hit.shared, stable, cache.prefix_block);
             if (sp_.diagnostics_) {
                 const auto baseline = ds::plan_prefill_pieces(hit.resume, 0U, N, rows, rows, kMinRows);
                 for (const auto end : ends_)
@@ -1021,7 +1026,13 @@ public:
                 const bool whole = strix::deepseek41::pair_defaults::served_full_prompt(at_, end, N, embeds_ != nullptr,
                     !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty());
                 if (whole) {
-                    r_ = sp_.prefill_->run_full_prompt(run_piece);
+                    r_ = sp_.prefill_->run_full_prompt(run_piece, snapshots_);
+                    if (r_.deferred_snapshots != 0U) {
+                        // The captured image would have different arithmetic from the cache plan.
+                        insert_ = false;
+                        std::fprintf(stderr, "prefill snapshots: deferred %zu after paired admission (%s)\n",
+                                     r_.deferred_snapshots, r_.profile_route.c_str());
+                    }
                     if (!r_.profile_route.empty()) out_.route = r_.profile_route;
                 }
                 else r_ = at_ == 0U ? sp_.prefill_->run(run_piece) : sp_.prefill_->extend(run_piece);
@@ -1154,6 +1165,7 @@ public:
         std::vector<std::uint32_t> ends_;
         std::uint32_t defer_next_ = 0, pin_end_ = 0;  // decoder deferral: the next piece's end asked for / admitted
         std::vector<std::uint32_t> points_;  // --prefix-inrun-snapshots: snapshot points inside the runs (plan_prefill_runs)
+        serve::PrefillSnapshotPolicy snapshots_;
         strix::deepseek41::PrefillResult r_;
         strix::deepseek41::AttentionState state_;
         PrefillOutcome out_;

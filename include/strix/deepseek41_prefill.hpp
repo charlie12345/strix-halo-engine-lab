@@ -3,6 +3,7 @@
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/session/embed_splice.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/prefill_snapshot_policy.hpp"
 #include "strix/prefill_dense_plan.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/lever_cache.hpp"
@@ -201,6 +202,7 @@ struct PrefillResult {
     // run_full_prompt only: the band route this request took ("d1", "d1+r<R>") or "previous: <first failing term>";
     // empty for run / extend (no band admission was asked). The served receipt prints it.
     std::string profile_route;
+    std::size_t deferred_snapshots = 0;  // queued captures yielded to the admitted whole-prompt route
     bool decoder_deferred = false;     // set_decoder_deferral admitted: no logits / next token / seed, decode state completed by the next run
     std::vector<std::uint64_t> stream_hashes;  // last row, after each layer (stream_hashes)
     std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank
@@ -346,7 +348,7 @@ public:
     // The whole prompt from position 0 (a fresh sequence).
     PrefillResult run(std::span<const std::uint32_t> tokens);
     // A fresh, complete request on both ranks, with no subsequent extend or cache reuse.
-    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens);
+    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots = {});
     // The next piece of the same sequence: tokens at positions [rows so far, + tokens.size()), reading the attention
     // state (rings, compressed KV and index keys, ratio-2 carries) and the Engram history the earlier runs left. The rows
     // so far must be a multiple of window_rows. Every row and the final state equal those of one run of the whole prompt.

@@ -6,7 +6,9 @@ namespace strix::inkling2 {
 MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     // The device binding lives for the process. A reference declaration here triggers
     // GCC -Wdangling-reference because bind_cuda takes a temporary request.
-    const auto* bound = &device::bind_cuda(mini_serve_device_request(opt), opt.devices_path);
+    const auto* bound = serve::measure_startup("cuda_device_gate", [&] {
+        return &device::bind_cuda(mini_serve_device_request(opt), opt.devices_path);
+    });
     const auto budget = bound->budget;
     const int requested = strix::envcfg::integer("STRIX_INKLING_COLD_LAYERS", 0);
     const auto cold_layers = !bound->visible.integrated && requested > 0 ? static_cast<unsigned>(requested) : 0U;

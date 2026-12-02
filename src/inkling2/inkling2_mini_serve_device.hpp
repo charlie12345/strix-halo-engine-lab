@@ -138,6 +138,9 @@ inline MiniServeCohort make_mini_device_cohort(
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
     [[maybe_unused]] bool window_programs = false, window_programs_declined = false;
     [[maybe_unused]] unsigned window_prewarmed = 0U;
+#if !defined(__HIPCC__)
+    const bool lazy_windows = serve::startup_lazy_windows_enabled();
+#endif
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
@@ -249,9 +252,10 @@ inline MiniServeCohort make_mini_device_cohort(
             // The drafter's device weights and context exist before the slots read the free memory.
             std::unique_ptr<MiniServeLaneBinding> binding;
             if (windows && draft_taps)
-                binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
-                                                                 block_arm.wins_ties, opt.tier,
-                                                                 slot_cap, mixed_dspark, mixed_dflash, served_block);
+                binding = serve::measure_startup("drafter_load", [&] {
+                    return std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
+                        block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block);
+                });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             auto memory = mini_gpu::memory_info();
             const auto footprint = [&] {
@@ -389,9 +393,7 @@ inline MiniServeCohort make_mini_device_cohort(
             if (binding) lanes_name = binding->drafters_name();
             if (binding) candidate->bind_lanes(std::move(binding));
 #if !defined(__HIPCC__)
-            // Every window width captured now, slots allocated and slot 0 empty (MiniResidentDecoder::
-            // prewarm_window_programs): no capture wall enters a served decode; prompts keep the programs.
-            window_prewarmed = window_programs ? observed->prewarm_window_programs() : 0U;
+            if (!lazy_windows) window_prewarmed = candidate->prewarm_window_programs(serve::StartupWindowWarmup::all);
 #endif
             projected_bias_dispatches = nullptr;
             if (opt.attn_projected_bias)
@@ -414,6 +416,9 @@ inline MiniServeCohort make_mini_device_cohort(
         chunk_rows = admitted.chunk;
         return std::move(admitted.service);
     });
+#if !defined(__HIPCC__)
+    if (lazy_windows) window_prewarmed = cohort->prewarm_window_programs(serve::StartupWindowWarmup::endpoints);
+#endif
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
     const bool cohort_verify_matches_decode = packed_decode;
@@ -430,9 +435,11 @@ inline MiniServeCohort make_mini_device_cohort(
                   << " host_kv_bytes_per_slot=" << slot_host_kv_bytes
                   << " total_host_kv_bytes=" << slot_host_kv_bytes * lanes << '\n';
     const auto ready_memory = mini_gpu::memory_info();
-    cohort->set_paged_prefix_budget(serve::resident_prefix_budget(
-        opt.tier == profile::Name::standard, cohort->paged_kv_block_rows(), ready_memory.free, ready_memory.total,
-        slot_budget.device_limit, slot_budget.kv_limit, slot_bytes, lanes, opt.conversation_cache_bytes));
+    serve::measure_startup("prefix_cache_budget", [&] {
+        cohort->set_paged_prefix_budget(serve::resident_prefix_budget(
+            opt.tier == profile::Name::standard, cohort->paged_kv_block_rows(), ready_memory.free, ready_memory.total,
+            slot_budget.device_limit, slot_budget.kv_limit, slot_bytes, lanes, opt.conversation_cache_bytes));
+    });
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << opt.lane_target
               << " chunk_slot_floor " << chunk_slot_floor

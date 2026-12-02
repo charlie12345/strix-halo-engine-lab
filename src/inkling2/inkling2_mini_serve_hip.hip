@@ -6,7 +6,9 @@
 namespace strix::inkling2 {
 
 MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& opt) {
-    const auto& bound = device::bind_hip(mini_serve_device_request(opt), opt.devices_path);
+    const auto& bound = serve::measure_startup("hip_device_gate", [&]() -> const device::Bound& {
+        return device::bind_hip(mini_serve_device_request(opt), opt.devices_path);
+    });
     const auto grouped = lowprec::grouped_decode_capability(
         lowprec::capabilities(lowprec::device_for_gfx(bound.visible.arch)));
     if (opt.wide_grouped_moe && grouped.min_rows == 0U)

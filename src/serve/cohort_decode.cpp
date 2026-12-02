@@ -3229,12 +3229,17 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     if (spec_receipt_on) {
         const double wall = millis(stamp() - draft_begin);
-        const double accept_ms = decision_ms + commit_ms;
-        spec::write_round_receipt({.step = steps_, .route = resident_drafts ? "resident" : "cohort",
+        const auto& device_times = work.round_device;
+        const double draft_ms = receipt.draft_ms + (device_times ? device_times->draft_ms : 0.0);
+        const double verify_ms = device_times ? device_times->verify_ms : receipt.verify_ms;
+        const double accept_ms = decision_ms + commit_ms + (device_times ? device_times->accept_repair_ms : 0.0);
+        spec::write_round_receipt({.step = steps_, .route = work.round_readbacks != 0U ? "chained" : resident_drafts ? "resident" : "cohort",
             .lanes = spec_receipts, .passes = work.passes, .physical_rows = work.physical_rows,
-            .pass_rows = work.max_pass_rows, .draft_ms = receipt.draft_ms, .verify_ms = receipt.verify_ms,
-            .accept_repair_ms = accept_ms, .host_ms = std::max(0.0, wall - receipt.draft_ms - receipt.verify_ms - accept_ms),
-            .total_ms = wall, .prompt = prompt_rows != 0U || rider_rows != 0U, .captured = captured, .device = {}});
+            .pass_rows = work.max_pass_rows, .draft_ms = draft_ms, .verify_ms = verify_ms,
+            .accept_repair_ms = accept_ms, .host_ms = std::max(0.0, wall - draft_ms - verify_ms - accept_ms),
+            .total_ms = wall, .prompt = prompt_rows != 0U || rider_rows != 0U, .captured = captured,
+            .readbacks = work.round_readbacks, .draft_lanes = work.round_draft_lanes, .replays = work.replays,
+            .device = work.round_device});
     }
     receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + std::max(1U, work.passes);
     write_receipt(static_cast<std::uint32_t>(n + spec_lanes), total_rows - (co_forward ? 0U : rider_rows) + spec_physical,

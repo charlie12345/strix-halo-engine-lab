@@ -9,9 +9,11 @@
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/round_frontier.hpp"
+#include "strix/spec/round_receipt.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <span>
@@ -295,6 +297,22 @@ struct CollectRoundStatus {
     }
 };
 
+struct SnapshotChainedRound {
+    SnapshotDecodePicks<core::ResidentGreedy::DevicePicks> picks;
+    const unsigned* keep;
+    const unsigned* usable;
+    unsigned* prefixes;
+    unsigned lanes;
+
+    __device__ void operator()(std::size_t row) const {
+        picks(row);
+        if (row < lanes) {
+            prefixes[row] = keep[row];
+            prefixes[lanes + row] = usable[row];
+        }
+    }
+};
+
 [[nodiscard]] inline bool speculative_bucket_graph_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SERVE_SPECULATIVE_BUCKET_GRAPH", true, EnvFlagMatch::exact);
     return enabled;
@@ -327,6 +345,8 @@ class SpeculativeRoundGraph {
         unsigned rows;
         exec::CohortProgramKey key;
         bool resident;
+        std::optional<SpeculativeForwardBinding> chained_binding;
+        std::uint64_t launch_epoch;
         device::native::StepGraph graph;
     };
 
@@ -351,18 +371,37 @@ public:
         bool eager_target = false;
         bool continuation_captured = false;
         bool full_step = false;
+        bool chained = false;
     };
 
-    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity)
+    struct ChainedReply {
+        unsigned lanes;
+        SpeculativeForwardBinding binding;
+    };
+
+    enum class Phase : unsigned {
+        foreground_begin, foreground_end, verify_begin, accept_begin, successor_begin, successor_end, count
+    };
+
+    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity, bool chain_candidate = false)
         : stream_(stream), table_(capacity), staging_(capacity), status_(1U), host_status_(1U) {
         reply_.reserve();
-        if (decode_advance_enabled()) {
+        if (decode_advance_enabled() || chain_candidate) {
             try {
-                auto native = std::make_unique<NativeReply>(capacity);
+                auto native = std::make_unique<NativeReply>(capacity, chain_candidate);
                 device::native::clear(native->prepared.data(), native->prepared.span().size_bytes(), stream_);
                 native_reply_ = std::move(native);
             } catch (const std::exception&) {
                 // Use the incumbent epilogue if optional reply storage is unavailable.
+            }
+        }
+        if (native_reply_ && chain_candidate && spec::round_receipt_enabled()) {
+            try {
+                auto phases = std::make_unique<PhaseEvents>();
+                for (auto& event : *phases) event.reserve(true);
+                phases_ = std::move(phases);
+            } catch (const std::exception&) {
+                // Receipt timers are optional. The completion event is unchanged.
             }
         }
     }
@@ -378,10 +417,15 @@ public:
 
     template <class Work>
     Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key,
-                      bool resident, unsigned reply_rows, Work&& work) {
-        prepare_submission(rows, key.width, reply_rows);
+                      bool resident, unsigned reply_rows, Work&& work,
+                      std::optional<ChainedReply> chained = {}) {
+        const unsigned reply_lanes = chained ? chained->lanes : 0U;
+        if (reply_lanes > reply_rows || (chained && (!native_reply_ || !resident || reply_lanes == 0U)))
+            throw std::invalid_argument("invalid chained speculative reply");
+        prepare_submission(rows, key.width, reply_rows, reply_lanes);
         const auto width = key.width;
-        auto& bucket = select_bucket(width, key, resident);
+        auto& bucket = select_bucket(width, key, resident,
+                                     chained ? std::optional(chained->binding) : std::nullopt);
         if (bucket.key != key) {
             bucket.graph.reset();
             bucket.key = key;
@@ -393,7 +437,8 @@ public:
         }, static_cast<unsigned>(table_.span().size()));
         if (!ran) device::native::synchronize(stream_);
         else submit_native_reply();
-        return {ran, ran && bucket.graph.instantiations() != before};
+        return {.launched = ran, .captured = ran && bucket.graph.instantiations() != before,
+                .chained = ran && chained.has_value()};
     }
 
 #if defined(__HIPCC__)
@@ -540,12 +585,18 @@ public:
     }
 
     void enqueue_reply(std::span<const unsigned> flags, bool capturing, core::ResidentGreedy::DevicePicks picks,
-                       unsigned rows) {
+                       unsigned rows, const core::CohortGreedyPrefix* prefix = nullptr, unsigned lanes = 0U) {
         auto* status = native_reply_ ? native_reply_->device.data() : status_.data();
         device::native::clear(status, sizeof(unsigned), stream_);
         if (!flags.empty())
             device::native::check(core::pointwise::elements(flags.size(), CollectRoundStatus{flags.data(), status},
                                  stream_), "collect speculative round status");
+        if (prefix) {
+            device::native::check(core::pointwise::elements(rows, SnapshotChainedRound{
+                {picks, status + 1U}, prefix->device_keeps(), prefix->device_usable(), status + 1U + rows, lanes},
+                stream_), "snapshot chained speculative reply");
+            return;
+        }
         if (native_reply_) {
             device::native::check(core::pointwise::elements(rows,
                 SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, status + 1U}, stream_),
@@ -554,7 +605,37 @@ public:
             device::native::copy(host_status_.host().data(), status, sizeof(unsigned),
                                  device::native::device_to_host, stream_);
         }
-        reply_.record(stream_, capturing);
+        signal_reply(capturing);
+    }
+
+    void signal_reply(bool capturing) { reply_.record(stream_, capturing); }
+
+    [[nodiscard]] bool times_phases() const noexcept { return phases_ != nullptr; }
+
+    void mark_phase(Phase phase, bool capturing = false) {
+        if (phases_) phases_->at(static_cast<unsigned>(phase)).record(stream_, capturing);
+    }
+
+    [[nodiscard]] std::optional<spec::RoundDeviceTimes> phase_times() const noexcept {
+        if (!phases_) return std::nullopt;
+        const auto elapsed = [&](Phase begin, Phase end) {
+            return (*phases_)[static_cast<unsigned>(end)].elapsed_ms_since((*phases_)[static_cast<unsigned>(begin)]);
+        };
+        const auto foreground = elapsed(Phase::foreground_begin, Phase::foreground_end);
+        const auto verify = elapsed(Phase::verify_begin, Phase::accept_begin);
+        const auto repair = elapsed(Phase::accept_begin, Phase::successor_begin);
+        const auto successor = elapsed(Phase::successor_begin, Phase::successor_end);
+        if (!foreground || !verify || !repair || !successor) return std::nullopt;
+        return spec::RoundDeviceTimes{*foreground + *successor, *verify, *repair};
+    }
+
+    void read_chained_prefixes(std::span<const session::SlotRows> groups, std::span<const unsigned> top,
+                              std::span<unsigned> accepted, std::span<unsigned> keep,
+                              std::span<unsigned> usable) const {
+        const auto prefix = native_reply_->host.host().subspan(1U + top.size(), 2U * groups.size());
+        std::ranges::copy(prefix.first(groups.size()), keep.begin());
+        std::ranges::copy(prefix.last(groups.size()), usable.begin());
+        core::CohortGreedyPrefix::restore_resident_inputs(groups, top, accepted, keep, usable);
     }
 
     void discard_reply() noexcept {
@@ -584,11 +665,17 @@ private:
         return forwards_.touch(width);
     }
 
-    void prepare_submission(std::span<const exec::CohortTableRow> rows, unsigned width, unsigned reply_rows) {
+    // A chained reply also returns two words per lane for the next round.
+    void prepare_submission(std::span<const exec::CohortTableRow> rows, unsigned width, unsigned reply_rows,
+                            unsigned reply_lanes = 0U) {
         if (rows.empty() || rows.size() > table_.span().size() || rows.size() != width)
             throw std::invalid_argument("invalid speculative round bucket");
         if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
-        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
+        if (native_reply_) {
+            native_reply_->words = 1U + std::size_t{reply_rows} + 2U * std::size_t{reply_lanes};
+            if (reply_lanes != 0U && native_reply_->words > native_reply_->device.span().size())
+                throw std::invalid_argument("speculative reply exceeds capacity");
+        }
         std::ranges::copy(rows, staging_.host().begin());
         device::native::copy(table_.data(), staging_.host().data(), rows.size_bytes(),
                              device::native::host_to_device, stream_);
@@ -605,7 +692,12 @@ private:
     }
 
     struct NativeReply {
-        explicit NativeReply(std::size_t capacity) : device(capacity + 1U), host(capacity + 1U), prepared(capacity) {}
+        explicit NativeReply(std::size_t capacity, bool chained)
+            : device(reply_capacity(capacity, chained)), host(device.span().size()), prepared(capacity) {}
+
+        [[nodiscard]] static std::size_t reply_capacity(std::size_t capacity, bool chained) noexcept {
+            return 1U + capacity * (chained ? 3U : 1U);
+        }
 
         device::native::Buffer<unsigned> device;
         SpeculativeRoundHostBuffer<unsigned> host;
@@ -614,9 +706,12 @@ private:
         std::size_t words = 0U;
     };
 
-    Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident) {
+    Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident,
+                          std::optional<SpeculativeForwardBinding> chained_binding) {
+        const auto epoch = chained_binding ? serve::launch_epoch() : 0U;
         const auto found = std::ranges::find_if(buckets_, [&](const auto& entry) {
-            return entry->resident == resident && entry->rows == rows && (!resident || entry->key == key);
+            return entry->resident == resident && entry->rows == rows && entry->chained_binding == chained_binding &&
+                   entry->launch_epoch == epoch && (!resident || entry->key == key);
         });
         if (found != buckets_.end()) {
             if (!resident) return **found;
@@ -628,7 +723,7 @@ private:
         const auto same_mode = [resident](const auto& entry) { return entry->resident == resident; };
         if (resident && std::ranges::count_if(buckets_, same_mode) == resident_capacity)
             buckets_.erase(std::ranges::find_if(buckets_, same_mode));
-        auto bucket = std::unique_ptr<Bucket>(new Bucket{rows, key, resident, {}});
+        auto bucket = std::unique_ptr<Bucket>(new Bucket{rows, key, resident, chained_binding, epoch, {}});
         buckets_.push_back(std::move(bucket));
         return *buckets_.back();
     }
@@ -646,6 +741,8 @@ private:
     HipFullStepReceipt full_step_receipt_;
     bool history_unavailable_ = false;
 #endif
+    using PhaseEvents = std::array<SpeculativeReplyFence, static_cast<unsigned>(Phase::count)>;
+    std::unique_ptr<PhaseEvents> phases_;
     std::unique_ptr<NativeReply> native_reply_;
     std::vector<std::unique_ptr<Bucket>> buckets_;
 };

@@ -1853,7 +1853,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     }
     if (mixed_preview_ && mixed_preview_->pending()) {
         const auto start = stamp();
-        if (resident && whole_round && consume_mixed_preview(lanes, ids, top, stops, keep, usable, accepted)) {
+        if (resident && whole_round && !chained_speculative_round_enabled() &&
+            consume_mixed_preview(lanes, ids, top, stops, keep, usable, accepted)) {
             const auto width = mixed_preview_->physical_rows();
             ++mixed_slot_work_.passes;
             ++mixed_slot_work_.replays;
@@ -1937,7 +1938,11 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     bool speculative_ready = false;
     bool optional_host_setup = false;
     if (admits_draft || host_fed_full_step) {
+        const bool chain_candidate = admits_draft && resident && !resident_sampled && chained_speculative_round_enabled();
         try {
+            if (chain_candidate && !speculative_round_graph_ && bucket <= exec::kCohortTableMaxRows)
+                speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows),
+                                                 live_cohort_tiles_.chained_spec_round);
             if (admits_draft && resident_sampled) {
                 if (bucket <= exec::kCohortTableMaxRows) {
                     if (!sampled_input_reply_) sampled_input_reply_.emplace(exec::kCohortTableMaxRows);
@@ -1945,12 +1950,18 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                     draft_key = reinterpret_cast<std::uintptr_t>(sampled_inputs.picks);
                 }
             } else if (admits_draft) {
+                using Phase = SpeculativeRoundGraph::Phase;
+                if (chain_candidate && speculative_round_graph_)
+                    speculative_round_graph_->mark_phase(Phase::foreground_begin);
                 draft_key = draft->prepare(lanes, ids, resident);
+                if (chain_candidate && speculative_round_graph_)
+                    speculative_round_graph_->mark_phase(Phase::foreground_end);
             }
             if ((draft_key != 0U || host_fed_full_step) && bucket <= exec::kCohortTableMaxRows) {
                 optional_host_setup = draft_key == 0U;
                 if (!speculative_round_graph_)
-                    speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows));
+                    speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows),
+                                                     live_cohort_tiles_.chained_spec_round);
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
                 if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes);
                 speculative_ready = true;
@@ -2057,7 +2068,14 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         speculative_round_draft_->finish_sampled_inputs(lanes, usable);
     } else if (resident) {
         if (speculative.launched) {
-            mixed_greedy_prefix_->read_resident(lanes, top, accepted, keep, usable);
+            if (speculative.chained) {
+                speculative_round_graph_->read_chained_prefixes(lanes, top, accepted, keep, usable);
+                mixed_slot_work_.round_device = speculative_round_graph_->phase_times();
+                mixed_slot_work_.round_readbacks = 1U;
+                mixed_slot_work_.round_draft_lanes = static_cast<unsigned>(draft->resident_inputs().next_lanes);
+            } else {
+                mixed_greedy_prefix_->read_resident(lanes, top, accepted, keep, usable);
+            }
             if (repair_tapes) speculative_round_keeps_.assign(keep.begin(), keep.end());
             if (mixed_preview_ && mixed_preview_->pending()) mixed_preview_->expect(top, keep);
         } else {
@@ -2122,7 +2140,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     }
     ++mixed_passes_;
     if (graphed) mixed_slot_work_.h2d_bytes += std::size_t{width} * sizeof(exec::CohortTableRow);
-    mixed_slot_work_.d2h_bytes += std::size_t{rows} * sizeof(std::uint32_t);
+    mixed_slot_work_.d2h_bytes += (std::size_t{rows} + (speculative.chained ? 1U + 2U * lanes.size() : 0U)) *
+                                  sizeof(std::uint32_t);
     if (graphs && graphs->instantiations() != captures_before) ++mixed_slot_work_.captures;
     else if (graphed) ++mixed_slot_work_.replays;
     if (graphed && mixed_graphed_++ == 0U)

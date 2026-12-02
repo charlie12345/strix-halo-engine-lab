@@ -19,15 +19,19 @@ struct LiveCohortTiles {
     static constexpr auto control = "STRIX_SERVE_HIP_LIVE_ROWS";
 
     bool enabled = false;
+    bool chained_spec_round = false;
 
     [[nodiscard]] static constexpr LiveCohortTiles resolve(profile::Name tier, bool hip, bool wide,
-                                                           unsigned capacity, bool requested) noexcept {
-        return {requested && hip && wide && capacity > 1U && capacity <= max_rows &&
-                (tier == profile::Name::fast || tier == profile::Name::turbo)};
+                                                           unsigned capacity, bool requested,
+                                                           bool chained_spec = false) noexcept {
+        const bool admitted = requested && hip && wide && capacity > 1U && capacity <= max_rows &&
+                              (tier == profile::Name::fast || tier == profile::Name::turbo);
+        return {admitted, admitted && chained_spec};
     }
 
     [[nodiscard]] static LiveCohortTiles from_env(profile::Name tier, bool hip, bool wide, unsigned capacity) {
-        return resolve(tier, hip, wide, capacity, envcfg::flag(control, false, EnvFlagMatch::exact));
+        return resolve(tier, hip, wide, capacity, envcfg::flag(control, false, EnvFlagMatch::exact),
+                       envcfg::flag("STRIX_SERVE_CHAINED_SPEC_ROUND", false, EnvFlagMatch::exact));
     }
 
     [[nodiscard]] static constexpr unsigned ceiling(unsigned rows) noexcept {
@@ -42,11 +46,12 @@ struct LiveCohortTiles {
         return std::min(tile, incumbent);
     }
 
-    // At most a tile covering an anchor and one extra row per live lane on
-    // average. The round planner can distribute the extra rows unevenly.
-    [[nodiscard]] constexpr unsigned verify_rows(unsigned live, unsigned offered) const noexcept {
+    // A chained round buys within a single physical pass. Leave space for
+    // four drafts per lane on average before rounding to a tile.
+    [[nodiscard]] constexpr unsigned verify_rows(unsigned live, unsigned offered,
+                                                bool can_chain = false) const noexcept {
         if (!enabled || live <= 1U || live > max_rows) return offered;
-        return std::min(offered, ceiling(live * 2U));
+        return std::min(offered, ceiling(live * (chained_spec_round && can_chain ? 5U : 2U)));
     }
 
     [[nodiscard]] constexpr bool eager_lane_rows(unsigned rows) const noexcept {

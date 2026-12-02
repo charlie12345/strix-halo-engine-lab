@@ -6,6 +6,7 @@
 #include "strix/spec/speculative_frontier.hpp"
 
 #include <exception>
+#include <optional>
 #include <stdexcept>
 
 namespace strix::serve {
@@ -42,13 +43,13 @@ public:
 #endif
     }
 
-    void reserve() {
+    void reserve(bool timing = false) {
         if (event_) return;
 #if defined(__HIPCC__)
-        device::native::check(hipEventCreateWithFlags(&event_, hipEventDisableTiming | hipEventReleaseToSystem),
+        device::native::check(hipEventCreateWithFlags(&event_, timing ? 0U : hipEventDisableTiming | hipEventReleaseToSystem),
                               "allocate speculative reply event");
 #else
-        device::native::check(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming | cudaEventBlockingSync),
+        device::native::check(cudaEventCreateWithFlags(&event_, timing ? 0U : cudaEventDisableTiming | cudaEventBlockingSync),
                               "allocate speculative reply event");
 #endif
     }
@@ -92,6 +93,16 @@ public:
 #else
         device::native::check(cudaEventSynchronize(event_), "receive speculative reply");
 #endif
+    }
+
+    [[nodiscard]] std::optional<double> elapsed_ms_since(const SpeculativeReplyFence& begin) const noexcept {
+        float ms = 0.0F;
+#if defined(__HIPCC__)
+        if (hipEventElapsedTime(&ms, begin.event_, event_) != hipSuccess) return std::nullopt;
+#else
+        if (cudaEventElapsedTime(&ms, begin.event_, event_) != cudaSuccess) return std::nullopt;
+#endif
+        return static_cast<double>(ms);
     }
 
 private:

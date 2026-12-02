@@ -1360,8 +1360,9 @@ public:
     }
 
     void bind_live_cohort_tiles(LiveCohortTiles tiles) noexcept { live_cohort_tiles_ = tiles; }
-    [[nodiscard]] unsigned limit_verify_rows(unsigned live, unsigned offered) const noexcept {
-        return live_cohort_tiles_.verify_rows(live, offered);
+    [[nodiscard]] unsigned limit_verify_rows(unsigned live, unsigned offered) const {
+        const bool chained = live > 1U && chained_speculative_round_enabled();
+        return live_cohort_tiles_.verify_rows(live, chained ? std::min(offered, max_mixed_rows()) : offered, chained);
     }
 
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
@@ -2658,6 +2659,11 @@ private:
         return prefers_device_greedy_prefix() && admits_speculative_target_graph();
     }
 
+    [[nodiscard]] bool chained_speculative_round_enabled() const {
+        return live_cohort_tiles_.chained_spec_round && !resident_round_launch_failed_ &&
+               !speculative_round_allocation_failed_ && admits_speculative_round();
+    }
+
     [[nodiscard]] bool stages_speculative_bucket() const {
         // Preserve the incumbent split route. The HIP full-step program can
         // also use the paged lane directory, which supplies the per-slot KV
@@ -2744,6 +2750,53 @@ private:
         const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;
         const serve::SpeculativeForwardBinding binding{
             resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows};
+        // The chained reply stages and repairs its own histories.
+        const bool stage_histories = stages_speculative_bucket();
+        const auto stage_chain_history = [&] {
+            std::size_t history_work = 0U;
+            if (repair_tapes && stage_histories) {
+                speculative_round_graph_->stage_history(speculative_round_history_views_);
+                for (const auto& history : speculative_round_history_views_)
+                    history_work = std::max(history_work, history.elements());
+            }
+            return history_work;
+        };
+        const auto repair_history = [&](std::size_t history_work) {
+            if (!repair_tapes) return;
+            if (stage_histories) {
+                speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);
+            } else {
+                for (unsigned i = 0U; i < lanes.size(); ++i)
+                    speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
+            }
+        };
+        if (tail && resident && !sampled && native_reply && repair_tapes && chained_speculative_round_enabled() &&
+            tail->resident_inputs().next_lanes != 0U) {
+            using Phase = SpeculativeRoundGraph::Phase;
+            const auto history_work = stage_chain_history();
+            return speculative_round_graph_->submit(submission.rows, key, true, rows,
+                [&](auto* table, bool capturing) {
+                    const auto mark = [&](Phase phase) { speculative_round_graph_->mark_phase(phase, capturing); };
+                    mark(Phase::verify_begin);
+                    enqueue_inputs(table);
+                    enqueue_target(table);
+                    output(table, true, false);
+                    mark(Phase::accept_begin);
+                    mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get(), table);
+                    repair_history(history_work);
+                    speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing,
+                        greedy_.device_picks(), rows, &*mixed_greedy_prefix_, static_cast<unsigned>(lanes.size()));
+                    mark(Phase::successor_begin);
+                    tail->enqueue(*mixed_greedy_prefix_, greedy_, true);
+                    // The lookahead has latched the prefix metadata. Let the
+                    // copy stream return this reply while the successor drafts.
+                    const bool timed = speculative_round_graph_->times_phases();
+                    if (!timed) speculative_round_graph_->signal_reply(capturing);
+                    enqueue_draft(capturing);
+                    mark(Phase::successor_end);
+                    if (timed) speculative_round_graph_->signal_reply(capturing);
+                }, SpeculativeRoundGraph::ChainedReply{static_cast<unsigned>(lanes.size()), binding});
+        }
         // The provisional target owns its own device table. The epilogue
         // reads the current lane geometry after that target has been queued.
         bool submit_preview = false;

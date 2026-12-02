@@ -31,11 +31,14 @@ struct RoundReceipt {
     std::string_view route;
     std::span<const RoundLaneReceipt> lanes;
     std::uint32_t passes = 0, physical_rows = 0, pass_rows = 0;
+    // Host interval measurements on ordinary routes. A timed chained route
+    // uses producer intervals plus foreground planning and publication.
     std::optional<double> draft_ms, verify_ms, accept_repair_ms, host_ms;
     double total_ms = 0.0;
     bool prompt = false;
     bool captured = false;
     std::uint32_t readbacks = 0;  // 0: the route did not report a count
+    std::uint32_t draft_lanes = 0, replays = 0;
     std::optional<RoundDeviceTimes> device;
 };
 
@@ -51,8 +54,11 @@ struct RoundReceipt {
     out << "strix-spec-round/v1 {\"step\":" << round.step << ",\"route\":\"" << round.route
         << "\",\"prompt\":" << (round.prompt ? "true" : "false") << ",\"passes\":" << round.passes
         << ",\"physical_rows\":" << round.physical_rows << ",\"pass_rows\":" << round.pass_rows
-        << ",\"captured\":" << (round.captured ? "true" : "false")
-        << ",\"readbacks\":" << round.readbacks << ",\"total_ms\":" << round.total_ms;
+        << ",\"captured\":" << (round.captured ? "true" : "false") << ",\"replays\":" << round.replays
+        << ",\"draft_lanes\":" << round.draft_lanes << ",\"readbacks\":";
+    if (round.readbacks != 0U) out << round.readbacks;
+    else out << "null";
+    out << ",\"total_ms\":" << round.total_ms;
     const auto phase = [&](std::string_view name, std::optional<double> ms) {
         out << ",\"" << name << "\":";
         if (ms) out << *ms;

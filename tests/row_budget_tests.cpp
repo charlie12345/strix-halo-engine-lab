@@ -588,6 +588,12 @@ void hip_live_cohort_tiles() {
     static_assert(tiles.verify_rows(1U, 64U) == 64U && tiles.verify_rows(8U, 64U) == 16U);
     static_assert(tiles.verify_rows(9U, 64U) == 32U && tiles.verify_rows(32U, 64U) == 64U);
     static_assert(tiles.verify_rows(8U, 12U) == 12U && tiles.verify_rows(64U, 512U) == 64U);
+    constexpr auto chained = LiveCohortTiles::resolve(Name::fast, true, true, 64U, true, true);
+    static_assert(chained.chained_spec_round && chained.verify_rows(8U, 64U, true) == 64U);
+    static_assert(chained.verify_rows(8U, 40U, true) == 40U && chained.verify_rows(8U, 64U, false) == 16U);
+    static_assert(chained.verify_rows(32U, 64U, true) == 64U && chained.verify_rows(64U, 64U, true) == 64U);
+    static_assert(!LiveCohortTiles::resolve(Name::standard, true, true, 64U, true, true).chained_spec_round);
+    static_assert(!LiveCohortTiles::resolve(Name::fast, true, false, 64U, true, true).chained_spec_round);
     static_assert(!LiveCohortTiles{}.eager_lane_rows(64U) && tiles.eager_lane_rows(64U));
 
     constexpr auto wmma = strix::attn::HipDecodeWmma::resolve(Name::fast, "gfx1151", true);

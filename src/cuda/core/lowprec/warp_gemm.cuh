@@ -184,6 +184,34 @@ template <lp::Format A, lp::Format B, bool TightRow8 = false>
 struct Fp8Tile {
     using Acc = float;
 
+    template <unsigned TilesM>
+    __device__ static void dot_range(WarpTile tile, lp::GemmQArgs args, std::size_t first, std::size_t end,
+                                      float (&dot)[TilesM][4]) {
+        const unsigned live = args.m - tile.m > 16U ? TilesM : 1U;
+        for (auto base = first; base < end; base += 32U) {
+            std::uint32_t b[2];
+            tile.weights<4U>(b,
+                [&](std::size_t row, unsigned j) { return read_native<B, TightRow8>(args.b, row, args.n, base + j, end); });
+            constexpr bool a_e5m2 = A == lp::Format::fp8_e5m2, b_e5m2 = B == lp::Format::fp8_e5m2;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+            constexpr bool sm120_kind = !a_e5m2 && !b_e5m2;
+#else
+            constexpr bool sm120_kind = false;
+#endif
+#pragma unroll
+            for (unsigned m = 0U; m < TilesM; ++m) {
+                if (m >= live) break;
+                auto next = tile;
+                next.m += m * 16U;
+                std::uint32_t a[4];
+                next.activation<4U>(a, [&](std::size_t row, unsigned j) {
+                    return read_native<A, TightRow8>(args.a, row, args.m, base + j, end);
+                });
+                mma_fp8<a_e5m2, b_e5m2, sm120_kind>(dot[m], a, b[0], b[1]);
+            }
+        }
+    }
+
     __device__ static void run(WarpTile tile, lp::GemmQArgs args, lp::GemmQContract contract, float (&acc)[4]) {
         for (std::size_t k = 0; k < args.k;) {
             auto end = args.k;
@@ -192,27 +220,15 @@ struct Fp8Tile {
                 const auto b_span = scale_span(contract.b.scales, k, args.k - k);
                 end = k + (a_span < b_span ? a_span : b_span);
             }
-            float dot[4] = {};
-            for (std::size_t base = k; base < end; base += 32U) {
-                std::uint32_t a[4], b[2];
-                tile.fragments<4U>(a, b,
-                    [&](std::size_t row, unsigned j) { return read_native<A, TightRow8>(args.a, row, args.m, base + j, end); },
-                    [&](std::size_t row, unsigned j) { return read_native<B, TightRow8>(args.b, row, args.n, base + j, end); });
-                constexpr bool a_e5m2 = A == lp::Format::fp8_e5m2, b_e5m2 = B == lp::Format::fp8_e5m2;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-                constexpr bool sm120_kind = !a_e5m2 && !b_e5m2;
-#else
-                constexpr bool sm120_kind = false;
-#endif
-                mma_fp8<a_e5m2, b_e5m2, sm120_kind>(dot, a, b[0], b[1]);
-            }
+            float dot[1][4] = {};
+            dot_range(tile, args, k, end, dot);
 #pragma unroll
             for (unsigned slot = 0U; slot < 4U; ++slot) {
                 const auto row = tile.m + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
                 if (row < args.m && col < args.n) {
                     const auto scale = __fmul_rn(tile_scale<TightRow8>(contract.a, args.a, row, k),
                                                 tile_scale<TightRow8>(contract.b, args.b, col, k));
-                    acc[slot] = __fmaf_rn(dot[slot], scale, acc[slot]);
+                    acc[slot] = __fmaf_rn(dot[0][slot], scale, acc[slot]);
                 }
             }
             k = end;

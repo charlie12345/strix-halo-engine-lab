@@ -14,7 +14,7 @@ template <Layout L, class Store, bool kA16, class Weights, class Pair = Unpaired
 __device__ __forceinline__ void core(const Args& p, typename Sched::Storage& lds, const Store& store,
                                      const Weights& weights, const Pair& pair = {}, const Rows& source = {},
                                      PackedTileOrigin origin = {}) {
-    static_assert(kA16 && L == Layout::NK && (!kBoundOrigin || !Pair::kPaired));
+    static_assert(L == Layout::NK && (!kBoundOrigin || !Pair::kPaired));
     static_assert(!Pair::kPaired || Sched::kColumns == kBN);
 #elif defined(STRIX_F16_TILE_PLAIN_BF16)
 // Test hook: apply(sum, row, output column of the projection) sees each completed sum before the projection epilogue;
@@ -106,11 +106,15 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
     // (tid % 2) * 16). Rows past `rows` read row 0 (never stored). A row of the operand: the stager's row, or where the
     // binding's row map puts it (MappedRows).
     const unsigned ar = tid / kU, ak = (tid % kU) * 16U;
-    const std::uint16_t* ap16[kAC];
+    using PackedActivation = std::conditional_t<kA16, std::uint16_t, float>;
+    const PackedActivation* activation;
+    if constexpr (kA16) activation = p.a16;
+    else activation = p.a;
+    const PackedActivation* ap[kAC];
 #pragma unroll
     for (unsigned j = 0; j < kAC; ++j) {
         const unsigned row = r0 + ar + kRowStep * j;
-        ap16[j] = p.a16 + b * p.a_batch + static_cast<std::size_t>(source(row < p.rows ? row : 0U)) * p.a_row + ak;
+        ap[j] = activation + b * p.a_batch + static_cast<std::size_t>(source(row < p.rows ? row : 0U)) * p.a_row + ak;
     }
 #else
     // A stager: row tid / 2, k half (tid % 2) * 16 of the stage. Rows past `rows` read row 0 (never stored).
@@ -150,11 +154,18 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
 #endif
 #if defined(STRIX_F16_TILE_PACKED_OPERANDS)
     U4 ra16[kAC][2];
+    Float4 ra32[kAC][4];
     const auto load = [&](unsigned k0) __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned j = 0; j < kAC; ++j) {
-            ra16[j][0] = *reinterpret_cast<const U4*>(ap16[j] + k0);
-            ra16[j][1] = *reinterpret_cast<const U4*>(ap16[j] + k0 + 8U);
+            if constexpr (kA16) {
+                ra16[j][0] = *reinterpret_cast<const U4*>(ap[j] + k0);
+                ra16[j][1] = *reinterpret_cast<const U4*>(ap[j] + k0 + 8U);
+            } else {
+#pragma unroll
+                for (unsigned i = 0U; i < 4U; ++i)
+                    ra32[j][i] = *reinterpret_cast<const Float4*>(ap[j] + k0 + 4U * i);
+            }
         }
 #pragma unroll
         for (unsigned j = 0; j < kWC; ++j) packed_rb[j] = weights.template load_tile16<true>(wcol[j], k0 + ak);
@@ -163,8 +174,19 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
     const auto publish = [&]() __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned j = 0; j < kAC; ++j) {
-            *reinterpret_cast<U4*>(&lds.a[ar + kRowStep * j][ak / 2U]) = ra16[j][0];
-            *reinterpret_cast<U4*>(&lds.a[ar + kRowStep * j][ak / 2U + 4U]) = ra16[j][1];
+            auto* dst = &lds.a[ar + kRowStep * j][ak / 2U];
+            if constexpr (kA16) {
+                *reinterpret_cast<U4*>(dst) = ra16[j][0];
+                *reinterpret_cast<U4*>(dst + 4U) = ra16[j][1];
+            } else {
+                using strix::attn::cache_rows::encode;
+#pragma unroll
+                for (unsigned i = 0U; i < 4U; ++i) {
+                    const Float4 f = ra32[j][i];
+                    dst[2U * i] = std::uint32_t{encode(f[0])} | (std::uint32_t{encode(f[1])} << 16U);
+                    dst[2U * i + 1U] = std::uint32_t{encode(f[2])} | (std::uint32_t{encode(f[3])} << 16U);
+                }
+            }
         }
 #pragma unroll
         for (unsigned j = 0; j < kWC; ++j) {

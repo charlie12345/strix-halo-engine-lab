@@ -178,6 +178,13 @@ int main(int argc, char** argv) try {
         strix::test::packed_head_fixture(lp::TensorWeight::w6_group32, stream.handle, mode == "--packed-head-bench");
         return 0;
     }
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                           lp::TensorSchedule::w6_attention_output, 1152U, true);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                           lp::TensorSchedule::w6_attention_output, 1184U, true);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, stream.handle, false,
+                                           lp::TensorSchedule::attention, 1152U, true);
+    std::cout << "TENSOR_PROJECTION ATTENTION CANDIDATE HIP PASS\n";
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
                                            lp::TensorSchedule::w6_attention_output);

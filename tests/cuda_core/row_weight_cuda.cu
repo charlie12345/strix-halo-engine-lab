@@ -185,6 +185,13 @@ int main(int argc, char** argv) try {
             strix::test::packed_head_fixture(lp::TensorWeight::int8_row, fixture.stream, mode == "--packed-head-bench");
             return 0;
         }
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,
+                                               lp::TensorSchedule::attention, 1152U, true, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
+                                               lp::TensorSchedule::w6_attention_output, 1152U, true, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
+                                               lp::TensorSchedule::w6_attention_output, 1184U, true);
+        std::cout << "TENSOR_PROJECTION ATTENTION CANDIDATE CUDA PASS\n";
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);

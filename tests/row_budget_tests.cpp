@@ -539,6 +539,35 @@ void hip_decode_pass_widths() {
     }
 }
 
+void resident_window_program_budget_tests() {
+    constexpr ResidentKvBudget budget{0U, 0U, 8U};
+    constexpr ResidentSlotFootprint linear{100U, 100U};
+    constexpr ResidentSlotFootprint lazy{100U, 0U};
+    const auto baseline = budget.plan(690U, 2000U, linear, 0U);
+    check(baseline.slots == 7U && !baseline.keep_window_programs, "window budget: no optional allocation");
+    const auto fits = budget.plan(690U, 2000U, linear, 0U, 5U);
+    check(fits.slots == 7U && fits.keep_window_programs, "window budget: retain graphs at the seven-slot boundary");
+    const auto loses_lane = budget.plan(690U, 2000U, linear, 0U, 6U);
+    check(loses_lane.slots == 7U && !loses_lane.keep_window_programs, "window budget: drop graphs before the seventh slot");
+    const auto with_prefix = budget.plan(690U, 2000U, linear, 0U, 5U, 1U);
+    check(with_prefix.slots == 7U && !with_prefix.keep_window_programs, "window budget: protect the reserved prefix");
+    const auto lazy_loses_lane = budget.plan(803U, 2000U, lazy, 0U, 5U);
+    check(lazy_loses_lane.slots == 7U && !lazy_loses_lane.keep_window_programs,
+          "window budget: reserve the whole lazy first slot");
+    const auto plane = budget.plan(684U, 2000U, linear, 6U, 5U);
+    check(plane.slots == 7U && !plane.keep_plane && plane.keep_window_programs,
+          "window budget: count bytes returned by the existing plane decision");
+    const auto keep_plane = budget.plan(690U, 2000U, linear, 6U, 6U);
+    check(keep_plane.slots == 7U && keep_plane.keep_plane && !keep_plane.keep_window_programs,
+          "window budget: keep the elected screen plane");
+    const auto capped = ResidentKvBudget{1690U, 0U, 8U}.plan(1000U, 2000U, linear, 0U, 6U);
+    check(capped.slots == 7U && !capped.keep_window_programs, "window budget: honor the declared device limit");
+    const auto kv_capped = ResidentKvBudget{0U, 600U, 8U}.plan(690U, 2000U, linear, 0U, 20U);
+    check(kv_capped.slots == 6U && kv_capped.keep_window_programs, "window budget: graph bytes are outside the KV cap");
+    check(!budget.plan(690U, 2000U, linear, 0U, UINT64_MAX, 1U).keep_window_programs,
+          "window budget: reject oversize charges without wraparound");
+}
+
 namespace window_geometry {
     using strix::kv::Form;
     using strix::serve::ResidentWindowGeometry;
@@ -566,6 +595,7 @@ int main() {
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
     plane_slot_tests(); secondary_target_capacity_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
     hip_decode_pass_widths();
+    resident_window_program_budget_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

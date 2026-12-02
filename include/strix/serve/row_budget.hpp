@@ -142,15 +142,23 @@ struct PlaneKvSlots {
     std::uint64_t device_limit, std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows,
     std::uint64_t plane_bytes);
 
+struct ResidentKvPlan {
+    std::uint32_t slots = 0;
+    bool keep_plane = false;
+    bool keep_window_programs = false;
+};
+
 struct ResidentKvBudget {
     std::uint64_t device_limit;
     std::uint64_t kv_limit;
     std::uint32_t slots;
 
-    [[nodiscard]] PlaneKvSlots plan(std::uint64_t free, std::uint64_t total, ResidentSlotFootprint footprint,
-                                    std::uint64_t plane) const {
-        return resident_kv_slots_with_plane(free, total, device_limit, kv_limit, footprint, slots, plane);
-    }
+    // The free-memory snapshot includes the plane and the resident portion of
+    // slot zero. Window bytes and the reserved prefix are additional charges.
+    // The optional programs yield to slots, the admitted plane and the prefix.
+    [[nodiscard]] ResidentKvPlan plan(std::uint64_t free, std::uint64_t total, ResidentSlotFootprint footprint,
+        std::uint64_t plane, std::optional<std::uint64_t> window_program_bytes = std::nullopt,
+        std::uint64_t prefix_bytes = 0U) const;
 
     // Upper bound used before allocating a larger prompt chunk. Replace only
     // the already charged part of the incumbent slot before recounting.

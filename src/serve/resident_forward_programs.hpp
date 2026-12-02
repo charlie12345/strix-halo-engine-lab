@@ -92,6 +92,10 @@ public:
     void invalidate_width_graphs() noexcept;
 
     void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); }
+    void release_window_graphs() noexcept {
+        invalidate_window_graphs();
+        window_graphs_.release_input();
+    }
     [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
     [[nodiscard]] bool step_replayed() const noexcept { return step_replayed_; }
 

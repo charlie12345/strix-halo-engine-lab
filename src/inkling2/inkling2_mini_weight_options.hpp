@@ -15,6 +15,7 @@
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/quality/scl.hpp"
+#include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/probe_policy.hpp"
 #include "strix/weight/lowbit_pack.hpp"
@@ -713,11 +714,6 @@ inline unsigned mini_served_verify_rows(unsigned active, std::size_t admitted_sl
     return active >= kMiniVerifyLanesPick && admitted_slots < 2U ? 1U : active;
 }
 
-// Shared resident window-program A/B control for the Inkling CLI and server.
-inline bool mini_window_programs_requested() {
-    const char* value = strix::envcfg::text("STRIX_INKLING_WINDOW_PROGRAMS");
-    return !(value && std::string_view(value) == "0");
-}
 // What the decoder's backend admitted of the resolved levers: the effective state every entry point reports.
 struct MiniDecoderLevers {
     bool down_image = false;           // the BF16 down image route is active
@@ -755,6 +751,10 @@ inline constexpr std::string_view kMiniBuildBackend = "hip";
 #else
 inline constexpr std::string_view kMiniBuildBackend = "cuda";
 #endif
+
+inline bool mini_window_programs_requested() {
+    return serve::resident_window_programs_requested("STRIX_INKLING_WINDOW_PROGRAMS", kMiniBuildBackend == "hip");
+}
 
 // The one place a resident decoder takes its resolved profile levers; the serial CLI, the gate and the server all call
 // it, so a lever cannot reach one entry point and not the others. Returns what the backend admitted (a lever the target

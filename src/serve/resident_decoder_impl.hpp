@@ -565,13 +565,10 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
 }
 
 template <class Binding>
-unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
+unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation_fallback) {
     if (!window_programs()) return 0U;
     auto& state = slots_.front()->state();
     if (state.committed() != 0U || state.staged()) return 0U;
-#if defined(__HIPCC__)
-    if (!verify_rows_) return 0U;
-#endif
     const auto max_rows = taped_window_program_limit(state);
     if (max_rows < 2U) return 0U;
     const auto before = window_program_captures();
@@ -581,6 +578,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
         profile::record_decline({"serve-verify-window-prewarm", "on", "failed", profile::DeclineOrigin::backend,
             "rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
     };
+    synchronize();
+    const auto free_before = device::native::memory_info().free;
     try {
         for (unsigned rows = 2U; rows <= max_rows; ++rows) {
 #if !defined(__HIPCC__)
@@ -590,7 +589,15 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
             (void)forward_rows(ids.data(), rows, LogitRows::all);
             reset_slot(0U);
         }
-        device::native::synchronize(stream_.get());
+        synchronize();
+    } catch (const DeviceAllocationError& error) {
+        record_failure(error.what());
+        if (!allow_allocation_fallback) throw;
+        synchronize();
+        set_window_programs(false);
+        reset_slot(0U);
+        synchronize();
+        return 0U;
     } catch (const std::exception& error) {
         const char* message = error.what();
         record_failure(*message ? message : "device verification failed");
@@ -599,6 +606,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
         record_failure("unknown exception during device verification");
         throw;
     }
+    const auto free_after = device::native::memory_info().free;
+    if (free_before > free_after) window_program_bytes_ += free_before - free_after;
     return window_program_captures() - before;
 }
 
@@ -1423,9 +1432,9 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     // The verify program binds its head form. A HIP window can export raw
     // scores after replay, so the graph never binds the resizable host buffer.
     std::optional<WindowProgram> window;
-    if (kind == ResidentAppendKind::verify && !verify_top.empty() && window_programs() &&
+    if (kind == ResidentAppendKind::verify && rows > 1U && !verify_top.empty() && window_programs() &&
 #if defined(__HIPCC__)
-        (rows == 1U || (verify_rows_ && rows <= taped_window_program_limit(state)))
+        rows <= taped_window_program_limit(state)
 #else
         host_logits.empty() && !scores_read && multi_pick && !lowbit && rows <= taped_window_program_limit(state)
 #endif

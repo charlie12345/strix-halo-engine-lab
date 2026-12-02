@@ -44,6 +44,9 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
     if (decoder.max_verify_rows() != max_width) throw std::logic_error("verify width was declined");
     const bool folded = round_fold && decoder.set_prepared_round_fold(true);
     const auto admitted = decoder.set_verify_rows(level);
+#if defined(__HIPCC__)
+    decoder.set_window_programs(graph_replays);
+#endif
     // Level 2 is admitted with the BF16 screened head (HIP); its lanes form screens up to `capacity` rows per pick.
     const unsigned capacity = decoder.lanes_pick_capacity();
     std::cout << "INFO verify rows level " << admitted << " (" << level << " selected), round fold "

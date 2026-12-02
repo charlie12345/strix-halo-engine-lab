@@ -13,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace strix::serve {
 
@@ -354,12 +355,14 @@ public:
     explicit ForwardGraphInput(std::size_t capacity = 1U) : capacity_(capacity) {}
     ForwardGraphInput(const ForwardGraphInput&) = delete;
     ForwardGraphInput& operator=(const ForwardGraphInput&) = delete;
-    ~ForwardGraphInput() {
-        if (device_) (void)STRIX_FORWARD_GRAPH_RT(Free)(device_);
+    ~ForwardGraphInput() { reset(); }
+
+    void reset() noexcept {
+        if (device_) (void)STRIX_FORWARD_GRAPH_RT(Free)(std::exchange(device_, nullptr));
 #if defined(__HIPCC__)
-        if (staging_) (void)hipHostFree(staging_);
+        if (staging_) (void)hipHostFree(std::exchange(staging_, nullptr));
 #else
-        if (staging_) (void)cudaFreeHost(staging_);
+        if (staging_) (void)cudaFreeHost(std::exchange(staging_, nullptr));
 #endif
     }
 

@@ -853,15 +853,23 @@ public:
     [[nodiscard]] std::span<float> step_program_hidden() noexcept { return hidden_.span().first(Model::hidden_width); }
 #endif
 
-    // The owner supplies the A/B setting. The loaded decoder supplies the
-    // effective KV placement, graph support and the verify route.
-    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled; }
+    // The owner supplies the startup A/B setting. The loaded decoder supplies
+    // the effective KV placement, graph support and the verify route.
+    void set_window_programs(bool enabled) noexcept {
+        window_programs_ = enabled;
+        if (!enabled) {
+            backend_.programs().release_window_graphs();
+            window_program_bytes_ = 0U;
+        }
+    }
     [[nodiscard]] bool window_programs() const noexcept {
         const auto& programs = backend_.programs();
+        // A multi-slot instance already has a graph path for cohort steps.
+        if (slots_.size() > 1U && programs.cohort_step_graphs() && cohort_policy_.enabled) return false;
         const bool available = window_programs_ && programs.step_graphs() && programs.admits_resident_window() &&
                                kv_windows_supported();
 #if defined(__HIPCC__)
-        return available;
+        return available && verify_rows_ && tape_rows_ > 1U;
 #else
         // The CUDA taped program is qualified on device-resident linear BF16 KV.
         return available && !layout_.paged() && !window_integer_projection_ && tape_rows_ > 1U;
@@ -870,7 +878,8 @@ public:
 
     // Capture each supported taped width on the empty first slot. Returns
     // the number of programs cached for this decoder's loaded weight images.
-    unsigned prewarm_window_programs();
+    unsigned prewarm_window_programs(bool allow_allocation_fallback = false);
+    [[nodiscard]] std::uint64_t window_program_bytes() const noexcept { return window_program_bytes_; }
     [[nodiscard]] unsigned window_program_captures() const noexcept {
         return backend_.programs().window_graphs().instantiations();
     }
@@ -2699,7 +2708,8 @@ private:
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&
             std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;
     }
-    bool window_programs_{Backend::kBackendHip};  // Preserve native HIP verify replay for other callers.
+    bool window_programs_ = false;
+    std::uint64_t window_program_bytes_ = 0U;  // device memory charged by the startup warm-up
 #if !defined(__HIPCC__)
     bool window_integer_projection_{false};
 #endif

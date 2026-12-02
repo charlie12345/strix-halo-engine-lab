@@ -67,6 +67,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     image->include_workspace(shape, m);
     rp::Workspace work(shape);
     std::vector<float> input(std::size_t{m} * k), output(std::size_t{m} * pitch);
+    std::vector<float> raw_output(output.size());
     for (unsigned row = 0U; row < m; ++row) {
         const float base = static_cast<float>(row % 13U) / 2048.0F;
         for (unsigned j = 0U; j < k; ++j)
@@ -88,9 +89,23 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             gpu::synchronize(stream);
             for (unsigned row = 0U; row < m; ++row) {
                 for (unsigned col = 0U; col < pitch; ++col) {
-                    const auto value = output[std::size_t{row} * pitch + col];
+                    const auto cell = std::size_t{row} * pitch + col;
+                    const auto value = output[cell];
                     if (row >= rows || col >= n) {
                         if (value != canary) throw std::runtime_error("tensor projection wrote outside live scores");
+                        continue;
+                    }
+                    if (epilogue != lp::TensorEpilogue::raw) {
+                        // The raw pass checks the analytic dot. FP32 rounding of the scales can move
+                        // the dot across a BF16 midpoint, so round the actual FP32 result here.
+                        namespace scalar = weight::scalar_float;
+                        const float rounded = scalar::bf16_round(raw_output[cell]);
+                        if (epilogue == lp::TensorEpilogue::bf16) {
+                            if (scalar::f2u(value) != scalar::f2u(rounded))
+                                throw std::runtime_error("incorrect tensor projection BF16 rounding");
+                        } else if (!(std::fabs(value - cap * std::tanh(rounded / cap)) < 1e-5F)) {
+                            throw std::runtime_error("incorrect tensor projection softcap");
+                        }
                         continue;
                     }
                     const float base = input[std::size_t{row} * k];
@@ -100,14 +115,12 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                     const float weight = weight_for_row(col);
                     const float weight_sum = weight_for_cell(col, 0U) + weight_for_cell(col, 1U) +
                                              weight_for_cell(col, 2U) + weight_for_cell(col, 3U);
-                    const float raw = activation8 ? base * static_cast<float>(k / 4U) * weight * (3.0F + quarter)
-                                    : varied      ? base * varied_dot * weight
-                                                  : base * static_cast<float>(k / 4U) * weight_sum;
-                    const float rounded = weight::scalar_float::bf16_round(raw);
-                    const float expected = epilogue == lp::TensorEpilogue::bf16_softcap ? cap * std::tanh(rounded / cap) :
-                        epilogue == lp::TensorEpilogue::bf16 ? rounded : raw;
+                    const float expected = activation8 ? base * static_cast<float>(k / 4U) * weight * (3.0F + quarter)
+                                         : varied      ? base * varied_dot * weight
+                                                       : base * static_cast<float>(k / 4U) * weight_sum;
                     if (!(std::fabs(value - expected) < 1e-5F))
-                        throw std::runtime_error("incorrect tensor projection or epilogue");
+                        throw std::runtime_error("incorrect tensor projection FP32 dot");
+                    raw_output[cell] = value;
                 }
             }
         }

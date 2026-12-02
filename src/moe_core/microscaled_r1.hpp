@@ -850,7 +850,11 @@ __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRo
     if (ahead) load_tail_chunk<Operand>(row_of, sub, tail_k, tail);
     if (k + span < full) load_chunk<Operand>(rows, k + span, next, row_of.stream_weights);
     while (k < full) {
-        decode_chunk<!TailAhead>(weights, chunk, input, k, out);
+        if constexpr (!TailAhead && std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>>) {
+            decode_chunk<true>(weights, chunk, input, k, out);
+        } else {
+            decode_chunk(weights, chunk, input, k, out);
+        }
         k += span;
         if (k < full) {
             chunk = next;

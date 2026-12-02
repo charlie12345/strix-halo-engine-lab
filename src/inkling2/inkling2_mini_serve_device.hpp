@@ -383,7 +383,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                                                     request, kServeHip);
                     resident.set_request_compact_weights(compact);
                     return compact ? "sp4t-attn" : "incumbent";
-                }, request_weights && automatic_weights);
+                }, request_weights && (automatic_weights || lanes > 1U));
             lanes_bound = binding != nullptr;
             if (binding) lanes_name = binding->drafters_name();
             if (binding) candidate->bind_lanes(std::move(binding));

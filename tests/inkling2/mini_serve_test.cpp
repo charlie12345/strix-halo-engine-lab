@@ -762,8 +762,12 @@ void profile_parity() {
         require(mini::mini_serve_speculation_limit(options, true, options.slots) == options.slots,
                 "C64 uses the shared wide DFlash threshold with no mixed-round override");
         set_env(c64_switch, "0");
+        // A named block drafter still admits native rounds through STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS (fx_dfserve),
+        // so the C64 OFF arm is isolated with that switch OFF too.
+        set_env(block_switch, "0");
         require(mini::mini_serve_speculation_limit(options, true, options.slots) == 1U,
                 "C64 wide OFF restores single-lane DFlash admission");
+        set_env(block_switch, nullptr);
         set_env(c64_switch, nullptr);
         options.slots = 128U;
         set_env(mixed_switch, "1");

@@ -144,7 +144,9 @@ void test_tensor_projection_profiles() {
         strix::profile::Inputs inputs;
         inputs.profile = tier;
         inputs.env = [value](const char* name) {
-            return std::string_view(name).starts_with("STRIX_INK_TENSOR_") ? value : nullptr;
+            // W8A8 (activation rows) is its own explicit lever; this test pins the weight-only TOML formats.
+            const std::string_view flag(name);
+            return flag.starts_with("STRIX_INK_TENSOR_") && flag != "STRIX_INK_TENSOR_W8A8" ? value : nullptr;
         };
         return strix::inkling2::mini_tensor_weights(inputs, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
     };

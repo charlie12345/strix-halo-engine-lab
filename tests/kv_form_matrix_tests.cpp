@@ -478,13 +478,15 @@ void paged_resident_slots() {
               plan.device_kv_bytes() == plan.page_entries() * sizeof(std::uintptr_t) +
                   (2U * 768U + 256U) * row_bytes * 2U, "page geometry charges every visit and plane");
 
-        unsigned uploads = 0U;
+        unsigned uploads = 0U;  // publications (one per dirty range of a geometry)
+        std::size_t uploaded = 0U;  // directory entries
         bool fail_upload = false;
         std::vector<std::uintptr_t> failed_snapshot;
         Slot slot(plan, [&](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
             ++uploads;
-            check(host.size() == plan.page_entries() && host.size() == device.size(),
-                  "one publication covers all geometries");
+            uploaded += host.size();
+            check(!host.empty() && host.size() <= plan.page_entries() && host.size() == device.size(),
+                  "a publication covers one dirty range of one geometry");
             std::ranges::copy(host, device.begin());
             if (fail_upload) {
                 failed_snapshot.assign(host.begin(), host.end());
@@ -518,7 +520,8 @@ void paged_resident_slots() {
         };
         append(0U, 1U, false);
         append(1U, 127U, false);
-        check(uploads == 1U, "first append publishes once and a same-page append does not publish");
+        check(uploads == 2U && uploaded == 2U,
+              "first append publishes one block per geometry and a same-page append does not publish");
         fail_upload = true;
         bool failed = false;
         try {
@@ -526,10 +529,10 @@ void paged_resident_slots() {
         } catch (const std::runtime_error&) {
             failed = true;
         }
-        check(failed && uploads == 2U && state.committed() == 128U, "failed publication keeps the frontier");
+        check(failed && uploads == 3U && state.committed() == 128U, "failed publication keeps the frontier");
         fail_upload = false;
         append(128U, 128U, false);
-        check(uploads == 3U, "one complete publication retries the boundary");
+        check(uploads == 5U && uploaded == 5U, "the failed range is republished and the boundary completes");
 
         const auto dense = state.visit(0U).kv;
         const auto ring = state.visit(1U).kv;
@@ -538,7 +541,7 @@ void paged_resident_slots() {
                   dense.pages.key_offset != second.pages.key_offset, "visits share only compatible block tables");
         const auto previous = *ring.pages.row(127U, true, row_bytes);
         append(256U, 128U, true);
-        check(state.committed() == 256U && uploads == 4U && *ring.pages.row(127U, true, row_bytes) != previous,
+        check(state.committed() == 256U && uploads == 6U && uploaded == 6U && *ring.pages.row(127U, true, row_bytes) != previous,
               "staged append grows dense pages but wraps the existing ring");
         state.commit_staged(backend, 0U, [](unsigned) {});
         check(state.committed() == 256U && *ring.pages.row(127U, true, row_bytes) == previous,
@@ -550,7 +553,7 @@ void paged_resident_slots() {
         reset();
         check(slot.state().committed() == 0U, "slot reset discards the frontier");
         append(0U, 1U, false);
-        check(uploads == 5U && slot.state().committed() == 1U, "new generation publishes its own blocks");
+        check(uploads == 8U && slot.state().committed() == 1U, "new generation publishes its own blocks");
         for (const auto& group : plan.page_groups()) {
             const auto directory = slot.planes().page_table + group.directory_offset;
             check(directory[0] != 0U && std::ranges::all_of(

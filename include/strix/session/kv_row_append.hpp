@@ -1170,9 +1170,12 @@ public:
 
     void reset() {
         for (auto& group : groups_) {
+            // The previous generation's entries stay dirty: the first publication of the new slot clears them on
+            // the device too, so a replayed graph never sees a released page address.
+            const std::size_t used = group.pages.size();
             group.pages.clear();
-            group.dirty = no_dirty;
-            group.dirty_end = 0U;
+            group.dirty = used != 0U ? std::size_t{0} : no_dirty;
+            group.dirty_end = used;
             group.shared = false;
         }
         std::ranges::fill(host_, 0U);

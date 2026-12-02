@@ -8,7 +8,9 @@ if(BUILD_TESTING AND TARGET strix_model_decl)
     add_test(NAME inkling2_program_host COMMAND strix-inkling2-program-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/data/graph/templates"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/model_decl/inkling2-mini.toml")
-    set_tests_properties(inkling2_program_host PROPERTIES LABELS "cpu;plan;inkling2" TIMEOUT 30)
+    # The trace pins the incumbent per-step KV append; the fused short-convolution KV write has its own CUDA tests.
+    set_tests_properties(inkling2_program_host PROPERTIES LABELS "cpu;plan;inkling2" TIMEOUT 30
+        ENVIRONMENT "STRIX_SERVE_SHORT_CONV_KV_WRITE=0")
 endif()
 
 if(TARGET strix_exec_cuda AND TARGET strix_cuda_core_kernels)

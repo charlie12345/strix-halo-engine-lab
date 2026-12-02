@@ -392,7 +392,7 @@ constexpr LauncherRef prepared_flash_split{"strix::cuda_core::attention_decode_p
 constexpr LauncherRef prepared_flash_split_host{"strix::cuda_core::attention_decode_prepared_split_lanes_bf16",
     "src/cuda/core/attn_flash_decode_split.cu", "host.r1.split", 1};
 constexpr LauncherRef kv_convolution{"strix::cuda_core::enqueue_prepared_kv_convolution",
-    "src/cuda/core/attn_production.cu", "r1", 1};
+    "src/cuda/core/prepared_kv_write.cuh", "r1", 1};
 constexpr LauncherRef finite{"strix::attn_core::enqueue_validate_prepared_finite",
     "src/attn_core/prepared_gqa_attention.hpp", "r1", 1};
 constexpr LauncherRef convolution{"strix::core::causal_conv::launch_with_store", "src/core/short_convolution.hpp", "r1", 1};

@@ -163,8 +163,9 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool wants_windows = opt.speculation && !spec_blocked;
             const bool kv_windows = serve::resident_kv_windows_supported(mini_kv_form(opt.kv), opt.kv_paged,
                                                                          opt.kv_host_tail_rows != 0U);
+            const bool served_block = spec::served_block_verify_enabled(!opt.dflash.empty() && drafters.block.enabled());
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
-                exec::resident_draft_verify_requested(mini_resident_sampling_tier(opt.tier));
+                exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));
             const bool step_graphs = MiniForwardBackend::resolve_step_graphs() ||
                 (resident_draft && exec::resident_draft_verify_requested());
 
@@ -212,8 +213,8 @@ inline MiniServeCohort make_mini_device_cohort(
                                            MiniPromptExecution{scope.cost_device, opt.context, chunk}))
                 decoder->set_moe_w4a4(moe_core::grouped_w4a4::Activations::iu4_rot);
 #endif
-            const auto draft_verify_rows = kServeHip && resident_draft && opt.tier != profile::Name::standard
-                ? std::max(opt.verify_rows, 1U) : opt.verify_rows;
+            const auto draft_verify_rows = spec::served_block_verify_rows(opt.verify_rows, kServeHip && resident_draft,
+                served_block, opt.tier != profile::Name::standard);
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
                                             opt.route_prune, opt.dense_a4w4, opt.fp8_attention,
@@ -250,7 +251,7 @@ inline MiniServeCohort make_mini_device_cohort(
             if (windows && draft_taps)
                 binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
                                                                  block_arm.wins_ties, opt.tier,
-                                                                 slot_cap, mixed_dspark, mixed_dflash);
+                                                                 slot_cap, mixed_dspark, mixed_dflash, served_block);
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             auto memory = mini_gpu::memory_info();
             const auto footprint = [&] {

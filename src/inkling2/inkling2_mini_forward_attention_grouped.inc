@@ -115,7 +115,8 @@
             : core::Sp4SplitKWorkspace{};
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
             {{{{stream_}, prepared_round_fold_,
-                dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_), dense_policy_},
+                dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_), dense_policy_,
+                programs_.packs_resident_verify_dense()},
                 operand_image},
                  chunk_a4w4_ ? &a4w4_ : nullptr},
             gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,

@@ -10,6 +10,7 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/inkling2_chat.hpp"
 #include "strix/serve/model_sampling.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -297,6 +298,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), mixed_rounds);
     config.lane_speculation.batch_verify = mixed_rounds;
+    config.lane_speculation.model_only = windows && spec::served_block_verify_enabled(!opt.dflash.empty());
     config.lane_speculation.single_verify_pass = serve::mixed_single_pass_enabled(
         opt.weight_options.tier.backend == "hip" &&
             !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots), native_block_round);

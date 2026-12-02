@@ -481,6 +481,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n", live);
     }
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
+    if (config_.lane_speculation.model_only) config_.context_draft = false;
     // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.burst_admission =
         env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", config_.burst_admission ? 1U : 0U, 0U, 1U) != 0U;
@@ -1778,7 +1779,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     continue;
                 }
             }
-            if (native.keep != 0U || greedy || coupled_window) {
+            if (native.keep != 0U || (!lane_speculation.model_only && (greedy || coupled_window))) {
                 spec::StepRecord record{};
                 std::vector<std::uint32_t> legacy_ids;
                 std::span<const std::uint32_t> out;

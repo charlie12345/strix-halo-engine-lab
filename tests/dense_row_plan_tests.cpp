@@ -793,6 +793,11 @@ static bool check_resident_dense_rows() {
     constexpr auto fast_cuda = ResidentDensePolicy::resolve(Tier::fast, false, true, true);
     constexpr auto exact_hip = ResidentDensePolicy::resolve(Tier::exact, true, true, true);
     constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::turbo, true, true, true);
+    static_assert(exact.packed_route(ResidentAppendKind::verify, true, 8U, true) == ResidentDenseRows::packed_window);
+    static_assert(exact.packed_route(ResidentAppendKind::verify, true, 8U) == ResidentDenseRows::automatic);
+    static_assert(exact.packed_route(ResidentAppendKind::verify, false, 8U, true) == ResidentDenseRows::automatic);
+    static_assert(exact.packed_route(ResidentAppendKind::verify, true, 1U, true) == ResidentDenseRows::automatic);
+    static_assert(exact.packed_route(ResidentAppendKind::decode, true, 8U, true) == ResidentDenseRows::automatic);
     static_assert(exact.packed_route(ResidentAppendKind::decode, true, 32U) == ResidentDenseRows::automatic);
     static_assert(exact.packed_route(ResidentAppendKind::decode, false, 64U) == ResidentDenseRows::automatic);
     static_assert(exact.packed_route(ResidentAppendKind::decode, true, 33U) == ResidentDenseRows::packed);

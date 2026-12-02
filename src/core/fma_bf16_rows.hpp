@@ -89,7 +89,8 @@ template <Bf16RowsSchedule Schedule = Bf16RowsSchedule::legacy>
 inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, unsigned rows,
                                     std::span<const Bf16RowProjection> projections, unsigned max_outputs,
                                     hipStream_t stream, RoundStore* store_used = nullptr,
-                                    Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic) {
+                                    Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic,
+                                    bool packed_window = false) {
     if (store_used) *store_used = RoundStore::incumbent;
     if (!bf16_rows_input_aligned(input)) return hipErrorInvalidValue;
     const auto path = bf16_rows_path(input_width, rows, projections, max_outputs, purpose);
@@ -116,7 +117,8 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                         projections[p].outputs, effective_pitch(projections[p])};
             outputs[p] = projections[p].output;
         }
-        if (wide_verify) {
+        if (wide_verify || (packed_window && rows > 1U && rows <= gemv_rows::max_rows &&
+                            image_routes_order_free(input, input_width, rows, projections, true))) {
             namespace arch = ::strix::hip::arch;
             const auto& device = arch::detail::current_device_caps();
             const auto units = arch::compute_units_from(device.arch, device.compute_units);

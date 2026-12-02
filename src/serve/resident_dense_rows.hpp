@@ -28,6 +28,7 @@ struct ResidentHipDenseRows {
     unsigned max_outputs;
     bool verify;
     bool tight_groups;
+    bool packed_window = false;
 
     [[nodiscard]] bool preserves_decode_rows(unsigned rows) const noexcept {
         return verify && !policy.prefers_candidate(rows);
@@ -53,7 +54,7 @@ struct ResidentHipDenseRows {
         const bool gemm = admits_gemm(input, width, rows, projections);
         const auto purpose = verify && !gemm ? Bf16RowsPurpose::verify : Bf16RowsPurpose::automatic;
         const auto launch = [&](std::span<const core::Bf16RowProjection> group) {
-            return enqueue_bf16_rows(input, width, rows, group, max_outputs, stream, nullptr, purpose);
+            return enqueue_bf16_rows(input, width, rows, group, max_outputs, stream, nullptr, purpose, packed_window);
         };
         if (tight_groups && !gemm)
             return core::for_each_bf16_projection_group<core::dense_linear::kTightGroupMax>(projections, hipSuccess, launch);

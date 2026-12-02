@@ -1,6 +1,7 @@
 #pragma once
 
 #include "serve/paged_attention_device.hpp"
+#include "strix/device/profiles.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
 #include "strix/serve/device_decode_readback.hpp"
@@ -214,6 +215,7 @@ public:
         const ResidentWindowSubmit* resident_submit = nullptr;
         const std::function<void()>* resident_finish = nullptr;
         bool resident_checkpoint = false;
+        bool pack_dense = false;
     };
     void set_window_program(const WindowProgram* program) noexcept {
         window_program_ = program;
@@ -227,6 +229,14 @@ public:
     }
     [[nodiscard]] bool window_capturing() const noexcept { return window_lanes_ != nullptr; }
     [[nodiscard]] bool window_replayed() const noexcept { return window_replayed_; }
+    [[nodiscard]] bool packs_resident_verify_dense() const noexcept {
+        return window_lanes_ && window_program_ && window_program_->pack_dense;
+    }
+#if !defined(__HIPCC__)
+    [[nodiscard]] const device::Profile* resident_verify_dense_profile() const noexcept {
+        return resident_verify_profile_.units != 0U ? &resident_verify_profile_ : nullptr;
+    }
+#endif
     // Window programs that ran so far (monotonic): window_replayed() is cleared with the program when the append ends,
     // so a reader after the append (the identity fixture) counts runs here.
     [[nodiscard]] std::uint64_t window_runs() const noexcept { return window_runs_; }
@@ -241,6 +251,14 @@ public:
             window_program_->block.h.rows != chunk.rows) return false;
         if (!model_.admits_window_rows(chunk.rows, taped)) return false;
         const auto& program = *window_program_;
+#if !defined(__HIPCC__)
+        if (program.pack_dense && resident_verify_profile_.units == 0U) {
+            int units = 0;
+            device::native::check(cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount,
+                                  device::native::current_device()), "query resident verify SM count");
+            resident_verify_profile_.units = static_cast<unsigned>(std::max(units, 0));
+        }
+#endif
         // The host route of the replayed window (finish reads its flags); the capture's start_chunk sets the same one.
         model_.prepare_route(chunk.rows, ResidentAppendKind::verify);
         const auto enqueue = [&] {
@@ -423,6 +441,9 @@ private:
     exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};
 #endif
     const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
+#if !defined(__HIPCC__)
+    device::Profile resident_verify_profile_{};
+#endif
     const ResidentCohortLanes* window_lanes_{};        // set while a verify window program is captured
     const std::uint32_t* window_position_{};       // device position of the window's first row
     bool window_replayed_{};

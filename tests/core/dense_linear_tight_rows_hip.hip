@@ -220,7 +220,7 @@ bool tall(unsigned K, unsigned outputs, unsigned rows, std::mt19937& random, std
 
 // Compare the public shared dispatch with the direct incumbent launcher, including canaries after each output.
 bool compare_few_rows(unsigned K, unsigned rows, std::size_t pitch, const std::vector<unsigned>& widths,
-                      bool round, bool separate, std::mt19937& random) {
+                      bool round, bool separate, std::mt19937& random, bool packed_window = false) {
     namespace core = strix::core;
     namespace tile = core::f16_tile_gemm;
     constexpr unsigned kGuard = 16U;
@@ -257,7 +257,8 @@ bool compare_few_rows(unsigned K, unsigned rows, std::size_t pitch, const std::v
             dl::View views[dl::kTightGroupMax]{};
             for (unsigned p = 0; p < count; ++p)
                 views[p] = {reinterpret_cast<const std::uint8_t*>(weights[p]), K, widths[p], pitch * sizeof(std::uint16_t)};
-            pass = ok(dl::enqueue_bf16_tight_rows_group(views, want.data(), count, d_x, rows, nullptr));
+            pass = round ? ok(dl::enqueue_bf16_tight_rows_group<true>(views, want.data(), count, d_x, rows, nullptr))
+                         : ok(dl::enqueue_bf16_tight_rows_group(views, want.data(), count, d_x, rows, nullptr));
         } else {
             if (separate)
                 tile::gemm_bf16_projections<core::RoundStore::separate>(d_x, rows, K, legacy_group, nullptr, pitch);
@@ -265,8 +266,8 @@ bool compare_few_rows(unsigned K, unsigned rows, std::size_t pitch, const std::v
                 tile::gemm_bf16_projections(d_x, rows, K, legacy_group, nullptr, pitch);
             pass = ok(hipGetLastError());
         }
-        pass = pass && ok(core::fma_rows::enqueue_bf16_rows(d_x, K, rows, projections, 4096U, nullptr)) &&
-               ok(hipDeviceSynchronize());
+        pass = pass && ok(core::fma_rows::enqueue_bf16_rows(d_x, K, rows, projections, 4096U, nullptr, nullptr,
+            core::fma_rows::Bf16RowsPurpose::automatic, packed_window)) && ok(hipDeviceSynchronize());
     }
     for (unsigned p = 0; p < count && pass; ++p) {
         const auto live = std::size_t{rows} * widths[p];
@@ -338,5 +339,13 @@ int main() {
         }
     }
     std::printf("bf16-few-rows: PASS byte equality and output canaries\n");
+    for (const unsigned rows : {2U, 4U, 8U}) {
+        if (!compare_few_rows(2304U, rows, 2312U, {24U, 128U}, false, false, random, true) ||
+            !compare_few_rows(48U, rows, 48U, {65U, 129U}, true, false, random, true)) {
+            std::printf("bf16-packed-verify: FAIL rows %u\n", rows);
+            return 1;
+        }
+    }
+    std::printf("bf16-packed-verify: PASS byte equality and output canaries\n");
     return 0;
 }

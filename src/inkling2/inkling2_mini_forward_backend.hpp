@@ -632,7 +632,8 @@ public:
         using enum core::fma_rows::WideBf16Verify;
         if (plan == refused)
             throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
-        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight));
+        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight,
+                                         programs_.packs_resident_verify_dense()));
 #else
         const auto route = cuda_dense_rows();
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream,
@@ -1316,9 +1317,11 @@ private:
 #if !defined(__HIPCC__)
     [[nodiscard]] serve::ResidentDenseRows cuda_dense_rows() const noexcept {
         static_assert(serve::ResidentDensePolicy::short_rows == cuda_core::kMaxShortRows);
-        return dense_policy_.packed_route(chunk_kind_, route_.packed_moe, chunk_rows_);
+        return dense_policy_.packed_route(chunk_kind_, route_.packed_moe, chunk_rows_,
+                                          programs_.packs_resident_verify_dense());
     }
     [[nodiscard]] const device::Profile* cuda_rows_profile(serve::ResidentDenseRows route) const noexcept {
+        if (route == serve::ResidentDenseRows::packed_window) return programs_.resident_verify_dense_profile();
         return route == serve::ResidentDenseRows::automatic ? nullptr : step_projection_profile();
     }
 #endif

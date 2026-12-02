@@ -46,6 +46,7 @@
 #include "strix/exec/verify_program.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 
 #if !defined(__HIPCC__)
 #include "cuda/core/step_inputs.cuh"
@@ -1129,7 +1130,7 @@ public:
 
     template <class Pass, class Submit>
     void stage_resident_draft(Pass& pass, Submit&& submit, unsigned first, unsigned width,
-                              session::ResidentVerifyTransaction& transaction) {
+                              session::ResidentVerifyTransaction& transaction, bool served_block) {
         auto& state = slots_.front()->state();
         pending_scores_ = {};
         last_logit_rows_ = 0U;
@@ -1139,7 +1140,16 @@ public:
         const auto ws = workspace(&state);
         pass.bind_history(state, ws.convolution_checkpoint);
         const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
-        auto program = window_program(state, std::span(placeholder).first(width), width, false, false);
+        const bool screened = served_block && spec::served_block_screened_head_enabled() && pass.greedy_head() &&
+            !has_tensor_head() &&
+            !backend_.lowbit_applies(ResidentAppendKind::verify, width) && screen_ &&
+#if defined(__HIPCC__)
+            verify_lanes_pick_ && width <= verify_screen_lanes();
+#else
+            head_.reason == HeadReason::lever && width <= screen_->max_lanes();
+#endif
+        pass.use_forward_picks(screened);
+        auto program = window_program(state, std::span(placeholder).first(width), width, screened, false);
         if (!program) throw std::logic_error("resident verify window has no device binding");
         const typename Programs::ResidentWindowSubmit enqueue = std::forward<Submit>(submit);
         const std::function<void()> wait = [&] { pass.wait(); };
@@ -1147,6 +1157,7 @@ public:
         program->resident_submit = &enqueue;
         program->resident_finish = &wait;
         program->resident_checkpoint = pass.captures_io();
+        program->pack_dense = served_block && resident_block_verify_dense_enabled();
         backend_.programs().set_window_program(&*program);
         struct ClearWindow {
             Programs& programs;
@@ -1159,6 +1170,10 @@ public:
         transaction.submit();
         forward.append({first, width}, embeddings, hidden_.span().first(elements),
             [&](session::KvAppendChunk, ConstRows rows) {
+                if (screened) {
+                    enqueue_screened_rows(rows.data(), width, *pass.greedy_head(), Backend::kBackendHip);
+                    return;
+                }
 #if defined(__HIPCC__)
                 project_head_rows(rows.data(), width, scores);
 #else
@@ -1785,6 +1800,22 @@ private:
             note_resident_head(ResidentHeadPath::tensor, rows, resident_head_batches(
                 rows, lowprec::tensor_projection_chunk_rows(tensor_weights_->head->activation(rows))));
         return true;
+    }
+
+    // A pick-only verify and a mixed cohort use the same device head output.
+    void enqueue_screened_rows(const float* input, unsigned rows, core::ResidentGreedy& greedy,
+                              bool readback = true) {
+#if defined(__HIPCC__)
+        greedy.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
+            return screen_->enqueue_lanes(input, rows, Model::hidden_width, replies, stream_.get(),
+                                          resident_batched_head_enabled());
+        }, readback);
+#else
+        greedy.enqueue_produced_rows(rows, [&](std::uint32_t* tokens) {
+            return screen_->enqueue(input, ::strix::cuda::core::head_argmax::EmitIndexOrNone{tokens},
+                                    stream_.get(), rows, Model::hidden_width);
+        }, stream_.get(), readback);
+#endif
     }
 
     bool try_project_batched_head(const float* input, unsigned rows, std::span<float> scores) {

@@ -128,7 +128,19 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
                                            serve::ResidentDenseRows route = serve::ResidentDenseRows::automatic) {
     if (planes_report) *planes_report = 0;
     const Bf16DenseRowGroup group{input, input_width, projections};
-    const bool wide = route != serve::ResidentDenseRows::automatic;
+    if (route == serve::ResidentDenseRows::packed_window) {
+        const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16U == 0U; };
+        if (profile && rows > 1U && rows <= kMaxShortRows && arithmetic == DenseArith::mma3 &&
+            detail::valid_bf16_dense_row_group(group, rows, true) && aligned(input) &&
+            std::ranges::all_of(projections, [&](const auto& p) {
+                return aligned(p.weights) && detail::bf16_mma3_tile(input_width, p.outputs);
+            }) && core::image_routes_order_free(input, input_width, rows, projections, true)) {
+            // Both launches use the same per-row MMA3 chains and epilogue.
+            return enqueue_bf16_dense_row_groups(std::span(&group, 1), rows, *profile, stream, true);
+        }
+        profile = nullptr;  // A declined window uses the ordinary short projection.
+    }
+    const bool wide = route == serve::ResidentDenseRows::packed || route == serve::ResidentDenseRows::tensor;
     const bool wide_gemm = route == serve::ResidentDenseRows::tensor && context &&
         arithmetic == DenseArith::mma3 && detail::resident_wide_bf16_gemm_admitted(group, rows);
     if (wide && !wide_gemm) context = nullptr;

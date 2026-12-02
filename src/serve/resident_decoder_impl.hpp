@@ -1727,18 +1727,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
         // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
         if (lanes_screened) {
-#if defined(__HIPCC__)
-            greedy_.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
-                return screen_->enqueue_lanes(hidden.data(), rows, Model::hidden_width, replies, stream_.get(),
-                                              resident_batched_head_enabled());
-            }, !device_only);
-#else
-            greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
-                return screen_->enqueue(hidden.data(),
-                    ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), rows,
-                    Model::hidden_width);
-            }, stream_.get(), !device_only);
-#endif
+            enqueue_screened_rows(hidden.data(), rows, greedy_, !device_only);
         } else {
 #if defined(__HIPCC__)
             project_head_rows(hidden.data(), rows, logits);

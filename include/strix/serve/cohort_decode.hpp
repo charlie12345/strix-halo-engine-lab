@@ -775,6 +775,9 @@ struct CohortConfig {
         // Prefer a single physical verify pass at widths that can leave room
         // for drafts in it. The plain decode still has its ordinary round capacity.
         bool single_verify_pass = false;
+        // Explicit model source. A declined resident append returns the lane
+        // to ordinary decode without starting the foreground lookup selector.
+        bool model_only = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target

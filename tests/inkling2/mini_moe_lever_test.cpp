@@ -94,15 +94,12 @@ void test_exact_decode_launch_switches() {
 void test_exact_grouped_decode_widths() {
     namespace grouped = strix::moe_core::grouped_decode;
     using enum grouped::PackedRowsMode;
-    for (const bool hip : {false, true}) {
-        for (const unsigned rows : {0U, 1U, 7U, 8U, 31U, 32U, 64U, strix::exec::kCohortTableMaxRows,
-                                    strix::exec::kCohortTableMaxRows + 1U}) {
-            const bool supported = rows >= 8U && rows <= strix::exec::kCohortTableMaxRows;
-            require(grouped::admit_packed_rows(rows, hip, on) == supported, "explicit grouped decode width");
-            require(!grouped::admit_packed_rows(rows, hip, off), "grouped decode off at every width");
-            require(grouped::admit_packed_rows(rows, hip, automatic) == (supported && (hip || rows < 32U)),
-                    "automatic grouped decode width");
-        }
+    for (const unsigned rows : {0U, 1U, 7U, 8U, 31U, 32U, 64U, strix::exec::kCohortTableMaxRows,
+                                strix::exec::kCohortTableMaxRows + 1U}) {
+        const bool supported = rows >= 8U && rows <= strix::exec::kCohortTableMaxRows;
+        require(grouped::admit_packed_rows(rows, on) == supported, "explicit grouped decode width");
+        require(!grouped::admit_packed_rows(rows, off), "grouped decode off at every width");
+        require(grouped::admit_packed_rows(rows, automatic) == supported, "automatic CUDA/HIP grouped decode width");
     }
 }
 

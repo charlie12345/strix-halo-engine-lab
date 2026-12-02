@@ -12,11 +12,8 @@ namespace strix::moe_core::grouped_decode {
 inline constexpr unsigned kTileAssignments = 16U;
 enum class PackedRowsMode { automatic, off, on };
 
-constexpr bool admit_packed_rows(unsigned rows, bool hip, PackedRowsMode mode) {
-    // CUDA receipts at 32 and 64 physical rows favor the plain rows launch.
-    constexpr unsigned first_unqualified_cuda_width = 32U;
-    return mode != PackedRowsMode::off && rows >= 8U && rows <= exec::kCohortTableMaxRows &&
-           (hip || rows < first_unqualified_cuda_width || mode == PackedRowsMode::on);
+constexpr bool admit_packed_rows(unsigned rows, PackedRowsMode mode) {
+    return mode != PackedRowsMode::off && rows >= 8U && rows <= exec::kCohortTableMaxRows;
 }
 
 inline PackedRowsMode packed_rows_mode() {

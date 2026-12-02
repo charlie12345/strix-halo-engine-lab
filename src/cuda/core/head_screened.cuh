@@ -38,6 +38,7 @@
 #include "core/row_transforms.hpp"
 #include "core/screened_head.hpp"
 #include "core/screened_head_plan.hpp"
+#include "core/streaming_weight_load.hpp"
 #include "dense/rows_bf16_epilogue.cuh"
 #include "head_argmax.cuh"
 #include "resident_tail.cuh"
@@ -127,7 +128,7 @@ __global__ void __launch_bounds__(256) prep_kernel(const float* x, unsigned x_st
 // units t, t + 32, ... in order, then the warp sum), so every bound is bitwise independent of the schedule.
 // Top2 (runner-up trait) also tracks the second-largest lower bound per lane in key2: each warp folds its own top two,
 // then max(key1) and max(min(previous key1, own first), own second) give the global second-largest of the multiset.
-template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl>
+template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl, bool StreamWeights>
 // Two blocks per SM: a group of 8 lanes carries a 4-row tile (32 accumulators + 32 decoded weights per thread); the
 // register cap keeps 16 warps resident (one block of 8 warps cannot cover the memory latency).
 __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(PlaneView plane, const float* x, unsigned lanes,
@@ -180,12 +181,14 @@ __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(Plane
             for (unsigned r = 0; r < TileRows; ++r) {
                 if constexpr (Bits < 8U) {
                     using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
-                    const unsigned word = *reinterpret_cast<const Word*>(base[r] + sizeof(Word) * u);
+                    const unsigned word = ::strix::core::streaming_weight_load(
+                        reinterpret_cast<const Word*>(base[r] + sizeof(Word) * u), StreamWeights);
 #pragma unroll
                     for (unsigned j = 0; j < 8U; ++j)
                         q[r][j] = static_cast<float>(sh::offset_binary_code(word, Bits, j));
                 } else {
-                    const uint2 word = *reinterpret_cast<const uint2*>(base[r] + 8U * u);
+                    const uint2 word = ::strix::core::streaming_weight_load(
+                        reinterpret_cast<const uint2*>(base[r] + 8U * u), StreamWeights);
 #pragma unroll
                     for (unsigned j = 0; j < 8U; ++j) {
                         const unsigned w32 = j < 4U ? word.x : word.y;
@@ -364,14 +367,14 @@ inline std::size_t shared_limit(int device) {
     return static_cast<std::size_t>(optin);
 }
 
-template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl>
+template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl, bool StreamWeights>
 cudaError_t ensure_pass1_shared(std::size_t bytes) {
     if (bytes <= 48U * 1024U) return cudaSuccess;
     int device = 0;
     if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
     static ::strix::core::KernelSharedMemoryGrants grants;
     return grants.ensure(device, bytes, [](std::size_t requested) {
-        return cudaFuncSetAttribute(pass1_kernel<Bits, Lanes, Top2, Pdl>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        return cudaFuncSetAttribute(pass1_kernel<Bits, Lanes, Top2, Pdl, StreamWeights>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(requested));
     });
 }
@@ -385,9 +388,10 @@ cudaError_t pass1_form(const Launch& a, const Parts& p, cudaStream_t stream, boo
     const std::size_t smem = geometry.shared_bytes;
     const unsigned groups = plan::pass1_groups(a.lanes, per_group);
     const dim3 grid(geometry.blocks), block(geometry.threads);
-    const auto run = [&]<unsigned Lanes, bool Pdl>() {
-        const auto kernel = pass1_kernel<Bits, Lanes, Top2, Pdl>;
-        if (const auto e = ensure_pass1_shared<Bits, Lanes, Top2, Pdl>(smem); e != cudaSuccess) return e;
+    const auto run = [&]<unsigned Lanes, bool Pdl, bool StreamWeights>() {
+        const auto kernel = pass1_kernel<Bits, Lanes, Top2, Pdl, StreamWeights>;
+        if (const auto e = ensure_pass1_shared<Bits, Lanes, Top2, Pdl, StreamWeights>(smem); e != cudaSuccess)
+            return e;
         if (resident) {  // host query at load: SMs x blocks per SM of this instantiation at this shared size
             int device = 0, sms = 0, per_sm = 0;
             if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
@@ -409,15 +413,23 @@ cudaError_t pass1_form(const Launch& a, const Parts& p, cudaStream_t stream, boo
             return cudaGetLastError();
         }
     };
+    static const bool streaming = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS", false, EnvFlagMatch::exact);
+    // Multiple lane groups scan the same plane. Keep the incumbent cache policy
+    // whenever the next group can reuse the code lines from this group.
+    const bool stream_weights = streaming && groups == 1U;
+    const auto select = [&]<unsigned Lanes, bool Pdl>() {
+        return stream_weights ? run.template operator()<Lanes, Pdl, true>()
+                              : run.template operator()<Lanes, Pdl, false>();
+    };
     const bool pdl = stage_pdl_enabled();
-    const auto select = [&]<unsigned Lanes>() {
-        return pdl ? run.template operator()<Lanes, true>() : run.template operator()<Lanes, false>();
+    const auto select_pdl = [&]<unsigned Lanes>() {
+        return pdl ? select.template operator()<Lanes, true>() : select.template operator()<Lanes, false>();
     };
     switch (per_group) {
-    case 1U: return select.template operator()<1U>();
-    case 2U: return select.template operator()<2U>();
-    case 4U: return select.template operator()<4U>();
-    case 8U: return select.template operator()<8U>();
+    case 1U: return select_pdl.template operator()<1U>();
+    case 2U: return select_pdl.template operator()<2U>();
+    case 4U: return select_pdl.template operator()<4U>();
+    case 8U: return select_pdl.template operator()<8U>();
     default: return cudaErrorInvalidValue;
     }
 }

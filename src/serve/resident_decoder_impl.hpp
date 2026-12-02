@@ -13,6 +13,13 @@
 
 namespace strix::serve {
 
+// The resident runtime's native backend: HIP when compiled by hipcc, CUDA otherwise (as admits_resident_draft_verify).
+#if defined(__HIPCC__)
+inline constexpr bool kResidentKvCuda = false;
+#else
+inline constexpr bool kResidentKvCuda = true;
+#endif
+
 template <class Binding>
 ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigned max_positions, unsigned max_chunk_rows,
                     bool packed_decode, bool step_graphs,
@@ -42,7 +49,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       wide_serve_(wide_serve),
       layout_(max_positions, wide_serve_ ? std::min(max_positions, std::max(prefill_rows_ + tail_rows_, verify_limit_))
                                          : max_rows_,
-              Model::kv_form(kv_form, kv_host_tail_rows, paged_kv),
+              admit_resident_kv_form(Model::kv_form(kv_form, kv_host_tail_rows, paged_kv), paged_kv, kResidentKvCuda),
               kv_host_tail_rows, paged_kv ? Model::head_width : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows),
               paged_kv ? resident_page_rows(true, kv_form, slot_capacity != 0U) : attn::kv_grouped_rows::page_rows),
       resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),

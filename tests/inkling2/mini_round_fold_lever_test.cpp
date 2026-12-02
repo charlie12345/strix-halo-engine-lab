@@ -1,4 +1,5 @@
 #include "inkling2/inkling2_mini_weight_options.hpp"
+#include "strix/serve/resident_kv.hpp"
 
 #include <cstring>
 #include <iostream>
@@ -120,17 +121,18 @@ void test_receipt() {
     std::cout << "exact (default): " << on << "\nexact (STRIX_INK_PREPARED_ROUND_FOLD=0): " << off << '\n';
 }
 
-// Window programs (CUDA verify windows) run only on the KV the identity fixture proves: linear BF16, no host tail. The
-// command line and the server call this one predicate; paged or quantised KV declines them (the served paged int8 arm
-// that kept them on crashed at load with an illegal address, kv_gate 12-02).
+// Window programs run only on the KV the shared resident predicate admits (the loaded decoder owns the decision:
+// ResidentDecoder::window_programs). Linear KV must be BF16 and a mapped host tail declines; a linear quantised form
+// declines. Paged KV is admitted only through the grouped-row reads, and the CUDA decoder additionally declines every
+// paged layout (the served paged int8 arm that kept windows on crashed at load with an illegal address, kv_gate 12-02).
 void test_window_programs_kv() {
     using strix::kv::Form;
-    require(mini::mini_window_programs_kv_proven(Form::bf16, false, false), "linear BF16 KV keeps window programs");
-    require(!mini::mini_window_programs_kv_proven(Form::bf16, true, false), "paged BF16 declines");
-    require(!mini::mini_window_programs_kv_proven(Form::bf16, false, true), "mapped host tail declines");
-    for (const Form form : {Form::int8_token, Form::int4_g16, Form::e4m3_e8m0_g32, Form::nvfp4_g16_row})
-        for (const bool paged : {false, true})
-            require(!mini::mini_window_programs_kv_proven(form, paged, false), "a quantised KV form declines");
+    require(strix::serve::resident_kv_windows_supported(Form::bf16, false, false), "linear BF16 KV keeps window programs");
+    require(!strix::serve::resident_kv_windows_supported(Form::bf16, false, true), "mapped host tail declines");
+    for (const Form form : {Form::int8_token, Form::int4_g16, Form::e4m3_e8m0_g32, Form::nvfp4_g16_row}) {
+        require(!strix::serve::resident_kv_windows_supported(form, false, false), "a linear quantised KV form declines");
+        require(!strix::serve::resident_kv_windows_supported(form, true, true), "a host tail declines every form");
+    }
 }
 
 }  // namespace

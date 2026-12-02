@@ -838,8 +838,9 @@ public:
         return Model::call_first_chunk(rows, prefill_rows_, call_tail_rows(static_cast<std::size_t>(rows)));
     }
 
-#if !defined(__HIPCC__)
+    // Both backends replay verify windows: the window fixture reads the programs' capture and run counters.
     [[nodiscard]] Backend& step_program_backend() noexcept { return backend_; }
+#if !defined(__HIPCC__)
     [[nodiscard]] const Weights& step_program_weights() const noexcept { return weights_; }
     [[nodiscard]] AppendState& step_program_state() noexcept { return slots_.front()->state(); }
     [[nodiscard]] ForwardWorkspace step_program_workspace() noexcept {

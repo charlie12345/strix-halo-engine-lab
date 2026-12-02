@@ -132,30 +132,21 @@ public:
         (void)plain_program;
         (void)decode_split;
 #endif
-#if !defined(__HIPCC__)
-        // Verify window programs (one captured graph per window rows; device identity fixture q52r PASS; timing q62: code
-        // 170.8 / 169.3 tok/s vs 132.0 / 132.8 eager, ids equal): default on for the profile the fixture covers (EXACT
-        // levers: projected bias, screened or full head, BF16 attention and head storage); a FAST weight-image or expert
-        // lever, or Q8_0 attention / head storage, declines with the reason.
-        // Off switch STRIX_INKLING_WINDOW_PROGRAMS=0. With a drafter every width is captured here, at load, so no capture
-        // wall enters a timed decode (prewarm_window_programs; the line counts them, and the end line counts any later).
-        const bool asked = mini_window_programs_requested();  // the server's rule too (inkling2_mini_weight_options.hpp)
-        const bool proven = !integer.active() && mini_window_programs_kv_proven(kv_form, kv_paged, kv_host_tail_rows != 0U) &&
-                            mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
-                                                        controller_one_plane, moe_w4a4, attn_projected_bias, storage);
-        if (asked && proven) decoder_.set_window_programs(true);
-        else if (asked) std::cerr << "inkling2 verify window programs declined (unproven for this profile: the identity "
-                                     "fixture covers the EXACT levers only)\n";
-        std::cerr << "inkling2 verify window programs " << (decoder_.window_programs() ? "on" : "off");
-        if ((dspark || dflash) && decoder_.window_programs()) std::cerr << " prewarmed " << decoder_.prewarm_window_programs();
-        std::cerr << '\n';
-#endif
         // Calibration statistics (off unless STRIX_CALIB_MOMENTS=FILE): the prompt's attention / output-projection /
         // head input rows accumulate into strix/weight/calib_moments.hpp second moments, written after each prefill.
         if (const char* path = strix::envcfg::text("STRIX_CALIB_MOMENTS"); path && *path) {
             calibration_path_ = path;
             calibration_.emplace();
             decoder_.set_calibration_moments(&*calibration_);
+        }
+        const bool window_programs_requested = mini_window_programs_requested();
+        decoder_.set_window_programs(window_programs_requested);
+        if (dspark || dflash) {
+            const bool enabled = decoder_.window_programs();
+            std::cerr << "inkling2 verify window programs "
+                      << (enabled ? "on" : window_programs_requested ? "declined (resident route)" : "off");
+            if (enabled) std::cerr << " prewarmed " << decoder_.prewarm_window_programs();
+            std::cerr << '\n';
         }
         // Diagnostic (off unless STRIX_INKLING_DUMP_TAPS=FILE): at exit, the prompt ids and the committed draft tap
         // plane, the input of the offline drafter acceptance tool (apps/inkling2_mini_dflash_accept.cpp).
@@ -165,10 +156,8 @@ public:
     // Receipt of the verify window programs over the run: equal to the load line's prewarmed count when no width was
     // captured inside the decode.
     ~DeviceCliDecoder() override {
-#if !defined(__HIPCC__)
         if (decoder_.window_programs())
             std::cerr << "inkling2 verify window programs captured " << decoder_.window_program_captures() << '\n';
-#endif
         resident_owner_.report(can_resident_dflash() ? "dflash" : "dspark");
         dump_taps();
     }

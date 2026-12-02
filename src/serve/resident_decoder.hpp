@@ -847,28 +847,28 @@ public:
     }
     [[nodiscard]] std::span<float> step_program_embeddings() noexcept { return embeddings_.span().first(Model::hidden_width); }
     [[nodiscard]] std::span<float> step_program_hidden() noexcept { return hidden_.span().first(Model::hidden_width); }
-    // Verify window programs (Backend::try_window_graph): the device identity fixture
-    // proves every stage of the captured window equal to
-    // the eager verify pass for the EXACT levers; the owner (the CUDA CLI) turns them on for that profile. Off, every
-    // staged verify window runs eagerly.
-    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled && kv_windows_supported(); }
-    [[nodiscard]] bool window_programs() const noexcept { return window_programs_; }
-    // Capture the configured verify window programs before the first request (load time, slot 0 empty). A cold width
-    // captures on first use (+18..+28 ms per width on the RTX
-    // PRO, q53), and those one-time walls steered the arbiter's probe episodes (the q53 / q60 collapses, the q62 prose
-    // deficit). Each width runs one staged window of token 0 at position 0 through the program route, then the slot is
-    // reset (fresh frontier, histories cleared; the prompt overwrites the rows and taps it wrote). The head form is
-    // settled first as the greedy one-row decode step would settle it, so that step does not drop the programs again.
-    // Returns the number of widths captured (0: programs off, graphs off, or not at load).
-    unsigned prewarm_window_programs();
-    // Verify window programs captured over this decoder's lifetime (prewarm included): a count that does not grow during
-    // a timed decode shows that no capture wall entered it.
-    [[nodiscard]] unsigned window_program_captures() const noexcept {
-#if !defined(__HIPCC__)
-        return backend_.programs().window_graphs().instantiations();
-#else
-        return 0U;
 #endif
+
+    // The owner supplies the A/B setting. The loaded decoder supplies the
+    // effective KV placement, graph support and the verify route.
+    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled; }
+    [[nodiscard]] bool window_programs() const noexcept {
+        const auto& programs = backend_.programs();
+        const bool available = window_programs_ && programs.step_graphs() && programs.admits_resident_window() &&
+                               kv_windows_supported();
+#if defined(__HIPCC__)
+        return available;
+#else
+        // The CUDA taped program is qualified on device-resident linear BF16 KV.
+        return available && !layout_.paged() && !window_integer_projection_ && tape_rows_ > 1U;
+#endif
+    }
+
+    // Capture each supported taped width on the empty first slot. Returns
+    // the number of programs cached for this decoder's loaded weight images.
+    unsigned prewarm_window_programs();
+    [[nodiscard]] unsigned window_program_captures() const noexcept {
+        return backend_.programs().window_graphs().instantiations();
     }
     // The final hidden rows of the last append (device rows, the head inputs) and the DSpark tap plane (device, every
     // position): read-only views for the window program identity fixture.
@@ -876,6 +876,7 @@ public:
         return hidden_.span().first(std::size_t{rows} * Model::hidden_width);
     }
     [[nodiscard]] std::span<const std::uint16_t> draft_tap_plane() const noexcept { return draft_taps_.span(); }
+#if !defined(__HIPCC__)
     [[nodiscard]] std::span<float> step_program_logits() noexcept { return logits_.span().first(Model::output_vocabulary); }
     [[nodiscard]] core::ResidentGreedy& step_program_greedy() noexcept { return greedy_; }
     // The lever's screened head (nullptr: the full head) and the count of a step the program picked through it.
@@ -1322,6 +1323,10 @@ public:
     void set_integer_projection(IntegerSelection selection, profile::Name tier) {
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, Model::integer_tier(tier));
+#if !defined(__HIPCC__)
+        window_integer_projection_ = true;
+        backend_.programs().invalidate_window_graphs();
+#endif
     }
     // Resolved exact down-image lever; set once after construction. True when the image route is
     // active (HIP, qualified target); every entry point that resolves the profile passes the resolved state.
@@ -1550,6 +1555,11 @@ private:
     void decode_split_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top);
 #endif
 
+    [[nodiscard]] unsigned taped_window_program_limit(const AppendState& state) const {
+        constexpr auto lane_rows = std::min<unsigned>(attn::lanes::kMaxPreparedBf16Lanes, exec::kStepMaxRows);
+        return resident_taped_window_limit(max_verify_rows(), state.convolution_tape_rows(), cohort_context_, lane_rows);
+    }
+
     // The window program of a staged verify window on `state`: block row r = (id r, position committed + r, the
     // state's slot), every row valid (each stores its own KV row on the sequence's caches). Empty when the window is
     // outside the lanes form (one row, more rows than a lanes launch) or its slot has no directory entry.
@@ -1568,7 +1578,8 @@ private:
         program.block = exec::verify_program_step(key, ids, state.committed(), slot,
                                                 session::LinearVerifyRows::inclusive_valid);
         auto& owner = *slots_[slot];
-        program.binding = {owner.history().data(), state.convolution_tape_data(), workspace(&state).draft_taps.data(),
+        program.binding = {{layout_.kv_form(), paged_kv_block_rows(), visit_first_, visit_last_, launch_epoch()},
+                           owner.history().data(), state.convolution_tape_data(), workspace(&state).draft_taps.data(),
                            state.convolution_tape_rows(), pick_rows, lanes_screened, screened, false, false};
         const auto planes = owner.planes();
         program.lanes.lanes.entries = slot_directory_.data();
@@ -2654,8 +2665,9 @@ private:
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&
             std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;
     }
+    bool window_programs_{Backend::kBackendHip};  // Preserve native HIP verify replay for other callers.
 #if !defined(__HIPCC__)
-    bool window_programs_{false};  // set_window_programs: the owner decides (the CUDA CLI: on for the EXACT levers)
+    bool window_integer_projection_{false};
 #endif
 #if defined(__HIPCC__)
     bool served_lanes_pick_{false};  // served cohort passes may pick through the lanes screen (set_verify_rows)

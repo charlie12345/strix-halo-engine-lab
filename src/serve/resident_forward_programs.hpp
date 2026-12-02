@@ -7,6 +7,7 @@
 #include "strix/serve/device_decode_readback.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 #include "strix/serve/resident_lanes.hpp"
+#include "strix/serve/resident_window_policy.hpp"
 #include "strix/session/kv_row_append.hpp"
 
 #if defined(__HIPCC__)
@@ -194,6 +195,7 @@ public:
     // KV addresses used through the slot directory can vary per replay. The serial convolution,
     // tape copies, tap plane and choice of head remain physical operands of a captured window.
     struct WindowBinding {
+        ResidentWindowGeometry geometry;
         const float* history;
         const float* tape;
         const std::uint16_t* taps;
@@ -205,7 +207,9 @@ public:
         bool compact{};
         bool operator==(const WindowBinding&) const = default;
     };
-    [[nodiscard]] bool admits_resident_window() const noexcept { return model_.host_taps_off(); }
+    [[nodiscard]] bool admits_resident_window() const noexcept {
+        return model_.host_taps_off() && model_.stable_weights();
+    }
     using ResidentWindowSubmit = std::function<void(const std::function<void()>&)>;
     struct WindowProgram {
         WindowBinding binding;
@@ -249,7 +253,7 @@ public:
         window_replayed_ = false;
         if (!window_program_ || (!step_graphs_ && !window_program_->resident_submit) ||
             window_program_->block.h.rows != chunk.rows) return false;
-        if (!model_.admits_window_rows(chunk.rows, taped)) return false;
+        if (!admits_resident_window() || !model_.admits_window_rows(chunk.rows, taped)) return false;
         const auto& program = *window_program_;
 #if !defined(__HIPCC__)
         if (program.pack_dense && resident_verify_profile_.units == 0U) {
@@ -280,7 +284,7 @@ public:
         }
         auto binding = program.binding;
         binding.taped = taped;
-        const bool ran = window_graphs_.try_launch(stream_, true, model_.host_taps_off(), program.block, enqueue, binding);
+        const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding);
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
         return ran;

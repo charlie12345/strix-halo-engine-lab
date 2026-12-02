@@ -561,18 +561,17 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
 }
 
-#if !defined(__HIPCC__)  // declared for the CUDA build only (resident_decoder.hpp)
 template <class Binding>
 unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
+    if (!window_programs()) return 0U;
     auto& state = slots_.front()->state();
-    if (!window_programs_ || !backend_.programs().step_graphs() || state.committed() != 0U || state.staged()) return 0U;
-    const bool screened = !screen_replaced_by_compact(ResidentAppendKind::decode, 1U) &&
-        Model::screened_pick(head_.reason, screen_.has_value(), ResidentAppendKind::decode, true, false, false);
-    if (screened != screened_graph_) {
-        backend_.programs().abandon_capture();
-        screened_graph_ = screened;
-    }
-    const auto before = backend_.programs().window_graphs().instantiations();
+    if (state.committed() != 0U || state.staged()) return 0U;
+#if defined(__HIPCC__)
+    if (!verify_rows_) return 0U;
+#endif
+    const auto max_rows = taped_window_program_limit(state);
+    if (max_rows < 2U) return 0U;
+    const auto before = window_program_captures();
     const std::array<unsigned, Model::wide_verify_rows> ids{};
     unsigned active_rows = 0U;
     const auto record_failure = [&](std::string reason) {
@@ -580,8 +579,10 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
             "rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
     };
     try {
-        const unsigned limit = max_verify_rows();
-        for (unsigned rows = 2U; rows <= limit; ++rows) {
+        for (unsigned rows = 2U; rows <= max_rows; ++rows) {
+#if !defined(__HIPCC__)
+            if (backend_.lowbit_applies(ResidentAppendKind::verify, rows)) continue;
+#endif
             active_rows = rows;
             (void)forward_rows(ids.data(), rows, LogitRows::all);
             reset_slot(0U);
@@ -595,9 +596,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
         record_failure("unknown exception during device verification");
         throw;
     }
-    return backend_.programs().window_graphs().instantiations() - before;
+    return window_program_captures() - before;
 }
-#endif
 
 template <class Binding>
 void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
@@ -1411,24 +1411,18 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
         backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U));
     if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_)) {
-#if !defined(__HIPCC__)
-        // Reply delivery only changes the one-row graph. Verify windows have their own head binding.
-        if (screened != screened_graph_) backend_.programs().abandon_capture();
-        else backend_.programs().abandon_step_capture();
-#else
         backend_.programs().abandon_step_capture();
-#endif
         screened_graph_ = screened;
         device_picks_graph_ = device_only;
     }
     // The verify program binds its head form. A HIP window can export raw
     // scores after replay, so the graph never binds the resizable host buffer.
     std::optional<WindowProgram> window;
-    if (kind == ResidentAppendKind::verify && !verify_top.empty() && backend_.programs().step_graphs() &&
+    if (kind == ResidentAppendKind::verify && !verify_top.empty() && window_programs() &&
 #if defined(__HIPCC__)
-        (rows == 1U || verify_rows_)
+        (rows == 1U || (verify_rows_ && rows <= taped_window_program_limit(state)))
 #else
-        host_logits.empty() && !scores_read && window_programs_ && multi_pick && !lowbit
+        host_logits.empty() && !scores_read && multi_pick && !lowbit && rows <= taped_window_program_limit(state)
 #endif
     ) {
         window = window_program(state, ids, static_cast<unsigned>(verify_top.size()), lanes_screened, screened);

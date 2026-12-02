@@ -705,27 +705,11 @@ inline unsigned mini_served_verify_rows(unsigned active, std::size_t admitted_sl
     return active >= kMiniVerifyLanesPick && admitted_slots < 2U ? 1U : active;
 }
 
-// Verify window programs (CUDA, MiniResidentDecoder::set_window_programs): default on for the levers the device identity
-// fixture proves (q52r: the EXACT levers, projected bias, screened or full head; timing q62), off switch
-// STRIX_INKLING_WINDOW_PROGRAMS=0. The one rule of the command line (apps/inkling2_mini_gpu_main.hpp) and the server.
+// Shared resident window-program A/B control for the Inkling CLI and server.
 inline bool mini_window_programs_requested() {
     const char* value = strix::envcfg::text("STRIX_INKLING_WINDOW_PROGRAMS");
     return !(value && std::string_view(value) == "0");
 }
-// The KV the identity fixture proves for window programs: linear BF16 on the device, no mapped host tail. Paged or
-// quantised KV (resident replay may still bind it, serve::resident_kv_windows_supported) declines the window programs
-// in the command line and in the server alike.
-inline bool mini_window_programs_kv_proven(kv::Form form, bool paged, bool host_tail) noexcept {
-    return form == kv::Form::bf16 && !paged && !host_tail;
-}
-inline bool mini_window_programs_proven(bool combine_image, bool prepared_round_fold, bool narrow_experts,
-                                        bool controller_one_plane, moe_core::grouped_w4a4::Activations moe_w4a4,
-                                        bool attn_projected_bias, weight::RoleStorage storage) {
-    return !combine_image && !prepared_round_fold && !narrow_experts && !controller_one_plane &&
-           moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && attn_projected_bias &&
-           storage.attention == weight::kBf16WeightStorage && storage.head == weight::kBf16WeightStorage;
-}
-
 // What the decoder's backend admitted of the resolved levers: the effective state every entry point reports.
 struct MiniDecoderLevers {
     bool down_image = false;           // the BF16 down image route is active

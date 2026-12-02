@@ -134,7 +134,8 @@ void project_decode_tiles(Args args, grouped_decode::CompactOutput plan, std::ui
             constexpr unsigned columns = kStagedDecodeGeometry.down_columns;
             const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, columns);
             if (col >= args.hidden) return;
-            const unsigned live = min(args.hidden - col, columns);
+            const unsigned span = args.hidden - col;
+            const unsigned live = span < columns ? span : columns;  // no int min() overload under -Wsign-conversion
             project_grouped_down<Format, columns, Inputs, false>(
                 args, tile.expert, col, live, threadIdx.x % kWarp, assignments,
                 [&](unsigned assignment, const float (&values)[columns]) {

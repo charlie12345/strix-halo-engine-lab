@@ -422,6 +422,31 @@ cache_mib = [0, 0, 0, 0, 24, 0, 0, 0, 24]
         expect(r1::fits_rows<packed::nvfp4, 1U>(a, 1U, hip, r1::Grids::gate), "HIP gate node ignores the down grid");
         expect(!r1::fits_rows<packed::nvfp4, 1U>(a, 1U, hip), "HIP combined launch checks both grids up front");
         expect(r1::fits_rows<packed::nvfp4, 1U>(a, 1U, cuda), "CUDA admits the wide down grid");
+
+        a.hidden = 2304U;
+        a.experts = 128U;
+        const auto plain_chunk_fits = [&](unsigned count) {
+            for (const auto grid : {r1::Grids::gate, r1::Grids::down})
+                if (!r1::fits_cuda_plain_rows<packed::nvfp4, kTopK>(a, count, grid) ||
+                    !r1::fits_cuda_plain_rows<packed::mxfp8, kTopK>(a, count, grid))
+                    return false;
+            return true;
+        };
+        expect(!plain_chunk_fits(r1::kWideLaunchRows + 1U), "CUDA plain projections refuse an oversized chunk");
+        for (const unsigned rows : {9U, 32U, 64U}) {
+            for (const unsigned scratch : {3U, rows}) {
+                for (const bool wide_rows : {false, true}) {
+                    unsigned covered = 0U;
+                    const auto cap = r1::rows_chunk_cap(scratch, wide_rows);
+                    const bool admitted = r1::for_each_rows_chunk(rows, true, [&](unsigned first, unsigned count) {
+                        if (first != covered || count > scratch || !plain_chunk_fits(count)) return false;
+                        covered += count;
+                        return true;
+                    }, cap);
+                    expect(admitted && covered == rows, "CUDA plain batch fits in consecutive admitted chunks");
+                }
+            }
+        }
     }
     // The r12 example (8 rows, top-32, intermediate 1,048,576): flat grid refused, the 2D fallback (65,536 x 256) legal.
     static_assert(!r1::rows_order_launchable(r1::gate_up_rows_order<packed::nvfp4>(1048576U, 2304U, 8U, 32U, 2U, 0U),

@@ -331,6 +331,13 @@ inline bool fits_rows(const Args& a, unsigned rows, const GridLimits& limits, Gr
             down_grid_launchable(a.hidden, rows, kGeometry.down_columns, kBlockThreads, limits));
 }
 
+// The CUDA plain projections use a grid coordinate per assignment or row, so they can
+// accept the full chunk width. Inline routing and tail launches have their own admissions.
+template <packed::MatrixFormat Format, unsigned TopK>
+inline bool fits_cuda_plain_rows(const Args& a, unsigned rows, Grids grids) {
+    return fits_rows<Format, TopK>(a, rows, kCudaGridLimits, grids, kWideLaunchRows);
+}
+
 // Expert-union launches (gate_up_union / down_union): rows <= MaxRows <= r1_route::kWideUnionRows routed rows laid out
 // as a rows launch (row_offsets), the experts as a shared presence mask (r1_route::kMaxUnionExperts), the assignments
 // of one expert in passes of at most MaxRows inputs. Grids: gate (gate_blocks, union_groups), down (down_blocks, 1);
@@ -2150,7 +2157,7 @@ inline hipError_t enqueue_gate_up(const Args& args, hipStream_t stream, unsigned
 // launch. The caller orders gate-up before the down projection.
 template <packed::MatrixFormat Format, unsigned TopK, class Entry = EntryComplete>
 inline cudaError_t launch_gate_up(const Args& args, cudaStream_t stream, unsigned rows = 1U) {
-    if (!fits_rows<Format, TopK>(args, rows, kBackendGridLimits, Grids::gate)) return cudaErrorInvalidValue;
+    if (!fits_cuda_plain_rows<Format, TopK>(args, rows, Grids::gate)) return cudaErrorInvalidValue;
     const auto shape = gate_up_launch(args.intermediate, rows, TopK);
     if constexpr (std::is_same_v<Entry, EntryComplete>) {
         return cuda_core::resident_tail::launch_variants(
@@ -2165,7 +2172,7 @@ inline cudaError_t launch_gate_up(const Args& args, cudaStream_t stream, unsigne
 
 template <packed::MatrixFormat Format, unsigned TopK, class Entry = EntryComplete>
 inline cudaError_t launch_down_combine(const Args& args, cudaStream_t stream, unsigned rows = 1U) {
-    if (!fits_rows<Format, TopK>(args, rows, kBackendGridLimits, Grids::down)) return cudaErrorInvalidValue;
+    if (!fits_cuda_plain_rows<Format, TopK>(args, rows, Grids::down)) return cudaErrorInvalidValue;
     const auto shape = down_combine_launch(args.hidden, rows);
     if constexpr (std::is_same_v<Entry, EntryComplete>) {
         return cuda_core::resident_tail::launch_variants(

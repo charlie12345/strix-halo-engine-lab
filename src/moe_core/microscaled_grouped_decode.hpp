@@ -129,12 +129,7 @@ template<unsigned TopK>
 [[nodiscard]] inline std::optional<microscaled_r1::VerifyUnionError> try_launch(
     weight::microscaled::MatrixFormat format, unsigned rows, const microscaled_r1::Args& args,
     std::size_t activations, microscaled_r1::VerifyUnionStream stream) {
-#if defined(__HIPCC__)
-    constexpr bool hip = true;
-#else
-    constexpr bool hip = false;
-#endif
-    if (!admit_packed_rows(rows, hip, packed_rows_mode())) return std::nullopt;
+    if (!admit_packed_rows(rows, packed_rows_mode())) return std::nullopt;
     using enum weight::microscaled::MatrixFormat;
     using microscaled_r1::fits_grouped_decode;
     using microscaled_r1::launch_grouped_decode;

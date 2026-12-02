@@ -2313,6 +2313,35 @@ void residency_split() {
             "a device without rows keeps nothing resident: " + other.reason);
 }
 
+void sp4_split_k_profile() {
+    namespace w = strix::weight;
+    const auto& engine = strix::inkling2::kMiniProfile;
+    p::Inputs inputs{};
+    inputs.profile = p::Name::fast;
+    inputs.env = [](const char*) -> const char* { return nullptr; };
+    require(!w::sp4_split_k_enabled(p::resolve(engine, inputs)), "FAST keeps split-K off pending qualification");
+    inputs.allow_pending = true;
+    require(!w::sp4_split_k_enabled(p::resolve(engine, inputs)), "a split-K measurement explicitly names the candidate");
+    inputs.allow_pending = false;
+    inputs.cli.emplace_back(w::kSp4SplitKLever.name, "1");
+    for (const auto tier : {p::Name::fast, p::Name::turbo}) {
+        inputs.profile = tier;
+        const auto candidate = p::resolve(engine, inputs);
+        require(w::sp4_split_k_enabled(candidate) && candidate.find(w::kSp4SplitKLever.name)->value == "1",
+                "FAST and TURBO resolve the explicit split-K candidate");
+    }
+    for (const auto tier : {p::Name::standard, p::Name::quality}) {
+        inputs.profile = tier;
+        bool refused = false;
+        try {
+            static_cast<void>(w::sp4_split_k_enabled(p::resolve(engine, inputs)));
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, "EXACT and QUALITY refuse explicit split-K");
+    }
+}
+
 void lowbit_expert_prefill_bindings() {
     namespace gr = strix::glm::rank_defaults;
     namespace hy = strix::hy4::profile;
@@ -2426,6 +2455,7 @@ int main(int argc, char** argv) try {
     for (const auto& engine : engines) declines_recorded(engine);
     decline_record();
     residency_split();
+    sp4_split_k_profile();
     // Review r63 D: every engine table the ladder reads, the custom adapters' tables through their shared row view.
     EnumerationCount count;
     const auto each = [&](const p::Engine& engine) {

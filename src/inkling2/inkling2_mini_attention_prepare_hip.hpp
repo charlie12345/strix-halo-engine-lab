@@ -40,6 +40,7 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     bool fold = false;
     bool wide_decode = false;
     serve::ResidentDensePolicy dense_policy{};
+    bool packed_window = false;
     bool fold_rounds() const { return fold; }
     bool store_round(unsigned rows) const { return !wide_decode && rows > core::gemv_rows::max_rows; }
     bool exact_wide(unsigned rows) const { return wide_decode && rows > core::gemv_rows::max_rows; }
@@ -94,7 +95,7 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     }
 
     [[nodiscard]] serve::ResidentHipDenseRows dense_rows(unsigned rows) const {
-        return {dense_policy, kVocabulary, exact_wide(rows), use_wide_tight_group(rows)};
+        return {dense_policy, kVocabulary, exact_wide(rows), use_wide_tight_group(rows), packed_window};
     }
 
     // Default on: EXACT plain decode ids equal in 3/3 ABAB pairs and +0.7 % (32.27 -> 32.50 tok/s, 1,093 -> 1,037

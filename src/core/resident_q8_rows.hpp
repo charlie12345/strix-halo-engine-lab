@@ -168,9 +168,16 @@ inline row_transforms::Status enqueue_resident_q8_rows(
 template <unsigned Capacity>
 inline bool resident_q8_projections_admitted(const float* input, unsigned width, unsigned rows,
                                              std::span<const ResidentRowProjection> projections,
-                                             [[maybe_unused]] LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep) {
+                                             [[maybe_unused]] LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep
+#if defined(__HIPCC__)
+                                             , Sp4SplitKWorkspace sp4_split_k = {}
+#endif
+) {
     if (projections.empty() || projections.size() > Capacity) return false;
     arithmetic = grouped_lowbit_arithmetic(arithmetic);
+#if defined(__HIPCC__)
+    unsigned sp4_panels = 0U;
+#endif
     for (const auto& projection : projections) {
         const auto* matrix = std::get_if<weight::ResidentMatrixView>(&projection.weights);
         if (!matrix || matrix->columns != width || matrix->rows != projection.outputs) return false;
@@ -182,6 +189,8 @@ inline bool resident_q8_projections_admitted(const float* input, unsigned width,
                          !valid_resident_lowbit_rows(*matrix, projection.outputs, input, rows, projection.output, arithmetic)
                    : !valid_resident_q8_rows(*matrix, projection.outputs, input, rows, projection.output))
             return false;
+        if (sp4_split_k.compute_units && matrix->storage == weight::kSP4TWeightStorage)
+            sp4_panels += sp4_projection_panels(projection.outputs);
 #else
         if (matrix->storage == weight::kSP4TWeightStorage) {
             if (!valid_resident_lowbit_rows(*matrix, projection.outputs, input, rows, projection.output, arithmetic))
@@ -191,6 +200,10 @@ inline bool resident_q8_projections_admitted(const float* input, unsigned width,
         }
 #endif
     }
+#if defined(__HIPCC__)
+    const auto plan = plan_sp4_split_k(rows, sp4_panels, width, sp4_split_k.compute_units);
+    if (sp4_split_k.partials.size() < sp4_split_k_partial_floats(rows, sp4_panels, plan.slices)) return false;
+#endif
     return resident_list_ranges_disjoint(input, width, rows, projections);
 }
 
@@ -205,17 +218,22 @@ inline row_transforms::Status enqueue_resident_q8_projections(
 #endif
     , LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep
 #if defined(__HIPCC__)
-    , bool q8_decode_rows = false
+    , bool q8_decode_rows = false, Sp4SplitKWorkspace sp4_split_k = {}
 #endif
 ) {
     // Every descriptor is checked before submission. A live prefix uses the standalone entry.
-    if (!resident_q8_projections_admitted<Capacity>(input, width, rows, projections, arithmetic))
+    if (!resident_q8_projections_admitted<Capacity>(input, width, rows, projections, arithmetic
+#if defined(__HIPCC__)
+                                                   , sp4_split_k
+#endif
+        ))
         return row_transforms::invalid;
 #if defined(__HIPCC__)
     constexpr auto success = hipSuccess;
-    // Runs of consecutive projections of one storage, in any order of storages: a low-bit run is one launch of its
-    // route, a Q8_0 run above the sweep one tile launch, a Q8_0 run at or below the sweep one sweep per projection.
+    // SP4 members share one launch. Other storages retain their consecutive runs and dispatch rules.
+    bool sp4_launched = false;
     for (std::size_t i = 0; i < projections.size();) {
+        const auto first = i;
         const auto storage = std::get<weight::ResidentMatrixView>(projections[i].weights).storage;
         std::size_t end = i + 1U;
         while (end < projections.size() && std::get<weight::ResidentMatrixView>(projections[end].weights).storage == storage)
@@ -223,18 +241,31 @@ inline row_transforms::Status enqueue_resident_q8_projections(
         const auto run = projections.subspan(i, end - i);
         i = end;
         if (storage == weight::kSP4TWeightStorage) {
-            // One small-M launch for the run, each projection scaled by its tensor's 2^base. Every output column runs
+            if (sp4_launched) continue;
+            sp4_launched = true;
+            std::array<ResidentRowProjection, Capacity> sp4{};
+            const auto group_members = end == projections.size() ? run : gather_resident_sp4(projections.subspan(first), sp4);
+            // One small-M launch, each projection scaled by its tensor's 2^base. Every output column runs
             // the K chain of the standalone SP4 entry (enqueue_resident_lowbit_rows), so each row has its bits.
             f16_tile_gemm::Q8ProjectionGroup<Capacity> group{};
             f16_tile_gemm::small_m::OuterScales<Capacity> outer{};
-            for (const auto& projection : run) {
+            for (const auto& projection : group_members) {
                 const auto& matrix = std::get<weight::ResidentMatrixView>(projection.weights);
                 outer.value[group.count] = std::ldexp(1.0F, matrix.outer_exponent);
                 group.append({matrix.bytes.data(), projection.outputs, projection.output});
             }
-            const auto status = f16_tile_gemm::small_m::gemm_sp4(
-                input, rows, width, group, outer, stream,
-                lowbit_wide_block(rows, group.first_panel[group.count], detail::current_lowbit_row_plan(false)));
+            const auto panels = group.first_panel[group.count];
+            const auto plan = plan_sp4_split_k(rows, panels, width, sp4_split_k.compute_units);
+            namespace small = f16_tile_gemm::small_m;
+            hipError_t status;
+            switch (plan.slices) {
+                case 4U: status = small::gemm_sp4_split<4U>(input, rows, width, group, outer, sp4_split_k.partials, stream); break;
+                case 2U: status = small::gemm_sp4_split<2U>(input, rows, width, group, outer, sp4_split_k.partials, stream); break;
+                default:
+                    status = small::gemm_sp4(input, rows, width, group, outer, stream,
+                        lowbit_wide_block(rows, panels, detail::current_lowbit_row_plan(false)));
+                    break;
+            }
             if (status != success) return status;
             continue;
         }

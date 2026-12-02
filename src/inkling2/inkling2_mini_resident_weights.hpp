@@ -145,6 +145,8 @@ public:
     [[nodiscard]] bool compact() const { return compact_attention_; }
     [[nodiscard]] bool bf16_bound() const { return bf16_kept_; }
     [[nodiscard]] bool compact_head_bound() const { return head_.has_value(); }
+    void bind_sp4_split_k(unsigned compute_units) noexcept { sp4_split_k_units_ = compute_units; }
+    [[nodiscard]] unsigned sp4_split_k_units() const noexcept { return sp4_split_k_units_; }
     // Certifies the attention operand class from the attention tensors this object holds (BF16 storage only; compact
     // storage keeps the empty, refusing certificate), through the shared bounded scan (core::Bf16StagedScan): `read`
     // copies a slice of a staged BF16 tensor into the scan's scratch (a device copy on CUDA; its exceptions
@@ -202,6 +204,7 @@ private:
     bool narrow_ = false, sp3_ = false, affine_ = false;
     weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     bool compact_attention_ = false, bf16_kept_ = false;
+    unsigned sp4_split_k_units_{};
     std::array<attn_core::ResidentPreparedGqaWeights, kPhysicalLayers> attention_{};
     MiniAttentionCertificate attention_certificate_;
     MiniControllerCertificate controller_certificate_;

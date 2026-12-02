@@ -6,10 +6,12 @@
 #include "core/gemv_rows.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/startup_phases.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/inkling2_chat.hpp"
 #include "strix/serve/model_sampling.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -297,6 +299,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), mixed_rounds);
     config.lane_speculation.batch_verify = mixed_rounds;
+    config.lane_speculation.model_only = windows && spec::served_block_verify_enabled(!opt.dflash.empty());
     config.lane_speculation.single_verify_pass = serve::mixed_single_pass_enabled(
         opt.weight_options.tier.backend == "hip" &&
             !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots), native_block_round);
@@ -313,9 +316,9 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
 
 class MiniService final : public serve::SessionService {
 public:
-    MiniService(const serve::ServiceSelection& selection, const MiniServeOptions& opt, const MiniServeBackend& backend,
-                const MiniServeTokenizer& tokenizer, MiniChat chat)
-        : tokenizer_(tokenizer(opt.tokenizer)), device_(backend(opt)),
+    MiniService(const serve::ServiceSelection& selection, const MiniServeOptions& opt, MiniServeCohort device,
+                std::shared_ptr<const serve::BpeTokenizer> tokenizer, MiniChat chat)
+        : tokenizer_(std::move(tokenizer)), device_(std::move(device)),
           queue_depth_(opt.queue_depth), queue_(queue_depth_ ? queue_depth_ : std::max(64U, device_.backend->lanes())),
           cohort_(queue_, *device_.backend, [&] {
               auto config = scheduling(opt, device_);
@@ -520,7 +523,12 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto resolved = resolve(selection, backends);
             const auto& backend = resolved.backend == "hip" ? backends.hip : backends.cuda;
             session::kv_precision::emit_receipt(resolved.options.kv);
-            return std::make_unique<MiniService>(selection, resolved.options, backend, tokenizer, chat);
+            auto [tokens, device] = serve::load_startup_assets(
+                [&] { return serve::measure_startup("tokenizer", [&] { return tokenizer(resolved.options.tokenizer); }); },
+                [&] { return serve::measure_startup("backend", [&] { return backend(resolved.options); }); });
+            return serve::measure_startup("session_setup", [&] {
+                return std::make_unique<MiniService>(selection, resolved.options, std::move(device), std::move(tokens), chat);
+            });
         }
     };
     factory.serves_cuda = serves_cuda;  // the CUDA backend runs in process, not through the shell launcher

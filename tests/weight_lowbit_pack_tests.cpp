@@ -1,5 +1,6 @@
 // Low-bit pack sidecar: write/open round trip, find() validation against the checkpoint tensor, strict open(),
 // and ResidentSlicePlan consuming a prepacked slice instead of converting BF16.
+#include "strix/lowprec/q6p32_pack.hpp"
 #include "strix/weight/host_lowbit.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/weight/pack_plan.hpp"
@@ -264,6 +265,39 @@ void run(const std::string& dir) {
     check(!wei::LowbitPack::open(write_file("empty.bin", {}), checkpoint, scratch), "empty file fails");
 }
 
+void q6p32_pack_test(const std::string& dir) {
+    namespace w6 = strix::lowprec::w6;
+    auto matrix = make_matrix<wei::Q6G64Storage>(3, 128, 5);
+    const auto path = dir + "/q6p32.bin";
+    constexpr std::string_view name = "head.weight";
+    const std::array names{name};
+    const std::vector<std::uint8_t> bytes(w6::storage_bytes(3U, 128U), 0x11U);
+    wei::LowbitPackWriter writer(matrix.source->identity(), path, names, wei::PackVersion::checked);
+    writer.add(std::string(name), wei::kQ6P32WeightStorage, 3U, 128U, fingerprint(matrix.raw), bytes,
+               std::nullopt, {"head", std::string(w6::kPackCoder), {}});
+    check(static_cast<bool>(writer.finish()), "write checked Q6P32 pack");
+    wei::LowbitPack metadata;
+    check(static_cast<bool>(wei::LowbitPack::inspect(path, metadata)), "inspect Q6P32 pack");
+    const auto* entry = metadata.entry(name);
+    check(entry && entry->group_size == 32U && entry->scale_form == "fp16" &&
+              static_cast<bool>(metadata.verify_identity()), "W6 group scale and payload identity");
+    w6::Pack pack(path.c_str());
+    const auto prefix = pack.find(name, matrix.raw, 2U, 128U);
+    check(prefix && read_all(*prefix) == std::vector<std::uint8_t>(w6::storage_bytes(2U, 128U), 0x11U),
+          "W6 resident head binds its row prefix");
+    check(throws_invalid([&] { (void)pack.find(name, matrix.raw, 2U, 96U); }), "W6 shape mismatch refused");
+    check(throws_invalid([&] { (void)pack.find("missing", matrix.raw, 2U, 128U); }), "missing Q6P32 image refused");
+    auto stale = make_matrix<wei::Q6G64Storage>(3, 128, 6);
+    w6::Pack wrong(path.c_str());
+    bool refused = false;
+    try {
+        (void)wrong.find(name, stale.raw, 3U, 128U);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    check(refused, "W6 pack bound to its source checkpoint");
+}
+
 void slice_plan_test(const std::string& dir) {
     const auto path = std::filesystem::path(dir) / "slice.tsv";
     const std::vector<wei::PackSliceMatrix> matrices{{"a.w1", 4, 256}, {"a.w2", 8, 128}};
@@ -287,6 +321,7 @@ int main() {
     try {
         run(dir.string());
         slice_plan_test(dir.string());
+        q6p32_pack_test(dir.string());
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "exception: " << e.what() << '\n';

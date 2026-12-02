@@ -4,12 +4,15 @@
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/profile/tensor_w6.hpp"
+#include "strix/profile/tensor_weights.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/serve/resident_kv_format.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
 #include "strix/weight/lowbit_rows_select_profile.hpp"
+#include "strix/weight/sp4_split_k_profile.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
 #include "strix/weight/registry.hpp"
 
@@ -330,28 +333,14 @@ inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@1
 inline constexpr std::string_view kMiniTensorAttention = "inkling2-mini-tensor-attention@1";
 inline constexpr std::string_view kMiniTensorDraft = "inkling2-mini-tensor-draft@1";
 inline constexpr std::string_view kMiniTensorW8A8 = "inkling2-mini-tensor-w8a8@1";
+inline constexpr std::string_view kMiniW6Head = "inkling2-mini-w6-head@1";
+inline constexpr std::string_view kMiniW6Attention = "inkling2-mini-w6-attention@1";
+inline constexpr std::string_view kMiniW6Draft = "inkling2-mini-w6-draft@1";
 
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
 
-constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::string_view env,
-                                                        std::string_view identity = "tensor-projection-v1") {
-    const auto qualified = [&](profile::Name tier) {
-        return std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
-            return band.lever == name && band.tier == tier;
-        });
-    };
-    return {.name = name, .env = env, .option = "", .value = {"", "1", "", "1"}, .builtin = "0",
-            .kind = profile::Kind::bit_changing,
-            .ready = {false, qualified(profile::Name::fast), false, qualified(profile::Name::turbo)},
-            .runnable = {false, true, false, true}, .target = "1", .off = "0",
-            .source = "Requires gate v2 and a same-device workload timing per backend",
-            .omit_builtin_fingerprint = true,
-            .identity = {{{"0", "v1"}, {"1", identity}}},
-            .omit_builtin_ladder = true};
-}
-
-inline constexpr std::array<profile::Lever, 36> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 40> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -511,10 +500,17 @@ inline constexpr std::array<profile::Lever, 36> kMiniLevers{{
      .source = "explicit HIP prefill measurement; awaits versioned quality and timing evidence",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"all", "v1"}}},
      .omit_builtin_ladder = true},
-    mini_tensor_format_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD"),
-    mini_tensor_format_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION"),
-    mini_tensor_format_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT", "tensor-draft-int8-row@1"),
-    mini_tensor_format_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity),
+    profile::tensor_weight_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD", "tensor-head-int8-row@1",
+                                kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION", "tensor-attention-e4m3-row@1",
+                                kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT", "tensor-draft-int8-row@1",
+                                kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
+                                kMiniTensorFormatBands),
+    profile::tensor_w6_lever(kMiniW6Head, "STRIX_INK_W6_HEAD", kMiniTensorFormatBands),
+    profile::tensor_w6_lever(kMiniW6Attention, "STRIX_INK_W6_ATTENTION", kMiniTensorFormatBands),
+    profile::tensor_w6_lever(kMiniW6Draft, "STRIX_INK_W6_DRAFT", kMiniTensorFormatBands),
     {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "", .off = "0",
@@ -526,6 +522,7 @@ inline constexpr std::array<profile::Lever, 36> kMiniLevers{{
      .source = "SM120 grouped NVFP4 and MXFP8 decode and verify; awaits gate v2 and workload receipts",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
+    weight::kSp4SplitKLever,
 }};
 
 // The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real

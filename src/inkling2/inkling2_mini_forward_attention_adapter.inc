@@ -18,6 +18,9 @@ struct MiniResidentGqaBackend : Base {
     MiniIntegerDenseBinding integer_dense{};
     const MiniTargetTensorWeights::Layer* tensor_layer{};
     tensor_projection::Workspace* tensor_workspace{};
+#if defined(__HIPCC__)
+    core::Sp4SplitKWorkspace sp4_split_k{};
+#endif
 
     Status linear(const float* input, unsigned width, unsigned rows,
                   std::span<const MiniAttentionLinear> views) const {
@@ -54,7 +57,7 @@ struct MiniResidentGqaBackend : Base {
 #endif
                     , lowbit_arithmetic
 #if defined(__HIPCC__)
-                    , this->dense_rows(rows).preserves_decode_rows(rows)
+                    , this->dense_rows(rows).preserves_decode_rows(rows), sp4_split_k
 #endif
                 );
             },
@@ -63,8 +66,16 @@ struct MiniResidentGqaBackend : Base {
             },
             [&](std::span<const core::ResidentRowProjection> group) {
                 return core::resident_q8_projections_admitted<MiniProjectionWeights::role_count>(
-                    input, width, rows, group, lowbit_arithmetic);
-            });
+                    input, width, rows, group, lowbit_arithmetic
+#if defined(__HIPCC__)
+                    , sp4_split_k
+#endif
+                );
+            }
+#if defined(__HIPCC__)
+            , /*group_sp4=*/true
+#endif
+        );
     }
 
 #if defined(__HIPCC__)

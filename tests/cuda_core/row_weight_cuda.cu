@@ -182,6 +182,10 @@ int main() try {
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
+                                               lp::TensorSchedule::w6_attention_output);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
+                                               lp::TensorSchedule::w6_attention_output, 1184U);
         std::cout << "TENSOR_PROJECTION CUDA PASS\n";
     }
     exercise(lp::Format::bf16, lp::int8_row_weight, true);

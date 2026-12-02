@@ -11,21 +11,38 @@
 namespace strix::test {
 
 inline void tensor_projection_fixture(lowprec::TensorWeight format, device::native::Stream stream,
-                                      bool activation8 = false) {
+                                      bool activation8 = false,
+                                      lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
+                                      unsigned k = 1152U) {
     namespace lp = lowprec;
     namespace rp = lp::resident_projection;
     namespace gpu = device::native;
-    constexpr unsigned n = 71U, k = 1152U, pitch = 76U;
+    constexpr unsigned n = 71U, pitch = 76U;
     const unsigned m = activation8 ? lp::kTensorW8A8MaxRows + 1U : 65U;
     constexpr float canary = -999.0F, cap = 4.0F;
     const auto weight_for_row = [](unsigned col) {
         return static_cast<float>(static_cast<int>(col % 3U) - 1) *
             static_cast<float>(1U << ((col / 3U) % 3U)) * 0.5F;
     };
+    const bool varied = schedule == lp::TensorSchedule::w6_attention_output;
+    const auto group_weight = [](unsigned j) {
+        return static_cast<float>(static_cast<int>(j % 7U) - 3) * ((j / 32U) % 2U == 0U ? 0.5F : 1.0F);
+    };
+    float varied_dot = 0.0F;
+    if (varied)
+        for (unsigned j = 0U; j < k; ++j) varied_dot += group_weight(j) * static_cast<float>(1U + j % 4U);
+    const auto weight_for_cell = [&](unsigned col, unsigned j) {
+        const auto w = weight_for_row(col);
+        if (varied) return w * group_weight(j);
+        if (format != lp::TensorWeight::e4m3_row || activation8) return w;
+        // E4M3 values 448, -224, 28 and -2^-9 with a power-of-two row scale.
+        constexpr std::array values{448.0F, -224.0F, 28.0F, -0.001953125F};
+        return (w / 512.0F) * values[j % values.size()];
+    };
     std::vector<weight::Byte> source(std::size_t{n} * k * 2U);
     for (unsigned col = 0U; col < n; ++col) {
-        const auto bits = weight::scalar_float::bf16_encode(weight_for_row(col));
         for (unsigned j = 0U; j < k; ++j) {
+            const auto bits = weight::scalar_float::bf16_encode(weight_for_cell(col, j));
             const auto offset = (std::size_t{col} * k + j) * 2U;
             source[offset] = static_cast<weight::Byte>(bits & 0xffU);
             source[offset + 1U] = static_cast<weight::Byte>(bits >> 8U);
@@ -34,13 +51,18 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     const weight::Slice slice{weight::memory_source(source), {0U, source.size()}};
     const auto device = rp::Device::current();
     if (!lp::tensor_projection_capability(format, device.caps, k)) return;
-    auto image = rp::Image::load(format, device, slice, n, k, stream, activation8);
+    auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
     if (image->activation(16U) != lp::TensorActivation::bf16 ||
         image->activation(17U) != (activation8 ? a8 : lp::TensorActivation::bf16))
         throw std::runtime_error("tensor projection selected the wrong activation format");
-    if (device.units > 3U && image->splits() <= 1U)
+    if (schedule == lp::TensorSchedule::w6_attention_output) {
+        const auto small_splits = k % 128U == 0U ? 4U : 1U;
+        if (image->splits(16U) != small_splits || image->splits(17U) != 1U)
+            throw std::runtime_error("packed output fixture bound the wrong live split-K plan");
+    } else if (k >= 1024U && device.units > 3U && image->splits() <= 1U) {
         throw std::runtime_error("tensor projection fixture did not bind split-K");
+    }
     rp::WorkspaceShape shape;
     image->include_workspace(shape, m);
     rp::Workspace work(shape);
@@ -48,7 +70,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     for (unsigned row = 0U; row < m; ++row) {
         const float base = static_cast<float>(row % 13U) / 2048.0F;
         for (unsigned j = 0U; j < k; ++j)
-            input[std::size_t{row} * k + j] = activation8 && j % 4U == 1U ? -base * 0.25F : base;
+            input[std::size_t{row} * k + j] = varied ? base * static_cast<float>(1U + j % 4U) :
+                activation8 && j % 4U == 1U ? -base * 0.25F : base;
     }
     const gpu::Buffer<float> x(input.size()), y(output.size());
     gpu::copy(x.data(), input.data(), input.size() * sizeof(float), gpu::host_to_device, stream);
@@ -75,8 +98,11 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                     const float quarter = image->activation(rows) == lp::TensorActivation::int8_row
                         ? -32.0F / 127.0F : -0.25F;
                     const float weight = weight_for_row(col);
+                    const float weight_sum = weight_for_cell(col, 0U) + weight_for_cell(col, 1U) +
+                                             weight_for_cell(col, 2U) + weight_for_cell(col, 3U);
                     const float raw = activation8 ? base * static_cast<float>(k / 4U) * weight * (3.0F + quarter)
-                                                  : base * static_cast<float>(k) * weight;
+                                    : varied      ? base * varied_dot * weight
+                                                  : base * static_cast<float>(k / 4U) * weight_sum;
                     const float rounded = weight::scalar_float::bf16_round(raw);
                     const float expected = epilogue == lp::TensorEpilogue::bf16_softcap ? cap * std::tanh(rounded / cap) :
                         epilogue == lp::TensorEpilogue::bf16 ? rounded : raw;

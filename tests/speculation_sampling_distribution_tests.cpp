@@ -148,6 +148,18 @@ void check_resident_default_policy() {
     const bool forced = mode && std::string_view(mode) == "1";
     expect(spec::resident_block_pass_requested(nullptr, true) == forced,
            "greedy resident verification requires the explicit override");
+    expect(!spec::served_block_verify_enabled(false), "automatic drafter keeps its incumbent source selector");
+    const bool named = spec::served_block_verify_enabled(true);
+    const char* named_mode = std::getenv("STRIX_SERVE_BLOCK_VERIFY");
+    expect(named == ((automatic || forced) && (envcfg::parse_flag(named_mode, true, EnvFlagMatch::exact))),
+           "a named block uses resident verification by default with an A/B override");
+    expect(spec::served_block_verify_rows(0U, true, true, false) ==
+               (spec::served_block_screened_head_enabled() ? 2U : 1U) &&
+           spec::served_block_verify_rows(0U, true, false, false) == 0U &&
+           spec::served_block_verify_rows(0U, false, true, true) == 0U,
+           "a served resident block has the tape and preserves the incumbent path on decline");
+    expect(spec::resident_block_pass_requested(nullptr, false, named) == (forced || named),
+           "a named greedy block is independent of the sampled tier");
     expect(!spec::resident_block_pass_requested(&sampler, false),
            "resident sampled verification requires an admitted target tier");
     expect(spec::resident_block_pass_requested(&sampler, true) ==

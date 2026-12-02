@@ -9,6 +9,7 @@
 #include "inkling2/inkling2_mini_dense_hip.hpp"
 #include "core/resident_row_plan.hpp"
 #include "core/weight_decode.hpp"
+#include "strix/core/sp4_split_k_plan.hpp"
 #include "strix/weight/host_lowbit.hpp"
 #include "strix/weight/host_q8.hpp"
 #include "strix/weight/levers.hpp"
@@ -408,6 +409,46 @@ void check_resident_ranges() {
     }
 }
 
+void check_sp4_grouping() {
+    namespace co = strix::core;
+    namespace w = strix::weight;
+    using P = co::ResidentRowProjection;
+    constexpr unsigned width = 128U;
+    alignas(16) const float input[width]{};
+    alignas(16) const std::uint8_t sp4[w::sp::SP4Storage::row_bytes(width)]{};
+    alignas(16) const std::uint8_t q8[w::Q8Storage::row_bytes(width)]{};
+    alignas(16) const std::uint16_t bf16[width]{};
+    float output[5]{};
+    const w::ResidentMatrixView compact{sp4, w::kSP4TWeightStorage, 1U, width, sizeof(sp4)};
+    const w::ResidentMatrixView other{q8, w::kQ8WeightStorage, 1U, width, sizeof(q8)};
+    const std::array list{P{compact, 1U, output}, P{bf16, 1U, output + 1U},
+                          P{compact, 1U, output + 2U}, P{other, 1U, output + 3U},
+                          P{compact, 1U, output + 4U}};
+    const auto run = [&](bool admit_group) {
+        unsigned calls = 0;
+        const auto result = co::dispatch_resident_rows<list.size()>(input, width, 1U, list, 0, 1,
+            [&](auto group) {
+                check(calls++ == 1U && group.size() == 1U && group.front().output == output + 1U,
+                      "SP4 grouping preserves the intervening BF16 projection");
+                return 0;
+            },
+            [&](auto group) {
+                if (calls++ == 0U)
+                    check(group.size() == 3U && group[0].output == output && group[1].output == output + 2U &&
+                              group[2].output == output + 4U, "SP4 group spans BF16 and Q8 runs in member order");
+                else
+                    check(group.size() == 1U && group.front().output == output + 3U,
+                          "SP4 grouping preserves the intervening Q8 projection");
+                return 0;
+            }, [](auto) { return true; },
+            [&](auto group) { return admit_group || !co::is_resident_sp4(group.front()); }, true);
+        check(result == (admit_group ? 0 : 1) && calls == (admit_group ? 3U : 0U),
+              "SP4 grouping preflights the entire list");
+    };
+    run(true);
+    run(false);
+}
+
 void check_bf16_preflight() {
     namespace co = strix::core;
     namespace w = strix::weight;
@@ -490,6 +531,82 @@ void check_group_accumulator() {
     next.apply(1.0F - 0x1p-23F, acc);
     check(std::ranges::all_of(acc, [](float value) { return value == -0x1p-46F; }),
           "group scale uses a fused add on every lane");
+}
+
+void check_sp4_split_k() {
+    namespace co = strix::core;
+    namespace sp = wei::sp;
+    struct Shape { unsigned columns, k, unsplit, slices, split; };
+    constexpr std::array shapes{Shape{3072U, 2304U, 48U, 2U, 96U}, Shape{2304U, 3072U, 36U, 4U, 144U},
+                                Shape{1024U, 2304U, 16U, 4U, 64U}, Shape{2048U, 2304U, 32U, 4U, 128U},
+                                Shape{5120U, 2304U, 80U, 1U, 80U}};
+    for (const auto& shape : shapes) {
+        const auto panels = co::sp4_projection_panels(shape.columns);
+        for (const auto rows : {1U, 16U}) {
+            const auto unsplit = co::plan_sp4_split_k(rows, panels, shape.k, 0U);
+            const auto plan = co::plan_sp4_split_k(rows, panels, shape.k, 40U);
+            check(unsplit.slices == 1U && unsplit.compute_ctas == shape.unsplit &&
+                  plan.slices == shape.slices && plan.compute_ctas == shape.split,
+                  "SP4 split plan shape and compute CTA count");
+            check(co::sp4_split_k_partial_floats(rows, panels, plan.slices) <=
+                  co::sp4_split_k_workspace_floats(rows, panels, 40U), "SP4 split workspace covers the plan");
+        }
+    }
+    check(co::sp4_projection_panels(65U) + co::sp4_projection_panels(63U) == 3U &&
+          co::plan_sp4_split_k(1U, 48U, 2304U, 24U).slices == 1U &&
+          co::plan_sp4_split_k(1U, 16U, 384U, 40U).slices == 2U &&
+          co::plan_sp4_split_k(1U, 16U, 128U, 40U).slices == 1U &&
+          co::plan_sp4_split_k(17U, 16U, 2304U, 40U).slices == 1U &&
+          co::plan_sp4_split_k(1U, 16U, 2305U, 40U).slices == 1U,
+          "SP4 split plan honors panel padding, CU count and supported row/K bounds");
+
+    // Model one output column's FP16 activation, SP4 table values and per-K32 scaled FP32 chain.
+    constexpr unsigned stages = 19U, stage = co::kSp4SplitKStage, group = sp::SP4Storage::group;
+    constexpr unsigned groups = stages * stage / group;
+    constexpr auto table = sp::default_table<4>();
+    constexpr float outer = 0x1p-10F;
+    std::mt19937 rng(173U);
+    unsigned changed = 0U;
+    for (unsigned column = 0U; column < 16U; ++column) {
+        std::array<float, groups> sums{}, scales{};
+        float incumbent = 0.0F, reference = 0.0F;
+        double magnitude = 0.0;
+        for (unsigned g = 0U; g < groups; ++g) {
+            scales[g] = sp::scale_value(static_cast<std::uint8_t>(rng() % 40U), 0);
+            for (unsigned i = 0U; i < group; ++i) {
+                const auto code = rng() % 16U;
+                const auto w = static_cast<float>(table[code % 8U]) * (code < 8U ? 1.0F : -1.0F);
+                const auto a = static_cast<float>(static_cast<int>(rng() % 2049U) - 1024) * 0x1p-9F;
+                sums[g] = std::fma(a, w, sums[g]);
+                const float decoded = w * (scales[g] * outer);
+                reference = std::fma(a, decoded, reference);
+                magnitude += std::abs(static_cast<double>(a) * decoded);
+            }
+            incumbent = std::fma(sums[g], scales[g], incumbent);
+        }
+        incumbent *= outer;
+        const auto evaluate = [&]<unsigned Slices>() {
+            std::array<float, Slices> partials{};
+            unsigned end = 0U;
+            for (unsigned s = 0U; s < Slices; ++s) {
+                const auto range = co::rows::split_range(stages, Slices, s);
+                check(range.begin == end && range.end > range.begin, "SP4 split covers consecutive complete K128 stages");
+                end = range.end;
+                for (unsigned g = range.begin * (stage / group); g < end * (stage / group); ++g)
+                    partials[s] = std::fma(sums[g], scales[g], partials[s]);
+            }
+            check(end == stages, "SP4 split covers the full K range");
+            return co::reduce_sp4_split_k<Slices>(partials.data(), 1U, outer);
+        };
+        const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+        check(bits(evaluate.template operator()<1U>()) == bits(incumbent), "SP4 S=1 preserves incumbent order");
+        for (float value : {evaluate.template operator()<2U>(), evaluate.template operator()<4U>()}) {
+            check(std::abs(static_cast<double>(value) - reference) <= 0x1p-16 * magnitude + 1e-30,
+                  "SP4 split FP32 sum within the existing SP4 absolute error envelope");
+            if (bits(value) != bits(incumbent)) ++changed;
+        }
+    }
+    check(changed != 0U, "SP4 split reference exercises FP32 reassociation");
 }
 
 // Host model of the two WMMA schedules. Use exact K16 products and sums so this
@@ -794,8 +911,10 @@ int main() {
     check_grouped_fixture_poison();
     check_rows_select_cells();
     check_resident_ranges();
+    check_sp4_grouping();
     check_bf16_preflight();
     check_group_accumulator();
+    check_sp4_split_k();
     check_lowbit_schedule_identity<wei::Q4G64Storage>();
     check_lowbit_schedule_identity<wei::Q6G64Storage>();
     check_lowbit_policies();

@@ -572,6 +572,41 @@ static void chunk_fallback_cli_cases() {
     stub::malloc_status = cudaSuccess;
 }
 
+static void weight_upload_cases() {
+    namespace stub = cuda_status_stub;
+    using strix::cuda::core::WeightUploader;
+    std::uint8_t host{}, device{};
+    const WeightUploader::Copy copy{&device, 0U, 1U};
+    const unsigned events_before = stub::events_created;
+    const unsigned waits_before = stub::stream_waits;
+    WeightUploader uploader(true);
+    const auto first = uploader.submit(&host, &copy, 1U);
+    const auto second = uploader.submit(&host, &copy, 1U);
+    check(!uploader.done(first) && !uploader.done(second) && stub::stream_waits == waits_before,
+          "two uploads can be pending without a stream wait");
+    uploader.wait(first);
+    check(uploader.done(first) && !uploader.done(second), "waiting on a ticket only publishes its copy prefix");
+    uploader.retire(first);
+    const auto third = uploader.submit(&host, &copy, 1U);
+    check(uploader.done(first) && !uploader.done(third) && stub::events_created == events_before + 2U,
+          "a completed ticket returns its event without lending it to the old token");
+    uploader.drain();
+    check(uploader.done(second) && uploader.done(third), "end-of-load publication drains outstanding copies");
+    uploader.retire(second);
+    uploader.retire(third);
+
+    stub::event_record_status = cudaErrorInvalidValue;
+    bool failed = false;
+    try { (void)uploader.submit(&host, &copy, 1U); } catch (const std::runtime_error&) { failed = true; }
+    stub::event_record_status = cudaSuccess;
+    check(failed && stub::upload_done == stub::upload_tail, "failed publication quiesces the copy before it throws");
+
+    const unsigned waits_after = stub::stream_waits;
+    WeightUploader serial(false);
+    check(serial.done(serial.submit(&host, &copy, 1U)) && stub::stream_waits == waits_after + 1U,
+          "serial upload publishes in submit");
+}
+
 // The one decode-form resolver (strix/serve/decode_form.hpp) against the expression it replaced in the command line:
 // the same outcome for every flag pair and either family default, and the same refusal of both flags.
 static void decode_form_cases() {
@@ -599,6 +634,7 @@ int main() try {
     decode_form_cases();
     chunk_fallback_cases();
     chunk_fallback_cli_cases();
+    weight_upload_cases();
     {
         const auto family_with_media = media_family();
         media_messages([&](const std::string& path) {

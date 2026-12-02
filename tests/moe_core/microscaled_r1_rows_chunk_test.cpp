@@ -25,6 +25,24 @@ namespace r1 = strix::moe_core::microscaled_r1;
 
 constexpr unsigned kTopK = 8U, kHidden = 48U, kIntermediate = 16U;
 
+// The whole-expert HIP launch uses one capacity for the entire window.
+static_assert(r1::hip_whole_expert_capacity(false, 8U) == 0U);
+static_assert(r1::hip_whole_expert_capacity(true, 0U) == 0U);
+static_assert(r1::hip_whole_expert_capacity(true, 1U) == 0U);
+static_assert(r1::hip_whole_expert_capacity(true, 2U) == 4U);
+static_assert(r1::hip_whole_expert_capacity(true, 4U) == 4U);
+static_assert(r1::hip_whole_expert_capacity(true, 5U) == 8U);
+static_assert(r1::hip_whole_expert_capacity(true, 8U) == 8U);
+static_assert(r1::hip_whole_expert_capacity(true, 9U) == 16U);
+static_assert(r1::hip_whole_expert_capacity(true, 16U) == 16U);
+static_assert(r1::hip_whole_expert_capacity(true, 17U) == 0U);
+
+// With three slots per row, row 10 straddles the assignment mask words.
+constexpr unsigned kExpertAssignmentMask[]{(1U << 30U), (1U << 0U) | (1U << 2U)};
+static_assert(r1::hip_expert_row_slots<3U>(kExpertAssignmentMask, 9U) == 0U);
+static_assert(r1::hip_expert_row_slots<3U>(kExpertAssignmentMask, 10U) == 0b101U);
+static_assert(r1::hip_expert_row_slots<3U>(kExpertAssignmentMask, 11U) == 0b010U);
+
 void set_env(const char* name, const char* value) {
 #ifdef _WIN32
     (void)_putenv_s(name, value);

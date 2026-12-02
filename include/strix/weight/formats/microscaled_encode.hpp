@@ -9,6 +9,7 @@
 // lower code. Codes: nearest E2M1 of value / (scale outer), ties to even, saturating at +-6.
 // The optimal21 policy considers 4 codes below and 16 above the same center, with an expert amax floor of 1e-6.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -68,18 +69,48 @@ inline float nvfp4_outer_scale(float amax) {
     return std::max(amax / (6.0F * 448.0F), std::numeric_limits<float>::denorm_min());
 }
 
+namespace detail {
+
+// Every column in a block uses the same thresholds and reconstruction levels.
+// Build them once per candidate. Each comparison advances one E2M1 level;
+// odd thresholds include equality to reproduce ties-to-even.
+struct Nvfp4BlockScale {
+    std::array<double, 7> midpoint;
+    std::array<float, 16> decoded;
+
+    Nvfp4BlockScale(float block_scale, float outer) {
+        const double step = double{block_scale} * double{outer};
+        constexpr std::array fractions{0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0};
+        for (std::size_t i = 0; i < midpoint.size(); ++i) midpoint[i] = fractions[i] * step;
+        for (std::size_t i = 0; i < decoded.size(); ++i)
+            decoded[i] = nvfp4_value(static_cast<std::uint8_t>(i), block_scale, outer);
+    }
+
+    [[nodiscard]] std::uint8_t nearest(float value) const {
+        const auto magnitude = std::fabs(double{value});
+        const unsigned level =
+            static_cast<unsigned>(magnitude >  midpoint[0]) +
+            static_cast<unsigned>(magnitude >= midpoint[1]) +
+            static_cast<unsigned>(magnitude >  midpoint[2]) +
+            static_cast<unsigned>(magnitude >= midpoint[3]) +
+            static_cast<unsigned>(magnitude >  midpoint[4]) +
+            static_cast<unsigned>(magnitude >= midpoint[5]) +
+            static_cast<unsigned>(magnitude >  midpoint[6]);
+        return static_cast<std::uint8_t>(level | (std::signbit(value) ? 8U : 0U));
+    }
+};
+
+}  // namespace detail
+
 // Squared error of one 16-column block encoded with scale code `scale`; writes the 8 code bytes when `codes` is set.
 inline double nvfp4_block_error(const float* x, float outer, std::uint8_t scale, std::uint8_t* codes) {
     const float block_scale = scalar_float::e4m3(scale);
-    const double step = double{block_scale} * double{outer};
+    const detail::Nvfp4BlockScale candidate(block_scale, outer);
+    const bool nonzero = double{block_scale} * double{outer} > 0.0;
     double error = 0.0;
     for (std::size_t i = 0; i < kNvfp4BlockColumns; ++i) {
-        std::uint8_t code = 0;
-        if (step > 0.0) {
-            const auto magnitude = detail::nearest_scaled_code<scalar_float::e2m1, 0x07>(std::fabs(double{x[i]}), step);
-            code = static_cast<std::uint8_t>(magnitude | (std::signbit(x[i]) ? 8U : 0U));
-        }
-        const double d = double{nvfp4_value(code, block_scale, outer)} - double{x[i]};
+        const auto code = nonzero ? candidate.nearest(x[i]) : std::uint8_t{0};
+        const double d = double{candidate.decoded[code]} - double{x[i]};
         error += d * d;
         if (codes) {
             auto& byte = codes[i / 2U];

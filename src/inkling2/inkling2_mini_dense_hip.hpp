@@ -28,9 +28,10 @@ inline bool mini_hip_dense_rows_admitted(const float* input, unsigned width, uns
 
 inline hipError_t enqueue_mini_hip_dense_rows(const float* input, unsigned input_width, unsigned rows,
                                               std::span<const MiniHipDenseProjection> projections,
-                                              hipStream_t stream, bool verify = false) {
+                                              hipStream_t stream, bool verify = false,
+                                              bool packed_window = false) {
     const auto purpose = verify ? core::fma_rows::Bf16RowsPurpose::verify : core::fma_rows::Bf16RowsPurpose::automatic;
-    return core::fma_rows::enqueue_bf16_rows(input, input_width, rows, projections, kVocabulary, stream, nullptr, purpose);
+    return core::fma_rows::enqueue_bf16_rows(input, input_width, rows, projections, kVocabulary, stream, nullptr, purpose, packed_window);
 }
 
 // The epsilon of every Inkling 2 Mini RMS norm on HIP (enqueue_mini_hip_rms and the controller's row-owner norm).

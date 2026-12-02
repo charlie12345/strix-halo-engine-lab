@@ -13,6 +13,13 @@
 
 namespace strix::weight::microscaled {
 
+// One cache name for both offline preparation and the runtime loader.
+[[nodiscard]] inline std::string nvfp4_slab_cache_name(Nvfp4ScaleSearch policy, unsigned layer,
+                                                       std::string_view projection) {
+    return std::string(nvfp4_pack_identity(policy)) + "-layer" + std::to_string(layer) + "-" +
+           std::string(projection) + ".nvfp4";
+}
+
 struct Nvfp4SourceIdentity {
     Digest256 codes{}, scales{};
 };
@@ -184,13 +191,13 @@ inline bool slab_read_section(std::istream& in, std::span<std::uint8_t> bytes) {
 // publication, so it only returns success when the resulting file is usable.
 [[nodiscard]] inline Status stage_cached_nvfp4_slab(const ExpertSlabView& source, Nvfp4ScaleSearch policy,
                                                     const std::filesystem::path& path, Nvfp4Slab& slab,
-                                                    bool require_cache = false) {
+                                                    bool require_cache = false, unsigned threads = 0U) {
     Nvfp4SourceIdentity identity;
     if (const auto status = nvfp4_source_identity(source, identity); !status) return status;
     if (std::ifstream input(path, std::ios::binary); input && read_nvfp4_slab(input, source, identity, policy, slab))
         return {Error::ok, {}};
     Nvfp4Slab generated;
-    if (const auto status = transcode_slab_to_nvfp4(source, generated, 0U, policy); !status) return status;
+    if (const auto status = transcode_slab_to_nvfp4(source, generated, threads, policy); !status) return status;
 
     // Publish a complete cache file. Other processes may read the previous
     // file or stage their own image while this writer holds the temporary name.

@@ -8,7 +8,8 @@
     void STRIX_INK_PACKED_MOE(enqueue_packed_decode)(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
-                               unsigned* packed_ids, float* packed_weights, const Tail& tail) {
+                               unsigned* packed_ids, float* packed_weights, const Tail& tail,
+                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch) {
 #if defined(__HIPCC__)
         check(moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
             logits.data(), bias.data(), route.ids.data(), route.weights.data(), failure, rows, stream_));
@@ -26,17 +27,18 @@
                                                     kExpertsPerToken, kMiniRoutePruneKeep, prune,
                                                     packed_ids, packed_weights, stream_));
             enqueue_packed_experts<kMiniRoutePruneKeep>(layer, rows, input, output, packed_ids, packed_weights,
-                                                       matrices, failure, tail);
+                                                       matrices, failure, tail, scratch);
         } else {
             enqueue_packed_experts<kExpertsPerToken>(layer, rows, input, output, route.ids.data(), route.weights.data(),
-                                                    matrices, failure, tail);
+                                                    matrices, failure, tail, scratch);
         }
     }
 
     template <unsigned TopK, class Tail>
     void STRIX_INK_PACKED_MOE(enqueue_packed_experts)(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
-                                unsigned* failure, [[maybe_unused]] const Tail& tail) {
+                                unsigned* failure, [[maybe_unused]] const Tail& tail,
+                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch) {
         namespace decode = moe_core::microscaled_r1;
         using weight::microscaled::MatrixFormat;
         const auto format = weights_.expert_format(layer);
@@ -78,8 +80,8 @@
             return;
         }
         if (chunk_kind_ != MiniAppendKind::prefill) {
-            if (const auto status = moe_core::grouped_decode::try_launch<TopK>(
-                    format, rows, batch, moe_bf16_.span().size(), stream_)) {
+            if (const auto status = moe_core::grouped_decode::try_launch<kExperts, TopK>(
+                    format, rows, batch, scratch, stream_)) {
                 check(*status);
                 return;
             }

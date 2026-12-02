@@ -136,6 +136,9 @@ public:
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
           attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
+          sp4_split_k_partials_(core::sp4_split_k_workspace_floats(max_rows_,
+              2U * core::sp4_projection_panels(kQueryWidth) + 2U * core::sp4_projection_panels(kKvWidth),
+              weights.sp4_split_k_units())),
 #endif
           lag_weights_(kPhysicalLayers * kMiniConvLayerElements),
           matrices_(kPhysicalLayers * kExperts), route_data_(route_elements(max_rows_, tiles_)),
@@ -629,7 +632,8 @@ public:
         using enum core::fma_rows::WideBf16Verify;
         if (plan == refused)
             throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
-        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight));
+        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight,
+                                         programs_.packs_resident_verify_dense()));
 #else
         const auto route = cuda_dense_rows();
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream,
@@ -1253,12 +1257,14 @@ private:
     void enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
-                               unsigned* packed_ids, float* packed_weights, const Tail& tail);
+                               unsigned* packed_ids, float* packed_weights, const Tail& tail,
+                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
 
     template <unsigned TopK, class Tail>
     void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
-                                unsigned* failure, [[maybe_unused]] const Tail& tail);
+                                unsigned* failure, [[maybe_unused]] const Tail& tail,
+                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
 #endif
 
 #if defined(__HIPCC__)
@@ -1311,9 +1317,11 @@ private:
 #if !defined(__HIPCC__)
     [[nodiscard]] serve::ResidentDenseRows cuda_dense_rows() const noexcept {
         static_assert(serve::ResidentDensePolicy::short_rows == cuda_core::kMaxShortRows);
-        return dense_policy_.packed_route(chunk_kind_, route_.packed_moe, chunk_rows_);
+        return dense_policy_.packed_route(chunk_kind_, route_.packed_moe, chunk_rows_,
+                                          programs_.packs_resident_verify_dense());
     }
     [[nodiscard]] const device::Profile* cuda_rows_profile(serve::ResidentDenseRows route) const noexcept {
+        if (route == serve::ResidentDenseRows::packed_window) return programs_.resident_verify_dense_profile();
         return route == serve::ResidentDenseRows::automatic ? nullptr : step_projection_profile();
     }
 #endif
@@ -1418,6 +1426,7 @@ private:
     mini_gpu::Buffer<float> controller_, attention_;
 #if defined(__HIPCC__)
     mini_gpu::Buffer<float> attention_partials_;
+    mini_gpu::Buffer<float> sp4_split_k_partials_;
 #endif
     mini_gpu::Buffer<float> lag_weights_;
     mini_gpu::Buffer<MiniMoeExpert> matrices_;

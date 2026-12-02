@@ -5,6 +5,7 @@
 #include "core/row_transforms.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lowprec/q6p32_pack.hpp"
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/weight/source.hpp"
@@ -76,6 +77,15 @@ struct Workspace {
     gpu::Buffer<float> a8_scales;
 };
 
+// Scalar view for a one-time fold over the same resident row image.
+struct RowWeightScalarMatrix {
+    operand::Bound weights;
+
+    __device__ float load(std::size_t row, unsigned column) const {
+        return operand::value(weights, row, column);
+    }
+};
+
 // The shared preparation contract can carry this storage through the same
 // ResidentMatrixView used by other packed linears. Only this binder may
 // dispatch these identities.
@@ -83,7 +93,7 @@ struct Workspace {
     switch (format) {
         case TensorWeight::int8_row: return {"strix.int8_row", 1};
         case TensorWeight::e4m3_row: return {"strix.e4m3_row", 1};
-        case TensorWeight::w6_group32: return {"strix.q6p32", 1};
+        case TensorWeight::w6_group32: return weight::kQ6P32WeightStorage;
         case TensorWeight::w8_group32: return weight::kQ8WeightStorage;
         case TensorWeight::bf16: return weight::kBf16WeightStorage;
     }
@@ -106,7 +116,8 @@ struct Workspace {
 class Image {
 public:
     [[nodiscard]] static std::unique_ptr<Image> load(TensorWeight format, Device device,
-        const weight::Slice& source, unsigned outputs, unsigned inputs, gpu::Stream stream, bool activation8 = false) {
+        const weight::Slice& source, unsigned outputs, unsigned inputs, gpu::Stream stream, bool activation8 = false,
+        TensorSchedule schedule = TensorSchedule::incumbent, const std::optional<weight::Slice>& packed_w6 = std::nullopt) {
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);
         const auto wide = activation8 ? tensor_w8a8_activation(format, device.caps, inputs) : TensorActivation::bf16;
         const auto source_row = std::uint64_t{inputs} * sizeof(std::uint16_t);
@@ -116,37 +127,48 @@ public:
         if (activation8 && wide == TensorActivation::bf16)
             throw std::invalid_argument("unsupported W8A8 tensor projection shape or device");
 
+        const bool group6 = format == TensorWeight::w6_group32;
+        if (!group6 && (schedule != TensorSchedule::incumbent || packed_w6))
+            throw std::invalid_argument("Q6P32 schedule or pack requires W6 weights");
+        const auto w6_bytes = group6 ? w6::storage_bytes(outputs, inputs) : 0U;
+        if (group6 && w6_bytes == 0U)
+            throw std::invalid_argument("invalid Q6P32 image geometry");
+        const auto operand = format == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
+        const auto layout = row_weight_image_layout(operand, outputs, inputs);
 #if defined(__HIPCC__)
         if (!body::available(format)) throw std::invalid_argument("tensor projection requires the bound RDNA WMMA layout");
-        const auto tile = core::f16_tile_gemm::kBN;
-        const auto layout = row_weight_image_layout(int8_row_weight, outputs, inputs);
-        const auto sizes = format == TensorWeight::w6_group32 ? w6::storage_bytes(outputs, inputs) :
+        const auto tile = schedule == TensorSchedule::incumbent ? core::f16_tile_gemm::kBN : kTensorW6HipTile;
+        const auto sizes = group6 ? w6_bytes :
             format == TensorWeight::w8_group32 ? std::size_t{outputs} * core::onfly::q8_row_bytes(inputs) : layout.bytes;
         auto image = std::unique_ptr<Image>(new Image(format, outputs, inputs,
-            tensor_projection_splits(outputs, inputs, device.units, tile), sizes));
-        if (format == TensorWeight::w6_group32) {
-            image->w6_ = body::ResidentImage::from_bf16_slice(source, outputs, inputs, stream);
-            if (!image->w6_) throw std::runtime_error("could not stage Q6P32 tensor projection");
+            tensor_projection_splits(outputs, inputs, device.units, tile), sizes, schedule));
+        if (group6) {
+            image->stage_group6(source, packed_w6, stream);
         } else if (format == TensorWeight::w8_group32) {
             image->stage_group8(source, stream);
         } else {
-            image->stage_row_weight(int8_row_weight, layout, source, stream);
+            image->stage_row_weight(operand, layout, source, stream);
         }
 #else
-        const auto operand = format == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
-        const auto layout = row_weight_image_layout(operand, outputs, inputs);
         constexpr auto tile = body::detail::kTileN * body::detail::kWarpsPerBlock;
         auto image = std::unique_ptr<Image>(new Image(format, outputs, inputs,
-            tensor_projection_splits(outputs, inputs, device.units, tile), layout.bytes));
-        const auto contract = GemmQContract{.a = {Format::bf16}, .b = operand, .output = Format::fp32};
-        gpu::check(body::prepare_row_weight(contract, row_weight_plan(1, outputs, inputs, image->splits_),
-                                           cap->pdl, image->launch_, reuse_row_weights() ? 2U * device.units : 0U),
-                   "bind tensor projection body");
-        if (wide != TensorActivation::bf16)
-            gpu::check(body::prepare_row_weight_a8(operand, inputs, image->launch_.pdl, image->wide_launch_),
-                       "bind W8A8 tensor projection body");
-        image->stage_row_weight(operand, layout, source, stream);
-        image->resolution_ = {{contract, cap->identity, MatrixClass::bf16, Tier::fast, true}, Body::native};
+            tensor_projection_splits(outputs, inputs, device.units, tile), group6 ? w6_bytes : layout.bytes, schedule));
+        const auto plan = row_weight_plan(1, outputs, inputs, image->splits(1U));
+        const auto reuse = reuse_row_weights() ? 2U * device.units : 0U;
+        if (group6) {
+            gpu::check(body::prepare_q6p_row_weight(plan, device.caps, cap->pdl, image->launch_, reuse),
+                       "bind W6 tensor projection body");
+            image->stage_group6(source, packed_w6, stream);
+        } else {
+            const auto contract = GemmQContract{.a = {Format::bf16}, .b = operand, .output = Format::fp32};
+            gpu::check(body::prepare_row_weight(contract, plan, cap->pdl, image->launch_, reuse),
+                       "bind tensor projection body");
+            if (wide != TensorActivation::bf16)
+                gpu::check(body::prepare_row_weight_a8(operand, inputs, image->launch_.pdl, image->wide_launch_),
+                           "bind W8A8 tensor projection body");
+            image->stage_row_weight(operand, layout, source, stream);
+            image->resolution_ = {{contract, cap->identity, MatrixClass::bf16, Tier::fast, true}, Body::native};
+        }
 #endif
         image->wide_activation_ = wide;
         return image;
@@ -160,33 +182,36 @@ public:
     [[nodiscard]] unsigned outputs() const noexcept { return outputs_; }
     [[nodiscard]] TensorWeight format() const noexcept { return format_; }
     [[nodiscard]] std::size_t bytes() const noexcept { return storage_bytes_; }
-    [[nodiscard]] unsigned splits() const noexcept { return splits_; }
+    [[nodiscard]] unsigned splits(unsigned rows = 1U) const noexcept {
+        return tensor_projection_live_splits(schedule_, rows, inputs_, splits_);
+    }
 
     [[nodiscard]] weight::ResidentMatrixView matrix() const noexcept {
-        const auto* data = bytes_.data();
 #if defined(__HIPCC__)
-        if (w6_) data = w6_->view().base;
         const auto row_bytes = packed_.row_stride_bytes != 0U ? packed_.row_stride_bytes : storage_bytes_ / outputs_;
 #else
-        const auto row_bytes = inputs_;  // scales follow the entire code plane
+        const auto row_bytes = format_ == TensorWeight::w6_group32 ? storage_bytes_ / outputs_ : inputs_;
 #endif
-        return {{data, storage_bytes_}, storage_id(format_), outputs_, inputs_, row_bytes};
+        return {{bytes_.data(), storage_bytes_}, storage_id(format_), outputs_, inputs_, row_bytes};
     }
 
-#if defined(__HIPCC__)
-    [[nodiscard]] q6p::Tensor w6_weights() const noexcept { return w6_ ? w6_->view() : q6p::Tensor{}; }
-#else
-    [[nodiscard]] body::RowWeightScalarMatrix scalar_weights() const noexcept {
-        return {{launch_.contract.b, packed_}};
+    [[nodiscard]] q6p::Tensor w6_weights() const noexcept {
+        if (format_ != TensorWeight::w6_group32) return {};
+        return {bytes_.data(), outputs_, inputs_, q6p::Kind::q6p32};
     }
-#endif
+
+    [[nodiscard]] RowWeightScalarMatrix scalar_weights() const noexcept {
+        return {{format_ == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight, packed_}};
+    }
 
     void include_workspace(WorkspaceShape& shape, unsigned max_rows) const {
         const auto format = activation(max_rows);
         const auto rows = std::min(max_rows, tensor_projection_chunk_rows(format));
         const bool wide = format != TensorActivation::bf16;
         const auto a16_rows = wide ? kTensorW8A16MaxRows : rows;
-        const auto plan = row_weight_plan(a16_rows, outputs_, inputs_, splits_);
+        const auto split_rows = schedule_ == TensorSchedule::w6_attention_output
+            ? std::min(a16_rows, kTensorW6SmallRows) : a16_rows;
+        const auto plan = row_weight_plan(split_rows, outputs_, inputs_, splits(split_rows));
         if (!plan) throw std::invalid_argument("invalid tensor projection workspace");
         shape.activations = std::max(shape.activations, std::size_t{a16_rows} * inputs_);
         shape.partials = std::max(shape.partials, plan.scratch_bytes / sizeof(float));
@@ -208,11 +233,11 @@ public:
             return core::row_transforms::invalid;
 #if defined(__HIPCC__)
         const body::detail::PackedProjection projection{
-            w6_ ? w6_->view().base : bytes_.data(), outputs_, inputs_, output, output_pitch, epilogue, softcap,
+            bytes_.data(), outputs_, inputs_, output, output_pitch, epilogue, softcap,
             static_cast<const float*>(packed_.scales)};
         if (wide) return hip_backend::row_weight_a8::enqueue(projection, work.narrow(), rows, stream);
-        return body::project_packed(projection, work.activations.data(), rows, splits_, format_,
-                                    work.partials.span(), stream);
+        return body::project_packed(projection, work.activations.data(), rows, splits(rows), format_,
+                                    work.partials.span(), stream, schedule_ != TensorSchedule::incumbent);
 #else
         const auto tail = epilogue == TensorEpilogue::bf16_softcap ? RowWeightEpilogue::bf16_softcap :
             epilogue == TensorEpilogue::bf16 ? RowWeightEpilogue::bf16 : RowWeightEpilogue::raw;
@@ -224,7 +249,9 @@ public:
             return body::enqueue_row_weight_a8(wide_launch_, args, stream, tail, softcap);
         }
         auto launch = launch_;
-        launch.plan = row_weight_plan(rows, outputs_, inputs_, splits_);
+        launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
+        if (format_ == TensorWeight::w6_group32)
+            return body::enqueue_q6p_row_weight(launch, w6_weights(), args, work.partials.span(), stream, tail, softcap);
         return body::enqueue_row_weight(launch, resolution_, args, work.partials.span(), stream, tail, softcap);
 #endif
     }
@@ -247,9 +274,37 @@ public:
     }
 
 private:
-    Image(TensorWeight format, unsigned outputs, unsigned inputs, unsigned splits, std::size_t bytes)
-        : format_(format), outputs_(outputs), inputs_(inputs), splits_(splits), storage_bytes_(bytes),
-          bytes_(format == TensorWeight::w6_group32 ? 0U : bytes) {}
+    Image(TensorWeight format, unsigned outputs, unsigned inputs, unsigned splits, std::size_t bytes,
+        TensorSchedule schedule)
+        : format_(format), schedule_(schedule), outputs_(outputs), inputs_(inputs), splits_(splits),
+          storage_bytes_(bytes), bytes_(bytes) {}
+
+    void stage_group6(const weight::Slice& source, const std::optional<weight::Slice>& packed, gpu::Stream stream) {
+        const auto upload = [&](std::size_t offset, std::span<const std::uint8_t> bytes) {
+            gpu::copy(bytes_.data() + offset, bytes.data(), bytes.size(), gpu::host_to_device, stream);
+            gpu::synchronize(stream);
+            return weight::Status{weight::Error::ok, {}};
+        };
+        if (!packed) {
+            const auto status = w6::stage_bf16(source, outputs_, inputs_, upload);
+            if (!status) throw std::runtime_error("stage Q6P32 tensor projection: " + status.detail);
+            return;
+        }
+        if (packed->range.bytes != storage_bytes_)
+            throw std::invalid_argument("Q6P32 pack does not match the resident image size");
+        std::vector<std::uint8_t> staging(std::min(storage_bytes_, std::size_t{1} << 20U));
+        const auto raw = std::as_writable_bytes(std::span(staging));
+        for (std::size_t offset = 0U; offset < storage_bytes_;) {
+            const auto count = std::min(staging.size(), storage_bytes_ - offset);
+            weight::Slice chunk;
+            if (const auto status = weight::subslice(*packed, {offset, count}, chunk); !status)
+                throw std::runtime_error("slice Q6P32 packed weights: " + status.detail);
+            if (const auto status = weight::read_slice(chunk, raw.first(count)); !status)
+                throw std::runtime_error("read Q6P32 packed weights: " + status.detail);
+            (void)upload(offset, std::span(staging).first(count));
+            offset += count;
+        }
+    }
 
     void stage_row_weight(Operand operand, RowWeightImageLayout layout, const weight::Slice& source, gpu::Stream stream) {
         const auto status = stage_bf16_row_weights(operand, source, outputs_, inputs_,
@@ -291,7 +346,6 @@ private:
         }
     }
 
-    std::unique_ptr<body::ResidentImage> w6_;
 #else
     body::RowWeightLaunch launch_;
     body::RowWeightA8Launch wide_launch_;
@@ -300,6 +354,7 @@ private:
     OperandView packed_{};
     TensorActivation wide_activation_{};
     TensorWeight format_;
+    TensorSchedule schedule_;
     unsigned outputs_, inputs_, splits_;
     std::size_t storage_bytes_;
     gpu::Buffer<std::uint8_t> bytes_;

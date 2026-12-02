@@ -3,6 +3,7 @@
 #include "serve/resident_decoder.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/prefill_group_rows.hpp"
+#include "strix/serve/startup_phases.hpp"
 #include "core/lowprec_resident_projection.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "strix/attn/prepared_lanes.hpp"
@@ -45,8 +46,10 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
               kv_host_tail_rows, paged_kv ? Model::head_width : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows),
               paged_kv ? resident_page_rows(true, kv_form, slot_capacity != 0U) : attn::kv_grouped_rows::page_rows),
       resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),
-      weight_plan_(Model::read_weight_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts,
-                                          cold_layers, tensor_formats, narrow_policy, affine_dir)),
+      weight_plan_(measure_startup("weights_open_plan", [&] {
+          return Model::read_weight_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts,
+                                         cold_layers, tensor_formats, narrow_policy, affine_dir);
+      })),
       weight_storage_(weight_plan_),
       activations_(Model::activation_elements(max_rows_)),
       history_backup_(session::cache_buffer_elements<float>(layout_.convolution_elements())),
@@ -58,10 +61,14 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
 #if !defined(__HIPCC__)
       token_ids_(max_rows_),
 #endif
-      weights_(weight_storage_.upload(stream_.get(), controller_one_plane, lowbit, tensor_formats.attention())),
+      weights_(measure_startup("weights_upload", [&] {
+          return weight_storage_.upload(stream_.get(), controller_one_plane, lowbit, tensor_formats.attention());
+      })),
       tensor_formats_(tensor_formats),
-      tensor_weights_(tensor_formats.target() ? std::make_unique<TargetTensorWeights>(
-          checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows, max_rows_, stream_.get()) : nullptr),
+      tensor_weights_(tensor_formats.target() ? measure_startup("weights_projection_images", [&] {
+          return std::make_unique<TargetTensorWeights>(checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows,
+                                                       max_rows_, stream_.get());
+      }) : nullptr),
       backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && replayable_kv() && cold_layers == 0U,
                admits_served_route(served_route) || explicit_packed_cohort, lowbit.arithmetic, verify_limit_,
                cold_layers ? std::function<void(unsigned)>{[this](unsigned layer) {
@@ -556,7 +563,7 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
 
 #if !defined(__HIPCC__)  // declared for the CUDA build only (resident_decoder.hpp)
 template <class Binding>
-unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
+unsigned ResidentDecoder<Binding>::prewarm_window_programs(StartupWindowWarmup mode) {
     auto& state = slots_.front()->state();
     if (!window_programs_ || !backend_.programs().step_graphs() || state.committed() != 0U || state.staged()) return 0U;
     const bool screened = !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
@@ -567,11 +574,28 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
     }
     const auto before = backend_.programs().window_graphs().instantiations();
     const std::array<unsigned, Model::wide_verify_rows> ids{};
-    for (unsigned rows = 2U; rows <= max_verify_rows(); ++rows) {
-        (void)forward_rows(ids.data(), rows, LogitRows::all);
-        reset_slot(0U);
+    unsigned active_rows = 0U;
+    const auto record_failure = [&](std::string reason) {
+        profile::record_decline({"serve-verify-window-prewarm", "on", "failed", profile::DeclineOrigin::backend,
+            "rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
+    };
+    try {
+        const unsigned limit = max_verify_rows();
+        for (unsigned rows = 2U; rows <= limit; ++rows) {
+            if (!warm_startup_window(mode, rows, limit)) continue;
+            active_rows = rows;
+            (void)forward_rows(ids.data(), rows, LogitRows::all);
+            reset_slot(0U);
+        }
+        device::native::synchronize(stream_.get());
+    } catch (const std::exception& error) {
+        const char* message = error.what();
+        record_failure(*message ? message : "device verification failed");
+        throw;
+    } catch (...) {
+        record_failure("unknown exception during device verification");
+        throw;
     }
-    device::native::synchronize(stream_.get());
     return backend_.programs().window_graphs().instantiations() - before;
 }
 #endif
@@ -1712,18 +1736,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
         // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
         if (lanes_screened) {
-#if defined(__HIPCC__)
-            greedy_.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
-                return screen_->enqueue_lanes(hidden.data(), rows, Model::hidden_width, replies, stream_.get(),
-                                              resident_batched_head_enabled());
-            }, !device_only);
-#else
-            greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
-                return screen_->enqueue(hidden.data(),
-                    ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), rows,
-                    Model::hidden_width);
-            }, stream_.get(), !device_only);
-#endif
+            enqueue_screened_rows(hidden.data(), rows, greedy_, !device_only);
         } else {
 #if defined(__HIPCC__)
             project_head_rows(hidden.data(), rows, logits);

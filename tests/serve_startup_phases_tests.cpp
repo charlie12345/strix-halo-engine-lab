@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -64,6 +66,23 @@ int main() {
         try { (void)bad.get(); } catch (const std::runtime_error&) { thrown = true; }
         require(thrown, "work failure is rethrown at get()");
     }
+
+    using strix::serve::load_startup_assets;
+    std::promise<void> primary_started;
+    auto primary_ready = primary_started.get_future();
+    auto pair = load_startup_assets([&] {
+        require(primary_ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                "the primary runs before the auxiliary is joined");
+        return std::this_thread::get_id();
+    }, [&] { primary_started.set_value(); return std::make_unique<int>(3); }, true);
+    require(pair.first != caller && *pair.second == 3, "assets are both published, including the move-only primary");
+
+    int step = 0;
+    const auto serial = load_startup_assets([&] { return ++step; }, [&] { return ++step; }, false);
+    require(serial == std::pair{1, 2}, "serial assets keep the auxiliary-first order");
+    int asset = 7;
+    int& same = strix::serve::measure_startup("test_ref", [&]() -> int& { return asset; });
+    require(&same == &asset, "timing preserves reference-returning bindings");
     std::puts("serve startup phases: PASS");
     return 0;
 }

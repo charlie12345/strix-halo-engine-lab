@@ -124,7 +124,7 @@ protected:
 class ResidentLaneFixture : public FakeBackend {
 public:
     ResidentLaneFixture() : FakeBackend(1U, 8U, 23U) {}
-    [[nodiscard]] bool resident_draft_available(bool sampled) const override { return sampled; }
+    [[nodiscard]] bool resident_draft_available(bool sampled) const override { return sampled || greedy; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
     [[nodiscard]] bool samples_on_device() const override { return true; }
 
@@ -138,8 +138,11 @@ public:
     strix::exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops,
         strix::TokenSampler* sampler) override {
+        ++native_attempts;
         if (fail) throw std::runtime_error("injected device failure");
-        check(sampler && sampler->policy().temperature == 0.6F, "resident hook receives request sampler");
+        if (decline) return {};
+        check(greedy ? sampler == nullptr : sampler && sampler->policy().temperature == 0.6F,
+              "resident hook receives the request sampling mode");
         auto& ctx = ctx_.at(lane);
         check(ctx.size() == position, "resident hook consumes the committed frontier");
         const auto width = std::min(room, 4U);
@@ -161,8 +164,13 @@ public:
         ++native_passes;
         return reply;
     }
-    std::uint32_t sampled_token = 0U, native_passes = 0U;
-    bool fail = false;
+    std::vector<strix::spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t, std::uint64_t) override {
+        ++chain_probes;
+        return {};
+    }
+
+    std::uint32_t sampled_token = 0U, native_passes = 0U, native_attempts = 0U, chain_probes = 0U;
+    bool fail = false, greedy = false, decline = false;
 };
 
 class ProposalDepthFixture : public FakeBackend {
@@ -453,6 +461,31 @@ void test_sampled_resident_lane() {
     results = decoder.take_finished();
     check(results.size() == 1U && !results.front().error.empty() && results.front().ids.empty() && backend.releases == 2U,
           "failed resident window retires only its request");
+}
+
+void test_named_block_lane() {
+    CohortRequest request{1U, {1U, 3U, 4U, 5U}, 12U, {}};
+    request.stop.push_back(solo(request, 23U)[8]);
+    const auto expected = solo(request, 23U);
+    for (const bool decline : {false, true}) {
+        ResidentLaneFixture backend;
+        backend.greedy = true;
+        backend.decline = decline;
+        CohortConfig config;
+        config.context_draft = true;
+        config.lane_speculation.enabled = true;
+        config.lane_speculation.model_only = true;
+        CohortDecoder decoder(backend, config);
+        decoder.submit(request);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && results.front().error.empty() && results.front().ids == expected &&
+              expected.back() == request.stop.front(), "named block preserves greedy IDs and stop across fallback");
+        check(backend.native_attempts > 0U && backend.chain_probes == 0U,
+              "named block never starts a foreground lookup probe");
+        check(decline ? backend.native_passes == 0U && backend.max_total == 1U : backend.native_passes > 0U,
+              "a declined resident transaction leaves one ordinary target row");
+    }
 }
 
 class SampledWindowFixture final : public FakeBackend {
@@ -2644,6 +2677,7 @@ int main() {
     test_proposal_depth();
     test_resident_round_inputs();
     test_sampled_resident_lane();
+    test_named_block_lane();
     test_batched_sampled_windows();
     test_sampled_resident_round();
     test_draft_premium_gate(false);

@@ -8,6 +8,7 @@
 #include "strix/serve/device_sampled_windows.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
+#include "strix/serve/startup_warmup.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -19,6 +20,7 @@
 #include "core/cohort_greedy_prefix.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/weight/levers.hpp"
 #include "serve/speculative_round.hpp"
 #include "serve/speculative_target_preview.hpp"
@@ -45,6 +47,7 @@
 #include "strix/exec/verify_program.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 
 #if !defined(__HIPCC__)
 #include "cuda/core/step_inputs.cuh"
@@ -836,14 +839,14 @@ public:
     // staged verify window runs eagerly.
     void set_window_programs(bool enabled) noexcept { window_programs_ = enabled && kv_windows_supported(); }
     [[nodiscard]] bool window_programs() const noexcept { return window_programs_; }
-    // Capture the verify window program of every width 2..max_verify_rows() before the first request (load time, slot 0
-    // empty): the first window of a width otherwise captures inside the timed decode (+18..+28 ms per width on the RTX
+    // Capture selected verify window programs before the first request (load time, slot 0 empty). A deferred width
+    // captures on first use (+18..+28 ms per width on the RTX
     // PRO, q53), and those one-time walls steered the arbiter's probe episodes (the q53 / q60 collapses, the q62 prose
     // deficit). Each width runs one staged window of token 0 at position 0 through the program route, then the slot is
     // reset (fresh frontier, histories cleared; the prompt overwrites the rows and taps it wrote). The head form is
     // settled first as the greedy one-row decode step would settle it, so that step does not drop the programs again.
     // Returns the number of widths captured (0: programs off, graphs off, or not at load).
-    unsigned prewarm_window_programs();
+    unsigned prewarm_window_programs(StartupWindowWarmup mode = StartupWindowWarmup::all);
     // Verify window programs captured over this decoder's lifetime (prewarm included): a count that does not grow during
     // a timed decode shows that no capture wall entered it.
     [[nodiscard]] unsigned window_program_captures() const noexcept {
@@ -1128,7 +1131,7 @@ public:
 
     template <class Pass, class Submit>
     void stage_resident_draft(Pass& pass, Submit&& submit, unsigned first, unsigned width,
-                              session::ResidentVerifyTransaction& transaction) {
+                              session::ResidentVerifyTransaction& transaction, bool served_block) {
         auto& state = slots_.front()->state();
         pending_scores_ = {};
         last_logit_rows_ = 0U;
@@ -1138,7 +1141,16 @@ public:
         const auto ws = workspace(&state);
         pass.bind_history(state, ws.convolution_checkpoint);
         const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
-        auto program = window_program(state, std::span(placeholder).first(width), width, false, false);
+        const bool screened = served_block && spec::served_block_screened_head_enabled() && pass.greedy_head() &&
+            !has_tensor_head() &&
+            !backend_.lowbit_applies(ResidentAppendKind::verify, width) && screen_ &&
+#if defined(__HIPCC__)
+            verify_lanes_pick_ && width <= verify_screen_lanes();
+#else
+            head_.reason == HeadReason::lever && width <= screen_->max_lanes();
+#endif
+        pass.use_forward_picks(screened);
+        auto program = window_program(state, std::span(placeholder).first(width), width, screened, false);
         if (!program) throw std::logic_error("resident verify window has no device binding");
         const typename Programs::ResidentWindowSubmit enqueue = std::forward<Submit>(submit);
         const std::function<void()> wait = [&] { pass.wait(); };
@@ -1146,6 +1158,7 @@ public:
         program->resident_submit = &enqueue;
         program->resident_finish = &wait;
         program->resident_checkpoint = pass.captures_io();
+        program->pack_dense = served_block && resident_block_verify_dense_enabled();
         backend_.programs().set_window_program(&*program);
         struct ClearWindow {
             Programs& programs;
@@ -1158,6 +1171,10 @@ public:
         transaction.submit();
         forward.append({first, width}, embeddings, hidden_.span().first(elements),
             [&](session::KvAppendChunk, ConstRows rows) {
+                if (screened) {
+                    enqueue_screened_rows(rows.data(), width, *pass.greedy_head(), Backend::kBackendHip);
+                    return;
+                }
 #if defined(__HIPCC__)
                 project_head_rows(rows.data(), width, scores);
 #else
@@ -1264,7 +1281,20 @@ public:
     void enable_block_scaled_moe_decode()
         requires requires(Backend& backend) { backend.enable_block_scaled_moe_decode(); }
     {
-        backend_.enable_block_scaled_moe_decode();
+        const auto record_failure = [](std::string reason) {
+            profile::record_decline({std::string(lowprec::kBlockScaledDecodeIdentity), "on", "failed",
+                profile::DeclineOrigin::load, {}, std::move(reason)}, std::cerr);
+        };
+        try {
+            backend_.enable_block_scaled_moe_decode();
+        } catch (const std::exception& error) {
+            const char* message = error.what();
+            record_failure(*message ? message : "resident expert bank admission failed");
+            throw;
+        } catch (...) {
+            record_failure("unknown exception during resident expert bank admission");
+            throw;
+        }
     }
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
     // Bind the numerical policy before any resident programs are captured.
@@ -1771,6 +1801,22 @@ private:
             note_resident_head(ResidentHeadPath::tensor, rows, resident_head_batches(
                 rows, lowprec::tensor_projection_chunk_rows(tensor_weights_->head->activation(rows))));
         return true;
+    }
+
+    // A pick-only verify and a mixed cohort use the same device head output.
+    void enqueue_screened_rows(const float* input, unsigned rows, core::ResidentGreedy& greedy,
+                              bool readback = true) {
+#if defined(__HIPCC__)
+        greedy.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
+            return screen_->enqueue_lanes(input, rows, Model::hidden_width, replies, stream_.get(),
+                                          resident_batched_head_enabled());
+        }, readback);
+#else
+        greedy.enqueue_produced_rows(rows, [&](std::uint32_t* tokens) {
+            return screen_->enqueue(input, ::strix::cuda::core::head_argmax::EmitIndexOrNone{tokens},
+                                    stream_.get(), rows, Model::hidden_width);
+        }, stream_.get(), readback);
+#endif
     }
 
     bool try_project_batched_head(const float* input, unsigned rows, std::span<float> scores) {

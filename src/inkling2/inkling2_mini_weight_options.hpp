@@ -39,53 +39,18 @@
 
 namespace strix::inkling2 {
 
-struct MiniTensorWeights {
-    lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
-    bool activation8{};
-
-    [[nodiscard]] bool attention() const noexcept {
-        return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
-    }
-    [[nodiscard]] bool target() const noexcept { return head != lowprec::TensorWeight::bf16 || attention(); }
-};
+using MiniTensorWeights = profile::TensorW6Weights;
 
 inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip) {
     namespace formats = model_data::inkling2_mini::weights::tensor_formats;
     using lowprec::tensor_weight;
-    const bool lossy = tier.profile == profile::Name::fast || tier.profile == profile::Name::turbo;
-    const auto selected = [&](std::string_view name) {
-        const auto* entry = tier.find(name);
-        if (!entry || entry->value == "0" || entry->value == "off") return false;
-        if (entry->value != "1" || !lossy)
-            throw std::invalid_argument(std::string(name) + " requires value 1 under FAST or TURBO");
-        return true;
-    };
-    MiniTensorWeights out;
-    if (selected(kMiniTensorHead))
-        out.head = tensor_weight(hip ? formats::hip::head : formats::cuda::head);
-    if (selected(kMiniTensorAttention)) {
-        out.qkvr = tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr);
-        out.wo = tensor_weight(hip ? formats::hip::wo : formats::cuda::wo);
-    }
-    if (selected(kMiniTensorDraft))
-        out.drafter = tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter);
-    out.activation8 = selected(kMiniTensorW8A8);
-    if (out.activation8 && !out.target())
-        throw std::invalid_argument("STRIX_INK_TENSOR_W8A8 requires a tensor head or attention image");
-    if (out.activation8 && hip) {
-        const auto row_int8 = lowprec::TensorWeight::int8_row;
-        if (out.head != lowprec::TensorWeight::bf16) out.head = row_int8;
-        if (out.attention()) out.qkvr = out.wo = row_int8;
-    }
-    return out;
-}
-
-// Tensor images belong to an instance. Resolve them against its device and
-// admitted extent before allocating or capturing any forward.
-inline MiniTensorWeights mini_tensor_weights(profile::Inputs inputs, bool hip, std::string_view device,
-    weight::WeightLoadExtent extent) {
-    inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device};
-    return mini_tensor_weights(profile::resolve(kMiniProfile, inputs), hip);
+    const auto incumbent = profile::resolve_tensor_weights(tier,
+        {kMiniTensorHead, kMiniTensorAttention, kMiniTensorDraft, kMiniTensorW8A8},
+        {tensor_weight(hip ? formats::hip::head : formats::cuda::head),
+         tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
+         tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),
+         tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip);
+    return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft);
 }
 
 struct MiniWeightOptions {
@@ -209,6 +174,11 @@ inline bool mini_promotion_key_wanted() {
     return profile::promotion_key_wanted(kMiniProfile.ladder, request != nullptr ? request : "");
 }
 
+inline bool mini_tensor_promotion_key_wanted() {
+    const char* request = strix::profile::promotion_key_request();
+    return profile::promotion_key_wanted(kMiniTensorFormatBands, request != nullptr ? request : "");
+}
+
 // The decode-only qualification arm keeps the incumbent BF16 tensors beside the compact
 // tensors. Ordinary weight qualification replaces the selected tensors.
 struct MiniLowBitRows {
@@ -216,6 +186,7 @@ struct MiniLowBitRows {
     std::shared_ptr<const weight::LowbitPack> admitted{};
     core::LowBitArithmetic arithmetic = kMiniLowBitArithmetic;
     std::optional<MiniLowBitTiming> timing{};
+    unsigned sp4_split_k_units{};
 };
 
 inline weight::WeightLoadPlan mini_lowbit_receipt_plan(
@@ -733,6 +704,12 @@ inline bool mini_window_programs_requested() {
     const char* value = strix::envcfg::text("STRIX_INKLING_WINDOW_PROGRAMS");
     return !(value && std::string_view(value) == "0");
 }
+// The KV the identity fixture proves for window programs: linear BF16 on the device, no mapped host tail. Paged or
+// quantised KV (resident replay may still bind it, serve::resident_kv_windows_supported) declines the window programs
+// in the command line and in the server alike.
+inline bool mini_window_programs_kv_proven(kv::Form form, bool paged, bool host_tail) noexcept {
+    return form == kv::Form::bf16 && !paged && !host_tail;
+}
 inline bool mini_window_programs_proven(bool combine_image, bool prepared_round_fold, bool narrow_experts,
                                         bool controller_one_plane, moe_core::grouped_w4a4::Activations moe_w4a4,
                                         bool attn_projected_bias, weight::RoleStorage storage) {
@@ -1143,6 +1120,15 @@ inline profile::Resolution mini_resolve_decode_weights(const MiniWeightOptions& 
     inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, execution};
     inputs.regime.promotion_execution = promoted;
     return resolve_mini_weight_profile(options, inputs, engine);
+}
+
+// Bind resident images to the same decode regime as the other resident weight choices.
+inline MiniTensorWeights mini_tensor_weights(const MiniWeightOptions& options, bool hip, std::string_view device,
+    weight::WeightLoadExtent extent, const MiniPromptExecution& run = {}) {
+    const auto resolved = mini_resolve_decode_weights(options, device, extent, run);
+    if (run.promotion != nullptr && run.promotion->known())
+        mini_print_promotion_receipt(resolved, profile::Phase::decode);
+    return mini_tensor_weights(resolved, hip);
 }
 
 inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::string_view device,

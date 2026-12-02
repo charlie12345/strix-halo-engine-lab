@@ -16,6 +16,7 @@
 
 #include "core/row_transforms.hpp"
 #include "core/lowprec_resident_projection.hpp"
+#include "strix/env_flags.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 #include "spec/dflash/resident_plan.hpp"
 #include "spec/lane/resident_block_replies.hpp"
@@ -414,6 +415,8 @@ private:
         if (format == lowprec::TensorWeight::bf16) return {};
         const auto device = tensor_projection::Device::current();
         TensorLayers packed;
+        const bool w6 = format == lowprec::TensorWeight::w6_group32;
+        lowprec::w6::Pack pack(w6 ? envcfg::text("STRIX_TENSOR_W6_DRAFT_PACK") : nullptr);
         packed.linears.resize(config.layers);
         for (unsigned layer = 0U; layer < config.layers; ++layer) {
             for (std::size_t i = 0U; i < kLayerLinearNames.size(); ++i) {
@@ -422,8 +425,11 @@ private:
                 if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
                     tensor->shape.dims[0] > UINT32_MAX || tensor->shape.dims[1] > UINT32_MAX)
                     throw std::invalid_argument("invalid source for packed DFlash tensor " + name);
-                auto image = TensorLayers::Image::load(format, device, tensor->payload,
-                    static_cast<unsigned>(tensor->shape.dims[0]), static_cast<unsigned>(tensor->shape.dims[1]), stream);
+                const auto n = static_cast<unsigned>(tensor->shape.dims[0]);
+                const auto k = static_cast<unsigned>(tensor->shape.dims[1]);
+                const auto packed_rows = pack.find(name, *tensor, n, k);
+                auto image = TensorLayers::Image::load(format, device, tensor->payload, n, k, stream, false,
+                    w6 ? lowprec::TensorSchedule::w6_decode : lowprec::TensorSchedule::incumbent, packed_rows);
                 image->include_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows);
                 packed.bytes += image->bytes();
                 packed.linears[layer][i] = std::move(image);

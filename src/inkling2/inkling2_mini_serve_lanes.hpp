@@ -25,10 +25,10 @@ public:
     // dspark / dflash: the resolved sidecar file / block drafter directory (empty: not bound; at least one is set).
     MiniServeLaneBinding(MiniResidentDecoder& decoder, unsigned positions, const std::string& dspark,
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
-                         bool mixed_dspark, bool mixed_dflash)
+                         bool mixed_dspark, bool mixed_dflash, bool served_block)
         : decoder_(decoder), block_offer_by_slot_(mixed_dflash ? lane_slots : 0U, kNoOffer),
           block_wins_ties_(block_wins_ties), mixed_dspark_(mixed_dspark), mixed_dflash_(mixed_dflash),
-          tier_(tier) {
+          tier_(tier), served_block_(served_block) {
         if (!dspark.empty()) dspark_.emplace(decoder, positions, dspark, mixed_dspark ? lane_slots : 1U);
         if (!dflash.empty())
             dflash_.emplace(MiniDFlashTarget{decoder}, dflash, tier, spec::dflash::BlockSplitQualification{},
@@ -84,16 +84,16 @@ public:
     }
 
     [[nodiscard]] bool resident_draft_available(bool sampled) const override {
-        return (!sampled || mini_resident_sampling_tier(tier_)) && exec::resident_draft_verify_requested(sampled);
+        return (!sampled || mini_resident_sampling_tier(tier_)) && exec::resident_draft_verify_requested(sampled || served_block_);
     }
 
     [[nodiscard]] exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops, TokenSampler* sampler) override {
-        if (!spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_)) ||
+        if (!spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_), served_block_) ||
             !decoder_.admits_resident_draft_verify() || !restart(lane, position)) return {};
         const auto first = static_cast<std::uint32_t>(position);
         if (dflash_ && !dflash_->failed())
-            return resident_owner_.step(decoder_, *dflash_, anchor, first, room, stops, sampler);
+            return resident_owner_.step(decoder_, *dflash_, anchor, first, room, stops, sampler, served_block_);
         if (dspark_ && !dspark_->failed())
             return resident_owner_.step(decoder_, *dspark_, anchor, first, room, stops, sampler);
         return {};
@@ -321,6 +321,7 @@ private:
     bool mixed_dspark_;
     bool mixed_dflash_;
     profile::Name tier_;
+    bool served_block_;
     spec::ResidentBlockOwner resident_owner_;
     bool resident_sidecar_ = false;
     bool block_reply_pending_ = false;

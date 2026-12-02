@@ -190,8 +190,9 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
                                                          bool hip, bool request_routing) {
     MiniServeWeightSelection selected;
     selected.options = opt.weight_options;
+    const bool cohort_route = opt.lane_target != 0U || (opt.slots > 1U && !opt.grouped_decode_flag);
     const bool request_route = hip && request_routing && opt.served_cli_route &&
-        (extent.lanes == 1U || opt.lane_target != 0U) && opt.tier != profile::Name::standard;
+        (extent.lanes == 1U || cohort_route) && opt.tier != profile::Name::standard;
     if (request_route) extent.lanes = 1U;  // the measured compact decode leg
     selected.instance = mini_decode_lowbit_head(selected.options, device, extent, run, hip);
     if (!request_route || selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance))

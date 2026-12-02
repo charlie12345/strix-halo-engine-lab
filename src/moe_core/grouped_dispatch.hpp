@@ -8,6 +8,7 @@
 #include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/profile/moe_prefill.hpp"
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
@@ -30,6 +31,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <iostream>
 #include <type_traits>
 #include <cstdint>
 #include <limits>
@@ -96,6 +98,7 @@ struct CudaBackend {
     using Stream = cudaStream_t;
     static constexpr auto success = cudaSuccess;
     static constexpr auto invalid_value = cudaErrorInvalidValue;
+    static constexpr auto status_message = cudaGetErrorString;
     static constexpr auto gather = grouped_rows::gather;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto launch_projection = cuda::core::mma::microscaled::launch<Format>;
@@ -555,7 +558,7 @@ template <class Config, class Banks, class Format>
 // Load-time admission of the small form (grouped_microscaled::Form::small_f16) for one layer's experts: both banks
 // (gate-up and down) of every expert pass fits_small_matrix (shape, 16-byte codes, 4-byte aligned scale plane). A
 // caller that uploads its own descriptors (enqueue with DevicePlan::form = small_f16) admits them here or through
-// prepare_form(..., Form::small_f16); enqueue_resident admits them itself before it plans.
+// prepare_form(..., Form::small_f16). The resident dispatcher takes separate host metadata for this admission.
 template<class Config>
 inline bool admit_small(unsigned layer, std::span<const ExpertWeights> matrices) {
     if (layer >= Config::layers || matrices.size() != Config::experts) return false;
@@ -595,6 +598,21 @@ inline bool prepare_resident(unsigned layer, unsigned rows, RouteBuffers route,
 }
 
 namespace detail {
+
+template<class Backend>
+inline typename Backend::Status block_scaled_status(
+    bool selected, unsigned layer, unsigned rows, grouped_w4a4::Activations operands,
+    const char* stage, typename Backend::Status status) {
+    if (selected && status != Backend::success) {
+        std::string reason = std::string(stage) + ": ";
+        if constexpr (requires { Backend::status_message(status); }) reason += Backend::status_message(status);
+        else reason += "backend status " + std::to_string(static_cast<int>(status));
+        profile::record_decline({std::string(lowprec::kBlockScaledDecodeIdentity), grouped_w4a4::identity(operands), "failed",
+            profile::DeclineOrigin::backend, "layer=" + std::to_string(layer) + " rows=" + std::to_string(rows),
+            std::move(reason)}, std::cerr);
+    }
+    return status;
+}
 
 struct Visit {
     WorkspaceElements need;
@@ -672,6 +690,10 @@ inline typename Backend::Status enqueue_visit(
     Workspace workspace, const Visit& visit, typename Backend::Stream stream) {
     const auto& [need, assignments, gate_up, down, mx_gate_up, mx_down] = visit;
     constexpr unsigned gate_width = 2U * Config::intermediate;
+    [[maybe_unused]] const auto status_at = [&](const char* stage, typename Backend::Status status) {
+        return block_scaled_status<Backend>(plan.block_scaled_decode, plan.physical_layer, plan.rows,
+                                             plan.activations, stage, status);
+    };
     // A backend whose gate-up reads token rows in place writes the rows x hidden BF16 image of the token rows at
     // workspace.bf16 (the base the plan's gathered addresses are relative to) instead of top_k gathered copies; each
     // tile row then reads bf16_encode of the FP32 element the gather would have copied (same operand bits).
@@ -705,14 +727,14 @@ inline typename Backend::Status enqueue_visit(
         if (plan.activations == grouped_w4a4::Activations::mxfp8) {
             status = Backend::quantize_mxfp8({input.data(), Config::hidden, nullptr, plan.rows, Config::hidden,
                                             mx_gate_up.input, plan.failure}, stream);
-            if (status != Backend::success) return status;
+            if (status != Backend::success) return status_at("MXFP8 token quantization", status);
             status = Backend::launch_mxfp8_image(mx_gate_up, stream);
-            if (status != Backend::success) return status;
+            if (status != Backend::success) return status_at("MXFP8 gate-up projection", status);
             status = Backend::launch_mxfp8_image(mx_down, stream);
-            if (status != Backend::success) return status;
-            return Config::Combine::launch(
+            if (status != Backend::success) return status_at("MXFP8 down projection", status);
+            return status_at("expert combine", Config::Combine::launch(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream));
         }
     }
     if constexpr (requires { &Backend::launch_w4a4; }) {
@@ -725,11 +747,12 @@ inline typename Backend::Status enqueue_visit(
             // A selected W4A4 class on an NVFP4 layer binds or is refused before any work is enqueued: a workspace that
             // cannot hold the class's image (a two-term class on a one-term reservation, say) never runs the BF16 tile
             // under the class's name. MXFP8 layers take the deliberate BF16 route below.
-            if (!nvfp4_image_fits<Config>(workspace.nvfp4, plan.rows, plan.activations)) return Backend::invalid_value;
+            if (!nvfp4_image_fits<Config>(workspace.nvfp4, plan.rows, plan.activations))
+                return status_at("NVFP4 activation workspace size or alignment", Backend::invalid_value);
             if (!grouped_w4a4::valid_tile(plan.gate_up_tile) || gate_width % plan.gate_up_tile.outputs != 0U ||
                 (grouped_w4a4::w4a4_down(plan.activations) &&
                  (!grouped_w4a4::valid_tile(plan.down_tile) || Config::hidden % plan.down_tile.outputs != 0U)))
-                return Backend::invalid_value;
+                return status_at("NVFP4 tile geometry", Backend::invalid_value);
             const auto rule = grouped_w4a4::scale_rule(plan.activations);
             // Token image: each token row is quantised once (plan.rows <= assignments rows, so the class's image bytes hold
             // it) and the gate/up projection reads it through the assignment -> token map; the rows of a token's
@@ -739,7 +762,7 @@ inline typename Backend::Status enqueue_visit(
             status = Backend::quantize_w4a4(grouped_w4a4::QuantizeArgs<float>{input.data(), Config::hidden, nullptr,
                                                 plan.rows, Config::hidden, hidden_image, plan.failure, gate_up_terms},
                                             stream, rule);
-            if (status != Backend::success) return status;
+            if (status != Backend::success) return status_at("NVFP4 token quantization", status);
             grouped_w4a4::Args gate_args{gate_up, workspace.bf16.data(), hidden_image, plan.assignment_rows.data(),
                                         gate_up_terms, plan.gate_up_tile, {}, plan.block_scaled_decode};
             if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
@@ -757,18 +780,18 @@ inline typename Backend::Status enqueue_visit(
                 }
             }
             status = Backend::launch_w4a4(gate_args, stream);
-            if (status != Backend::success) return status;
+            if (status != Backend::success) return status_at("NVFP4 gate-up projection", status);
             if (!gate_args.store_bf16_activation) {
                 status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
                                                     Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
-                if (status != Backend::success) return status;
+                if (status != Backend::success) return status_at("BF16 expert activation", status);
             }
             if (!grouped_w4a4::w4a4_down(plan.activations)) {
                 status = project<Config, Backend>(plan.physical_layer, down, stream);
-                if (status != Backend::success) return status;
-                return Config::Combine::launch(
+                if (status != Backend::success) return status_at("BF16 down projection", status);
+                return status_at("expert combine", Config::Combine::launch(
                     {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-                     plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+                     plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream));
             }
             const unsigned down_terms = grouped_w4a4::terms_down(plan.activations);
             const auto inner_image =
@@ -776,13 +799,13 @@ inline typename Backend::Status enqueue_visit(
             status = Backend::quantize_w4a4(grouped_w4a4::QuantizeArgs<std::uint16_t>{workspace.bf16.data(),
                                                 Config::intermediate, nullptr, assignments, Config::intermediate,
                                                 inner_image, plan.failure, down_terms}, stream, rule);
-            if (status != Backend::success) return status;
+            if (status != Backend::success) return status_at("NVFP4 activation quantization", status);
             status = Backend::launch_w4a4({down, workspace.bf16.data(), inner_image, nullptr, down_terms, plan.down_tile, {},
                                           plan.block_scaled_decode}, stream);
-            if (status != Backend::success) return status;
-            return Config::Combine::launch(
+            if (status != Backend::success) return status_at("NVFP4 down projection", status);
+            return status_at("expert combine", Config::Combine::launch(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream));
         }
     }
     [[maybe_unused]] bool native_mxfp8 = false;
@@ -904,41 +927,56 @@ struct Bf16Combine {
 
 // The route hook owns selection. Its outputs feed the common CSR planner and
 // the same execution path used with an uploaded host plan.
+// The matrices span addresses device memory. Resolve the activation operand
+// against the host bank before uploading it (e.g. bind_block_scaled_decode).
 template<class Config, class Backend, class Route, class ProjectionOverride = std::nullptr_t>
 inline typename Backend::Status enqueue_resident(
     unsigned layer, unsigned rows, std::span<const float> input, std::span<const float> logits,
     std::span<const float> bias, std::span<float> output, RouteBuffers route,
-    std::span<const ExpertWeights> matrices, device_grouped::CsrTables csr, device_grouped::Output out,
+    std::span<const ExpertWeights> device_matrices, device_grouped::CsrTables csr, device_grouped::Output out,
     Workspace workspace, typename Backend::Stream stream, LogitExtent logit_extent, Route select,
     grouped_microscaled::Decode decode = grouped_microscaled::Decode::reference,
     grouped_w4a4::Activations activations = grouped_w4a4::Activations::bf16,
     grouped_microscaled::Schedule schedule = grouped_microscaled::Schedule::automatic,
     grouped_iu4a4::Selection iu4 = {},
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false,
-    ProjectionOverride projection_override = nullptr, bool block_scaled_decode = false) {
+    ProjectionOverride projection_override = nullptr, bool block_scaled_decode = false,
+    std::span<const ExpertWeights> small_host_matrices = {}) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
-    if ((form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, matrices)) ||
-        (activations == grouped_w4a4::Activations::mxfp8 && !admit_mxfp8<Config>(layer, matrices)))
-        return Backend::invalid_value;  // before routing or planning is queued
+    const auto status_at = [&](const char* stage, typename Backend::Status status) {
+        return detail::block_scaled_status<Backend>(block_scaled_decode, layer, rows, activations, stage, status);
+    };
+    if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, small_host_matrices))
+        return status_at("small projection bank admission", Backend::invalid_value);
     unsigned descriptor_rows = Backend::rows_per_tile;
-    if constexpr (requires { &Backend::launch_w4a4; }) {
-        if (block_scaled_decode) {
-            if (grouped_w4a4::adaptive_decode_rows_enabled())
-                descriptor_rows = block_scaled_descriptor_rows(rows, Config::top_k, Config::experts,
-                                                               out.tile_capacity, descriptor_rows);
-            out.tile_capacity = std::min(out.tile_capacity,
-                device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
-        }
+    if (block_scaled_decode) {
+        using Format = weight::microscaled::MatrixFormat;
+        const bool mx = activations == grouped_w4a4::Activations::mxfp8;
+        const bool supported = mx ? requires { Backend::quantize_mxfp8; Backend::launch_mxfp8_image; }
+                                  : requires { &Backend::launch_w4a4; };
+        if (!supported)
+            return status_at("backend has no block-scaled projection body", Backend::invalid_value);
+        if (layer >= Config::layers ||
+            !(mx ? Config::format(layer) == Format::mxfp8 :
+              grouped_w4a4::w4a4_gate_up(activations) && Config::format(layer) == Format::nvfp4))
+            return status_at("block-scaled operand does not match the resident bank", Backend::invalid_value);
+        if (!nvfp4_image_fits<Config>(workspace.nvfp4, rows, activations))
+            return status_at("block-scaled activation workspace size or alignment", Backend::invalid_value);
+        if (grouped_w4a4::adaptive_decode_rows_enabled())
+            descriptor_rows = block_scaled_descriptor_rows(rows, Config::top_k, Config::experts,
+                                                           out.tile_capacity, descriptor_rows);
+        out.tile_capacity = std::min(out.tile_capacity,
+            device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
     }
     device_grouped::Args args{};
-    if (!prepare_resident<Config, Backend>(layer, rows, route, matrices, csr, out, workspace, args, descriptor_rows)) {
-        return Backend::invalid_value;
+    if (!prepare_resident<Config, Backend>(layer, rows, route, device_matrices, csr, out, workspace, args, descriptor_rows)) {
+        return status_at("CSR buffers, descriptor capacity or row geometry", Backend::invalid_value);
     }
     const auto logit_elements = std::size_t{rows} * Config::experts;
     if (logits.size() < logit_elements || (logit_extent == LogitExtent::exact && logits.size() != logit_elements) ||
         input.size() < std::size_t{rows} * Config::hidden || output.size() < std::size_t{rows} * Config::hidden ||
         bias.size() != Config::experts || route.scratch.size() < Planner::scratch_bytes(rows) / sizeof(unsigned)) {
-        return Backend::invalid_value;
+        return status_at("router buffers or CSR scratch size", Backend::invalid_value);
     }
     const auto assignments = std::size_t{rows} * Config::top_k;
     const auto tiles = args.out.tile_capacity;
@@ -949,7 +987,8 @@ inline typename Backend::Status enqueue_resident(
     plan.block_scaled_decode = block_scaled_decode;
     plan.descriptor_rows = descriptor_rows;
     detail::Visit visit{};
-    if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
+    if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit))
+        return status_at("projection geometry or workspace admission", Backend::invalid_value);
 
     if constexpr (requires { &Backend::launch_w4a4; }) {
         if (block_scaled_decode) {
@@ -966,12 +1005,12 @@ inline typename Backend::Status enqueue_resident(
         }
     }
     auto status = select(logits, bias, route, rows, stream);
-    if (status != Backend::success) return status;
+    if (status != Backend::success) return status_at("expert routing", status);
     status = Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
-    if (status != Backend::success) return status;
+    if (status != Backend::success) return status_at("CSR materialization", status);
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
         if (projection_override)
-            return projection_override(plan, visit, input, output, workspace, csr, stream);
+            return status_at("projection override", projection_override(plan, visit, input, output, workspace, csr, stream));
     return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream);
 }
 

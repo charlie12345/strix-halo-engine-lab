@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <future>
@@ -109,6 +110,35 @@ private:
 
 [[nodiscard]] inline long long startup_stamp_ns(StartupPhases::Clock::time_point at) noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+}
+
+// Timestamp both ends because independent startup stages can overlap.
+template <class Work>
+decltype(auto) measure_startup(const char* stage, Work&& work) {
+    struct Timer {
+        const char* stage;
+        StartupPhases::Clock::time_point start;
+        ~Timer() {
+            const auto end = StartupPhases::Clock::now();
+            std::fprintf(stderr, "serve startup stage=%s begin_ns=%lld end_ns=%lld\n",
+                         stage, startup_stamp_ns(start), startup_stamp_ns(end));
+        }
+    };
+    if (!startup_receipt_enabled()) return std::invoke(std::forward<Work>(work));
+    const Timer timer{stage, StartupPhases::Clock::now()};
+    return std::invoke(std::forward<Work>(work));
+}
+
+// The auxiliary asset is host-only. Preserve auxiliary-first ordering in the serial arm.
+template <class Auxiliary, class Primary>
+[[nodiscard]] auto load_startup_assets(Auxiliary&& auxiliary, Primary&& primary,
+                                       bool overlap = startup_overlap_enabled()) {
+    if (!overlap) return std::pair{std::invoke(std::forward<Auxiliary>(auxiliary)),
+                                   std::invoke(std::forward<Primary>(primary))};
+    (void)startup_receipt_enabled();  // resolve on the caller before a device start gate can set environment variables
+    auto pending = startup_overlap(std::forward<Auxiliary>(auxiliary), true);
+    auto device = std::invoke(std::forward<Primary>(primary));
+    return std::pair{pending.get(), std::move(device)};
 }
 
 inline void record_startup_ready() {

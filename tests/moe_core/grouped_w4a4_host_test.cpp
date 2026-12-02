@@ -155,6 +155,149 @@ void decode_descriptor_geometry() {
     }
 }
 
+namespace moe = strix::moe_core;
+namespace dispatch = moe::grouped_dispatch;
+
+struct ResidentPlanProbe {
+    moe::device_grouped::Args plan{};
+    unsigned submissions = 0U;
+    unsigned fail_at = 0U;
+
+    int submit() { return ++submissions == fail_at ? 2 : 0; }
+};
+
+struct ResidentPlanBackend : dispatch::CudaBackend {
+    using Status = int;
+    using Stream = ResidentPlanProbe*;
+    static constexpr int success = 0, invalid_value = 1;
+    static const char* status_message(int status) { return status == 2 ? "fixture launch error" : "invalid value"; }
+
+    template<unsigned, unsigned>
+    struct Planner {
+        static constexpr std::size_t scratch_bytes(unsigned) { return sizeof(unsigned); }
+    };
+    template<unsigned, unsigned>
+    static int materialize(const moe::device_grouped::Args& plan, std::span<unsigned>, Stream probe) {
+        probe->plan = plan;
+        return probe->submit();
+    }
+
+    template<class T>
+    static int quantize_w4a4(const gw::QuantizeArgs<T>& args, Stream probe, gw::ScaleRule) {
+        return gw::fits_quantize(args.output, args.width, args.terms) ? probe->submit() : invalid_value;
+    }
+    static int quantize_mxfp8(const gw::QuantizeArgs<float>& args, Stream probe) {
+        return gw::fits_mxfp8_image(args.output, args.width) ? probe->submit() : invalid_value;
+    }
+    static int launch_w4a4(const gw::Args& args, Stream probe) {
+        return args.adaptive_decode_rows && gw::fits(args) ? probe->submit() : invalid_value;
+    }
+    static int launch_mxfp8_image(const gw::Args& args, Stream probe) {
+        return args.adaptive_decode_rows && gw::fits_mxfp8(args) ? probe->submit() : invalid_value;
+    }
+    static int gather(const moe::grouped_rows::GatherArgs&, Stream) { return invalid_value; }
+    template<packed::MatrixFormat>
+    static int launch_projection(const moe::grouped_microscaled::Args&, Stream) { return invalid_value; }
+};
+
+struct ResidentPlanConfig {
+    static constexpr unsigned hidden = 2304U, intermediate = 1152U, experts = 128U;
+    static constexpr unsigned top_k = 8U, layers = 2U, max_rows = 512U;
+    static constexpr auto format(unsigned layer) {
+        return layer == 0U ? packed::MatrixFormat::nvfp4 : packed::MatrixFormat::mxfp8;
+    }
+    struct Activation {
+        static constexpr auto form = moe::expert_activation::Form::softcapped_swiglu;
+        static constexpr float gate_cap = 5.0F, up_cap = 5.0F;
+        static int launch(const moe::expert_activation::Args&, ResidentPlanProbe*) { return 1; }
+    };
+    struct Combine {
+        static int launch(const moe::grouped_rows::CombineArgs&, ResidentPlanProbe* probe) { return probe->submit(); }
+    };
+};
+
+void resident_decode_plan() {
+    namespace csr = moe::device_grouped;
+    namespace lp = strix::lowprec;
+    using Config = ResidentPlanConfig;
+    using Backend = ResidentPlanBackend;
+    constexpr unsigned max_rows = Config::max_rows, hidden = Config::hidden, inner = Config::intermediate;
+    constexpr unsigned top_k = Config::top_k, experts = Config::experts, assignments = max_rows * top_k;
+    constexpr unsigned capacity = csr::tile_bound(4096U, top_k, experts, Backend::rows_per_tile);
+    constexpr auto extent = dispatch::workspace_requirement<Config>(max_rows, gw::Activations::mxfp8);
+    alignas(256) static std::array<std::uint8_t, extent.nvfp4> image{};
+    alignas(16) const std::uint8_t codes[16]{}, scales[16]{};
+    std::array<dispatch::ExpertWeights, experts> host_bank;
+    host_bank.fill({{codes, scales, 2U * inner, hidden, 1.F, packed::RowOrder::interleaved_halves},
+                    {codes, scales, hidden, inner, 1.F, packed::RowOrder::contiguous}});
+    const auto caps = lp::block_scaled_decode_capability(lp::capabilities(lp::Device::sm_120));
+    const auto binding = dispatch::bind_block_scaled_decode<Config>(caps, max_rows,
+        [&](unsigned) { return std::span(host_bank); }, Config::format);
+    check(binding.operands == std::array{gw::Activations::nvfp4, gw::Activations::mxfp8} &&
+          binding.workspace_bytes == image.size(), "resident decode binds both stored formats");
+
+    // The device bank's contents are inaccessible to host admission in production.
+    // An empty shadow catches an accidental rescan of device descriptors here.
+    const std::array<dispatch::ExpertWeights, experts> device_bank{};
+    std::vector<std::uint16_t> bf16(extent.bf16);
+    std::vector<float> fp32(extent.fp32), input(std::size_t{max_rows} * hidden), output(input.size());
+    std::vector<float> logits(std::size_t{max_rows} * experts);
+    std::array<float, experts> bias{};
+    std::array<float, assignments> route_weights{}, sorted_weights{};
+    std::array<unsigned, assignments> ids{}, assignment_rows{}, route_slots{}, combine{};
+    std::array<unsigned, max_rows> status{};
+    std::array<unsigned, 1> scratch{};
+    std::array<unsigned, experts + 1U> offsets{};
+    std::array<unsigned, experts> touched{};
+    std::array<unsigned, capacity> by_tile{};
+    std::array<unsigned, capacity + 1U> begins{};
+    std::array<gw::TileRows, capacity> gate_up{}, down{};
+    unsigned tile_count = 0U, failure = 0U;
+    const csr::CsrTables tables{offsets.data(), touched.data(), by_tile.data(), begins.data(),
+                               assignment_rows.data(), route_slots.data()};
+    const csr::Output planned{sorted_weights.data(), combine.data(), gate_up.data(), down.data(),
+                              &tile_count, &failure, capacity};
+    const dispatch::RouteBuffers route{ids, status, scratch, route_weights};
+    const auto select = [](auto, auto, auto, unsigned, ResidentPlanProbe* probe) { return probe->submit(); };
+    const auto run = [&](unsigned layer, unsigned rows, std::span<std::uint8_t> bytes, ResidentPlanProbe& probe) {
+        return dispatch::enqueue_resident<Config, Backend>(layer, rows, input, logits, bias, output, route,
+            device_bank, tables, planned, {bf16, fp32, {}, bytes}, &probe, dispatch::LogitExtent::at_least,
+            select, moe::grouped_microscaled::Decode::reference, binding.operands[layer],
+            moe::grouped_microscaled::Schedule::automatic, {}, moe::grouped_microscaled::Form::bf16_tile,
+            false, nullptr, true);
+    };
+    for (unsigned rows = 1U; rows <= max_rows; ++rows) {
+        const auto panel = gw::adaptive_decode_rows_enabled()
+            ? dispatch::block_scaled_descriptor_rows(rows, top_k, experts, capacity, Backend::rows_per_tile)
+            : Backend::rows_per_tile;
+        for (unsigned layer = 0U; layer < Config::layers; ++layer) {
+            ResidentPlanProbe probe;
+            const auto need = dispatch::workspace_requirement<Config>(rows, binding.operands[layer]);
+            check(run(layer, rows, std::span(image).first(need.nvfp4), probe) == Backend::success,
+                  "block-scaled resident launch fits its exact workspace");
+            check(probe.plan.matrices == device_bank.data() && probe.plan.rows == rows &&
+                  probe.plan.rows_per_tile == panel &&
+                  probe.plan.out.tile_capacity == csr::tile_bound(rows, top_k, experts, panel) &&
+                  probe.submissions == (layer == 0U ? 7U : 6U),
+                  "resident plan forwards device metadata and complete dispatch");
+        }
+    }
+    auto& declines = strix::profile::process_declines();
+    declines.clear();
+    ResidentPlanProbe short_image;
+    const auto two_rows = dispatch::workspace_requirement<Config>(2U, binding.operands[1U]);
+    check(run(1U, 2U, std::span(image).first(two_rows.nvfp4 - 1U), short_image) == Backend::invalid_value &&
+          short_image.submissions == 0U, "short image declines before any work is queued");
+    ResidentPlanProbe failed_launch{.fail_at = 4U};
+    check(run(1U, 2U, image, failed_launch) == 2 && failed_launch.submissions == 4U,
+          "launch failure stops the remaining projections and combine");
+    const auto receipts = declines.snapshot();
+    check(receipts.size() == 2U && receipts[0].reason.find("workspace") != std::string::npos &&
+          receipts[1].reason == "MXFP8 gate-up projection: fixture launch error" &&
+          receipts[1].regime == "layer=1 rows=2", "early and backend declines record the failing stage");
+    declines.clear();
+}
+
 struct Case {
     unsigned outputs, inputs, rows, first;
     packed::RowOrder order;
@@ -523,6 +666,7 @@ int main() {
     admission();
     decode_binding();
     decode_descriptor_geometry();
+    resident_decode_plan();
     using strix::moe_core::grouped_mxfp8::activation_exponent;
     check(activation_exponent(0.0F) == -126 && activation_exponent(448.0F) == 0 &&
           activation_exponent(449.0F) == 1 && activation_exponent(224.0F) == -1, "MXFP8 activation scale boundaries");

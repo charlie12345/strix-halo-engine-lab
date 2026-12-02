@@ -7,9 +7,9 @@
 
 namespace strix::exec {
 
-// The sampled path needs this pass to keep proposal distributions and target
-// decisions on the device. Greedy already has its own qualified verifier.
-[[nodiscard]] inline bool resident_draft_verify_requested(bool sampled_default = false) {
+// The caller can admit the resident path automatically for its bound source.
+// An explicit setting controls every caller, including legacy greedy routes.
+[[nodiscard]] inline bool resident_draft_verify_requested(bool automatic_default = false) {
     enum class Mode { off, all, sampled };
     static const auto mode = [] {
         constexpr auto name = "STRIX_RESIDENT_DRAFT_VERIFY";
@@ -19,7 +19,7 @@ namespace strix::exec {
         envcfg::record(name, value, selected == Mode::sampled ? "sampled" : selected == Mode::all ? "1" : "0");
         return selected;
     }();
-    return mode == Mode::all || (mode == Mode::sampled && sampled_default);
+    return mode == Mode::all || (mode == Mode::sampled && automatic_default);
 }
 
 [[nodiscard]] inline bool resident_draft_graph_requested() {

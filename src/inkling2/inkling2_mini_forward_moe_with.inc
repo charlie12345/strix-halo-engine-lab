@@ -12,10 +12,12 @@
         };
         auto* ids = take(assignments);
         auto* status = take(max_rows_);
+        const auto csr_storage = bits;
         route::CsrTables csr{
             take(kExperts + 1U), take(kExperts), take(tiles_), take(tiles_ + 1U),
             take(assignments), take(assignments),
         };
+        const auto packed_route_scratch = csr_storage.first(csr_storage.size() - bits.size());
         auto* combine = take(assignments);
         auto* tile_count = take(1U);
         const auto layer = visit.physical_layer;
@@ -66,7 +68,8 @@
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
-                                  prune, planned.combine_rows, planned.assignment_weights, tail);
+                                  prune, planned.combine_rows, planned.assignment_weights, tail,
+                                  {moe_bf16_.span().size(), packed_route_scratch, moe_fp32_.span()});
             return;
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");

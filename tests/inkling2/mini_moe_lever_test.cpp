@@ -160,9 +160,9 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 29U + 3U + 1U + 1U + 1U + 1U,
+    require(mini::kMiniProfile.table.size() == 40U,
             "W4A4, down image, prepared round fold, narrow experts, affine experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows, the dense A4W4 row, the block-scaled MoE decode candidate and the tensor W8A8 row");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows, the dense A4W4 row, the block-scaled MoE decode candidate the tensor W8A8 row and three TURBO W6 rows");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -1403,6 +1403,18 @@ void test_tensor_formats() {
         const auto inactive = mini::mini_tensor_weights(defaults, false);
         require(!inactive.target() && !inactive.activation8 && inactive.drafter == TensorWeight::bf16,
                 "formats await scoped qualification");
+        auto pending = inputs(name);
+        pending.allow_pending = true;
+        pending.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_INK_TENSOR_W8A8" ? "0" : nullptr;
+        };
+        const auto offered = profile::resolve(mini::kMiniProfile, pending);
+        const auto trial = mini::mini_tensor_weights(offered, true);
+        const bool lossy = name != profile::Name::standard;
+        require((trial.head == TensorWeight::int8_row) == lossy &&
+                (trial.qkvr == TensorWeight::e4m3_row) == lossy && (trial.wo == TensorWeight::e4m3_row) == lossy &&
+                (trial.drafter == TensorWeight::int8_row) == lossy && !trial.activation8,
+                "pending cells run in FAST and TURBO qualification only");
         auto request = inputs(name);
         request.env = [](const char* key) -> const char* {
             const std::string_view flag(key);
@@ -1420,10 +1432,28 @@ void test_tensor_formats() {
         const auto hip = mini::mini_tensor_weights(candidate, true);
         require(cuda.head == TensorWeight::int8_row && cuda.drafter == TensorWeight::int8_row &&
                 cuda.qkvr == TensorWeight::e4m3_row && cuda.wo == TensorWeight::e4m3_row &&
-                hip.head == TensorWeight::w6_group32 && hip.drafter == TensorWeight::int8_row &&
-                hip.qkvr == TensorWeight::w8_group32 && hip.wo == TensorWeight::w6_group32,
+                hip.head == TensorWeight::int8_row && hip.drafter == TensorWeight::int8_row &&
+                hip.qkvr == TensorWeight::e4m3_row && hip.wo == TensorWeight::e4m3_row,
                 "FAST and TURBO use the backend's TOML formats");
         require(!cuda.activation8 && !hip.activation8, "weight candidates retain A16 without a receipt");
+
+        for (const std::string_view flag : {"STRIX_INK_TENSOR_HEAD", "STRIX_INK_TENSOR_ATTENTION",
+                                           "STRIX_INK_TENSOR_DRAFT"}) {
+            auto isolated = inputs(name);
+            isolated.env = [flag](const char* key) -> const char* {
+                const std::string_view other(key);
+                if (other == flag) return "1";
+                return other.starts_with("STRIX_INK_TENSOR_") ? "0" : nullptr;
+            };
+            const auto one = profile::resolve(mini::kMiniProfile, isolated);
+            for (const bool hip_backend : {false, true}) {
+                const auto formats = mini::mini_tensor_weights(one, hip_backend);
+                require((formats.head == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_HEAD") &&
+                        formats.attention() == (flag == "STRIX_INK_TENSOR_ATTENTION") &&
+                        (formats.drafter == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_DRAFT"),
+                        "one switch controls one weight role");
+            }
+        }
 
         request.env = [](const char* key) -> const char* {
             return std::string_view(key).starts_with("STRIX_INK_TENSOR_") ? "1" : nullptr;

@@ -61,9 +61,9 @@ wo = "e4m3-row"
 drafter = "int8-row"
 
 [weights.tensor_formats.hip]
-head = "w6-group32"
-qkvr = "w8-group32"
-wo = "w6-group32"
+head = "int8-row"
+qkvr = "e4m3-row"
+wo = "e4m3-row"
 drafter = "int8-row"
 
 [kv]

@@ -85,6 +85,7 @@
 #include "strix/session/speculation_default.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/request_fields.hpp"
+#include "strix/serve/startup_phases.hpp"
 
 #include "glm/engine/glm_mem.hpp"
 #include "glm/prefill/glm_pf_path.hpp"
@@ -1203,7 +1204,7 @@ int main(int argc, char** argv) {
     // Start gate: resolves the declared device (--devices FILE, --device-id ID, STRIX_DEVICES, STRIX_DEVICE), refuses an
     // excluded or undeclared one and prints the "device:" receipt line. Without a declaration the single integrated
     // GPU of a node keeps working (declared=implicit).
-    strix::device::bind_hip_main(argc, argv);
+    sv::measure_startup("hip_device_gate", [&] { strix::device::bind_hip_main(argc, argv); });
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     try {
@@ -1499,6 +1500,16 @@ int main(int argc, char** argv) {
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
+        std::future<std::shared_ptr<const sv::BpeTokenizer>> pending_tokenizer;
+        if (opt.rank == 0U) {
+            pending_tokenizer = sv::startup_overlap([path = opt.model_dir + "/tokenizer.json"] {
+                return sv::measure_startup("tokenizer", [&] { return sv::BpeTokenizer::load_hf_json(path); });
+            });
+        }
+        const auto take_tokenizer = [&] {
+            const strix::dist::PairAbortOnUnwind abort_on_failure(comm ? &comm->transport() : nullptr, opt.rank);
+            return pending_tokenizer.get();
+        };
         ge::Engine eng(opt, comm.get());
         const auto pf_tier = prefill_mode == "gemv" ? strix::glm::pf::TierB::gemv : strix::glm::pf::TierB::wmma;
         rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4}};
@@ -1809,7 +1820,7 @@ int main(int argc, char** argv) {
                 pair = std::make_unique<sv::ReplicatedCohort>(*local, comm->transport(), replica);
                 served = pair.get();
             }
-            const auto tokenizer = sv::BpeTokenizer::load_hf_json(opt.model_dir + "/tokenizer.json");
+            const auto tokenizer = take_tokenizer();
             ops.sampling_vocab = tokenizer->vocab_size();
             sv::GenerationQueue queue(64);
             sv::CohortSessionHooks hooks;
@@ -1913,7 +1924,7 @@ int main(int argc, char** argv) {
         std::printf("rank 0: hello OK (model %016llx identity %016llx)\n", static_cast<unsigned long long>(hello.model_hash),
                     static_cast<unsigned long long>(hello.identity_hash));
 
-        const auto tokenizer = sv::BpeTokenizer::load_hf_json(opt.model_dir + "/tokenizer.json");
+        const auto tokenizer = take_tokenizer();
         ops.sampling_vocab = tokenizer->vocab_size();
         sv::GenerationQueue queue(64);
         gs::LeadConfig lc;
@@ -2022,7 +2033,9 @@ int main(int argc, char** argv) {
             std::printf("rank 0: RTX prefill route via %s for prompts >= %llu tokens\n", rtx.c_str(),
                         static_cast<unsigned long long>(import_min_tokens));
         }
-        gs::Lead<EngineOps> lead(ops, ch, queue, lc, g_stop);
+        auto lead = sv::measure_startup("session_prefix_setup", [&] {
+            return gs::Lead<EngineOps>(ops, ch, queue, lc, g_stop);
+        });
         if (selftest > 0) lead.set_trace(true);
 
         if (import_gate_on) {

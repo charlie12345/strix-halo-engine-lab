@@ -937,7 +937,7 @@ void profile_parity() {
         set_env(group_switch, nullptr);
         set_env(live_switch, nullptr);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
-            for (const unsigned slots : {1U, 8U, 0U}) {
+            for (const unsigned slots : {1U, 8U, 64U, 0U}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                        "--context", slots == 0U ? "8192" : "4096"};
                 if (slots != 0U)
@@ -1318,11 +1318,13 @@ void profile_parity() {
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
-            for (const auto& [capacity, slots] : {std::pair{"8192", 0U}, std::pair{"8192", 1U},
-                                                  std::pair{"65536", 0U}, std::pair{"65536", 1U}}) {
+            for (const auto& [capacity, slots] : {std::pair{"4096", 0U}, std::pair{"4096", 1U},
+                                                  std::pair{"4096", 8U}, std::pair{"4096", 64U},
+                                                  std::pair{"65536", 0U}, std::pair{"65536", 1U},
+                                                  std::pair{"65536", 8U}, std::pair{"65536", 64U}}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                        "--context", capacity};
-                if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", "1"});
+                if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", std::to_string(slots)});
                 loaded.reset();
                 require(factory->create(selection) && loaded, "create Inkling server for SP4 request parity");
                 const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
@@ -1331,7 +1333,10 @@ void profile_parity() {
                 const bool fast = std::string_view(tier) != "exact";
                 const bool automatic = setting == nullptr && fast;
                 require(admitted.per_request == automatic && admitted.options.governed_sp4 == automatic,
-                        "only automatic FAST and inherited TURBO select the governed pack per request");
+                        "automatic FAST and inherited TURBO select the governed pack at every slot capacity");
+                if (extent.context > 32832U)
+                    require(admitted.residency.resident == automatic,
+                            "a reservation beyond the band uses the same one-lane residency probe at every capacity");
                 if (setting == nullptr) {
                     std::ostringstream receipt;
                     factory->inspect(selection, receipt);
@@ -1759,11 +1764,11 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         const bool hip = std::string_view(backend) == "hip";
         const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
         const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
-        const bool automatic = route_on && !shape.prefill_rows && !shape.slots &&
-                               (!shape.context || *shape.context >= 175U);
+        const bool cohort_route = route_on && (shape.slots.value_or(0U) > 1U || (!shape.prefill_rows && !shape.slots)) &&
+                                  (!shape.context || *shape.context >= 175U);
         const auto expected = qualify_q8 ? "weight_storage gguf.q8_0@1 weight_status unqualified" :
-            hip && (shape.slots == 1U || automatic) ? "weight_status pending-device"
-                                                   : "weight_storage plain.bf16@1 weight_status pending";
+            hip && (shape.slots == 1U || cohort_route) ? "weight_status pending-device"
+                                                      : "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
         require(out.str().find(expected) != std::string::npos, "inspection weight plan differs from CLI plan");

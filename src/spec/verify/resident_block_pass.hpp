@@ -246,6 +246,9 @@ public:
     }
     [[nodiscard]] exec::StepBlock* target_step() const { return &metadata_.data()->step; }
     [[nodiscard]] std::span<float> logits() const { return scores_.span(); }
+    [[nodiscard]] core::ResidentGreedy* greedy_head() const noexcept { return greedy_.get(); }
+    void use_forward_picks(bool enabled) noexcept { forward_picks_ = enabled; }
+    [[nodiscard]] bool uses_forward_picks() const noexcept { return forward_picks_; }
 
     template <class State>
     void bind_history(const State& state, std::span<const float> checkpoint) {
@@ -282,7 +285,10 @@ public:
                 sampler_->enqueue_resident(sampler->policy(), sampler->options().acceptance,
                     {verify, metadata_.data(), proposal.batch, scores_.data(), stride_, width, result}, stream_);
             } else {
-                enqueue_greedy(width);
+                if (!forward_picks_) enqueue_greedy(width);
+#if defined(__HIPCC__)
+                greedy_->export_device_tokens(width, greedy_indices_.data(), stream_);
+#endif
                 resident_block_detail::decide_greedy(verify, metadata_.data(), greedy_tokens(), result, stream_);
             }
             device::native::check(core::pointwise::resident_elements(1U,
@@ -294,7 +300,7 @@ public:
                     stream_), "rebuild resident verify history");
         };
         if (lookahead) {
-            const LookaheadBinding ahead_key{drafter, binding, draft_block, flags.data(), flags.size(),
+            const LookaheadBinding ahead_key{drafter, binding, draft_block, flags.data(), flags.size(), forward_picks_,
                 sampler ? sampler->policy() : TokenSamplingPolicy{},
                 sampler ? sampler->options().acceptance : SampledAcceptance::coupled,
                 sampler ? sampler->options().argmax_draft_below : 0.0F};
@@ -350,7 +356,7 @@ public:
             if (graph_io_) copy_reply(stream_, output_.data());
         };
         if (graph_enabled_) {
-            const GraphBinding key{drafter, binding, width, draft_block, flags.data(), flags.size(),
+            const GraphBinding key{drafter, binding, width, draft_block, flags.data(), flags.size(), forward_picks_,
                 sampler ? sampler->policy() : TokenSamplingPolicy{},
                 sampler ? sampler->options().acceptance : SampledAcceptance::coupled,
                 sampler ? sampler->options().argmax_draft_below : 0.0F};
@@ -407,7 +413,6 @@ private:
         const auto rows = scores_.span().first(std::size_t{width - 1U} * stride_ + vocabulary_);
 #if defined(__HIPCC__)
         greedy_->enqueue_rows(rows, width, stride_, stream_);
-        greedy_->export_device_tokens(width, greedy_indices_.data(), stream_);
 #else
         greedy_->enqueue_rows(rows, width, stride_, stream_, false);
 #endif
@@ -427,6 +432,7 @@ private:
         unsigned draft_block;
         const unsigned* flags;
         std::size_t flag_count;
+        bool forward_picks;
         TokenSamplingPolicy policy;
         SampledAcceptance mode;
         float argmax;
@@ -434,7 +440,7 @@ private:
         bool operator==(const GraphBinding& other) const {
             return drafter == other.drafter && binding == other.binding &&
                 width == other.width && draft_block == other.draft_block &&
-                flags == other.flags && flag_count == other.flag_count &&
+                flags == other.flags && flag_count == other.flag_count && forward_picks == other.forward_picks &&
                 same_token_transform(policy, other.policy) && mode == other.mode && argmax == other.argmax;
         }
     };
@@ -446,13 +452,14 @@ private:
         unsigned draft_block;
         const unsigned* flags;
         std::size_t flag_count;
+        bool forward_picks;
         TokenSamplingPolicy policy;
         SampledAcceptance mode;
         float argmax;
 
         bool operator==(const LookaheadBinding& other) const {
             return drafter == other.drafter && identity == other.identity && draft_block == other.draft_block &&
-                   flags == other.flags && flag_count == other.flag_count && same_token_transform(policy, other.policy) &&
+                   flags == other.flags && flag_count == other.flag_count && forward_picks == other.forward_picks && same_token_transform(policy, other.policy) &&
                    mode == other.mode && argmax == other.argmax;
         }
     };
@@ -565,6 +572,7 @@ private:
     std::unique_ptr<Preview> preview_;
     bool preview_unavailable_ = false;
     bool lookahead_unavailable_ = false;
+    bool forward_picks_ = false;
     bool reply_ahead_ = false;
     bool tail_pending_ = false;
     std::uint64_t eager_passes_ = 0U;
@@ -583,7 +591,8 @@ public:
 
     template <class Target, class Draft>
     [[nodiscard]] exec::ResidentDraftVerifyOutput step(Target& target, Draft& draft,
-        unsigned anchor, unsigned first, unsigned room, std::span<const unsigned> stops, TokenSampler* sampler) {
+        unsigned anchor, unsigned first, unsigned room, std::span<const unsigned> stops, TokenSampler* sampler,
+        bool served_block = false) {
         const auto context = target.resident_draft_context();
         const auto block = draft.resident_block();
         const auto capacity = std::bit_floor(std::min({block, target.max_verify_rows(), exec::kResidentDraftVerifyRows}));
@@ -638,7 +647,8 @@ public:
                 target.discard_resident_preview();
                 for (auto& previous_pass : passes_)
                     if (previous_pass) previous_pass->discard_preview_reply();
-                submit_preview = ahead && !sampler && target.admits_resident_preview(first, width);
+                // The served block already replays the target and the next draft in one graph.
+                submit_preview = !served_block && ahead && !sampler && target.admits_resident_preview(first, width);
             }
         }
         pass->set_lookahead_active(ahead.has_value());
@@ -667,7 +677,7 @@ public:
                     if (pass->preview_pending()) target.mark_resident_preview();
                 }
             };
-            target.stage_resident_draft(*pass, submit, first, width, transaction);
+            target.stage_resident_draft(*pass, submit, first, width, transaction, served_block);
             if (!ahead || !ahead->warm) draft.publish_resident_context(taps);
             return pass->reply();
         };
@@ -688,6 +698,7 @@ public:
             counters.proposed += committed.proposed;
             counters.accepted += committed.accepted;
             counters.emitted += committed.keep;
+            counters.screened += static_cast<unsigned long long>(pass->uses_forward_picks());
             return committed;
         };
         const auto retire = [&] { target.retire_resident_draft(); };
@@ -707,13 +718,14 @@ public:
             const auto& counters = committed_[mode];
             std::fprintf(stderr, "strix-resident-pass-stats/v1 source=%s captures=%u graph_launches=%llu eager_passes=%llu "
                 "mode=%s graph_io=%d graph_nodes=%llu graph_rows=%llu eager_rows=%llu "
-                "proposed=%llu accepted=%llu emitted=%llu lookahead_launches=%llu lookahead_reused_drafts=%llu\n",
+                "proposed=%llu accepted=%llu emitted=%llu lookahead_launches=%llu lookahead_reused_drafts=%llu "
+                "screened_passes=%llu\n",
                 source, pass.graph_captures(), static_cast<unsigned long long>(graph.launches),
                 static_cast<unsigned long long>(pass.eager_passes()), mode == 0U ? "greedy" : "sampled", pass.captures_io(),
                 static_cast<unsigned long long>(graph.nodes), static_cast<unsigned long long>(graph.rows),
                 static_cast<unsigned long long>(pass.eager_rows()), counters.proposed, counters.accepted, counters.emitted,
                 static_cast<unsigned long long>(pass.lookahead_launches()),
-                static_cast<unsigned long long>(pass.lookahead_reused_drafts()));
+                static_cast<unsigned long long>(pass.lookahead_reused_drafts()), counters.screened);
         }
     }
 
@@ -730,7 +742,7 @@ private:
     }
 
     struct Counters {
-        unsigned long long proposed{}, accepted{}, emitted{};
+        unsigned long long proposed{}, accepted{}, emitted{}, screened{};
     };
     struct Prefetched {
         SpeculativeFrontier frontier{};

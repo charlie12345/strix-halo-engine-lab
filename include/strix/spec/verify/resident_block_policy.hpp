@@ -3,6 +3,8 @@
 #include "strix/exec/draft_graph.hpp"
 #include "strix/token_sampling_device.hpp"
 
+#include <algorithm>
+
 namespace strix::spec {
 
 // Use the same admission before loading the drafter and at the point where
@@ -14,8 +16,27 @@ namespace strix::spec {
         device_draft_sampling_enabled(policy);
 }
 
-[[nodiscard]] inline bool resident_block_pass_requested(const TokenSampler* sampler, bool sampled_tier) {
-    if (!sampler) return exec::resident_draft_verify_requested();
+// An explicitly bound block drafter can bypass the lookup selector. The
+// incumbent automatic model/lookup selector remains available for A/B.
+[[nodiscard]] inline bool served_block_verify_enabled(bool named_block) {
+    return named_block && exec::resident_draft_verify_requested(true) &&
+        envcfg::flag("STRIX_SERVE_BLOCK_VERIFY", true, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool served_block_screened_head_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_HEAD", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+[[nodiscard]] inline unsigned served_block_verify_rows(unsigned level, bool resident_window, bool served_block,
+                                                       bool incumbent_upgrade) {
+    if (!resident_window || (!served_block && !incumbent_upgrade)) return level;
+    return std::max(level, served_block && served_block_screened_head_enabled() ? 2U : 1U);
+}
+
+[[nodiscard]] inline bool resident_block_pass_requested(const TokenSampler* sampler, bool sampled_tier,
+                                                         bool served_block = false) {
+    if (!sampler) return exec::resident_draft_verify_requested(served_block);
     return resident_block_sampling_requested(sampler->policy(), sampler->options(), sampled_tier);
 }
 

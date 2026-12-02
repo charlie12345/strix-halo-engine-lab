@@ -3,6 +3,7 @@
 //          multi-row launch bitwise equal to its one-row launch, the softcap head on SP4 == softcap of the rows;
 //   --bench: B1 (1 through 16 rows) of the Inkling 2 Mini head shape 200058 x 2304, SP4 against q4_g64 on the same
 //            f16 group-scale route, interleaved (GPU);
+//   --bench-split: attention shapes for S=1/2/4, interleaved and including the reduce launch.
 //   --pack PATH [--limit N]: every strix.sp4t entry of a real Strix lowbit pack, device rows == host decode of its bytes.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -171,19 +172,45 @@ void check_grouped(std::mt19937& rng) {
     for (auto& v : x) v = act(rng);
     Buffer<float> dx(x.size());
     dx.upload(x);
+    Buffer<std::uint16_t> bf16(k);
+    bf16.upload(std::vector<std::uint16_t>(k));
+    Buffer<float> bf16_out(max_rows);
     std::vector<std::unique_ptr<Buffer<float>>> grouped, single;
     for (const auto n : outputs) {
         grouped.push_back(std::make_unique<Buffer<float>>(max_rows * n));
         single.push_back(std::make_unique<Buffer<float>>(max_rows * n));
     }
     constexpr unsigned capacity = 7U;  // the attention role count of a resident GQA binding
+    std::uint64_t grouped_digest = 14695981039346656037ULL, single_digest = grouped_digest;
+    const auto digest = [](std::uint64_t& hash, std::span<const float> values) {
+        for (const auto byte : std::as_bytes(values)) {
+            hash ^= std::to_integer<std::uint8_t>(byte);
+            hash *= 1099511628211ULL;
+        }
+    };
     for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 33U}) {
         std::vector<core::ResidentRowProjection> list;
         for (std::size_t p = 0; p < outputs.size(); ++p)
             list.push_back({views[p], static_cast<unsigned>(outputs[p]), grouped[p]->data});
-        hip_check(core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, list, nullptr,
-                                                                  core::LowBitArithmetic::f16_group_scale),
-                  "sp4 grouped");
+        const std::array mixed{list[0], core::ResidentRowProjection{bf16.data, 1U, bf16_out.data}, list[1], list[2]};
+        hip_check(core::dispatch_resident_rows<capacity>(dx.data, k, rows, mixed, hipSuccess, hipErrorInvalidValue,
+            [&](std::span<const core::Bf16RowProjection> run) {
+                core::f16_tile_gemm::Bf16ProjectionGroup<1U> bf16_group{};
+                const auto& projection = run.front();
+                bf16_group.append({projection.weights, projection.outputs, projection.output, false});
+                core::f16_tile_gemm::gemm_bf16_projections(dx.data, rows, k, bf16_group, nullptr);
+                return hipGetLastError();
+            },
+            [&](auto run) {
+                if (run.size() != outputs.size()) return hipErrorInvalidValue;
+                return core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, run, nullptr,
+                                                                       core::LowBitArithmetic::f16_group_scale);
+            },
+            [](auto run) { return run.size() == 1U; },
+            [&](auto run) {
+                return core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, run,
+                                                                      core::LowBitArithmetic::f16_group_scale);
+            }, true), "sp4 grouped across BF16");
         for (std::size_t p = 0; p < outputs.size(); ++p)
             hip_check(core::enqueue_resident_q8_rows(views[p], static_cast<unsigned>(outputs[p]), dx.data, rows,
                                                      single[p]->data, nullptr, core::LowBitArithmetic::f16_group_scale),
@@ -193,6 +220,8 @@ void check_grouped(std::mt19937& rng) {
             std::vector<float> a(rows * outputs[p]), b(rows * outputs[p]);
             grouped[p]->download(a);
             single[p]->download(b);
+            digest(grouped_digest, a);
+            digest(single_digest, b);
             if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)
                 throw std::runtime_error("SP4 grouped projection " + std::to_string(p) + " rows " + std::to_string(rows) +
                                          " differs from the standalone entry");
@@ -202,8 +231,47 @@ void check_grouped(std::mt19937& rng) {
             if (core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, list, refused))
                 throw std::runtime_error("SP4 grouped list admitted without the group-scale form");
     }
+    if (grouped_digest != single_digest) throw std::runtime_error("SP4 grouped digest differs from standalone");
     std::cout << "sp4 grouped check PASS (q/k/v 3072/1024/1024 x " << k << ", bases " << int{m[0].header.base} << '/'
-              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17 and 33 == standalone bitwise)\n";
+              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17 and 33 == standalone bitwise)"
+              << " grouped_digest=" << std::hex << grouped_digest << " standalone_digest=" << single_digest << std::dec << '\n';
+
+    // Force the shared dispatch to split a group with partial panels and different outer scales.
+    constexpr unsigned rows = 2U;
+    constexpr std::array tails{65U, 129U, 1U};
+    std::array<core::ResidentRowProjection, tails.size()> projections{};
+    unsigned panels = 0U;
+    for (std::size_t p = 0U; p < tails.size(); ++p) {
+        auto prefix = views[p];
+        prefix.rows = tails[p];
+        projections[p] = {prefix, tails[p], grouped[p]->data};
+        panels += core::sp4_projection_panels(tails[p]);
+    }
+    const auto count = core::sp4_split_k_partial_floats(rows, panels, 4U);
+    Buffer<float> partials(count);
+    const auto arithmetic = core::LowBitArithmetic::f16_group_scale;
+    if (core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, projections, arithmetic,
+                                                        {40U, {partials.data, count - 1U}}))
+        throw std::runtime_error("SP4 split admitted undersized workspace");
+    hip_check(core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, projections, nullptr,
+                arithmetic, false, {40U, {partials.data, count}}), "SP4 split grouped tails");
+    hip_check(hipDeviceSynchronize(), "SP4 split grouped sync");
+    for (std::size_t p = 0U; p < tails.size(); ++p) {
+        std::vector<float> result(rows * tails[p]);
+        grouped[p]->download(result);
+        for (const unsigned col : {0U, tails[p] - 1U})
+            for (unsigned row = 0U; row < rows; ++row) {
+                double ref = 0.0, mag = 0.0;
+                for (std::size_t i = 0U; i < k; ++i) {
+                    const auto term = static_cast<double>(fp16_round(x[row * k + i])) * m[p].weights[col * k + i];
+                    ref += term;
+                    mag += std::abs(term);
+                }
+                if (!(std::abs(static_cast<double>(result[row * tails[p] + col]) - ref) <= 0x1p-16 * mag + 1e-30))
+                    throw std::runtime_error("SP4 split grouped tail exceeds FP32 accumulation tolerance");
+            }
+    }
+    std::cout << "sp4 split grouped tails PASS\n";
 }
 
 // Real packs (--pack PATH [--limit N]): every strix.sp4t entry of a Strix lowbit pack (the first N) through the resident
@@ -325,11 +393,112 @@ void bench(std::mt19937& rng) {
     }
 }
 
+void bench_split(std::mt19937& rng) {
+    namespace tile = core::f16_tile_gemm;
+    namespace small = tile::small_m;
+    struct Shape { unsigned n, k; };
+    constexpr std::array shapes{Shape{3072U, 2304U}, Shape{2304U, 3072U}, Shape{1024U, 2304U}, Shape{2048U, 2304U}};
+    constexpr unsigned max_rows = 16U, capacity = 10U;
+    constexpr std::size_t working_set = 64U * 1024U * 1024U;
+    constexpr std::array slices{1U, 2U, 4U};
+    hipEvent_t start{}, stop{};
+    hip_check(hipEventCreate(&start), "split start event");
+    hip_check(hipEventCreate(&stop), "split stop event");
+    for (const auto& [n, k] : shapes) {
+        const auto row_bytes = S::row_bytes(k);
+        std::vector<std::uint8_t> bytes(n * row_bytes);
+        for (auto& byte : bytes) byte = static_cast<std::uint8_t>(rng());
+        for (std::size_t offset = S::scale_offset; offset < bytes.size(); offset += S::bytes)
+            for (unsigned g = 0U; g < 4U; ++g) bytes[offset + g] = static_cast<std::uint8_t>(rng() % 40U);
+        constexpr int base = -10;
+        sp::Header header{};
+        header.base = base;
+        header.table = sp::default_table<4>();
+        std::uniform_real_distribution<float> act(-3.0F, 3.0F);
+        std::vector<float> x(max_rows * k);
+        for (auto& value : x) value = act(rng);
+        const auto panels = core::sp4_projection_panels(n);
+        const auto scratch_size = core::sp4_split_k_partial_floats(max_rows, panels, 4U);
+        // Rotate disjoint images to measure streaming weights as in a visit sequence.
+        const auto images = (working_set + bytes.size() - 1U) / bytes.size();
+        const auto repetitions = 2U * images;
+        Buffer<std::uint8_t> weights(images * bytes.size());
+        Buffer<float> input(x.size()), output(max_rows * n), scratch(scratch_size);
+        for (std::size_t image = 0U; image < images; ++image)
+            hip_check(hipMemcpy(weights.data + image * bytes.size(), bytes.data(), bytes.size(), hipMemcpyHostToDevice),
+                      "upload SP4 weight image");
+        input.upload(x);
+        tile::Q8ProjectionGroup<capacity> group{};
+        group.append({weights.data, n, output.data});
+        small::OuterScales<capacity> outer{};
+        outer.value[0] = std::ldexp(1.0F, base);
+        const auto launch = [&](unsigned rows, unsigned splits, std::size_t image) {
+            group.projections[0].weights = weights.data + image * bytes.size();
+            const std::span<float> workspace(scratch.data, scratch_size);
+            if (splits == 4U)
+                return small::gemm_sp4_split<4U>(input.data, rows, k, group, outer, workspace, nullptr);
+            if (splits == 2U)
+                return small::gemm_sp4_split<2U>(input.data, rows, k, group, outer, workspace, nullptr);
+            return small::gemm_sp4(input.data, rows, k, group, outer, nullptr);
+        };
+        for (const unsigned rows : {1U, 4U, 16U}) {
+            const std::array columns{0U, 5U, n / 2U - 1U, n / 2U, n - 1U};
+            for (const unsigned splits : slices) {
+                hip_check(launch(rows, splits, 0U), "SP4 split check");
+                hip_check(hipDeviceSynchronize(), "SP4 split sync");
+                std::vector<float> got(rows * n);
+                output.download(got);
+                for (const auto column : columns)
+                    for (unsigned row = 0U; row < rows; ++row) {
+                        double reference = 0.0, magnitude = 0.0;
+                        for (unsigned i = 0U; i < k; ++i) {
+                            const auto* block = bytes.data() + column * row_bytes + (i / S::elements) * S::bytes;
+                            const auto product = static_cast<double>(fp16_round(x[row * k + i])) *
+                                sp::decode<S>(block, i % S::elements, header);
+                            reference += product;
+                            magnitude += std::abs(product);
+                        }
+                        if (!(std::abs(static_cast<double>(got[row * n + column]) - reference) <= 0x1p-16 * magnitude + 1e-30))
+                            throw std::runtime_error("SP4 split exceeds FP32 accumulation tolerance");
+                    }
+            }
+            std::cout << "sp4 split check PASS n=" << n << " k=" << k << " rows=" << rows << '\n';
+            std::array<std::array<float, 5U>, slices.size()> samples{};
+            for (std::size_t round = 0U; round < samples[0].size(); ++round) {
+                for (std::size_t arm = 0U; arm < slices.size(); ++arm) {
+                    const auto index = (round + arm) % slices.size();
+                    hip_check(hipEventRecord(start, nullptr), "record split start");
+                    for (std::size_t i = 0U; i < repetitions; ++i)
+                        hip_check(launch(rows, slices[index], i % images), "run SP4 split");
+                    hip_check(hipEventRecord(stop, nullptr), "record split stop");
+                    hip_check(hipEventSynchronize(stop), "sync split stop");
+                    hip_check(hipEventElapsedTime(&samples[index][round], start, stop), "SP4 split elapsed");
+                }
+            }
+            std::cout << "sp4 split bench n=" << n << " k=" << k << " rows=" << rows << " bytes=" << bytes.size();
+            for (std::size_t arm = 0U; arm < slices.size(); ++arm) {
+                auto& times = samples[arm];
+                std::ranges::sort(times);
+                const double us = 1000.0 * times[times.size() / 2U] / static_cast<double>(repetitions);
+                std::cout << " | S=" << slices[arm] << " CTAs=" << panels * slices[arm]
+                          << " us=" << us << " weight_GB/s=" << static_cast<double>(bytes.size()) / (1000.0 * us);
+            }
+            std::cout << '\n';
+        }
+    }
+    hip_check(hipEventDestroy(start), "destroy split start event");
+    hip_check(hipEventDestroy(stop), "destroy split stop event");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         std::mt19937 rng(20261125U);
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-split") {
+            bench_split(rng);
+            return 0;
+        }
         check_rows(rng);
         check_grouped(rng);
         if (argc == 2 && std::string_view(argv[1]) == "--bench") bench(rng);

@@ -6,7 +6,12 @@
 
 namespace strix::serve {
 
-enum class ResidentDenseRows { automatic, packed, tensor };
+enum class ResidentDenseRows { automatic, packed, tensor, packed_window };
+
+[[nodiscard]] inline bool resident_block_verify_dense_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_DENSE", true, EnvFlagMatch::exact);
+    return enabled;
+}
 
 struct ResidentDensePolicy {
     static constexpr unsigned short_rows = 32U;
@@ -45,8 +50,11 @@ struct ResidentDensePolicy {
     }
 
     [[nodiscard]] constexpr ResidentDenseRows packed_route(ResidentAppendKind kind, bool packed,
-                                                           unsigned rows) const {
-        if (!packed || rows <= short_rows) return ResidentDenseRows::automatic;
+                                                           unsigned rows, bool packed_window = false) const {
+        if (!packed || rows <= 1U) return ResidentDenseRows::automatic;
+        if (rows <= short_rows)
+            return packed_window && kind == ResidentAppendKind::verify ? ResidentDenseRows::packed_window
+                                                                       : ResidentDenseRows::automatic;
         if (kind != ResidentAppendKind::prefill && cuda_candidate) return ResidentDenseRows::tensor;
         return ResidentDenseRows::packed;
     }

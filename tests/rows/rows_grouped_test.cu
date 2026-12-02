@@ -223,9 +223,9 @@ int main() {
             for (auto row_count : {1U, 2U, 4U, 8U, 16U, 24U, 32U}) run(format, row_count, device, stream.get());
         run(cc::WeightFormat::bf16, 1U, device, stream.get(), true);
         std::puts("PASS CUDA fixed K chains == single CTA (bitwise)");
-        for (auto row_count : {16U, 17U, 32U, 64U})
+        for (auto row_count : {2U, 4U, 8U, 16U, 17U, 32U, 64U})
             run(cc::WeightFormat::bf16, row_count, device, stream.get(), true);
-        std::puts("PASS CUDA wide verify lane bits widths=16,17,32,64");
+        std::puts("PASS CUDA verify lane bits widths=2,4,8,16,17,32,64");
         verify_a8(stream.get());
         std::puts("PASS CUDA grouped MMA3 rows");
         return 0;

@@ -6,11 +6,14 @@
 //      the full pick (token and status);
 //   3. whenever the overflow / non-finite guard passes, every incumbent logit is finite.
 // It prints the mean candidate counts (the screen's tightness) for Gaussian-like and peaked rows.
+#include "core/kernel_shared_memory_grants.hpp"
 #include "core/screened_head.hpp"
 #include "core/screened_head_plan.hpp"
 #include "core/screened_sampled_head.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +22,7 @@
 #include <limits>
 #include <random>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -32,6 +36,35 @@ void expect(bool ok, const char* what, unsigned a = 0, unsigned b = 0) {
     if (ok) return;
     ++failures;
     if (failures <= 20) std::fprintf(stderr, "FAIL: %s (%u, %u)\n", what, a, b);
+}
+
+void shared_memory_grants_tests() {
+    strix::core::KernelSharedMemoryGrants grants;
+    unsigned calls = 0;
+    const auto set = [&](std::size_t) { ++calls; return 0; };
+    expect(grants.ensure(0, 65536U, set) == 0 && calls == 1U, "first device needs its own grant");
+    expect(grants.ensure(1, 65536U, set) == 0 && calls == 2U, "second device needs its own grant");
+    expect(grants.ensure(0, 57344U, set) == 0 && calls == 2U, "smaller request keeps the larger grant");
+    const auto fail = [&](std::size_t) { ++calls; return 1; };
+    expect(grants.ensure(0, 73728U, fail) == 1 && calls == 3U, "grant failure is propagated");
+    expect(grants.ensure(0, 73728U, set) == 0 && calls == 4U, "failed grant can be retried");
+    expect(grants.ensure(0, 73728U, set) == 0 && calls == 4U, "successful grant is cached");
+
+    std::atomic<std::size_t> applied{};
+    std::atomic<bool> monotonic{true};
+    const auto apply = [&](std::size_t bytes) {
+        if (applied.exchange(bytes) >= bytes) monotonic = false;
+        return 0;
+    };
+    {
+        std::array<std::jthread, 8> threads;
+        for (std::size_t i = 0; i < threads.size(); ++i)
+            threads[i] = std::jthread([&, i] {
+                for (std::size_t j = 0; j < 128U; ++j)
+                    grants.ensure(2, 49153U + ((11U * j + 37U * i) % 128U), apply);
+            });
+    }
+    expect(monotonic && applied == 49280U, "concurrent grants leave the largest applied limit");
 }
 
 constexpr float kCap = 30.0F;
@@ -657,6 +690,7 @@ void unimodal_hinge_tests() {
 }
 
 int main() {
+    shared_memory_grants_tests();
     test_packed_candidates();
     sampled_head_tests();
     unimodal_hinge_tests();

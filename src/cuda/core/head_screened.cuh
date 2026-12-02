@@ -25,7 +25,6 @@
 // first and the second row and launch_pick2 emits the shared top-2 (head_argmax::Pick2) of the full head.
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cmath>
 #include <type_traits>
 #include <cstdint>
@@ -35,6 +34,7 @@
 #include <vector>
 
 #include "common.cuh"
+#include "core/kernel_shared_memory_grants.hpp"
 #include "core/row_transforms.hpp"
 #include "core/screened_head.hpp"
 #include "core/screened_head_plan.hpp"
@@ -340,17 +340,14 @@ inline std::size_t shared_limit(int device) {
 
 template <unsigned Bits, unsigned Lanes, bool Top2>
 cudaError_t ensure_pass1_shared(std::size_t bytes) {
-    // Raised once per instantiation to the largest request so far (host call; never inside a capture after the first
-    // prepare(), which every resident owner runs at load).
-    static std::atomic<std::size_t> granted{48U * 1024U};
-    std::size_t current = granted.load();
-    if (bytes <= current) return cudaSuccess;
-    if (const auto e = cudaFuncSetAttribute(pass1_kernel<Bits, Lanes, Top2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(bytes));
-        e != cudaSuccess)
-        return e;
-    while (bytes > current && !granted.compare_exchange_weak(current, bytes)) {}
-    return cudaSuccess;
+    if (bytes <= 48U * 1024U) return cudaSuccess;
+    int device = 0;
+    if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
+    static ::strix::core::KernelSharedMemoryGrants grants;
+    return grants.ensure(device, bytes, [](std::size_t requested) {
+        return cudaFuncSetAttribute(pass1_kernel<Bits, Lanes, Top2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(requested));
+    });
 }
 
 template <unsigned Bits, bool Top2>

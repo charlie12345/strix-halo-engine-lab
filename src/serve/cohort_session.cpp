@@ -366,6 +366,8 @@ void CohortSession::turn(SessionRuntime& owner) {
             Json metrics = Json::object();
             metrics.set("lane", Json(static_cast<std::uint64_t>(result.lane)));
             metrics.set("steps", Json(static_cast<std::uint64_t>(result.steps)));
+            if (result.native_steps != 0U)
+                metrics.set("native_steps", Json(static_cast<std::uint64_t>(result.native_steps)));
             metrics.set("restored_rows", Json(result.restored));
             metrics.set("restored_reply_rows", Json(result.restored_reply));
             stats.engine_extra.emplace_back("cohort_scheduler", metrics.dump());

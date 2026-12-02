@@ -839,7 +839,27 @@ void profile_parity() {
                 const auto cli = parse_cli(tier, backend);
                 const auto service = factory->create(selection);
                 const bool narrow = value && std::string_view(value) == "1";
-                require(service && loaded && loaded->checkpoint == "MODEL.safetensors" &&
+                require(service && loaded, "CLI/server profile inputs reach the decoder");
+                auto cli_weights = cli.weights;
+                auto server_weights = loaded->weight_options;
+                const bool hip = std::string_view(backend) == "hip";
+                cli_weights.tier.startup_device = server_weights.tier.startup_device = hip ? "gfx1151" : "sm_120";
+                const auto cli_startup = mini::resolve_mini_weight_profile(cli_weights, cli_weights.tier);
+                const auto server_startup = mini::resolve_mini_weight_profile(server_weights, server_weights.tier);
+                require(mini::mini_expert_nvfp4_policy(cli_startup) == mini::mini_expert_nvfp4_policy(server_startup) &&
+                            mini::mini_experts_nvfp4(server_startup) == (value ? narrow : hip && !exact),
+                        "the bound architecture decides the same coda default for CLI and server");
+                const auto expected_draft = exact ? strix::lowprec::TensorWeight::bf16 : strix::lowprec::TensorWeight::int8_row;
+                require(mini::mini_tensor_weights(cli_startup, hip).drafter == expected_draft &&
+                            mini::mini_tensor_weights(server_startup, hip).drafter == expected_draft,
+                        "CLI and server select the same startup draft image");
+                const auto expected_kv = exact || !hip ? strix::session::kv_precision::Precision::bf16
+                    : std::string_view(tier) == "fast" ? strix::session::kv_precision::Precision::int8
+                                                        : strix::session::kv_precision::Precision::int4;
+                require(cli.kv.precision == expected_kv && loaded->kv.precision == expected_kv &&
+                            cli.kv_paged == loaded->kv_paged,
+                        "CLI and server resolve the same KV form and layout");
+                require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
                         loaded->experts_nvfp4 == narrow && loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
                         loaded->moe_w4a4 == cli.moe_w4a4 &&
@@ -1392,10 +1412,11 @@ void profile_parity() {
     // resident positions, the request-sized command-line key on the sealed device product and pack): FAST and TURBO
     // (inherited) inside it, the tier below elsewhere and without the key, EXACT never; the off switch stands in the band.
     {
-        const auto& row = mini::kMiniLadder.back();
-        require(row.lever == mini::kMiniDecodeSplit && row.device == "sm_120" && row.promotion == row.receipt &&
-                    !row.over.empty(),
-                "the split's sealed promotion row closes the ladder");
+        const auto split_row = std::ranges::find(mini::kMiniLadder, mini::kMiniDecodeSplit, &strix::profile::LadderRow::lever);
+        require(split_row != mini::kMiniLadder.end() && split_row->device == "sm_120" &&
+                    split_row->promotion == split_row->receipt && !split_row->over.empty(),
+                "the split has its sealed promotion row");
+        const auto& row = *split_row;
         // A run on the sealed product with the sealed pack spells the same key (the row's recorded reference).
         const std::string_view over = row.over;
         const auto device_at = over.find(" device=") + 8U;
@@ -2044,9 +2065,53 @@ void hip_refuses(const char* root, W4a4 selected) {
                 error.str().find("CUDA only") != std::string::npos,
             "HIP refusal does not name the W4A4 class");
 }
+void test_packed_head_role_arbitration() {
+    namespace profile = strix::profile;
+    using strix::lowprec::TensorWeight;
+    constexpr auto sp4 = strix::weight::kSP4TWeightStorage;
+    constexpr auto bf16 = strix::weight::kBf16WeightStorage;
+    const auto head = profile::resolve_resident_weight_roles({.head = TensorWeight::w6_group32}, {sp4, sp4}, true);
+    require(head.head_replaced && !head.attention_replaced && head.compact.head == bf16 &&
+            head.compact.attention == sp4 && head.has_compact(), "W6 head retains inherited SP4 attention");
+    const auto attention = profile::resolve_resident_weight_roles(
+        {.qkvr = TensorWeight::w6_group32, .wo = TensorWeight::w6_group32}, {sp4, sp4, sp4}, true);
+    require(!attention.head_replaced && attention.attention_replaced && attention.gate_replaced &&
+            attention.compact.head == sp4 && attention.compact.attention == bf16 && attention.compact.gate == bf16,
+            "W6 attention retains inherited SP4 head");
+    const auto both = profile::resolve_resident_weight_roles(
+        {.head = TensorWeight::w6_group32, .qkvr = TensorWeight::w6_group32, .wo = TensorWeight::w6_group32},
+        {sp4, sp4}, true);
+    require(both.head_replaced && both.attention_replaced && !both.has_compact(),
+            "a wholly replaced inherited pack is unnecessary");
+    bool refused = false;
+    try {
+        (void)profile::resolve_resident_weight_roles({.head = TensorWeight::int8_row}, {sp4, sp4}, false);
+    } catch (const std::invalid_argument& error) {
+        refused = std::string_view(error.what()).find("head") != std::string_view::npos;
+    }
+    require(refused, "explicit alternatives identify the conflicting role");
+
+    mini::MiniWeightOptions options;
+    options.tier.profile = profile::Name::turbo;
+    options.tier.env = [](const char* key) -> const char* {
+        const std::string_view flag(key);
+        return flag == "STRIX_INK_W6_HEAD" || flag == "STRIX_INK_W6_ATTENTION" ? "1" : nullptr;
+    };
+    auto tier = profile::resolve(mini::kMiniProfile, options.tier);
+    for (auto& entry : tier.entries) {
+        if (entry.lever->name != mini::kMiniLowBitHead) continue;
+        entry.value = "sp4t-attn";
+        entry.status = profile::Status::set;
+    }
+    mini::apply_mini_lowbit_head(options, tier, true);
+    require(!options.qualify && !options.governed_sp4 && !options.qualify_decode_only,
+            "TURBO W6 head and attention start without the inherited SP4 pack");
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
+    test_packed_head_role_arbitration();
     if (argc == 3 && std::string_view(argv[2]) == "--profile-parity") {
         profile_parity();
         return 0;

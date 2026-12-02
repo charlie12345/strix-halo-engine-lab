@@ -1,6 +1,9 @@
 #pragma once
 
 #include "inkling2/inkling2_mini_resident_model.hpp"
+#if defined(__HIPCC__)
+#include "mini_window_program_device_fixture.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -163,6 +166,11 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
 int main(int argc, char** argv) {
     using namespace strix;
     try {
+#if defined(__HIPCC__)
+        if (argc > 2 && std::string_view(argv[2]) == "--window-program")
+            return inkling2::test::window_program_command(argv[1],
+                std::span(argv + 3, static_cast<std::size_t>(argc - 3)));
+#endif
         if (argc < 2)
             throw std::invalid_argument(
                 "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays]");

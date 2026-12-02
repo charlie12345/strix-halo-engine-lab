@@ -15,14 +15,22 @@ namespace strix::lowprec {
 // accumulator are shared across the head, attention and draft projections.
 enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
-enum class TensorSchedule : std::uint8_t { incumbent, w6_decode, w6_attention_output };
+enum class TensorSchedule : std::uint8_t { incumbent, w6_decode, w6_attention_output, attention };
 inline constexpr unsigned kTensorW6SmallRows = 16U;
 inline constexpr unsigned kTensorW6HipTile = 64U;
+inline constexpr unsigned kTensorAttentionGroupMax = 8U;
+inline constexpr unsigned kTensorAttentionMaxSplits = 8U;
+inline constexpr std::string_view kTensorAttentionIdentity = "tensor-attention-projection@2";
+
+[[nodiscard]] constexpr bool tensor_attention_schedule(TensorSchedule schedule) noexcept {
+    return schedule == TensorSchedule::attention || schedule == TensorSchedule::w6_attention_output;
+}
 
 [[nodiscard]] constexpr unsigned tensor_projection_live_splits(TensorSchedule schedule, unsigned rows,
-    unsigned inputs, unsigned incumbent) noexcept {
+    unsigned inputs, unsigned incumbent, bool attention_candidate = false) noexcept {
     if (schedule != TensorSchedule::w6_attention_output) return incumbent;
-    return rows != 0U && rows <= kTensorW6SmallRows && inputs != 0U && inputs % (4U * 32U) == 0U ? 4U : 1U;
+    const bool split = inputs != 0U && inputs % (4U * 32U) == 0U;
+    return split && (attention_candidate || (rows != 0U && rows <= kTensorW6SmallRows)) ? 4U : 1U;
 }
 
 
@@ -58,8 +66,8 @@ inline constexpr unsigned kTensorInt8DotMaxK =
 }
 
 [[nodiscard]] constexpr TensorActivation tensor_projection_activation(
-    TensorActivation wide, unsigned rows) noexcept {
-    return rows > kTensorW8A16MaxRows ? wide : TensorActivation::bf16;
+    TensorActivation wide, unsigned rows, bool native_fp8_attention = false) noexcept {
+    return rows > kTensorW8A16MaxRows || (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
 }
 
 struct TensorProjectionCapability {

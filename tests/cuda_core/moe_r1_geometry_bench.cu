@@ -3,8 +3,9 @@
 // (hidden 2304, intermediate 1152, 128 experts) in NVFP4 and MXFP8; 16 routed id sets rotate so the expert bytes come
 // from DRAM, not L2. Every geometry must give the activation and output bytes of the one-column geometry (bitwise);
 // then us per launch, registers and local memory per variant. --check-only = identity only.
+// --grouped measures the complete grouped decode schedule at serving widths.
 
-#include "moe_core/microscaled_r1.hpp"
+#include "moe_core/microscaled_grouped_decode.hpp"
 
 #include <cuda_runtime.h>
 
@@ -21,6 +22,7 @@ namespace {
 namespace packed = strix::weight::microscaled;
 namespace r1 = strix::moe_core::microscaled_r1;
 namespace grouped = strix::moe_core::device_grouped;
+namespace decode = strix::moe_core::grouped_decode;
 using packed::MatrixFormat;
 
 constexpr unsigned kHidden = 2304, kInter = 1152, kExperts = 128, kTop = 8, kSets = 16;
@@ -68,7 +70,7 @@ struct Buffers {
 };
 
 template <MatrixFormat F>
-Buffers make(std::uint64_t& expert_bytes) {
+Buffers make(std::uint64_t& expert_bytes, unsigned rows = r1::kMaxRows, bool shared_routes = false) {
     std::mt19937 rng(F == MatrixFormat::nvfp4 ? 41U : 43U);
     std::vector<grouped::ExpertWeights> experts(kExperts);
     for (auto& e : experts) {
@@ -80,23 +82,49 @@ Buffers make(std::uint64_t& expert_bytes) {
     b.matrices = upload(experts);
     std::vector<unsigned> all(kExperts);
     for (unsigned i = 0; i < kExperts; ++i) all[i] = i;
+    std::mt19937 route_rng(19937U);
+    auto& routes = rows == r1::kMaxRows ? rng : route_rng;
     for (unsigned s = 0; s < kSets; ++s) {
         std::vector<unsigned> ids;
-        for (unsigned row = 0; row < r1::kMaxRows; ++row) {
-            std::shuffle(all.begin(), all.end(), rng);
-            ids.insert(ids.end(), all.begin(), all.begin() + kTop);
+        for (unsigned row = 0; row < rows; ++row) {
+            std::shuffle(all.begin(), all.end(), routes);
+            if (shared_routes) {
+                // Keep two routed experts shared within the round, rotating
+                // them between rounds. Leave the other six slots spread out.
+                const auto hot = (2U * s) % kExperts;
+                std::iter_swap(all.begin(), std::find(all.begin(), all.end(), hot));
+                std::iter_swap(all.begin() + 1U, std::find(all.begin() + 1U, all.end(), hot + 1U));
+            }
+            ids.insert(ids.end(), all.cbegin(), all.cbegin() + kTop);
         }
         b.ids[s] = upload(ids);
     }
     std::uniform_real_distribution<float> u(-1.0F, 1.0F), w(0.05F, 0.3F);
-    std::vector<float> weights(r1::kMaxRows * kTop), input(std::size_t{r1::kMaxRows} * kHidden);
+    std::vector<float> weights(rows * kTop), input(std::size_t{rows} * kHidden);
     for (auto& x : weights) x = w(rng);
     for (auto& x : input) x = u(rng);
     b.weights = upload(weights);
     b.input = upload(input);
-    check(cudaMalloc(&b.output, sizeof(float) * r1::kMaxRows * kHidden), "malloc");
-    check(cudaMalloc(&b.activation, sizeof(std::uint16_t) * r1::kMaxRows * kTop * kInter), "malloc");
+    check(cudaMalloc(&b.output, sizeof(float) * rows * kHidden), "malloc");
+    check(cudaMalloc(&b.activation, sizeof(std::uint16_t) * rows * kTop * kInter), "malloc");
     return b;
+}
+
+void release(const Buffers& b) {
+    std::vector<grouped::ExpertWeights> experts(kExperts);
+    check(cudaMemcpy(experts.data(), b.matrices, experts.size() * sizeof(experts[0]), cudaMemcpyDeviceToHost), "copy");
+    for (const auto& e : experts) {
+        for (const auto& matrix : {e.gate_up, e.down}) {
+            check(cudaFree(const_cast<std::uint8_t*>(matrix.codes)), "free codes");
+            check(cudaFree(const_cast<std::uint8_t*>(matrix.block_scales)), "free scales");
+        }
+    }
+    for (auto* ids : b.ids) check(cudaFree(ids), "free routes");
+    check(cudaFree(b.matrices), "free experts");
+    check(cudaFree(b.weights), "free route weights");
+    check(cudaFree(b.input), "free inputs");
+    check(cudaFree(b.output), "free outputs");
+    check(cudaFree(b.activation), "free activations");
 }
 
 r1::Args args_of(const Buffers& b, unsigned set) {
@@ -115,6 +143,21 @@ struct Reference {
     std::vector<float> output;
 };
 
+Reference read_output(const Buffers& b, unsigned rows) {
+    Reference data{std::vector<std::uint16_t>(std::size_t{rows} * kTop * kInter),
+                   std::vector<float>(std::size_t{rows} * kHidden)};
+    check(cudaMemcpy(data.activation.data(), b.activation, data.activation.size() * sizeof(std::uint16_t),
+                     cudaMemcpyDeviceToHost), "copy activations");
+    check(cudaMemcpy(data.output.data(), b.output, data.output.size() * sizeof(float), cudaMemcpyDeviceToHost),
+          "copy output");
+    return data;
+}
+
+bool same_output(const Reference& a, const Reference& b) {
+    return a.activation == b.activation &&
+           std::memcmp(a.output.data(), b.output.data(), a.output.size() * sizeof(float)) == 0;
+}
+
 template <MatrixFormat F, unsigned GC, unsigned DC>
 void variant(const Buffers& b, std::uint64_t expert_bytes, unsigned rows, int iters, bool check_only, Reference& ref) {
     const auto gate = r1::detail::gate_up<F, kTop, GC>;
@@ -125,13 +168,10 @@ void variant(const Buffers& b, std::uint64_t expert_bytes, unsigned rows, int it
     gate<<<gate_grid, threads>>>(args_of(b, 0));
     down<<<down_grid, threads>>>(args_of(b, 0));
     check(cudaDeviceSynchronize(), "identity run");
-    std::vector<std::uint16_t> act(std::size_t{rows} * kTop * kInter);
-    std::vector<float> out(std::size_t{rows} * kHidden);
-    check(cudaMemcpy(act.data(), b.activation, act.size() * sizeof(act[0]), cudaMemcpyDeviceToHost), "copy");
-    check(cudaMemcpy(out.data(), b.output, out.size() * sizeof(out[0]), cudaMemcpyDeviceToHost), "copy");
+    const auto data = read_output(b, rows);
     const bool first = ref.activation.empty();
-    if (first) ref = {act, out};
-    const bool equal = act == ref.activation && std::memcmp(out.data(), ref.output.data(), out.size() * sizeof(float)) == 0;
+    if (first) ref = data;
+    const bool equal = same_output(data, ref);
     cudaFuncAttributes ga{}, da{};
     check(cudaFuncGetAttributes(&ga, gate), "attr");
     check(cudaFuncGetAttributes(&da, down), "attr");
@@ -140,7 +180,7 @@ void variant(const Buffers& b, std::uint64_t expert_bytes, unsigned rows, int it
     const char* fmt = F == MatrixFormat::nvfp4 ? "nvfp4" : "mxfp8";
     std::printf("BITS %s rows=%u g%u d%u regs gate=%d down=%d local=%zu/%zu out=%016llx %s %s\n", fmt, rows, GC, DC,
                 ga.numRegs, da.numRegs, ga.localSizeBytes, da.localSizeBytes,
-                static_cast<unsigned long long>(fnv(out.data(), out.size() * sizeof(float))),
+                static_cast<unsigned long long>(fnv(data.output.data(), data.output.size() * sizeof(float))),
                 first ? "REF" : (equal ? "EQUAL" : "DIFF"), ok ? "PASS" : "FAIL");
     if (check_only) return;
     cudaEvent_t e0, e1, e2;
@@ -180,6 +220,77 @@ void run_format(int iters, bool check_only) {
     // the backend default geometry of this build must also match
     variant<F, r1::detail::kGateColumns, r1::detail::kDownColumns>(b, expert_bytes, rows, iters, check_only, ref);
     }
+    release(b);
+}
+
+template <MatrixFormat F>
+void run_grouped_format(int iters, bool check_only, bool shared_routes) {
+    constexpr unsigned max_rows = 64U;
+    constexpr auto route_words = decode::compact_tile_bytes(max_rows, kTop, kExperts) / sizeof(unsigned);
+    constexpr auto projection_words = std::size_t{max_rows} * kTop * kHidden / 2U;
+    unsigned* routes = nullptr;
+    float* projections = nullptr;
+    check(cudaMalloc(&routes, route_words * sizeof(unsigned)), "malloc routes");
+    check(cudaMalloc(&projections, projection_words * sizeof(float)), "malloc projections");
+    std::uint64_t expert_bytes = 0U;
+    const auto b = make<F>(expert_bytes, max_rows, shared_routes);
+    const r1::GroupedDecodeWorkspace scratch{std::size_t{max_rows} * kTop * kInter,
+                                             {routes, route_words}, {projections, projection_words}};
+    const char* format = F == MatrixFormat::nvfp4 ? "nvfp4" : "mxfp8";
+    const char* distribution = shared_routes ? "shared" : "spread";
+    cudaEvent_t start{}, stop{};
+    check(cudaEventCreate(&start), "event");
+    check(cudaEventCreate(&stop), "event");
+    for (const unsigned rows : {1U, 8U, 32U, 64U}) {
+        const auto launch = [&](bool compact, unsigned set) {
+            const auto args = args_of(b, set);
+            if (rows == 1U) {
+                check(r1::launch<F, kTop>(args, nullptr), "single");
+                return;
+            }
+            if constexpr (F == MatrixFormat::nvfp4) {
+                if (compact) {
+                    const auto status = r1::try_launch_staged_grouped_decode<F, kExperts, kTop>(
+                        args, rows, scratch, nullptr);
+                    check(status.value_or(cudaErrorInvalidValue), "compact");
+                    return;
+                }
+            }
+            check(r1::launch_grouped_decode<F, kTop>(args, rows, scratch.activations, nullptr), "grouped");
+        };
+        const bool compare = F == MatrixFormat::nvfp4 && rows > 1U;
+        if (compare) {
+            launch(false, 0U);
+            const auto reference = read_output(b, rows);
+            check(cudaMemset(b.activation, 0xa5, reference.activation.size() * sizeof(std::uint16_t)),
+                  "poison activations");
+            check(cudaMemset(b.output, 0xa5, reference.output.size() * sizeof(float)), "poison output");
+            launch(true, 0U);
+            const auto candidate = read_output(b, rows);
+            const bool equal = same_output(reference, candidate);
+            std::printf("BITS grouped %s rows=%u routes=%s %s\n", format, rows, distribution, equal ? "EQUAL" : "DIFF");
+            g_fail |= !equal;
+        }
+        if (check_only) continue;
+        constexpr bool order[] = {false, true, true, false};
+        for (const bool compact : order) {
+            if (compact && !compare) continue;
+            for (unsigned i = 0; i < kSets; ++i) launch(compact, i);
+            check(cudaEventRecord(start), "record");
+            for (int i = 0; i < iters; ++i) launch(compact, static_cast<unsigned>(i) % kSets);
+            check(cudaEventRecord(stop), "record");
+            check(cudaEventSynchronize(stop), "sync");
+            float ms = 0.0F;
+            check(cudaEventElapsedTime(&ms, start, stop), "elapsed");
+            std::printf("TIME grouped %s rows=%u routes=%s compact=%u us=%.2f\n", format, rows, distribution,
+                        static_cast<unsigned>(compact), 1000.0 * ms / iters);
+        }
+    }
+    check(cudaEventDestroy(start), "destroy event");
+    check(cudaEventDestroy(stop), "destroy event");
+    check(cudaFree(routes), "free compact routes");
+    check(cudaFree(projections), "free projections");
+    release(b);
 }
 
 }  // namespace
@@ -187,13 +298,22 @@ void run_format(int iters, bool check_only) {
 int main(int argc, char** argv) {
     int iters = 200;
     bool check_only = false;
+    bool grouped = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--check-only")) check_only = true;
+        else if (!std::strcmp(argv[i], "--grouped")) grouped = true;
     }
-    std::printf("GEOMETRY default g%u d%u\n", r1::detail::kGateColumns, r1::detail::kDownColumns);
-    run_format<MatrixFormat::nvfp4>(iters, check_only);
-    run_format<MatrixFormat::mxfp8>(iters, check_only);
+    if (grouped) {
+        for (const bool shared_routes : {false, true}) {
+            run_grouped_format<MatrixFormat::nvfp4>(iters, check_only, shared_routes);
+            if (!check_only) run_grouped_format<MatrixFormat::mxfp8>(iters, check_only, shared_routes);
+        }
+    } else {
+        std::printf("GEOMETRY default g%u d%u\n", r1::detail::kGateColumns, r1::detail::kDownColumns);
+        run_format<MatrixFormat::nvfp4>(iters, check_only);
+        run_format<MatrixFormat::mxfp8>(iters, check_only);
+    }
     std::printf("RESULT %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

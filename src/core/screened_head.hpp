@@ -83,15 +83,13 @@ struct Plane {
     }
 };
 
-// bf16: row-major [>= live_rows][width] BF16 bit patterns. Only the first live_rows rows enter the plane. Rows are
-// independent: `threads` > 1 splits them into contiguous ranges built concurrently, with the same bytes and norms as one
-// thread (the maximum amplitude is an order-free maximum).
-inline Plane build_plane(std::span<const std::uint16_t> bf16, unsigned width, unsigned live_rows, unsigned bits,
-                         unsigned threads = 1U) {
+// Each worker reads one logical row at a time without widening the full matrix.
+template <class ReadRow>
+inline Plane build_plane_rows(unsigned width, unsigned live_rows, unsigned bits, unsigned threads, ReadRow read_row) {
     Plane plane;
     plane.layout = plane_layout(width, bits);
     plane.rows = live_rows;
-    if (!layout_supported(width, bits) || live_rows == 0U || bf16.size() / width < live_rows) return plane;
+    if (!layout_supported(width, bits) || live_rows == 0U) return plane;
     const int bias = 1 << (bits - 1U), qmax = bias - 1, qmin = -bias;
     const auto& L = plane.layout;
     plane.data.assign(std::size_t{live_rows} * L.row_bytes, std::uint8_t{0});
@@ -103,10 +101,8 @@ inline Plane build_plane(std::span<const std::uint16_t> bf16, unsigned width, un
         for (unsigned r = begin; r < end; ++r) {
             auto* row = plane.data.data() + std::size_t{r} * L.row_bytes;
             double w2 = 0.0, wh2 = 0.0, d2 = 0.0;
-            for (unsigned k = 0; k < width; ++k) {
-                w[k] = weight::scalar_float::u2f(std::uint32_t{bf16[std::size_t{r} * width + k]} << 16U);
-                if (!std::isfinite(w[k])) return false;
-            }
+            read_row(r, std::span<float>(w));
+            if (std::ranges::any_of(w, [](float value) { return !std::isfinite(value); })) return false;
             for (unsigned g = 0; g < width / kGroup; ++g) {
                 double mx = 0.0;
                 for (unsigned k = 0; k < kGroup; ++k) {
@@ -166,6 +162,18 @@ inline Plane build_plane(std::span<const std::uint16_t> bf16, unsigned width, un
     for (const float a : plane.amplitude) plane.max_amplitude = std::max(plane.max_amplitude, a);
     plane.usable = std::isfinite(plane.max_amplitude);
     return plane;
+}
+
+// Only the first live_rows of the row-major BF16 source enter the plane.
+inline Plane build_plane(std::span<const std::uint16_t> bf16, unsigned width, unsigned live_rows, unsigned bits,
+                         unsigned threads = 1U) {
+    if (width == 0U || bf16.size() / width < live_rows)
+        return {.layout = plane_layout(width, bits), .rows = live_rows, .data = {}, .residual = {}, .amplitude = {}};
+    return build_plane_rows(width, live_rows, bits, threads, [&](unsigned row, std::span<float> output) {
+        const auto values = bf16.subspan(std::size_t{row} * width, width);
+        for (unsigned k = 0; k < width; ++k)
+            output[k] = weight::scalar_float::u2f(std::uint32_t{values[k]} << 16U);
+    });
 }
 
 // The packed 2- and 4-bit formats use offset binary. This is also the device unpack rule.

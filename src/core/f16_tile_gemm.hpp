@@ -44,6 +44,7 @@
 #include "core/nvfp4_bf16_table.hpp"
 #include "core/q8_f16_staging.hpp"
 #include "core/lowbit_f16_staging.hpp"
+#include "strix/attn/cache_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include <hip/hip_runtime.h>
 #endif

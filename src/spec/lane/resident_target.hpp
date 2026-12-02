@@ -110,6 +110,10 @@ public:
     void head(const float* rows, std::span<float> logits, unsigned count) {
         target_.project_head(rows, logits, false, count);
     }
+#if defined(__HIPCC__)
+    [[nodiscard]] bool admits_draft_graph() const { return target_.backend_.programs().admits_draft_graph(); }
+    [[nodiscard]] std::uint64_t graph_identity() const { return target_.resident_draft_identity(); }
+#endif
     [[nodiscard]] auto committed_taps() const { return target_.committed_taps(); }
     [[nodiscard]] auto slot0_sequence() const { return target_.slot0_sequence(); }
     [[nodiscard]] auto cohort_draft_tap_rows() const { return target_.cohort_draft_tap_rows(); }

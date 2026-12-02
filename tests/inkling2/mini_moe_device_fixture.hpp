@@ -387,9 +387,11 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
         input.data[i] = static_cast<float>(static_cast<int>((i * 37U + i / kHiddenWidth) % 23U) - 11) / 8.0F;
 
     std::ranges::fill(status.span(), 0U);
-    status.data[1] = 1U;
-    ids.data[2U * top_k + 1U] = ids.data[2U * top_k];
-    ids.data[3U * top_k + 1U] = experts;
+    if (rows >= 4U) {
+        status.data[1] = 1U;
+        ids.data[2U * top_k + 1U] = ids.data[2U * top_k];
+        ids.data[3U * top_k + 1U] = experts;
+    }
     std::ranges::fill(output.span(), -171.0F);
     std::ranges::fill(reference.span(), -171.0F);
     std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
@@ -412,26 +414,48 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
         return false;
     }
 
+    // HIP supports both formats. The CUDA resident dispatch uses the compact
+    // form for its NVFP4 banks.
 #if defined(__HIPCC__)
-    namespace grouped = strix::moe_core::grouped_decode;
-    Managed<Device, unsigned> plan(grouped::compact_tile_bytes(rows, top_k, experts) / sizeof(unsigned));
-    Managed<Device, float> projections(std::size_t{assignments} * kHiddenWidth / 2U);
-    const r1::GroupedDecodeWorkspace scratch{activation.size, plan.span(), projections.span()};
-    if (r1::try_launch_staged_grouped_decode<format, experts, top_k>(
-            args, rows, {activation.size, plan.span().first(plan.size - 1U), projections.span()}, stream) ||
-        r1::try_launch_staged_grouped_decode<format, experts, top_k>(
-            args, rows, {activation.size, plan.span(), projections.span().first(projections.size - 1U)}, stream))
-        return false;
-    std::ranges::fill(output.span(), -171.0F);
-    std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
-    const auto staged = r1::try_launch_staged_grouped_decode<format, experts, top_k>(args, rows, scratch, stream);
-    if (!staged) return false;
-    Device::require(*staged);
-    Device::sync(stream);
-    if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
-        std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
-        std::cerr << "Staged grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
-        return false;
+    constexpr bool compact_supported = true;
+#else
+    constexpr bool compact_supported = Nvfp4;
+#endif
+    if constexpr (compact_supported) {
+        namespace grouped = strix::moe_core::grouped_decode;
+        Managed<Device, unsigned> plan(grouped::compact_tile_bytes(rows, top_k, experts) / sizeof(unsigned));
+        Managed<Device, float> projections(std::size_t{assignments} * kHiddenWidth / 2U);
+        const r1::GroupedDecodeWorkspace scratch{activation.size, plan.span(), projections.span()};
+        if (r1::try_launch_staged_grouped_decode<format, experts, top_k>(
+                args, rows, {activation.size, plan.span().first(plan.size - 1U), projections.span()}, stream) ||
+            r1::try_launch_staged_grouped_decode<format, experts, top_k>(
+                args, rows, {activation.size, plan.span(), projections.span().first(projections.size - 1U)}, stream))
+            return false;
+        std::ranges::fill(output.span(), -171.0F);
+        std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
+        const auto staged = r1::try_launch_staged_grouped_decode<format, experts, top_k>(args, rows, scratch, stream);
+        if (!staged) return false;
+        Device::require(*staged);
+        Device::sync(stream);
+        if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
+            std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
+            std::cerr << "Staged grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
+            return false;
+        }
+    }
+#if defined(__HIPCC__)
+    if (rows <= strix::moe::expert_union::max_rows) {
+        std::ranges::fill(output.span(), -171.0F);
+        std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
+        const auto whole = r1::try_launch_hip_whole_expert<format, top_k>(args, rows, stream, true);
+        if (!whole) return false;
+        Device::require(*whole);
+        Device::sync(stream);
+        if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
+            std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
+            std::cerr << "Whole-expert verify differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
+            return false;
+        }
     }
 #endif
 
@@ -604,6 +628,9 @@ bool verify_r1(typename Device::Stream stream) {
            run_r1_rows<Device, true>(stream) && run_r1_rows<Device, false>(stream) &&
            run_r1_rows<Device, true, 8U>(stream) && run_r1_rows<Device, false, 8U>(stream) &&
            run_r1_rows<Device, false, 32U>(stream) &&
+           run_r1_grouped<Device, true>(stream, 2U) && run_r1_grouped<Device, false>(stream, 2U) &&
+           run_r1_grouped<Device, true>(stream, 4U) && run_r1_grouped<Device, false>(stream, 4U) &&
+           run_r1_grouped<Device, true>(stream, 7U) && run_r1_grouped<Device, false>(stream, 7U) &&
            run_r1_grouped<Device, true>(stream, 8U) && run_r1_grouped<Device, false>(stream, 8U) &&
            run_r1_grouped<Device, true>(stream, 17U) && run_r1_grouped<Device, false>(stream, 17U) &&
 #if defined(__HIPCC__)

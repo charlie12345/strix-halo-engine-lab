@@ -1,4 +1,5 @@
 #include "cuda/core/mma_tile.cuh"
+#include "moe_core/grouped_decode_plan.hpp"
 #include "moe_core/microscaled_r1_cuda_plan.hpp"
 #include "moe_core/microscaled_r1_pipe_plan.hpp"
 #include "moe_core/microscaled_r1.hpp"
@@ -44,9 +45,20 @@ constexpr std::uint64_t matrix_bytes(unsigned rows, unsigned width, unsigned val
     return std::uint64_t{rows} * (width / values_per_byte + width / scale_columns);
 }
 
+constexpr bool expert_tiles() {
+    namespace decode = strix::moe_core::grouped_decode;
+    constexpr std::array expected{0U, 1U, 2U, 4U, 4U, 8U, 8U, 8U, 8U};
+    for (unsigned rows = 0; rows < expected.size(); ++rows)
+        if (decode::nvfp4_register_rows(rows) != expected[rows]) return false;
+    for (unsigned rows = 9U; rows <= decode::kTileAssignments; ++rows)
+        if (decode::nvfp4_register_rows(rows) != 8U) return false;
+    return true;
+}
+
 } // namespace
 
 int main() {
+    static_assert(expert_tiles());
     using Geometry = strix::device::LaunchGeometry;
     static_assert(r1::gate_up_launch(1152U, 8U, 8U) == Geometry{{72, 64, 1}, {256, 1, 1}, 0});
     static_assert(r1::down_combine_launch(2304U, 8U) == Geometry{{576, 8, 1}, {256, 1, 1}, 0});

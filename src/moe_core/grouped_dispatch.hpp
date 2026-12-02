@@ -4,6 +4,9 @@
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/expert_major_plan.hpp"
 #include "moe_core/grouped_rows.hpp"
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include "moe_core/grouped_calibration.hpp"
+#endif
 #include "moe_core/grouped_iu4a4_plan.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
@@ -146,6 +149,8 @@ inline cudaError_t cuda_router_logits(const cuda_core::DenseWeight& router, unsi
 }
 #endif
 
+struct ExpertCalibration;
+
 struct Workspace {
     // Gather/activation reuse BF16, gate-up/down reuse FP32, in stream order.
     std::span<std::uint16_t> bf16;
@@ -162,6 +167,7 @@ struct Workspace {
     // reads that image (half the bytes of the FP32 rows); a NaN sum is also kept whole in fp32 and raises the word, so
     // the combine reads it there (grouped_rows::combine_image: the output bits of combine for every sum).
     unsigned* nan_seen{};
+    const ExpertCalibration* calibration{};
 };
 
 struct WorkspaceElements {
@@ -687,13 +693,18 @@ inline bool preflight_visit(
 template<class Config, class Backend>
 inline typename Backend::Status enqueue_visit(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
-    Workspace workspace, const Visit& visit, typename Backend::Stream stream) {
+    Workspace workspace, const Visit& visit, typename Backend::Stream stream,
+    [[maybe_unused]] const unsigned* offsets = nullptr) {
     const auto& [need, assignments, gate_up, down, mx_gate_up, mx_down] = visit;
     constexpr unsigned gate_width = 2U * Config::intermediate;
     [[maybe_unused]] const auto status_at = [&](const char* stage, typename Backend::Status status) {
         return block_scaled_status<Backend>(plan.block_scaled_decode, plan.physical_layer, plan.rows,
                                              plan.activations, stage, status);
     };
+    if (workspace.calibration &&
+        (!offsets || plan.iu4.images || plan.activations != grouped_w4a4::Activations::bf16 ||
+         plan.form != grouped_microscaled::Form::bf16_tile || plan.native_mxfp8))
+        return Backend::invalid_value;
     // A backend whose gate-up reads token rows in place writes the rows x hidden BF16 image of the token rows at
     // workspace.bf16 (the base the plan's gathered addresses are relative to) instead of top_k gathered copies; each
     // tile row then reads bf16_encode of the FP32 element the gather would have copied (same operand bits).
@@ -829,6 +840,17 @@ inline typename Backend::Status enqueue_visit(
                                   Config::hidden, workspace.bf16.data(), Config::hidden, plan.failure}, stream);
     }
     if (status != Backend::success) return status;
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    if (workspace.calibration)
+        workspace.calibration->record_device(false, Config::hidden, Config::experts, assignments, offsets,
+            in_place ? plan.assignment_rows.data() : nullptr, workspace.bf16.data(),
+            in_place ? plan.rows : assignments, plan.failure, stream);
+    const auto capture_down = [&](const std::uint16_t* image) {
+        if (workspace.calibration)
+            workspace.calibration->record_device(true, Config::intermediate, Config::experts, assignments, offsets,
+                nullptr, image, assignments, plan.failure, stream);
+    };
+#endif
     bool epilogue = false;
     if constexpr (activation_epilogue<Config, Backend>)
         epilogue = plan.form == grouped_microscaled::Form::bf16_tile && workspace.activation.size() >= need.activation &&
@@ -850,6 +872,9 @@ inline typename Backend::Status enqueue_visit(
         if constexpr (in_place) status = project_activated<Config, Backend>(plan.physical_layer, rows_in_place(activated), stream);
         else status = project_activated<Config, Backend>(plan.physical_layer, activated, stream);
         if (status != Backend::success) return status;
+#if defined(__CUDACC__) || defined(__HIPCC__)
+        capture_down(workspace.activation.data());
+#endif
 #if defined(__HIPCC__)
         if constexpr (down_image<Config, Backend>) {
             // The gathered / token rows in workspace.bf16 are dead once gate-up has read them (stream order): down
@@ -879,6 +904,9 @@ inline typename Backend::Status enqueue_visit(
         status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
                                             Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
         if (status != Backend::success) return status;
+#if defined(__CUDACC__) || defined(__HIPCC__)
+        capture_down(workspace.bf16.data());
+#endif
         status = project_rows(down);
         if (status != Backend::success) return status;
     }
@@ -1009,9 +1037,11 @@ inline typename Backend::Status enqueue_resident(
     status = Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
     if (status != Backend::success) return status_at("CSR materialization", status);
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
-        if (projection_override)
+        if (projection_override) {
+            if (workspace.calibration) return Backend::invalid_value;
             return status_at("projection override", projection_override(plan, visit, input, output, workspace, csr, stream));
-    return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream);
+        }
+    return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream, csr.offsets);
 }
 
 }  // namespace strix::moe_core::grouped_dispatch

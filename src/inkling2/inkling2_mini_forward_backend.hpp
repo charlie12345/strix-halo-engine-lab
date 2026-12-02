@@ -114,7 +114,9 @@ public:
     }
 
     static constexpr bool default_step_graphs = Programs::default_step_graphs;
-    [[nodiscard]] static bool resolve_step_graphs() { return Programs::resolve_step_graphs(); }
+    [[nodiscard]] static bool resolve_step_graphs(bool resident_requested = false, kv::Form form = kv::Form::bf16) {
+        return Programs::resolve_step_graphs(resident_requested, form);
+    }
 
     static constexpr bool kBackendHip =
 #if defined(__HIPCC__)
@@ -244,9 +246,13 @@ public:
         calibration_ = moments;
         calibration_window_.reset();
     }
+    void set_expert_calibration(weight::calib::MomentSet* moments) {
+        set_calibration_moments(moments);
+        expert_calibration_ = moments != nullptr;
+    }
     void set_calibration_window(std::optional<std::size_t> window) { calibration_window_ = window; }
     [[nodiscard]] weight::calib::MomentSet* calibration_moments() const noexcept {
-        return calibration_window_ ? calibration_ : nullptr;
+        return calibration_window_ && !expert_calibration_ ? calibration_ : nullptr;
     }
     void capture_calibration(const float* rows_device, std::size_t rows, std::span<weight::calib::InputMoments* const> targets) {
         if (!calibration_ || !calibration_window_ || targets.empty() || rows == 0U) return;
@@ -1419,6 +1425,7 @@ private:
     bool lowbit_chunk_{};
     bool request_compact_weights_{true};
     weight::calib::MomentSet* calibration_{};
+    bool expert_calibration_{};
     std::optional<std::size_t> calibration_window_;
     std::vector<float> calibration_rows_;
     [[nodiscard]] bool host_taps_off() const noexcept { return !gate_route_tap_ && !gate_order_null_ && !calibration_; }

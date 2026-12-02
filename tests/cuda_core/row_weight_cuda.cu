@@ -170,7 +170,7 @@ void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
 
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     int devices{};
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     lp::DeviceCaps caps{};
@@ -178,6 +178,20 @@ int main() try {
     if (!caps.supports(lp::MatrixClass::bf16)) return 77;
     if (caps.device == lp::Device::sm_120) {
         const Graph fixture;
+        if (argc > 1) {
+            const std::string_view mode(argv[1]);
+            if (mode != "--packed-head" && mode != "--packed-head-bench")
+                throw std::invalid_argument("expected --packed-head or --packed-head-bench");
+            strix::test::packed_head_fixture(lp::TensorWeight::int8_row, fixture.stream, mode == "--packed-head-bench");
+            return 0;
+        }
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,
+                                               lp::TensorSchedule::attention, 1152U, true, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
+                                               lp::TensorSchedule::w6_attention_output, 1152U, true, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
+                                               lp::TensorSchedule::w6_attention_output, 1184U, true);
+        std::cout << "TENSOR_PROJECTION ATTENTION CANDIDATE CUDA PASS\n";
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);

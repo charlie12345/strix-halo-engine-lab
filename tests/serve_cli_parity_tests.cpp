@@ -865,7 +865,8 @@ void ds41() {
         };
         for (const char* profile : {"exact", "fast", "turbo"}) {
             const auto served = draft_args(pd::App::serve, false, false, profile);
-            check(served.at("arg:--serve-route") == "cohort", "ds41: text serving uses the cohort without a route flag");
+            check(served.at("arg:--serve-route") == "auto",
+                  "ds41: text serving resolves the route from the live requests without a route flag");
             const auto draft = served.find("arg:--dspark");
             check(draft != served.end() && draft->second == "/md/a-DSpark-MXFP4.gguf",
                   std::string("ds41: cohort discovers the first eligible draft under ") + profile);

@@ -31,6 +31,13 @@ __device__ inline unsigned warp_max(unsigned value) {
     return value;
 }
 
+__device__ inline unsigned head_max(const auto& source, unsigned width) {
+    unsigned maximum = 0U;
+    for (unsigned i = threadIdx.x; i < width; i += 32U)
+        maximum = max(maximum, codec::magnitude(source[i]));
+    return warp_max(maximum);
+}
+
 // Eight lanes own the pairs of a group. The warp writes four independent
 // groups per pass and chooses the E4M3 scale after measuring reconstruction.
 template <bool Write>
@@ -90,10 +97,7 @@ __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* code
         pack_paged_nvfp4<Write>(source, width, codes, scales, failure);
     } else if constexpr (F == kv::Form::int8_token) {
         namespace i8 = strix::attn::kv_int8_token;
-        unsigned maximum = 0;
-        for (unsigned i = lane; i < width; i += 32U)
-            maximum = max(maximum, codec::magnitude(source[i]));
-        maximum = warp_max(maximum);
+        const unsigned maximum = head_max(source, width);
         if (!codec::finite(maximum)) {
             if (lane == 0U) atomicOr(failure, 1U);
             return;
@@ -128,9 +132,7 @@ __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* code
     } else {
         int outer_e = 0;
         if constexpr (!fp8) {
-            unsigned row_max = 0;
-            for (unsigned i = lane; i < width; i += 32U) row_max = max(row_max, codec::magnitude(source[i]));
-            row_max = warp_max(row_max);
+            const unsigned row_max = head_max(source, width);
             if (!codec::finite(row_max)) {
                 if (lane == 0U) atomicOr(failure, 1U);
                 return;

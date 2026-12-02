@@ -523,6 +523,82 @@ void sampled_head_tests() {
     std::puts("screened-head keyed draws: 2/4/8-bit, filters, ties, pruning and non-finite fallback ok");
 }
 
+void test_packed_candidates() {
+    namespace plan = strix::core::screened_head_plan;
+    namespace packed = strix::core::screened_head_candidates;
+    constexpr unsigned width = 288U, rows = 4U;
+    std::vector<std::uint8_t> codes(std::size_t{rows} * width);
+    std::vector<float> scales{0.25F, 0.125F, 0.5F, 1.0F};
+    codes[width - 1U] = 28U;
+    codes[2U * width - 1U] = 200U;
+    codes[3U * width - 1U] = 11U;
+    auto build = [&] {
+        return plan::plan_packed_resident({codes.data(), scales.data(), packed::Format::int8_row}, rows, width);
+    };
+    const auto int8 = build();
+    expect(int8.usable && int8.plane.layout.bits == 4U, "packed INT8 builds four-bit plane");
+    expect(int8.plane.layout.row_bytes < packed::row_bytes(packed::Format::q6p32, width),
+           "screen also reads fewer weight bytes than full W6");
+    std::vector<float> x(width);
+    x.back() = 1.0F;
+    expect(plane_dot(int8.plane, 0U, x.data()) > plane_dot(int8.plane, 2U, x.data()) &&
+           plane_dot(int8.plane, 2U, x.data()) > plane_dot(int8.plane, 1U, x.data()),
+           "INT8 signed codes and row scales survive screening");
+    scales[1] = std::numeric_limits<float>::quiet_NaN();
+    expect(!build().usable, "invalid packed source refuses the screen");
+
+    // Encode known Q6P32 elements in the short final chunk, where plane
+    // offsets differ from those of a full 256-element chunk.
+    const auto stride = packed::row_bytes(packed::Format::q6p32, width);
+    std::vector<std::uint8_t> w6(stride * rows, std::uint8_t{0});
+    const auto offsets = strix::q6p::block_offsets(width, width / 32U - 1U);
+    w6[offsets.d + 1U] = 0x38U;       // FP16 0.5
+    w6[offsets.qs + 15U] = 0xf0U;    // low 4 of code 63 at element 31
+    w6[offsets.qh + 7U] = 0xc0U;     // high 2 of code 63 at element 31
+    const auto narrow = plan::plan_packed_resident({w6.data(), nullptr, packed::Format::q6p32}, rows, width);
+    expect(narrow.usable, "packed W6 builds four-bit plane");
+    expect(strix::lowprec::w6::scalar_value(w6.data(), width, width - 1U) == 15.5F,
+           "last W6 column decodes on the short chunk");
+    expect(plane_dot(narrow.plane, 0U, x.data()) > plane_dot(narrow.plane, 1U, x.data()),
+           "W6 screening includes a positive high-code coefficient");
+    expect(!plan::plan_packed_resident({w6.data(), scales.data(), packed::Format::q6p32}, rows, width).usable,
+           "packed W6 shape forbids an INT8 scale plane");
+    expect(plan::outcome({0.0F, 1U, plan::kAllRows, 0U}, rows, 2U).fallback &&
+           plan::outcome({0.0F, 0U, 3U, 0U}, rows, 2U).candidates == rows,
+           "both screen fallbacks rescore the whole packed image");
+
+    constexpr unsigned real_width = 2304U, sample_rows = 1200U;
+    std::mt19937 rng(31U);
+    std::vector<std::uint8_t> dense(std::size_t{sample_rows} * real_width);
+    std::vector<float> dense_scales(sample_rows, 0x1p-7F), input(real_width);
+    for (auto& code : dense) code = static_cast<std::uint8_t>(rng() % 255U);
+    for (auto& v : input) v = (rng() & 1U) != 0U ? 1.0F : -1.0F;
+    const auto sample = plan::plan_packed_resident(
+        {dense.data(), dense_scales.data(), packed::Format::int8_row}, sample_rows, real_width);
+    expect(sample.usable, "dense synthetic plane built");
+    if (!sample.usable) return;
+    const auto norm = sh::inflated_norm(input, sample.bound);
+    std::vector<float> upper(sample_rows), scores(sample_rows);
+    float best_lower = -std::numeric_limits<float>::infinity();
+    for (unsigned row = 0U; row < sample_rows; ++row) {
+        float dot = 0.0F;
+        for (unsigned k = 0U; k < real_width; ++k)
+            dot += static_cast<float>(packed::int8_code(dense[std::size_t{row} * real_width + k])) * input[k];
+        scores[row] = sh::softcap_g(dot * dense_scales[row], kCap);
+        const auto radius = sh::error_bound(norm, sample.plane.residual[row], sample.plane.amplitude[row], sample.bound);
+        float lo = 0.0F;
+        sh::interval(plane_dot(sample.plane, row, input.data()), radius, lo, upper[row]);
+        best_lower = std::max(best_lower, lo);
+    }
+    const auto threshold = sh::softcap_g(best_lower, kCap);
+    const auto candidates = std::ranges::count_if(upper, [threshold](float hi) {
+        return sh::softcap_g(hi, kCap) >= threshold;
+    });
+    const auto winner = static_cast<std::size_t>(std::ranges::max_element(scores) - scores.begin());
+    expect(static_cast<std::size_t>(candidates) < sample_rows / 4U && sh::softcap_g(upper[winner], kCap) >= threshold,
+           "packed screen prunes dense synthetic rows at model hidden width");
+}
+
 }  // namespace
 
 // Unimodal post-transform (logit hinges on bf16(y)): the ERNIE 5.5 Flash hinge set is not monotone but unimodal; a
@@ -581,6 +657,7 @@ void unimodal_hinge_tests() {
 }
 
 int main() {
+    test_packed_candidates();
     sampled_head_tests();
     unimodal_hinge_tests();
     builder_tests();

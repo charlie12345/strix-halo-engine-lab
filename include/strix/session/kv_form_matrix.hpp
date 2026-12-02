@@ -137,13 +137,17 @@ inline constexpr std::array<Row, 20> kRows{{
       detail::C,
       detail::D(detail::kShadowRead, Gate::none, "nvfp4_g16_row shadow, explicit (no CUDA gate)"),
       detail::D(detail::kShadowRead, Gate::none, "E4M3-RNE shadow, explicit")}},
-    // Inkling2 mini: paged writer and prepared attention reader. Lossy rows await qualification.
+    // Inkling2 mini: paged writer and prepared attention reader. HIP gate v2 (route=kv vs paged BF16, gfx1151, 36
+    // held-out windows, 2,268 rows): int8 FAST+TURBO PASS (replay KL 0.0002), int4 / nvfp4 TURBO PASS only (FAST fails
+    // 11 / 12 windows, flip ratio 2.83 / 2.97), fp8 FAST+TURBO PASS but slower than int8 (no packed decode body).
+    // Capacity at 131,072 context: BF16 20 slots, int8 39, int4 / nvfp4 >= 64. FAST reads int8, TURBO int4 (paged);
+    // --kv bf16 / native keeps the linear BF16 cache.
     {Engine::inkling, Backend::hip, "inkling2-hip", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
      detail::heads(8, 128), false,
-     {detail::D(write | decode | prefill | paged, Gate::none, "INT8 token heads"),
-      detail::D(write | decode | prefill | paged, Gate::none, "INT4 groups of 16"), detail::C,
-      detail::D(write | decode | prefill | paged, Gate::none, "NVFP4 with power-of-two scales"), detail::C},
-     kvp::Precision::bf16, kvp::Precision::bf16, {},
+     {detail::D(write | decode | prefill | paged, Gate::fast_turbo, "INT8 token heads; FAST default"),
+      detail::D(write | decode | prefill | paged, Gate::turbo, "INT4 groups of 16; TURBO default"), detail::C,
+      detail::D(write | decode | prefill | paged, Gate::turbo, "NVFP4 with power-of-two scales; TURBO explicit"), detail::C},
+     kvp::Precision::int8, kvp::Precision::int4, {},
      attn::kv_grouped_rows::Fp8::identity, kvp::bit(kvp::Precision::fp8) | kvp::bit(kvp::Precision::int8) |
      kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4), kvp::bit(kvp::Precision::int8)},
     {Engine::inkling, Backend::cuda, "inkling2-cuda", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
@@ -236,12 +240,15 @@ inline constexpr std::array<Row, 20> kRows{{
     const bool lacks_fp8_default = r.turbo_default == r.native && !active.supports(kvp::Precision::fp8);
     kvp::Resolution res = kvp::resolve(tier, request, active, lacks_fp8_default
         ? kvp::TierDefault::fp8_if_supported : kvp::TierDefault::resolved_by_levers);
-    if (!request.given() && (pages || r.paged_only == 0U)) {
+    if (!request.given()) {
         const kvp::Precision want = tier_default(r, tier);
-        if (want != r.native && active.supports(want)) {
+        if ((pages || r.paged_only == 0U) && want != r.native && active.supports(want)) {
             res.precision = want;
             res.source = tier == profile::Name::fast ? kvp::Source::fast_tier : kvp::Source::tier;
             res.form = std::string(active.form(want));
+        } else if (want != r.native && !pages && (r.paged_only & kvp::bit(want)) != 0U) {
+            res.note = std::string(profile::name(tier)) + " default " + std::string(kvp::word(want)) +
+                       " needs the paged KV layout (switched off): native kept";
         }
     }
     return res;

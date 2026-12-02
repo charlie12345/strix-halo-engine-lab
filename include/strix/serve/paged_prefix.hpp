@@ -30,10 +30,10 @@ inline std::string resident_kv_layout(unsigned page_rows) {
 // Charge the optional cache only to space left after those promises. The
 // configured device and KV limits remain authoritative.
 constexpr std::uint64_t resident_prefix_budget(
-    bool exact, unsigned page_rows, std::uint64_t free, std::uint64_t total,
+    bool shareable_prefill, unsigned page_rows, std::uint64_t free, std::uint64_t total,
     std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes,
     std::uint32_t slots, std::uint64_t cache_limit) noexcept {
-    if (!exact || page_rows != attn::kv_grouped_rows::prefix_page_rows ||
+    if (!shareable_prefill || page_rows != attn::kv_grouped_rows::prefix_page_rows ||
         free > total || slots == 0U || slot_bytes > UINT64_MAX / slots) return 0U;
     const auto committed = slot_bytes * slots;
     if (device_limit != 0U && device_limit < total) {

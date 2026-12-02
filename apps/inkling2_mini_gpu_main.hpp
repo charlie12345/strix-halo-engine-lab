@@ -7,6 +7,7 @@
 #include "strix/session/kv_form_matrix.hpp"
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
+#include "serve/expert_calibration.hpp"
 #include "inkling2/inkling2_mini_resident_model.hpp"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 #include "inkling2/inkling2_mini_program_cuda.hpp"
@@ -62,14 +63,15 @@ public:
                      MiniTensorWeights tensor_formats = {},
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
-                     bool block_scaled_moe_decode = false)
+                     bool block_scaled_moe_decode = false, bool named_block_verify = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
                    narrow_policy, affine_dir),
-          projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties), tier_(tier) {
+          projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),
+          named_block_verify_(named_block_verify), tier_(tier) {
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
@@ -132,30 +134,26 @@ public:
         (void)plain_program;
         (void)decode_split;
 #endif
-#if !defined(__HIPCC__)
-        // Verify window programs (one captured graph per window rows; device identity fixture q52r PASS; timing q62: code
-        // 170.8 / 169.3 tok/s vs 132.0 / 132.8 eager, ids equal): default on for the profile the fixture covers (EXACT
-        // levers: projected bias, screened or full head, BF16 attention and head storage); a FAST weight-image or expert
-        // lever, or Q8_0 attention / head storage, declines with the reason.
-        // Off switch STRIX_INKLING_WINDOW_PROGRAMS=0. With a drafter every width is captured here, at load, so no capture
-        // wall enters a timed decode (prewarm_window_programs; the line counts them, and the end line counts any later).
-        const bool asked = mini_window_programs_requested();  // the server's rule too (inkling2_mini_weight_options.hpp)
-        const bool proven = !integer.active() && mini_window_programs_kv_proven(kv_form, kv_paged, kv_host_tail_rows != 0U) &&
-                            mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
-                                                        controller_one_plane, moe_w4a4, attn_projected_bias, storage);
-        if (asked && proven) decoder_.set_window_programs(true);
-        else if (asked) std::cerr << "inkling2 verify window programs declined (unproven for this profile: the identity "
-                                     "fixture covers the EXACT levers only)\n";
-        std::cerr << "inkling2 verify window programs " << (decoder_.window_programs() ? "on" : "off");
-        if ((dspark || dflash) && decoder_.window_programs()) std::cerr << " prewarmed " << decoder_.prewarm_window_programs();
-        std::cerr << '\n';
-#endif
         // Calibration statistics (off unless STRIX_CALIB_MOMENTS=FILE): the prompt's attention / output-projection /
         // head input rows accumulate into strix/weight/calib_moments.hpp second moments, written after each prefill.
         if (const char* path = strix::envcfg::text("STRIX_CALIB_MOMENTS"); path && *path) {
             calibration_path_ = path;
             calibration_.emplace();
             decoder_.set_calibration_moments(&*calibration_);
+        }
+        const bool window_programs_requested = mini_window_programs_requested();
+        decoder_.set_window_programs(window_programs_requested);
+        if (dspark || dflash) {
+            const bool enabled = decoder_.window_programs();
+            std::cerr << "inkling2 verify window programs "
+                      << (enabled ? "on" : window_programs_requested ? "declined (resident route)" : "off");
+            if (enabled) std::cerr << " prewarmed " << decoder_.prewarm_window_programs();
+            std::cerr << '\n';
+            if (!enabled && window_programs_requested)
+                strix::profile::record_decline({"STRIX_INKLING_WINDOW_PROGRAMS", "1", "0",
+                                                strix::profile::DeclineOrigin::backend, {},
+                                                "resident route: loaded KV, graph or verify form not admitted"},
+                                               std::cerr);
         }
         // Diagnostic (off unless STRIX_INKLING_DUMP_TAPS=FILE): at exit, the prompt ids and the committed draft tap
         // plane, the input of the offline drafter acceptance tool (apps/inkling2_mini_dflash_accept.cpp).
@@ -165,10 +163,8 @@ public:
     // Receipt of the verify window programs over the run: equal to the load line's prewarmed count when no width was
     // captured inside the decode.
     ~DeviceCliDecoder() override {
-#if !defined(__HIPCC__)
         if (decoder_.window_programs())
             std::cerr << "inkling2 verify window programs captured " << decoder_.window_program_captures() << '\n';
-#endif
         resident_owner_.report(can_resident_dflash() ? "dflash" : "dspark");
         dump_taps();
     }
@@ -223,7 +219,8 @@ public:
     }
 
     [[nodiscard]] bool admits_resident_speculation(const TokenSampler* sampler) const override {
-        if ((!dflash_ && !drafter_) || !spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_)))
+        if ((!dflash_ && !drafter_) || !spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_),
+                                                                           named_block_verify_ && can_resident_dflash()))
             return false;
         const bool admitted = (can_resident_dflash() || (drafter_ && !drafter_->failed())) &&
                               decoder_.admits_resident_draft_verify();
@@ -234,7 +231,9 @@ public:
 
     exec::ResidentDraftVerifyOutput resident_speculation_step(std::uint32_t anchor, std::uint32_t first,
         std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
-        if (can_resident_dflash()) return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler);
+        if (can_resident_dflash())
+            return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler,
+                                        named_block_verify_);
         return resident_owner_.step(decoder_, *drafter_, anchor, first, room, std::span(&eos, 1U), sampler);
     }
 
@@ -336,10 +335,21 @@ private:
     std::vector<std::uint32_t> prompt_ids_;
     bool projected_bias_ = false;
     bool block_wins_ties_ = false;
+    bool named_block_verify_ = false;
     profile::Name tier_;
 };
 
-inline void run_gate(const char* checkpoint, const Options& options, std::span<const session::HeadGateWindow> windows,
+inline void bind_startup_expert_image(Options& options, std::string_view arch) {
+#if defined(__HIPCC__)
+    if (const auto* bound = device::hip_bound()) arch = bound->visible.arch;
+#endif
+    if (options.weights.tier.backend != "hip" || options.weights.tier.startup_device == arch) return;
+    options.weights.tier.startup_device = arch;
+    const auto resolved = resolve_mini_weight_profile(options.weights, options.weights.tier);
+    if (const auto* coda = resolved.find(kMiniExpertsNvfp4)) mini_record_decode_entry(options.tier, *coda);
+}
+
+inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
                      weight::WeightLoadExtent extent, weight::WeightLoadPlan& weights,
                      const weight::WeightLoadScope& scope, std::string_view device, std::string_view product
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -352,14 +362,27 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
                                                     checkpoint, "gate", 1U);
     const MiniPromptExecution tensor_run{product, extent.context, options.generation.prefill_chunk,
                                          kMiniBuildBackend, &promotion};
-    const auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
-    if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16)
-        throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
+    auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
+    if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16) {
+        const auto* draft = options.tier.find(kMiniTensorDraft);
+        if (tensor_formats.drafter != lowprec::TensorWeight::int8_row || !draft || draft->status != profile::Status::set)
+            throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
+        tensor_formats.drafter = lowprec::TensorWeight::bf16;
+    }
     if (options.dflash) {
         if (const auto problem = mini_dflash_asset_problem(options.dflash); !problem.empty())
             throw std::invalid_argument("--dflash " + std::string(options.dflash) + ": " + problem);
     }
+    const char* calibration = envcfg::text("STRIX_CALIB_EXPERT_MOMENTS");
+    if (calibration && (mode != session::HeadGateMode::prefill || options.generation.packed_decode ||
+                        options.tier.profile != profile::Name::standard || options.dflash || options.gate_order_null))
+        throw std::invalid_argument("expert calibration requires an exact grouped prefill without a draft or null arm");
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+    if (calibration && step_program) throw std::invalid_argument("expert calibration requires the resident path (--no-step-graph)");
+#endif
     const auto route_config = moe::route_tap_config_from_env();
+    if (calibration && (!route_config.in_path.empty() || !route_config.out_path.empty()))
+        throw std::invalid_argument("expert calibration requires free routes with route files disabled");
     if (route_config.null_on)
         throw std::invalid_argument("use --gate-order-null for the Inkling evaluation-order null");
     constexpr std::string_view case_marker = "{case}";
@@ -385,11 +408,12 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     MiniDecoderLevers levers;
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
+        bind_startup_expert_image(options, device);
         if (tensor_formats.attention() && (mini_integer_selection(options.tier).active() ||
                                            mini_dense_a4w4(options.tier) != 0U))
             throw std::invalid_argument("choose one attention projection format");
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
-            options.step_graphs.value_or(MiniForwardBackend::resolve_step_graphs()), weights.roles(),
+            options.step_graphs.value_or(MiniForwardBackend::resolve_step_graphs(false, mini_kv_form(options.kv))), weights.roles(),
             0U, options.dflash != nullptr, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
             options.kv_host_tail_rows, mini_experts_sp3(options.tier), 0U, 0U, options.kv_paged, tensor_formats,
@@ -402,6 +426,10 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         return decoder;
     });
     auto& decoder = *resident;
+    if (calibration) {
+        serve::capture_expert_windows(decoder, windows, calibration, std::cerr);
+        return;
+    }
     std::unique_ptr<MiniResidentDFlash> draft;
     if (options.dflash) {
         draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder}, options.dflash, options.tier.profile);
@@ -425,6 +453,12 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
 #endif
     session::write_load_timing(std::cout, load_start);
     std::vector<float> logits(std::size_t{options.gate_rows} * kOutputVocabulary);
+    const bool observe_packed_head = !draft && mode == session::HeadGateMode::decode && decoder.packed_head_screen_active();
+    std::vector<unsigned> screened_ids(observe_packed_head ? options.gate_rows : 0U);
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+    if (observe_packed_head && program)
+        throw std::invalid_argument("packed-head gate requires the resident decoder");
+#endif
     for (const auto& window : windows) {
         if (!kMiniProfile.ladder.empty()) {
             const auto prompt_tokens = mode == session::HeadGateMode::decode ? window.ids.size() - options.gate_rows : window.ids.size();
@@ -434,7 +468,9 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         const auto dump = out / (window.name + "-" + options.gate_arm + ".f32");
         const auto ids_dump = out / (window.name + "-" + options.gate_arm + ".ids");
         const auto log = out / "log" / (window.name + "." + options.gate_arm + ".stderr");
-        if (fs::exists(dump) || fs::exists(ids_dump) || fs::exists(log))
+        const auto screened_dump = out / (window.name + "-" + options.gate_arm + ".screened.ids");
+        if (fs::exists(dump) || fs::exists(ids_dump) || fs::exists(log) ||
+            (observe_packed_head && fs::exists(screened_dump)))
             throw std::runtime_error("gate output already exists for " + window.name);
         std::optional<moe::RouteTap> tap;
         if (per_window_routes) {
@@ -465,7 +501,10 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
             session::run_head_gate_window(*program, window.ids, mode, options.gate_rows, kOutputVocabulary, logits);
 #endif
         else
-            session::run_head_gate_window(decoder, window.ids, mode, options.gate_rows, kOutputVocabulary, logits);
+            session::run_head_gate_window(decoder, window.ids, mode, options.gate_rows, kOutputVocabulary, logits,
+                [&](std::size_t row) {
+                    if (observe_packed_head) screened_ids[row] = decoder.gate_packed_head_pick();
+                });
         set_tap(nullptr);
         if (!std::ranges::all_of(logits, [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("non-finite gate logits for " + window.name);
@@ -477,6 +516,12 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         }
         ids.close();
         if (!ids) throw std::runtime_error("could not write gate token IDs: " + ids_dump.string());
+        if (observe_packed_head) {
+            std::ofstream screened(screened_dump);
+            for (const auto id : screened_ids) screened << id << '\n';
+            screened.close();
+            if (!screened) throw std::runtime_error("could not write screened gate IDs: " + screened_dump.string());
+        }
 
         auto routes = tap ? tap->receipt() : std::string{"{\"version\":1}"};
         if (options.gate_order_null)
@@ -711,10 +756,6 @@ int main(int argc, char** argv) {
             options.generation.speculation == serve::CliSpeculation::automatic;
         const bool resident_sampling = auto_speculation && strix::spec::resident_block_sampling_requested(
             options.generation.sampling, options.generation.sampler_options, mini_resident_sampling_tier(options.tier.profile));
-        const bool resident_candidate = resident_sampling ||
-            (auto_speculation && strix::exec::resident_draft_verify_requested());
-        const auto step_graphs = options.step_graphs.value_or(
-            resident_candidate || MiniForwardBackend::resolve_step_graphs());
         const bool route_prune = mini_route_prune(options.tier);
         const bool block_scaled_moe_decode = mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend);
         require_mini_route_prune_decode(route_prune, options.generation.packed_decode);
@@ -777,6 +818,11 @@ int main(int argc, char** argv) {
             });
         const auto& block_drafter = drafters.block;
         const auto& drafter = drafters.dspark;
+        const bool named_block_verify = strix::spec::served_block_verify_enabled(options.dflash && block_drafter.enabled());
+        const bool resident_candidate = resident_sampling ||
+            (auto_speculation && strix::exec::resident_draft_verify_requested(named_block_verify));
+        const auto step_graphs = options.step_graphs.value_or(
+            MiniForwardBackend::resolve_step_graphs(resident_candidate, mini_kv_form(options.kv)));
         family.sampled_speculation = resident_sampling && (block_drafter.enabled() || drafter.enabled());
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
@@ -817,11 +863,11 @@ int main(int argc, char** argv) {
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, step_graphs, &drafter, &block_drafter, plain_program,
-                       block_arm, integer, resident_candidate, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, resident_candidate, named_block_verify, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
-                       narrow = mini_experts_nvfp4(options.tier), sp3 = mini_experts_sp3(options.tier),
+                       sp3 = mini_experts_sp3(options.tier),
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
@@ -855,19 +901,22 @@ int main(int argc, char** argv) {
                                                      {loaded->scope.cost_device, 0U, load.prefill_chunk,
                                                       kMiniBuildBackend, &promotion},
                                                      load.prompt_tokens, load.positions));
-            const auto draft_verify_rows = cli::kMiniHipSchedule && resident_candidate && (dflash || dspark) &&
-                options.tier.profile != strix::profile::Name::standard ? std::max(verify_rows, 1U) : verify_rows;
+            const auto draft_verify_rows = strix::spec::served_block_verify_rows(
+                verify_rows, cli::kMiniHipSchedule && resident_candidate && (dflash || dspark),
+                named_block_verify, options.tier.profile != strix::profile::Name::standard);
             auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
+                cli::bind_startup_expert_image(options, loaded->scope.device_class);
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
-                    moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
+                    moe_w4a4, combine_image, round_fold, mini_experts_nvfp4(options.tier), controller_one_plane,
+                    projected_bias, screened_head,
                     draft_verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
                     integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
                     options.kv_host_tail_rows, sp3, route_prune, options.kv_paged,
                     mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                     mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                     mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                    block_scaled_moe_decode);
+                    block_scaled_moe_decode, named_block_verify);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

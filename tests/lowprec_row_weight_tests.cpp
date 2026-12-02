@@ -143,6 +143,11 @@ void tensor_projection_capabilities() {
             lp::tensor_projection_live_splits(w6_attention_output, 4U, 1152U + 32U, 8U) == 1U &&
             lp::tensor_projection_live_splits(w6_decode, 1U, 2304U, 8U) == 8U &&
             lp::tensor_projection_live_splits(incumbent, 17U, 3072U, 8U) == 8U, "W6 output split-K regime");
+    for (const auto rows : {1U, 8U, 16U, 17U, 32U, 64U}) {
+        require(lp::tensor_projection_live_splits(w6_attention_output, rows, 3072U, 8U, true) == 4U &&
+                lp::tensor_projection_live_splits(w6_attention_output, rows, 1184U, 8U, true) == 1U,
+                "candidate W6 output K order is independent of M");
+    }
     require(hip_int8 && hip_int8->split_k && !hip_int8->pdl &&
             !lp::tensor_projection_capability(int8_row, halo, 2305), "HIP row INT8 WMMA uses aligned K");
     require(hip_e4m3 && hip_e4m3->split_k && !hip_e4m3->pdl && hip_e4m3->k_alignment == 32U &&
@@ -166,6 +171,9 @@ void tensor_projection_capabilities() {
             lp::tensor_projection_activation(f8, 17U) == f8 &&
             lp::tensor_projection_activation(i8, 64U) == i8 &&
             lp::tensor_projection_activation(small, 64U) == small, "W8A8 threshold and OFF");
+    require(lp::tensor_projection_activation(f8, 0U, true) == small &&
+            lp::tensor_projection_activation(f8, 1U, true) == f8 &&
+            lp::tensor_projection_activation(f8, 64U, true) == f8, "native FP8 attention uses one A format across M");
     require(lp::tensor_projection_splits(200058, 2304, 188, 32) == 1U &&
             lp::tensor_projection_splits(2304, 2304, 188, 32) == 8U &&
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");

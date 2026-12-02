@@ -14,6 +14,7 @@
 #include <bit>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -132,16 +133,7 @@ struct ScalarMatrix {
 
     __device__ float load(std::size_t row, unsigned column) const {
         const auto* data = weights.base + row * (weights.cols / 32U) * 26U;
-        const auto offset = q6p::block_offsets(weights.cols, column / 32U);
-        const unsigned in = column % 16U;
-        const unsigned half = (column / 16U) % 2U;
-        std::uint32_t low, high;
-        std::uint16_t scale;
-        __builtin_memcpy(&low, data + offset.qs + 8U * half + 4U * (in / 8U), sizeof(low));
-        __builtin_memcpy(&high, data + offset.qh + 4U * half, sizeof(high));
-        __builtin_memcpy(&scale, data + offset.d, sizeof(scale));
-        return core::row_transforms::bf16_round(static_cast<float>(__builtin_bit_cast(_Float16, scale)) *
-                                                static_cast<float>(q6p::tile_code(low, high, in)));
+        return lowprec::w6::scalar_value(data, weights.cols, column);
     }
 };
 
@@ -251,32 +243,39 @@ struct Group {
     PackedProjection projections[3];
 };
 
-template <class Schedule, TensorWeight Format, bool Split>
-__global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const std::uint16_t* a16, unsigned rows,
-                                                          unsigned splits, float* partials) {
-    auto projection = group.projections[Split ? 0U : blockIdx.z];
+template <class Schedule, TensorWeight Format, bool Split, class Activation>
+__device__ __forceinline__ void gemm_projection(PackedProjection projection, const Activation* activations,
+    unsigned rows, unsigned splits, unsigned split, float* partials, typename Schedule::Storage& stage) {
     const unsigned column = blockIdx.x * Schedule::kColumns;
     if (column >= projection.outputs) return;
     unsigned first = 0U;
     tile::Args shape{};
     shape.K = projection.width;
     if constexpr (Split) {
-        const unsigned split = blockIdx.z;
         shape.K /= splits;
         first = split * shape.K;
         projection.output = partials + std::size_t{split} * rows * projection.outputs;
         projection.pitch = projection.outputs;
         projection.epilogue = TensorEpilogue::raw;
     }
-    shape.a16 = a16 + first;
+    constexpr bool a16 = std::is_same_v<Activation, std::uint16_t>;
+    if constexpr (a16) shape.a16 = activations + first;
+    else shape.a = activations + first;
     shape.a_row = projection.width;
     shape.rows = rows;
     shape.N = projection.outputs;
-    __shared__ typename Schedule::Storage stage;
     const tile::PackedTileOrigin origin{blockIdx.y * Schedule::kRows, column};
     using Epilogue = Store<tensor_weight_row_scaled(Format) && !Split>;
-    tile::core<tile::Layout::NK, Epilogue, true, Operand<Format>, tile::UnpairedColumns, tile::DirectRows, Schedule, true>(
+    tile::core<tile::Layout::NK, Epilogue, a16, Operand<Format>, tile::UnpairedColumns, tile::DirectRows, Schedule, true>(
         shape, stage, Epilogue{projection}, Operand<Format>{projection.bytes, projection.width, first}, {}, {}, origin);
+}
+
+template <class Schedule, TensorWeight Format, bool Split, class Activation>
+__global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const Activation* activations,
+                                                          unsigned rows, unsigned splits, float* partials) {
+    __shared__ typename Schedule::Storage stage;
+    gemm_projection<Schedule, Format, Split>(group.projections[Split ? 0U : blockIdx.z], activations,
+        rows, splits, blockIdx.z, partials, stage);
 }
 
 template <TensorWeight Format>
@@ -296,40 +295,126 @@ struct Reduce {
     }
 };
 
-template <class Schedule, TensorWeight Format, bool Split>
-hipError_t launch(Group group, const std::uint16_t* activations, unsigned rows, unsigned columns, unsigned count,
+struct AttentionJob {
+    PackedProjection projection;
+    unsigned splits;
+    std::size_t offset;
+};
+
+struct AttentionBatch {
+    AttentionJob jobs[kTensorAttentionGroupMax];
+    unsigned count, max_splits;
+    std::size_t max_split_cells;
+};
+
+template <class Schedule, TensorWeight Format>
+__global__ __launch_bounds__(Schedule::kThreads) void gemm_attention_batch(AttentionBatch batch,
+    const float* input, unsigned rows, float* partials) {
+    const auto& job = batch.jobs[blockIdx.z / batch.max_splits];
+    const auto split = blockIdx.z % batch.max_splits;
+    if (split >= job.splits) return;
+    __shared__ typename Schedule::Storage stage;
+    if (job.splits == 1U)
+        gemm_projection<Schedule, Format, false>(job.projection, input, rows, 1U, 0U, nullptr, stage);
+    else
+        gemm_projection<Schedule, Format, true>(job.projection, input, rows, job.splits, split,
+            partials + job.offset, stage);
+}
+
+template <TensorWeight Format>
+struct ReduceAttentionBatch {
+    AttentionBatch batch;
+    const float* partials;
+    unsigned rows;
+
+    __device__ void operator()(std::size_t cell) const {
+        const auto& job = batch.jobs[cell / batch.max_split_cells];
+        const auto cells = std::size_t{rows} * job.projection.outputs;
+        const auto index = cell % batch.max_split_cells;
+        if (job.splits > 1U && index < cells)
+            Reduce<Format>{job.projection, partials + job.offset, cells, job.splits}(index);
+    }
+};
+
+template <class Schedule, TensorWeight Format, bool Split, class Activation>
+hipError_t launch(Group group, const Activation* activations, unsigned rows, unsigned columns, unsigned count,
                   hipStream_t stream, unsigned splits, float* partials) {
     const dim3 grid(1U + (columns - 1U) / Schedule::kColumns, 1U + (rows - 1U) / Schedule::kRows, Split ? splits : count);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm<Schedule, Format, Split>), grid, dim3(Schedule::kThreads), 0U, stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm<Schedule, Format, Split, Activation>), grid, dim3(Schedule::kThreads), 0U, stream,
                          group, activations, rows, splits, partials);
     return hipGetLastError();
 }
 
-template <TensorWeight Format, bool Split>
-hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows, unsigned width,
+template <TensorWeight Format, bool Split, class Activation>
+hipError_t dispatch(Group group, const Activation* activations, unsigned rows, unsigned width,
                     unsigned columns, unsigned count, hipStream_t stream, unsigned splits = 1U,
                     float* partials = nullptr, bool narrow = false) {
     const unsigned partition = width / splits;
-    if constexpr (Format == TensorWeight::w6_group32) {
-        if (narrow && rows <= kTensorW6SmallRows) {
-            if (partition % 64U == 0U)
-                return launch<tile::TileSchedule<1U, 1U, 64U, 64U>, Format, Split>(
-                    group, activations, rows, columns, count, stream, splits, partials);
-            return launch<tile::TileSchedule<1U, 1U, 32U, 64U>, Format, Split>(
+    const auto launch_small = [&] {
+        if (partition % 64U == 0U)
+            return launch<tile::TileSchedule<1U, 1U, 64U, 64U>, Format, Split>(
                 group, activations, rows, columns, count, stream, splits, partials);
-        }
+        return launch<tile::TileSchedule<1U, 1U, 32U, 64U>, Format, Split>(
+            group, activations, rows, columns, count, stream, splits, partials);
+    };
+    if constexpr (std::is_same_v<Activation, float>) {
+        return launch_small();
+    } else {
+        if constexpr (Format == TensorWeight::w6_group32 || Format == TensorWeight::e4m3_row)
+            if (narrow && rows <= kTensorW6SmallRows) return launch_small();
+        if (rows <= 16U && partition % 64U == 0U)
+            return launch<tile::TileSchedule<1U, 1U, 64U>, Format, Split>(
+                group, activations, rows, columns, count, stream, splits, partials);
+        if (rows <= 32U)
+            return launch<tile::TileSchedule<2U, 1U>, Format, Split>(
+                group, activations, rows, columns, count, stream, splits, partials);
+        return launch<tile::TileSchedule<2U, 2U>, Format, Split>(
+            group, activations, rows, columns, count, stream, splits, partials);
     }
-    if (rows <= 16U && partition % 64U == 0U)
-        return launch<tile::TileSchedule<1U, 1U, 64U>, Format, Split>(
-            group, activations, rows, columns, count, stream, splits, partials);
-    if (rows <= 32U)
-        return launch<tile::TileSchedule<2U, 1U>, Format, Split>(
-            group, activations, rows, columns, count, stream, splits, partials);
-    return launch<tile::TileSchedule<2U, 2U>, Format, Split>(
-        group, activations, rows, columns, count, stream, splits, partials);
 }
 
 }  // namespace detail
+
+[[nodiscard]] inline std::optional<hipError_t> project_attention_batch(detail::AttentionBatch batch,
+    const float* input, unsigned rows, TensorWeight format, std::span<float> partials, hipStream_t stream) {
+    if (!input || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U || rows == 0U || rows > kTensorW6SmallRows ||
+        batch.count < 2U || batch.count > kTensorAttentionGroupMax ||
+        (format != TensorWeight::w6_group32 && format != TensorWeight::e4m3_row)) return hipErrorInvalidValue;
+    unsigned columns = 0U;
+    bool long_stage = true;
+    std::size_t scratch = 0U;
+    for (unsigned i = 0U; i < batch.count; ++i) {
+        auto& job = batch.jobs[i];
+        const auto& p = job.projection;
+        const auto plan = row_weight_plan(rows, p.outputs, p.width, job.splits);
+        if (!plan || !p.bytes || !p.output || p.pitch < p.outputs || (tensor_weight_row_scaled(format) && !p.row_scales) ||
+            p.width % job.splits != 0U || p.width / job.splits % 32U != 0U) return hipErrorInvalidValue;
+        const auto needed = plan.scratch_bytes / sizeof(float);
+        if (needed > partials.size() - scratch) return std::nullopt;
+        job.offset = scratch;
+        scratch += needed;
+        columns = std::max(columns, p.outputs);
+        batch.max_splits = std::max(batch.max_splits, job.splits);
+        if (job.splits > 1U)
+            batch.max_split_cells = std::max(batch.max_split_cells, std::size_t{rows} * p.outputs);
+        long_stage &= p.width / job.splits % 64U == 0U;
+    }
+    const auto launch = [&]<TensorWeight Format>() {
+        const auto body = [&]<unsigned StageK>() {
+            using Schedule = tile::TileSchedule<1U, 1U, StageK, 64U>;
+            const dim3 grid(1U + (columns - 1U) / Schedule::kColumns, 1U, batch.count * batch.max_splits);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_attention_batch<Schedule, Format>), grid,
+                dim3(Schedule::kThreads), 0U, stream, batch, input, rows, partials.data());
+            return hipGetLastError();
+        };
+        const auto status = long_stage ? body.template operator()<64U>() : body.template operator()<32U>();
+        if (status != hipSuccess || scratch == 0U) return status;
+        return core::pointwise::elements(batch.count * batch.max_split_cells,
+            detail::ReduceAttentionBatch<Format>{batch, partials.data(), rows}, stream);
+    };
+    return format == TensorWeight::w6_group32 ? launch.template operator()<TensorWeight::w6_group32>()
+        : launch.template operator()<TensorWeight::e4m3_row>();
+}
 
 // The group may share one BF16 activation image (Q/K/V or gate/up). B stays
 // packed in VRAM, unpacked only during the shared tile's staging step.
@@ -359,14 +444,19 @@ hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows
 }
 
 // One projection with optional split-K and an explicit destination row pitch.
+template <class Activation>
 [[nodiscard]] inline hipError_t project_packed(detail::PackedProjection projection,
-    const std::uint16_t* activations, unsigned rows, unsigned splits, TensorWeight format,
+    const Activation* activations, unsigned rows, unsigned splits, TensorWeight format,
     std::span<float> partials, hipStream_t stream, bool narrow = false) {
     const auto plan = row_weight_plan(rows, projection.outputs, projection.width, splits);
     if (!plan || !projection.bytes || !projection.output || projection.pitch < projection.outputs || !activations ||
         !policy::rows_admitted(rows) || projection.width % splits != 0U || projection.width / splits % 32U != 0U ||
         (tensor_weight_row_scaled(format) && !projection.row_scales) ||
         partials.size_bytes() < plan.scratch_bytes) return hipErrorInvalidValue;
+    if constexpr (std::is_same_v<Activation, float>) {
+        if (rows > kTensorW6SmallRows || reinterpret_cast<std::uintptr_t>(activations) % 16U != 0U)
+            return hipErrorInvalidValue;
+    }
     const detail::Group group{{projection}};
     const auto launch = [&]<TensorWeight Format>() {
         if (splits == 1U)
@@ -380,9 +470,15 @@ hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows
     };
     switch (format) {
         case TensorWeight::w6_group32: return launch.template operator()<TensorWeight::w6_group32>();
-        case TensorWeight::w8_group32: return launch.template operator()<TensorWeight::w8_group32>();
-        case TensorWeight::int8_row: return launch.template operator()<TensorWeight::int8_row>();
         case TensorWeight::e4m3_row: return launch.template operator()<TensorWeight::e4m3_row>();
+        case TensorWeight::w8_group32:
+            if constexpr (std::is_same_v<Activation, std::uint16_t>)
+                return launch.template operator()<TensorWeight::w8_group32>();
+            return hipErrorNotSupported;
+        case TensorWeight::int8_row:
+            if constexpr (std::is_same_v<Activation, std::uint16_t>)
+                return launch.template operator()<TensorWeight::int8_row>();
+            return hipErrorNotSupported;
         default: return hipErrorInvalidValue;
     }
 }

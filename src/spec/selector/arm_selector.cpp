@@ -13,6 +13,10 @@
 
 namespace strix::spec {
 
+bool continuous_draft_probes_enabled() {
+    return envcfg::flag("STRIX_SPEC_CONTINUOUS_DRAFT_PROBES", true, EnvFlagMatch::exact);
+}
+
 ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
     cfg_.quiesce_retired = envcfg::flag("STRIX_SPEC_QUIESCE_RETIRED", cfg_.quiesce_retired,
                                         EnvFlagMatch::exact);
@@ -20,7 +24,8 @@ ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
     if (!(cfg_.decay > 0.0 && cfg_.decay <= 1.0)) throw std::invalid_argument("ArmSelector: decay outside (0, 1]");
     if (!(cfg_.switch_in >= 1.0)) throw std::invalid_argument("ArmSelector: switch_in below 1");
     if (cfg_.probe_passes == 0U || cfg_.probe_passes_max < cfg_.probe_passes || cfg_.probe_every == 0U ||
-        cfg_.probe_max < cfg_.probe_every || !(cfg_.probe_band >= 0.0 && cfg_.probe_band < 1.0))
+        cfg_.probe_max < cfg_.probe_every || cfg_.min_arm_passes > cfg_.probe_passes ||
+        !(cfg_.probe_band >= 0.0 && cfg_.probe_band < 1.0))
         throw std::invalid_argument("ArmSelector: probe passes / interval");
     if (!(cfg_.probe_stop > 0.0) || !(cfg_.probe_loss >= 0.0) || !(cfg_.drop > 0.0 && cfg_.drop <= 1.0))
         throw std::invalid_argument("ArmSelector: probe_stop / probe_loss / drop");
@@ -142,7 +147,10 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
         if (j == active_) continue;
         const auto& b = arms_[j];
         if (a_tokens < b.min_tokens || a_tokens > b.max_tokens || !room(j)) continue;
-        const bool due = pass_ - b.last >= b.interval && ledger_ <= cfg_.probe_loss * run_ms_;
+        const auto elapsed = pass_ - b.last;
+        const bool plain_base = cfg_.reprobe_plain_every != 0U && active_ == base_ &&
+            a.plain >= cfg_.reprobe_plain_every && elapsed >= cfg_.reprobe_plain_every;
+        const bool due = plain_base || (elapsed >= b.interval && ledger_ <= cfg_.probe_loss * run_ms_);
         bool go = false;
         if (b.ms > 0.0) {
             go = a_rate < cfg_.drop * (b.tok / b.ms) || due;
@@ -161,7 +169,7 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
 }
 
 void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
-                           std::span<const std::uint32_t> path) {
+                           std::span<const std::uint32_t> path, bool proposed) {
     if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: arm index");
     if (arm != active_ && arm != probing_) throw std::logic_error("ArmSelector: pass of an arm that was not picked");
     for (std::size_t j = 0; j < arms_.size(); ++j) {
@@ -184,6 +192,10 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     x.stats.tokens += emitted.size();
     x.stats.ms += pass_ms;
     x.dry = emitted.size() <= 1U ? x.dry + 1U : 0U;
+    if (proposed) x.plain = 0U;
+    else if (x.plain < cfg_.reprobe_plain_every) ++x.plain;
+    const auto warm_passes = x.stats.passes > cfg_.warmup_passes ? x.stats.passes - cfg_.warmup_passes : 0U;
+    const bool enough = (arm == probing_ ? ep_n_ + (warm_sample ? 1U : 0U) : warm_passes) >= cfg_.min_arm_passes;
     // fast exit of a losing non-base arm: exit_after own passes in a row emitted <= 1 token
     // A probe (of any arm, the base included) ends at once; the active arm leaves only when it is losing: below the
     // base arm's measured rate, or (base not measured yet) under exit_tokens per pass on average (a block drafter that
@@ -192,7 +204,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     const bool losing = base.ms > 0.0 && base.n > 0.0
         ? (warm_sample ? x.tok / x.ms : (pass_ms > 0.0 ? n / pass_ms : 0.0)) < base.tok / base.ms
         : (warm_sample ? x.tok / x.n : n) < cfg_.exit_tokens;
-    const bool exit = cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
+    const bool exit = enough && cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
                       (arm == probing_ || (arm != base_ && losing));
     const auto leave = [&] {
         x.dry = 0;
@@ -219,7 +231,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
         return;
     }
     const double a_pass = a.n > 0.0 ? a.ms / a.n : 0.0;
-    const bool lost = ep_net_ < -cfg_.probe_stop * a_pass;
+    const bool lost = enough && ep_net_ < -cfg_.probe_stop * a_pass;
     if (ep_n_ < cfg_.probe_passes && !lost) return;
     const double rb = x.ms > 0.0 ? x.tok / x.ms : 0.0;
     const double ra = a.ms > 0.0 ? a.tok / a.ms : 0.0;

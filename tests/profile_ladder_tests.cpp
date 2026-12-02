@@ -353,6 +353,8 @@ std::string shipped_row_defect(const p::Engine& engine, const p::LadderRow& row)
     p::Regime regime{row.phase, floor, row.min_lanes, row.device,
                      row.band_bound && row.over.empty() ? p::kBandProbeExecution : p::ladder_reference_execution(row.over)};
     regime.promotion_execution = corner;
+    regime.backend = row.startup_backends.substr(0, row.startup_backends.find(','));
+    if (!regime.backend.empty()) regime.startup_device = row.device;
     const auto actual = resolve(engine, row.tier, regime);
     const auto* entry = actual.find(row.lever);
     if (entry == nullptr) return "no entry for the lever";

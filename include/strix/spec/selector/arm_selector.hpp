@@ -112,7 +112,14 @@ struct ArmSelectorConfig {
     // plain passes (the plain rate is the same for every arm) that also count as dry passes toward exit / retirement.
     // false preserves the recorded policy (the model TOML's [drafter.policy] probe_drafts row turns it on).
     bool probe_drafts = false;
+    // Before ejecting a cold arm or stopping a probe on a streak, require this many warm observations.
+    std::uint32_t min_arm_passes = 0;
+    // A base arm producing only anchor rows for this many passes rechecks the drafter on this cadence.
+    // The usual wall ledger and exponential backoff still apply while the base is producing proposals.
+    std::uint32_t reprobe_plain_every = 0;
 };
+
+[[nodiscard]] bool continuous_draft_probes_enabled();
 
 struct ArmStats {
     std::string name;
@@ -181,7 +188,7 @@ public:
     // After the pass of `arm`: emitted = accepted drafts + next token, pass_ms = its whole wall (draft, verify, commit);
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
-                  std::span<const std::uint32_t> path = {});
+                  std::span<const std::uint32_t> path = {}, bool proposed = true);
     void end_resident_pass(std::size_t arm, const ResidentArmRegime&, const ResidentArmWindow&,
                            std::span<const std::uint32_t> emitted);
     [[nodiscard]] const ResidentArmWindowStats* resident_window_stats(
@@ -217,6 +224,7 @@ private:
         std::uint64_t last = 0;               // decode pass index of its last pass
         std::uint32_t interval = 0;
         std::uint32_t dry = 0;                // consecutive own passes that emitted <= 1 token
+        std::uint32_t plain = 0;  // consecutive known anchor-only passes
         std::uint32_t exits = 0;              // fast exits of this arm
         bool retired = false;
         Retired on_retired;

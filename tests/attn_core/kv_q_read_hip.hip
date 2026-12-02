@@ -1,6 +1,7 @@
 #include "attn_core/kv_q_read.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
 #include "kv_q_read_cases.hpp"
+#include "paged_kv_store_fixture.hpp"
 
 #include <array>
 
@@ -32,11 +33,11 @@ struct PreparedPolicy : strix::attn_core::dense::PreparedBf16Policy<128U, 2U, tr
     static constexpr float kScaleLog2 = 0.125F * 1.4426950408889634F;
 };
 
-bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U) {
+bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U, unsigned window = 257U) {
     namespace dense = strix::attn_core::dense;
     namespace grouped = strix::attn::kv_grouped_rows;
     constexpr unsigned width = 256U, heads = 2U, extent = 24U, decode_rows = 64U;
-    constexpr unsigned rows_per_prefill = 128U, window = 257U;
+    constexpr unsigned rows_per_prefill = 128U;
     const auto block_rows = grouped::page_rows_for(form);
     const unsigned first = slots - 1U, blocks = 1U + first / block_rows;
     using strix::attn_core::PreparedGqaAttentionRows;
@@ -88,7 +89,7 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U)
     };
     unsigned bound = 0U;
     while (bound < first) {
-        const auto count = std::min(rows_per_prefill, first - bound);
+        const auto count = std::min({rows_per_prefill, first - bound, slots - window + 1U});
         append(image(bound, count, 0U, a.get()), batch_pages);
         reference(image(bound, count, 0U, b.get()));
         Runtime::synchronize();
@@ -106,8 +107,7 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U)
         reference(image(first + row, 1U, row, b.get()));
     Runtime::synchronize();
     if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), decode_rows * width * sizeof(float)) != 0) return false;
-    if (!bench && slots == 512U &&
-        (form == strix::kv::Form::bf16 || form == strix::kv::Form::nvfp4_g16_row)) {
+    if (!bench && slots == 512U && form != strix::kv::Form::e4m3_e8m0_g32) {
         kv_q_cases::Buffer<Runtime, unsigned> descriptor(9U);
         auto* const pos = descriptor.get();
         auto* const slot = pos + 3U;
@@ -172,7 +172,7 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U)
             Runtime::check(hipStreamDestroy(stream));
         }
         if (!identical) return false;
-        std::puts("prepared paged BF16 single-row and cohort graphs replay at new positions and slots OK");
+        std::puts("prepared paged single-row and cohort graphs replay at new positions and slots OK");
     }
     const auto name = strix::kv::name(form);
     std::printf("prepared paged %.*s prefill and %u-row ring wrap OK\n",
@@ -235,10 +235,13 @@ int main(int argc, char** argv) {
         kv_q_cases::benchmark_token_int8<Runtime>(lp::MatrixClass::iu8);
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--paged-store") == 0)
+        return props.warpSize != 32 ? 77 : (paged_store_fixture::run<Runtime>() ? 0 : 1);
     const bool bench = argc == 2 && std::strcmp(argv[1], "--bench-prepared-paged") == 0;
     if (bench && !native) return 77;
     if (native) {
         using strix::kv::Form;
+        if (!bench && !paged_store_fixture::run<Runtime>()) return 1;
         for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16,
                                 Form::nvfp4_g16_row, Form::nvfp4_g16_paged}) {
             if (!prepared_row_pages(form, bench)) {
@@ -249,6 +252,12 @@ int main(int argc, char** argv) {
         if (!prepared_row_pages(Form::bf16, false, 509U)) {
             std::fputs("prepared BF16 pages differ at an unaligned ring wrap\n", stderr);
             return 1;
+        }
+        for (const auto form : {Form::int4_g16, Form::nvfp4_g16_paged}) {
+            if (!prepared_row_pages(form, false, 1085U, 1022U)) {
+                std::fprintf(stderr, "prepared pages differ at split ring wrap for %s\n", strix::kv::name(form).data());
+                return 1;
+            }
         }
     }
     const bool pass =

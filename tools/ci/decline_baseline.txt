@@ -1,7 +1,6 @@
 # Error-stream decline diagnostics that predate the strix-decline/v1 record (tools/ci/check_declines.py).
 # Shrink-only: bind a site to profile::record_decline / Resolution::decline / GenerationStats::declined and
 # remove its line. One site per line: path|diagnostic text.
-apps/inkling2_mini_gpu_main.hpp|inkling2 verify window programs declined (unproven for this profile: the identity
 apps/inkling2_mini_gpu_main.hpp|strix-lowbit-pack/v2 declined (
 src/glm/engine/engine.hip|glm prefill seqpar auto declined: %s; legacy path\n
 src/hip_deepseek41_prefill.hip|declined
@@ -16,4 +15,3 @@ src/hip_moe_q4k_a8_known_rows.hip|qpf2k moe tile64 declined: LDS epilogue organi
 src/hip_moe_q4k_a8_known_rows.hip|qpf2k moe tile64 declined: tier organization active\n
 src/hip_ple_launcher.hip|qpf2k ple rows f16 declined: shape unsupported by q8_rows::tiled\n
 src/inkling2/inkling2_mini_serve_device.hpp|Inkling served_route declined: the command line's chunk
-src/inkling2/inkling2_mini_serve_device.hpp|declined (unproven for this profile)

@@ -48,7 +48,7 @@
 #endif
 #if defined(__HIPCC__)
         const bool iu4 = chunk_iu4_ && iu4_images_[layer].gate_up.codes != nullptr;
-        const MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), moe_activation_.span(),
+        MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), moe_activation_.span(),
                                          iu4 ? moe_nvfp4_->span() : std::span<std::uint8_t>{},
                                          moe_nan_seen_ ? moe_nan_seen_->data() : nullptr};
 #else
@@ -56,7 +56,7 @@
         const auto activations = block_scaled_decode ? decode_operands
             : prefill == A::mxfp8 && rows <= 1U ? A::bf16 : prefill;
         auto* const image = block_scaled_decode ? moe_decode_image_.get() : moe_nvfp4_.get();
-        const MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), {},
+        MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), {},
                                          activations != A::bf16 ? image->span() : std::span<std::uint8_t>{}};
 #endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
@@ -65,6 +65,15 @@
         const bool grouped_decode = block_scaled_decode ||
             (integer_kind_ == MiniAppendKind::decode &&
              wide_grouped_decode_.admits(rows, weights_.expert_format(layer)));
+        std::optional<mini_grouped::ExpertCalibration> calibration;
+        if (expert_calibration_ && calibration_window_ &&
+            mini_expert_format(layer) == weight::microscaled::MatrixFormat::mxfp8) {
+            if (route_.packed_moe && !grouped_decode)
+                throw std::invalid_argument("Inkling expert calibration requires grouped rows");
+            calibration.emplace(*calibration_, *calibration_window_,
+                                "model.llm.layers." + std::to_string(layer) + ".mlp.experts.");
+            workspace.calibration = &*calibration;
+        }
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,

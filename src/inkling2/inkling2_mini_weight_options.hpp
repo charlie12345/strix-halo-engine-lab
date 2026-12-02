@@ -50,7 +50,8 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
          tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
          tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),
          tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip);
-    return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft);
+    return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft,
+                                    kMiniTensorAttentionSchedule);
 }
 
 struct MiniWeightOptions {
@@ -187,6 +188,7 @@ struct MiniLowBitRows {
     core::LowBitArithmetic arithmetic = kMiniLowBitArithmetic;
     std::optional<MiniLowBitTiming> timing{};
     unsigned sp4_split_k_units{};
+    bool inherited_pack{};
 };
 
 inline weight::WeightLoadPlan mini_lowbit_receipt_plan(
@@ -250,6 +252,12 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     const bool other_arm = options.qualify != nullptr || options.qualify_q8 || options.lowbit_turbo || options.disable_q8;
     if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
+    const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target()};
+    const auto roles = profile::resolve_resident_weight_roles(mini_tensor_weights(tier, hip), pack, !explicit_arm);
+    if (!roles.has_compact()) {
+        std::cerr << "strix-weight-roles/v1 compact " << policy->id.name << " replaced by tensor head/attention roles\n";
+        return;
+    }
     options.qualify = policy;
     options.qualify_decode_only = true;
     options.governed_sp4 = !explicit_arm && policy == &weight::kAttentionHeadSP4TPolicy;
@@ -697,27 +705,11 @@ inline unsigned mini_served_verify_rows(unsigned active, std::size_t admitted_sl
     return active >= kMiniVerifyLanesPick && admitted_slots < 2U ? 1U : active;
 }
 
-// Verify window programs (CUDA, MiniResidentDecoder::set_window_programs): default on for the levers the device identity
-// fixture proves (q52r: the EXACT levers, projected bias, screened or full head; timing q62), off switch
-// STRIX_INKLING_WINDOW_PROGRAMS=0. The one rule of the command line (apps/inkling2_mini_gpu_main.hpp) and the server.
+// Shared resident window-program A/B control for the Inkling CLI and server.
 inline bool mini_window_programs_requested() {
     const char* value = strix::envcfg::text("STRIX_INKLING_WINDOW_PROGRAMS");
     return !(value && std::string_view(value) == "0");
 }
-// The KV the identity fixture proves for window programs: linear BF16 on the device, no mapped host tail. Paged or
-// quantised KV (resident replay may still bind it, serve::resident_kv_windows_supported) declines the window programs
-// in the command line and in the server alike.
-inline bool mini_window_programs_kv_proven(kv::Form form, bool paged, bool host_tail) noexcept {
-    return form == kv::Form::bf16 && !paged && !host_tail;
-}
-inline bool mini_window_programs_proven(bool combine_image, bool prepared_round_fold, bool narrow_experts,
-                                        bool controller_one_plane, moe_core::grouped_w4a4::Activations moe_w4a4,
-                                        bool attn_projected_bias, weight::RoleStorage storage) {
-    return !combine_image && !prepared_round_fold && !narrow_experts && !controller_one_plane &&
-           moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && attn_projected_bias &&
-           storage.attention == weight::kBf16WeightStorage && storage.head == weight::kBf16WeightStorage;
-}
-
 // What the decoder's backend admitted of the resolved levers: the effective state every entry point reports.
 struct MiniDecoderLevers {
     bool down_image = false;           // the BF16 down image route is active
@@ -910,6 +902,13 @@ inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& 
     const auto* cli = profile::last_setting(inputs.cli, kMiniExpertsSp3);
     const char* env = profile::environment(inputs.env, kMiniExpertsSp3Lever.env);
     const bool sp3 = cli ? *cli != "0" : env && std::string_view(env) != "0";
+    const auto* affine_cli = profile::last_setting(inputs.cli, kMiniExpertsAffine4);
+    const char* affine_env = profile::environment(inputs.env, "STRIX_MOE_EXPERTS_C1");
+    const bool affine = affine_cli ? *affine_cli == "1" : affine_env && std::string_view(affine_env) == "1";
+    if (sp3 || affine) {
+        inputs.startup_device.clear();
+        inputs.regime.startup_device = {};
+    }
     auto resolved = profile::resolve(sp3 ? mini_sp3_engine(engine) : engine, inputs);
     for (auto& entry : resolved.entries) {
         if (entry.lever && entry.lever->name == kMiniCudaSp4 && entry.value != "0" &&
@@ -1139,6 +1138,15 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
         const auto* entry = decoded.find(kMiniLowBitHead);
         if (!entry) return {};
         if (!mini_lowbit_head_explicit(*entry)) apply_mini_lowbit_head(options, decoded, hip);
+        if (mini_lowbit_head_policy(decoded, hip) && options.qualify == nullptr) {
+            auto effective = *entry;
+            effective.requested = effective.value;
+            effective.value = "0";
+            effective.status = profile::Status::off;
+            effective.reason = "compact roles superseded by resident tensor formats or another weight arm";
+            effective.ladder.clear();
+            return effective;
+        }
         return *entry;
     }
     const auto* entry = decoded.find(kMiniCudaSp4);
@@ -1384,7 +1392,8 @@ auto load_mini_weight_pack(weight::WeightLoadPlan& plan, profile::Name tier, con
     if (path.empty() && !decode_only) return load(MiniLowBitRows{});
     try {
         if (path.empty()) throw std::runtime_error("--qualify-decode-weights requires STRIX_LOWBIT_PACK");
-        const auto rows = open_mini_weight_pack(path, incumbent_scope.checkpoint, decode_only, measured);
+        auto rows = open_mini_weight_pack(path, incumbent_scope.checkpoint, decode_only, measured);
+        rows.inherited_pack = options.governed_sp4;
         auto loaded = load(rows);
         if (const auto checked = rows.admitted->verify_identity(); !checked) throw std::runtime_error(checked.detail);
         return loaded;

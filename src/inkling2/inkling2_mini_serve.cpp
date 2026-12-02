@@ -145,7 +145,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
-    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows);
+    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request);
     out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
     require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
     if (out.kv_host_tail_rows >= out.context)
@@ -239,6 +239,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                                        : out.tier == profile::Name::standard ? "EXACT: the tall chunk changes decode ids"
                                                                              : "not admitted for this route, tile or context",
                                        std::cerr);
+    out.hip_explicit_tall_chunk = hip_tall_chunk;
     if (hip_tall_chunk) schedule.chunk = mini_prefill_schedule(hip, out.tier).chunk;
     out.prefill_rows = std::min(explicit_rows.value_or(schedule.chunk), out.context);
     if (!out.served_cli_route) {
@@ -305,6 +306,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
             !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots), native_block_round);
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
+    config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

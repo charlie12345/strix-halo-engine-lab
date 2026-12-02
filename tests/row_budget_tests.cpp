@@ -1,5 +1,6 @@
 // Host-only tests for the shared row budget planner.
 #include "strix/env_flags.hpp"
+#include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 
 #include <algorithm>
@@ -508,6 +509,24 @@ void resident_cohort_plan_tests() {
           budget.plan(300U, 1000U, {150U, 0U}, 50U).slots,
           "resident recount preserves the lazy first slot and screen-plane decision");
 }
+
+namespace window_geometry {
+    using strix::kv::Form;
+    using strix::serve::ResidentWindowGeometry;
+    using strix::serve::resident_taped_window_limit;
+    constexpr ResidentWindowGeometry linear{Form::bf16, 0U, 0U, 24U, 0U};
+    constexpr ResidentWindowGeometry paged{Form::bf16, 128U, 0U, 24U, 0U};
+    static_assert(linear != paged);
+    static_assert(paged != ResidentWindowGeometry{Form::int8_token, 128U, 0U, 24U, 0U});
+    static_assert(paged != ResidentWindowGeometry{Form::bf16, 16U, 0U, 24U, 0U});
+    static_assert(paged != ResidentWindowGeometry{Form::bf16, 128U, 1U, 24U, 0U});
+    static_assert(paged != ResidentWindowGeometry{Form::bf16, 128U, 0U, 24U, 1U});
+    static_assert(resident_taped_window_limit(8U, 0U, 4096U, 32U) == 0U);
+    static_assert(resident_taped_window_limit(8U, 4U, 4096U, 32U) == 4U);
+    static_assert(resident_taped_window_limit(8U, 8U, 2U, 32U) == 2U);
+    static_assert(resident_taped_window_limit(16U, 16U, 4096U, 8U) == 8U);
+    static_assert(resident_taped_window_limit(8U, 16U, 4096U, 32U) == 8U);
+}  // namespace window_geometry
 }  // namespace
 
 int main() {

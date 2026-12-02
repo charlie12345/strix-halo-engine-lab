@@ -10,6 +10,7 @@
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/serve/startup_warmup.hpp"
 #include "strix/spec/drafter_source.hpp"
 
 #include <functional>
@@ -136,11 +137,9 @@ inline MiniServeCohort make_mini_device_cohort(
     unsigned round_tap_rows = 0U;
     bool lanes_bound = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
-    [[maybe_unused]] bool window_programs = false, window_programs_declined = false;
-    [[maybe_unused]] unsigned window_prewarmed = 0U;
-#if !defined(__HIPCC__)
-    const bool lazy_windows = serve::startup_lazy_windows_enabled();
-#endif
+    const bool wants_programs = mini_window_programs_requested();
+    bool window_programs = false, window_programs_declined = false;
+    unsigned window_prewarmed = 0U;
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
@@ -164,13 +163,13 @@ inline MiniServeCohort make_mini_device_cohort(
             if (calibrated && weight_selection.per_request && !route)
                 throw std::runtime_error("request weight residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
-            const bool kv_windows = serve::resident_kv_windows_supported(mini_kv_form(opt.kv), opt.kv_paged,
-                                                                         opt.kv_host_tail_rows != 0U);
+            const bool kv_windows = serve::resident_draft_graph_kv_supported(mini_kv_form(opt.kv), opt.kv_paged,
+                                                                            opt.kv_host_tail_rows != 0U, !kServeHip);
             const bool served_block = spec::served_block_verify_enabled(!opt.dflash.empty() && drafters.block.enabled());
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));
-            const bool step_graphs = MiniForwardBackend::resolve_step_graphs() ||
-                (resident_draft && exec::resident_draft_verify_requested());
+            const bool step_graphs = MiniForwardBackend::resolve_step_graphs(
+                resident_draft && exec::resident_draft_verify_requested(), mini_kv_form(opt.kv));
 
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its
@@ -237,21 +236,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                      envcfg::flag("STRIX_INKLING_MIXED_DSPARK", true);
             const bool mixed_dflash = model_round && drafters.block.enabled();
             round_tap_rows = mixed_dflash || mixed_dspark ? opt.context : 0U;
-#if !defined(__HIPCC__)
-            // Verify window programs for the staged windows: the command line's rule (on by default,
-            // STRIX_INKLING_WINDOW_PROGRAMS=0 turns them off) and its proven levers (identity fixture q52r: EXACT levers only), so a served window runs the command
-            // line's window arithmetic and wall.
-            window_programs = cold_layers == 0U && windows && !integer.active() && kv_windows && mini_window_programs_requested() &&
-                              mini_window_programs_kv_proven(mini_kv_form(opt.kv), opt.kv_paged, opt.kv_host_tail_rows != 0U);
-            // The fold the backend runs (levers), not the request: CUDA declines the default-on fold.
-            if (window_programs && !mini_window_programs_proven(opt.combine_image, levers.prepared_round_fold,
-                                                                opt.experts_nvfp4, opt.controller_one_plane,
-                                                                opt.moe_w4a4, opt.attn_projected_bias, weights.roles())) {
-                window_programs = false;
-                window_programs_declined = true;
-            }
-            decoder->set_window_programs(window_programs);
-#endif
+            decoder->set_window_programs(windows && wants_programs);
             // The drafter's device weights and context exist before the slots read the free memory.
             std::unique_ptr<MiniServeLaneBinding> binding;
             if (windows && draft_taps)
@@ -289,10 +274,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 decoder->set_cohort_draft_taps(0U);
                 windows = decoder->set_slot_windows(false);
                 windows_declined = "slot capacity";
-#if !defined(__HIPCC__)
-                window_programs = false;
                 decoder->set_window_programs(false);
-#endif
                 slot_bytes = footprint().bytes;
                 memory = mini_gpu::memory_info();
                 lanes = admit_slots();
@@ -371,10 +353,16 @@ inline MiniServeCohort make_mini_device_cohort(
                                                 decoder->max_mixed_rows()});
             const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             const auto round_rows = row_plan.round_rows(offered_round);
+            const bool request_weights = weight_selection.per_request && calibrated;
+            // The governed HIP FAST pack changes only decode. Bind its ordinary
+            // BF16 prompt identity when no alternate prompt arithmetic is selected.
+            if (kServeHip && request_weights && decode_only_pack && opt.tier == profile::Name::fast &&
+                opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
+                !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
+                decoder->bind_decode_only_weight_routes();
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
-            const bool request_weights = weight_selection.per_request && calibrated;
             candidate->bind_request_weights(
                 [request_weights, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
                  cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
@@ -395,9 +383,8 @@ inline MiniServeCohort make_mini_device_cohort(
             lanes_bound = binding != nullptr;
             if (binding) lanes_name = binding->drafters_name();
             if (binding) candidate->bind_lanes(std::move(binding));
-#if !defined(__HIPCC__)
-            if (!lazy_windows) window_prewarmed = candidate->prewarm_window_programs(serve::StartupWindowWarmup::all);
-#endif
+            window_programs = observed->window_programs();
+            window_programs_declined = windows && wants_programs && !window_programs;
             projected_bias_dispatches = nullptr;
             if (opt.attn_projected_bias)
                 projected_bias_dispatches = [observed] { return observed->projected_attention_dispatches(); };
@@ -415,13 +402,12 @@ inline MiniServeCohort make_mini_device_cohort(
             return slot_budget.replacement_slots(incumbent_free, memory.total, incumbent_resident, slot, incumbent_plane);
         };
         chunk_slot_floor = calibrated && !automatic_weights ? 0U : geometry.chunk_slot_floor;
-        auto admitted = serve::load_with_chunk_ladder(ladder.view(), slot_cap, std::cerr, load, bound, chunk_slot_floor);
+        auto admitted = serve::load_with_chunk_ladder(ladder.view(), slot_cap, std::cerr, load, bound, chunk_slot_floor,
+            [&](const std::unique_ptr<Cohort>& service) { window_prewarmed = service->prewarm_window_programs(); },
+            kServeHip || serve::startup_lazy_windows_enabled());
         chunk_rows = admitted.chunk;
         return std::move(admitted.service);
     });
-#if !defined(__HIPCC__)
-    if (lazy_windows) window_prewarmed = cohort->prewarm_window_programs(serve::StartupWindowWarmup::endpoints);
-#endif
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
     const bool cohort_verify_matches_decode = packed_decode;
@@ -440,7 +426,8 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto ready_memory = mini_gpu::memory_info();
     serve::measure_startup("prefix_cache_budget", [&] {
         cohort->set_paged_prefix_budget(serve::resident_prefix_budget(
-            opt.tier == profile::Name::standard, cohort->paged_kv_block_rows(), ready_memory.free, ready_memory.total,
+            opt.tier == profile::Name::standard || cohort->supports_decode_independent_prompt_kv(),
+            cohort->paged_kv_block_rows(), ready_memory.free, ready_memory.total,
             slot_budget.device_limit, slot_budget.kv_limit, slot_bytes, lanes, opt.conversation_cache_bytes));
     });
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
@@ -515,13 +502,15 @@ inline MiniServeCohort make_mini_device_cohort(
                          ? mini_serve_speculation_limit(opt, cohort_verify_matches_decode, lanes)
                          : serve::lane_speculation_max_live(1U))
                   << " drafter " << lanes_name << '\n';
-#if !defined(__HIPCC__)
         std::cerr << "Inkling verify window programs "
                   << (window_programs ? "on prewarmed " + std::to_string(window_prewarmed)
-                                      : window_programs_declined ? std::string("declined (unproven for this profile)")
+                                      : window_programs_declined ? std::string("declined (resident route)")
                                                                  : std::string("off"))
                   << '\n';
-#endif
+        if (window_programs_declined)
+            profile::record_decline({"STRIX_INKLING_WINDOW_PROGRAMS", "1", "0", profile::DeclineOrigin::backend, {},
+                                     "resident route: loaded KV, graph or verify form not admitted"},
+                                    std::cerr);
     }
     // Prompt pieces beside decoding lanes (mini_serve_pieces): the shared long pieces where the admitted route cuts
     // prompt rows (CUDA either route, HIP the command line's route), the short ones on the HIP held-back route.

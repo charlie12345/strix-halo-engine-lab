@@ -94,12 +94,15 @@ void test_exact_decode_launch_switches() {
 void test_exact_grouped_decode_widths() {
     namespace grouped = strix::moe_core::grouped_decode;
     using enum grouped::PackedRowsMode;
-    for (const unsigned rows : {0U, 1U, 7U, 8U, 31U, 32U, 64U, strix::exec::kCohortTableMaxRows,
+    for (const unsigned rows : {0U, 1U, 2U, 4U, 7U, 8U, 31U, 32U, 64U, strix::exec::kCohortTableMaxRows,
                                 strix::exec::kCohortTableMaxRows + 1U}) {
         const bool supported = rows >= 8U && rows <= strix::exec::kCohortTableMaxRows;
         require(grouped::admit_packed_rows(rows, on) == supported, "explicit grouped decode width");
         require(!grouped::admit_packed_rows(rows, off), "grouped decode off at every width");
         require(grouped::admit_packed_rows(rows, automatic) == supported, "automatic CUDA/HIP grouped decode width");
+        require(grouped::admit_packed_rows(rows, automatic, true) ==
+                    (rows >= 2U && rows <= strix::exec::kCohortTableMaxRows), "small verify windows share packed experts");
+        require(!grouped::admit_packed_rows(rows, off, true), "grouped decode off also disables small verify");
     }
 }
 
@@ -160,9 +163,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 40U,
-            "W4A4, down image, prepared round fold, narrow experts, affine experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows, the dense A4W4 row, the block-scaled MoE decode candidate the tensor W8A8 row and three TURBO W6 rows");
+    require(mini::kMiniProfile.table.size() == 41U, "Inkling profile includes the pending tensor attention schedule");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -395,8 +396,9 @@ void test_ladder() {
     require(mini::mini_ladder_execution(known, 8236U) != mini::mini_ladder_execution(known, 8237U),
             "the execution spells the prompt");
     for (const auto& row : mini::kMiniProfile.ladder)
-        require(row.band_bound && (row.over.empty() || !row.promotion.empty()) && !row.incumbent && row.joint.empty(),
-                "Inkling timing rows are band receipts or sealed promotions");
+        require((!row.startup_backends.empty() || (row.band_bound && (row.over.empty() || !row.promotion.empty()))) &&
+                    !row.incumbent && row.joint.empty(),
+                "Inkling timing rows bind a request band or a startup scope");
 
     profile::Resolution receipt;
     options.tier = inputs(profile::Name::turbo);
@@ -1012,10 +1014,8 @@ void test_narrow_experts() {
     require(lever.name == mini::kMiniExpertsNvfp4 && lever.name == "moe.experts.mxfp8-nvfp4@1", "narrow identity");
     require(lever.env == "STRIX_MOE_EXPERTS_NVFP4" && lever.off == "0" && lever.builtin == "0", "narrow off switch");
     require(lever.kind == profile::Kind::bit_changing && lever.value[0].empty() &&
-            lever.value[1] == "optimal21" && lever.value[3] == "optimal21",
-            "narrow: exact off, optimal21 is the pending FAST/TURBO target");
-    for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
-        require(!lever.ready[column] && !lever.provisional[column], "narrow row stays opt-in until measured");
+            lever.value[1] == "optimal21" && lever.value[3].empty() && lever.ready[1],
+            "narrow: EXACT keeps MXFP8, TURBO inherits the scoped FAST target");
     require(!mini::mini_experts_nvfp4(profile::resolve(mini::kMiniProfile, inputs(profile::Name::standard))),
             "exact keeps the checkpoint expert image");
     mini::MiniWeightOptions options;
@@ -1031,7 +1031,7 @@ void test_narrow_experts() {
     require(!mini::mini_experts_nvfp4(mini::resolve_mini_profile(options, true)), "EXACT admits explicit off");
     for (const auto tier : {profile::Name::fast, profile::Name::turbo}) {
         require(!mini::mini_experts_nvfp4(profile::resolve(mini::kMiniProfile, inputs(tier))),
-                "pending row keeps the checkpoint expert image by default");
+                "unknown backend keeps the checkpoint expert image");
         options.tier = inputs(tier, nullptr, nullptr, nullptr, "1");
         const auto opted = mini::resolve_mini_profile(options, true);
         require(mini::mini_experts_nvfp4(opted), "explicit opt-in loads the narrow image");
@@ -1043,7 +1043,7 @@ void test_narrow_experts() {
         options.tier = inputs(tier, nullptr, nullptr, nullptr, "optimal21");
         const auto optimal = mini::resolve_mini_profile(options, true);
         require(mini::mini_expert_nvfp4_policy(optimal) == Search::mse_optimal21 &&
-                optimal.qualification() == opted.qualification(), "optimal21 has its own pending switch value");
+                optimal.qualification() == opted.qualification(), "optimal21 is unqualified outside its startup scope");
         options.tier = inputs(tier, nullptr, nullptr, nullptr, "0");
         require(!mini::mini_experts_nvfp4(mini::resolve_mini_profile(options, true)), "narrow off switch");
     }
@@ -1385,6 +1385,54 @@ void test_block_scaled_moe_decode() {
     }
 }
 
+void test_startup_profile() {
+    using profile::Name;
+    using strix::lowprec::TensorWeight;
+    using Search = strix::weight::microscaled::Nvfp4ScaleSearch;
+    for (const auto name : {Name::standard, Name::fast, Name::turbo}) {
+        for (const auto backend : {"cuda", "hip", ""}) {
+            for (const auto arch : {"gfx1151", "gfx1150", "sm_120", ""}) {
+                mini::MiniWeightOptions options;
+                options.tier = inputs(name);
+                options.tier.backend = backend;
+                options.tier.startup_device = arch;
+                const bool hip = options.tier.backend == "hip";
+                const bool lossy = name != Name::standard;
+                const bool coda = hip && options.tier.startup_device == "gfx1151" && lossy;
+                const bool int8_draft = *backend && lossy;
+                const auto resolved = mini::resolve_mini_profile(options, *backend != '\0');
+                require(mini::mini_expert_nvfp4_policy(resolved) ==
+                            (coda ? std::optional{Search::mse_optimal21} : std::nullopt),
+                        "coda is scoped to the qualified HIP architecture and tier");
+                const auto formats = mini::mini_tensor_weights(resolved, hip);
+                require(formats.drafter == (int8_draft ? TensorWeight::int8_row : TensorWeight::bf16) &&
+                            !formats.target() && !formats.activation8,
+                        "native FAST/TURBO promote only the INT8 draft role");
+                if (!lossy) continue;
+
+                options.tier.env = [](const char* key) -> const char* {
+                    const std::string_view flag(key);
+                    if (flag == "STRIX_MOE_EXPERTS_NVFP4" || flag == "STRIX_INK_TENSOR_DRAFT") return "0";
+                    return nullptr;
+                };
+                const auto off = mini::resolve_mini_profile(options, *backend != '\0');
+                require(!mini::mini_experts_nvfp4(off) && mini::mini_tensor_weights(off, hip).drafter == TensorWeight::bf16,
+                        "startup A/B switches restore the original storage");
+            }
+        }
+    }
+    mini::MiniWeightOptions options;
+    options.tier = inputs(Name::fast);
+    options.tier.backend = "hip";
+    options.tier.startup_device = "gfx1151";
+    options.tier.env = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_MOE_EXPERTS_SP3" ? "1" : nullptr;
+    };
+    const auto sp3 = mini::resolve_mini_profile(options, true);
+    require(!mini::mini_experts_nvfp4(sp3) && mini::mini_experts_sp3(sp3),
+            "an explicit expert image takes precedence over automatic coda");
+}
+
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
@@ -1436,6 +1484,24 @@ void test_tensor_formats() {
                 hip.qkvr == TensorWeight::e4m3_row && hip.wo == TensorWeight::e4m3_row,
                 "FAST and TURBO use the backend's TOML formats");
         require(!cuda.activation8 && !hip.activation8, "weight candidates retain A16 without a receipt");
+        require(!cuda.attention_candidate && !hip.attention_candidate, "attention schedule is pending by default");
+
+        auto optimized = inputs(name);
+        optimized.env = [](const char* key) -> const char* {
+            const std::string_view flag(key);
+            if (flag == "STRIX_ROW_WEIGHT_ATTENTION") return "1";
+            if (flag == "STRIX_INK_TENSOR_ATTENTION") return "1";
+            return nullptr;
+        };
+        const auto on = profile::resolve(mini::kMiniProfile, optimized);
+        optimized.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
+        };
+        const auto off = profile::resolve(mini::kMiniProfile, optimized);
+        require(mini::mini_tensor_weights(on, false).attention_candidate &&
+                mini::mini_tensor_weights(on, true).attention_candidate &&
+                !mini::mini_tensor_weights(off, false).attention_candidate &&
+                on.fingerprint() != off.fingerprint(), "separate identity for the pending attention schedule");
 
         for (const std::string_view flag : {"STRIX_INK_TENSOR_HEAD", "STRIX_INK_TENSOR_ATTENTION",
                                            "STRIX_INK_TENSOR_DRAFT"}) {
@@ -1474,6 +1540,7 @@ int main() {
         test_wide_grouped_decode();
         test_block_scaled_moe_decode();
         test_tensor_formats();
+        test_startup_profile();
         test_prompt_fp8_resolution();
         test_prefill_measurement_options();
         test_exact_decode_launch_switches();

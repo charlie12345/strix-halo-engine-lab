@@ -1,7 +1,6 @@
 #pragma once
 
 #include "strix/serve/startup_phases.hpp"
-#include "strix/serve/startup_warmup.hpp"
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -172,11 +171,12 @@ public:
     using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
     using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 
-    unsigned prewarm_window_programs(StartupWindowWarmup mode)
-        requires requires(Decoder& decoder) { decoder.window_programs(); decoder.prewarm_window_programs(mode); }
-    {
-        if (!decoder_->window_programs()) return 0U;
-        return measure_startup("verify_graph_warmup", [&] { return decoder_->prewarm_window_programs(mode); });
+    unsigned prewarm_window_programs() {
+        if constexpr (requires(Decoder& decoder) { decoder.window_programs(); decoder.prewarm_window_programs(); }) {
+            if (decoder_->window_programs())
+                return measure_startup("verify_graph_warmup", [&] { return decoder_->prewarm_window_programs(); });
+        }
+        return 0U;
     }
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,
@@ -209,12 +209,18 @@ public:
         live_decode_weights_ = live_decode;
     }
     [[nodiscard]] bool live_decode_weight_routes() const override { return live_decode_weights_; }
+    [[nodiscard]] bool supports_decode_independent_prompt_kv() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.supports_decode_independent_prompt_kv(); })
+            return decoder_->supports_decode_independent_prompt_kv();
+        return false;
+    }
     const char* request_weight_route(std::uint32_t lane, std::uint64_t positions) override {
         return request_weight_route_scoped(lane, {0U, positions});
     }
     const char* request_weight_route_scoped(std::uint32_t, const CohortPrefillScope& scope) override {
         if (!request_weight_policy_) return nullptr;
         require_prefill_idle();
+        // A tentative successor owns state and may still reference the old image.
         discard_staged();
         return request_weight_policy_(*decoder_, scope);
     }

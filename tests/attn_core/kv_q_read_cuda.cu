@@ -1,5 +1,6 @@
 #include "cuda/core/lowprec/kv_q_read.cuh"
 #include "kv_q_read_cases.hpp"
+#include "paged_kv_store_fixture.hpp"
 
 namespace {
 namespace lp = strix::lowprec;
@@ -43,7 +44,10 @@ int main(int argc, char** argv) {
         kv_q_cases::benchmark_token_int8<Runtime>(lp::MatrixClass::int8);
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--paged-store") == 0)
+        return paged_store_fixture::run<Runtime>() ? 0 : 1;
     const bool pass =
+        paged_store_fixture::run<Runtime>() &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::fp16, lp::MatrixClass::fp16, supports_native(caps, lp::MatrixClass::fp16)) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::int8_token, lp::MatrixClass::int8, int8) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::int8_g16, lp::MatrixClass::int8, int8) &&

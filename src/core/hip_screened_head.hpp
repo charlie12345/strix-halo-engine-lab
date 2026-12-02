@@ -267,6 +267,25 @@ __device__ __forceinline__ void pick_body(const float* y, const std::uint32_t* i
     pick_body(y, ids, state, rows, capacity, g, reply);
 }
 
+namespace candidates = screened_head_candidates;
+
+template <candidates::Format Format>
+__global__ void __launch_bounds__(128) packed_pass2_kernel(HeadSpec head, const float* x, unsigned stride, float* y,
+    const State* state, const std::uint32_t* ids, unsigned capacity, std::size_t y_stride, std::size_t ids_stride) {
+    const std::size_t row = blockIdx.y;
+    candidates::rescore<Format>(head.candidates, head.width, head.rows, capacity, x + row * stride,
+        y + row * y_stride, ids + row * ids_stride, state[row].count,
+        [](float value) { return dense_linear::wave_sum32(value); }, [](float value) { return value; });
+}
+
+inline void launch_packed_pass2(HeadSpec head, const float* x, unsigned stride, float* y, const State* state,
+    const std::uint32_t* ids, unsigned capacity, std::size_t y_stride, std::size_t ids_stride, dim3 grid,
+    hipStream_t stream) {
+    using enum candidates::Format;
+    const auto kernel = head.candidates.format == int8_row ? packed_pass2_kernel<int8_row> : packed_pass2_kernel<q6p32>;
+    kernel<<<grid, 128, 0, stream>>>(head, x, stride, y, state, ids, capacity, y_stride, ids_stride);
+}
+
 // The five launches. x: FP32 [width], 16-byte aligned (the incumbent's requirement too). scratch: scratch_layout bytes,
 // device. device_reply: device-visible HipGreedyRowsReply (e.g. the mapped pinned reply of ResidentGreedy).
 // unimodal: the post-transform is these proven hinges instead of head.softcap (pass 1 / compact / pick of that trait).
@@ -295,8 +314,11 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
     });
     const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(head.weights), head.width, head.rows,
                                   std::size_t{head.width} * sizeof(std::uint16_t)};
-    dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<grids.pass2, 128, 0, stream>>>(
-        view, x, y, dense_linear::MappedRows{ids, &state->count, capacity});
+    if (head.candidates.format != candidates::Format::none)
+        launch_packed_pass2(head, x, 0U, y, state, ids, capacity, 0U, 0U, dim3(grids.pass2), stream);
+    else
+        dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<grids.pass2, 128, 0, stream>>>(
+            view, x, y, dense_linear::MappedRows{ids, &state->count, capacity});
     if (unimodal)
         pick_unimodal_kernel<<<1, 256, 0, stream>>>(y, ids, state, head.rows, capacity, *unimodal, device_reply);
     else
@@ -558,7 +580,11 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
             compact_lanes_kernel<<<compact, kCompactThreads, 0, stream>>>(
                 upper, a.head.rows, a.capacity, state, ids, layout, softcap);
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
-        rescore_lanes_kernel<<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
+        if (a.head.candidates.format != candidates::Format::none)
+            launch_packed_pass2(a.head, a.x, a.x_stride, y, state, ids, a.capacity,
+                layout.y_stride, layout.ids_stride, pass2, stream);
+        else
+            rescore_lanes_kernel<<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
         if (unimodal)
             pick_lanes_kernel<<<a.lanes, 256, 0, stream>>>(
@@ -578,8 +604,12 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
         else
             compact_kernel<<<a.grids.compact, kCompactThreads, 0, stream>>>(lane_upper, a.head.rows, a.head.softcap,
                                                                            a.capacity, state + l, lane_ids);
-        dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<a.grids.pass2, 128, 0, stream>>>(
-            view, lane_x(l), lane_y, dense_linear::MappedRows{lane_ids, &state[l].count, a.capacity});
+        if (a.head.candidates.format != candidates::Format::none)
+            launch_packed_pass2(a.head, lane_x(l), 0U, lane_y, state + l, lane_ids, a.capacity,
+                0U, 0U, dim3(a.grids.pass2), stream);
+        else
+            dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<a.grids.pass2, 128, 0, stream>>>(
+                view, lane_x(l), lane_y, dense_linear::MappedRows{lane_ids, &state[l].count, a.capacity});
         if (unimodal)
             pick_unimodal_kernel<<<1, 256, 0, stream>>>(lane_y, lane_ids, state + l, a.head.rows, a.capacity, *unimodal,
                                                         device_replies + l);
@@ -820,6 +850,19 @@ public:
         build(device_weights, rows, width, 0.0F, stream, bits, max_lanes);
     }
 
+    ResidentScreen(candidates::View candidates, unsigned rows, unsigned width, float softcap,
+                   hipStream_t stream, unsigned max_lanes) {
+        namespace plan = screened_head_plan;
+        if (!hip_screened_head::candidates::valid(candidates, width) ||
+            !plan::shape_supported(candidates.data, rows, width, softcap, plan::kPackedPlaneBits) ||
+            max_lanes == 0U || max_lanes > plan::kMaxLanes) return;
+        check(hipStreamSynchronize(stream));
+        const auto built = plan::read_packed_resident(candidates, rows, width, [](void* dst, const void* src, std::size_t n) {
+            check(hipMemcpy(dst, src, n, hipMemcpyDeviceToHost));
+        });
+        build(built, {nullptr, rows, width, softcap, candidates}, max_lanes);
+    }
+
     [[nodiscard]] bool usable() const noexcept { return scratch_ != nullptr; }
     [[nodiscard]] std::size_t device_bytes() const noexcept { return plane_bytes_ + scratch_bytes_; }
     [[nodiscard]] bool unimodal() const noexcept { return unimodal_.has_value(); }
@@ -835,12 +878,17 @@ private:
         const auto plan = screened_head_plan::plan_resident(host, rows, width, bits);
         host = {};
         if (!plan.usable) return;
+        build(plan, {device_weights, rows, width, softcap}, max_lanes);
+    }
+
+    void build(const screened_head_plan::ResidentPlan& plan, HeadSpec head, unsigned max_lanes) {
+        if (!plan.usable) return;
         const auto& plane = plan.plane;
         data_ = upload(plane.data.data(), plane.data.size());
         residual_ = upload(plane.residual.data(), plane.residual.size() * sizeof(float));
         amplitude_ = upload(plane.amplitude.data(), plane.amplitude.size() * sizeof(float));
         const std::size_t scratch_bytes =
-            max_lanes == 1U ? plan.layout.bytes : screened_head_plan::lanes_layout(rows, kCapacity, max_lanes).bytes;
+            max_lanes == 1U ? plan.layout.bytes : screened_head_plan::lanes_layout(head.rows, kCapacity, max_lanes).bytes;
         scratch_ = allocate(scratch_bytes);
         plane_bytes_ = plan.device_bytes() - plan.layout.bytes;
         scratch_bytes_ = scratch_bytes;
@@ -848,9 +896,9 @@ private:
         int device = 0;
         check(hipGetDevice(&device));
         shared_limit_ = hip_screened_head::shared_limit(device);
-        view_ = screened_head_plan::make_view(plan, data_.get(), residual_.get(), amplitude_.get(), rows, width, bits);
+        view_ = screened_head_plan::make_view(plan, data_.get(), residual_.get(), amplitude_.get(), head.rows, head.width, plane.layout.bits);
         bound_ = plan.bound;
-        head_ = {device_weights, rows, width, softcap};
+        head_ = head;
     }
 
 public:

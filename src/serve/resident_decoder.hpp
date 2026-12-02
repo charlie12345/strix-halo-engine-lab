@@ -8,7 +8,6 @@
 #include "strix/serve/device_sampled_windows.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
-#include "strix/serve/startup_warmup.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -203,22 +202,26 @@ public:
         backend_.programs().invalidate_width_graphs();
         screened_graph_ = false;
         screen_.reset();
-        head_ = Model::select_head(selected && !has_tensor_head(), [&] { return build_screen(); });
+        head_ = Model::select_head(selected && (!has_tensor_head() || admit_packed_candidate_head()), [&] { return build_screen(); });
 #endif
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
-        if (head_.screened && screen_) std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+        if (head_.screened && screen_) {
+            std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+            if (has_tensor_head())
+                std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
+                          << " identity " << core::screened_head_plan::kPackedCandidateIdentity;
+        }
         std::cerr << '\n';
         return head_;
     }
     [[nodiscard]] HeadSelection head() const noexcept { return head_; }
-    // Device bytes of the plane the lever built (0: none; HIP's own binding is not the lever's and reports 0), for the
-    // The served slot budget keeps this plane when it costs no KV slot.
+    // The slot budget can reclaim an optional plane before serving. HIP's
+    // incumbent BF16 binding retains its existing allocation policy.
     [[nodiscard]] std::uint64_t screen_device_bytes() const noexcept {
-        return head_.reason == HeadReason::lever && screen_ ? screen_->device_bytes() : 0U;
+        return screen_ && (head_.reason == HeadReason::lever || packed_head_screen_active()) ? screen_->device_bytes() : 0U;
     }
-    // Frees the lever's plane before the first served pick (the full head picks the same tokens).
     void release_screen() {
-        if (head_.reason != HeadReason::lever) return;
+        if (screen_device_bytes() == 0U) return;
         backend_.programs().abandon_capture();
         backend_.programs().invalidate_width_graphs();
         screened_graph_ = false;
@@ -373,6 +376,16 @@ public:
             layout_.host_kv_elements_per_plane() == 0U && !calibrated_decode_;
     }
 
+    // The calibrated image is used only for the admitted decode regime.
+    // Ordinary prompt pieces and incumbent wide decode can use their own KV paths.
+    void bind_decode_only_weight_routes() noexcept { decode_only_weight_routes_ = true; }
+
+    [[nodiscard]] bool supports_decode_independent_prompt_kv() const {
+        return decode_only_weight_routes_ && !lowbit_timing_ && layout_.kv_form() == kv::Form::bf16 &&
+            layout_.host_kv_elements_per_plane() == 0U &&
+            paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows;
+    }
+
     void release_slot(unsigned slot) {
         // The cohort calls this after retiring any pending window on the slot.
         if (layout_.paged()) slots_.at(slot)->release_pages();
@@ -419,7 +432,8 @@ public:
     [[nodiscard]] std::uint64_t slot_prefix_bytes(unsigned slot, std::uint64_t rows) {
         auto& owner = *slots_.at(slot);
         const auto* state = owner.active_state();
-        if (layout_.kv_form() != kv::Form::bf16 || calibrated_decode_ || lowbit_timing_ ||
+        if (layout_.kv_form() != kv::Form::bf16 || lowbit_timing_ ||
+            (calibrated_decode_ && !supports_decode_independent_prompt_kv()) ||
             !state || state->poisoned() || state->staged() || rows == 0U ||
             rows % attn::kv_grouped_rows::prefix_page_rows != 0U || rows != state->committed())
             return 0U;
@@ -824,8 +838,9 @@ public:
         return Model::call_first_chunk(rows, prefill_rows_, call_tail_rows(static_cast<std::size_t>(rows)));
     }
 
-#if !defined(__HIPCC__)
+    // Both backends replay verify windows: the window fixture reads the programs' capture and run counters.
     [[nodiscard]] Backend& step_program_backend() noexcept { return backend_; }
+#if !defined(__HIPCC__)
     [[nodiscard]] const Weights& step_program_weights() const noexcept { return weights_; }
     [[nodiscard]] AppendState& step_program_state() noexcept { return slots_.front()->state(); }
     [[nodiscard]] ForwardWorkspace step_program_workspace() noexcept {
@@ -833,28 +848,28 @@ public:
     }
     [[nodiscard]] std::span<float> step_program_embeddings() noexcept { return embeddings_.span().first(Model::hidden_width); }
     [[nodiscard]] std::span<float> step_program_hidden() noexcept { return hidden_.span().first(Model::hidden_width); }
-    // Verify window programs (Backend::try_window_graph): the device identity fixture
-    // proves every stage of the captured window equal to
-    // the eager verify pass for the EXACT levers; the owner (the CUDA CLI) turns them on for that profile. Off, every
-    // staged verify window runs eagerly.
-    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled && kv_windows_supported(); }
-    [[nodiscard]] bool window_programs() const noexcept { return window_programs_; }
-    // Capture selected verify window programs before the first request (load time, slot 0 empty). A deferred width
-    // captures on first use (+18..+28 ms per width on the RTX
-    // PRO, q53), and those one-time walls steered the arbiter's probe episodes (the q53 / q60 collapses, the q62 prose
-    // deficit). Each width runs one staged window of token 0 at position 0 through the program route, then the slot is
-    // reset (fresh frontier, histories cleared; the prompt overwrites the rows and taps it wrote). The head form is
-    // settled first as the greedy one-row decode step would settle it, so that step does not drop the programs again.
-    // Returns the number of widths captured (0: programs off, graphs off, or not at load).
-    unsigned prewarm_window_programs(StartupWindowWarmup mode = StartupWindowWarmup::all);
-    // Verify window programs captured over this decoder's lifetime (prewarm included): a count that does not grow during
-    // a timed decode shows that no capture wall entered it.
-    [[nodiscard]] unsigned window_program_captures() const noexcept {
-#if !defined(__HIPCC__)
-        return backend_.programs().window_graphs().instantiations();
-#else
-        return 0U;
 #endif
+
+    // The owner supplies the A/B setting. The loaded decoder supplies the
+    // effective KV placement, graph support and the verify route.
+    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled; }
+    [[nodiscard]] bool window_programs() const noexcept {
+        const auto& programs = backend_.programs();
+        const bool available = window_programs_ && programs.step_graphs() && programs.admits_resident_window() &&
+                               kv_windows_supported();
+#if defined(__HIPCC__)
+        return available;
+#else
+        // The CUDA taped program is qualified on device-resident linear BF16 KV.
+        return available && !layout_.paged() && !window_integer_projection_ && tape_rows_ > 1U;
+#endif
+    }
+
+    // Capture each supported taped width on the empty first slot. Returns
+    // the number of programs cached for this decoder's loaded weight images.
+    unsigned prewarm_window_programs();
+    [[nodiscard]] unsigned window_program_captures() const noexcept {
+        return backend_.programs().window_graphs().instantiations();
     }
     // The final hidden rows of the last append (device rows, the head inputs) and the DSpark tap plane (device, every
     // position): read-only views for the window program identity fixture.
@@ -862,6 +877,7 @@ public:
         return hidden_.span().first(std::size_t{rows} * Model::hidden_width);
     }
     [[nodiscard]] std::span<const std::uint16_t> draft_tap_plane() const noexcept { return draft_taps_.span(); }
+#if !defined(__HIPCC__)
     [[nodiscard]] std::span<float> step_program_logits() noexcept { return logits_.span().first(Model::output_vocabulary); }
     [[nodiscard]] core::ResidentGreedy& step_program_greedy() noexcept { return greedy_; }
     // The lever's screened head (nullptr: the full head) and the count of a step the program picked through it.
@@ -1068,7 +1084,12 @@ public:
     [[nodiscard]] bool admits_resident_draft_verify() const {
 #if defined(__HIPCC__)
         if (!verify_rows_) return false;
+        constexpr bool cuda = false;
+#else
+        constexpr bool cuda = true;
 #endif
+        if (!resident_draft_graph_kv_supported(layout_.kv_form(), layout_.paged(),
+                                               layout_.host_kv_elements_per_plane() != 0U, cuda)) return false;
         return (resident_draft_window_ || backend_.programs().step_graphs()) && backend_.programs().admits_resident_window() && tape_rows_ >= 2U &&
                !slot_directory_.span().empty() && slot0_taps_complete();
     }
@@ -1091,6 +1112,17 @@ public:
         auto& state = slots_.front()->state();
         return width >= 2U && width <= max_verify_rows() && first == state.committed() &&
                state.admits_resident_tape({first, width}, history_backup_.span(), kv_backup_.span());
+    }
+
+    [[nodiscard]] bool admits_resident_width_pricing(unsigned first, unsigned width) const {
+        const bool compact = backend_.lowbit_applies(ResidentAppendKind::decode, 1U);
+        for (unsigned rows = 2U; rows <= width; rows *= 2U)
+            if (backend_.lowbit_applies(ResidentAppendKind::verify, rows) != compact) return false;
+        if (!compact || !lowbit_timing_) return true;
+        const auto plain = resolve_lowbit_arithmetic(ResidentAppendKind::decode, std::uint64_t{first} + 1U, 1U, 1U);
+        for (unsigned rows = 2U; rows <= width; rows *= 2U)
+            if (resolve_lowbit_arithmetic(ResidentAppendKind::verify, 0U, 1U, rows) != plain) return false;
+        return true;
     }
 
     // Check room and rollback safety at the furthest start the accepted
@@ -1142,8 +1174,7 @@ public:
         pass.bind_history(state, ws.convolution_checkpoint);
         const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
         const bool screened = served_block && spec::served_block_screened_head_enabled() && pass.greedy_head() &&
-            !has_tensor_head() &&
-            !backend_.lowbit_applies(ResidentAppendKind::verify, width) && screen_ &&
+            !screen_replaced_by_compact(ResidentAppendKind::verify, width) && screen_ &&
 #if defined(__HIPCC__)
             verify_lanes_pick_ && width <= verify_screen_lanes();
 #else
@@ -1260,6 +1291,7 @@ public:
     void set_request_compact_weights(bool enabled) noexcept { backend_.set_request_compact_weights(enabled); }
     void set_gate_route_tap(moe::RouteTap* tap) { backend_.set_gate_route_tap(tap); }
     void set_calibration_moments(weight::calib::MomentSet* moments) { backend_.set_calibration_moments(moments); }
+    void set_expert_calibration(weight::calib::MomentSet* moments) { backend_.set_expert_calibration(moments); }
     void set_calibration_window(std::optional<std::size_t> window) { backend_.set_calibration_window(window); }
     void set_gate_order_null(bool enabled) { backend_.set_gate_order_null(enabled); }
     // Served held-back route (CUDA): every prefill row on the grouped tile (Backend::keep_prefill_grouped);
@@ -1309,6 +1341,10 @@ public:
     void set_integer_projection(IntegerSelection selection, profile::Name tier) {
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, Model::integer_tier(tier));
+#if !defined(__HIPCC__)
+        window_integer_projection_ = true;
+        backend_.programs().invalidate_window_graphs();
+#endif
     }
     // Resolved exact down-image lever; set once after construction. True when the image route is
     // active (HIP, qualified target); every entry point that resolves the profile passes the resolved state.
@@ -1362,6 +1398,19 @@ public:
     // attention projections on their rotated images. True when active (HIP builds the images; CUDA declines).
     bool set_dense_a4w4(unsigned roles) { return backend_.set_dense_a4w4(roles); }
     [[nodiscard]] std::uint64_t gate_null_applications() const { return backend_.gate_null_applications(); }
+
+    [[nodiscard]] bool packed_head_screen_active() const noexcept {
+        return head_.screened && screen_ && has_tensor_head();
+    }
+
+    // Decode-gate observer, called immediately after a scored teacher row.
+    [[nodiscard]] unsigned gate_packed_head_pick() {
+        if (!packed_head_screen_active())
+            throw std::logic_error("packed head screen is unavailable for the decode gate");
+        enqueue_screened_rows(hidden_.data(), 1U, greedy_);
+        device::native::synchronize(stream_.get());
+        return greedy_.token(0U);
+    }
 
     void prefill_gate_rows(std::span<const unsigned> prompt, std::span<float> logits);
 
@@ -1524,6 +1573,11 @@ private:
     void decode_split_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top);
 #endif
 
+    [[nodiscard]] unsigned taped_window_program_limit(const AppendState& state) const {
+        constexpr auto lane_rows = std::min<unsigned>(attn::lanes::kMaxPreparedBf16Lanes, exec::kStepMaxRows);
+        return resident_taped_window_limit(max_verify_rows(), state.convolution_tape_rows(), cohort_context_, lane_rows);
+    }
+
     // The window program of a staged verify window on `state`: block row r = (id r, position committed + r, the
     // state's slot), every row valid (each stores its own KV row on the sequence's caches). Empty when the window is
     // outside the lanes form (one row, more rows than a lanes launch) or its slot has no directory entry.
@@ -1542,7 +1596,8 @@ private:
         program.block = exec::verify_program_step(key, ids, state.committed(), slot,
                                                 session::LinearVerifyRows::inclusive_valid);
         auto& owner = *slots_[slot];
-        program.binding = {owner.history().data(), state.convolution_tape_data(), workspace(&state).draft_taps.data(),
+        program.binding = {{layout_.kv_form(), paged_kv_block_rows(), visit_first_, visit_last_, launch_epoch()},
+                           owner.history().data(), state.convolution_tape_data(), workspace(&state).draft_taps.data(),
                            state.convolution_tape_rows(), pick_rows, lanes_screened, screened, false, false};
         const auto planes = owner.planes();
         program.lanes.lanes.entries = slot_directory_.data();
@@ -1604,13 +1659,17 @@ private:
         return work;
     }
 
-    void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
-        if (!lowbit_timing_) return;
+    [[nodiscard]] core::LowBitArithmetic resolve_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context,
+                                                                  unsigned lanes, unsigned rows) const {
         const auto phase = kind == ResidentAppendKind::prefill ? profile::Phase::prefill : profile::Phase::decode;
         const std::string route = " packed=" + std::to_string(backend_.packed_decode()) +
             " tail=" + std::to_string(tail_rows_) + " served=" + std::to_string(served_cli_route_) +
             " graphs=" + std::to_string(backend_.programs().step_graphs());
-        backend_.set_lowbit_arithmetic(lowbit_timing_->select(phase, context, lanes, rows, prefill_rows_, route));
+        return lowbit_timing_->select(phase, context, lanes, rows, prefill_rows_, route);
+    }
+
+    void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
+        if (lowbit_timing_) backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, lanes, rows));
     }
 
     void select_lowbit_cohort(std::span<const AppendGroup> groups, unsigned lanes) {
@@ -1647,8 +1706,9 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots) {
-        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() || calibrated_decode_ || lowbit_timing_ ||
+    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent_cohort = false) {
+        const bool stable_image = !calibrated_decode_ || (decode_only_weight_routes_ && incumbent_cohort);
+        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() || !stable_image || lowbit_timing_ ||
             !draft_taps_.span().empty() || cohort_tap_rows_ != 0U || speculative_round_draft_) return false;
         async_rows_.clear();
         for (const auto slot : slots) {
@@ -1774,6 +1834,17 @@ private:
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
+    [[nodiscard]] bool admit_packed_candidate_head() const noexcept {
+        return has_tensor_head() && packed_candidate_head_enabled() && !tensor_formats_.activation8 &&
+            supports_packed_candidate_head(tensor_weights_->head->format());
+    }
+
+    // An alternative attention image can coexist with a packed head. Only a
+    // change of the head itself disqualifies its screen.
+    [[nodiscard]] bool screen_replaced_by_compact(ResidentAppendKind kind, unsigned rows) const noexcept {
+        return !has_tensor_head() && backend_.lowbit_applies(kind, rows);
+    }
+
     [[nodiscard]] bool tensor_head_w8a8(unsigned rows) const noexcept {
         return has_tensor_head() && tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16;
     }
@@ -1881,30 +1952,52 @@ private:
 
     // Counts a greedy pick that ran screened; the lever's first one is reported once (the route ran, not only built).
     void note_screened_pick() {
-        if (screened_picks_++ == 0U && head_.reason == HeadReason::lever)
+        if (screened_picks_++ == 0U && (head_.reason == HeadReason::lever || has_tensor_head()))
             std::cerr << Model::log_name << " head screened first pick\n";
     }
 
+    void bind_screen(unsigned lanes) {
+        if (has_tensor_head()) {
+            const auto& image = *tensor_weights_->head;
+            screen_.emplace(packed_candidate_rows(image.matrix(), image.format()), Model::output_vocabulary,
+                            Model::hidden_width, Model::logit_softcap, stream_.get(), lanes);
+        } else {
+            screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width,
+                            Model::logit_softcap, stream_.get(), 8U, lanes);
+        }
+    }
+
+    bool build_screen(unsigned lanes) {
 #if !defined(__HIPCC__)
-    // The lever's plane over the BF16 head (true: built and usable). A compact (Q8_0) head has its own full head; a
-    // plane that cannot be built (e.g. no device memory left for it) keeps the full head and says why.
-    bool build_screen() {
-        if (weights_.compact()) return false;
+        if (weights_.compact() && !has_tensor_head()) return false;
+#endif
         try {
-            // Scratch for a whole verify window (the lanes pick of append) and a whole cohort pass (decode_cohort, one
-            // row per slot); the one-row pick uses lane 0.
-            screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width, Model::logit_softcap,
-                            stream_.get(), 8U, std::min(Model::screen_lanes(max_verify_rows(), decode_rows_),
-                                                       resident_screen_capacity(core::screened_head_plan::kMaxLanes)));
+            bind_screen(lanes);
         } catch (const std::exception& error) {
-            screen_.reset();
+#if defined(__HIPCC__)
+            if (!has_tensor_head()) throw;
+            static_cast<void>(hipGetLastError());
+#else
             static_cast<void>(cudaGetLastError());
+#endif
+            screen_.reset();
             std::cerr << Model::log_name << " head screened plane not built: " << error.what() << '\n';
             return false;
         }
         if (screen_->usable()) return true;
         screen_.reset();
+        if (has_tensor_head()) {
+            std::cerr << Model::log_name << " head packed screen declined: unsupported shape or plane\n";
+            profile::record_decline({"head-packed-screen", "on", "full head", profile::DeclineOrigin::backend, {},
+                                     "unsupported shape or plane"}, std::cerr);
+        }
         return false;
+    }
+
+#if !defined(__HIPCC__)
+    bool build_screen() {
+        return build_screen(std::min(Model::screen_lanes(max_verify_rows(), decode_rows_),
+                                    resident_screen_capacity(core::screened_head_plan::kMaxLanes)));
     }
 #endif
 
@@ -1940,15 +2033,6 @@ private:
     }
 
 #if defined(__HIPCC__)
-    // The BF16 EXACT screened head, its scratch sized for `lanes` rows per enqueue_lanes call (1: the one-row pick).
-    void emplace_screen(unsigned lanes) {
-        screen_.reset();
-        screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width, Model::logit_softcap,
-                        stream_.get(), 8U, lanes);
-        if (!screen_->usable()) screen_.reset();
-        head_.screened = screen_.has_value();
-    }
-
     // Verify rows level 2: rebuild the screened head with as many lanes as one pass-1 group holds on this device (the
     // plane is read once for all of them, screened_head_plan::pass1_lanes against the shared memory of the device the
     // screen launches on); the served route sizes it for its cohort width (Model::screen_lanes: its pass-1 groups read the
@@ -2095,6 +2179,7 @@ private:
     std::function<std::uint32_t(std::uint64_t, std::uint64_t)> sliced_prefill_arithmetic_;
     bool sliced_prefill_group_ = false;  // set_prompt_integer_rows (empty: no integer class)
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
+    bool decode_only_weight_routes_ = false;
     core::ResidentGreedy greedy_;
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;
     ResidentAsyncDecode async_decode_;
@@ -2606,8 +2691,9 @@ private:
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&
             std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;
     }
+    bool window_programs_{Backend::kBackendHip};  // Preserve native HIP verify replay for other callers.
 #if !defined(__HIPCC__)
-    bool window_programs_{false};  // set_window_programs: the owner decides (the CUDA CLI: on for the EXACT levers)
+    bool window_integer_projection_{false};
 #endif
 #if defined(__HIPCC__)
     bool served_lanes_pick_{false};  // served cohort passes may pick through the lanes screen (set_verify_rows)

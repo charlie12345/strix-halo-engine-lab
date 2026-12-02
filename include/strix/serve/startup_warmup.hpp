@@ -57,15 +57,9 @@ inline constexpr lever::Decl startup_cohort_warmup_lever{
 
 inline constexpr lever::Decl startup_lazy_windows_lever{
     "serve-startup-lazy-windows", "STRIX_SERVE_STARTUP_LAZY_WINDOWS", lever::Exactness::bitwise, true, {}, {},
-    "defer intermediate resident verify graph widths until requested"};
+    "prepare resident verify graphs only for the selected startup candidate"};
 
 [[nodiscard]] inline bool startup_lazy_windows_enabled() { return lever::select(startup_lazy_windows_lever, {}).on; }
-
-enum class StartupWindowWarmup { all, endpoints };
-
-[[nodiscard]] constexpr bool warm_startup_window(StartupWindowWarmup mode, unsigned width, unsigned limit) noexcept {
-    return width >= 2U && width <= limit && (mode == StartupWindowWarmup::all || width == 2U || width == limit);
-}
 
 struct StartupWarmupPlan {
     std::uint32_t rows = 0;      // prompt rows of the warm-up (0: no warm-up)

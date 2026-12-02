@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/serve/decode_route.hpp"
 #include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/mtp_context_draft.hpp"
@@ -299,6 +300,9 @@ public:
     // boundary, using the request extent for one live lane and a common image
     // for several live lanes. The callback returns a stable receipt label.
     [[nodiscard]] virtual bool live_decode_weight_routes() const { return false; }
+    // Ordinary prompt pieces have one KV identity across requests and decode
+    // weight routes, including when replayed after a slot is reassigned.
+    [[nodiscard]] virtual bool supports_decode_independent_prompt_kv() const { return false; }
 
     // Device drafter (MTP head, EAGLE, ...): the proposal the backend's last forward made for the lane's next window,
     // at most `room` draft rows after the pending token; probability[r] = the drafter's chance of row r given the rows
@@ -641,6 +645,7 @@ struct CohortResult {
     const char* weight_route = nullptr;  // backend route name with static storage
     std::uint32_t lane = UINT32_MAX;    // refused before admission if unset
     std::uint64_t restored_reply = 0;  // restored rows that were reply inputs of a previous request
+    std::uint32_t native_steps = 0;
 };
 
 struct CohortTimelineEvent {
@@ -654,6 +659,8 @@ struct CohortTimelineEvent {
 struct CohortConfig;
 // The draft rows a lane may carry while `live` lanes hold a request (CohortConfig::max_draft_by_live).
 [[nodiscard]] std::uint32_t max_draft_for_live(const CohortConfig& config, std::uint32_t live) noexcept;
+
+class NativeLaneDraftPolicy;
 
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
@@ -745,6 +752,9 @@ struct CohortConfig {
     // Rejection acceptance can verify round proposals on host-readable rows, treating each offered ID as a point
     // mass. Round offers for that route must be independent of the target acceptance and residual draws.
     bool sampled_drafts = true;
+    // A native lane uses the same slot and target as the cohort. The policy supplies optional model draft pricing.
+    DecodeRoute decode_route = DecodeRoute::cohort;
+    std::function<std::unique_ptr<NativeLaneDraftPolicy>()> make_native_draft_policy{};
     // Lone-lane speculation (off by default: every engine keeps the round). While live() <= max_live, a greedy decoding
     // lane (no sampler, no selection policy) runs one spec::BlockSpeculator step per scheduler step instead of the round:
     // at most max_rows rows (anchor + drafts; also capped by rows_per_forward, the backend's max_window and the lane's
@@ -769,6 +779,7 @@ struct CohortConfig {
         // run the active arm and are not samples. Scheduling only: every emitted id is the target's greedy choice.
         bool select_by_live = false;
         spec::ArmSelectorConfig selector{};
+        spec::ArmSelectorConfig arm_selector{};  // policy between drafters of one request
         // Put the lanes' greedy offers in one physical verify when the backend
         // advertises mixed windows. The ordinary arm keeps one row per lane.
         bool batch_verify = false;
@@ -999,7 +1010,8 @@ private:
     CohortConfig config_;
     bool mixed_prompt_admission_ = false;
     std::unique_ptr<ConversationLaneCache> paged_prefix_home_;
-    bool kv_preemption_ = false;
+    enum class KvReplay { none, prompt, full };
+    KvReplay kv_replay_ = KvReplay::none;
     std::uint64_t preemptions_ = 0U, recomputed_kv_rows_ = 0U;
 
     std::optional<std::pair<std::uint64_t, bool>> weight_turn_;

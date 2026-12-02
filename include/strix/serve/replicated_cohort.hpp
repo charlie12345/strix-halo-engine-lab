@@ -39,6 +39,10 @@ namespace strix::serve {
 
 inline constexpr std::uint32_t kReplicaBlockWords = 64;  // 256-byte control block
 
+// Independent slot owners can draft on rank 0 while rank 1 waits for the verify.
+[[nodiscard]] bool lead_owns_proposal_round(std::span<const CohortProposal> lanes) noexcept;
+[[nodiscard]] bool local_slot_proposal_rounds_enabled();
+
 struct ReplicaOptions {
     bool local_ops = true;                  // commit / release are rank-local: they ride on the next message
     std::uint32_t frame_words = 16384;      // payload words per follow-up frame (the transport's message cap)
@@ -55,6 +59,7 @@ struct ReplicaOptions {
     // The verify call already gathered its score rows on rank 0.
     // Prompt sampling can still be collective.
     bool window_scores_on_lead = false;
+    bool local_slot_proposal_rounds = false;  // split-owner backends that can omit the peer when all drafts are local
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.

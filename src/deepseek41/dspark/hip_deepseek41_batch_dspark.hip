@@ -95,19 +95,7 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     if (const char* v = std::getenv("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
     if (options_.rank == 0U) std::fprintf(stderr, "dspark: cost calibration %s\n", calib_ ? "on" : "off (old estimator)");
     if (const char* v = std::getenv("STRIX_DS41_DSPARK_COSTLOG"); v != nullptr && std::strcmp(v, "1") == 0) cost_log_ = true;
-    if (calib_) {
-        // The measured acceptance prior (pseudo-observations, capped at 32 per cell; depth x confidence bin, bins
-        // < -2, -2, -1, 0, 1, 2, 4, >= 8) from full-window DSpark runs of this model and drafter (held-out route statistics),
-        // and the request's own evidence at weight 4 (design notes)
-        static constexpr ds::BatchWindowController::BinTable prior_seen = {{{8, 32, 32, 32, 32, 32, 32, 32}, {0, 11, 32, 32, 32, 32, 32, 32},
-                                                                           {0, 8, 32, 32, 32, 32, 32, 32}, {0, 9, 31, 32, 32, 32, 32, 32},
-                                                                           {0, 4, 31, 32, 22, 32, 32, 31}}};
-        static constexpr ds::BatchWindowController::BinTable prior_hits = {{{0, 4, 11, 18, 28, 31, 31, 32}, {0, 3, 16, 20, 29, 32, 32, 32},
-                                                                           {0, 2, 14, 22, 28, 31, 32, 32}, {0, 3, 17, 28, 27, 32, 31, 32},
-                                                                           {0, 1, 8, 30, 21, 28, 31, 31}}};
-        controller_.seed(prior_seen, prior_hits);
-        controller_.set_request_weight(4.0);
-    }
+    if (calib_) controller_.seed_serving_prior();
     prompts_.resize(slots);
     positions_.assign(slots, 0U);
     kept_.fill(0xFFFFFFFFU);

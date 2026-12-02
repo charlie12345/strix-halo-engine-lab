@@ -23,21 +23,26 @@
 // Every engine call is collective on the pair (both ranks make it): rank 1 runs the same adapter behind follow_cohort
 // with ReplicaOptions{local_ops = true (commit and release touch only rank-local state: positions and slot room)}.
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/replicated_cohort.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -73,6 +78,11 @@ struct CohortDecoderConfig {
     std::uint32_t draft_live = 0;  // 0 = limited only by the row budget
     bool context_draft = true;
     bool price_mixed_rows = false;
+    bool local_slot_proposal_rounds = false;
+    bool keep_draft_probes = false;
+    ::strix::serve::DecodeRoute decode_route = ::strix::serve::DecodeRoute::cohort;
+    std::uint32_t native_fixed_rows = 0;
+    bool native_calibration = true;
 };
 
 template <class Ops>
@@ -283,7 +293,9 @@ public:
                 const auto anchor = lane.position == 0U ? pending_[lane.lane] : lane.pending;
                 inputs[i] = {lane.lane, anchor, pos_[lane.lane], std::min(lane.room, dspark::block_size)};
             }
-            if (cfg_.draft_ranks == 2U) {
+            const bool lead_only = cfg_.rank == 0U && cfg_.local_slot_proposal_rounds &&
+                                   ::strix::serve::lead_owns_proposal_round(lanes);
+            if (cfg_.draft_ranks == 2U && !lead_only) {
                 spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
                     cfg_.rank, std::span(inputs).first(lanes.size()), std::span<Wire>(results).first(lanes.size()), draft,
                     [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
@@ -444,6 +456,49 @@ private:
     bool lookup_;
 };
 
+// Adapt the native pair's window controller to the shared singleton target.
+class Ds41NativeDraftPolicy final : public ::strix::serve::NativeLaneDraftPolicy {
+public:
+    explicit Ds41NativeDraftPolicy(const CohortDecoderConfig& config)
+        : controller_(config.slots), orders_(config.slots), fixed_rows_(config.native_fixed_rows) {
+        if (config.native_calibration) controller_.seed_serving_prior();
+    }
+
+    bool plan(const ::strix::serve::NativeLaneRequest& request) override {
+        auto& order = orders_.at(request.lane);
+        if (order != request.id) {
+            controller_.reset(request.lane);
+            order = request.id;
+        }
+        const auto limit = std::min(request.room, dspark::BatchWindowController::max_window);
+        if (fixed_rows_ != 0U) return limit > 1U;
+        return controller_.plan_drafts(std::span(&request.lane, 1U), std::span(&limit, 1U), limit).front();
+    }
+
+    std::uint32_t choose_rows(const ::strix::serve::NativeLaneRequest& request,
+                              std::span<const double> probability) override {
+        const auto limit = static_cast<std::uint32_t>(probability.size()) + 1U;
+        if (fixed_rows_ != 0U) return std::min(limit, fixed_rows_);
+        for (std::size_t row = 0; row < probability.size(); ++row) {
+            const double p = probability[row];
+            draft_.confidence.at(row) = static_cast<float>(std::log(p) - std::log1p(-p));
+        }
+        return controller_.choose_rows(std::span(&request.lane, 1U), std::span(&limit, 1U), limit,
+                                       {true}, std::span(&draft_, 1U)).front();
+    }
+
+    void observe(const ::strix::serve::NativeLaneRequest& request, const spec::StepRecord& record) override {
+        if (fixed_rows_ == 0U && record.proposed != 0U)
+            controller_.observe(request.lane, draft_, record.proposed, record.accepted);
+    }
+
+private:
+    dspark::BatchWindowController controller_;
+    std::vector<std::optional<std::uint64_t>> orders_;
+    std::uint32_t fixed_rows_;
+    dspark::Draft draft_{};
+};
+
 // The shared decoder's scheduling data for DeepSeek: context drafts (the lane's own n-gram copies, the prompt-lookup
 // mechanism of the private lead) of at most max_draft per window; one prompt call reads the whole prompt (the device
 // prefill pieces it inside the call).
@@ -454,6 +509,9 @@ private:
 // 60.8 ms for lanes in phase (same-turn pair arms, no drafts: C8 prose 82 vs 127 tok/s of the private lead).
 [[nodiscard]] inline ::strix::serve::CohortConfig ds41_cohort_scheduling(const CohortDecoderConfig& c) {
     ::strix::serve::CohortConfig config;
+    config.decode_route = c.decode_route;
+    if (c.decode_route == ::strix::serve::DecodeRoute::automatic && c.draft_ranks != 0U && c.max_draft != 0U)
+        config.make_native_draft_policy = [c] { return std::make_unique<Ds41NativeDraftPolicy>(c); };
     config.context_draft = c.context_draft && c.max_draft != 0U;
     config.max_draft = c.max_draft;
     config.sampled_drafts = c.max_draft != 0U;
@@ -472,6 +530,14 @@ private:
         config.max_draft_by_live.push_back(0U);
         config.lane_speculation = {.enabled = true, .max_rows = 1U + std::min(c.max_draft, dspark::block_size), .log = true,
                                    .max_draft_by_live = {std::min(c.max_draft, dspark::block_size), 0U}};
+        if (c.keep_draft_probes) {
+            auto& arms = config.lane_speculation.arm_selector;
+            arms.first_probe = dspark::BatchWindowController::explore_every;
+            arms.min_arm_passes = arms.probe_passes;
+            arms.reprobe_plain_every = dspark::BatchWindowController::explore_every;
+            arms.retire_after = 0U;
+            arms.probe_drafts = true;
+        }
     }
     config.prompt_slice = c.capacity;
     config.prompt_share = 0.0;

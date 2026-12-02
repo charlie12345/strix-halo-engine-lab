@@ -62,13 +62,19 @@ inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
         throw std::invalid_argument("Inkling --kv-host-tail requires CUDA mapped host memory");
 }
 
-[[nodiscard]] inline bool mini_kv_paged(std::string_view backend, profile::Name tier, unsigned host_tail_rows) {
+[[nodiscard]] inline bool mini_kv_paged(std::string_view backend, profile::Name tier, unsigned host_tail_rows,
+                                        const session::kv_precision::Request& request = {}) {
     if (backend.empty()) return false;
     namespace forms = session::kv_forms;
+    namespace kvp = session::kv_precision;
     const auto& row = forms::row(forms::Engine::inkling, backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip);
-    // Promotion is a gated capability-table row. An explicit layout switch
-    // remains authoritative over the promoted profile for same-build A/B.
-    const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", forms::tier_default(row, tier) != row.native);
+    // The layout follows the precision the run reads: the explicit --kv when given (native / bf16 keep the linear
+    // cache: the OFF switch of a promoted tier default), else the tier default of the gated capability table. A form
+    // that only exists in HIP pages selects them. CUDA paged layout remains explicitly selected.
+    // The layout switch remains authoritative for same-build A/B.
+    const kvp::Precision read = request.native ? row.native : request.value.value_or(forms::tier_default(row, tier));
+    const bool hip_pages = backend == "hip" && read != row.native && (row.paged_only & kvp::bit(read)) != 0U;
+    const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", hip_pages);
     if (paged && host_tail_rows != 0U)
         throw std::invalid_argument("STRIX_INK_KV_PAGED=1 is exclusive with --kv-host-tail");
     return paged;
@@ -331,6 +337,7 @@ inline constexpr std::string_view kMiniWideGroupedMoe = "inkling2-mini-wide-grou
 inline constexpr std::string_view kMiniBlockScaledMoeDecode = "inkling2-mini-block-scaled-moe-decode@1";
 inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@1";
 inline constexpr std::string_view kMiniTensorAttention = "inkling2-mini-tensor-attention@1";
+inline constexpr std::string_view kMiniTensorAttentionSchedule = "inkling2-mini-tensor-attention-schedule@2";
 inline constexpr std::string_view kMiniTensorDraft = "inkling2-mini-tensor-draft@1";
 inline constexpr std::string_view kMiniTensorW8A8 = "inkling2-mini-tensor-w8a8@1";
 inline constexpr std::string_view kMiniW6Head = "inkling2-mini-w6-head@1";
@@ -339,8 +346,20 @@ inline constexpr std::string_view kMiniW6Draft = "inkling2-mini-w6-draft@1";
 
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
+inline constexpr std::string_view kMiniTensorDraftIdentity = "tensor-draft-int8-row@1";
+inline constexpr std::string_view kMiniExpertsCodaIdentity = "nvfp4-coda-optimal21@1";
+inline constexpr std::array<profile::LadderRow, 2> kMiniStartupLadder{{
+    {.lever = kMiniTensorDraft, .value = "1", .device = "",
+     .speedup = 1.105, .noise = 0.03,
+     .receipt = "DFlash2 INT8 draft, Inkling RTX C32 AB+BA, greedy target IDs equal; HIP format enabled per policy",
+     .identity = kMiniTensorDraftIdentity, .startup_backends = "cuda,hip"},
+    {.lever = kMiniExpertsNvfp4, .value = "optimal21", .device = "gfx1151",
+     .speedup = 1.073, .noise = 0.03,
+     .receipt = "HIP gfx1151 C1 AB+BA; gate v2 passes both length bands, content-class sample counts provisional",
+     .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
+}};
 
-inline constexpr std::array<profile::Lever, 40> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 41> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -364,10 +383,12 @@ inline constexpr std::array<profile::Lever, 40> kMiniLevers{{
                "256 tokens, 5 alternated pairs with the wide decode projection group): greedy ids equal, on faster in "
                "every pair",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
-    {kMiniExpertsNvfp4, "STRIX_MOE_EXPERTS_NVFP4", "", {"", "optimal21", "", "optimal21"}, "0", profile::Kind::bit_changing,
-     {}, {false, true, false, true}, "optimal21", "0",
-     "waits for gate v2 against checkpoint MXFP8 and served performance receipts",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"optimal21", "v1"}}}},
+    {.name = kMiniExpertsNvfp4, .env = "STRIX_MOE_EXPERTS_NVFP4", .option = "",
+     .value = {"", "optimal21", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {false, true, false, false}, .runnable = {false, true, false, true}, .target = "optimal21", .off = "0",
+     .source = "Startup receipt for the HIP gfx1151 NVFP4 coda image",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"0", "v1"}, {"1", "v1"}, {"optimal21", kMiniExpertsCodaIdentity}}}},
     {kMiniControllerPlanes, "STRIX_INK_CONTROLLER_PLANES", "--controller-planes", {}, "3", profile::Kind::bit_changing,
      {}, {false, true, false, true}, "1", "3", "awaits CUDA device identity and model qualification",
      true, {}, true, {}, {{{"3", "v1"}, {"1", "v1"}}}},
@@ -500,15 +521,22 @@ inline constexpr std::array<profile::Lever, 40> kMiniLevers{{
      .source = "explicit HIP prefill measurement; awaits versioned quality and timing evidence",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"all", "v1"}}},
      .omit_builtin_ladder = true},
-    profile::tensor_weight_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD", "tensor-head-int8-row@1",
+    profile::tensor_weight_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD", "tensor-head-int8-row-screened@1",
                                 kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION", "tensor-attention-e4m3-row@1",
                                 kMiniTensorFormatBands),
-    profile::tensor_weight_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT", "tensor-draft-int8-row@1",
-                                kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniTensorAttentionSchedule, "STRIX_ROW_WEIGHT_ATTENTION",
+                                lowprec::kTensorAttentionIdentity, kMiniTensorFormatBands),
+    {.name = kMiniTensorDraft, .env = "STRIX_INK_TENSOR_DRAFT", .option = "",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {false, true, false, false}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "Startup receipt for resident DFlash2 INT8 draft weights",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"0", "v1"}, {"1", kMiniTensorDraftIdentity}}}, .omit_builtin_ladder = true},
     profile::tensor_weight_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
                                 kMiniTensorFormatBands),
-    profile::tensor_w6_lever(kMiniW6Head, "STRIX_INK_W6_HEAD", kMiniTensorFormatBands),
+    profile::tensor_w6_lever(kMiniW6Head, "STRIX_INK_W6_HEAD", kMiniTensorFormatBands,
+                             "tensor-q6p32-head-screened@1"),
     profile::tensor_w6_lever(kMiniW6Attention, "STRIX_INK_W6_ATTENTION", kMiniTensorFormatBands),
     profile::tensor_w6_lever(kMiniW6Draft, "STRIX_INK_W6_DRAFT", kMiniTensorFormatBands),
     {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
@@ -579,10 +607,12 @@ inline constexpr auto kMiniLadder = [] {
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
     }};
-    std::array<profile::LadderRow, rows.size() + kMiniCudaSp4Bands.size() + kMiniTensorFormatBands.size()> ladder{};
+    std::array<profile::LadderRow, rows.size() + kMiniCudaSp4Bands.size() +
+                                   kMiniTensorFormatBands.size() + kMiniStartupLadder.size()> ladder{};
     const auto first = std::ranges::copy(rows, ladder.begin()).out;
     const auto next = std::ranges::copy(kMiniCudaSp4Bands, first).out;
-    std::ranges::copy(kMiniTensorFormatBands, next);
+    const auto tensor = std::ranges::copy(kMiniTensorFormatBands, next).out;
+    std::ranges::copy(kMiniStartupLadder, tensor);
     return ladder;
 }();
 

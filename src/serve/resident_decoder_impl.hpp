@@ -76,17 +76,17 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
                }} : std::function<void(unsigned)>{}),
       lowbit_timing_(std::move(lowbit.timing)), served_cli_route_(admits_served_route(served_route)),
       explicit_packed_cohort_(explicit_packed_cohort),
-      calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only),
+      calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only &&
+                         (weights_.compact() || weights_.compact_head_bound())),
       greedy_(std::max(decode_rows_, mixed_verify_rows_), Model::output_vocabulary) {
     backend_.programs().set_cohort_step_graphs(replayable_kv() && cold_layers == 0U &&
         cohort_policy_.capture_enabled(step_graphs, Backend::kBackendHip && decode_rows_ > 1U));
     if (tensor_formats.attention()) backend_.bind_tensor_weights(*tensor_weights_);
 #if defined(__HIPCC__)
-    // EXACT screened greedy head (core/hip_screened_head.hpp) over the BF16 head: same token and status as the
-    // full head. A compact head keeps its own full head.
-    if (!has_tensor_head() && (!weights_.compact_head_bound() || weights_.bf16_bound()) &&
-        core::hip_screened_head::enabled())
-        emplace_screen(1U);
+    const bool screenable = has_tensor_head() ? admit_packed_candidate_head() :
+        (!weights_.compact_head_bound() || weights_.bf16_bound());
+    if (screenable && core::hip_screened_head::enabled())
+        build_screen(1U);
     head_ = {screen_.has_value(), HeadReason::hip_binding};
     // FAST: the decode-only low-bit head keeps its BF16 rows resident, so its score rows take the exact BF16 rows
     // of their largest scores (core::hip_screened_head::ResidentRescore; STRIX_HEAD_RESCORE=0: the SP4 scores).
@@ -472,7 +472,7 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     if (!group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * Model::hidden_width);
     backend_.programs().set_step_token(std::nullopt);
     // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
-    const bool screened = !backend_.lowbit_applies(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
+    const bool screened = !screen_replaced_by_compact(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
         Model::screened_pick(head_.reason, screen_.has_value(), ResidentAppendKind::prefill, true, false, false);
     const bool batch_screened = sliced_prefill_group_ && screened && members <= screen_->max_lanes();
     std::size_t shared_passes = 0U, slices = 0U;
@@ -561,18 +561,17 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
 }
 
-#if !defined(__HIPCC__)  // declared for the CUDA build only (resident_decoder.hpp)
 template <class Binding>
-unsigned ResidentDecoder<Binding>::prewarm_window_programs(StartupWindowWarmup mode) {
+unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
+    if (!window_programs()) return 0U;
     auto& state = slots_.front()->state();
-    if (!window_programs_ || !backend_.programs().step_graphs() || state.committed() != 0U || state.staged()) return 0U;
-    const bool screened = !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
-        Model::screened_pick(head_.reason, screen_.has_value(), ResidentAppendKind::decode, true, false, false);
-    if (screened != screened_graph_) {
-        backend_.programs().abandon_capture();
-        screened_graph_ = screened;
-    }
-    const auto before = backend_.programs().window_graphs().instantiations();
+    if (state.committed() != 0U || state.staged()) return 0U;
+#if defined(__HIPCC__)
+    if (!verify_rows_) return 0U;
+#endif
+    const auto max_rows = taped_window_program_limit(state);
+    if (max_rows < 2U) return 0U;
+    const auto before = window_program_captures();
     const std::array<unsigned, Model::wide_verify_rows> ids{};
     unsigned active_rows = 0U;
     const auto record_failure = [&](std::string reason) {
@@ -580,9 +579,10 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(StartupWindowWarmup m
             "rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
     };
     try {
-        const unsigned limit = max_verify_rows();
-        for (unsigned rows = 2U; rows <= limit; ++rows) {
-            if (!warm_startup_window(mode, rows, limit)) continue;
+        for (unsigned rows = 2U; rows <= max_rows; ++rows) {
+#if !defined(__HIPCC__)
+            if (backend_.lowbit_applies(ResidentAppendKind::verify, rows)) continue;
+#endif
             active_rows = rows;
             (void)forward_rows(ids.data(), rows, LogitRows::all);
             reset_slot(0U);
@@ -596,9 +596,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(StartupWindowWarmup m
         record_failure("unknown exception during device verification");
         throw;
     }
-    return backend_.programs().window_graphs().instantiations() - before;
+    return window_program_captures() - before;
 }
-#endif
 
 template <class Binding>
 void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
@@ -673,7 +672,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     // on a read all the same (materialize_scores): the lanes' head inputs stay in hidden_.
 #if defined(__HIPCC__)
     // Cohort weights follow decode admission even when the packed kernels use verify geometry.
-    const bool lanes_screened = !backend_.lowbit_applies(ResidentAppendKind::decode, rows) &&
+    const bool lanes_screened = !screen_replaced_by_compact(ResidentAppendKind::decode, rows) &&
                                 verify_lanes_pick_ && !reads_scores && rows > 1U && rows <= verify_screen_lanes();
 #endif
     select_lowbit_cohort(groups_, rows);
@@ -766,7 +765,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         // Head (Model::served_pass_screened): a one-pass cohort whose scores nobody reads picks through the lanes
         // form of the EXACT screened head; its score rows are recomputed on a read (pending_scores_ below).
         screened = Model::served_pass_screened(served_lanes_pick_, reads_scores,
-                                             backend_.lowbit_applies(ResidentAppendKind::decode, rows), rows, lanes,
+                                             screen_replaced_by_compact(ResidentAppendKind::decode, rows), rows, lanes,
                                              screen_ ? screen_->max_lanes() : 0U);
         Forward forward(backend_, workspace());
         auto physical_rows = rows;
@@ -775,8 +774,9 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         const auto replay_capacity = backend_.packed_decode() && rows <= kCohortPassRows
             ? std::min(decode_rows_, kCohortPassRows) : rows;
         const auto pass_slots = slots.subspan(first, rows);
+        const bool incumbent_cohort = !backend_.lowbit_applies(kind, rows, lanes);
         const bool can_advance = !reads_scores && rows == lanes &&
-            backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots);
+            backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots, incumbent_cohort);
         bool head_due = false;
         CohortDecodeReplay replay;
         const auto output = [this, screened, rows, hidden, scores, logits, can_advance] {
@@ -1041,7 +1041,8 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         cohort_lanes_.push_back({slots[row], groups_[row].state->committed(), ids[row]});
     const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
     Forward forward(backend_, workspace());
-    const bool can_advance = !reads_scores && rows == width && reserve_decode_advance(slots);
+    const bool can_advance = !reads_scores && rows == width &&
+        reserve_decode_advance(slots, !backend_.lowbit_chunk());
     const bool capture_output = cohort_policy_.capture_output && rows == width;
     const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
                                                          : exec::CohortEpilogue::scores;
@@ -1390,42 +1391,38 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool lowbit = backend_.lowbit_applies(kind, rows);
     // The single-pick screened head is HIP's own binding or the CUDA lever (CUDA verify rows stay full).
     // A captured step graph replays the head it captured, so a change of head drops the graph for recapture.
-    bool need_scores = !host_logits.empty();
+    bool need_scores = !host_logits.empty() || (has_tensor_head() && scores_read);
 #if defined(__HIPCC__)
     // Level 2 keeps the full single-row head for announced score reads and screens unread verify windows in lanes.
     need_scores = need_scores || (verify_lanes_pick_ && scores_read);
-    const bool lanes_screened = !lowbit && verify_lanes_pick_ && pick_next && multi_pick && !need_scores &&
+    const bool lanes_screened = (!lowbit || has_tensor_head()) && verify_lanes_pick_ && pick_next && multi_pick && !need_scores &&
                                 verify_top.size() <= verify_screen_lanes();
 #else
     // A CUDA verify window whose scores nobody reads (no host rows, no announced read) picks every row through the
     // lanes form of the EXACT screened head (cuda/core/head_screened.cuh: lane l is the R=1 head of its row, the
     // incumbent full-head token and status): the plane is read once for the window instead of the full BF16 head
     // once per row. Under the screened-head lever only, like the one-row pick.
-    const bool lanes_screened = !lowbit && pick_next && multi_pick && !need_scores && !scores_read && screen_ &&
+    const bool lanes_screened = (!lowbit || has_tensor_head()) && pick_next && multi_pick && !need_scores && !scores_read && screen_ &&
                                 head_.reason == HeadReason::lever && verify_top.size() <= screen_->max_lanes();
 #endif
-    const bool screened = !lowbit &&
+    const bool screened = (!lowbit || has_tensor_head()) &&
         Model::screened_pick(head_.reason, screen_.has_value(), kind, pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
         backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U));
     if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_)) {
-#if defined(__HIPCC__)
         backend_.programs().abandon_step_capture();
-#else
-        backend_.programs().abandon_capture();
-#endif
         screened_graph_ = screened;
         device_picks_graph_ = device_only;
     }
     // The verify program binds its head form. A HIP window can export raw
     // scores after replay, so the graph never binds the resizable host buffer.
     std::optional<WindowProgram> window;
-    if (kind == ResidentAppendKind::verify && !verify_top.empty() && backend_.programs().step_graphs() &&
+    if (kind == ResidentAppendKind::verify && !verify_top.empty() && window_programs() &&
 #if defined(__HIPCC__)
-        (rows == 1U || verify_rows_)
+        (rows == 1U || (verify_rows_ && rows <= taped_window_program_limit(state)))
 #else
-        host_logits.empty() && !scores_read && window_programs_ && multi_pick && !lowbit
+        host_logits.empty() && !scores_read && multi_pick && !lowbit && rows <= taped_window_program_limit(state)
 #endif
     ) {
         window = window_program(state, ids, static_cast<unsigned>(verify_top.size()), lanes_screened, screened);
@@ -1686,7 +1683,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     select_lowbit_cohort(groups_, rows);
 #if defined(__HIPCC__)
     const bool lanes_screened = Model::served_pass_screened(served_lanes_pick_, reads_scores,
-        backend_.lowbit_applies(ResidentAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
+        screen_replaced_by_compact(ResidentAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
 #else
     const bool lanes_screened = !reads_scores && mixed_screened_head_enabled() && Model::cohort_lanes_screened(
         false, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,

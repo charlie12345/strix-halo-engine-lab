@@ -74,7 +74,25 @@ private:
 #else
 #include "cuda/core/dense/bf16_rows.hpp"
 
+#include <array>
+#include <bitset>
+#include <cstdio>
+
 namespace strix::serve {
+
+enum class CudaRouterPath { fp32, mma3_fp32, mma_bf16 };
+
+inline void note_cuda_router(unsigned rows, CudaRouterPath path) {
+    static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
+    if (!trace || rows == 0U || rows > ResidentDensePolicy::wide_rows) return;
+    static constexpr std::array names{"fp32", "mma3-fp32", "mma-bf16"};
+    static thread_local std::array<std::bitset<ResidentDensePolicy::wide_rows>, names.size()> seen{};
+    const auto index = static_cast<std::size_t>(path);
+    auto& band = seen[index];
+    if (band.test(rows - 1U)) return;
+    band.set(rows - 1U);
+    std::fprintf(stderr, "strix-cuda-router/v1 path=%s rows=%u\n", names[index], rows);
+}
 
 // The FP32 router may switch to the BF16-weight MMA3 tile only as a numerical candidate.
 // Unsupported shapes follow the bound FP32 router, including its validation.
@@ -82,7 +100,8 @@ template <class Incumbent>
 cudaError_t enqueue_resident_cuda_router(const ResidentDensePolicy& policy, ResidentAppendKind kind,
                                         const cuda_core::DenseWeight& weights, unsigned rows,
                                         std::span<const float> input, std::span<float> logits,
-                                        cudaStream_t stream, Incumbent incumbent) {
+                                        cudaStream_t stream, Incumbent incumbent,
+                                        core::Bf16Operand operand = core::Bf16Operand::fp32) {
     if (kind != ResidentAppendKind::prefill && policy.prefers_cuda_router(rows) &&
         weights.format == cuda_core::WeightFormat::bf16 &&
         input.size() >= std::size_t{rows} * weights.in && logits.size() >= std::size_t{rows} * weights.out) {
@@ -90,10 +109,17 @@ cudaError_t enqueue_resident_cuda_router(const ResidentDensePolicy& policy, Resi
                                                  weights.out, logits.data()};
         const auto projections = std::span<const core::Bf16RowProjection>(&projection, 1U);
         const cuda_core::Bf16DenseRowGroup group{input.data(), weights.in, projections};
-        if (cuda_core::detail::fused_bf16_rows_admitted(group, rows))
-            return cuda_core::dense_big_bf16_fused_rows(group, rows, core::Bf16Operand::fp32, stream);
+        if (cuda_core::detail::fused_bf16_rows_admitted(group, rows)) {
+            const auto status = cuda_core::dense_big_bf16_fused_rows(group, rows, operand, stream);
+            if (status == cudaSuccess)
+                note_cuda_router(rows, operand == core::Bf16Operand::bf16_exact ? CudaRouterPath::mma_bf16
+                                                                              : CudaRouterPath::mma3_fp32);
+            return status;
+        }
     }
-    return incumbent(weights, rows, input, logits, stream);
+    const auto status = incumbent(weights, rows, input, logits, stream);
+    if (status == cudaSuccess && kind != ResidentAppendKind::prefill) note_cuda_router(rows, CudaRouterPath::fp32);
+    return status;
 }
 
 }  // namespace strix::serve

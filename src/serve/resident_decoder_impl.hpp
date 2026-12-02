@@ -1557,6 +1557,7 @@ void ResidentDecoder<Binding>::project_head(const float* input, std::span<float>
     backend_.check(Model::head_hip(input, 1U, matrix, row_scores, stream));
 #else
     backend_.check(Model::logits_cuda(matrix.data(), input, row_scores.data(), 1U, stream));
+    note_resident_head(ResidentHeadPath::bf16, 1U, 1U);
 #endif
 }
 
@@ -1765,6 +1766,9 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     if (screened) {
         // The screened pick skipped the score row; a later score read recomputes it from this head input.
         if (!async_decode_.pending()) pending_scores_ = {hidden_.data() + elements - Model::hidden_width, 1U, logits_.data()};
+#if !defined(__HIPCC__)
+        note_resident_head(ResidentHeadPath::screened, 1U, 1U);
+#endif
         note_screened_pick();
     }
 #if defined(__HIPCC__)

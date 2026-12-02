@@ -494,7 +494,8 @@ cudaError_t by_terms(const MmaCall& c, const MmaArgs& ma, std::uint32_t tiles, c
 }  // namespace
 
 template <bool RoundBf16, bool Wide = false>
-static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s) {
+static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s,
+                              Bf16WideRowsReuse reuse = Bf16WideRowsReuse::standard) {
     MmaArgs ma{};
     std::uint32_t tiles = 0;
     for (int j = 0; j < c.n; ++j) {
@@ -513,6 +514,13 @@ static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s) {
         for (int j = 0; j < c.n; ++j) {
             group.jobs[j] = {c.w[j], c.x, c.y[j], c.residual, c.out[j], c.in, RoundBf16};
             group.tiles.add(c.out[j] / core::rows::kTileOut);
+        }
+        // A wide output grid already fills the device. Share each weight
+        // tile across 64 rows when the caller can fill every stripe.
+        if (reuse == Bf16WideRowsReuse::rows64 && c.rows % kMaxWideBf16Rows == 0U) {
+            const auto geometry = device::decode_geometry::dense_mma(group.tiles.total(), c.rows / kMaxWideBf16Rows);
+            return launch_pdl(mma_kernel<WeightFormat::bf16, 8, true>,
+                              geometry.grid<dim3>(), geometry.block<dim3>(), s, group, c.rows);
         }
         return grouped_by_nt<WeightFormat::bf16>(group, c.rows, s);
     } else if constexpr (RoundBf16) {
@@ -663,12 +671,13 @@ cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, 
 }
 
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
-                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream) {
+                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream,
+                                     Bf16WideRowsReuse reuse) {
     MmaCall call{};
     if (rows <= kMaxShortRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows) ||
         !dense_mma_supported_up_to(call, kMaxDecodeRows))
         return cudaErrorInvalidValue;
-    return round_bf16 ? launch_mma<true, true>(call, stream) : launch_mma<false, true>(call, stream);
+    return round_bf16 ? launch_mma<true, true>(call, stream, reuse) : launch_mma<false, true>(call, stream, reuse);
 }
 
 cudaError_t dense_bf16_mma3_r1_output_split(const DenseWeight& weight, float* output,

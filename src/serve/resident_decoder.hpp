@@ -2046,7 +2046,7 @@ private:
 #if defined(__HIPCC__)
         const unsigned min_rows = has_w6_head() ? 1U : kLegacyResidentScreenRows + 1U;
 #else
-        constexpr unsigned min_rows = kLegacyResidentScreenRows + 1U;
+        constexpr unsigned min_rows = 1U;
 #endif
         if (rows < min_rows || rows > exec::kCohortTableMaxRows || !resident_head_receipt_enabled())
             return;
@@ -2086,6 +2086,7 @@ private:
             return screen_->enqueue(input, ::strix::cuda::core::head_argmax::EmitIndexOrNone{tokens},
                                     stream_.get(), rows, Model::hidden_width);
         }, stream_.get(), readback);
+        note_resident_head(ResidentHeadPath::screened, rows, resident_head_batches(rows, screen_->max_lanes()));
 #endif
     }
 

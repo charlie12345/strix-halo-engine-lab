@@ -473,6 +473,7 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
             if (sharded) ok = ok && records[i] > 1.0F && records[i] <= static_cast<float>(splits);
             if (!sharded && layout == cc::PreparedDecodeLanes::legacy) {
                 ok = ok && same_rows(ro, lo, i, row_size);
+                if (splits > 1U) ok = ok && records[i] == 0.0F;
             } else {
                 const float tolerance = sharded ? 0.002F : 0.00002F;
                 for (std::size_t col = 0; col < row_size; ++col) {

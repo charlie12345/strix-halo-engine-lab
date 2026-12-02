@@ -41,7 +41,7 @@
 #if !defined(__HIPCC__)
         check(serve::enqueue_resident_cuda_router(dense_policy_, chunk_kind_,
             {router.data(), cuda_core::WeightFormat::bf16, kExperts, kHiddenWidth},
-            rows, input, logits, stream_, enqueue_mini_cuda_router_logits));
+            rows, input, logits, stream_, enqueue_mini_cuda_router_logits, core::Bf16Operand::bf16_exact));
 #endif
 #if defined(__HIPCC__)
         const bool iu4 = chunk_iu4_ && iu4_images_[layer].gate_up.codes != nullptr;

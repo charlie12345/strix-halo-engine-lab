@@ -185,29 +185,6 @@ __device__ __forceinline__ void store_nvfp4_activation(const contract::Args& a, 
     }
 }
 
-// cp.async has no L1 eviction qualifier. Stage immutable expert weights via
-// registers for the eviction arm. The CTA barrier publishes these stores.
-template <unsigned Bytes>
-__device__ __forceinline__ void copy_weight_evict_first(std::uint32_t dst, const void* src) {
-    if constexpr (Bytes == 16U) {
-        asm volatile("{ .reg .b32 w<4>;\n"
-                     "ld.global.L1::evict_first.v4.b32 {w0,w1,w2,w3}, [%1];\n"
-                     "st.shared.v4.b32 [%0], {w0,w1,w2,w3}; }"
-                     :: "r"(dst), "l"(src) : "memory");
-    } else if constexpr (Bytes == 8U) {
-        asm volatile("{ .reg .b64 w;\n"
-                     "ld.global.L1::evict_first.b64 w, [%1];\n"
-                     "st.shared.b64 [%0], w; }"
-                     :: "r"(dst), "l"(src) : "memory");
-    } else {
-        static_assert(Bytes == 4U);
-        asm volatile("{ .reg .b32 w;\n"
-                     "ld.global.L1::evict_first.b32 w, [%1];\n"
-                     "st.shared.b32 [%0], w; }"
-                     :: "r"(dst), "l"(src) : "memory");
-    }
-}
-
 // Grid (outputs / Outputs, row slices, tile count). Slice y covers up to Rows
 // rows starting at Rows * y. Stage s (128 inputs) of weight row o: codes + 64 s, scales + 8 s of physical
 // row o; activation row r < slice rows, term t: image row first + r at codes + t K / 2 + 64 s, scales + t K / 16 + 8 s; rows in
@@ -296,7 +273,10 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
         }
         scale_dst[j] = base + stage_offset<Outputs>(sc.activation, sc.row, kScaleOffset);
     }
-    const std::uint64_t weight_policy = !EvictFirst && overlap ? ptx::cp_async_streaming_policy() : 0U;
+    // Keep the pipeline asynchronous for the actual weight loads, including
+    // scales. Activation copies retain their ordinary cache and zero-fill policy.
+    const bool stream_weights = EvictFirst || (overlap && !a.adaptive_decode_rows);
+    const std::uint64_t weight_policy = stream_weights ? ptx::cp_async_streaming_policy() : 0U;
     const auto load = [&](unsigned stage, unsigned slot) {
 #pragma unroll
         for (unsigned j = 0; j < kCodeChunksT; ++j) {
@@ -304,13 +284,7 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
             const auto dst = code_dst[j] + slot * kStageBytesT;
             const auto* src = code_src[j] + std::size_t{kCodeBytes} * stage;
             const bool weight = !code_chunk<Outputs, Rows>(thread, j).activation;
-            if constexpr (EvictFirst) {
-                if (weight) {
-                    copy_weight_evict_first<16U>(dst, src);
-                    continue;
-                }
-            }
-            if (overlap && weight)
+            if (stream_weights && weight)
                 ptx::cp_async16_streaming(dst, src, weight_policy);
             else
                 ptx::cp_async16_zfill(dst, src, code_ok[j]);
@@ -324,7 +298,7 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
             const auto* src = scale_src[j] + (MxFp8 ? 4U * (stage / 2U) : std::size_t{kScaleBytes} * stage);
             if constexpr (EvictFirst) {
                 if (!scale_chunk<Outputs, Rows>(thread, j).activation) {
-                    copy_weight_evict_first<MxFp8 ? 4U : kScaleBytes>(dst, src);
+                    ptx::cp_async_small_streaming<MxFp8 ? 4U : kScaleBytes>(dst, src, weight_policy);
                     continue;
                 }
             }

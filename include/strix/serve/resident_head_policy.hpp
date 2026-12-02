@@ -8,7 +8,7 @@
 namespace strix::serve {
 
 inline constexpr unsigned kResidentWideHeadRows = 64U;
-inline constexpr std::string_view kResidentWideBf16HeadIdentity = "resident-cuda-bf16-head-mma3-padded@1";
+inline constexpr std::string_view kResidentWideBf16HeadIdentity = "resident-cuda-bf16-head-mma3-padded@2";
 inline constexpr std::string_view kResidentInt8HeadIdentity = "resident-int8-head-cuda-wide-w8a8@3";
 
 [[nodiscard]] constexpr bool resident_screened_pick(bool built, bool pick_next, bool multi_pick,

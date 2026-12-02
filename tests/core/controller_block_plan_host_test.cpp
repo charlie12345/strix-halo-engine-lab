@@ -44,6 +44,10 @@ constexpr auto cuda_turbo = serve::ResidentDensePolicy::resolve(
     Tier::turbo, false, false, true, DenseBand::off, RouterBand::off, ControllerBand::all);
 constexpr auto hip_fast = serve::ResidentDensePolicy::resolve(
     Tier::fast, true, false, true, DenseBand::off, RouterBand::all, ControllerBand::all);
+constexpr auto router_all = serve::ResidentDensePolicy::resolve(
+    Tier::fast, false, false, false, DenseBand::off, RouterBand::all, ControllerBand::off);
+constexpr auto router_narrow = serve::ResidentDensePolicy::resolve(
+    Tier::fast, false, false, false, DenseBand::off, RouterBand::rows33_to64, ControllerBand::off);
 static_assert(!cuda_exact.prefers_cuda_router(32U) && !cuda_exact.prefers_cuda_controller(Kind::decode, 64U));
 static_assert(!hip_fast.prefers_cuda_router(32U) && !hip_fast.prefers_cuda_controller(Kind::decode, 64U));
 static_assert(hip_fast.prefers_candidate(64U));
@@ -53,6 +57,13 @@ static_assert(cuda_fast.prefers_cuda_controller(Kind::verify, 33U));
 static_assert(cuda_fast.prefers_cuda_controller(Kind::decode, 64U));
 static_assert(!cuda_fast.prefers_cuda_controller(Kind::prefill, 64U));
 static_assert(!cuda_turbo.prefers_cuda_router(64U));
+static_assert(!router_all.prefers_cuda_router(31U) && router_all.prefers_cuda_router(32U));
+static_assert(router_all.prefers_cuda_router(65U) && router_all.prefers_cuda_router(1024U));
+static_assert(!router_all.prefers_cuda_router(1025U));
+static_assert(router_narrow.prefers_cuda_router(64U) && !router_narrow.prefers_cuda_router(65U));
+static_assert(router_all.graph_width(31U, 32U) == 31U && router_all.graph_width(64U, 128U) == 128U);
+static_assert(router_narrow.graph_width(64U, 128U) == 64U);
+static_assert(!cuda_exact.prefers_cuda_router(512U) && !hip_fast.prefers_cuda_router(512U));
 static_assert(!cuda_turbo.prefers_cuda_controller(Kind::decode, 16U));
 static_assert(cuda_turbo.prefers_cuda_controller(Kind::decode, 17U));
 static_assert(cuda_turbo.prefers_cuda_controller(Kind::decode, 128U));

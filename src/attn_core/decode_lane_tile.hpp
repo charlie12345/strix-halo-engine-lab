@@ -110,6 +110,15 @@ struct DecodeStepKeySplit {
         return splits < max_splits ? splits : max_splits;
     }
 
+    static constexpr unsigned grid_for_keys(unsigned splits, unsigned capacity, unsigned tile_rows) {
+        if (splits <= 1U || capacity < crossover_keys || tile_rows == 0U) return 1U;
+        // A sliding tile can see tile_rows - 1 extra keys, and its first
+        // key need not be aligned to a key unit.
+        const auto span = std::uint64_t{capacity} + tile_rows - 1U;
+        const auto units = (span + key_unit - 2U) / key_unit + 1U;
+        return units < splits ? static_cast<unsigned>(units) : splits;
+    }
+
     static constexpr std::size_t workspace_floats(unsigned rows, unsigned heads, unsigned dim, unsigned splits) {
         // Two header floats per row keep the following float2 records aligned.
         return std::size_t{rows} * (2U + std::size_t{splits} * heads * (dim + 2U));
@@ -120,7 +129,7 @@ struct DecodeStepKeySplit {
 #endif
     static constexpr DecodeLaneKeySplit plan(unsigned first, unsigned last, unsigned splits) {
         // A short interval keeps the unsplit reduction and sink handling.
-        if (last - first + 1U < crossover_keys) return {~0U};
+        if (splits <= 1U || last - first + 1U < crossover_keys) return {~0U};
         return {attn_split::decode_split_interval(first, last, {key_unit, splits, false}).chunk};
     }
 };

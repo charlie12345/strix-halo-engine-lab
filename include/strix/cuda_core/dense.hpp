@@ -44,8 +44,10 @@ cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, 
 // wider decode uses a grid of independent stripes, up to kMaxDecodeRows.
 // The separately admitted grouped verify planner is limited to 64 rows.
 inline constexpr std::uint32_t kMaxWideBf16Rows = 64U;
+enum class Bf16WideRowsReuse { standard, rows64 };
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
-                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream);
+                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream,
+                                     Bf16WideRowsReuse reuse = Bf16WideRowsReuse::standard);
 
 // Grouped MMA3 row tiles (1..32, up to 64 for verify). Empty epilogue (0) stores FP32.
 // The residual chain adds aux[0] as FP32 [rows][out], and the round chain is

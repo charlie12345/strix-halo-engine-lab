@@ -46,6 +46,13 @@ __device__ __forceinline__ void cp_async16_streaming(std::uint32_t dst, const vo
                  :: "r"(dst), "l"(src), "l"(policy));
 }
 
+template <unsigned Bytes>
+__device__ __forceinline__ void cp_async_small_streaming(std::uint32_t dst, const void* src, std::uint64_t policy) {
+    static_assert(Bytes == 4U || Bytes == 8U);
+    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], %2, %2, %3;\n"
+                 :: "r"(dst), "l"(src), "n"(Bytes), "l"(policy));
+}
+
 __device__ __forceinline__ void cp_async4(std::uint32_t dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(src));
 }

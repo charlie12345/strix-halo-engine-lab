@@ -30,8 +30,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <type_traits>
 
@@ -803,17 +805,21 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         return;
     }
     if constexpr (SplitDecodeLanes) {
-        if (qrow0 >= rows || shard < first_shard || shard > lane_partials.plan.shard(qpos0)) return;
-        const auto record = std::size_t{shard - first_shard} * lane_partials.pitch_rows + lane_partials.tile_row + qrow0;
-        auto* part = lane_partials.records + (record * d.heads + h0) * (D + 2U);
-        if (q4 == 0) {
-            part[0] = m0;
-            part[1] = l0;
-        }
+        // A contiguous replay can bind a single shard without partials. The
+        // paged split always publishes a record using its existing policy.
+        if (!std::is_same_v<Keys, ContiguousFlashKeys> || lane_partials.records) {
+            if (qrow0 >= rows || shard < first_shard || shard > lane_partials.plan.shard(qpos0)) return;
+            const auto record = std::size_t{shard - first_shard} * lane_partials.pitch_rows + lane_partials.tile_row + qrow0;
+            auto* part = lane_partials.records + (record * d.heads + h0) * (D + 2U);
+            if (q4 == 0) {
+                part[0] = m0;
+                part[1] = l0;
+            }
 #pragma unroll
-        for (int nt = 0; nt < D / 8; ++nt)
-            *reinterpret_cast<float2*>(part + 2U + 8U * nt + 2U * q4) = make_float2(o[nt][0], o[nt][1]);
-        return;
+            for (int nt = 0; nt < D / 8; ++nt)
+                *reinterpret_cast<float2*>(part + 2U + 8U * nt + 2U * q4) = make_float2(o[nt][0], o[nt][1]);
+            return;
+        }
     }
     if constexpr (SplitKeys) {
         constexpr unsigned stride = D + 2U;
@@ -1853,14 +1859,16 @@ flash_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Flash shape, Prepare
     DecodeLanePartials partials{};
     if constexpr (Split) {
         using attn_core::mask::window_lo;
-        const auto plan = attn_core::DecodeStepKeySplit::plan(window_lo(b.pos0, shape.window), b.pos0 + rows - 1U,
-                                                             gridDim.z);
-        partials = {plan, workspace + 2U * step.lanes.lanes, step.lanes.lanes, first};
+        const auto begin = window_lo(b.pos0, shape.window), last = b.pos0 + rows - 1U;
+        const auto plan = attn_core::DecodeStepKeySplit::plan(begin, last, gridDim.z);
+        const bool merge = plan.shard(begin) != plan.shard(last);
+        if (!merge && blockIdx.z != 0U) return;
+        partials = {plan, merge ? workspace + 2U * step.lanes.lanes : nullptr, step.lanes.lanes, first};
         // The merge needs each row's own shard count, including differences
         // across a shard boundary inside the window. Write once per row.
         if (blockIdx.z == 0U && blockIdx.x == 0U && threadIdx.x < rows) {
             const auto position = b.pos0 + threadIdx.x;
-            const auto shards = plan.shard(position) - plan.shard(window_lo(position, shape.window)) + 1U;
+            const auto shards = merge ? plan.shard(position) - plan.shard(window_lo(position, shape.window)) + 1U : 0U;
             workspace[first + threadIdx.x] = static_cast<float>(shards);
         }
     }
@@ -1875,10 +1883,11 @@ __global__ void merge_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Lane
         clear_decode_lane(d, images.out, row, 1U);
         return;
     }
+    const auto shards = static_cast<unsigned>(workspace[row]);
+    if (shards == 0U) return;  // the single-shard tile already normalized and stored this row
     const unsigned stride = d.head_dim + 2U;
     const auto query = std::size_t{row} * d.heads + head;
     const auto* record = workspace + 2U * lanes.lanes + query * stride;
-    const auto shards = static_cast<unsigned>(workspace[row]);
     const attn_core::dense::BlockSplitRecords records{record, std::size_t{lanes.lanes} * d.heads * stride, shards};
     images.out[query * d.head_dim + component] = shards == 1U ? record[2U + component] * (1.0F / record[1]) :
         attn_core::dense::merge_block_split_component<BlockSplitMath>(records, component);
@@ -2007,7 +2016,18 @@ cudaError_t launch_packed_prepared_step_lanes(const AttentionDims& d, const Prep
         d, shape, images, lanes, workspace);
     if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
     merge_prepared_step_lane_tiles<<<dim3(d.heads, rows), d.head_dim, 0, stream>>>(d, images, lanes.lanes, workspace);
-    return cudaGetLastError();
+    const auto status = cudaGetLastError();
+    static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
+    if (trace && status == cudaSuccess) {
+        static thread_local std::bitset<DecodeLaneTile::rows> seen[2];
+        auto& widths = seen[shape.window != 0U];
+        if (!widths.test(rows - 1U)) {
+            widths.set(rows - 1U);
+            std::fprintf(stderr, "strix-cuda-step-attention/v1 path=split-capable rows=%u window=%u grid=%u\n",
+                         rows, shape.window, splits);
+        }
+    }
+    return status;
 }
 
 template <class LY>
@@ -2024,7 +2044,7 @@ cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const Prepa
             split.grid <= Split::max_splits && cap >= Split::crossover_keys &&
             split.workspace.size() >= Split::workspace_floats(rows, d.heads, d.head_dim, split.grid) &&
             reinterpret_cast<std::uintptr_t>(split.workspace.data()) % alignof(float2) == 0U;
-        const unsigned splits = can_split ? split.grid : 1U;
+        const unsigned splits = can_split ? Split::grid_for_keys(split.grid, cap, rows) : 1U;
         if (rows > 1U && packs_contiguous_queries(d, layout))
             return launch_packed_prepared_step_lanes<DecodeLaneTile::rows, true>(d, shape, images, lanes, splits, stream);
         if (layout == PreparedDecodeLanes::legacy && rows > DecodeLaneTile::legacy_rows && wide_decode_lane_tiles())

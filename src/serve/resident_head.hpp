@@ -107,7 +107,8 @@ inline cudaError_t enqueue_cuda_resident_bf16_head(const float* input, unsigned 
         [&](std::span<const core::Bf16RowProjection>) {
             float* output = logits.data();
             return rows > cuda_core::kMaxShortRows
-                ? cuda_core::dense_bf16_mma3_rows_wide(&weight, &output, 1, input, rows, false, stream)
+                ? cuda_core::dense_bf16_mma3_rows_wide(&weight, &output, 1, input, rows, false, stream,
+                    padded_mma ? cuda_core::Bf16WideRowsReuse::rows64 : cuda_core::Bf16WideRowsReuse::standard)
                 : cuda_core::dense_rows(weight, input, output, rows, nullptr, stream, cuda_core::DenseArith::mma3);
         });
 }

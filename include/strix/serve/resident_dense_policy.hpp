@@ -16,7 +16,7 @@ namespace strix::serve {
 
 enum class ResidentDenseRows { automatic, packed, tensor, packed_window };
 enum class ResidentCudaDenseBand { off, all, rows32, rows33_to64, wide, automatic };
-enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64 };
+enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64, rows32_to64 };
 enum class ResidentCompactWeights { incumbent, all, sp4_dense };
 
 // The singleton keeps its qualified attention and head arm. A cohort binds
@@ -69,7 +69,7 @@ struct ResidentDensePolicy {
     static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@2";
 
     static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
-    static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@1";
+    static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@2";
 
     bool candidate = false;
     ResidentCudaDenseBand cuda_band = ResidentCudaDenseBand::off;
@@ -100,7 +100,7 @@ struct ResidentDensePolicy {
         const bool lossy = tier == profile::all_on::Tier::fast || tier == profile::all_on::Tier::turbo;
         const bool cuda = lossy && !hip && cuda_requested && band != ResidentCudaDenseBand::off;
         if (router == ResidentCudaRouterBand::inherit)
-            router = candidate_requested ? ResidentCudaRouterBand::all : ResidentCudaRouterBand::off;
+            router = candidate_requested ? ResidentCudaRouterBand::rows32_to64 : ResidentCudaRouterBand::off;
         ResidentDensePolicy policy{lossy && candidate_requested, cuda ? band : ResidentCudaDenseBand::off, hip};
         if (policy.cuda_band == ResidentCudaDenseBand::automatic && !device.empty()) {
             for (const auto& receipt : receipts) {
@@ -145,8 +145,10 @@ struct ResidentDensePolicy {
     }
 
     [[nodiscard]] constexpr bool prefers_cuda_router(unsigned rows) const {
-        if (rows < short_rows || rows > 64U) return false;
-        return cuda_router == ResidentCudaRouterBand::all ||
+        if (rows < short_rows || rows > wide_rows) return false;
+        if (cuda_router == ResidentCudaRouterBand::all) return true;
+        if (rows > narrow_candidate_rows) return false;
+        return cuda_router == ResidentCudaRouterBand::rows32_to64 ||
             cuda_router == (rows == short_rows ? ResidentCudaRouterBand::rows32 : ResidentCudaRouterBand::rows33_to64);
     }
 

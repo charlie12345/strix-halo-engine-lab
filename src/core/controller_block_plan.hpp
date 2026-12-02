@@ -94,9 +94,9 @@ inline bool overlaps(const void* a, std::size_t a_bytes, const void* b, std::siz
 // blocks read, except that the raw rows may be the output rows (the final norm stores a row after every block of the row
 // has read it), and a 16-byte aligned scratch of scratch_elements_for apart from every row and weight.
 inline bool admits(const Args& a, unsigned row_limit = kMaxRows) noexcept {
-    const bool banks = a.bank0 != nullptr && a.bank1 != nullptr;
+    const bool banks = a.bank0 != nullptr && a.bank1 != nullptr && a.message == nullptr;
     const bool given = a.message != nullptr && a.bank0 == nullptr && a.bank1 == nullptr;
-    if (!(banks != given) || !a.raw || !a.down || !a.forget || !a.gain || !a.scale || !a.output || (banks && !a.query))
+    if ((!banks && !given) || !a.raw || !a.down || !a.forget || !a.gain || !a.scale || !a.output || (banks && !a.query))
         return false;
     if (a.rows == 0U || a.rows > row_limit || a.rows > kMaxGridRows || a.rank != kRank || row_regs(a.width) == 0U ||
         !a.round_operands || !a.round_latent || !(a.operand_epsilon > 0.0F) || !(a.norm_epsilon > 0.0F) ||

@@ -221,6 +221,9 @@ public:
     [[nodiscard]] bool failed() const noexcept { return failed_; }
     [[nodiscard]] std::span<const float> last_confidence() const noexcept { return controller_.last_confidence(); }
 
+    // Device view for parity checks after a completed single-sequence draft.
+    [[nodiscard]] std::span<const float> markov_feature_row() const { return {context_.markov(), kHiddenWidth}; }
+
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t count, std::vector<std::uint32_t>& out) override {
         if (failed_) throw std::logic_error("invalid resident DSpark session");
         if (controller_.anchor_pos() > kMaxContext - D::block) {

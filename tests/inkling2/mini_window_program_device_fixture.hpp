@@ -15,8 +15,8 @@
 // With a drafter (--dspark FILE, else the MTP block beside the checkpoint) each decoder also carries the command
 // line's resident DSpark drafter, run between windows as in a drafting decode: after every commit (and after the
 // prefill) both drafters start at the new anchor and propose one block, and the fixture compares what the drafter
-// reads and returns: every committed DSpark tap row [0, committed) (a row written at another position than the
-// window's shows here, not in the per-window rows above) and the proposals.
+// derives from the committed DSpark tap rows [0, committed): the Markov feature row and the proposals.
+// The fixture compares the committed taps as well, including positions outside the current window.
 
 #include "inkling2/inkling2_mini_resident_model.hpp"
 #include "inkling2/inkling2_mini_draft_model.hpp"
@@ -203,8 +203,7 @@ inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoin
 
 inline constexpr std::uint32_t kWindowDrafts = 7U;  // the command line's deepest model draft (8-row window)
 
-// What a drafting decode's drafter reads after a commit and what it proposes: every committed tap row, then the block
-// it drafts from `anchor` at the committed frontier (start + one draft, the command line's model pass).
+// A drafting decode's committed taps, Markov feature row and proposals for `anchor` at the committed frontier.
 inline std::vector<WindowItem> drafter_state(MiniResidentDecoder& decoder, MiniResidentDSpark& drafter,
                                              unsigned anchor, std::vector<std::uint32_t>& proposals) {
     std::vector<WindowItem> items;
@@ -220,6 +219,9 @@ inline std::vector<WindowItem> drafter_state(MiniResidentDecoder& decoder, MiniR
     const auto committed = static_cast<std::uint32_t>(taps.size() / tap_row);
     drafter.start(anchor, committed);
     drafter.draft({}, kWindowDrafts, proposals);
+    if (proposals.empty()) throw std::logic_error("DSpark fixture did not run a draft");
+    const auto markov = drafter.markov_feature_row();
+    items.push_back({"DSpark Markov feature row", window_device_bytes(markov.data(), markov.size())});
     // Fixed size (a shorter block pads with ~0) so the two sides always compare item by item.
     std::array<std::uint32_t, kWindowDrafts> padded{};
     padded.fill(~0U);

@@ -47,12 +47,13 @@ struct GroupAccumulator {
         sum = Mma{}(a, b, sum);
     }
 
-    template <class Scale>
+    template <unsigned Elements = 8U, class Scale>
     STRIX_LOWBIT_GROUP_INLINE void apply(Scale scale, Accumulator& acc) const {
+        static_assert(Elements >= 1U && Elements <= 8U);
 #if defined(__HIPCC__)
 #pragma unroll
 #endif
-        for (unsigned i = 0; i < 8U; ++i) {
+        for (unsigned i = 0; i < Elements; ++i) {
             float partial = sum[i];
             float multiplier;
             if constexpr (requires { scale.partial_multiplier; }) {

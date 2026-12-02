@@ -1,15 +1,41 @@
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deepseek41_cache_lease.hpp"
+#include "strix/serve/prefill_snapshot_policy.hpp"
 
 #include <cstdio>
 #include <initializer_list>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace ds = strix::deepseek41;
+using strix::serve::PrefillSnapshotPolicy;
 
 void expect(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void test_prefill_snapshot_admission() {
+    const std::vector<std::uint32_t> checkpoints{7680, 7936};
+    auto pending = checkpoints;
+    for (const auto snapshot_policy : {PrefillSnapshotPolicy{},
+                                       PrefillSnapshotPolicy::for_request(false, true, 0, 0, 256),
+                                       PrefillSnapshotPolicy::for_request(true, false, 0, 0, 256),
+                                       PrefillSnapshotPolicy::for_request(true, true, 256, 0, 256),
+                                       PrefillSnapshotPolicy::for_request(true, true, 0, 256, 256)}) {
+        expect(snapshot_policy.permits_prefill(0), "capture-free prefill still reaches admission");
+        expect(!snapshot_policy.permits_prefill(pending.size()), "required capture blocks the alternative prefill");
+        expect(snapshot_policy.release_if_admitted(true, pending) == 0 && pending == checkpoints,
+               "required checkpoints survive admission");
+    }
+
+    const auto optional = PrefillSnapshotPolicy::for_request(true, true, 0, 255, 256);
+    expect(optional.permits_prefill(pending.size()), "capture for an unshared prompt allows the prefill vote");
+    expect(optional.release_if_admitted(false, pending) == 0 && pending == checkpoints,
+           "paired decline preserves all fallback checkpoints in order");
+    expect(optional.release_if_admitted(true, pending) == checkpoints.size() && pending.empty(),
+           "paired admission consumes checkpoints once and tells the caller to skip exports");
+    expect(optional.release_if_admitted(true, pending) == 0, "capture-free forward needs no export suppression");
 }
 
 ds::ServeCachePolicy policy(std::initializer_list<std::string_view> args = {}, bool device = true, bool hetero = false, bool dspark = false) {
@@ -28,6 +54,7 @@ ds::ServeCachePolicy policy(std::initializer_list<std::string_view> args = {}, b
 }
 
 int main() try {
+    test_prefill_snapshot_admission();
     const auto a = policy(), b = policy({"--cache-profile", "agent"});
     expect(a.prefix_cache_mb == 512 && b.prefix_cache_mb == 512 && a.prefix_reserve_mb == 8192, "bounded default");
     expect(a.prefix_inrun && a.prefix_inrun_reach == 0 && a.prefix_session && !a.prefix_before_tail, "default snapshots");

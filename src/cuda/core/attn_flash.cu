@@ -12,6 +12,7 @@
 #include "attn_decode.cuh"
 #include <cuda_fp16.h>
 #include "attn_lanes.cuh"
+#include "attn_flash_smem.hpp"
 
 #include "common.cuh"
 #include "resident_tail.cuh"
@@ -31,8 +32,6 @@
 #include <climits>
 #include <cmath>
 #include <limits>
-#include <map>
-#include <mutex>
 #include <type_traits>
 
 namespace strix::cuda_core {
@@ -1060,7 +1059,7 @@ cudaError_t launch_flash_prepared_f16x2_step(const AttentionDims& d, const Prepa
     constexpr int shared = Storage::shared_bytes;
     static_assert(shared <= 99 * 1024);
     const auto kernel = flash_prepared_f16x2_step_kernel<Layout, SplitKeys>;
-    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+    if (auto e = flash_smem::reserve<shared>(kernel);
         e != cudaSuccess) return e;
     kernel<<<dim3(d.kv_heads, splits), 256, shared, stream>>>(d, prepared, q, k, v, pos, device_position, out);
     return cudaGetLastError();
@@ -1138,7 +1137,7 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
             const auto tiles = (rows + QB - 1U) / QB;
             const auto kernel = prepared.row_window ? flash_prepared_block_at_position_kernel<LY, true>
                                                     : flash_prepared_block_at_position_kernel<LY, false>;
-            if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
+            if (auto e = flash_smem::reserve<smem_bytes<LY>()>(kernel);
                 e != cudaSuccess) return e;
             const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
             return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
@@ -1146,7 +1145,7 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
         }
         const auto kernel = !Bidirectional && use_prepared_flash_bias_ahead(prepared) ? flash_prepared_step_bias_ahead_kernel<LY>
                                                                                    : flash_prepared_step_kernel<LY>;
-        if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>()); e != cudaSuccess)
+        if (auto e = flash_smem::reserve<smem_bytes<LY>()>(kernel); e != cudaSuccess)
             return e;
         const device::LaunchGeometry geometry = device::decode_geometry::prepared_flash(d.heads, 1, smem_bytes<LY>());
         return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
@@ -1160,7 +1159,7 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
         if (tiles > 1 && d.heads > 1 && prepared.window == 0 && attn_core::longest_first_prefill())
             kernel = flash_prepared_kernel<LY, false, true>;
     }
-    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
+    if (auto e = flash_smem::reserve<smem_bytes<LY>()>(kernel);
         e != cudaSuccess) return e;
     const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
     return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
@@ -1187,8 +1186,7 @@ cudaError_t launch_flash_planned(const AttentionDims& dims, const PreparedBf16Fl
                                  cuda::core::attn::detail::PlanPosition position, std::uint32_t rows,
                                  const float* gate, float* out, cudaStream_t stream) {
     constexpr auto smem = smem_bytes<PadLayoutShape<128>>();
-    if (auto status = cudaFuncSetAttribute(flash_planned_kernel<Bf16Gate>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, smem); status != cudaSuccess) return status;
+    if (auto status = flash_smem::reserve<smem>(flash_planned_kernel<Bf16Gate>); status != cudaSuccess) return status;
     return resident_tail::launch_step(flash_planned_kernel<Bf16Gate>, dims.heads, 256, smem, stream,
         dims, prepared, q, k, v,
                                                                      position, rows, gate, out);
@@ -1207,7 +1205,7 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Fla
                                   bool fp8) {
     constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
     const auto kernel = fp8 ? flash_kv_view_kernel<true> : flash_kv_view_kernel<false>;
-    if (const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (const auto status = flash_smem::reserve<bytes>(kernel);
         status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
     return resident_tail::launch_step(kernel, tiles * d.heads, 256U, bytes, stream,
@@ -1222,7 +1220,7 @@ cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16
     const auto tiles = (rows + QB - 1U) / QB;
     return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
         const auto kernel = flash_paged_rows_kernel<F>;
-        const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        const auto status = flash_smem::reserve<bytes>(kernel);
         if (status != cudaSuccess) return status;
         return resident_tail::launch_step(kernel, tiles * d.heads, 256U, bytes, stream,
             d, prepared, q, pages, first, rows, out, tiles, failure, device_position);
@@ -1273,7 +1271,7 @@ static cudaError_t launch_paged_lanes(const AttentionDims& d, const PreparedBf16
             return cudaGetLastError();
         }
         const auto kernel = flash_paged_lanes_kernel<F, Lanes>;
-        const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        const auto status = flash_smem::reserve<bytes>(kernel);
         if (status != cudaSuccess) return status;
         return resident_tail::launch_step(kernel, dim3(d.heads, block.count), 256U, bytes, stream,
             d, shape, images, block, failure);
@@ -1316,15 +1314,14 @@ cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, cons
     const FlashPlan pl = flash_plan(rows, d.heads, static_cast<std::uint32_t>(sms), tail, tail_warps);
     const std::uint32_t nqb = (rows + QB - 1) / QB;
     const dim3 grid(pl.jobs);
-    // Attributes belong to the current device; CUDA serializes the update.
     if (pipe == FlashPipe::swz3) {
-        if (auto e = cudaFuncSetAttribute(flash_kernel<SwzLayout>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<SwzLayout>());
+        if (auto e = flash_smem::reserve<smem_bytes<SwzLayout>()>(flash_kernel<SwzLayout>);
             e != cudaSuccess)
             return e;
         flash_kernel<SwzLayout><<<grid, 256, smem_bytes<SwzLayout>(), stream>>>(d, q, qv, gate, gv, k_cache, v_cache, pos0, rows, out, nqb,
                                                                                  pl.full, pl.tail_warps);
     } else {
-        if (auto e = cudaFuncSetAttribute(flash_kernel<PadLayout>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<PadLayout>());
+        if (auto e = flash_smem::reserve<smem_bytes<PadLayout>()>(flash_kernel<PadLayout>);
             e != cudaSuccess)
             return e;
         flash_kernel<PadLayout><<<grid, 256, smem_bytes<PadLayout>(), stream>>>(d, q, qv, gate, gv, k_cache, v_cache, pos0, rows, out, nqb,
@@ -1504,10 +1501,8 @@ cudaError_t PreparedPagedBf16Prefill::prepare(const AttentionDims& dims, unsigne
     const bool longest_first = max_chunk > QB && dims.heads > 1U && attn_core::longest_first_prefill();
     const auto reserve = [longest_first]<class Layout> {
         if (longest_first)
-            return cudaFuncSetAttribute(flash_prepared_paged_kernel<Layout, true>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<Layout>());
-        return cudaFuncSetAttribute(flash_prepared_paged_kernel<Layout, false>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<Layout>());
+            return flash_smem::reserve<smem_bytes<Layout>()>(flash_prepared_paged_kernel<Layout, true>, /*validate=*/true);
+        return flash_smem::reserve<smem_bytes<Layout>()>(flash_prepared_paged_kernel<Layout, false>, /*validate=*/true);
     };
     const auto err = four_stage ? reserve.template operator()<SwzLayoutShape<128, 4>>()
                      : pipe == FlashPipe::swz3 ? reserve.template operator()<SwzLayoutShape<128>>()
@@ -1566,27 +1561,20 @@ bool can_launch_prepared_bf16_projected(const AttentionDims& d, const PreparedBf
 namespace {
 std::atomic<int> projected_optin_override{0};  // test seam: a smaller opt-in limit than the device's (0 = none)
 
-// The dynamic shared-memory ceiling of one projected specialization on one device: set once, at the largest extent the
-// device's opt-in limit admits, and never changed again, so launches of different extents (other threads, other
-// streams) only ever read it. A refused setup is not remembered.
+// Reserve the widest supported extent once per context so concurrent streams
+// can launch this specialization with different extents.
 template <class LY, bool LongestFirst>
 cudaError_t projected_ceiling(int& ceiling) {
-    static std::mutex guard;
-    static std::map<int, int> per_device;
-    int device = 0;
-    if (auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
-    const std::lock_guard lock(guard);
-    auto found = per_device.find(device);
-    if (found == per_device.end()) {
-        int optin = 0;
+    const auto kernel = flash_prepared_projected_kernel<LY, LongestFirst>;
+    const auto setup = [kernel](int& size) {
+        int device = 0, optin = 0;
+        if (auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
         if (auto e = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device); e != cudaSuccess) return e;
-        const int widest = smem_bytes<LY>() + static_cast<int>(projected_smem_bytes(kPreparedProjectedBiasMaxExtent));
-        const int set = widest < optin ? widest : optin;
-        if (auto e = cudaFuncSetAttribute(flash_prepared_projected_kernel<LY, LongestFirst>, cudaFuncAttributeMaxDynamicSharedMemorySize, set);
-            e != cudaSuccess) return e;
-        found = per_device.emplace(device, set).first;
-    }
-    ceiling = found->second;
+        constexpr int widest = smem_bytes<LY>() + static_cast<int>(projected_smem_bytes(kPreparedProjectedBiasMaxExtent));
+        size = widest < optin ? widest : optin;
+        return flash_smem::set_ceiling(reinterpret_cast<const void*>(kernel), size);
+    };
+    if (const auto status = flash_smem::context_ceiling(kernel, setup, ceiling); status != cudaSuccess) return status;
     if (const int cap = projected_optin_override.load(); cap != 0 && cap < ceiling) ceiling = cap;
     return cudaSuccess;
 }
@@ -1744,8 +1732,7 @@ cudaError_t prepared_step_flash(const attn_core::PreparedStepFlash& a, cudaStrea
     case Operands::fp16: kernel = flash_prepared_step_rows<Rows, Layout, true, false>; break;
     case Operands::fp16_query_two: kernel = flash_prepared_step_rows<Rows, Layout, true, true>; break;
     }
-    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     smem_bytes<Layout>()); e != cudaSuccess) return e;
+    if (auto e = flash_smem::reserve<smem_bytes<Layout>()>(kernel); e != cudaSuccess) return e;
     const auto geometry = device::decode_geometry::prepared_flash128(a.heads, Rows);
     static_assert(smem_bytes<Layout>() == device::decode_geometry::prepared_flash128(1, 1).shared_bytes);
     return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
@@ -1853,7 +1840,7 @@ cudaError_t launch_flash_prepared_lanes(const AttentionDims& d, const PreparedBf
     }
     const auto kernel = lanes_bias_ahead(shape, images) ? flash_prepared_lanes_bias_ahead_kernel<LY>
                                                         : flash_prepared_lanes_kernel<LY>;
-    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
+    if (auto e = flash_smem::reserve<smem_bytes<LY>()>(kernel);
         e != cudaSuccess) return e;
     return resident_tail::launch_step(kernel, dim3(d.heads, block.count), 256, smem_bytes<LY>(), stream,
         d, shape, images, block);
@@ -1896,7 +1883,7 @@ cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const Prepa
     }
     const auto kernel = lanes_bias_ahead(shape, images) ? flash_prepared_step_lanes_bias_ahead_kernel<LY>
                                                         : flash_prepared_step_lanes_kernel<LY>;
-    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
+    if (auto e = flash_smem::reserve<smem_bytes<LY>()>(kernel);
         e != cudaSuccess) return e;
     return resident_tail::launch_step(kernel, dim3(d.heads, lanes.lanes.lanes), 256, smem_bytes<LY>(), stream,
         d, shape, images, lanes);
@@ -1932,8 +1919,7 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
     }
     using Layout = PadLayoutShape<128>;
     const auto kernel = shape.row_window ? flash_prepared_blocks_kernel<true> : flash_prepared_blocks_kernel<false>;
-    if (const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            smem_bytes<Layout>()); status != cudaSuccess) return status;
+    if (const auto status = flash_smem::reserve<smem_bytes<Layout>()>(kernel); status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
     const auto launches = attn::lanes::launch_count(lanes.size());
     for (unsigned i = 0; i < launches; ++i) {
@@ -1989,10 +1975,10 @@ cudaError_t attention_prefill_flash_grid(const AttentionDims& d, FlashPipe pipe,
     if (auto e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device); e != cudaSuccess) return e;
     cudaError_t e = cudaSuccess;
     if (pipe == FlashPipe::swz3) {
-        e = cudaFuncSetAttribute(flash_kernel<SwzLayout>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<SwzLayout>());
+        e = flash_smem::reserve<smem_bytes<SwzLayout>()>(flash_kernel<SwzLayout>);
         if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, flash_kernel<SwzLayout>, 256, smem_bytes<SwzLayout>());
     } else {
-        e = cudaFuncSetAttribute(flash_kernel<PadLayout>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<PadLayout>());
+        e = flash_smem::reserve<smem_bytes<PadLayout>()>(flash_kernel<PadLayout>);
         if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, flash_kernel<PadLayout>, 256, smem_bytes<PadLayout>());
     }
     if (e != cudaSuccess) return e;

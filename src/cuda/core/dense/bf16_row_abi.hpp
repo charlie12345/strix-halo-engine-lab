@@ -23,6 +23,14 @@ inline bool valid_bf16_dense_row_group(const Bf16DenseRowGroup& group, unsigned 
     return core::valid_bf16_row_group(group, rows, allow_round_bf16, kBf16GroupLimits);
 }
 
+inline bool fused_bf16_rows_admitted(const Bf16DenseRowGroup& group, unsigned rows) {
+    return rows >= core::rows::kMaxRows && rows <= core::rows::kWideVerifyRows &&
+        valid_bf16_dense_row_group(group, rows, true) &&
+        std::ranges::all_of(group.projections, [&](const auto& p) {
+            return !p.round_separate && bf16_mma3_tile(group.input_width, p.outputs);
+        }) && core::image_routes_order_free(group.input, group.input_width, rows, group.projections, true);
+}
+
 }  // namespace detail
 
 }  // namespace strix::cuda_core

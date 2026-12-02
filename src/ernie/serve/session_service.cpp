@@ -3,6 +3,7 @@
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/ernie/inventory.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -122,6 +123,7 @@ CohortOwner::CohortOwner(LeaderAssets& assets)
 
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
+    session::kv_precision::Request kv_request;
     o.lane_speculation = envcfg::flag("STRIX_ERNIE_LANE_SPEC", false);
     std::vector<std::string> args(arguments.begin(), arguments.end());
     pair::resolve_profile(args, o.pair);
@@ -132,6 +134,7 @@ Options parse_options(std::span<const std::string> arguments) {
             if (i + 1 >= args.size()) throw std::invalid_argument(a + " needs a value");
             return args[++i];
         };
+        if (session::kv_precision::take(a, value, kv_request)) continue;
         if (a == "--world" || a == "--session-cache-mb") {
             const auto& text = value();
             std::uint32_t n = 0;
@@ -211,6 +214,8 @@ Options parse_options(std::span<const std::string> arguments) {
         o.session_cli->generate = o.max_tokens;
         o.session_cli->suffix_generate = o.max_tokens;
     }
+    namespace kvf = session::kv_forms;
+    o.kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, o.pair.product.profile, kv_request);
     const char* iu4 = envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
     o.pair.prefill_iu4 = prefill_iu4_layer(o.pair.product.profile, iu4 != nullptr ? iu4 : "");
     if (o.pair.prefill_iu4 && (!layer_has_moe(*o.pair.prefill_iu4) || !o.pair.expert_pack.empty()))
@@ -293,6 +298,7 @@ sv::Json effective_config(const Options& options) {
     out.set("family", sv::Json(kFamily));
     out.set("lane_speculation", sv::Json(options.lane_speculation));
     out.set("product_profile", sv::parse_json(pair::profile_json(options.pair)));
+    out.set("kv", sv::parse_json(options.kv.json()));
     out.set("values", std::move(values));
     out.set("limits", std::move(limits));
     out.set("request", std::move(request));
@@ -312,8 +318,9 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     config.default_max_tokens = options.max_tokens;
     config.strict_context_limit = true;
     config.capabilities_extra = [batch = options.pair_decode_batch, slots = options.slots, world = options.world,
-                                 lane_spec = options.lane_speculation](sv::Json& out) {
+                                 lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json())](sv::Json& out) {
         out.set("pair_decode_batch", sv::Json(batch));
+        out.set("kv", kv);
         if (lane_spec)
             out.set("verify_round_rows", sv::Json(std::uint64_t{pair::serve_verify_rows(slots)}));
         out.set("decode_batch_max_lanes", sv::Json(std::uint64_t{world == 1U || batch ? slots : 1U}));
@@ -341,6 +348,7 @@ const char* usage() {
            "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
            "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)\n"
            "  --profile exact|fast|turbo fast is the default\n"
+           "  --kv native|bf16         use the native BF16 KV cache\n"
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"
@@ -383,6 +391,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         const auto& p = prepared(s);
         pair::resolve_settings(p.options.pair);
         if (!loader) throw std::runtime_error("ernie device binding requires a build with the ERNIE HIP rank");
+        session::kv_precision::emit_receipt(p.options.kv);
         auto assets = loader(p.options, s.sampler_options);
         if (p.options.pair.rank == 1U) {
             if (!assets.follow) throw std::logic_error("incomplete ERNIE follower assets");

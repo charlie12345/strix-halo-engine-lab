@@ -355,8 +355,10 @@ public:
     // calls sample_final per entry in order.
     [[nodiscard]] virtual bool samples_in_round() const { return false; }
     virtual void sample_round(std::span<CohortSample> lanes);
-    // One submission after verify. Only windows with a complete result are
-    // consumed. The caller owns sampler counters and the verify transaction.
+    // Sample one or more complete windows from the current verify's scores.
+    // Multiple submissions may share the same score image. A zero keep leaves
+    // that window to the reference decision path. The caller owns sampler
+    // counters and the verify transaction.
     [[nodiscard]] virtual bool samples_windows_in_round() const { return false; }
     [[nodiscard]] virtual bool samples_rejection_windows() const { return false; }
     virtual void sample_windows(std::span<CohortSampleWindow>) {}

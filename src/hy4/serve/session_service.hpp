@@ -48,6 +48,7 @@ struct Options {
     std::uint16_t pair_port = 29651;
     std::string peer, transport;
     bool sessions = false;
+    bool tensor_pair = false;               // --tp2: one whole-model lane, collectively decoded
 };
 
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,

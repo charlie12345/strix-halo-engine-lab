@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -175,6 +176,7 @@ struct WindowFixtureOptions {
     bool screened = true;
     bool hybrid = false;
     bool paged = false;
+    bool switch_expert_banks = false;
     std::string_view dspark;
     kv::Form kv_form = kv::Form::bf16;
     profile::Name tier = profile::Name::standard;
@@ -188,12 +190,17 @@ inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoin
     weight_options.tier.backend = hip ? "hip" : "cuda";
     const auto tier = resolve_mini_profile(weight_options, true);
     const auto experts = mini_expert_nvfp4_policy(tier);
+    require_mini_expert_consumer(tier, true, hip);
+    const bool alternate = mini_expert_width_trial(tier);
+    if (alternate != options.switch_expert_banks)
+        throw std::invalid_argument("--switch-expert-banks requires STRIX_MOE_EXPERTS_NVFP4=optimal21-width");
+
     const auto tensor = mini_tensor_weights(tier, hip);
     const unsigned max_rows = mini_verify_limit(wide, true);
     auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, kWindowContext, kWindowChunk, true,
         true, weight::RoleStorage{}, max_rows, true, 1U, 0U, experts.has_value(), false,
         false, MiniLowBitRows{}, 0U, wide, false, options.kv_form, 0U, false, 0U, 0U, options.paged,
-        tensor, experts.value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2));
+        tensor, experts.value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2), std::filesystem::path{}, false, false, alternate);
     decoder->set_attention_projected_bias(true);
     (void)decoder->set_screened_head(options.screened);
     if constexpr (hip) (void)decoder->set_verify_rows(options.screened ? 2U : 1U);
@@ -315,12 +322,15 @@ inline int window_program_identity(const char* checkpoint, const WindowFixtureOp
     unsigned position = prompt_rows + 1U;
     std::vector<unsigned> ids;
     for (std::size_t trial = 0; trial < trials.size(); ++trial) {
+        const bool alternate = options.switch_expert_banks && (trial / 4U) % 2U != 0U;
+        eager.set_request_expert_weights(alternate);
+        program.set_request_expert_weights(alternate);
         const auto [width, keep] = trials[trial];
         ids.assign(width, 0U);
         ids[0] = token;
         for (unsigned row = 1; row < width; ++row) ids[row] = window_token(static_cast<unsigned>(trial) + 1U, row);
         const auto tag = "trial " + std::to_string(trial) + " K=" + std::to_string(width) + " pos=" +
-                         std::to_string(position);
+                         std::to_string(position) + (alternate ? " coda" : "");
         std::array<unsigned, kMiniWideVerifyRows> top_eager{}, top_program{};
         const auto run = [&](MiniResidentDecoder& decoder, std::span<unsigned> top) {
             const auto rows = decoder.forward_rows(ids.data(), width, MiniResidentDecoder::LogitRows::all);
@@ -333,16 +343,17 @@ inline int window_program_identity(const char* checkpoint, const WindowFixtureOp
         const auto runs_before = program.step_program_backend().programs().window_runs();
         const auto first_run = run(program, top_program);
         const bool replayed = program.step_program_backend().programs().window_runs() != runs_before;
-        if (width > 1U && (!replayed || graphs.instantiations() != before))
-            throw std::runtime_error("width " + std::to_string(width) + " did not replay its prewarmed graph");
+        if (width > 1U && (!replayed || (!options.switch_expert_banks && graphs.instantiations() != before)))
+            throw std::runtime_error("width " + std::to_string(width) + " did not run its graph");
         compare_window(staged, first_run, tag + (graphs.instantiations() != before ? " captured" : " staged"), result);
         // The same window again at the same position after a discard: the second replay of this width's program.
         program.commit(0U);
+        const auto captures_after_first = graphs.instantiations();
         const auto runs_second = program.step_program_backend().programs().window_runs();
         const auto second_run = run(program, top_program);
         compare_window(staged, second_run, tag + " replay at the same position", result);
         const bool replayed_again = program.step_program_backend().programs().window_runs() != runs_second;
-        if (width > 1U && (!replayed_again || graphs.instantiations() != before))
+        if (width > 1U && (!replayed_again || graphs.instantiations() != captures_after_first))
             throw std::runtime_error("width " + std::to_string(width) + " lost its graph after discard");
         replays[width] += (replayed ? 1U : 0U) + (replayed_again ? 1U : 0U);
         eager.commit(keep);
@@ -411,6 +422,7 @@ inline int window_program_command(const char* checkpoint, std::span<char*> args)
         const std::string_view option{args[i]};
         if (option == "--full-head") options.screened = false;
         else if (option == "--hybrid") options.hybrid = true;
+        else if (option == "--switch-expert-banks") options.switch_expert_banks = true;
         else if (option == "--dspark" && i + 1U < args.size()) options.dspark = args[++i];
         else if (option == "--profile" && i + 1U < args.size()) options.tier = profile::parse(args[++i]);
         else if (option == "--paged-kv" && i + 1U < args.size()) {

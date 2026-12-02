@@ -5,6 +5,7 @@
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/host_copy.hpp"
 #include "strix/dist/transport.hpp"
+#include "strix/pair/replicated_state.hpp"
 
 #include "dist_stream_link.hpp"
 
@@ -333,6 +334,70 @@ void test_exchange_callback_failure() {
     }
 }
 
+void test_threaded_worker_deadline() {
+    // Keep a raw reader making progress without completing its borrowed span.
+    // Its per-I/O clock keeps resetting, so only the outer worker deadline can
+    // cancel the transaction and retire the reader.
+    int sockets[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) throw std::runtime_error("socketpair");
+    ::setenv("STRIX_DIST_USB4_INTEGRITY", "0", 1);
+    auto local = dist::usb4_host_descriptors({sockets[0]}, {"local"}, {1U}, 0, std::chrono::milliseconds(200));
+    ::unsetenv("STRIX_DIST_USB4_INTEGRITY");
+    const int flags = ::fcntl(sockets[1], F_GETFL);
+    if (flags < 0 || ::fcntl(sockets[1], F_SETFL, flags | O_NONBLOCK) < 0)
+        throw std::runtime_error("non-blocking socketpair");
+    auto receive = pattern(8U << 20U, 1);
+    std::jthread peer([fd = sockets[1]](std::stop_token stop) {
+        std::array<std::byte, 1024> piece{};
+        while (!stop.stop_requested()) {
+            if (::write(fd, piece.data(), piece.size()) < 0 && errno != EAGAIN && errno != EINTR) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ::close(fd);
+    });
+    const auto start = std::chrono::steady_clock::now();
+    std::string error;
+    try {
+        local->receive(receive);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    peer.request_stop();
+    require(error.find("USB4 stream worker timed out") != std::string::npos &&
+            std::chrono::steady_clock::now() - start < std::chrono::seconds(5),
+            "threaded receive aborts at the worker deadline: " + error);
+    try {
+        std::array<std::byte, 1> next{};
+        local->receive(next);
+        require(false, "threaded receive must poison the transport");
+    } catch (const std::exception& e) {
+        require(std::string_view(e.what()).find("unusable after an earlier stream failure") != std::string_view::npos,
+                "threaded receive preserves the abort");
+    }
+}
+
+void test_replicated_state_digest() {
+    constexpr auto plan = 0x584d4c47ULL;
+    static_assert(pair::replicated_state_plan(plan, false) == plan);
+    static_assert(pair::replicated_state_plan(plan, true) != plan);
+    for (const bool diverged : {false, true}) {
+        std::array<bool, 2> equal{};
+        std::string link_state;
+        const auto errors = run_pair(1, {}, [&](dist::Transport& transport, int rank) {
+            auto state = pattern(16U << 10U, 5);
+            if (diverged && rank == 1) state[1024] ^= std::byte{1};
+            const auto digest = pair::replicated_state_digest(state);
+            equal[static_cast<std::size_t>(rank)] = pair::exchange_matching_state_digest(
+                digest, [&](auto out, auto in) { transport.exchange(out, in); });
+        }, &link_state);
+        require(errors[0].empty() && errors[1].empty() &&
+                link_state.find("usb4 integrity: clean") != std::string::npos,
+                "replicated-state witness has valid wire CRCs");
+        require(equal[0] == !diverged && equal[1] == !diverged,
+                "both ranks agree on the replicated-state comparison");
+    }
+}
+
 void test_clean() {
     std::array<bool, 2> bad{};
     std::string state;
@@ -504,6 +569,8 @@ int main() {
     test_unit_format();
     test_pair_abort();
     test_exchange_callback_failure();
+    test_threaded_worker_deadline();
+    test_replicated_state_digest();
     test_clean();
     std::printf("repairs:\n");
     test_repaired("drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});

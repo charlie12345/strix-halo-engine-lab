@@ -5,6 +5,7 @@
 #include "../../attn_core/split_decode.hpp"
 #include "../../core/dense_linear.hpp"
 #include "../../core/hip_range_weight_loader.hpp"
+#include "../../core/hip_row_compaction.hpp"
 #include "../../core/dense_linear_iu4.hpp"
 #include "../../core/a4_tiles.hpp"
 #include "../../core/iu4a4_dense.hpp"
@@ -703,7 +704,7 @@ void HipEngine::Impl::load(const std::string& path) {
 
 std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack, const core::ThinkingRows& think) {
     if (lp.on) throw std::logic_error("load_loop_adapter: already loaded");
-    if (tp.on || mtp.ok) throw std::logic_error("load_loop_adapter: before load_mtp / enable_tp (the looped depth runs one rank, no MTP)");
+    if (tp.slots || mtp.ok) throw std::logic_error("load_loop_adapter: before load_mtp / enable_tp (the looped depth runs one rank, no MTP)");
     if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_loop_adapter: needs the whole model on this rank");
     if (opt.decode_kv != DecodeKv::exact)
         throw std::invalid_argument("looped depth: decode KV must be exact (the split / kv8 shadows are per physical layer)");
@@ -827,7 +828,7 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
 void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates, HipEngine::TpGather gather, bool full_logits) {
     namespace ptp = strix::pair::tp;
     const unsigned R = unsigned(rates.size());
-    if (tp.on) throw std::logic_error("enable_tp: already on");
+    if (tp.slots) throw std::logic_error("enable_tp: already configured");
     if (lp.on) throw std::logic_error("enable_tp: the looped depth runs one rank");
     if (R < 1U || rank >= R || !gather.fn) throw std::invalid_argument("enable_tp: rank must be < ranks and the gather set");
     if (pending || own_begin != 0U || own_end != cfg.layers) throw std::invalid_argument("enable_tp: whole model on this rank, no pending window");
@@ -895,19 +896,10 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     tp_upload(&tp.sel_vh, ptp::select_map(vh));
     alloc0(&tp.bfull, std::size_t(kMaxRows) * GH * 4U);
     alloc0(&tp.afull, std::size_t(kMaxRows) * GH * 4U);
-    const std::size_t ck = cfg.gdn_conv_kernel, kvb = std::size_t(committed) * KW * 2U;
-    const std::size_t kvm = tp.split_draft ? std::size_t(opt.max_positions) * KW * 2U : 0U;  // whole MTP cache (its rows)
-    std::uint8_t* tmp = nullptr;
-    alloc0(&tmp, std::max({sb, cb, kvb, kvm, std::size_t(4)}));
-    if (tp.split_draft)  // MTP K / V rows of this rank's kv heads (the split drafter's attention reads only its heads)
-        for (std::uint16_t* c : {mtp.blk.k_cache, mtp.blk.v_cache}) {
-            HK(hipMemcpyAsync(tmp, c, kvm, hipMemcpyDeviceToDevice, stream));
-            HK(hipMemcpy2DAsync(c, std::size_t(tp.nkv) * D * 2U, tmp + std::size_t(tp.kv0) * D * 2U, std::size_t(KW) * 2U,
-                                std::size_t(tp.nkv) * D * 2U, opt.max_positions, hipMemcpyDeviceToDevice, stream));
-        }
+    const std::size_t ck = cfg.gdn_conv_kernel;
     for (unsigned l = 0; l < cfg.layers; ++l) {
         auto& y = L[l];
-        if (gdn_index[l] != ~0U) {  // weights, then the committed matrix / conv history of this rank's heads and channels
+        if (gdn_index[l] != ~0U) {
             y.tqkv = tp_repack(y.qkv, qkv_s);
             y.tz = tp_repack(y.z, z_s);
             alloc0(&y.tconv, std::size_t(tp.gc) * ck * 4U);
@@ -916,22 +908,11 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
             tp_rows(y.tdt, y.dt.data, vh, 4U);
             alloc0(&y.ta, std::size_t(tp.gh) * 4U);
             tp_rows(y.ta, y.a.data, vh, 4U);
-            HK(hipMemcpyAsync(tmp, y.gdn_state, sb, hipMemcpyDeviceToDevice, stream));
-            tp_rows(y.gdn_state, tmp, vh, sb / GH);
-            HK(hipMemcpyAsync(tmp, y.conv_state, cb, hipMemcpyDeviceToDevice, stream));
-            tp_rows(y.conv_state, tmp, qkv_s, ck * 2U);
-        } else if (committed) {  // K / V rows of this rank's kv heads, positions < committed
-            for (std::uint16_t* c : {y.k_cache, y.v_cache}) {
-                HK(hipMemcpyAsync(tmp, c, kvb, hipMemcpyDeviceToDevice, stream));
-                HK(hipMemcpy2DAsync(c, std::size_t(tp.nkv) * D * 2U, tmp + std::size_t(tp.kv0) * D * 2U, std::size_t(KW) * 2U,
-                                    std::size_t(tp.nkv) * D * 2U, committed, hipMemcpyDeviceToDevice, stream));
-            }
         }
     }
-    HK(hipStreamSynchronize(stream));
-    HK(hipFree(tmp));
-    vt_valid = 0;  // the V^T copy (wide windows) no longer matches the local caches
-    kv8_valid = 0;  // nor the Int8G16 shadow
+    tp.qkv_channels = std::move(qkv_s);
+    tp.value_heads = vh;
+    slice_tp_state();
     tp.on = true;
     char buf[768];
     std::snprintf(buf, sizeof buf,
@@ -945,11 +926,36 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     tp.receipt = buf;
 }
 
+void HipEngine::Impl::slice_tp_state() {
+    const std::size_t pitch = std::size_t{KW} * sizeof(std::uint16_t);
+    const std::size_t column = std::size_t{tp.kv0} * D * sizeof(std::uint16_t);
+    const std::size_t width = std::size_t{tp.nkv} * D * sizeof(std::uint16_t);
+    const auto cache_rows = tp.split_draft ? opt.max_positions : committed;
+    core::HipRowCompaction compact(std::max({sb, cb, cache_rows * pitch, std::size_t{4}}), stream);
+    if (tp.split_draft)
+        for (auto* cache : {mtp.blk.k_cache, mtp.blk.v_cache})
+            compact.columns(cache, opt.max_positions, pitch, column, width);
+
+    for (unsigned l = 0; l < cfg.layers; ++l) {
+        auto& y = L[l];
+        if (gdn_index[l] != ~0U) {
+            tp_rows(y.gdn_state, compact.stage(y.gdn_state, sb), tp.value_heads, sb / GH);
+            tp_rows(y.conv_state, compact.stage(y.conv_state, cb), tp.qkv_channels,
+                    std::size_t{cfg.gdn_conv_kernel} * sizeof(std::uint16_t));
+        } else if (committed) {
+            for (auto* cache : {y.k_cache, y.v_cache})
+                compact.columns(cache, committed, pitch, column, width);
+        }
+    }
+    compact.finish();
+    vt_valid = kv8_valid = 0;
+}
+
 void HipEngine::Impl::load_mtp(const std::string& path) {
     if (mtp.ok) throw std::logic_error("load_mtp: already loaded");
     if (!slots.empty()) throw std::logic_error("load_mtp: load the MTP layer before configure_slots (slot caches)");
     if (lp.on) throw std::logic_error("load_mtp: the looped depth has no MTP chain (its drafter is calibrated per depth)");
-    if (tp.on) throw std::logic_error("load_mtp: load the MTP layer before enable_tp (its cache is sliced there)");
+    if (tp.slots) throw std::logic_error("load_mtp: load the MTP layer before enable_tp (its cache is sliced there)");
     if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_mtp: needs the whole model on this rank");
     Loader loader(path);
     const std::string b = "blk." + std::to_string(cfg.layers) + ".";
@@ -1263,6 +1269,19 @@ void HipEngine::bench_seek(std::uint32_t pos) {
 }
 void HipEngine::enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits) {
     p_->enable_tp(rank, rates, gather, full_logits);
+}
+void HipEngine::begin_tp_prompt() {
+    if (!p_->tp.slots || p_->mtp.ok || p_->opt.decode_kv != DecodeKv::exact)
+        throw std::logic_error("replicated TP prompt requires configured target-only TP with exact KV");
+    reset();
+    p_->tp.on = false;
+    p_->vt_valid = p_->kv8_valid = 0;
+}
+void HipEngine::begin_tp_decode() {
+    if (!p_->tp.slots || p_->tp.on || p_->pending || !p_->committed)
+        throw std::logic_error("TP decode requires a committed replicated prompt");
+    p_->slice_tp_state();
+    p_->tp.on = true;
 }
 bool HipEngine::tp_on() const { return p_->tp.on; }
 std::string HipEngine::tp_receipt() const { return p_->tp.receipt; }

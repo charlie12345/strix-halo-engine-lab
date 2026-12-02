@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/dist/communicator_hip.hpp"
+#include "strix/dist/deadline.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/pinned_host.hpp"
 #include "strix/dist/gpu_direct.hpp"
@@ -192,17 +193,11 @@ public:
     void idle_spin(std::chrono::microseconds duration) {
         idle_spin_us_.store(duration.count(), std::memory_order_relaxed);
     }
-    ~Worker() {
-        {
-            std::lock_guard lock(mutex_);
-            stop_.store(true, std::memory_order_release);
-        }
-        wake_.notify_all();
-        thread_.join();
-    }
+    ~Worker() { stop_and_join(); }
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
     void post(std::function<void()> job) {
+        if (stop_.load(std::memory_order_relaxed)) throw std::logic_error("dist: worker is retired");
         // The previous job must have finished before job_ / error_ are rewritten (wait_until() may return false while
         // it still runs). A job that finished its work is granted a short window to publish completion.
         for (unsigned i = 0; !idle(); ++i) {
@@ -228,27 +223,38 @@ public:
         }
         wake_.notify_one();
     }
-    void wait() {
-        const auto target = posted_.load(std::memory_order_relaxed);
-        while (finished_.load(std::memory_order_acquire) != target) cpu_relax();
+    void rethrow_completed_error() const {
         if (error_) std::rethrow_exception(error_);
+    }
+    // Called after cancelling the owning transport. Its worker still borrows
+    // the caller's span, so storage release must wait for actual completion.
+    // This is a retirement fence on the error path, with no active polling.
+    void retire_after_abort() {
+        stop_and_join();
+        rethrow_completed_error();
     }
     // The same with a deadline: false if the job has not finished by then (it keeps running).
     bool wait_until(std::chrono::steady_clock::time_point deadline) {
-        const auto target = posted_.load(std::memory_order_relaxed);
-        for (unsigned i = 0; finished_.load(std::memory_order_acquire) != target; ++i) {
-            if ((i & 1023U) == 0U && std::chrono::steady_clock::now() >= deadline) return false;
-            cpu_relax();
-        }
-        if (error_) std::rethrow_exception(error_);
+        if (!dist::wait_until(deadline, [this] { return idle(); }, [] { return false; }, [] { cpu_relax(); }))
+            return false;
+        rethrow_completed_error();
         return true;
     }
-    // The last posted job has finished (wait() then returns at once, or rethrows its failure).
+    // Acquires the previous job's result and error.
     [[nodiscard]] bool idle() const {
         return finished_.load(std::memory_order_acquire) == posted_.load(std::memory_order_relaxed);
     }
 
 private:
+    void stop_and_join() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_.store(true, std::memory_order_release);
+        }
+        wake_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
     void run() {
         std::uint64_t seen = 0;
         while (true) {
@@ -978,7 +984,7 @@ private:
             try {
                 if (worker.wait_until(deadline)) return;
                 abort_pair({pair::Failure::unknown_rank, pair::FailureReason::deadline}, "USB4 stream worker timed out");
-                worker.wait();  // the cancelled non-blocking I/O must release the caller's span
+                worker.retire_after_abort();
             } catch (...) {
                 if (!first) first = std::current_exception();
             }
@@ -1690,7 +1696,7 @@ public:
         }
         if (!sender_->wait_until(std::chrono::steady_clock::now() + timeout_)) {
             abort_pair({pair::Failure::unknown_rank, pair::FailureReason::deadline}, "TCP send worker timed out");
-            sender_->wait();  // shutdown releases the worker before we return its borrowed span
+            sender_->retire_after_abort();
             throw std::runtime_error("TCP send worker timed out");
         }
         if (error) std::rethrow_exception(error);
@@ -3425,16 +3431,13 @@ void Communicator::finish_host(hipStream_t stream, void* remote) {
         const auto bound = entry + 2 * wait_timeout_ + std::chrono::seconds(5);
         if (deferring_) {
             // Until the job delivers this message (it then computes the deferred CRCs) or ends (a failure: rethrown).
-            for (unsigned i = 0; progress_->delivered.load(std::memory_order_acquire) != sequence_ + 1U; ++i) {
-                if (progress_->worker.idle()) {
-                    progress_->worker.wait();
-                    if (progress_->delivered.load(std::memory_order_acquire) != sequence_ + 1U)
-                        throw std::logic_error("dist exchange: deferred job ended without delivering");
-                    break;
-                }
-                if ((i & 1023U) == 0U && std::chrono::steady_clock::now() >= bound)
-                    stop("the exchange's progress job did not deliver within " + std::to_string((2 * wait_timeout_ + std::chrono::seconds(5)).count()) + " ms");
-                cpu_relax();
+            const auto delivered = [&] { return progress_->delivered.load(std::memory_order_acquire) == sequence_ + 1U; };
+            const auto finished = [&] { return delivered() || progress_->worker.idle(); };
+            if (!dist::wait_until(bound, finished, [] { return false; }, [] { cpu_relax(); }))
+                stop("the exchange's progress job did not deliver within " + std::to_string((2 * wait_timeout_ + std::chrono::seconds(5)).count()) + " ms");
+            if (!delivered()) {
+                progress_->worker.rethrow_completed_error();
+                throw std::logic_error("dist exchange: deferred job ended without delivering");
             }
             tail_pending_ = true;
             latency::mark("delivered");

@@ -609,6 +609,11 @@ void test_apply() {
     for (const md::Item& it : md::items()) (void)::unsetenv(it.env);
     (void)::unsetenv(md::kBaselineEnv);
     (void)::setenv("STRIX_MM_XB_PUBLISH", "0", 1);  // a user value
+#ifndef _WIN32
+    // POSIX keeps empty environment variables present. The CRT's
+    // _putenv_s removes them instead.
+    (void)::setenv("STRIX_MM_ATTEND_DIET", "", 1);
+#endif
     char flag[] = "--print-effective-config", app[] = "strix-minimax-rank", m[] = "M", r0[] = "0", tr[] = "usb4-auto", out[] = "OUT";
     char* argv[] = {app, m, r0, tr, out, flag};
     check(md::print_or_apply("rank", 6, argv), "print_or_apply with the flag");
@@ -617,6 +622,11 @@ void test_apply() {
         if (std::strcmp(it.env, "STRIX_MM_XB_PUBLISH") == 0) {
             check(v != nullptr && std::strcmp(v, "0") == 0, "user value kept");
             check(!md::from_defaults(it.env), "user value is not from the defaults");
+#ifndef _WIN32
+        } else if (std::strcmp(it.env, "STRIX_MM_ATTEND_DIET") == 0) {
+            check(v != nullptr && *v == '\0', "explicit empty value kept");
+            check(!md::from_defaults(it.env), "explicit empty value is not from the defaults");
+#endif
         } else {
             check(v != nullptr && std::strcmp(v, it.on) == 0, std::string("apply exported ") + it.env);
             check(md::from_defaults(it.env), std::string("from_defaults ") + it.env);

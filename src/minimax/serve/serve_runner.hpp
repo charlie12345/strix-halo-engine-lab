@@ -87,7 +87,7 @@ struct Runner {
             throw strix::session::UnsupportedOperation("MiniMax native input OFF/profile");
         std::vector<std::uint32_t> next;
         const auto ok=state_endpoint->input(rows,handles,[&] {
-            auto result=eng.step(rows);synchronize();
+            auto result = eng.step(rows);
             if(input_witness)input_witness(rows,result);
             return result;
         },next);

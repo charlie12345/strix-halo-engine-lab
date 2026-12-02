@@ -6,6 +6,7 @@
 // refused install runs cold with the same ids; a capture away from the slot's position is refused; a burst of short
 // prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
 #include "deepseek41/serve/ds41_cohort.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/cohort_session.hpp"
@@ -17,6 +18,7 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cstdint>
@@ -161,6 +163,33 @@ struct FakeOps {
     }
 };
 
+struct FakeHeadGraphs {
+    using Stream = const void*;
+    struct Programs {};
+
+    template <class Work>
+    void run(Programs*, std::size_t, Stream, Work&& submit) {
+        submit();
+    }
+};
+
+struct OverlapOps : FakeOps {
+    using FakeOps::FakeOps;
+    strix::serve::DecodeOverlapAfterSubmit<FakeHeadGraphs> head;
+    std::uint64_t prepared_rounds = 0;
+
+    void with_decode_overlap(strix::serve::DecodeOverlap& overlap, const strix::serve::DecodeOverlap::Forward& forward) {
+        overlap.bind_stream(this, forward);
+        prepared_rounds += overlap.prepared() ? 1U : 0U;
+    }
+
+    std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+        std::span<const std::uint32_t> reply;
+        head.run(nullptr, 0U, this, [&] { reply = FakeOps::step(rows); });
+        return reply;
+    }
+};
+
 ds::CohortDecoderConfig config(std::uint32_t slots, std::uint32_t max_draft) {
     ds::CohortDecoderConfig c;
     c.slots = slots;
@@ -183,6 +212,66 @@ Rows prompt_of(std::uint32_t n, std::uint32_t seed) {
     Rows p;
     for (std::uint32_t k = 0; k < n; ++k) p.push_back((k * 7U + seed * 3U + 1U) % kVocab);
     return p;
+}
+
+void test_stream_overlap_scope() {
+    const int stream = 0, unrelated = 0;
+    unsigned calls = 0;
+    bool submitted = false;
+    auto prepare = [&]() noexcept { if (submitted) ++calls; };
+    strix::serve::DecodeOverlap overlap(prepare);
+    strix::serve::DecodeOverlapAfterSubmit<FakeHeadGraphs> head;
+    bool failed = false;
+    try {
+        overlap.bind_stream(&stream, [&] {
+            head.run(nullptr, 0U, &stream, [] { throw std::runtime_error("submission failed"); });
+        });
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    check(failed && !overlap.prepared(), "failed head submission leaves the continuation unconsumed");
+    head.run(nullptr, 0U, &stream, [&] { submitted = true; });
+    check(!overlap.prepared(), "failed verify releases its stream binding");
+    overlap.bind_stream(&stream, [&] {
+        head.run(nullptr, 0U, &unrelated, [] {});
+        check(!overlap.prepared(), "a different stream cannot consume the continuation");
+        submitted = false;
+        head.run(nullptr, 0U, &stream, [&] { submitted = true; });
+        head.run(nullptr, 0U, &stream, [] {});
+    });
+    check(overlap.prepared() && calls == 1U, "the shared continuation runs once after submission");
+}
+
+void test_decode_overlap(std::uint32_t live, std::uint32_t max_draft) {
+    const auto cfg = config(live, max_draft);
+    const auto run = [&](auto& ops, bool supported) {
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        check(backend->supports_decode_overlap() == supported, "cohort advertises overlap only with a bound forward");
+        auto scheduling = ds::ds41_cohort_scheduling(cfg);
+        scheduling.trace_steps = supported && strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
+        CohortDecoder dec(*backend, scheduling);
+        for (std::uint32_t i = 0; i < live; ++i)
+            dec.submit(request(i + 1U, prompt_of(16U, i), 24U + i % 3U));
+        dec.run();
+        return dec.take_finished();
+    };
+    FakeOps incumbent(live);
+    OverlapOps bound(live);
+    const auto reference = run(incumbent, false);
+    const auto candidate = run(bound, true);
+    const bool enabled = strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE");
+    check(bound.prepared_rounds == (enabled ? bound.steps : 0U) && bound.steps > 0U,
+          "the shared resolver controls continuation submission for each cohort forward");
+    check(bound.steps == incumbent.steps && bound.window_steps == incumbent.window_steps && bound.commits == incumbent.commits,
+          "overlap keeps the DS41 step, verify and rollback counts");
+    check(reference.size() == live && candidate.size() == live, "every overlap fixture request finished");
+    for (const auto& result : candidate) {
+        const auto i = static_cast<std::uint32_t>(result.id - 1U);
+        const auto match = std::ranges::find(reference, result.id, &CohortResult::id);
+        check(match != reference.end() && result.error.empty() && result.ids == match->ids &&
+                  result.ids == solo(prompt_of(16U, i), 24U + i % 3U),
+              "bound and incumbent DS41 cohort IDs equal the solo reference");
+    }
 }
 
 void test_concurrent(std::uint32_t max_draft) {
@@ -454,9 +543,9 @@ struct SoloDrafter final : dsp::Drafter {
     dsp::Draft draft(std::uint32_t anchor) override { return synthetic_draft(taps, anchor); }
 };
 
-struct DraftOps : FakeOps {
+struct DraftOps : OverlapOps {
     DraftOps(std::uint32_t slots, std::uint32_t rank_id, std::uint32_t draft_ranks)
-        : FakeOps(slots), taps(slots), rank(rank_id), ranks(draft_ranks) {}
+        : OverlapOps(slots), taps(slots), rank(rank_id), ranks(draft_ranks) {}
     std::vector<Rows> taps;
     std::vector<ds::CohortRow> staged;
     std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> verifies;
@@ -478,7 +567,7 @@ struct DraftOps : FakeOps {
         staged.assign(rows.begin(), rows.end());
         auto& verify = verifies.emplace_back();
         for (const auto& row : rows) verify.emplace_back(row.slot, row.token);
-        const auto top = FakeOps::step(rows);
+        const auto top = OverlapOps::step(rows);
         if (std::ranges::count_if(last, [](const auto& segment) { return segment.second > 1U; }) > 1) ++mixed_windows;
         return top;
     }
@@ -658,8 +747,8 @@ void test_sampled_window_offsets() {
 
 #ifdef STRIX_DS41_TEST_PAIR
 void test_seeded_pair_routes() {
-    struct SamplingOps : FakeOps {
-        using FakeOps::FakeOps;
+    struct SamplingOps : OverlapOps {
+        using OverlapOps::OverlapOps;
 
         std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
             first = FakeOps::prefill(slot, tokens, at);
@@ -667,7 +756,7 @@ void test_seeded_pair_routes() {
         }
         std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
             first.reset();
-            return FakeOps::step(rows);
+            return OverlapOps::step(rows);
         }
         std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
             return first ? select(*first, sampler, position) : sample_window_row(row, sampler, position);
@@ -766,6 +855,7 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_pr
     check(replica.get() > 0U, "rank 1 followed the same verify calls");
     check(a.verifies == b.verifies && a.commits == b.commits,
           "rank 1 verified and rolled back the same target rows");
+    check(b.prepared_rounds == 0U, "overlap uses the lead's scheduler state only");
     if (ranks == 2U && requests > 1U)
         check(b.draft_calls > 0U && b.kept_rows > 0U, "rank 1 proposed for its own slots");
     if (ranks < 2U) check(b.draft_calls == 0U, "the rank-local drafter leaves rank 1 target-only");
@@ -781,6 +871,10 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_pr
 }  // namespace
 
 int main() {
+    test_stream_overlap_scope();
+    test_decode_overlap(1U, 0U);
+    test_decode_overlap(8U, 0U);
+    test_decode_overlap(8U, 7U);
     test_concurrent(0);
     test_group();
     test_concurrent(7);

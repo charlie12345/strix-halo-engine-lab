@@ -274,6 +274,26 @@ public:
     // ChanceWindow returns the configured cost. Adaptive interpolates between measured windows, never below a smaller
     // measured window. Adaptive seeded costs (learn_costs = false) add a fitted or fixed context cost.
     [[nodiscard]] double verify_ms(std::uint32_t rows, std::uint64_t context = 0) const;
+    // Outer arm probes require an absolute price at this width. An unseeded
+    // estimate can be in relative units and cannot price the incumbent's wall.
+    [[nodiscard]] double seeded_verify_ms(std::uint32_t rows, std::uint64_t context) const {
+        const auto& seed = cost_[context_bin(context)].seed;
+        if (config_.learn_costs || config_.mode != ArbiterMode::Adaptive ||
+            rows >= seed.size() || !(seed[rows] > 0.0)) return 0.0;
+        return verify_ms(rows, context);
+    }
+    // Expected emissions for each proposed depth, including the anchor.
+    // Require evidence through the whole prefix before declining exploration.
+    [[nodiscard]] bool model_probe_prefix(std::span<double> prefix) const {
+        if (config_.regime_acceptance || prefix.size() < 2U || prefix.size() > max_proposal + 1U) return false;
+        const auto max_k = static_cast<std::uint32_t>(prefix.size() - 1U);
+        for (std::uint32_t k = 1U; k <= max_k; ++k) {
+            const auto& beta = model_table()[depth_class(k)];
+            if (!(beta.a + beta.b > 0.0)) return false;
+        }
+        (void)expected(Source::model, 0U, max_k, prefix);
+        return true;
+    }
     // The context cost (ArbiterConfig::cost_fit): coefficients of V(r, L) - seed(r) and the decayed pass weight.
     // kv_open: the term prices decisions at the last pass's context (ArbiterConfig::cost_fit_condition); context: the
     // fit's weighted mean context (positions); skipped: isolated outliers not folded.

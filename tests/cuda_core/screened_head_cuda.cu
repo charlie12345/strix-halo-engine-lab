@@ -12,10 +12,11 @@
 //    lane, and lane l equals the R=1 head of its row (R = 1, 2, 3, 4, 5, 8).
 // 5. Bench at the Inkling 2 Mini head shape (200,058 x 2,304): full vs screened per head, then R = 1, 2, 4, 8, 16, 32 lanes against
 //    the incumbent multi-row head. REFUSED unless 1-4 PASS.
-// usage: cuda_core_screened_head_test [--bench]   (no flag: tests only)
+// usage: cuda_core_screened_head_test [--bench | --pdl-witness]   (no flag: tests only)
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include "../../src/cuda/core/head_screened.cuh"
+#include "pdl_harness.cuh"
 #include "core/bf16_lm_head.hpp"
 #include "core/resident_greedy.hpp"
 #include "cuda/core/dense/bf16_rows.hpp"
@@ -230,6 +232,143 @@ std::vector<std::uint16_t> make_weights(const Case& c, unsigned width, std::vect
     return w;
 }
 
+// Registers actual screened-head stages in the trace, with a poison window
+// before each one. The operator checks start times from this graph's trace.
+int screened_pdl_witness() {
+    int device = 0, major = 0;
+    CK(cudaGetDevice(&device));
+    CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    if (major < 9 || !hs::detail::stage_pdl_enabled()) {
+        std::puts("FAIL screened-head PDL witness prerequisite");
+        return 1;
+    }
+    if (pdlh::run_probes(16) != 0) return 1;
+
+    constexpr unsigned rows = 257U, width = 256U, lanes = 3U, reps = 8U;
+    constexpr float cap = 30.0F;
+    cudaStream_t stream{};
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::uint8_t* codes = nullptr;
+    float *scales = nullptr, *x = nullptr;
+    CK(cudaMallocHost(&codes, std::size_t{rows} * width));
+    CK(cudaMallocHost(&scales, rows * sizeof(float)));
+    CK(cudaMallocHost(&x, lanes * width * sizeof(float)));
+    std::mt19937 rng(919U);
+    for (unsigned r = 0; r < rows; ++r) {
+        scales[r] = 0.02F;
+        for (unsigned k = 0; k < width; ++k)
+            codes[std::size_t{r} * width + k] = static_cast<std::uint8_t>(rng() & 31U);
+    }
+    for (unsigned k = 0; k < lanes * width; ++k)
+        x[k] = (static_cast<float>(rng() & 31U) - 16.0F) / 16.0F;
+    x[(lanes - 1U) * width] = std::numeric_limits<float>::quiet_NaN();
+
+    auto* dx = device_alloc<float>(lanes * width);
+    auto* dscales = device_alloc<float>(rows);
+    auto* dcodes = device_alloc<std::uint8_t>(std::size_t{rows} * width);
+    CK(cudaMemcpyAsync(dx, x, lanes * width * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(dscales, scales, rows * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(dcodes, codes, std::size_t{rows} * width, cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
+    CK(cudaFreeHost(x));
+    CK(cudaFreeHost(scales));
+    CK(cudaFreeHost(codes));
+
+    namespace candidates = strix::core::screened_head_candidates;
+    hs::ResidentScreen screen(candidates::View{dcodes, dscales, candidates::Format::int8_row},
+                              rows, width, cap, stream, lanes);
+    // The resident plane uploads on the default stream; this test stream is nonblocking.
+    CK(cudaStreamSynchronize(nullptr));
+    if (!screen.usable()) {
+        std::puts("FAIL screened-head PDL witness setup");
+        return 1;
+    }
+    auto launch = screen.launch(dx, lanes, width, true);
+    launch.capacity = 64U;
+    launch.grids = {2U, 2U, 2U};
+    const auto layout = plan::lanes_layout(rows, launch.capacity, lanes);
+    auto* dpick = device_alloc<ha::Pick2>(lanes);
+    ha::Pick2* hpick = nullptr;
+    CK(cudaMallocHost(&hpick, lanes * sizeof(ha::Pick2)));
+    CK(cudaMemsetAsync(launch.scratch, 0, layout.bytes, stream));
+    CK(cudaMemsetAsync(dpick, 0, lanes * sizeof(ha::Pick2), stream));
+    const auto read = [&] {
+        CK(cudaMemcpyAsync(hpick, dpick, lanes * sizeof(ha::Pick2), cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+    };
+    {
+        const cc::ScopedExplicitGraphEdges ordered;
+        CK(hs::enqueue<true>(launch, EmitPick2{dpick}, stream));
+    }
+    read();
+    std::array<ha::Pick2, lanes> want;
+    std::copy_n(hpick, lanes, want.begin());
+
+    pdlh::Live live{{dx, reinterpret_cast<float*>(launch.scratch), reinterpret_cast<float*>(dpick)},
+                    {lanes * width, layout.bytes / sizeof(float), lanes * sizeof(ha::Pick2) / sizeof(float)}, 3};
+    auto* shadow = device_alloc<float>(live.n[0] + live.n[1] + live.n[2]);
+    auto* windows = device_alloc<unsigned long long>(10U);
+    CK(cudaMemsetAsync(windows, 0xff, 10U * sizeof(unsigned long long), stream));
+    for (unsigned i = 0; i < 5U; ++i) CK(cudaMemsetAsync(windows + i * 2U, 0, sizeof(unsigned long long), stream));
+    CK(cudaStreamSynchronize(stream));
+    const auto gate = [&](unsigned i) {
+        CK(pdlh::launch(false, dim3(1), dim3(128), stream, pdlh::poison_gate, live, shadow,
+                        windows + i * 2U, 300000ull));
+    };
+    cudaGraph_t graph{};
+    CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    gate(0U);
+    CK(hs::launch_prep(launch, stream));
+    gate(1U);
+    CK(hs::launch_pass1(launch, stream));
+    gate(2U);
+    CK(hs::launch_compact(launch, stream));
+    gate(3U);
+    CK(hs::launch_pass2(launch, stream));
+    gate(4U);
+    CK(hs::launch_pick2(launch, EmitPick2{dpick}, stream));
+    CK(cudaStreamEndCapture(stream, &graph));
+
+    bool edges_ok = false;
+#if CUDART_VERSION >= 12030
+    std::size_t edges = 0;
+    CK(cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &edges));
+    std::vector<cudaGraphNode_t> from(edges), to(edges);
+    std::vector<cudaGraphEdgeData> edge_data(edges);
+    CK(cudaGraphGetEdges(graph, from.data(), to.data(), edge_data.data(), &edges));
+    const auto programmatic = std::count_if(edge_data.begin(), edge_data.end(), [](cudaGraphEdgeData edge) {
+        return edge.type == cudaGraphDependencyTypeProgrammatic;
+    });
+    edges_ok = edges == 9U && programmatic == 5;
+    std::printf("%s screened-head PDL graph programmatic=%td edges=%zu\n",
+                edges_ok ? "PASS" : "FAIL", programmatic, edges);
+#else
+    std::puts("FAIL screened-head PDL graph requires graph edge data support");
+#endif
+
+    cudaGraphExec_t executable{};
+    CK(cudaGraphInstantiate(&executable, graph, 0));
+    unsigned matches = 0U;
+    for (unsigned rep = 0; rep < reps; ++rep) {
+        CK(cudaGraphLaunch(executable, stream));
+        read();
+        if (std::equal(want.begin(), want.end(), hpick, same2)) ++matches;
+    }
+    std::printf("%s screened-head PDL poison graph top2=%u/%u\n",
+                matches == reps ? "PASS" : "FAIL", matches, reps);
+    CK(cudaGraphExecDestroy(executable));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaFree(windows));
+    CK(cudaFree(shadow));
+    CK(cudaFreeHost(hpick));
+    CK(cudaFree(dpick));
+    CK(cudaFree(dcodes));
+    CK(cudaFree(dscales));
+    CK(cudaFree(dx));
+    CK(cudaStreamDestroy(stream));
+    return edges_ok && matches == reps ? 0 : 1;
+}
+
 // Mapped pass 2 == the incumbent rows, bitwise: random ids (mapped form) and count > capacity (all rows).
 void mapped_identity(const std::uint16_t* dw, const float* dx, unsigned rows, unsigned width, float cap, const float* full) {
     std::mt19937 rng(77U);
@@ -387,16 +526,26 @@ void lanes_case(unsigned lanes, unsigned width, unsigned bits_per_code, std::mt1
     } else {
         if (lanes > 32U) {
             cudaStream_t stream{};
-            cudaGraph_t graph{};
             CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            CK(screen.enqueue(dxs, EmitPick{dpick}, stream, lanes, stride));
-            CK(cudaStreamEndCapture(stream, &graph));
-            std::size_t nodes = 0U;
-            CK(cudaGraphGetNodes(graph, nullptr, &nodes));
-            if (nodes != 5U) ++failures;
-            std::printf("%s screened-head-cuda capture lanes=%u nodes=%zu\n", nodes == 5U ? "PASS" : "FAIL", lanes, nodes);
-            CK(cudaGraphDestroy(graph));
+            const auto capture = [&](bool explicit_edges) {
+                cudaGraph_t graph{};
+                CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                if (explicit_edges) {
+                    const cc::ScopedExplicitGraphEdges ordered;
+                    CK(screen.enqueue(dxs, EmitPick{dpick}, stream, lanes, stride));
+                } else {
+                    CK(screen.enqueue(dxs, EmitPick{dpick}, stream, lanes, stride));
+                }
+                CK(cudaStreamEndCapture(stream, &graph));
+                std::size_t nodes = 0U;
+                CK(cudaGraphGetNodes(graph, nullptr, &nodes));
+                if (nodes != 5U) ++failures;
+                std::printf("%s screened-head-cuda capture lanes=%u nodes=%zu%s\n",
+                            nodes == 5U ? "PASS" : "FAIL", lanes, nodes, explicit_edges ? " explicit_edges=1" : "");
+                CK(cudaGraphDestroy(graph));
+            };
+            capture(false);
+            if (hs::detail::stage_pdl_enabled()) capture(true);
             CK(cudaStreamDestroy(stream));
         }
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {  // the second launch reuses the scratch state
@@ -677,6 +826,7 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--pdl-witness") == 0) return screened_pdl_witness();
     bool want_bench = false;
     for (int i = 1; i < argc; ++i) want_bench = want_bench || std::strcmp(argv[i], "--bench") == 0;
     const bool passed = run_tests();

@@ -155,7 +155,8 @@ Options parse_options(std::span<const std::string> arguments) {
         } else if (a == "--pair-cut") {
             o.pair_cut = number<std::uint32_t>(a, value());
             if (o.pair_cut == 0U) throw std::invalid_argument("--pair-cut must be positive");
-        } else if (a == "--rank") {
+        } else if (a == "--tp2") o.tensor_pair = true;
+        else if (a == "--rank") {
             o.pair_rank = number<unsigned>(a, value());
             if (*o.pair_rank > 1U) throw std::invalid_argument("--rank expects 0 or 1");
         } else if (a == "--pair-port") {
@@ -173,19 +174,27 @@ Options parse_options(std::span<const std::string> arguments) {
     }
     if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
+    if (o.tensor_pair) {
+        if (!o.pair_rank || o.pair_cut != 0U || o.slots != 1U || o.prefix_cache_mb != 0U || o.sessions)
+            throw std::invalid_argument("--tp2 requires --rank 0|1 and one slot, without layer-cut or session retention");
+        if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
+            o.prompt_rows.value_or(0U) != 0U || o.head_q8.value_or(false) || (!o.dfly.empty() && o.dfly != "off"))
+            throw std::invalid_argument("--tp2 requires the exact profile, verify-row prefill, the exact head and DFly2 off");
+        o.profile.profile = ::strix::profile::Name::standard;
+    }
     if (o.pair_cut != 0U) {
         if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows || o.prompt_rows.value_or(0U) != 0U)
             throw std::invalid_argument("Hy4 pair requires --rank 0|1, --slots 2..8 and verify-row prefill");
         if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
             o.head_q8.value_or(false))
             throw std::invalid_argument("Hy4 pair requires the exact profile and head");
-        if (o.transport == "tcp" && *o.pair_rank == 1U && o.peer.empty())
-            throw std::invalid_argument("TCP rank 1 needs --peer HOST");
         if (o.sessions && o.prefix_cache_mb == 0U)
             throw std::invalid_argument("--sessions requires --prefix-cache-mb");
-    } else if (o.pair_rank || !o.peer.empty() || !o.transport.empty() || o.prefix_cache_mb != 0U || o.sessions) {
-        throw std::invalid_argument("pair flags require --pair-cut");
+    } else if (!o.tensor_pair && (o.pair_rank || !o.peer.empty() || !o.transport.empty() || o.prefix_cache_mb != 0U || o.sessions)) {
+        throw std::invalid_argument("pair flags require --pair-cut or --tp2");
     }
+    if (o.pair_rank == 1U && o.transport == "tcp" && o.peer.empty())
+        throw std::invalid_argument("TCP rank 1 needs --peer HOST");
     return o;
 }
 
@@ -232,6 +241,10 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), origin(options.max_tokens_given, "builtin")));
     values.set("model_id", entry(sv::Json(options.model_id), origin(options.model_id_given, "builtin")));
     values.set("slots", entry(sv::Json(std::uint64_t{options.slots}), origin(options.slots_given, "builtin")));
+    if (options.tensor_pair) {
+        values.set("placement", entry(sv::Json("tensor"), "cli"));
+        values.set("rank", entry(sv::Json(std::uint64_t{options.pair_rank.value()}), "cli"));
+    }
     if (options.pair_cut != 0U) {
         values.set("pair_cut", entry(sv::Json(std::uint64_t{options.pair_cut}), "cli"));
         values.set("rank", entry(sv::Json(std::uint64_t{options.pair_rank.value()}), "cli"));
@@ -285,7 +298,7 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     // The decode route the native rank resolves for a whole-model request (one node): the same shared decision.
     ::strix::hy4::SpeculationRun run;
     run.block_in_pack = pack.next_token_block;
-    run.no_mtp = options.no_mtp || options.pair_cut != 0U;
+    run.no_mtp = options.no_mtp || options.pair_cut != 0U || options.tensor_pair;
     run.environment = ::strix::envcfg::text(::strix::session::speculation_environment);
     const auto decision = ::strix::hy4::speculation(run);
     auto speculation = sv::Json::object();
@@ -339,6 +352,7 @@ const char* usage() {
            "  STRIX_HY4_LANE_SPEC=1     up to 32 slots with shared MTP and verify rows on one node\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --pair-cut L --rank 0|1   exact layer pair with 2..8 slots and verify-row prefill\n"
+           "  --tp2 --rank 0|1         exact tensor pair with one slot and plain decode\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
            "  --prefix-cache-mb N [--sessions]  pair lane retention budget\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";
@@ -384,7 +398,14 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         if (!loader) throw std::runtime_error("hy4_flash device binding requires a build with STRIX_FAMILY_HY4=ON");
         md::Query q;
         q.phase = md::Phase::decode;
-        md::admit(resolve_pair_placement(s.description, q), md::Executor::engine);
+        if (p.options.tensor_pair) {
+            q.devices = 2U;
+            q.rank_executor = true;
+            q.placement = md::Form::tensor;
+            (void)resolve_pair_placement(s.description, q);
+        } else {
+            md::admit(resolve_pair_placement(s.description, q), md::Executor::engine);
+        }
         auto assets = loader(p.options, p.pack);
         if (assets.pair) return std::move(assets.pair);
         if ((!assets.engine && !assets.cohort) || !assets.tokenizer)

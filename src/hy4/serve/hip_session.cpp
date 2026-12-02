@@ -1,5 +1,6 @@
 #include "hy4/serve/session_service.hpp"
 
+#include "core/staged_tp_gather_hip.hpp"
 #include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -373,6 +374,85 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     assets.pair = std::move(service);
     return assets;
 }
+// One whole-model lane on each rank. PairCohortService owns the queue and
+// ReplicatedCohort sends the same work to the follower before joins can start.
+struct TensorAssets {
+    hb::ForwardOptions options;
+    hb::Forward forward;
+    std::optional<core::StagedTpGatherHip> gather;
+    Lane lane;
+
+    explicit TensorAssets(hb::ForwardOptions native)
+        : options(std::move(native)), forward(options), lane(forward, options, false) {}
+};
+
+SessionAssets load_tensor_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
+                                  std::uint64_t profile) {
+    const auto rank = options.pair_rank.value();
+    std::vector<ModelContentFile> files;
+    for (std::size_t i = 0; i < native.parts.size(); ++i)
+        files.push_back({std::to_string(i), native.parts[i]});
+    const auto model = build_model_content_identity(files);
+    auto local = std::make_shared<TensorAssets>(std::move(native));
+    if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
+    if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
+    auto link = pair::open_link(rank, "HY4_SERVE", options.pair_port);
+    {
+        const dist::PairAbortOnUnwind abort(link.get(), rank);
+        if (!link->supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
+        auto hello = pair::native_hello(0x48345431U, rank);  // H4T1
+        hello.model_sha256 = model.bytes;
+        hello.profile = profile;
+        hello.placement = static_cast<std::uint32_t>(md::Form::tensor);
+        hello.context = local->lane.max_positions();
+        hello.slots = local->lane.lanes();
+        hello.max_rows = local->lane.rows_per_forward();
+        hello.transport_capabilities = link->verifies_delivery() ? 0x80000000U : 0U;
+        hello.contract = {local->options.prompt_rows, local->options.verify_rows,
+                          envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true), hb::rows::expert_union_enabled(),
+                          envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", false),
+                          envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false)};
+        (void)pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });
+    }
+    local->gather.emplace(rank, std::move(link), std::size_t{2} << 20U);
+    auto& transport = local->gather->transport();
+    const dist::PairAbortOnUnwind abort(&transport, rank);
+    local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation=off\n";
+    SessionAssets assets;
+    const sv::ReplicaOptions replica{};  // the TP head already gathers complete logits on both ranks
+    if (rank == 1U) {
+        assets.pair = std::make_unique<sv::PairCohortFollower>(local->lane, transport, replica, local);
+        return assets;
+    }
+    sv::CohortConfig schedule;
+    schedule.prompt_slice = local->options.context;
+    schedule.context_draft = false;
+    schedule.max_draft = 0;
+    sv::CohortSessionHooks hooks;
+    hooks.validate = [vocab = local->forward.config().vocab](const sv::GenerationJob& job) {
+        if (job.copy_rows || job.window_rows || job.prompt.empty() ||
+            std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
+            throw std::invalid_argument("invalid Hy4 TP2 prompt or per-request row override");
+    };
+    sv::ApiConfig api;
+    bind_api(api, options, pack);
+    api.engine_description = "HIP Hy4 tensor pair";
+    api.status_slots = 1U;
+    api.request_timings = true;
+    api.strict_context_limit = true;
+    api.capabilities_extra = [](sv::Json& out) {
+        out.set("placement", sv::Json("tensor"));
+        out.set("gather_route", sv::Json("staged"));
+    };
+    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
+    auto service = std::make_unique<sv::PairCohortService>(local->lane, transport, schedule, std::move(hooks), replica,
+                        std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
+    if (!options.prompt_u32.empty())
+        std::cout << service->generate_tokens(options.prompt_u32, options.max_tokens, sv::hy4_stop_tokens).dump() << '\n';
+    assets.pair = std::move(service);
+    return assets;
+}
 } // namespace
 
 SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
@@ -401,6 +481,10 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     if (options.pair_cut != 0U) {
         ::strix::profile::apply(resolved->resolution);
         return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint());
+    }
+    if (options.tensor_pair) {
+        ::strix::profile::apply(resolved->resolution);
+        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint());
     }
     SpeculationRun run;
     run.block_in_pack = pack.next_token_block;

@@ -15,9 +15,14 @@ ResidentForwardPrograms<Model>::ResidentForwardPrograms(Model& model, device::na
 
 template <class Model>
 void ResidentForwardPrograms<Model>::reset_step_graph() noexcept {
+    reset_decode_graphs();
+    window_graphs_.reset();
+}
+
+template <class Model>
+void ResidentForwardPrograms<Model>::reset_decode_graphs() noexcept {
     graph_.reset();
     cohort_graphs_.reset();
-    window_graphs_.reset();
     if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
     if (mixed_graphs_) mixed_graphs_->reset();
 }

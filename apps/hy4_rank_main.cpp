@@ -13,6 +13,7 @@
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_prime.hpp"
+#include "strix/profile/split_phase_cost.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
@@ -666,6 +667,7 @@ int run(int argc, char** argv) {
     std::string deploy_file;  // --deploy FILE|auto: shared pair admission before any device owner; --deploy-check prints it only
     bool deploy_check = false;
     std::string prefill_route = "auto";
+    std::string phase_cost_file;
     std::string pair_receipt = strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") ?
         strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") : "";
     std::string pair_model = STRIX_HY4_MODEL_DESCRIPTION;
@@ -754,6 +756,7 @@ int run(int argc, char** argv) {
             prefill_route = args[++i];
             if (!strix::hy4::hipbind::prime::valid_route(prefill_route)) throw std::invalid_argument("--prefill-route auto|one|stages|ring");
         }
+        else if (a == "--phase-costs" && more) phase_cost_file = args[++i];
         else if (a == "--tp-rates" && more) {
             std::stringstream ss(args[++i]);
             for (std::string v; std::getline(ss, v, ',');) tp_rates.push_back(std::stod(v));
@@ -919,6 +922,7 @@ int run(int argc, char** argv) {
         auto config = strix::serve::parse_json(profile.json());
         if (o.prefill_expert_a8) config.set("prefill_expert_a8", strix::serve::Json(true));
         if (placement_config) config.set("multi_device", std::move(*placement_config));
+        if (!phase_cost_file.empty()) config.set("phase_costs", strix::serve::Json("pending runtime admission"));
         std::cout << config.dump() << '\n';
         return 0;
     }
@@ -975,6 +979,18 @@ int run(int argc, char** argv) {
         std::cout << "pair plan rows " << o.prompt_rows << " map " << plan.map.text() << " (" << plan.choice.reason << ")\n";
         if (plan.map.virtual_stages() > 1U) stage_map = plan.map.text();
     }
+    std::optional<md::PhaseMeasurements> phase_costs;
+    std::string phase_cost_text;
+    if (!phase_cost_file.empty()) {
+        if (tp_rank < 0 || prefill_route != "auto" || gref.on || !dump_path.empty())
+            throw std::invalid_argument("--phase-costs requires TP2 and --prefill-route auto");
+        std::ifstream input(phase_cost_file);
+        if (!input) throw std::runtime_error("cannot open " + phase_cost_file);
+        std::ostringstream data;
+        data << input.rdbuf();
+        phase_cost_text = data.str();
+        phase_costs = md::parse_phase_measurements(phase_cost_text);
+    }
     if (stage_map == "off") stage_map.clear();
     strix::ModelContentIdentity pair_model_identity;
     if (layer_pair || tp_rank >= 0) {
@@ -1027,9 +1043,10 @@ int run(int argc, char** argv) {
             (strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) ? 16U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) ? 32U : 0U) |
             (hr::expert_union_enabled() ? 64U : 0U) |
-            (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U);
+            (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U) | (!dump_path.empty() ? 512U : 0U);
+        const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
-                       gen, repeat, 0U, flags, tp_trip_us, tp_rates, teacher);
+                       gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);
         // largest gather: half the logits row (vocab / 2 FP32); the link probe sizes fit in 1 MiB; speculative decode: a
         // verify pass's MoE join at 8 rows (8 x (8 slot rows x 1536 + shared / 2) FP32) < 2 MiB
         // route: the shared policy (pair::select_route); the device-waited channel unless STRIX_TP_CHANNEL=0 (staged)
@@ -1099,15 +1116,35 @@ int run(int argc, char** argv) {
     namespace hpr = strix::hy4::hipbind::prime;
     hpr::PairPrime pair_prime;
     hpr::Route prime_route = hpr::Route::one;
+    bool measured_phase_admitted = false;
     if (tpg && o.prompt_rows != 0U && !gref.on && dump_path.empty()) {
         pair_prime.gather = tpg.get();
         pair_prime.rank = static_cast<unsigned>(tp_rank);
         pair_prime.route = prefill_route;
-        pair_prime.pack = std::to_string(std::filesystem::file_size(o.parts.front()));
+        pair_prime.pack = strix::model_content_identity_hex(pair_model_identity);
         pair_prime.rows = o.prompt_rows;
         prime_route = hpr::route_for(fwd, prompt.size(), pair_prime);
+        if (phase_costs) {
+            const auto count = static_cast<std::uint32_t>(prompt.size());
+            const auto prefix = fwd.window_rows(count);
+            if (prefix == 0U) {
+                std::cout << "split_phase_refused: placement=stages reason=\"no full prefill window\"\n";
+            } else {
+                std::vector<std::uint64_t> cache(c.layers);
+                for (std::uint32_t layer = 0; layer < c.layers; ++layer) cache[layer] = fwd.cache_bytes(layer, prefix);
+                const auto teacher_bytes = spec_on ? std::uint64_t{prefix} * c.hidden * sizeof(float) : 0U;
+                const auto logits_bytes = count == prefix ? std::uint64_t{c.vocab} * sizeof(float) : 0U;
+                const auto handoff = md::replicated_relayout_cost(cache, teacher_bytes, logits_bytes);
+                const md::PhaseShape shape{count, o.context, o.prompt_rows, gen, hpr::route_name(prime_route)};
+                const auto phase = md::measured_layer_tensor(*phase_costs, shape, handoff, tp_rates, true);
+                std::cout << phase.line << '\n';
+                measured_phase_admitted = phase.admissible;
+                if (measured_phase_admitted) prime_route = hpr::Route::stages;
+            }
+        }
         std::cout << "prefill route " << hpr::route_name(prime_route) << " (--prefill-route " << prefill_route
-                  << "; auto: window ring when the shared stage_prime_wins holds, else one)\n";
+                  << (phase_costs ? "; calibrated phase selection" : "; auto: window ring when the shared stage_prime_wins holds, else one")
+                  << ")\n";
     }
     if (o.prompt_rows != 0U) {  // batched prompt: one call; the last prompt position is printed like a step
         const auto s0 = clock::now();
@@ -1135,6 +1172,11 @@ int run(int argc, char** argv) {
     bool tp_placed = !tpg, tp_on = false;
     double tp_ms = 0.0;
     std::size_t tp_steps = 0;
+    if (measured_phase_admitted && !spec_on) {
+        fwd.enable_tp(static_cast<std::uint32_t>(tp_rank), {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn});
+        tp_placed = tp_on = true;
+        std::cout << fwd.tp_receipt() << "\n" << std::flush;
+    }
     const auto tp_place = [&] {
         namespace psp = strix::pair::split;
         auto stages = strix::hy4::tp::decode_stages(c, [&](const std::string& n) { return fwd.tensor_bytes(n); });

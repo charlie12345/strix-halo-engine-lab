@@ -5,6 +5,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@ constexpr unsigned kPageKeys = 64U;
 constexpr unsigned kIters = 12U;
 
 using Decode = ink::detail::MiniHipAttentionPolicy;
+using SingleQuery = dense::SingleQueryAccumulatorPolicy<Decode>;
 using Canonical = dense::PreparedBf16Canonical<Decode>;
 using Paged = dense::PreparedBf16Paged<Decode>;
 using PagedCanonical = dense::PreparedBf16Paged<Canonical>;
@@ -191,6 +194,87 @@ std::pair<float, float> time_pair(const Control& control, const Candidate& candi
     return {(a + d) * 0.5F, (b + c) * 0.5F};
 }
 
+template <class Policy>
+void print_flash_resources(const char* arm) {
+    hipFuncAttributes a{};
+    check(hipFuncGetAttributes(&a, reinterpret_cast<const void*>(dense::flash_prefill<Policy>)));
+    std::printf("SINGLE_QUERY_ISA arm=%s vgpr=%d lds=%zu local=%zu\n", arm, a.numRegs, a.sharedSizeBytes, a.localSizeBytes);
+}
+
+void test_single_query(const Fixture& f, const char* name, dense::PreparedBf16Args a, unsigned splits, bool bench,
+                       bool nonfinite_query = false) {
+    const auto control = [&] { return dense::launch_prepared_bf16<Decode>(a, nullptr, f.workspace(), splits); };
+    const auto candidate = [&] {
+        using Shape = Decode::Shape;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense::flash_prefill<SingleQuery>, dim3(1U, kKvHeads, splits),
+                             dim3(Shape::threads), 0, nullptr, a, f.scratch.get(), splits, 0U);
+        if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense::combine<Decode>, dim3(1U, kHeads), dim3(kDim / 4U),
+                             0, nullptr, a, f.scratch.get(), splits);
+        return hipGetLastError();
+    };
+    const auto partial_count = dense::workspace_floats(1U, kHeads, kDim, splits);
+    struct Result {
+        std::vector<float> output;
+        std::vector<float> partials;
+        unsigned flags;
+    };
+    const auto capture = [&](const auto& launch) {
+        std::vector<float> output(kQWidth + 1U), partials(partial_count + 1U);
+        check(hipMemset(f.failure.get(), 0, sizeof(unsigned)));
+        check(hipMemset(f.output.get(), 0xff, output.size() * sizeof(float)));
+        check(hipMemset(f.scratch.get(), 0xff, partials.size() * sizeof(float)));
+        check(launch());
+        check(hipDeviceSynchronize());
+        unsigned failed = 0U;
+        check(hipMemcpy(&failed, f.failure.get(), sizeof(failed), hipMemcpyDeviceToHost));
+        check(hipMemcpy(output.data(), f.output.get(), output.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check(hipMemcpy(partials.data(), f.scratch.get(), partials.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if ((nonfinite_query ? (failed & 4U) == 0U : failed != 0U) ||
+            std::bit_cast<std::uint32_t>(output.back()) != 0xffffffffU ||
+            std::bit_cast<std::uint32_t>(partials.back()) != 0xffffffffU) {
+            throw std::runtime_error("unexpected single-query failure word or write beyond output");
+        }
+        if (!nonfinite_query && !std::ranges::all_of(std::span(output).first(kQWidth),
+                                                   [](float x) { return std::isfinite(x); }))
+            throw std::runtime_error("single-query output missing or non-finite");
+        return Result{std::move(output), std::move(partials), failed};
+    };
+    const auto base = capture(control);
+    const auto got = capture(candidate);
+    if (!same_bits(base.output, got.output) || !same_bits(base.partials, got.partials) || base.flags != got.flags)
+        throw std::runtime_error("single-query output or split partial differs");
+    std::printf("SINGLE_QUERY_PARITY case=%s output=PASS partials=PASS flags=PASS sentinels=PASS\n", name);
+    if (bench) {
+        const auto [base_ms, candidate_ms] = time_pair(control, candidate);
+        std::printf("SINGLE_QUERY_TIME case=%s order=ABBA base_ms=%.6f candidate_ms=%.6f\n", name,
+                    static_cast<double>(base_ms), static_cast<double>(candidate_ms));
+    }
+}
+
+void single_query_fixture(bool bench) {
+    if (strix::env_flag_default_off("STRIX_HIP_FLASH_SINGLE_QUERY_ACCUMULATOR"))
+        throw std::runtime_error("single-query fixture needs the production switch off for its control arm");
+    const Fixture f(bench ? 32768U : 768U);
+    print_flash_resources<Decode>("A");
+    print_flash_resources<SingleQuery>("B");
+    test_single_query(f, "partial-tile", f.args(128U, 1U), 2U, bench);
+    test_single_query(f, "empty-splits", f.args(128U, 1U), 16U, false);
+    test_single_query(f, "global-760", f.args(759U, 1U), 6U, bench);
+    auto ring = f.args(759U, 1U);
+    ring.window = 257U;
+    ring.wrapped = true;
+    ring.cache_slots = 257U;
+    test_single_query(f, "wrapped-257", ring, 3U, bench);
+    if (bench) test_single_query(f, "global-32768", f.args(32767U, 1U), 16U, true);
+    // A non-finite Q is separately reported by the producer. Comparing bytes
+    // also covers the surviving PV cell when other rows are masked off.
+    const float bad = std::bit_cast<float>(std::uint32_t{0x7fc40000U});
+    check(hipMemcpy(f.queries.get(), &bad, sizeof(bad), hipMemcpyHostToDevice));
+    test_single_query(f, "nonfinite-query", f.args(128U, 1U), 2U, false, true);
+    std::puts("SINGLE_QUERY_RESULT PASS");
+}
+
 void test_canonical(const Fixture& f, unsigned first) {
     const auto a = f.args(first, kDecodeRows);
     const auto p = f.paged<PagedCanonical>(a);
@@ -262,10 +346,19 @@ void test_prefill(const Fixture& f, unsigned context) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         int devices = 0;
         if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
+        if (argc == 2) {
+            const std::string_view mode(argv[1]);
+            if (mode == "--single-query-smoke" || mode == "--single-query-bench") {
+                single_query_fixture(mode == "--single-query-bench");
+                return 0;
+            }
+            throw std::runtime_error("unknown attention fixture mode");
+        }
+        if (argc != 1) throw std::runtime_error("expected at most one attention fixture mode");
         const Fixture fixture(131072U + kRows);
         test_canonical(fixture, sp::kUnit - 1U);  // The batch crosses the one-split boundary.
         for (const unsigned context : {8192U, 32768U, 131072U}) {

@@ -41,7 +41,7 @@ public:
                                                           bool sp3_experts, unsigned cold_layers,
                                                           MiniTensorWeights tensor_formats,
                                                           weight::microscaled::Nvfp4ScaleSearch narrow_policy,
-                                                          const std::filesystem::path& affine_dir) {
+                                                          const std::filesystem::path& affine_dir, bool keep_checkpoint_experts = false) {
         const auto roles = profile::resolve_resident_weight_roles(tensor_formats, storage, lowbit.inherited_pack);
         const bool pack_replaced = roles.head_replaced || roles.attention_replaced || roles.gate_replaced;
         if (pack_replaced) {
@@ -62,7 +62,8 @@ public:
         auto plan = MiniResidentWeightPlan::make(source, roles.compact, MiniForwardBackend::resident_row_pitch_rule(),
                                                  narrow_experts, pack, lowbit.decode_only,
                                                  narrow_policy, sp3_experts, cold_layers,
-                                                 mini_replaced_tensor_weights(tensor_formats), affine_dir);
+                                                 mini_replaced_tensor_weights(tensor_formats), affine_dir,
+                                                 keep_checkpoint_experts);
         if (pack) {
             std::cerr << "strix-lowbit-pack/v2 calibrated identity " << hex_prefix(pack->identity(), 32U)
                       << " matrices " << plan.prepacked() << '/' << pack->entries().size();

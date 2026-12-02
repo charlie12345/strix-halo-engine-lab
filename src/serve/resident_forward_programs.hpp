@@ -83,6 +83,11 @@ public:
 
     void set_step_token(std::optional<unsigned> token) { step_token_ = token; }
     void reset_step_graph() noexcept;
+    void select_expert_image(bool alternate) noexcept {
+        alternate_experts_ = alternate;
+        reset_decode_graphs();
+    }
+
 
     void invalidate_width_graphs() noexcept;
 
@@ -211,6 +216,11 @@ public:
         bool screened;
         bool taped{};
         bool compact{};
+        bool alternate_experts{};
+#if defined(__HIPCC__)
+        // A greedy slot window can select a different MoE launch at the same width.
+        bool greedy_slot_window{};
+#endif
         bool operator==(const WindowBinding&) const = default;
     };
     [[nodiscard]] bool admits_resident_window() const noexcept {
@@ -239,6 +249,28 @@ public:
     }
     [[nodiscard]] bool window_capturing() const noexcept { return window_lanes_ != nullptr; }
     [[nodiscard]] bool window_replayed() const noexcept { return window_replayed_; }
+    [[nodiscard]] bool greedy_slot_window() const noexcept {
+#if defined(__HIPCC__)
+        return greedy_slot_window_;
+#else
+        return false;
+#endif
+    }
+
+    template <class Work>
+    void with_greedy_slot_window(bool greedy, Work&& work) {
+#if defined(__HIPCC__)
+        struct Restore {
+            bool& active;
+            bool previous;
+            ~Restore() { active = previous; }
+        } restore{greedy_slot_window_, std::exchange(greedy_slot_window_, greedy)};
+#else
+        (void)greedy;
+#endif
+        work();
+    }
+
     [[nodiscard]] bool packs_resident_verify_dense() const noexcept {
         return window_lanes_ && window_program_ && window_program_->pack_dense;
     }
@@ -290,6 +322,10 @@ public:
         }
         auto binding = program.binding;
         binding.taped = taped;
+        binding.alternate_experts = alternate_experts_;
+#if defined(__HIPCC__)
+        binding.greedy_slot_window = greedy_slot_window_;
+#endif
         const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding);
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
@@ -432,10 +468,13 @@ public:
     }
 
 private:
+    void reset_decode_graphs() noexcept;
+
     Model& model_;
     device::native::Stream stream_;
     bool step_graphs_;
     bool cohort_step_graphs_ = false;
+    bool alternate_experts_ = false;
     std::optional<unsigned> step_token_;
     std::vector<unsigned> host_flags_;
     DeviceDecodeReadback decode_readback_;
@@ -458,7 +497,9 @@ private:
     exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};
 #endif
     const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+    bool greedy_slot_window_{};
+#else
     device::Profile resident_verify_profile_{};
 #endif
     const ResidentCohortLanes* window_lanes_{};        // set while a verify window program is captured

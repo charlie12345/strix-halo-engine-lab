@@ -250,7 +250,9 @@ void follow(Eng& eng, Channel& ch, const Hello& hello, std::uint32_t slots, std:
         const Control c = ch.exchange(reply);
         if (static_cast<Cmd>(c.cmd) == Cmd::shutdown) return;
         std::vector<std::uint32_t> prompt;
-        (void)replay(eng, ch, c, prompt, false, slots, capacity, cache ? &*cache : nullptr);
+        ch.with_failure_notice([&] {
+            (void)replay(eng, ch, c, prompt, false, slots, capacity, cache ? &*cache : nullptr);
+        });
     }
 }
 
@@ -263,7 +265,7 @@ public:
           mtp_on_(cfg_.mtp), chunk_(cfg_.prefill_chunk), g2_on_(cfg_.g2 && cfg_.mtp), calib_(cfg_.slots),
           owner_(queue_, cfg_.capacity, cfg_.slots,
               [this](strix::serve::SessionRuntime&) {
-                  try { control_turn(); }
+                  try { ch_.with_failure_notice([this] { control_turn(); }); }
                   catch (const std::exception& e) { failure_ = std::string("engine failure: ") + e.what(); throw; }
                   catch (...) { failure_ = "engine failure"; throw; }
               }, [this] { return drained_; }, [this] { return stop_.load(); },

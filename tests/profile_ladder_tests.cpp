@@ -1591,12 +1591,22 @@ void enumerate(const p::Engine& registered, EnumerationCount& count) {
     for (const auto& lever : registered.table)
         require(p::identity_defect(lever).empty(), tag + ": undeclared identity " + p::identity_defect(lever));
     std::vector<p::Lever> rows(registered.table.begin(), registered.table.end());
-    for (auto& row : rows)
-        if (p::ladder_judged(row)) {
-            row.ready.fill(true);
-            row.runnable.fill(true);
-            row.provisional.fill(false);
+    std::vector<p::DecodeWidthBand> width_bands(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        auto& row = rows[i];
+        if (!p::ladder_judged(row)) continue;
+        row.ready.fill(true);
+        row.runnable.fill(true);
+        row.provisional.fill(false);
+        if (row.decode_width) {
+            // Supply the synthetic width qualification as well as a timing row.
+            width_bands[i] = *row.decode_width;
+            width_bands[i].qualified = true;
+            row.decode_width = &width_bands[i];
+            for (auto& value : row.value)
+                if (!value.empty() && value != row.builtin) value = row.decode_width->image;
         }
+    }
     std::vector<p::LadderRow> grants;
     for (const auto& row : registered.ladder)
         if (row.incumbent) grants.push_back(row);

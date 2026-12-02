@@ -215,6 +215,8 @@ inline constexpr std::string_view kMiniMoeW4a4 = "inkling2-mini-moe-w4a4@1";
 // reads them as NVFP4 (4.5 instead of 8.25 bits per weight). The checkpoint's NVFP4 layers keep their bytes.
 // The optimal21 pack and the legacy value 1 (mse@2) each require their own Gate v2 and speed receipts.
 inline constexpr std::string_view kMiniExpertsNvfp4 = "moe.experts.mxfp8-nvfp4@1";
+inline constexpr std::string_view kMiniCodaWidthTrial = "optimal21-width";
+inline constexpr profile::DecodeWidthBand kMiniCodaWidthBand{kMiniCodaWidthTrial, "gfx1151", 1U, 1U, false};
 inline constexpr std::string_view kMiniExpertsAffine4 = "moe.experts.affine4-g16@1";
 
 // Exact lever, opt-in: the grouped MoE down projection of the HIP resident prefill stores a BF16 image of its sums and the
@@ -386,9 +388,10 @@ inline constexpr std::array<profile::Lever, 41> kMiniLevers{{
     {.name = kMiniExpertsNvfp4, .env = "STRIX_MOE_EXPERTS_NVFP4", .option = "",
      .value = {"", "optimal21", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, false}, .runnable = {false, true, false, true}, .target = "optimal21", .off = "0",
-     .source = "Startup receipt for the HIP gfx1151 NVFP4 coda image",
+     .source = "Startup receipt for the HIP gfx1151 NVFP4 coda image; optimal21-width is an explicit width trial",
      .omit_builtin_fingerprint = true,
-     .identity = {{{"0", "v1"}, {"1", "v1"}, {"optimal21", kMiniExpertsCodaIdentity}}}},
+     .identity = {{{"0", "v1"}, {"1", "v1"}, {"optimal21", kMiniExpertsCodaIdentity},
+                   {kMiniCodaWidthTrial, "nvfp4-coda-width-v1"}}}},
     {kMiniControllerPlanes, "STRIX_INK_CONTROLLER_PLANES", "--controller-planes", {}, "3", profile::Kind::bit_changing,
      {}, {false, true, false, true}, "1", "3", "awaits CUDA device identity and model qualification",
      true, {}, true, {}, {{{"3", "v1"}, {"1", "v1"}}}},

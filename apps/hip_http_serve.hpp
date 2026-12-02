@@ -444,7 +444,8 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
 inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const std::shared_ptr<const serve::BpeTokenizer>& tokenizer, serve::GenerationQueue& queue, serve::ApiConfig config,
     bool samples, std::atomic<bool>& failed, const std::function<void()>& before_listen,
-    const serve::ServiceFactory::ServeScoped* scoped, HttpConstraintRequests& constraints) {
+    const serve::ServiceFactory::ServeScoped* scoped, HttpConstraintRequests& constraints,
+    const std::shared_ptr<RtxStateImportRegistry>& rtx_import) {
     // The startup sampling policy is the private route's: "sample" serves a temperature through the engine's device
     // sampler (HipMtpCohortBackend::bind_sampler), any other policy refuses it in the API as there.
     config.sampling_policy = options.http_sampling_policy;
@@ -520,7 +521,13 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         if (!make_http_mtp_sampler(job.sampling, error, options)) throw std::invalid_argument(error);
         request.sampler_options = options.mtp.sampler_options;
     };
-    hooks.annotate = [table](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
+    hooks.annotate = [table, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
+        // CohortSession collects the finished step before it can admit another request into this lane.
+        if (state_import && result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
+            const auto& receipt = runner.lane(result.lane).result;
+            stats.cached_tokens = receipt.restored_tokens;
+            if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
+        }
         std::shared_ptr<MtpConstraintRow> row;
         {
             std::lock_guard<std::mutex> lock(table->mutex);
@@ -548,6 +555,9 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     config.engine_logprobs = logprobs_on;
     config.engine_logit_transforms = transforms_on;
     config.engine_routes = {};
+    if (rtx_import) config.engine_routes = [rtx_import](const serve::HttpRequest& request, serve::HttpResponseWriter& response) {
+        return handle_rtx_state_import_route(*rtx_import, request, response);
+    };
     const auto extra = config.capabilities_extra;
     const bool resident_runtime = drafts && spec::causal_resident_runtime_enabled();
     config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime](serve::Json& out) {
@@ -559,7 +569,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         out.set("speculation", drafts);
     };
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
-    QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
+    QwenHttpService service(options, api, session.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); });
     std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s, wide_verify=%s)\n",
                  std::string(options.serve_route).c_str(), wide_verify ? "on" : "off");
     run_http_service(options, service, before_listen, scoped);
@@ -568,9 +578,11 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
 inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::string engine_description,
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {},
     std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {}, std::function<void()> before_listen = {},
-    serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
+    serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr,
+    std::shared_ptr<RtxStateImportRegistry> rtx_import = {}) {
     return [&options, engine_description = std::move(engine_description), startup, assets,
-        supplied_tokenizer = std::move(supplied_tokenizer), before_listen, deployment = std::move(deployment), scoped](MtpBatchRunner& runner) {
+        supplied_tokenizer = std::move(supplied_tokenizer), before_listen, deployment = std::move(deployment), scoped,
+        rtx_import = std::move(rtx_import)](MtpBatchRunner& runner) {
         if(options.cache_readiness_recheck) options.cache_readiness_recheck();
         const auto tokenizer = supplied_tokenizer ? supplied_tokenizer : serve::BpeTokenizer::load_gguf(options.model_path);
         warm_up_batch_runner(runner, options);
@@ -611,8 +623,9 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 auto out=serve::parse_json(mirror->read());out.set("cache_policy",policy);return out.dump();
             };
         }
-        config.engine_routes = [&runner, enabled = options.session_management_requested](const serve::HttpRequest& request, serve::HttpResponseWriter& response) {
-            return handle_session_route(enabled, runner.session_run, request, response);
+        config.engine_routes = [&runner, rtx_import, enabled = options.session_management_requested](const serve::HttpRequest& request, serve::HttpResponseWriter& response) {
+            if (handle_session_route(enabled, runner.session_run, request, response)) return true;
+            return rtx_import && handle_rtx_state_import_route(*rtx_import, request, response);
         };
         config.stop_tokens.push_back(tokenizer->eos_token());
         if (const auto end = tokenizer->find("<|endoftext|>"); end != UINT32_MAX) config.stop_tokens.push_back(end);
@@ -649,7 +662,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         std::atomic<bool> failed{false};
         if (serve_route_cohort(options)) {
             serve_http_cohort(options, runner, tokenizer, queue, std::move(config), samples, failed, before_listen, scoped,
-                              constraints);
+                              constraints, rtx_import);
             return;
         }
         // Qwen native-control binding begin.
@@ -728,6 +741,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 stats.frame_shadow = result.frame_shadow;
                 stats.constraint = result.constraint;
                 if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
+                if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
                 stats.engine_extra.push_back({"batch_service","{"+batch_service_receipt(result.service)+"}"});
                 stats.engine_extra.push_back({"shared_execution",result.shared_execution.json()});
                 if(!result.final_state_digest.empty()) {
@@ -805,7 +819,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         serve::NativeBatchOwner owner(queue, options.context_tokens, static_cast<std::uint32_t>(capacity), std::move(native));
         // Qwen native-control binding end.
         serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
-        QwenHttpService service(options, api, owner.runtime(), false, runner.slots(), [&] { return failed.load(); });
+        QwenHttpService service(options, api, owner.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); });
         run_http_service(options, service, before_listen, scoped);
     };
 }

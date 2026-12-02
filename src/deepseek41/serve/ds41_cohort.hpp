@@ -41,6 +41,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -189,6 +190,12 @@ public:
     // One call reads the whole piece the decoder hands (the device prefill plans its own pieces inside the call).
     [[nodiscard]] PromptPieceRule prefill_piece_rule() const { return PromptPieceRule{0U, 0U}; }
     [[nodiscard]] std::uint64_t prefill_call_chunk_rows(std::uint64_t rows) const { return rows; }
+
+    void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward)
+        requires requires(Ops& ops) { ops.with_decode_overlap(overlap, forward); }
+    {
+        ops_.with_decode_overlap(overlap, forward);
+    }
 
     // ---- one row per lane
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,

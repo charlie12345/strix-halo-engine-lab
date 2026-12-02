@@ -10,6 +10,7 @@
 #include "strix/cuda_core/dense_big.hpp"
 #include "strix/cuda_core/dense_prefill.hpp"
 #include "strix/cuda_core/dense.hpp"
+#include "bf16_row_abi.hpp"
 #include "row_plan.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/lowprec/prefill_gemm.hpp"
@@ -150,8 +151,29 @@ __device__ __forceinline__ int swz_mask(std::uint32_t row) {
     else return (row & 1) | (((row >> 1) & 1) << 3);
 }
 
-template <int T, int NT, int BKB, int MT = 4, int OutWarps = 2>
-__device__ __forceinline__ void load_unit(const BigArgs& a, std::uint16_t* sbase, std::uint32_t o0, std::uint32_t r0, std::uint32_t kb) {
+template <int T>
+__device__ __forceinline__ void split_pair(float x0, float x1, std::uint32_t (&words)[T]) {
+    const auto bits = [](__nv_bfloat162 pair) {
+        return static_cast<std::uint32_t>(__bfloat16_as_ushort(pair.x)) |
+               (static_cast<std::uint32_t>(__bfloat16_as_ushort(pair.y)) << 16);
+    };
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(x0, x1);
+    words[0] = bits(hi);
+    if constexpr (T > 1) {
+        const auto h = __bfloat1622float2(hi);
+        const float r0 = __fsub_rn(x0, h.x), r1 = __fsub_rn(x1, h.y);
+        const __nv_bfloat162 mid = __floats2bfloat162_rn(r0, r1);
+        words[1] = bits(mid);
+        if constexpr (T > 2) {
+            const auto m = __bfloat1622float2(mid);
+            words[2] = bits(__floats2bfloat162_rn(__fsub_rn(r0, m.x), __fsub_rn(r1, m.y)));
+        }
+    }
+}
+
+template <int T, int NT, int BKB, int MT = 4, int OutWarps = 2, bool Direct = false>
+__device__ __forceinline__ void load_unit(const BigArgs& a, std::uint16_t* sbase, std::uint32_t o0,
+                                          std::uint32_t r0, std::uint32_t kb, const float* input = nullptr) {
     using C = Cfg<T, NT, BKB, MT, OutWarps>;
     static_assert(C::Outputs * C::RU % C::Threads == 0 && C::BN * C::RU % C::Threads == 0);
     const std::uint32_t tid = threadIdx.x;
@@ -163,14 +185,34 @@ __device__ __forceinline__ void load_unit(const BigArgs& a, std::uint16_t* sbase
         const std::uint16_t* src = a.A + static_cast<std::size_t>(orow) * a.in + kb * 32 + u * 4;
         cp8(sb + (r * C::UK + ((u ^ swz_mask<BKB>(r)) * 4)) * 2, src);
     }
-#pragma unroll
-    for (int t = 0; t < T; ++t)
+    if constexpr (Direct) {
 #pragma unroll
         for (int i = 0; i < C::BN * C::RU / C::Threads; ++i) {
             const std::uint32_t idx = tid + C::Threads * i, r = idx / C::RU, u = idx % C::RU;
-            const std::uint16_t* src = a.P + (static_cast<std::size_t>(t) * a.rows_pad + r0 + r) * a.in + kb * 32 + u * 4;
-            cp8(sb + (C::A_ELEMS + (t * C::BN + r) * C::UK + ((u ^ swz_mask<BKB>(r)) * 4)) * 2, src);
+            float4 values{};
+            if (r0 + r < a.rows) {
+                const auto* src = input + static_cast<std::size_t>(r0 + r) * a.in + kb * 32 + u * 4;
+                values = *reinterpret_cast<const float4*>(src);
+            }
+            std::uint32_t low[T], high[T];
+            split_pair(values.x, values.y, low);
+            split_pair(values.z, values.w, high);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                auto* dst = sbase + C::A_ELEMS + (t * C::BN + r) * C::UK + (u ^ swz_mask<BKB>(r)) * 4;
+                *reinterpret_cast<uint2*>(dst) = make_uint2(low[t], high[t]);
+            }
         }
+    } else {
+#pragma unroll
+        for (int t = 0; t < T; ++t)
+#pragma unroll
+            for (int i = 0; i < C::BN * C::RU / C::Threads; ++i) {
+                const std::uint32_t idx = tid + C::Threads * i, r = idx / C::RU, u = idx % C::RU;
+                const std::uint16_t* src = a.P + (static_cast<std::size_t>(t) * a.rows_pad + r0 + r) * a.in + kb * 32 + u * 4;
+                cp8(sb + (C::A_ELEMS + (t * C::BN + r) * C::UK + ((u ^ swz_mask<BKB>(r)) * 4)) * 2, src);
+            }
+    }
 }
 
 // Epilogue of big_kernel and big_kernel_f8: fragment slot [mt][nt][h * 2 + j] = element (out o0 + wm 64 + mt 16 + h 8 + g,
@@ -236,118 +278,51 @@ __global__ void __launch_bounds__(4 * OutWarps * 32, 1) big_kernel(const BigArgs
         tx = grp * a.group + rem % gsz;
     }
     const std::uint32_t o0 = tx * C::Outputs, r0 = ty * C::BN;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
-    const int swz = swz_mask<BKB>(g);  // (row & 3) == (g & 3) for every row this thread reads
-    static_assert(OutWarps == 1 || OutWarps == 2);
-    const int wm = warp & (OutWarps - 1), wn = warp >> (OutWarps - 1);
-    float S[MT][NT][4], acc[MT][NT][4];
-#pragma unroll
-    for (int i = 0; i < MT; ++i)
-#pragma unroll
-        for (int j = 0; j < NT; ++j)
-#pragma unroll
-            for (int k = 0; k < 4; ++k) S[i][j][k] = acc[i][j][k] = 0.0f;
+#include "big_tile_body.inc"
+}
 
-    const std::uint32_t nkb = a.nkb;
-    std::uint32_t nload = 0;
+struct FusedBf16Rows {
+    struct Projection {
+        const std::uint16_t* weights;
+        float* output;
+        unsigned outputs, end_tile;
+    };
+    Projection projections[kMaxBf16RowProjections];
+    const float* input;
+    unsigned width, rows;
+};
+
+template <int T, bool RoundBf16>
+using FusedBf16Tile = Tall16<false, T, 1, kChain, 1, RoundBf16, 2, 1>;
+
+template <int T, bool RoundBf16>
+__global__ void __launch_bounds__(FusedBf16Tile<T, RoundBf16>::Threads) fused_bf16_rows_kernel(
+    const __grid_constant__ FusedBf16Rows call) {
+    using C = FusedBf16Tile<T, RoundBf16>;
+    __shared__ __align__(16) std::uint16_t smem[C::SMEM / sizeof(std::uint16_t)];
+    unsigned projection = 0, first_tile = 0;
 #pragma unroll
-    for (int s = 0; s < C::STAGES - 1; ++s) {
-        if (nload < nkb) load_unit<T, NT, BKB, MT, OutWarps>(a, smem + s * C::STAGE_ELEMS, o0, r0, a.kbs[nload]);
-        ++nload;
-        cp_commit();
-    }
-    std::uint32_t n = 0;
-    std::uint32_t seg_begin = 0;
-    for (std::uint32_t seg = 0; seg < a.nseg; ++seg) {
-        const std::uint32_t seg_stop = a.seg_end[seg];
-        for (; n < seg_stop; ++n) {
-            cp_wait<C::STAGES - 2>();
-            __syncthreads();
-            if (nload < nkb) load_unit<T, NT, BKB, MT, OutWarps>(a, smem + (nload % C::STAGES) * C::STAGE_ELEMS, o0, r0, a.kbs[nload]);
-            ++nload;
-            cp_commit();
-            const std::uint16_t* sA = smem + (n % C::STAGES) * C::STAGE_ELEMS;
-            const std::uint16_t* sB = sA + C::A_ELEMS;
-#pragma unroll
-            for (int blk = 0; blk < BKB; ++blk) {
-            float scl[MT][2];
-            [[maybe_unused]] float part[MT][NT][4];
-            if constexpr (MODE == kFold) {
-                const std::uint32_t kb = a.kbs[n] + blk;
-                const std::uint32_t nb = a.in >> 5;
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const std::uint32_t orow = min(o0 + wm * (16 * MT) + mt * 16 + h * 8 + g, a.out - 1);
-                        scl[mt][h] = __ldg(a.scales + static_cast<std::size_t>(orow) * nb + kb);
-                    }
-#pragma unroll
-                for (int i = 0; i < MT; ++i)
-#pragma unroll
-                    for (int j = 0; j < NT; ++j)
-#pragma unroll
-                        for (int k = 0; k < 4; ++k) part[i][j][k] = 0.0f;
-            }
-#pragma unroll
-            for (int s = 0; s < 2; ++s) {
-                const int pu = (blk * 8 + 2 * q + s) ^ swz;
-                uint2 af[MT][2];
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h)
-                        af[mt][h] = *reinterpret_cast<const uint2*>(sA + (wm * (16 * MT) + mt * 16 + h * 8 + g) * C::UK + pu * 4);
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    uint2 bf[T];
-#pragma unroll
-                    for (int t = 0; t < T; ++t)
-                        bf[t] = *reinterpret_cast<const uint2*>(sB + (t * C::BN + wn * NT * 8 + nt * 8 + g) * C::UK + pu * 4);
-#pragma unroll
-                    for (int mt = 0; mt < MT; ++mt) {
-                        const std::uint32_t av[4] = {af[mt][0].x, af[mt][1].x, af[mt][0].y, af[mt][1].y};
-#pragma unroll
-                        for (int t = T - 1; t >= 0; --t) {
-                            if constexpr (MODE == kFold) mma<F16>(part[mt][nt], av, bf[t].x, bf[t].y);
-                            else mma<F16>(acc[mt][nt], av, bf[t].x, bf[t].y);
-                        }
-                    }
-                }
-            }
-            if constexpr (MODE == kFold) {
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) {
-                        acc[mt][nt][0] = __fadd_rn(acc[mt][nt][0], __fmul_rn(scl[mt][0], part[mt][nt][0]));
-                        acc[mt][nt][1] = __fadd_rn(acc[mt][nt][1], __fmul_rn(scl[mt][0], part[mt][nt][1]));
-                        acc[mt][nt][2] = __fadd_rn(acc[mt][nt][2], __fmul_rn(scl[mt][1], part[mt][nt][2]));
-                        acc[mt][nt][3] = __fadd_rn(acc[mt][nt][3], __fmul_rn(scl[mt][1], part[mt][nt][3]));
-                    }
-            }
-            }  // blk
+    for (unsigned i = 0; i + 1U < kMaxBf16RowProjections; ++i) {
+        if (blockIdx.x >= call.projections[i].end_tile) {
+            first_tile = call.projections[i].end_tile;
+            projection = i + 1U;
         }
-        // segment end: S = S + acc (the first segment initialises S), acc = 0
-#pragma unroll
-        for (int i = 0; i < MT; ++i)
-#pragma unroll
-            for (int j = 0; j < NT; ++j)
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    S[i][j][k] = seg == 0 ? acc[i][j][k] : __fadd_rn(S[i][j][k], acc[i][j][k]);
-                    acc[i][j][k] = 0.0f;
-                }
-        seg_begin = seg_stop;
     }
-    (void)seg_begin;
-    cp_wait<0>();
-    // epilogue: c0,c1 = (out g, rows 2q, 2q+1), c2,c3 = (out g + 8, ...)
-    big_epilogue<NT, RoundBf16, MT>(a, o0, r0, wm, wn, g, q, [&](int mt, int nt, int k, int) {
-        float v = S[mt][nt][k];
-        if constexpr (MODE == kSplit) v = __fmul_rn(v, a.gscale);
-        return v;
-    });
+    const auto p = call.projections[projection];
+    BigArgs a{};
+    a.A = p.weights;
+    a.y = p.output;
+    a.in = call.width;
+    a.out = p.outputs;
+    a.rows = call.rows;
+    a.nseg = core::tall::Bf16ExactPlan::segments;
+    a.nkb = call.width / C::UK;
+    const std::uint32_t o0 = (blockIdx.x - first_tile) * C::Outputs, r0 = blockIdx.y * C::BN;
+    constexpr bool F16 = false;
+    constexpr int NT = 1, MODE = kChain, BKB = 1, MT = 2, OutWarps = 1;
+#define STRIX_DENSE_BIG_DIRECT_INPUT
+#include "big_tile_body.inc"
+#undef STRIX_DENSE_BIG_DIRECT_INPUT
 }
 
 
@@ -1122,6 +1097,35 @@ cudaError_t dense_big_bf16_compact(const DenseWeight& w, const BigAct& a, float*
         a.terms != 3 || a.f4 || a.f8 || (epi != BigEpi::none && epi != BigEpi::round_bf16))
         return cudaErrorInvalidValue;
     return dense_big_gemm_impl(w, a, y, nullptr, epi, s, ctx, Bf16Tile::compact);
+}
+
+cudaError_t dense_big_bf16_fused_rows(const Bf16DenseRowGroup& group, unsigned rows,
+                                     core::Bf16Operand operand, cudaStream_t stream) {
+    if (!detail::fused_bf16_rows_admitted(group, rows)) return cudaErrorInvalidValue;
+    FusedBf16Rows call{};
+    call.input = group.input;
+    call.width = group.input_width;
+    call.rows = rows;
+    unsigned tiles = 0;
+    constexpr unsigned tile_outputs = FusedBf16Tile<3, false>::Outputs;
+    for (std::size_t i = 0; i < group.projections.size(); ++i) {
+        const auto& p = group.projections[i];
+        tiles += 1U + (p.outputs - 1U) / tile_outputs;
+        call.projections[i] = {p.weights, p.output, p.outputs, tiles};
+    }
+    for (auto i = group.projections.size(); i < kMaxBf16RowProjections; ++i)
+        call.projections[i].end_tile = tiles;
+
+    const auto launch = [&]<int Terms, bool Round>() {
+        using C = FusedBf16Tile<Terms, Round>;
+        const dim3 grid(tiles, (rows + C::BN - 1U) / C::BN);
+        fused_bf16_rows_kernel<Terms, Round><<<grid, C::Threads, 0, stream>>>(call);
+        return cudaGetLastError();
+    };
+    const bool round = group.projections.front().round_bf16;
+    if (core::exact_bf16_planes(operand) == 1)
+        return round ? launch.template operator()<1, true>() : launch.template operator()<1, false>();
+    return round ? launch.template operator()<3, true>() : launch.template operator()<3, false>();
 }
 
 #if defined(STRIX_B4_CUDA_FIXTURE)

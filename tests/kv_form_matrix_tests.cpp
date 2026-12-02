@@ -13,6 +13,7 @@
 #include "strix/serve/resident_kv.hpp"
 
 #include "strix/deepseek41_pair_defaults.hpp"
+#include "strix/ernie/pair_session.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profiles/qwen.hpp"
@@ -297,12 +298,16 @@ void bind_main_flag() {
         check(refused, "hy4 --kv int4 refused with the table state");
     }
     {
-        std::vector<std::string> args{"strix-ernie-rank", "--kv", "bf16", "--profile", "fast"};
-        std::vector<char*> argv;
-        for (auto& a : args) argv.push_back(a.data());
-        int argc = int(argv.size());
-        const auto res = kf::bind_main(argc, argv.data(), kf::Engine::ernie, kf::Backend::hip);
-        check(argc == 3 && res.precision == kvp::Precision::bf16, "ernie --kv bf16 accepted and stripped");
+        std::vector<std::string> args{"--kv=bf16"};
+        strix::ernie::pair::Settings settings;
+        strix::ernie::pair::resolve_profile(args, settings, [](std::string_view) { return nullptr; });
+        kvp::Request req;
+        const auto unused = [] { return ""; };
+        check(args.size() == 1U && kvp::take(args.front(), unused, req), "ernie accepts --kv=bf16");
+        const auto res = kf::resolve(kf::Engine::ernie, kf::Backend::hip, settings.product.profile, req);
+        check(res.source == kvp::Source::explicit_option && res.precision == kvp::Precision::bf16 &&
+                  res.json().find("\"tier\":\"fast\"") != std::string::npos,
+              "ernie receipt carries the resolved profile and explicit native form");
     }
     {
         kvp::Request req;
@@ -314,6 +319,25 @@ void bind_main_flag() {
             refused = std::string(e.what()).find("model-defined") != std::string::npos;
         }
         check(refused, "ds41 --kv int4 refused as model-defined KV");
+    }
+}
+
+void latent_layouts_and_gates() {
+    using strix::profile::Name;
+    for (const auto backend : {kf::Backend::hip, kf::Backend::cuda}) {
+        const auto& ernie = kf::row(kf::Engine::ernie, backend);
+        const auto& mla = ernie.geometry;
+        const auto& hca = ernie.compressed_geometry;
+        check(mla.valid() && mla.store == rf::Store::latent && mla.span() == 512U && mla.bf16_tail == 64U &&
+              rf::position_bytes(rf::Form::kv8, mla) == 704U, "ERNIE MLA stores 512 latent features plus the BF16 rotary tail");
+        check(hca.valid() && hca.store == rf::Store::latent && hca.span() == 448U && hca.bf16_tail == 64U &&
+              rf::position_bytes(rf::Form::kv8, hca) == 632U, "ERNIE HCA stores its own compressed row geometry");
+        check(kf::device_mask(ernie) == 0U, "ERNIE row geometries do not advertise compact device KV");
+    }
+    for (const auto engine : {kf::Engine::gemma, kf::Engine::nemotron}) {
+        const auto& row = kf::row(engine, kf::Backend::hip);
+        check(row.cell(kvp::Precision::int8).gate == kf::Gate::turbo, "global INT8 decode mirror holds a TURBO gate");
+        check(kf::tier_default(row, Name::turbo) == kvp::Precision::fp32, "global INT8 mirror still needs a timed decode band");
     }
 }
 
@@ -777,6 +801,7 @@ int main() {
     codec_and_read();
     exact_unchanged();
     bind_main_flag();
+    latent_layouts_and_gates();
     inkling_fp8_policy();
     grouped_fp8_layout();
     mapped_host_tail();

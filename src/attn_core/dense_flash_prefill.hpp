@@ -89,6 +89,7 @@
 #include "relative_bias.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/long_context_plan.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hip/legacy_launch.hpp"
 
 namespace strix::attn_core::dense {
@@ -140,6 +141,23 @@ template <class P> concept DensePagedPieces = requires(const typename P::Args& a
 template <class P> concept DenseRopeKey = requires { P::kRope; };
 template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
 template <class P> concept DenseFarNear = requires { P::kFarNearPrefill; } && P::kFarNearPrefill;
+
+// Linear BF16 decode with three query heads staged together is the measured
+// high-register shape. Keep other shapes on their own schedules.
+template <class P>
+concept DenseSingleQuerySplit = P::kOp == tile::Operand::bf16 && DenseValueRows<P> && DenseScoreBias<P> && DenseSink<P> &&
+    P::Shape::dim == 128U && P::Shape::group == 3U && P::Shape::split == 1U && P::Shape::positions == 16U &&
+    !DensePagedPieces<P> && !DenseCanonicalDecode<P> && !DenseFarNear<P> && terms_of<P>::value == 1U &&
+    !requires(typename P::Args a) { P::read_kv_tile(a, 0U, 0U, 0U); } &&
+    !requires(typename P::Args a) { P::bind_device_step(a); } &&
+    !requires { P::kCohortDecode; };
+
+template <DenseSingleQuerySplit P>
+struct SingleQueryAccumulatorPolicy : P {
+    static constexpr bool kSingleQueryAccumulator = true;
+
+    __host__ __device__ static bool valid(const typename P::Args& a) { return P::rows(a) == 1U && P::valid(a); }
+};
 
 template <class P> constexpr unsigned positions_per_block() {
     return DenseCanonicalDecode<P> ? 1U : P::Shape::positions;
@@ -198,6 +216,8 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     // One head-dim slice per row tile: the QK scores stay in registers (no partial-sum LDS pass, one barrier less).
     constexpr bool kLaneScores = !Two && S::split == 1U;
     constexpr bool cohort = requires { P::kCohortDecode; };
+    constexpr bool single_query = requires { P::kSingleQueryAccumulator; };
+    static_assert(!single_query || (DenseSingleQuerySplit<P> && kLaneScores));
     static_assert(!cohort || (kLaneScores && VRows), "cohort decode uses one wave per query and row-major V");
     [[maybe_unused]] constexpr unsigned KR = rope_of<P>(), KN = D - KR;  // key columns from key() / from rope_key()
     static_assert(!Two || (!VRows && KR == 0U), "row-major V and the shared rope key are one-term traits");
@@ -209,18 +229,18 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     __shared__ __attribute__((aligned(16))) float part[S::waves * 16 * SP];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5, rr = lane & 15U, hw = lane >> 4;
     const unsigned tile = wave / S::split, piece = wave % S::split;
-    if (!P::valid(a)) {
+    if (!P::valid(a) || (single_query && (!ws || splits <= 1U || block_x != 0U))) {
         if (!tid) atomicOr(P::failure(a), 2U);
         return;
     }
     constexpr unsigned positions = positions_per_block<P>();
-    const unsigned rows = P::rows(a), blocks = (rows + positions - 1U) / positions;
+    const unsigned rows = single_query ? 1U : P::rows(a), blocks = (rows + positions - 1U) / positions;
     const unsigned p0 = P::position(a), window = P::window(a);
     CausalPrefillTile tile_pos{blocks - 1U - block_x, blockIdx.y};
     if constexpr (LongestFirst && !requires { P::key_range(a); }) {
         if (window == 0U) tile_pos = longest_first_tile(blockIdx.y * blocks + block_x, blocks, gridDim.y);
     }
-    const unsigned kvh = tile_pos.head, row_base = tile_pos.row_block * positions;
+    const unsigned kvh = tile_pos.head, row_base = single_query ? 0U : tile_pos.row_block * positions;
     const unsigned block_rows = min(positions, rows - row_base);
     const unsigned pos_first = p0 + row_base, pos_last = pos_first + block_rows - 1U;
     const auto key_range = [&] {
@@ -241,7 +261,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             kt_end = (plan.chunk_end(blockIdx.z) + 15U) & ~15U;
         }
     }
-    bool write_partial = splits > 1U;
+    bool write_partial = single_query || splits > 1U;
     const unsigned split_index = DenseFarNear<P> ? (FarOnly ? 0U : 1U) : blockIdx.z;
     if constexpr (DenseCanonicalDecode<P>) {
         static_assert(!fixed_keys && !DenseFarNear<P>);
@@ -263,7 +283,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     }
     // Cohort waves keep the one-row decode fragment coordinates while sharing LDS.
     const unsigned head = kvh * S::group + tile % S::group;
-    const unsigned sub = tile / S::group * (cohort ? 1U : 16U);
+    const unsigned sub = single_query ? 0U : tile / S::group * (cohort ? 1U : 16U);
     bool wave_live = sub < block_rows;
     [[maybe_unused]] DecodeKeyPartition partition{};
     [[maybe_unused]] unsigned row_split = 0U;
@@ -280,7 +300,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     }
     const unsigned tile_last = fixed_keys ? key_last : pos_first + min(sub + (cohort ? 0U : 15U), block_rows - 1U);
     const unsigned tile_lo = fixed_keys ? fixed.begin : window_lo(pos_first + sub, window);
-    const unsigned my_row = row_base + sub + (cohort ? 0U : rr), my_pos = p0 + my_row;
+    const unsigned my_row = row_base + sub + (cohort || single_query ? 0U : rr), my_pos = p0 + my_row;
     const unsigned my_lo = [&] {
         if constexpr (requires { P::row_key_range(a, my_row); })
             return P::row_key_range(a, my_row < rows ? my_row : rows - 1U).begin;
@@ -288,7 +308,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             return fixed_keys ? fixed.begin : window_lo(my_pos, window);
     }();
     const unsigned my_last = fixed_keys ? key_last : my_pos;
-    const bool live = wave_live && (cohort ? rr == 0U : sub + rr < block_rows);
+    const bool live = wave_live && (cohort || single_query ? rr == 0U : sub + rr < block_rows);
     const unsigned d0 = piece * S::slice;
     bool bad_half = false;
     Frag qf[F];
@@ -389,9 +409,20 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     };
     constexpr float neg_inf = -__builtin_huge_valf();
     float maximum = neg_inf, denominator = 0.0F;
-    Acc acc[F];
+    // WMMA PV output slot e in half h is query row 2*e+h. With
+    // one query only slot zero of the low half can reach the partial.
+    // Pass its old value as C[0] and drop the other seven cells between
+    // tiles. Each WMMA output uses only its corresponding C cell.
+    std::conditional_t<single_query, float, Acc> acc[F];
 #pragma unroll
-    for (unsigned f = 0; f < F; ++f) acc[f] = tile::acc_zero();
+    for (unsigned f = 0; f < F; ++f) {
+        if constexpr (single_query) acc[f] = 0.0F;
+        else acc[f] = tile::acc_zero();
+    }
+    const auto acc_component = [&](unsigned f, unsigned e) {
+        if constexpr (single_query) return acc[f];
+        else return acc[f][e];
+    };
     // Projected bias: the weights transposed to [d][k] in LDS once per work-group, this lane's row features in registers.
     constexpr bool Proj = !FarOnly && DenseProjectedBias<P>;
     constexpr bool ImageBias = !FarOnly && DenseScoreBias<P>;
@@ -612,20 +643,26 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 // and failure word: hip_dense_flash_bench cases xn / xo / xt (NaN payloads in V, an FP32 PV overflow
                 // followed by alpha 0 and tied maxima, subnormal products and signed zeros).
                 const bool rescale = __any(alpha != 1.0F);
-                float scale[8] = {};
+                constexpr unsigned pv_components = single_query ? 1U : 8U;
+                float scale[pv_components] = {};
                 if (DenseRescaleProbe<P> || rescale) {
 #pragma unroll
-                    for (unsigned e = 0; e < 8; ++e) scale[e] = __shfl(alpha, int(2U * e + hw), 32);
+                    for (unsigned e = 0; e < pv_components; ++e) scale[e] = __shfl(alpha, int(2U * e + hw), 32);
                 }
 #pragma unroll
                 for (unsigned f = 0; f < F; ++f) {
-                    Acc c = acc[f];
+                    Acc c;
+                    if constexpr (single_query) {
+                        c = tile::acc_zero();
+                        c[0] = acc[f];
+                    } else c = acc[f];
                     [[maybe_unused]] const Acc incoming = c;
                     if (rescale) {
 #pragma unroll
-                        for (unsigned e = 0; e < 8; ++e) c[e] *= scale[e];
+                        for (unsigned e = 0; e < pv_components; ++e) c[e] *= scale[e];
                     }
                     if constexpr (DenseRescaleProbe<P>) {
+                        static_assert(!single_query);
                         Acc incumbent = incoming;
 #pragma unroll
                         for (unsigned e = 0; e < 8; ++e) incumbent[e] *= scale[e];
@@ -641,7 +678,9 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                                 if (kt + i < tile_lo || kt + i > tile_last) value[i] = 0U;
                         }
                     }
-                    acc[f] = tile::mma<O>(pa, value, c);
+                    const Acc next = tile::mma<O>(pa, value, c);
+                    if constexpr (single_query) acc[f] = next[0];
+                    else acc[f] = next;
                 }
             } else {
                 float scale[8];
@@ -702,11 +741,11 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         if (wave_live) {
             float* acc_ws = ws + ((std::size_t(split_index) * rows + row_base + sub) * heads + head) * D + d0;
 #pragma unroll
-            for (unsigned e = 0; e < 8; ++e) {
+            for (unsigned e = 0; e < (single_query ? 1U : 8U); ++e) {
                 if (sub + 2U * e + hw >= block_rows) continue;
                 float* o = acc_ws + std::size_t(2U * e + hw) * heads * D;
 #pragma unroll
-                for (unsigned f = 0; f < F; ++f) o[16U * f + rr] = acc[f][e];
+                for (unsigned f = 0; f < F; ++f) o[16U * f + rr] = acc_component(f, e);
             }
             if (live && piece == 0U && hw == 0U) {
                 float* st = ws + std::size_t(splits) * rows * heads * D + ((std::size_t(split_index) * rows + my_row) * heads + head) * 2U;
@@ -718,7 +757,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     }
     if (wave_live) {
 #pragma unroll
-        for (unsigned e = 0; e < 8; ++e) {
+        for (unsigned e = 0; e < (single_query ? 1U : 8U); ++e) {
             const unsigned r = sub + (cohort ? 0U : 2U * e + hw);
             float total = __shfl(denominator, int(2U * e + hw), 32);
             [[maybe_unused]] const float row_max = DenseSink<P> ? __shfl(maximum, int(2U * e + hw), 32) : 0.0F;
@@ -732,8 +771,8 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
 #pragma unroll
                 for (unsigned f = 0; f < F; ++f) {
                     float value;
-                    if constexpr (DenseRebasedSink<P>) value = rebase.divide(acc[f][e], total);
-                    else value = acc[f][e] / total;
+                    if constexpr (DenseRebasedSink<P>) value = rebase.divide(acc_component(f, e), total);
+                    else value = acc_component(f, e) / total;
                     bad_value |= (__builtin_bit_cast(unsigned, value) & 0x7f800000U) == 0x7f800000U;
                     o[16U * f + rr] = value;
                 }
@@ -744,13 +783,16 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     if (bad_half) atomicOr(P::failure(a), 4U);
 }
 // Occupancy target (waves per SIMD): the highest whose VGPR budget holds the key loop without spills
-// (dense_flash_budget.hpp; placement only, same bits).
-template <class P> constexpr unsigned waves_per_eu() {
+// (dense_flash_budget.hpp; placement only, same bits). A score-bias policy also carries its lane's bias[8] of the next
+// key tile across the loop (fetch_bias above). The far segment skips that image.
+template <class P, bool FarOnly = false> constexpr unsigned waves_per_eu() {
     if constexpr (requires { P::kWavesPerEu; }) return P::kWavesPerEu;
-    else return occupancy_target(P::Shape::frags, P::Shape::per_thread, terms_of<P>::value, P::Shape::waves);
+    else return occupancy_target(P::Shape::frags, P::Shape::per_thread, terms_of<P>::value, P::Shape::waves,
+                                 !FarOnly && DenseScoreBias<P> ? kScoreBiasVgprs : 0U);
 }
 template <class P, bool LongestFirst = false, bool FarOnly = false>
-__global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<P>()))) void flash_prefill(
+__global__ __launch_bounds__(P::Shape::threads)
+    __attribute__((amdgpu_waves_per_eu(waves_per_eu<P, FarOnly>()))) void flash_prefill(
     typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles) {
     if constexpr (requires { P::bind_device_step(a); }) {
         splits = P::bind_device_step(a);
@@ -850,7 +892,18 @@ inline std::conditional_t<CheckLaunch, hipError_t, void> launch(
             else return;
         }
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_prefill<P>, grid, dim3(S::threads), 0, stream, a, ws, splits, seg_tiles);
+    bool single_query = false;
+    if constexpr (DenseSingleQuerySplit<P> && !requires { P::kSingleQueryAccumulator; } && !DenseRescaleProbe<P>) {
+        static const bool enabled = envcfg::flag("STRIX_HIP_FLASH_SINGLE_QUERY_ACCUMULATOR", false);
+        single_query = enabled && rows == 1U && splits > 1U;
+        if (single_query) {
+            using Single = SingleQueryAccumulatorPolicy<P>;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_prefill<Single>, grid, dim3(S::threads), 0, stream, a, ws, splits, seg_tiles);
+        }
+    }
+    if (!single_query) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_prefill<P>, grid, dim3(S::threads), 0, stream, a, ws, splits, seg_tiles);
+    }
     if constexpr (CheckLaunch) {
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
     }

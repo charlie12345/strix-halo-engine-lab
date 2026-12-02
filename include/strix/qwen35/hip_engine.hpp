@@ -304,6 +304,10 @@ public:
     // null and read_top carries the split argmax. The committed state is sliced to this rank's heads (one way).
     using TpGather = strix::pair::GatherFn;
     void enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits = false);
+    // Reuse the installed TP weights and buffers across independent target-only
+    // requests. Start at an empty replica, then slice its newly committed prompt.
+    void begin_tp_prompt();
+    void begin_tp_decode();
     [[nodiscard]] bool tp_on() const;
     [[nodiscard]] std::string tp_receipt() const;  // shares per tensor class, gathers per token
 

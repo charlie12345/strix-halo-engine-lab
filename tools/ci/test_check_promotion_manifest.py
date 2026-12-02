@@ -5,7 +5,11 @@ import tempfile
 import unittest
 from unittest import mock
 
-from check_promotion_manifest import DESIGNATED_PROMOTION, GATE_FIELDS, header, seal, validate, validate_legacy_limits, validate_sources
+from check_profile_receipts import check_doc_links
+from check_promotion_manifest import (
+    DESIGNATED_PROMOTION, GATE_FIELDS, LITERAL, check_lossy_builtins, header, seal, validate,
+    validate_legacy_limits, validate_sources,
+)
 
 
 class PromotionTests(unittest.TestCase):
@@ -104,6 +108,37 @@ class PromotionTests(unittest.TestCase):
         for assignment in ("regime.promotion = promotion_scope(wanted, d, m, r, 1U);", "o.promotion = scope;",
                            "rows[0].promotion = x;", "make().promotion = x;", "if (a.promotion == b) {}"):
             self.assertIsNone(DESIGNATED_PROMOTION.search(assignment), assignment)
+
+    def test_lossy_builtin_guard(self):
+        inkling = "include/strix/profiles/inkling2_mini.hpp"
+        row = '{.name = kMiniServedCliRoute, .value = {}, .builtin = "1", .kind = profile::Kind::bit_changing}'
+        check_lossy_builtins(inkling, row)
+        check_lossy_builtins("new.hpp", row.replace("bit_changing", "exact"))
+        check_lossy_builtins("new.hpp", row.replace('"1"', '"0"'))
+        source = f'// {row}\nconst auto example = R"sample({row})sample";'
+        check_lossy_builtins("new.hpp", LITERAL.sub(lambda m: m[0] if m[0].startswith('"') else " ", source))
+        for path, code in ((inkling, row + "," + row), ("new.hpp", row),
+                           (inkling, row.replace("kMiniServedCliRoute", "different")),
+                           ("new.hpp", '{"lever", "ENV", "", {}, "1", strix::profile::Kind::bit_changing}')):
+            with self.subTest(path=path, code=code), self.assertRaisesRegex(ValueError, 'bit-changing builtin "1"'):
+                check_lossy_builtins(path, code)
+
+    def test_pair_table_receipt_links_include_prose_and_html_anchors(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            table = root / "include/strix/glm_pair_profile_table.hpp"
+            table.parent.mkdir(parents=True)
+            doc = root / "docs/example.md"
+            doc.parent.mkdir()
+            doc.write_text('<a id="fixture-receipt"></a>\n\n## Timing\n', encoding="utf-8")
+            source = '// "docs/stale-comment.md"\n"Compare the arms in docs/example.md#fixture-receipt"'
+            table.write_text(source, encoding="utf-8")
+            with mock.patch("check_profile_receipts.ROOT", root), \
+                    mock.patch("check_profile_receipts.PAIR_TABLES", (table.relative_to(root).as_posix(),)):
+                check_doc_links()
+                table.write_text(source.replace("#fixture-receipt", "#typo"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing heading #typo"):
+                    check_doc_links()
 
     def test_prompt_sized_capacity_requires_matching_prefill_fields(self):
         key = self.draft["reference"].replace("context=8192", "context=prompt").replace("prefill_rows=512", "prefill_rows=prompt")

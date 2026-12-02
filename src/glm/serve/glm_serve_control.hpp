@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "glm/serve/glm_serve_import.hpp"
@@ -323,11 +324,21 @@ public:
     // One round: fills the bookkeeping fields of `mine` and returns the peer's block after every check.
     Control exchange(Control mine) { return exchange_checked(mine, [](const Control&) {}); }
 
+    // Engine work after an accepted control block can throw before the peer reaches a matching collective.
+    template<class Operation>
+    decltype(auto) with_failure_notice(Operation&& operation) {
+        return strix::pair::ControlChannel::with_failure_notice(std::forward<Operation>(operation), [&](const char* reason) {
+            if (notified_ || !notify_) return;
+            notified_ = true;
+            notify_(reason);
+        });
+    }
+
 private:
     template<class Validate>
     Control exchange_checked(Control mine, Validate&& validate) {
         using PairControl = strix::pair::ControlChannel;
-        return PairControl::with_failure_notice([&] {
+        return with_failure_notice([&] {
             mine.magic = kControlMagic;
             mine.version = kControlVersion;
             const auto head = lock_.header();
@@ -355,7 +366,7 @@ private:
                 validate(peer);
             });
             return peer;
-        }, [&](const char* reason) { if (notify_) notify_(reason); });
+        });
     }
 
 public:
@@ -425,6 +436,7 @@ public:
 private:
     Wire wire_;
     FailureNotice notify_;
+    bool notified_ = false;
     strix::pair::Lockstep lock_;
     std::uint64_t echo_round_ = kNoRound;
     std::uint32_t echo_count_ = 0, echo_token_ = 0, echo_hash_ = ::strix::serve::resident::kFnv32Offset;

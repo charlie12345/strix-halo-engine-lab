@@ -1,4 +1,5 @@
 #include "strix/rtx_state_import.hpp"
+#include "strix/handoff_transaction.hpp"
 
 #include "strix/model_content_hash.hpp"
 #include "strix/recurrent_state_policy.hpp"
@@ -303,7 +304,8 @@ RtxStateCommitResult RtxStateStaging::commit(const RtxStateCommitRequest& reques
         if (writing_) throw std::logic_error("rtx state import still has chunks being copied");
         if (covered_bytes_ != bytes_ || covered_.size() != 1U || covered_.begin()->first != 0U || covered_.begin()->second != bytes_)
             throw std::invalid_argument("rtx state is incomplete: " + std::to_string(covered_bytes_) + " of " + std::to_string(bytes_) + " bytes written");
-        if (request.chunks != chunk_digests_.size() || request.bytes != chunk_bytes_)
+        if (handoff::ManifestCounts{request.chunks, request.bytes} !=
+            handoff::ManifestCounts{chunk_digests_.size(), chunk_bytes_})
             throw std::invalid_argument("rtx state commit counts differ: received " + std::to_string(chunk_digests_.size()) + " chunks, " +
                 std::to_string(chunk_bytes_) + " bytes");
         if (!chunk_digests_.empty() && (chunk_digests_.begin()->first != 0U || chunk_digests_.rbegin()->first + 1U != chunk_digests_.size()))
@@ -411,6 +413,12 @@ void RtxStateImportRegistry::set_layout(RtxStateLayout layout) {
     const std::lock_guard lock(mutex_);
     if (layout_) throw std::logic_error("rtx state layout is published once");
     layout_ = std::make_shared<const RtxStateLayout>(std::move(layout));
+}
+
+void RtxStateImportRegistry::require_layout(const RtxStateLayout& layout) const {
+    const std::lock_guard lock(mutex_);
+    if (!layout_ || *layout_ != layout)
+        throw std::invalid_argument("rtx state import: request owner layout differs from the registry");
 }
 
 std::shared_ptr<const RtxStateLayout> RtxStateImportRegistry::layout() const { const std::lock_guard lock(mutex_); return layout_; }

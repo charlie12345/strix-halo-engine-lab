@@ -119,6 +119,7 @@ NATIVE_HEADERS = {
     "src/core/hc_packed_rows.hpp",
     "src/core/hip_bf16_embedding_rows.hpp",
     "src/core/hip_host_ready.hpp",
+    "src/core/hip_row_compaction.hpp",  # HIP staging copies of the tensor-parallel state compaction.
     "src/core/hip_screened_head.hpp",
     "src/core/hip_weight_uploader.hpp",
     "src/core/integer_projection_device.hpp",  # CUDA/HIP bodies of the signed integer projection images.
@@ -176,6 +177,8 @@ NATIVE_HEADERS = {
     "src/xport/channel_hip.hpp",
     "src/xport/device_crc32c.hpp",
     "src/xport/exchange_format_hip.hpp",
+    "src/xport/hip_bulk_channel.hpp",  # HIP bulk pair transport (device copies and kernels).
+    "src/xport/hip_bulk_channel_impl.hpp",
     "src/xport/hip_channel_runtime.hpp",
     "src/xport/hip_pipe_staging.hpp",
     "src/xport/hip_state_staging.hpp",

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <stdexcept>
 #include <thread>
@@ -51,6 +52,7 @@ struct ChannelOptions {
     // Host job slots for the entire admitted step, including an optional CRC seal.
     // TX/RX payload slot ownership is still ordered on the device streams.
     std::size_t run_ahead_jobs = 0;
+    bool replicated_state_check = false;  // opt-in on a binding that declares replicated seams
     // Reads the STRIX_GLMX_* variables over these values.
     void from_env();
 };
@@ -126,6 +128,13 @@ public:
     // Both peers select the same ordering; any CRC on a borrowed alias is inline.
     void exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag,
                        HostOrdering ordering = HostOrdering::caller);
+    void exchange_control(std::span<const std::byte> local, std::span<std::byte> remote, const Tag& tag) {
+        if (local.size() != remote.size()) throw std::invalid_argument("xport: unequal host control sizes");
+        exchange_host(local.data(), remote.data(), local.size(), tag);
+    }
+    void verify_replicated_device_state(const void* device_state, std::size_t bytes, const Tag& control_tag) {
+        if (options_.replicated_state_check) exchange_device_state_digest(device_state, bytes, control_tag);
+    }
     [[nodiscard]] std::optional<pair::Failure> pair_failure() const noexcept { return transport_->pair_failure(); }
     void consumers_retired(bool retired) noexcept { consumers_retired_ &= retired; }
     // The stream waits for the peer's message of the oldest send() not yet received; returns its payload (RX slot).
@@ -177,7 +186,8 @@ public:
         unsigned phase = 0;
     };
     [[nodiscard]] bool supports_replay() const noexcept {
-        return wait_budget_ != 0 && options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
+        return !options_.replicated_state_check && wait_budget_ != 0 &&
+               options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
     }
     [[nodiscard]] unsigned replay_phase() const noexcept { return static_cast<unsigned>(next_ % options_.depth); }
     template <class Work>
@@ -223,6 +233,7 @@ private:
     }
     [[nodiscard]] ProducerTarget target(std::size_t flag, unsigned* counter) const noexcept;
     void require_run_ahead_slot();
+    void exchange_device_state_digest(const void* device_state, std::size_t bytes, const Tag& control_tag);
     Job& job_at(std::uint64_t sequence) noexcept {
         return run_ahead_jobs_.empty() ? jobs_[sequence % kQueue]
                                       : run_ahead_jobs_[sequence % run_ahead_jobs_.size()];
@@ -289,6 +300,7 @@ private:
     Stats stats_;
     HostWaitMetric slot_wait_{"channel", "slot"}; // caller only
     HostWaitMetric peer_wait_{"channel", "peer"}; // progress thread only
+    HostWaitMetric direct_trailer_wait_{"channel", "direct-trailer"}; // progress thread only
     std::thread thread_;
 };
 

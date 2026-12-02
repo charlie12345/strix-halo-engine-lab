@@ -55,6 +55,8 @@ struct ValueIdentity {
 inline constexpr std::size_t kIdentityValues = 6;
 using Identities = std::array<ValueIdentity, kIdentityValues>;
 
+struct DecodeWidthBand;
+
 struct Lever {
     std::string_view name;                  // receipt key
     std::string_view env;                   // switch the profile exports (empty: CLI-only lever)
@@ -86,6 +88,7 @@ struct Lever {
     std::optional<EnvFlagMatch> env_flag_match{};
     // An additive opt-in whose builtin is identical to the execution before the row existed.
     bool omit_builtin_ladder = false;
+    const DecodeWidthBand* decode_width = nullptr;  // optional resident image admission
 };
 
 // True when `value` is one whole item of the comma list `list`.
@@ -121,6 +124,21 @@ inline unsigned value_column(const Row& lever, Name profile) {
 enum class Phase : std::uint8_t { prefill, decode };
 inline constexpr std::uint64_t kNoContextBound = ~std::uint64_t{0};
 inline constexpr std::uint32_t kNoLaneBound = ~std::uint32_t{0};
+
+// A resident decode image can be loaded once and selected as the live width
+// changes. An explicit trial may run a provisional band; ordinary tiers need
+// completed quality and workload timing evidence for the band.
+struct DecodeWidthBand {
+    std::string_view image, device;
+    std::uint32_t first_lane_count, last_lane_count;
+    bool qualified;
+
+    constexpr bool admits(Name tier, std::string_view device_class, std::uint32_t lanes,
+                          bool explicit_trial = false) const noexcept {
+        return (tier == Name::fast || tier == Name::turbo) && device_class == device &&
+            lanes >= first_lane_count && lanes <= last_lane_count && (qualified || explicit_trial);
+    }
+};
 
 struct Regime {
     Phase phase = Phase::decode;
@@ -1356,6 +1374,12 @@ inline bool applied(Status status) {
 // Column readiness is supplied by the adapter (including asset and quality qualification).
 template <class Row>
 [[nodiscard]] inline Status column_admission(const Row& lever, unsigned column, bool allow_pending, bool preset) {
+    if constexpr (requires { lever.decode_width; }) {
+        const auto* band = lever.decode_width;
+        const auto value = lever.value[column];
+        if (band && !value.empty() && value != lever.builtin && (!band->qualified || value != band->image))
+            return Status::pending;
+    }
     bool provisional = false;
     if constexpr (requires { lever.provisional[column]; }) provisional = lever.provisional[column];
     return admit_profile_column(lever.ready[column], lever.runnable[column], allow_pending, provisional, preset);

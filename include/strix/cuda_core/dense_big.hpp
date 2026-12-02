@@ -18,6 +18,11 @@
 
 #include <span>
 
+namespace strix::core {
+struct Bf16DenseRowGroup;
+enum class Bf16Operand : unsigned char;
+}
+
 namespace strix::cuda_core {
 
 // Scratch (planes, expanded weights) of one stream context. nullptr in every call = the module default context (single stream).
@@ -85,6 +90,12 @@ cudaError_t dense_big_gemm(const DenseWeight& w, const BigAct& a, float* y, cons
 // Small-output tile of the same three-term BF16 chain. Supports none and round_bf16.
 cudaError_t dense_big_bf16_compact(const DenseWeight& w, const BigAct& a, float* y,
                                   BigEpi epi, cudaStream_t stream, BigCtx* ctx);
+
+// One launch for independent projections sharing FP32 rows. Split into BF16
+// terms inside each tile and preserve the BF16 MMA3 chain and store. This path
+// needs neither a split workspace nor a preloaded K table during capture.
+cudaError_t dense_big_bf16_fused_rows(const core::Bf16DenseRowGroup& group, unsigned rows,
+                                     core::Bf16Operand operand, cudaStream_t stream);
 // Grows the module's scratch (planes, expanded weights) once, outside any measured region. max_in / max_out_in as elements.
 // Stage the K tables of the BF16 tall split before a forward graph can capture it.
 cudaError_t dense_big_prepare_bf16(std::span<const unsigned> input_widths, BigCtx& ctx);

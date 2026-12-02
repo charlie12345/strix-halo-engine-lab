@@ -6,14 +6,18 @@
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/hip_tp_gather.hpp"
 #include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/run.hpp"
+#include "strix/serve/serial_slot.hpp"
+#include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <csignal>
 #include <iostream>
@@ -36,7 +40,8 @@ struct Options {
     sv::PrefillGroupPolicy prompt_groups;
     std::uint32_t slots = 8, pair_cut = 0, prefix_cache_mb = 0, max_tokens = 4096;
     std::uint16_t pair_port = 29650;
-    bool sessions = false;
+    bool sessions = false, tensor_pair = false;
+    std::vector<double> tp_rates;
     q::HipDenseSpecArgs spec;
     bool draft = true, mixed = true, trace = false;
 };
@@ -77,6 +82,8 @@ Options parse(int argc, char** argv) {
         } else if (flag == "--slots") o.slots = number(next(), flag);
         else if (flag == "--packed-rows") o.engine.packed_rows = number(next(), flag);
         else if (flag == "--context") o.engine.max_positions = number(next(), flag);
+        else if (flag == "--tp-pair") o.tensor_pair = true;
+        else if (flag == "--tp-rates") o.tp_rates = sv::serial_tp_rates(next());
         else if (flag == "--pair-cut") {
             o.pair_cut = number(next(), flag);
             if (o.pair_cut == 0U) throw std::invalid_argument("--pair-cut must be positive");
@@ -116,6 +123,13 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("packed lane retention requires --pair-cut");
     if (o.sessions && o.prefix_cache_mb == 0U)
         throw std::invalid_argument("--sessions requires --prefix-cache-mb");
+    if (o.tensor_pair && (o.pair_cut != 0U || o.slots != 1U || o.engine.packed_paged_kv || o.draft ||
+                          o.tp_rates.empty() || o.engine.packed_rows != q::HipEngine::max_rows() ||
+                          (o.spec.mtp != "auto" && o.spec.mtp != "off")))
+        throw std::invalid_argument("--tp-pair requires --slots 1 --linear-kv --no-draft --tp-rates G0,G1 "
+                                    "and the native packed width, without a layer cut or MTP asset");
+    if (!o.tensor_pair && !o.tp_rates.empty())
+        throw std::invalid_argument("--tp-rates requires --tp-pair");
     // Paged K/V uses the packed width. Linear K/V can use the exact wide
     // prefill window when a prompt runs alone.
     if (o.engine.packed_paged_kv) o.engine.prefill_rows = o.engine.packed_rows;
@@ -128,6 +142,17 @@ Options parse(int argc, char** argv) {
 }
 
 using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
+
+sv::CohortSessionHooks dense_job_hooks(std::uint32_t vocab) {
+    sv::CohortSessionHooks hooks;
+    hooks.validate = [vocab](const sv::GenerationJob& job) {
+        if (job.copy_rows || job.window_rows)
+            throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
+        if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
+            throw std::invalid_argument("invalid dense prompt token IDs");
+    };
+    return hooks;
+}
 
 sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o, const q::HipDenseSpecPlan& spec) {
     const auto solo = engine.slot_prompt_rows();
@@ -161,13 +186,7 @@ public:
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
           session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()] {
-              sv::CohortSessionHooks hooks;
-              hooks.validate = [vocab](const sv::GenerationJob& job) {
-                  if (job.copy_rows || job.window_rows)
-                      throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-                  if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-                      throw std::invalid_argument("invalid dense prompt token IDs");
-              };
+              auto hooks = dense_job_hooks(vocab);
               hooks.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
                   request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
               };
@@ -298,13 +317,7 @@ void serve_pair(const Options& options) {
         out.set("lane_speculation", lane_spec);
     };
 
-    sv::CohortSessionHooks hooks;
-    hooks.validate = [vocab = engine->vocab()](const sv::GenerationJob& job) {
-        if (job.copy_rows || job.window_rows)
-            throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-        if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-            throw std::invalid_argument("invalid dense prompt token IDs");
-    };
+    auto hooks = dense_job_hooks(engine->vocab());
     if (group_rows != 0U) hooks.arrival_gather = std::chrono::milliseconds(2);
     if (options.prefix_cache_mb != 0U) {
         const auto topology = "layers:" + std::to_string(options.pair_cut);
@@ -325,6 +338,79 @@ void serve_pair(const Options& options) {
     service.configure_listener(http);
     sv::serve_session(http, service, true);
 }
+
+struct DenseTpPhases {
+    sv::HipTpGather& gather;
+    void begin_prompt(q::HipEngine& engine) const { engine.begin_tp_prompt(); }
+    void begin_decode(q::HipEngine& engine) const { engine.begin_tp_decode(); }
+    void finish_decode() const { gather.finish(); }
+};
+
+void serve_tensor_pair(const Options& options) {
+    namespace pair = strix::pair;
+    const auto rank = pair::env_rank("STRIX_QWEN35_SERVE");
+    auto engine = q::HipEngine::from_gguf(options.model, options.engine);
+    auto opened = pair::open_device_link(rank, "STRIX_QWEN35_SERVE", options.pair_port, false);
+    const auto use_channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true);
+    const auto rows = q::HipEngine::max_rows();
+    // The full-vocabulary logits are gathered in the decode pass and then read on rank 0.
+    const auto gather_capacity = std::size_t{rows} * engine->vocab() * sizeof(float);
+    sv::HipTpGather gather(std::move(opened), rank, gather_capacity, engine->stream_handle(), use_channel);
+    auto& link = gather.host_transport();
+    const strix::dist::PairAbortOnUnwind abort(&link, rank);
+
+    sv::SerialSlot slot(*engine, DenseTpPhases{gather});
+    sv::PackedSlotCohort backend(slot, 1U, rows, options.engine.max_positions);
+    const auto prompt_rows = engine->prefill_rows();
+    backend.set_prompt_passes(sv::packed_short_prompt_passes(prompt_rows, rows, 0U, false, false, {1U, 0U}));
+    auto hello = engine->pair_hello(0x51335453U, rank);
+    hello.model_sha256 = strix::sha256_file_content(options.model).bytes;
+    hello.contract[0] = engine->config().layers;
+    hello.contract[1] = engine->vocab();
+    hello.contract[2] = prompt_rows;
+    hello.contract[3] = std::bit_cast<std::uint64_t>(options.tp_rates[0]);
+    hello.contract[4] = std::bit_cast<std::uint64_t>(options.tp_rates[1]);
+    hello.contract[5] = strix::envcfg::flag("STRIX_TP_F16_GATHER", true);
+    hello.contract[6] = use_channel;
+    hello.contract[7] = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
+    hello.contract[8] = options.engine.prefill_liveness;
+    sv::agree_serial_tp(backend, link, hello);
+
+    sv::require_faster_serial_tp(gather, link, [&] { return q::hip_dense_measure_pass(*engine, 0U); },
+        [&] { engine->enable_tp(rank, options.tp_rates, gather.callback(), true); }, std::cerr);
+
+    const sv::ReplicaOptions replica;
+    if (rank != 0U) {
+        (void)sv::follow_cohort(backend, link, replica);
+        return;
+    }
+
+    auto config = sv::serial_tp_schedule(prompt_rows);
+    config.trace_steps = options.trace;
+    const auto tokenizer = sv::BpeTokenizer::load_gguf(options.model);
+    sv::ApiConfig api;
+    api.model_id = "qwen3.8-27b";
+    api.engine_description = "HIP dense serial tensor pair";
+    api.default_temperature = 0.0;
+    api.default_max_tokens = options.max_tokens;
+    api.request_timings = true;
+    api.stop_tokens = {tokenizer->eos_token()};
+    api.capabilities_extra = [](sv::Json& out) {
+        out.set("placement", "tensor");
+        out.set("kv_layout", "linear");
+        out.set("drafter", "off");
+    };
+    sv::PairCohortService service(backend, link, config, dense_job_hooks(engine->vocab()), replica, std::move(api),
+                                  tokenizer, 64, [] { return stopping.load(std::memory_order_relaxed); });
+    if (!options.prompt_u32.empty()) {
+        const std::uint32_t stop_ids[] = {tokenizer->eos_token()};
+        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, stop_ids).dump() << '\n';
+        return;
+    }
+    auto http = options.http;
+    service.configure_listener(http);
+    sv::serve_session(http, service, true);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -334,16 +420,23 @@ int main(int argc, char** argv) {
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
                          "One request through the same scheduler: --prompt-u32 FILE [--max-tokens N]\n"
                          "Pair: --pair-cut L --rank 0|1 [--transport usb4auto|tcp] [--peer HOST] [--pair-port N]"
-                         " [--prefix-cache-mb N] [--sessions]\n";
+                         " [--prefix-cache-mb N] [--sessions]\n"
+                         "Tensor pair: --tp-pair --rank 0|1 --slots 1 --linear-kv --no-draft --tp-rates G0,G1"
+                         " [--transport usb4auto|tcp] [--peer HOST] [--pair-port N]\n";
             return 0;
         }
         const bool pair = std::ranges::any_of(std::span(argv + 1, static_cast<std::size_t>(argc - 1)),
-                                              [](const char* arg) { return std::string_view(arg) == "--pair-cut"; });
+                                              [](const char* arg) {
+                                                  const std::string_view word(arg);
+                                                  return word == "--pair-cut" || word == "--tp-pair";
+                                              });
         const auto kept = pair ? strix::pair::strip_flags(argc, argv, "STRIX_QWEN35_SERVE") : std::vector<char*>{};
         const auto options = parse(argc, argv);
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
-        if (pair) {
+        if (options.tensor_pair) {
+            serve_tensor_pair(options);
+        } else if (pair) {
             serve_pair(options);
         } else {
             DenseService service(options);

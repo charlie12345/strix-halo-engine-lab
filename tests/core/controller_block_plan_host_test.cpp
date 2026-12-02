@@ -88,6 +88,8 @@ int main() {
     expect("given message", cb::admits(a), true);
     a.bank0 = base.bank0;
     expect("message and one bank", cb::admits(a), false);
+    a.bank1 = base.bank1;
+    expect("message and both banks", cb::admits(a), false);
     a = base;
     a.bank1 = nullptr;
     expect("one bank", cb::admits(a), false);

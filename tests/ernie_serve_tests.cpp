@@ -107,6 +107,14 @@ void shell_tests(const std::filesystem::path& root) {
     check(local.code == 0 && contains(local.out, "\"world\":1") && contains(local.out, "\"http_slots\":{\"value\":8") &&
           contains(local.out, "\"prefix_cache\":false") && contains(local.out, "\"rank\":{\"value\":0"),
           "local HTTP route resolves rank and slots: " + local.out + local.error);
+    const auto native_kv = invoke({"serve", "--registry-root", r, "--model", model, "--",
+                                   "--profile", "fast", "--kv=bf16", "--print-effective-config"}, host);
+    check(native_kv.code == 0 && contains(native_kv.out, "\"kv\":{\"precision\":\"bf16\",\"native\":\"bf16\",\"source\":\"explicit\"") &&
+          contains(native_kv.out, "\"tier\":\"fast\""), "serve reports the explicit native KV at the resolved tier");
+    const auto pending_kv = invoke({"serve", "--registry-root", r, "--model", model, "--",
+                                    "--profile", "turbo", "--kv", "int8", "--print-effective-config"}, host);
+    check(pending_kv.code == 2 && contains(pending_kv.error, "contract") && contains(pending_kv.error, "\"precision\":\"bf16\""),
+          "serve refuses compact contract-only KV with the native receipt");
     const auto badlocal = invoke({"serve", "--registry-root", r, "--model", model, "--", "--world", "1", "--rank", "1"}, host);
     check(badlocal.code == 2 && contains(badlocal.error, "--world 1 needs rank 0"), "one node refuses a follower rank");
 

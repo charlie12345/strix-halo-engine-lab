@@ -123,6 +123,7 @@
 #include "strix/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/hip_ds41_dspark.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
@@ -959,6 +960,11 @@ public:
                                                        sp_.a_.prefix_inrun_reach, stable);
             ends_ = std::move(plan.ends);
             points_ = std::move(plan.points);
+            const auto& cache = sp_.a_;
+            const bool optional_capture = cache.cache_profile == "agent" && !cache.set_inrun && !cache.set_reach &&
+                                          !cache.prefix_before_tail && !cache.prefix_session;
+            snapshots_ = serve::PrefillSnapshotPolicy::for_request(
+                serve::prefill_snapshot_deferral_enabled(), optional_capture, hit.shared, stable, cache.prefix_block);
             if (sp_.diagnostics_) {
                 const auto baseline = ds::plan_prefill_pieces(hit.resume, 0U, N, rows, rows, kMinRows);
                 for (const auto end : ends_)
@@ -1021,7 +1027,13 @@ public:
                 const bool whole = strix::deepseek41::pair_defaults::served_full_prompt(at_, end, N, embeds_ != nullptr,
                     !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty());
                 if (whole) {
-                    r_ = sp_.prefill_->run_full_prompt(run_piece);
+                    r_ = sp_.prefill_->run_full_prompt(run_piece, snapshots_);
+                    if (r_.deferred_snapshots != 0U) {
+                        // The captured image would have different arithmetic from the cache plan.
+                        insert_ = false;
+                        std::fprintf(stderr, "prefill snapshots: deferred %zu after paired admission (%s)\n",
+                                     r_.deferred_snapshots, r_.profile_route.c_str());
+                    }
                     if (!r_.profile_route.empty()) out_.route = r_.profile_route;
                 }
                 else r_ = at_ == 0U ? sp_.prefill_->run(run_piece) : sp_.prefill_->extend(run_piece);
@@ -1154,6 +1166,7 @@ public:
         std::vector<std::uint32_t> ends_;
         std::uint32_t defer_next_ = 0, pin_end_ = 0;  // decoder deferral: the next piece's end asked for / admitted
         std::vector<std::uint32_t> points_;  // --prefix-inrun-snapshots: snapshot points inside the runs (plan_prefill_runs)
+        serve::PrefillSnapshotPolicy snapshots_;
         strix::deepseek41::PrefillResult r_;
         strix::deepseek41::AttentionState state_;
         PrefillOutcome out_;
@@ -4359,6 +4372,9 @@ struct CohortEngineOps {
         fwd.release(slot);
         hist.at(slot).clear();
     }
+    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
+        overlap.bind_stream(fwd.stream(), forward);
+    }
     std::span<const std::uint32_t> step(std::span<const strix::deepseek41::serve::CohortRow> r) {
         step_rows.clear();
         sample_rows.clear();
@@ -4578,6 +4594,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         hooks.retention.policy.max_bytes = a.prefix_cache_mb << 20U;
     }
     auto scheduling = dsv::ds41_cohort_scheduling(cc);
+    scheduling.trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
     if (scheduling.lane_speculation.enabled) local->bind_lanes(std::make_unique<dsv::Ds41LaneDraft>(pair, scheduling));
     serve::CohortSession cohort(queue, pair, std::move(scheduling), std::move(hooks));
     serve::ApiConfig config;

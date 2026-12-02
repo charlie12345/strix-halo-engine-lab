@@ -155,6 +155,11 @@ core::f16_dense_tall::iu4a16::View wide_iu4_view(const Tensor&, const float*, fl
 std::map<std::pair<int, int>, unsigned> attributes;
 constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 1;
 int cudaFuncSetAttribute(int kernel, int, int) { ++attributes[{current_device, kernel}]; return cudaSuccess; }
+// attn_flash.cu reserves dynamic shared memory through the shared per-context cache; the fixture applies it per device.
+namespace flash_smem {
+template <int Bytes>
+int reserve(int kernel) { return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes); }
+}  // namespace flash_smem
 #include "audit_attributes.inc"
 struct OtherEngine {
     enum class LogitRows { all };

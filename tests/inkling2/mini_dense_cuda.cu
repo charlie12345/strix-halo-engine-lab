@@ -142,11 +142,6 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
         cc::dense_big_ctx_create(), cc::dense_big_ctx_destroy);
     if (!ctx) return false;
     const strix::device::native::StreamOwner stream;
-    if (wide_short) {
-        require(cc::dense_big_reserve(rows, width, 0U, 3, ctx.get()));
-        require(cc::dense_big_prepare_bf16(std::span(&width, 1U), *ctx));
-    }
-
     for (const auto& [role, round_bf16] : projections) {
         const unsigned out = mini::mini_attention_projection_spec(role).output_width;
         const auto weight_elements = std::size_t{out} * width;
@@ -202,9 +197,8 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
                                                        ctx.get(), strix::core::Bf16Operand::fp32, &planes,
                                                        candidate.packed_route(ResidentAppendKind::decode, true, rows)));
             require(cudaStreamSynchronize(stream.get()));
-            const bool uses_tensor = rows > cc::kMaxShortRows && cc::dense_big_supported(matrix);
-            if (planes != (uses_tensor ? 3 : 0) ||
-                (!uses_tensor && std::memcmp(expected.data, actual.data, output_elements * sizeof(float))) ||
+            if (planes != 0 ||
+                !same_floats(expected.data, actual.data, output_elements) ||
                 !std::all_of(actual.data, actual.data + output_elements,
                              [](float value) { return std::isfinite(value) && value != -1234.5F; }) ||
                 !std::all_of(actual.data + output_elements, actual.data + output_elements + 4U,
@@ -216,6 +210,102 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
         }
     }
     return true;
+}
+
+bool check_fused_resident_group(unsigned rows, bool rounded, bool bench = false) {
+    using strix::core::Bf16Operand;
+    using strix::serve::ResidentDenseRows;
+    // Include a half output tile and, for the unrounded group, an FP32-only sibling.
+    constexpr unsigned width = mini::kHiddenWidth;
+    constexpr std::array outputs{mini::kQueryWidth, 16U, mini::kExperts, mini::kQueryHeads};
+    constexpr float guard = -1234.5F;
+    const auto count = rounded ? outputs.size() - 1U : outputs.size();
+    const auto operand = rounded ? Bf16Operand::bf16_exact : Bf16Operand::fp32;
+    Buffer<float> input(std::size_t{rows} * width);
+    std::uint32_t seed = 0x72657369U;
+    for (std::size_t i = 0; i < input.size; ++i) {
+        seed = 1664525U * seed + 1013904223U;
+        const float x = static_cast<float>(static_cast<int>(seed >> 8U) - 8388608) * 0x1p-23F;
+        input.data[i] = rounded ? strix::attn::group_indexer::bf16_round(x) : x;
+    }
+
+    std::vector<std::unique_ptr<Buffer<std::uint16_t>>> weights;
+    std::vector<std::unique_ptr<Buffer<float>>> expected, actual;
+    std::vector<mini::MiniCudaDenseProjection> reference, fused;
+    for (const auto out : std::span(outputs).first(count)) {
+        weights.push_back(std::make_unique<Buffer<std::uint16_t>>(std::size_t{out} * width));
+        fill_bf16_weights(*weights.back(), seed);
+        const auto elements = std::size_t{rows} * out;
+        expected.push_back(std::make_unique<Buffer<float>>(elements));
+        actual.push_back(std::make_unique<Buffer<float>>(elements + 4U, guard));
+        reference.push_back({weights.back()->data, out, expected.back()->data, rounded});
+        fused.push_back({weights.back()->data, out, actual.back()->data, rounded});
+    }
+
+    int device = 0, units = 0;
+    require(cudaGetDevice(&device));
+    require(cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, device));
+    strix::device::Profile profile{};
+    profile.units = static_cast<unsigned>(units);
+    const auto* row_profile = rows > cc::kMaxShortRows ? &profile : nullptr;
+    const strix::device::native::StreamOwner stream;
+    const auto record = [&](auto projections, ResidentDenseRows route, std::size_t& nodes) {
+        auto enqueue = [&] {
+            strix::device::native::check(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows,
+                projections, stream.get(), cc::DenseArith::mma3, nullptr, operand, nullptr, route, row_profile),
+                "enqueue dense group");
+        };
+        bool capturing = false;
+        auto graph = strix::device::native::record_step_graph(stream.get(), capturing, enqueue);
+        cudaGraphExec_t executable{};
+        if (graph) {
+            require(cudaGraphGetNodes(graph, nullptr, &nodes));
+            require(strix::device::native::instantiate_step_graph(&executable, graph));
+            require(cudaGraphDestroy(graph));
+        }
+        return executable;
+    };
+    std::size_t reference_nodes = 0, fused_nodes = 0;
+    const auto incumbent_route = rows > cc::kMaxShortRows ? ResidentDenseRows::packed : ResidentDenseRows::automatic;
+    const auto baseline = record(std::span(reference), incumbent_route, reference_nodes);
+    const auto candidate = record(std::span(fused), ResidentDenseRows::tensor, fused_nodes);
+    if (baseline && candidate) {
+        require(cudaGraphLaunch(baseline, stream.get()));
+        require(cudaGraphLaunch(candidate, stream.get()));
+        require(cudaStreamSynchronize(stream.get()));
+    }
+    bool passed = baseline && candidate && fused_nodes == (rounded ? 1U : 2U);
+    for (std::size_t i = 0; passed && i < count; ++i) {
+        const auto n = expected[i]->size;
+        passed = same_floats(expected[i]->data, actual[i]->data, n) &&
+            std::all_of(actual[i]->data + n, actual[i]->data + actual[i]->size,
+                        [](float v) { return v == guard; });
+    }
+    if (passed && bench) {
+        cudaEvent_t start{}, stop{};
+        require(cudaEventCreate(&start));
+        require(cudaEventCreate(&stop));
+        const auto time = [&](cudaGraphExec_t graph) {
+            constexpr int repeats = 64;
+            require(cudaEventRecord(start, stream.get()));
+            for (int i = 0; i < repeats; ++i) require(cudaGraphLaunch(graph, stream.get()));
+            require(cudaEventRecord(stop, stream.get()));
+            require(cudaEventSynchronize(stop));
+            float ms = 0.0F;
+            require(cudaEventElapsedTime(&ms, start, stop));
+            return ms * (1000.0F / repeats);
+        };
+        const auto off_ab = time(baseline), on_ab = time(candidate);
+        const auto on_ba = time(candidate), off_ba = time(baseline);
+        require(cudaEventDestroy(stop));
+        require(cudaEventDestroy(start));
+        std::cout << "resident dense rows=" << rows << " bf16_input=" << rounded << " bits=equal"
+                  << " nodes=" << reference_nodes << '/' << fused_nodes << " us_ab=" << off_ab << '/' << on_ab
+                  << " us_ba=" << off_ba << '/' << on_ba << '\n';
+    }
+    if (candidate) require(cudaGraphExecDestroy(candidate));
+    if (baseline) require(cudaGraphExecDestroy(baseline));
+    return passed;
 }
 
 // The prepare backend's operand class: the raw entries keep FP32 rows (a value with a residual below BF16, such as
@@ -534,6 +624,12 @@ bool check_pitched_compact_head() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--resident-dense-bench") {
+        for (const unsigned rows : {32U, 33U, 64U})
+            if (!check_fused_resident_group(rows, false, true) || !check_fused_resident_group(rows, true, true))
+                return 1;
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-bench") return check_pitched_head(true) ? 0 : 1;
     if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-check")
         return check_pitched_head(false) && check_pitched_head(false, true) && check_pitched_compact_head() ? 0 : 1;
@@ -549,6 +645,9 @@ int main(int argc, char** argv) {
         {"resident projection bits, 32 rows", [] { return check_tall_attention_projection_bits(32U, true); }},
         {"wide short projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U, true); }},
         {"wide short projection bits, 64 rows", [] { return check_tall_attention_projection_bits(64U, true); }},
+        {"fused resident group and SIMT sibling, 32 rows", [] { return check_fused_resident_group(32U, false); }},
+        {"fused resident group and SIMT sibling, 33 rows", [] { return check_fused_resident_group(33U, false); }},
+        {"fused resident group BF16 operand, 64 rows", [] { return check_fused_resident_group(64U, true); }},
         {"striped short projection bits, 65 rows", [] { return check_tall_attention_projection_bits(65U, true); }},
         {"striped short projection bits, 128 rows", [] { return check_tall_attention_projection_bits(128U, true); }},
         {"striped short projection bits, 256 rows", [] { return check_tall_attention_projection_bits(256U, true); }},

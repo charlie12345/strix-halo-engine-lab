@@ -12,10 +12,11 @@
 //          "untl" (the one launch in the incumbent (block, unit) start order). Each timed launch takes the next of 16
 //          route sets, so consecutive launches read different experts.
 //   --bench-verify-rows times 1 / 2 / 4 / 8 uniform rows without the digest suite.
+//   --bench-grouped-decode times compact NVFP4 and MXFP8 at 8 / 32 / 64 rows.
 // Exit 0 only when every check passes.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
-#include "moe_core/microscaled_r1.hpp"
+#include "moe_core/microscaled_grouped_decode.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -133,16 +134,17 @@ std::vector<unsigned> make_ids(Mode mode, unsigned rows, std::mt19937& rng) {
 }
 
 struct Buffers {
+    unsigned capacity;
     unsigned *ids{}, *failure{};
     float *weights{}, *input{}, *output{};
     std::uint16_t* activation{};
-    Buffers() {
-        CHECK_HIP(hipMalloc(&ids, sizeof(unsigned) * kSets * kRowsMax * kTopK));
-        CHECK_HIP(hipMalloc(&failure, sizeof(unsigned) * kRowsMax));
-        CHECK_HIP(hipMalloc(&weights, sizeof(float) * kRowsMax * kTopK));
-        CHECK_HIP(hipMalloc(&input, sizeof(float) * kRowsMax * kHidden));
-        CHECK_HIP(hipMalloc(&output, sizeof(float) * kRowsMax * kHidden));
-        CHECK_HIP(hipMalloc(&activation, sizeof(std::uint16_t) * kRowsMax * kTopK * kFfn));
+    explicit Buffers(unsigned rows = kRowsMax) : capacity(rows) {
+        CHECK_HIP(hipMalloc(&ids, sizeof(unsigned) * kSets * capacity * kTopK));
+        CHECK_HIP(hipMalloc(&failure, sizeof(unsigned) * capacity));
+        CHECK_HIP(hipMalloc(&weights, sizeof(float) * capacity * kTopK));
+        CHECK_HIP(hipMalloc(&input, sizeof(float) * capacity * kHidden));
+        CHECK_HIP(hipMalloc(&output, sizeof(float) * capacity * kHidden));
+        CHECK_HIP(hipMalloc(&activation, sizeof(std::uint16_t) * capacity * kTopK * kFfn));
     }
     Buffers(const Buffers&) = delete;
     Buffers& operator=(const Buffers&) = delete;
@@ -156,7 +158,7 @@ struct Buffers {
     }
     // Rows [first, first + count) of the uploaded case, as a launch of `count` rows (set: route set for the bench).
     r1::Args args(const Expert* m, unsigned first = 0U, unsigned set = 0U) const {
-        const r1::Args all{m,     ids + std::size_t{set} * kRowsMax * kTopK, weights, failure, input, activation,
+        const r1::Args all{m,     ids + std::size_t{set} * capacity * kTopK, weights, failure, input, activation,
                            output, kExperts, kHidden, kFfn, 4.0F, 25.0F};
         return r1::rows_chunk<kTopK>(all, first);
     }
@@ -465,9 +467,69 @@ void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bo
     CHECK_HIP(hipEventDestroy(stop));
 }
 
+template <MatrixFormat Format>
+void bench_grouped_decode(const Bank& bank, Buffers& b, const char* name) {
+    namespace grouped = strix::moe_core::grouped_decode;
+    constexpr unsigned repetitions = 4U;
+    const auto plan_words = grouped::compact_tile_bytes(b.capacity, kTopK, kExperts) / sizeof(unsigned);
+    const auto projection_words = std::size_t{b.capacity} * kTopK * kHidden / 2U;
+    unsigned* plan = nullptr;
+    float* projections = nullptr;
+    CHECK_HIP(hipMalloc(&plan, plan_words * sizeof(unsigned)));
+    CHECK_HIP(hipMalloc(&projections, projection_words * sizeof(float)));
+    const r1::GroupedDecodeWorkspace workspace{std::size_t{b.capacity} * kTopK * kFfn,
+        {plan, plan_words}, {projections, projection_words}};
+    hipEvent_t start{}, stop{};
+    CHECK_HIP(hipEventCreate(&start));
+    CHECK_HIP(hipEventCreate(&stop));
+
+    std::mt19937 rng(20261124U);
+    for (unsigned rows : {8U, 32U, 64U}) {
+        for (Mode mode : {Mode::uniform, Mode::skewed, Mode::collide}) {
+            upload_case(b, make_ids(mode, rows, rng), rows, rng, -1, false);
+            std::vector<unsigned> all(std::size_t{kSets} * b.capacity * kTopK);
+            for (unsigned set = 0U; set < kSets; ++set) {
+                const auto ids = make_ids(mode, rows, rng);
+                std::copy(ids.begin(), ids.end(), all.begin() + std::ptrdiff_t{set} * b.capacity * kTopK);
+            }
+            CHECK_HIP(hipMemcpy(b.ids, all.data(), all.size() * sizeof(unsigned), hipMemcpyHostToDevice));
+            const auto launch = [&](unsigned set) {
+                const auto status = r1::try_launch_staged_grouped_decode<Format, kExperts, kTopK>(
+                    b.args(bank.matrices, 0U, set), rows, workspace, nullptr);
+                CHECK_HIP(status.value_or(hipErrorInvalidValue));
+            };
+            for (unsigned set = 0U; set < kSets; ++set) launch(set);
+            CHECK_HIP(hipEventRecord(start, nullptr));
+            for (unsigned i = 0U; i < repetitions * kSets; ++i) launch(i % kSets);
+            CHECK_HIP(hipEventRecord(stop, nullptr));
+            CHECK_HIP(hipEventSynchronize(stop));
+            float ms = 0.0F;
+            CHECK_HIP(hipEventElapsedTime(&ms, start, stop));
+            std::printf("bench compact %s rows %u mode %-7s %.4f ms/launch\n",
+                        name, rows, mode_name(mode), static_cast<double>(ms) / (repetitions * kSets));
+        }
+    }
+    CHECK_HIP(hipEventDestroy(start));
+    CHECK_HIP(hipEventDestroy(stop));
+    CHECK_HIP(hipFree(plan));
+    CHECK_HIP(hipFree(projections));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--bench-grouped-decode") == 0) {
+        Buffers b(64U);
+        {
+            const Bank nv(MatrixFormat::nvfp4);
+            bench_grouped_decode<MatrixFormat::nvfp4>(nv, b, "nvfp4");
+        }
+        {
+            const Bank mx(MatrixFormat::mxfp8);
+            bench_grouped_decode<MatrixFormat::mxfp8>(mx, b, "mxfp8");
+        }
+        return 0;
+    }
     const bool run_bench = argc > 1 && (std::strcmp(argv[1], "--bench") == 0 || std::strcmp(argv[1], "--bench-one-row") == 0);
     const bool one_row = argc > 1 && std::strcmp(argv[1], "--bench-one-row") == 0;
     std::printf("staged input bytes nvfp4 %u mxfp8 %u (hidden %u)\n", r1::staged_input_bytes<MatrixFormat::nvfp4>(kHidden),

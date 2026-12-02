@@ -6,6 +6,7 @@
 #include "inkling2_mini_cli.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/session/prompt_windows.hpp"
+#include "strix/serve/conversation_keep.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/replica_router.hpp"
@@ -384,7 +385,8 @@ void conversations(const char* root) {
     const std::array prompts{a, b, a + "bbbbbb", b + "cccccc", common + std::string(302U, 'd')};
 
     struct Reply { std::string ids; std::int64_t cached; };
-    const auto run = [&](bool enabled, std::vector<ConversationFixture::Restore>& restores) {
+    const auto run = [&](std::span<const std::string> inputs, std::uint64_t budget,
+                         std::vector<ConversationFixture::Restore>& restores) {
         sv::ServiceFactories factories;
         mini::install_mini_service(factories, {{}, [&](const mini::MiniServeOptions& options) {
             require(options.slots == 2U, "--parallel did not configure two lanes");
@@ -404,7 +406,7 @@ void conversations(const char* root) {
             std::thread control([&] { try { owner.run(); } catch (...) { failure = std::current_exception(); } });
             const auto stop = [&] { owner.shutdown(); control.join(); };
             try {
-                for (const auto& prompt : prompts) {
+                for (const auto& prompt : inputs) {
                     sv::HttpRequest request;
                     request.method = "POST";
                     request.target = request.path = "/v1/chat/completions";
@@ -432,7 +434,7 @@ void conversations(const char* root) {
         std::vector<std::string> args{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
             "--checkpoint", "MODEL.safetensors", "--backend", "cuda", "--profile", "exact",
             "--speculation", "off", "--parallel", "2", "--context", "2048", "--prefill-rows", "128",
-            "--conversation-cache-bytes", enabled ? "65536" : "0"};
+            "--conversation-cache-bytes", std::to_string(budget)};
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
         std::ostringstream out, error;
@@ -441,19 +443,34 @@ void conversations(const char* root) {
         return replies;
     };
 
-    std::vector<ConversationFixture::Restore> off_restores, on_restores;
-    const auto cold = run(false, off_restores);
-    const auto warm = run(true, on_restores);
-    require(cold.size() == prompts.size() && warm.size() == prompts.size() && off_restores.empty(),
-            "conversation cold fixture");
-    require(on_restores == std::vector<ConversationFixture::Restore>{{0U, 1024U}, {1U, 768U}, {1U, 768U}},
-            "alternating or diverged conversation restored the wrong slot/frontier");
-    const std::array<std::int64_t, 5> cached{0, 0, 1024, 768, 768};
-    for (std::size_t i = 0; i < cold.size(); ++i) {
-        require(cold[i].cached == 0 && warm[i].cached == cached[i], "wrong cached row receipt");
-        require(!sv::parse_json(cold[i].ids).as_array().empty() && warm[i].ids == cold[i].ids,
-                "conversation restore changed output IDs");
-    }
+    const auto check = [&](std::span<const std::string> inputs, std::uint64_t budget,
+                           const std::vector<ConversationFixture::Restore>& expected) {
+        std::vector<ConversationFixture::Restore> off_restores, on_restores;
+        const auto cold = run(inputs, 0U, off_restores);
+        const auto warm = run(inputs, budget, on_restores);
+        require(cold.size() == inputs.size() && warm.size() == inputs.size() && off_restores.empty(),
+                "conversation cold fixture");
+        require(on_restores == expected, "conversation restored the wrong slot/frontier");
+        for (std::size_t i = 0; i < cold.size(); ++i) {
+            const auto cached = i < 2U ? 0 : static_cast<std::int64_t>(expected.at(i - 2U).second);
+            require(cold[i].cached == 0 && warm[i].cached == cached, "wrong cached row receipt");
+            require(!sv::parse_json(cold[i].ids).as_array().empty() && warm[i].ids == cold[i].ids,
+                    "conversation restore changed output IDs");
+        }
+    };
+    check(prompts, 65536U, {{0U, 1024U}, {1U, 768U}, {1U, 768U}});
+
+    // Both initial checkpoints fit. Growing A's key by one chunk can only
+    // replace its old checkpoint when the grant covers the larger key.
+    const auto distinct_b = "c" + b.substr(1U);
+    const auto grown_a = a + std::string(128U, 'b');
+    const std::array growth{a, distinct_b, grown_a, distinct_b + "cccccc", grown_a + "bbbbbb"};
+    constexpr auto state_bytes = sizeof(ConversationFixture::MutableState);
+    const auto initial_grant = sv::ConversationKeep::charged_bytes(state_bytes, 1024U) +
+                               sv::ConversationKeep::charged_bytes(state_bytes, 768U);
+    const auto larger_grant = initial_grant + 128U * sizeof(std::uint32_t);
+    check(growth, initial_grant, {{0U, 1024U}, {1U, 768U}, {0U, 1024U}});
+    check(growth, larger_grant, {{0U, 1024U}, {1U, 768U}, {0U, 1152U}});
 }
 
 constexpr std::string_view sample_request = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":3,"temperature":0.8,"top_k":1,"seed":544,"return_token_ids":true})";

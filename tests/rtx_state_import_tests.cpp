@@ -290,6 +290,13 @@ void test_registry() {
     expect_throw([&] { (void)registry.begin(begin_request(l, 3)); }, "begin before the layout");
     registry.set_layout(l);
     expect_throw([&] { registry.set_layout(l); }, "layout published once");
+    registry.require_layout(l);
+    auto incompatible = l;
+    ++incompatible.generations_per_row.front();
+    expect_throw([&] { registry.require_layout(incompatible); }, "lane with different generations cannot bind");
+    incompatible = l;
+    ++incompatible.runtime_compatibility_identity;
+    expect_throw([&] { registry.require_layout(incompatible); }, "lane with different runtime identity cannot bind");
     const std::uint64_t p = 3;
     const auto fill = [&](strix::RtxStateImportRegistry& target, const std::string& id) {
         auto s = target.find(id);
@@ -350,6 +357,21 @@ void test_registry() {
     require(!multiple.abort(shorter) && !multiple.take(prompt), "oldest image evicted at capacity");
     require(multiple.abort(second) && multiple.abort(third), "unrelated parked imports remain addressable");
     require(longest->payload_bytes() == l.payload_bytes(4), "a taken image survives eviction of registry entries");
+
+    // Two lane restores share a registry and keep the producer of each image.
+    other.producer.numerical = 111;
+    newest.producer.numerical = 222;
+    const auto first_lane = park(other);
+    const auto second_lane = park(newest);
+    require(!multiple.take(prompt), "unrelated lane prompt misses both images");
+    const std::uint32_t lane_b_prompt[] = {23, newest.tokens[1], 42};
+    const std::uint32_t lane_a_prompt[] = {17, other.tokens[1], 13};
+    const auto lane_b = multiple.take(lane_b_prompt);
+    const auto lane_a = multiple.take(lane_a_prompt);
+    require(lane_a && lane_b && lane_a->id() == first_lane && lane_b->id() == second_lane &&
+            lane_a->request().producer.numerical == 111U && lane_b->request().producer.numerical == 222U,
+            "each request takes its own verified producer image");
+    require(!multiple.take(lane_a_prompt) && !multiple.take(lane_b_prompt), "each lane's image is consumed once");
 }
 
 void test_file() {

@@ -1,5 +1,7 @@
 // Host-only tests for the shared row budget planner.
 #include "strix/env_flags.hpp"
+#include "strix/exec/cohort_programs.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 
@@ -510,6 +512,33 @@ void resident_cohort_plan_tests() {
           "resident recount preserves the lazy first slot and screen-plane decision");
 }
 
+void hip_decode_pass_widths() {
+    constexpr auto replay = strix::exec::CohortProgramPolicy{.widths = strix::exec::CohortWidthMode::exact};
+    for (const bool wide : {false, true}) {
+        for (const unsigned reserved : {1U, 64U}) {
+            const auto plan = plan_cohort_rows({.decode_rows = reserved, .short_verify_rows = 16U,
+                .native_verify_rows = 64U, .split_decode_rows = 16U, .slots = reserved,
+                .packed = true, .wide_rows = wide, .wide_cohort_enabled = true}, {}, false);
+            check(plan.decode_pass == (wide ? reserved : std::min(reserved, 16U)),
+                  "HIP packed pass cap follows the reservation and split policy");
+            for (const unsigned live : {1U, 2U, 8U, 32U, 64U}) {
+                if (live > reserved) continue;
+                const auto passes = plan_cohort_passes(live, plan.decode_pass);
+                const unsigned expected_count = wide || live <= 16U ? 1U : live / 16U;
+                check(passes.count == expected_count, "HIP packed decode splits only beyond the short pass cap");
+                for (unsigned pass = 0U; pass < passes.count; ++pass) {
+                    const unsigned rows = passes.rows(pass);
+                    check(rows == live / expected_count, "HIP packed decode has no reservation padding");
+                    // The resident singleton takes its own step path. Only cohorts offer a width to replay.
+                    if (live > 1U)
+                        check(replay.decode_width(rows, plan.decode_pass) == rows,
+                              "HIP packed cohort replay takes the live pass width");
+                }
+            }
+        }
+    }
+}
+
 namespace window_geometry {
     using strix::kv::Form;
     using strix::serve::ResidentWindowGeometry;
@@ -536,6 +565,7 @@ int main() {
     large_cohort_confidence_test();
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
     plane_slot_tests(); secondary_target_capacity_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
+    hip_decode_pass_widths();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

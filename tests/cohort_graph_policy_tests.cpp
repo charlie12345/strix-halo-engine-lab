@@ -16,6 +16,19 @@ void check(bool ok, const char* message) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 6 && std::string_view(argv[1]) == "hip-resident") {
+        const auto on = [&](int arg) { return std::string_view(argv[arg]) == "on"; };
+        using strix::serve::resolve_hip_resident_step_replay;
+        using enum strix::kv::Form;
+        check(resolve_hip_resident_step_replay(false, false, bf16) == on(2), "scalar HIP replay setting changed");
+        check(resolve_hip_resident_step_replay(true, false, bf16) == on(3), "resident request overrode the scalar setting");
+        check(resolve_hip_resident_step_replay(false, true, bf16) == on(4), "automatic scalar replay overrode HIP run-ahead");
+        check(resolve_hip_resident_step_replay(false, false, int8_token) == on(4),
+              "packed KV unexpectedly admitted automatic scalar replay");
+        check(strix::serve::resolve_forward_graph_opt_in("STRIX_DSPARK_GRAPH") == on(5),
+              "standalone DSpark graph setting changed");
+        return 0;
+    }
     check(argc == 8, "expected width, graph, cohort, mixed, DFlash, Hy4 and output settings");
     const std::string_view widths = argv[1];
     const bool new_graphs = std::string_view(argv[2]) == "on";

@@ -5,6 +5,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
 #include "strix/serve/device_decode_readback.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 #include "strix/serve/resident_lanes.hpp"
 #include "strix/serve/resident_window_policy.hpp"
@@ -33,6 +34,8 @@ class ResidentForwardPrograms {
 public:
     ResidentForwardPrograms(Model& model, device::native::Stream stream, bool step_graphs);
 
+    // The low-level constructor keeps its legacy default. Product bindings
+    // resolve automatic replay at startup.
     static constexpr bool default_step_graphs =
 #if defined(__HIPCC__)
         false;
@@ -40,11 +43,12 @@ public:
         true;
 #endif
 
-    [[nodiscard]] static bool resolve_step_graphs() {
+    [[nodiscard]] static bool resolve_step_graphs(bool resident_requested = false,
+                                                  [[maybe_unused]] kv::Form form = kv::Form::bf16) {
 #if defined(__HIPCC__)
-        return envcfg::flag("STRIX_DECODE_STEP_REPLAY", default_step_graphs);
+        return resolve_hip_resident_step_replay(resident_requested, dist::hip_run_ahead_enabled(), form);
 #else
-        return default_step_graphs;
+        return resident_requested || default_step_graphs;
 #endif
     }
 
@@ -98,8 +102,10 @@ public:
         return cohort_lanes_ ? cohort_lanes_->table : nullptr;
     }
 
+    [[nodiscard]] bool admits_draft_graph() const { return model_.host_taps_off() && model_.stable_weights(); }
+
     [[nodiscard]] bool admits_speculative_round() const {
-        return model_.host_taps_off() && model_.stable_weights() && forward_graphs_enabled();
+        return admits_draft_graph() && forward_graphs_enabled();
     }
 
     template <class Work>
@@ -304,12 +310,19 @@ public:
             return false;
         }
         model_.prepare_route(chunk.rows, ResidentAppendKind::decode);
-        if (graph_.try_launch(stream_, step_graphs_, chunk.rows, step_token_.has_value(),
-                              model_.host_taps_off(),
-                              {chunk.first_position, step_token_.value_or(0U)}, [&] {
+        const auto enqueue = [&] {
             model_.clear_flags();
             work();
-        })) {
+        };
+#if defined(__HIPCC__)
+        // A host-driven step publishes its descriptor in the graph. A
+        // device-side successor publishes directly to the live descriptor.
+        const bool capture_upload = step_advance_ == nullptr;
+#else
+        constexpr bool capture_upload = false;
+#endif
+        if (graph_.try_launch(stream_, step_graphs_, chunk.rows, true, model_.host_taps_off(),
+                              {chunk.first_position, *step_token_}, enqueue, capture_upload)) {
             step_replayed_ = true;
             return true;
         }

@@ -168,8 +168,8 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool served_block = spec::served_block_verify_enabled(!opt.dflash.empty() && drafters.block.enabled());
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));
-            const bool step_graphs = MiniForwardBackend::resolve_step_graphs() ||
-                (resident_draft && exec::resident_draft_verify_requested());
+            const bool step_graphs = MiniForwardBackend::resolve_step_graphs(
+                resident_draft && exec::resident_draft_verify_requested(), mini_kv_form(opt.kv));
 
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its

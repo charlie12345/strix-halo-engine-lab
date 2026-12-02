@@ -114,7 +114,9 @@ public:
     }
 
     static constexpr bool default_step_graphs = Programs::default_step_graphs;
-    [[nodiscard]] static bool resolve_step_graphs() { return Programs::resolve_step_graphs(); }
+    [[nodiscard]] static bool resolve_step_graphs(bool resident_requested = false, kv::Form form = kv::Form::bf16) {
+        return Programs::resolve_step_graphs(resident_requested, form);
+    }
 
     static constexpr bool kBackendHip =
 #if defined(__HIPCC__)

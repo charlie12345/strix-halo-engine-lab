@@ -378,7 +378,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
                                            mini_dense_a4w4(options.tier) != 0U))
             throw std::invalid_argument("choose one attention projection format");
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
-            options.step_graphs.value_or(MiniForwardBackend::resolve_step_graphs()), weights.roles(),
+            options.step_graphs.value_or(MiniForwardBackend::resolve_step_graphs(false, mini_kv_form(options.kv))), weights.roles(),
             0U, options.dflash != nullptr, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
             options.kv_host_tail_rows, mini_experts_sp3(options.tier), 0U, 0U, options.kv_paged, tensor_formats,
@@ -720,7 +720,7 @@ int main(int argc, char** argv) {
         const bool resident_candidate = resident_sampling ||
             (auto_speculation && strix::exec::resident_draft_verify_requested());
         const auto step_graphs = options.step_graphs.value_or(
-            resident_candidate || MiniForwardBackend::resolve_step_graphs());
+            MiniForwardBackend::resolve_step_graphs(resident_candidate, mini_kv_form(options.kv)));
         const bool route_prune = mini_route_prune(options.tier);
         const bool block_scaled_moe_decode = mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend);
         require_mini_route_prune_decode(route_prune, options.generation.packed_decode);

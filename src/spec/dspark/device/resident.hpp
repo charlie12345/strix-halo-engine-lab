@@ -9,6 +9,7 @@
 #include "serve/speculative_round.hpp"
 #include "strix/head_argmax.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 
@@ -16,6 +17,7 @@
 #include "cuda/core/head_argmax.cuh"
 #endif
 
+#include <cstdio>
 #include <memory>
 
 namespace strix::spec::dspark {
@@ -86,6 +88,18 @@ public:
         // Set up on the same stream as the target. Failed setup ends this request.
         device::native::synchronize(stream_);
     }
+
+#if defined(__HIPCC__)
+    ~Resident() override {
+        if (!solo_graph_stats_) return;
+        const auto& work = solo_graphs_.submissions();
+        std::fprintf(stderr, "strix-decode-graph/v1 route=dspark enabled=%u captures=%u "
+                             "host_graph_launches=%llu graph_nodes=%llu graph_rows=%llu\n",
+            static_cast<unsigned>(solo_graphs_enabled_), solo_graphs_.instantiations(),
+            static_cast<unsigned long long>(work.launches), static_cast<unsigned long long>(work.nodes),
+            static_cast<unsigned long long>(work.rows));
+    }
+#endif
 
     void start(std::uint32_t anchor, std::uint32_t position) {
         const auto taps = target_.committed_taps();
@@ -475,7 +489,23 @@ private:
         device::native::clear(failure_.data(), sizeof(unsigned), stream_);
         context_.refresh(taps, target_, target_.max_rows(), failure_.data(), stream_);
         const auto token = request.ids.front();
-        enqueue_block_rows(token, static_cast<unsigned>(request.anchor_pos));
+        const auto position = static_cast<unsigned>(request.anchor_pos);
+#if defined(__HIPCC__)
+        if constexpr (requires(const Target& target) { target.admits_draft_graph(); target.graph_identity(); }) {
+            if (solo_graphs_enabled_ && target_.admits_draft_graph()) {
+                // The context refresh above keeps its eager projection widths.
+                // The block reads the anchor and frontier from its replay input.
+                const SoloGraphKey key{request.k, confidence, target_.graph_identity(), serve::launch_epoch()};
+                const exec::ResidentDraftVerifyInput input{.lease = {}, .frontier = position, .anchor = token};
+                if (solo_graphs_.try_launch(stream_, key, input, request.k,
+                        [&](const exec::ResidentDraftVerifyInput* descriptor) {
+                            enqueue_block_rows(0U, 0U, descriptor);
+                            enqueue_proposals(request.k, 0U, confidence, {}, descriptor);
+                        })) return;
+            }
+        }
+#endif
+        enqueue_block_rows(token, position);
         enqueue_proposals(request.k, token, confidence);
     }
 
@@ -525,6 +555,18 @@ private:
     device::native::Buffer<float> pick_partials_{std::size_t{2U} * kConfidenceChunks}, pick_confidence_;
     unsigned completed_failure_{};
     bool failed_{};
+#if defined(__HIPCC__)
+    struct SoloGraphKey {
+        unsigned depth;
+        bool confidence;
+        std::uint64_t target_identity;
+        std::uint64_t launch_epoch;
+        bool operator==(const SoloGraphKey&) const = default;
+    };
+    const bool solo_graphs_enabled_ = serve::resolve_forward_graph_opt_in("STRIX_DSPARK_GRAPH");
+    const bool solo_graph_stats_ = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
+    serve::DescriptorForwardGraphs<exec::ResidentDraftVerifyInput, SoloGraphKey, max_drafts> solo_graphs_;
+#endif
 };
 
 }  // namespace strix::spec::dspark

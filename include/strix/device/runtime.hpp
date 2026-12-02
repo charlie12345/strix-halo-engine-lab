@@ -213,8 +213,8 @@ public:
     // The serial owner drains the stream before returning or replacing storage.
     template <class Work>
     bool try_launch(Stream stream, bool enabled, unsigned rows, bool decode, bool stable_layout,
-                    Descriptor input, Work&& work) {
-        bind_upload(StepDescriptorUpload::ahead);
+                    Descriptor input, Work&& work, bool capture_upload = false) {
+        bind_upload(capture_upload ? StepDescriptorUpload::captured : StepDescriptorUpload::ahead);
         const auto action = policy_.select(enabled, rows, decode, stable_layout);
         if (action == session::StepReplayAction::eager) {
             invalidate();

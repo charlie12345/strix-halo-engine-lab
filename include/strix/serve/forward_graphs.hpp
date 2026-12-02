@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/exec/step_lanes.hpp"
+#include "strix/kv_storage.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,6 +91,13 @@ private:
 
 [[nodiscard]] inline bool resolve_forward_graph_opt_in(const char* setting, bool production_default = true) {
     return envcfg::flag(setting, production_default && forward_graphs_enabled(), EnvFlagMatch::exact);
+}
+
+// A caller that required replay before automatic admission can retain that
+// default. The explicit scalar switch takes precedence over either default.
+[[nodiscard]] inline bool resolve_hip_resident_step_replay(bool resident_requested, bool run_ahead, kv::Form form) {
+    const bool automatic = form == kv::Form::bf16 && !run_ahead && forward_graphs_enabled();
+    return envcfg::flag("STRIX_DECODE_STEP_REPLAY", resident_requested || automatic);
 }
 
 struct ForwardGraphDiagnostics {

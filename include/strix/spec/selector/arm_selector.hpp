@@ -6,7 +6,7 @@
 // tokens / pass wall, decayed) and keeps the idle arms in step through BlockDrafter::follow (stream + chain accept,
 // no drafting). Scheduling only: the verify decides every emitted id, so ids equal those of any single arm.
 //
-// Policy (all priced from realised passes, never from a model of the other arm):
+// Policy (realised rates select the incumbent):
 // - arm 0 starts (the incumbent). An arm with no measurement is probed once after `first_probe` passes;
 // - a probe runs the arm for up to `probe_passes` passes; it ends early once its realised net (tokens x the active arm's
 //   ms per token - pass walls) is below -probe_stop active passes; at the end it replaces the active arm only when its
@@ -15,6 +15,7 @@
 //   between two good drafters; measured code workload: a 6-pass block probe at 0.94x the bundled rate, 1.03x over the run);
 // - a measured arm is probed again every `probe_every` passes (doubled after each losing probe, up to `probe_max`)
 //   while the probe ledger (sum of the probes' realised losses) stays <= probe_loss x the decode's wall;
+//   the optional cold interval caps the wait after an incomplete probe or after replacing a lightly measured arm;
 // - regime change: when the active rate falls below `drop` x another arm's last measured rate, that arm is probed now;
 // - probe_min_tokens (per arm): probe it only while the active arm emits at least this many tokens per pass. A block
 //   drafter whose forward costs ~B chain steps can only pay where ~B drafts are accepted; the adapter declares it;
@@ -117,6 +118,11 @@ struct ArmSelectorConfig {
     // A base arm producing only anchor rows for this many passes rechecks the drafter on this cadence.
     // The usual wall ledger and exponential backoff still apply while the base is producing proposals.
     std::uint32_t reprobe_plain_every = 0;
+    // When nonzero, revisit a demoted arm with at most this many warm observations, or a challenger whose
+    // probe ended before probe_passes. These rechecks spend the ordinary wall ledger.
+    std::uint32_t cold_reprobe_every = 0;
+    // Before probing an arm with a declared minimum-token gate, check what its seeded model windows can earn.
+    bool price_model_probes = false;
 };
 
 [[nodiscard]] bool continuous_draft_probes_enabled();
@@ -221,11 +227,12 @@ private:
         Available available;
         bool wins_ties = false;
         double tok = 0.0, ms = 0.0, n = 0.0;  // decayed sums of own passes
-        std::uint64_t last = 0;               // decode pass index of its last pass
+        std::uint64_t last = 0;               // decode pass index of its last pass or cold demotion
         std::uint32_t interval = 0;
         std::uint32_t dry = 0;                // consecutive own passes that emitted <= 1 token
         std::uint32_t plain = 0;  // consecutive known anchor-only passes
         std::uint32_t exits = 0;              // fast exits of this arm
+        bool cold_backoff = false;
         bool retired = false;
         Retired on_retired;
         Expired expired;
@@ -233,6 +240,8 @@ private:
         std::vector<Prices> prices;
     };
     void start_probe(std::size_t arm);
+    bool schedule_cold_reprobe(Arm& arm, bool incomplete);
+    void back_off(Arm& arm, bool incomplete);
     void set_probing(std::size_t arm);  // probing_ = arm (kNone: no episode), with ArmSelectorConfig::probe_drafts
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;

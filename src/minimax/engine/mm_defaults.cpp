@@ -62,13 +62,13 @@ std::set<std::string> g_exported;
 
 int export_env(const char* name, const char* value, int overwrite) {
 #ifdef _WIN32
-    if (!overwrite && std::getenv(name)) return 0;
+    if (!overwrite && envcfg::lookup_unrecorded(name)) return 0;
     return ::_putenv_s(name, value);
 #else
     return ::setenv(name, value, overwrite);
 #endif
 }
-const char* process_env(const char* name) { return std::getenv(name); }
+const char* process_env(const char* name) { return envcfg::lookup_unrecorded(name); }
 
 }  // namespace
 

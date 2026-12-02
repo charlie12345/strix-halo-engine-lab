@@ -173,8 +173,12 @@ int main(int argc, char** argv) try {
     const Stream stream;
     if (argc > 1) {
         const std::string_view mode(argv[1]);
+        if (mode == "--projection-bench" && argc == 3) {
+            strix::test::projection_bench(argv[2], stream.handle);
+            return 0;
+        }
         if (mode != "--packed-head" && mode != "--packed-head-bench")
-            throw std::invalid_argument("expected --packed-head or --packed-head-bench");
+            throw std::invalid_argument("expected --packed-head, --packed-head-bench or --projection-bench smoke|ab|ba");
         strix::test::packed_head_fixture(lp::TensorWeight::w6_group32, stream.handle, mode == "--packed-head-bench");
         return 0;
     }

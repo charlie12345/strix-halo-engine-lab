@@ -552,13 +552,16 @@ public:
     void set_rtx_facts(const RtxStateImportFacts& facts) { require_unused(); rtx_facts_ = facts; }
     // The import source: begin_request restores a parked state of `registry` matching the prompt, before the
     // checkpoint lookup. Publishes this session's geometry to the registry (GET /admin/rtx-import/layout).
-    void enable_rtx_import(std::shared_ptr<RtxStateImportRegistry> registry, const SerialSessionContext& fresh) {
+    void enable_rtx_import(std::shared_ptr<RtxStateImportRegistry> registry, const SerialSessionContext& fresh,
+                           bool publish_layout = true) {
         require_unused();
         if (!registry || !rtx_facts_) throw std::invalid_argument("rtx state import needs a registry and the consumer facts");
-        rtx_registry_ = std::move(registry);
         rtx_fresh_execution_ = fresh.execution_identity;
         rtx_fresh_compatibility_ = fresh.runtime_compatibility_identity;
-        rtx_registry_->set_layout(rtx_layout(fresh.state));
+        auto layout = rtx_layout(fresh.state);
+        if (publish_layout) registry->set_layout(std::move(layout));
+        else registry->require_layout(layout);
+        rtx_registry_ = std::move(registry);
     }
     // The geometry of this session's state (row and fixed components in capture order).
     [[nodiscard]] RtxStateLayout rtx_layout(const PersistentStateGenerations& base) const {

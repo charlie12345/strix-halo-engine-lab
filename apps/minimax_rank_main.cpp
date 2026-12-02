@@ -81,10 +81,13 @@
 #include "xport/borrowed_transport.hpp"
 #include "strix/bp_codec.hpp"
 #include "strix/pair/state_relay.hpp"
+#include "strix/pair/state_commit.hpp"
+#include "strix/handoff_transaction.hpp"
 #include "strix/minimax_layercut.hpp"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <limits>
 #include <climits>
 #include "minimax/moe/mmx_prefill.hpp"
@@ -565,24 +568,32 @@ using RelayX = std::function<void(std::span<const std::byte>, std::span<std::byt
 // frame. The imported bytes are the same in both modes; "state digest" folds every imported block to show it.
 std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
                                           const std::string& out_dir, unsigned req, const RelayX& relay, std::size_t relay_chunk, bool speculate) {
+    if (prompt.size() < 2U || prompt.size() > eng.capacity())
+        throw std::invalid_argument("offload-listen: prompt must fit the state and leave a final row");
     const std::size_t rows = prompt.size() - 1;
     std::printf("rank %u offload-listen %s #%u: waiting\n", eng.rank(), name.c_str(), req);
     std::fflush(stdout);
     const int fd = ::accept(lfd, nullptr, nullptr);
     if (fd < 0) throw std::runtime_error("offload-listen: accept");
+    struct ClosePeer {
+        int fd;
+        void close() { if (fd >= 0) ::close(std::exchange(fd, -1)); }
+        ~ClosePeer() { close(); }
+    } close_peer{fd};
     const int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     int buf = 32 << 20;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
-    std::vector<std::uint8_t> block(rows * 1280), wire;
+    std::vector<std::uint8_t> block(rows * mm::kv::layer_row_bytes), wire;
     static strix::bp_codec::WorkerPool pool(4);
     const auto t0 = Clock::now();
     double t_first = -1, t_import = 0, t_decode = 0;
     std::uint64_t wire_bytes = 0, digest = 0, seq = 1;
     unsigned layers = 0;
+    strix::handoff::OrderedImportPieces pieces(static_cast<std::uint32_t>(mm::kv::pieces[mm::kv::key].layers));
     int mode = -1;  // -1 = not agreed yet, 0 = per-rank copies, 1 = index keys once
     double t_relay = 0;
-    const std::size_t kv = rows * 1024;
+    const std::size_t kv = rows * (mm::kv::pieces[mm::kv::key].bytes + mm::kv::pieces[mm::kv::value].bytes);
     const auto prompt_hash = strix::pair::state::state_hash(reinterpret_cast<const std::uint8_t*>(prompt.data()), prompt.size() * sizeof(prompt[0]));
     const auto name_hash = strix::pair::state::state_hash(reinterpret_cast<const std::uint8_t*>(name.data()), name.size());
     for (;;) {
@@ -607,10 +618,16 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
         }
         if (mode == 1)
             strix::pair::state::relay_agree({req, prompt_hash, hdr32[1], 0, hdr64[0], name_hash}, relay, seq++);
-        if (end) break;
+        if (end) {
+            pieces.finish(hdr64[1]);
+            if (hdr64[0] != rows) throw std::runtime_error("offload-listen: end row count differs from the prompt");
+            break;
+        }
+        pieces.accept(hdr32[1]);
         // Plain bytes this rank receives: the whole block, or the K/V head on rank 1 with index keys once.
         const std::size_t plain = once && eng.rank() == 1 ? kv : block.size();
-        if (hdr64[0] != rows || (!bp && hdr64[1] != plain)) throw std::runtime_error("offload-listen: row count differs from the prompt");
+        if (hdr64[0] != rows || (bp ? hdr64[1] == 0U || hdr64[1] > strix::handoff::legacy_bp_piece_limit(plain) : hdr64[1] != plain))
+            throw std::runtime_error("offload-listen: frame length or row count differs from the prompt");
         wire_bytes += hdr64[1];
         const std::span<std::uint8_t> dst(block.data(), plain);
         if (bp) {
@@ -637,7 +654,11 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
         ++layers;
     }
     const double t_recv = secs(t0, Clock::now());
-    (void)eng.agree(layers);
+    // Publish the slot to the step only after both ranks restored the complete request.
+    strix::pair::state::ImportBinding binding{};
+    const std::uint64_t identity[] = {prompt_hash, name_hash, req};
+    std::memcpy(binding.data(), identity, sizeof identity);
+    strix::pair::state::import_vote("restore", true, {}, binding, rows, relay, seq++);
     const auto t1 = Clock::now();
     const mm::Row last{0, prompt.back(), rows};
     std::vector<std::uint32_t> gen{eng.step({&last, 1})[0]};
@@ -646,7 +667,7 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
         const std::uint32_t tok = gen[0];
         if (::send(fd, &tok, 4, 0) != 4) throw std::runtime_error("offload-listen: reply");
     }
-    ::close(fd);
+    close_peer.close();
     (void)decode_session_tail(eng, prompt, steps, speculate, nullptr, gen);
     std::printf("rank %u offload-listen %s #%u: %u layers, mode %s, %.1f MB on the wire (%.3f of plain), first frame %.3f s, all received "
                 "%.3f s after accept, decode %.3f s, relay %.3f s, import %.3f s, last row %.3f s; state digest %016llx; tokens fnv %016llx ids:",
@@ -2480,7 +2501,14 @@ int main(int argc, char** argv) {
             const auto prompt = read_u32(f[1]);
             const int lfd = listen_on(static_cast<std::uint16_t>(std::stoi(f[2]) + static_cast<int>(opt.rank)));
             for (unsigned i = 0; i < static_cast<unsigned>(std::stoi(f[4])); ++i) {
-                const auto g = listen_session(eng, lfd, f[0], prompt, std::stoi(f[3]), out_dir, i, relay, relay_chunk, speculate);
+                std::vector<std::uint32_t> g;
+                try {
+                    g = listen_session(eng, lfd, f[0], prompt, std::stoi(f[3]), out_dir, i, relay, relay_chunk, speculate);
+                } catch (const std::exception& error) {
+                    ::close(lfd);
+                    eng.abort(error.what());
+                    throw;
+                }
                 const auto it = offloaded.find(f[0]);
                 if (it != offloaded.end()) {
                     std::size_t first = 0;

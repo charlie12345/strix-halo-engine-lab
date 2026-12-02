@@ -119,13 +119,17 @@ public:
         }
         if (!request.retain || key.empty() || key.size() != checkpoint(request)) return;
         const auto lane_id = id(lane);
-        if (const auto* entry = cache_.get(lane_id); entry && entry->frontier >= key.size()) return;
+        const auto* previous = cache_.get(lane_id);
+        if (previous && previous->frontier >= key.size()) return;
         try {
             const auto bytes = backend_.lane_checkpoint_bytes(lane, key.size());
-            if (bytes == 0U || ConversationKeep::charged_bytes(bytes, key.size()) > cache_.budget()) return;
+            const auto charge = ConversationKeep::charged_bytes(bytes, key.size());
+            const auto budget = cache_.budget();
+            const auto other_bytes = cache_.bytes() - (previous ? previous->bytes : 0U);
+            // Appends leave the previous checkpoint's borrowed prefix intact.
+            // Keep it if the replacement cannot fit alongside the other lanes.
+            if (bytes == 0U || charge > budget || other_bytes > budget - charge) return;
             forget_resident(lane);
-            // Preserve the other lanes' checkpoints if the configured grant is full.
-            if (!cache_.can_stage(bytes, key.size())) return;
             auto state = backend_.capture_lane_checkpoint(lane, key.size());
             if (state.size() != bytes) return;
             KeepCandidate candidate{lane_id, identity(lane), KeepKind::prompt_end,

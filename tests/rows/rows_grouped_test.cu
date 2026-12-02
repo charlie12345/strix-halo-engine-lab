@@ -13,6 +13,7 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace cc = strix::cuda_core;
@@ -168,9 +169,11 @@ void compare_device(const T* a, const T* b, std::size_t elements) {
         throw std::runtime_error("fused A8 producer or decode differs from separate launches");
 }
 
-void verify_a8(cudaStream_t stream) {
+void verify_a8(cudaStream_t stream, unsigned live = 17U, std::string_view order = {}) {
     namespace packed = strix::cuda::core::dense;
-    constexpr unsigned live = 17, in = 768, out = 41, pitch = in + 32, groups = pitch / 32;
+    const unsigned in = order.empty() ? 768U : 2304U;
+    const unsigned out = order.empty() ? 41U : 3072U;
+    const unsigned pitch = in + 32U, groups = pitch / 32U;
     std::mt19937 rng(0xa8dec0deU);
     const auto x = upload(activations(live * in, rng));
     const auto w = upload(weights(cc::WeightFormat::q8_0, out, in, rng));
@@ -192,26 +195,61 @@ void verify_a8(cudaStream_t stream) {
     if (cc::enqueue_rms_bf16_q8_a8_decode(x.get(), gain.get(), norm.get(), eps, activation, {&projection, 1},
             weight::Exactness::legacy_bitwise, stream) != cudaErrorInvalidValue)
         throw std::runtime_error("A8 decode admitted an EXACT binding");
-    check_cuda(cc::rmsnorm_bf16(x.get(), layout, gain.get(), norm_ref.get(), layout, eps, stream));
-    check_cuda(packed::launch_quantize_a8(norm_ref.get(), live, in / 32U, in, codes_ref.get(), deltas_ref.get(),
-                                         sums_ref.get(), pitch, stream));
-    check_cuda(packed::launch_packed_q8_a8({w.get(), in / 32U * 34U, 0, out, out, 0, in,
-        codes_ref.get(), deltas_ref.get(), live, pitch, result_ref.get(), out, false}, stream));
-    check_cuda(cc::enqueue_rms_bf16_q8_a8_decode(x.get(), gain.get(), norm.get(), eps, activation, {&projection, 1},
-        weight::Exactness::fast, stream));
+    const auto staged = [&] {
+        check_cuda(cc::rmsnorm_bf16(x.get(), layout, gain.get(), norm_ref.get(), layout, eps, stream));
+        check_cuda(packed::launch_quantize_a8(norm_ref.get(), live, in / 32U, in, codes_ref.get(), deltas_ref.get(),
+                                             sums_ref.get(), pitch, stream));
+        check_cuda(packed::launch_packed_q8_a8({w.get(), in / 32U * 34U, 0, out, out, 0, in,
+            codes_ref.get(), deltas_ref.get(), live, pitch, result_ref.get(), out, false}, stream));
+    };
+    const auto fused = [&] {
+        check_cuda(cc::enqueue_rms_bf16_q8_a8_decode(x.get(), gain.get(), norm.get(), eps, activation, {&projection, 1},
+            weight::Exactness::fast, stream));
+    };
+    staged();
+    fused();
     check_cuda(cudaStreamSynchronize(stream));
     compare_device(norm.get(), norm_ref.get(), live * in);
     compare_device(codes.get(), codes_ref.get(), live * pitch);
     compare_device(deltas.get(), deltas_ref.get(), live * groups);
     compare_device(sums.get(), sums_ref.get(), live * groups);
     compare_device(result.get(), result_ref.get(), (live + 1) * out);
-    std::puts("PASS CUDA decode A8 fused producer == staged (bitwise), EXACT declined");
+    if (order.empty()) {
+        std::puts("PASS CUDA decode A8 fused producer == staged (bitwise), EXACT declined");
+        return;
+    }
+
+    cc::UniqueHandle<cudaEvent_t, cudaEventDestroy> start, stop;
+    check_cuda(cudaEventCreate(start.put()));
+    check_cuda(cudaEventCreate(stop.put()));
+    const auto measure = [&](auto enqueue, const char* arm) {
+        constexpr unsigned iterations = 32U;
+        enqueue();
+        check_cuda(cudaEventRecord(start.get(), stream));
+        for (unsigned sample = 0U; sample < iterations; ++sample) enqueue();
+        check_cuda(cudaEventRecord(stop.get(), stream));
+        check_cuda(cudaEventSynchronize(stop.get()));
+        float ms = 0.0F;
+        check_cuda(cudaEventElapsedTime(&ms, start.get(), stop.get()));
+        std::printf("A8_DECODE rows=%u arm=%s us=%.2f\n", live, arm, 1000.0 * ms / iterations);
+    };
+    if (order == "ab") {
+        measure(staged, "staged");
+        measure(fused, "fused");
+    } else {
+        measure(fused, "fused");
+        measure(staged, "staged");
+    }
+    std::printf("A8_DECODE rows=%u producer_parity=PASS\n", live);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string_view order = argc == 3 && std::string_view(argv[1]) == "--a8-decode-bench" ? argv[2] : "";
+        if (argc != 1 && order != "ab" && order != "ba")
+            throw std::invalid_argument("expected --a8-decode-bench ab|ba");
         int ordinal = 0, units = 0;
         check_cuda(cudaGetDevice(&ordinal));
         check_cuda(cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, ordinal));
@@ -219,6 +257,10 @@ int main() {
         device.units = static_cast<std::uint32_t>(units);
         cc::UniqueHandle<cudaStream_t, cudaStreamDestroy> stream;
         check_cuda(cudaStreamCreateWithFlags(stream.put(), cudaStreamNonBlocking));
+        if (!order.empty()) {
+            for (const unsigned rows : {1U, 8U, 32U, 64U}) verify_a8(stream.get(), rows, order);
+            return 0;
+        }
         for (auto format : {cc::WeightFormat::bf16, cc::WeightFormat::q8_0})
             for (auto row_count : {1U, 2U, 4U, 8U, 16U, 24U, 32U}) run(format, row_count, device, stream.get());
         run(cc::WeightFormat::bf16, 1U, device, stream.get(), true);

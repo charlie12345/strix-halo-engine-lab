@@ -216,8 +216,15 @@ only; the 32K replay row waits for its gate); the timing receipts are pair prefi
 prefill CLI and the HTTP server enter the same admission: the server sends a fresh whole
 text prompt run as one piece to it whatever its slot count. Pieces cut for prefix-cache
 snapshots, continuations, image rows, group passes and a server with a disk tier
-(prefix cache or session directory) keep the previous route. TURBO inherits admitted
-FAST; IU4 has no TURBO cell (measured slower). Explicit arithmetic switches still opt
+(prefix cache or session directory) keep the previous route. For a fresh text prompt
+already planned as one piece, the native server can defer optional agent checkpoints
+with `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=1` on both ranks. It defers capture
+only when both ranks admit the whole-prompt profile and the prompt has neither an
+observed shared prefix nor a declared stable prefix of at least one cache block.
+Explicit capture settings keep their checkpoints. Deferral skips that prompt's
+cache writes, trading cache population for first-request latency. It is off by
+default pending served qualification.
+TURBO inherits admitted FAST. IU4 has no TURBO cell (measured slower). Explicit arithmetic switches still opt
 into experiments. Startup inspection reports D1 and R=512 pending because the prompt is
 unknown.
 
@@ -234,21 +241,26 @@ reference fallback. See [CUDA standalone](rtx-standalone.md) for deployment cont
 
 ## Transport and USB4 layout (P17.4)
 
-The production opener/parser is now shared with GLM, MiniMax and Qwen pair
-prefill in [`dist/open_transport.hpp`](../../../include/strix/dist/open_transport.hpp).
-DeepSeek spellings, defaults, timeouts, size routing and fallback remain unchanged.
-Qwen pair prefill and MiniMax serve default to routed `usb4gpu`; their new native
-gates are pending ([regime decision](../../coord/transport-routing.md)).
+The pair server defaults to `--transport usb4auto` (manifest `usb4_host_auto`).
+To request size-routed GPU-direct exchange, use `--transport usb4gpu`
+(`usb4-gpu` in the prefill CLI, `usb4_gpu_auto` in the serve manifest).
+The opener is shared with GLM, MiniMax and Qwen pair prefill.
+See the [transport routing guide](../../coord/transport-routing.md).
 
-- Every app takes `--transport usb4gpu` (prefill: `usb4-gpu`); the serve manifest kind is `usb4_gpu_auto`.
-  - With gpu_direct streams (layout 2bq: data0 host, data1 gpu_direct + gpu_poll=1, latency_qos_us -1) they build the device exchange. Route A is `65536:host,1048576:gpu:2,inf:mix:2:35`, with prepost.
-  - Without gpu_direct streams (layout 1) they print "gpu-direct unavailable ... host path only" and run the host path. The bits are the same in both layouts.
-- Serve quiesces both ranks when it goes idle after work, so no posted GPU receive outlives the driver's 30 s DMA deadline.
-- 2bq vs layout 1, the same binary and kernel (P17.4):
-  - faster: R6 window +2.9 %, prefill 8K +1.6 %, serve 8K TTFT -10 %, serve C2..C8 +4..7 %;
-  - slower: R1 -1 % (2 host streams instead of 4);
-  - equal: batch.
-- 2b at latency_qos_us 0 is slower everywhere: do not use it.
+- With host and GPU-direct streams, the default table routes up to 64 KiB over
+  host and up to 1 MiB over two direct rings. For larger exchanges, it uses host
+  up to the configured host capacity and mixes host and direct only beyond that
+  capacity. When the initial host capacity is between 64 KiB and 1 MiB, the table
+  uses the mixed path above 1 MiB until the host path grows.
+- With no GPU-direct streams, the requested direct mode falls back to host and
+  reports `gpu-direct unavailable ... host path only`.
+- Both ranks quiesce posted direct receives when serving goes idle. D1 admission
+  still checks the negotiated transport and the measured prefill composition
+  for each request.
+- Historical P17.4 comparison of 2bq vs layout 1 on the same binary and kernel:
+  R6 window +2.9 %, prefill 8K +1.6 %, serve 8K TTFT -10 %, serve C2..C8
+  +4..7 %, R1 -1 % (two host streams instead of four), batch tied.
+  The same comparison found 2b at latency_qos_us 0 slower across these cells.
 - `STRIX_DS41_OB_SPLIT=K` (o_b exchange in K column chunks overlapping the products) is exact but slower on the host path (R6 +1.2 / +3 / +5 ms at K=2 / 4 / 8). It stays opt-in.
 
 ## Production identity (environment of both ranks)

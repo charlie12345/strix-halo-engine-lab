@@ -26,7 +26,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
                     TensorFormats tensor_formats,
                     weight::microscaled::Nvfp4ScaleSearch narrow_policy,
                     const std::filesystem::path& affine_dir, bool resident_draft_window,
-                    bool wide_serve)
+                    bool wide_serve, bool keep_checkpoint_experts)
     : prefill_rows_(Backend::checked_chunk_rows(max_chunk_rows)),
       tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
           prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -48,7 +48,8 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),
       weight_plan_(measure_startup("weights_open_plan", [&] {
           return Model::read_weight_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts,
-                                         cold_layers, tensor_formats, narrow_policy, affine_dir);
+                                         cold_layers, tensor_formats, narrow_policy, affine_dir,
+                                         keep_checkpoint_experts);
       })),
       weight_storage_(weight_plan_),
       activations_(Model::activation_elements(max_rows_)),
@@ -203,7 +204,9 @@ void ResidentDecoder<Binding>::commit_slot_window(std::uint32_t slot, std::span<
         throw std::logic_error("invalid resident served verify commit");
     staged_window_.reset();
     state.commit_staged(backend_.programs(), keep, [&](unsigned kept) {
-        (void)append(state, ids.first(kept), kept == 1U, {}, ResidentAppendKind::verify);
+        backend_.programs().with_greedy_slot_window(staged_window_score_rows_ == 0U, [&] {
+            (void)append(state, ids.first(kept), kept == 1U, {}, ResidentAppendKind::verify);
+        });
     });
 }
 
@@ -988,7 +991,9 @@ void ResidentDecoder<Binding>::decode_split_slots(std::span<const unsigned> slot
             device::native::copy(split_scores_.data() + ::strix::head::logit_row_offset(first, kLogitPitch),
                            logits_.data(), std::size_t{rows} * kLogitPitch * sizeof(float),
                            device::native::device_to_device, stream_.get());
-            device::native::synchronize(stream_.get());
+            // Same-stream ordering protects logits_ from the next pass. Let its host
+            // setup overlap this copy. Retire the last copy before publishing any picks.
+            if (first + rows == slots.size()) device::native::synchronize(stream_.get());
         }, [&] {
             for (const auto slot : slots) slots_[slot]->state().poison();
             last_logit_rows_ = 0U;

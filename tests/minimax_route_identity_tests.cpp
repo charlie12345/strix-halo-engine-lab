@@ -85,6 +85,7 @@ constexpr ScopeRule scope_rules[] = {
 constexpr const char* exact_scope_files[] = {
     "include/strix/serve/decode_route.hpp",
     "include/strix/pair/control_channel.hpp",
+    "include/strix/pair/replicated_state.hpp",
     "include/strix/serve/fixed_kv_cohort.hpp",
     "include/strix/serve/forward_graphs.hpp",
     "include/strix/serve/pair_lane_spec.hpp",

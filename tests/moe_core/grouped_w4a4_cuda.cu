@@ -924,8 +924,10 @@ void mxfp8_smoke(unsigned rows) {
     namespace cuda_gw = strix::cuda::core::grouped_w4a4;
     namespace mx = strix::core::mxfp8_quant;
     namespace sf = strix::weight::scalar_float;
-    constexpr unsigned hidden = 256U, inner = 128U, tokens = 5U, first = 2U;
+    constexpr unsigned hidden = 256U, inner = 128U, first = 2U;
     constexpr float cap = 4.F;
+    const bool warmup = rows == 2U;
+    const unsigned tokens = warmup ? 2U : 5U;
 
     std::vector<float> input(tokens * hidden);
     for (unsigned r = 0; r < tokens; ++r)
@@ -933,7 +935,7 @@ void mxfp8_smoke(unsigned rows) {
             input[r * hidden + k] = std::ldexp(((r + k) % 2U ? -1.F : 1.F),
                                              static_cast<int>((k / 32U + r) % 5U) - 4);
     std::vector<std::uint32_t> index(first + rows);
-    for (unsigned r = 0; r < index.size(); ++r) index[r] = (2U * r + 1U) % tokens;
+    for (unsigned r = 0; r < index.size(); ++r) index[r] = (warmup ? r : 2U * r + 1U) % tokens;
 
     // One nonzero in each of the four scale positions of each K128 panel.
     // Held weights have unequal UE8M0 rows and distinct logical gate/up rows.
@@ -977,8 +979,8 @@ void mxfp8_smoke(unsigned rows) {
     view::Args gate_args{d_tiles, 1U, hidden, hidden, nullptr, nullptr, rows};
     gate_args.gate_cap = gate_args.up_cap = cap;
     const view::Args down_args{d_tiles + 1U, 1U, inner, hidden, nullptr, nullptr, rows};
-    const gw::Args fused{gate_args, bf16, token_image, d_index, 1U, {}, down_image};
-    const gw::Args project_down{down_args, bf16, down_image};
+    const gw::Args fused{gate_args, bf16, token_image, d_index, 1U, {}, down_image, warmup};
+    const gw::Args project_down{down_args, bf16, down_image, nullptr, 1U, {}, {}, warmup};
     const auto visit = [&] {
         CK(cuda_gw::quantize_mxfp8({d_input, hidden, nullptr, tokens, hidden, token_image}, nullptr));
         CK(cuda_gw::launch_mxfp8_image(fused, nullptr));
@@ -1062,6 +1064,10 @@ void mxfp8_smoke(unsigned rows) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--mxfp8-r2") == 0) {
+        mxfp8_smoke(2U);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--mxfp8") == 0) {
         mxfp8_smoke(17U);
         mxfp8_smoke(73U);

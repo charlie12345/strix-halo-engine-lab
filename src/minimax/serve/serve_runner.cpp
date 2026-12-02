@@ -137,7 +137,8 @@ int paired_state_probe(mm::Engine& eng, Runner& run, const mm::Options& options,
             Reference r;r.rows=std::move(rows);r.images.resize(r.rows.size());
             // Allocate all row readback before this native write.
             for(std::size_t i=0;i<r.rows.size();++i)r.images[i].resize(static_cast<std::size_t>((r.rows[i].pos+1)*Endpoint::row_bytes));
-            r.next=eng.step(r.rows);Runner::synchronize();r.logits=eng.last_logits(r.rows.size());
+            r.next = eng.step(r.rows);
+            r.logits = eng.last_logits(r.rows.size());
             for(std::size_t i=0;i<r.rows.size();++i)eng.export_rows(r.rows[i].slot,0,r.rows[i].pos+1,r.images[i].data());
             auto next=r.next;reference.push_back(std::move(r));return next;
         };

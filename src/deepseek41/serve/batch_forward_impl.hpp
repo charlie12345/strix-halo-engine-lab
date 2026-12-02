@@ -8,6 +8,7 @@
 #include "strix/hip_logprob_partials.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_token_sampling_device.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/batch_sampling.hpp"
 #include "strix/serve/forward_graphs.hpp"
 
@@ -217,7 +218,7 @@ struct BatchForward::Impl {
         bool fused;
         bool operator==(const HeadBinding&) const = default;
     };
-    ::strix::serve::ForwardGraphs<HeadBinding, 16> head_graphs;
+    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, 16>> head_graphs;
     [[nodiscard]] std::pair<const float*, std::size_t> logits_rows(std::uint32_t first, std::uint32_t vocab) const {
         if (head_rows_valid)
             for (std::size_t k = 0; k < trellis_head.size(); ++k)

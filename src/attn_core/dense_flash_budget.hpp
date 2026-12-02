@@ -16,14 +16,21 @@
 
 namespace strix::attn_core::dense {
 
+// Registers a score-bias policy (P::score_bias) keeps across the key loop: the lane's eight bias values of the next key
+// tile, loaded with that tile's K/V prefetch. Without them the one-slice D 128 decode shape (frags 8, per_thread 3) was
+// estimated at 240 = the 6-wave line and spilled 20 B per lane (gfx1151 kernel trace: 240 VGPRs, scratch 20); the
+// projected-bias prefill shape (per_thread 1, 0 scratch at 240) keeps its target.
+inline constexpr unsigned kScoreBiasVgprs = 8U;
 // frags = 16-wide head-dim fragments per wave (Shape::frags), per_thread = staged 16-B K and V pieces per thread
-// (Shape::per_thread), terms = FP16 terms per operand (1, or 2 for hi + lo).
-constexpr unsigned live_vgprs(unsigned frags, unsigned per_thread, unsigned terms) {
-    return 8U * frags * (terms + 1U) + 8U * per_thread * terms + 72U + 16U * terms;
+// (Shape::per_thread), terms = FP16 terms per operand (1, or 2 for hi + lo), bias = kScoreBiasVgprs for a score-bias
+// policy, else 0.
+constexpr unsigned live_vgprs(unsigned frags, unsigned per_thread, unsigned terms, unsigned bias = 0U) {
+    return 8U * frags * (terms + 1U) + 8U * per_thread * terms + 72U + 16U * terms + bias;
 }
 // waves = waves of one work-group (Shape::waves).
-constexpr unsigned occupancy_target(unsigned frags, unsigned per_thread, unsigned terms, unsigned waves) {
-    const unsigned fit = ::strix::core::vgpr_budget::waves_for(live_vgprs(frags, per_thread, terms));
+constexpr unsigned occupancy_target(unsigned frags, unsigned per_thread, unsigned terms, unsigned waves,
+                                    unsigned bias = 0U) {
+    const unsigned fit = ::strix::core::vgpr_budget::waves_for(live_vgprs(frags, per_thread, terms, bias));
     if (fit >= 8U) return 8U;
     const unsigned per_simd = (waves + 3U) / 4U;  // waves of one group on each SIMD of the WGP
     return 8U / per_simd >= 2U * (fit / per_simd) ? 8U : fit;

@@ -37,11 +37,13 @@ struct RtxStateRowComponent {
     std::string id;
     std::uint64_t bytes_per_row = 0;
     std::uint32_t shift = 0;  // row j of the state at p exists for j < p - shift
+    friend bool operator==(const RtxStateRowComponent&, const RtxStateRowComponent&) = default;
 };
 struct RtxStateFixedComponent {
     std::string id;
     std::uint64_t bytes = 0;
     std::uint64_t offset = 0;  // in the padded fixed blob
+    friend bool operator==(const RtxStateFixedComponent&, const RtxStateFixedComponent&) = default;
 };
 
 // The state geometry one engine accepts, published by the engine (GET /admin/rtx-import/layout).
@@ -69,6 +71,7 @@ struct RtxStateLayout {
     [[nodiscard]] std::optional<std::size_t> find_fixed(std::string_view id) const;
     // Throws when the components do not add up (row bytes, fixed offsets 256-aligned, ascending, in bounds).
     void validate() const;
+    friend bool operator==(const RtxStateLayout&, const RtxStateLayout&) = default;
 };
 
 // FNV-1a over the component list and the layout identity: a producer that echoes it proves it splits the
@@ -211,6 +214,8 @@ public:
                                     unsigned decode_threads = 4, std::size_t max_parked = 1);
     // The engine's geometry; begin() fails until it is set.
     void set_layout(RtxStateLayout layout);
+    // Additional request owners must have the complete contract of the first owner.
+    void require_layout(const RtxStateLayout& layout) const;
     [[nodiscard]] std::shared_ptr<const RtxStateLayout> layout() const;
     std::string begin(RtxStateBeginRequest request);
     [[nodiscard]] std::shared_ptr<RtxStateStaging> find(std::string_view id) const;  // null: unknown

@@ -48,6 +48,34 @@ void test_verify_preparation() {
     run(chunks, true, 16U, 4096U, 1024U, {4096U, 1024U});
     run(std::span(chunks).first(1U), true, 8U, 0U, 4096U, {4096U});
 }
+
+void test_verify_preparation_on_incumbent_reload() {
+    using namespace strix::serve;
+    struct Service {
+        std::size_t load_number;
+        bool ready = false;
+    };
+    const std::uint32_t chunks[]{4096U, 1024U, 128U};
+    std::vector<std::uint32_t> loaded;
+    std::vector<std::size_t> prepared;
+    std::ostringstream log;
+    const auto picked = load_with_chunk_ladder(chunks, 16U, log,
+        [&](std::uint32_t chunk, bool) {
+            loaded.push_back(chunk);
+            return ChunkAdmission{Service{loaded.size()}, chunk == chunks[2] ? 16U : 8U};
+        },
+        [](std::uint32_t) { return 16U; }, 0U,
+        [&](Service& service) {
+            prepared.push_back(service.load_number);
+            service.ready = true;
+        });
+
+    require(loaded == std::vector<std::uint32_t>{4096U, 128U, 1024U, 128U},
+            "an optimistic bound can lead to reloading the incumbent after the probe");
+    require(picked.chunk == 128U && picked.slots == 16U && picked.service.load_number == 4U && picked.service.ready,
+            "the reloaded incumbent has its verify programs prepared and keeps capacity");
+    require(prepared == std::vector<std::size_t>{4U}, "only the final incumbent instance is prepared");
+}
 }  // namespace
 
 int main() {
@@ -56,6 +84,7 @@ int main() {
     require(startup_warmup_lever.exactness == strix::lever::Exactness::bitwise, "warm-up is bitwise for later requests");
     require(startup_lazy_windows_lever.default_on && startup_lazy_windows_lever.exactness == strix::lever::Exactness::bitwise,
             "preparing verify graphs on selection is a default startup schedule");
+    test_verify_preparation_on_incumbent_reload();
     test_verify_preparation();
 
     // The tile bounds the rows; a short context leaves room for the output token.

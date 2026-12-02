@@ -63,18 +63,20 @@ public:
                      MiniTensorWeights tensor_formats = {},
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
-                     bool block_scaled_moe_decode = false, bool named_block_verify = false)
+                     bool block_scaled_moe_decode = false, bool named_block_verify = false,
+                     bool expert_width_route = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
-                   narrow_policy, affine_dir),
+                   narrow_policy, affine_dir, false, false, expert_width_route),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),
           named_block_verify_(named_block_verify), tier_(tier) {
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
+        decoder_.set_request_expert_weights(expert_width_route);
         decoder_.bind_dense_profile(tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
@@ -418,7 +420,8 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
             options.kv_host_tail_rows, mini_experts_sp3(options.tier), 0U, 0U, options.kv_paged, tensor_formats,
             mini_expert_nvfp4_policy(options.tier).value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
-            mini_expert_affine4_dir(options.tier, checkpoint));
+            mini_expert_affine4_dir(options.tier, checkpoint), false, false, mini_expert_width_trial(options.tier));
+        decoder->set_request_expert_weights(mini_expert_width_trial(options.tier));
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         decoder->bind_dense_profile(options.tier.profile);
         levers = configure_mini_decoder(*decoder, options.tier);
@@ -695,6 +698,7 @@ int main(int argc, char** argv) {
         if (options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U)
             std::cerr << "Inkling KV schedule=eager-resident\n";
         require_mini_expert_consumer(options.tier, true, cli::kMiniHipSchedule);
+        const bool expert_width_route = mini_expert_width_trial(options.tier);
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif
@@ -750,6 +754,9 @@ int main(int argc, char** argv) {
             : std::vector<strix::session::HeadGateWindow>{};
         const auto gate_extent = cli::gate_weight_extent(gate_windows);
         auto early = resolve_weights(options.gate_manifest ? gate_extent : strix::weight::WeightLoadExtent{});
+        if (expert_width_route && (!kMiniCodaWidthBand.admits(options.tier.profile, early.scope.device_class, 1U, true) ||
+                                   integer.active()))
+            throw std::invalid_argument("NVFP4 decode width trial requires gfx1151 without integer projection overrides");
         std::optional<ResolvedWeights> loaded;
         auto& weights = early.plan;
         const bool auto_speculation = !options.gate_manifest &&
@@ -867,7 +874,7 @@ int main(int argc, char** argv) {
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
-                       sp3 = mini_experts_sp3(options.tier),
+                       sp3 = mini_experts_sp3(options.tier), expert_width_route,
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
@@ -916,7 +923,7 @@ int main(int argc, char** argv) {
                     mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                     mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                     mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                    block_scaled_moe_decode, named_block_verify);
+                    block_scaled_moe_decode, named_block_verify, expert_width_route);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

@@ -76,41 +76,22 @@ private:
 
 namespace strix::serve {
 
-// Eager dispatch can create its K tables on demand. Prepare them ahead of
-// capture only once a forward reaches the candidate's live-row regime.
-class ResidentCudaDenseTables {
-public:
-    cudaError_t prepare(const ResidentDensePolicy& policy, ResidentAppendKind kind, bool packed,
-                        unsigned rows, cuda_core::BigCtx* context, std::span<const unsigned> widths) {
-        if (ready_ || !context || kind == ResidentAppendKind::prefill ||
-            (policy.packed_route(kind, packed, rows) != ResidentDenseRows::tensor && !policy.prefers_candidate(rows)))
-            return cudaSuccess;
-        const auto status = cuda_core::dense_big_prepare_bf16(widths, *context);
-        ready_ = status == cudaSuccess;
-        return status;
-    }
-
-private:
-    bool ready_ = false;
-};
-
 // The FP32 router may switch to the BF16-weight MMA3 tile only as a numerical candidate.
 // Unsupported shapes follow the bound FP32 router, including its validation.
 template <class Incumbent>
 cudaError_t enqueue_resident_cuda_router(const ResidentDensePolicy& policy, ResidentAppendKind kind,
                                         const cuda_core::DenseWeight& weights, unsigned rows,
                                         std::span<const float> input, std::span<float> logits,
-                                        cudaStream_t stream, cuda_core::BigCtx* context, Incumbent incumbent) {
-    if (kind != ResidentAppendKind::prefill && policy.prefers_candidate(rows) && context &&
+                                        cudaStream_t stream, Incumbent incumbent) {
+    if (kind != ResidentAppendKind::prefill && policy.prefers_cuda_router(rows) &&
         weights.format == cuda_core::WeightFormat::bf16 &&
         input.size() >= std::size_t{rows} * weights.in && logits.size() >= std::size_t{rows} * weights.out) {
         const core::Bf16RowProjection projection{static_cast<const std::uint16_t*>(weights.data),
                                                  weights.out, logits.data()};
         const auto projections = std::span<const core::Bf16RowProjection>(&projection, 1U);
-        if (cuda_core::detail::resident_wide_bf16_gemm_admitted({input.data(), weights.in, projections}, rows))
-            return cuda_core::enqueue_bf16_dense_rows(input.data(), weights.in, rows, projections, stream,
-                cuda_core::DenseArith::mma3, context, nullptr, core::Bf16Operand::fp32, nullptr,
-                ResidentDenseRows::tensor);
+        const cuda_core::Bf16DenseRowGroup group{input.data(), weights.in, projections};
+        if (cuda_core::detail::fused_bf16_rows_admitted(group, rows))
+            return cuda_core::dense_big_bf16_fused_rows(group, rows, core::Bf16Operand::fp32, stream);
     }
     return incumbent(weights, rows, input, logits, stream);
 }

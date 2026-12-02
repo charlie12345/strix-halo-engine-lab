@@ -451,13 +451,17 @@ cache_mib = [0, 0, 0, 0, 24, 0, 0, 0, 24]
             return true;
         };
         expect(!plain_chunk_fits(r1::kWideLaunchRows + 1U), "CUDA plain projections refuse an oversized chunk");
-        for (const unsigned rows : {9U, 32U, 64U}) {
-            for (const unsigned scratch : {3U, rows}) {
+        for (unsigned rows = 1U; rows <= 256U; ++rows) {
+            for (const unsigned scratch : {1U, 3U, rows}) {
                 for (const bool wide_rows : {false, true}) {
                     unsigned covered = 0U;
                     const auto cap = r1::rows_chunk_cap(scratch, wide_rows);
                     const bool admitted = r1::for_each_rows_chunk(rows, true, [&](unsigned first, unsigned count) {
                         if (first != covered || count > scratch || !plain_chunk_fits(count)) return false;
+                        const auto gate = r1::gate_up_launch(a.intermediate, count, kTopK);
+                        const auto down = r1::down_combine_launch(a.hidden, count);
+                        if (gate.blocks[1] != count * kTopK || down.blocks[1] != count ||
+                            gate.shared_bytes != 0U || down.shared_bytes != 0U) return false;
                         covered += count;
                         return true;
                     }, cap);
@@ -507,7 +511,7 @@ cache_mib = [0, 0, 0, 0, 24, 0, 0, 0, 24]
         }
     }
     if (failures != 0U) return 1;
-    std::printf("microscaled_r1 rows chunking: PASS (rows 1..%u, scratch rows default/1/8/12/16/40, UINT_MAX edge)\n",
+    std::printf("microscaled_r1 rows chunking: PASS (rows 1..%u, scratch rows default/1/8/12/16/40, CUDA plain 1..256, UINT_MAX edge)\n",
                 4U * r1::kMaxLaunchRows + 3U);
     return 0;
 }

@@ -38,13 +38,10 @@
         };
         const auto router = weights_.bf16(mini_layer_parameter(layer, "mlp.gate.weight"));
         const auto bias = weights_.f32(mini_layer_parameter(layer, "mlp.gate.bias"));
-#if defined(__HIPCC__)
-        const std::array projection{Projection{router.data(), kExperts, logits.data()}};
-        dense(input.data(), kHiddenWidth, rows, projection);
-#else
+#if !defined(__HIPCC__)
         check(serve::enqueue_resident_cuda_router(dense_policy_, chunk_kind_,
             {router.data(), cuda_core::WeightFormat::bf16, kExperts, kHiddenWidth},
-            rows, input, logits, stream_, big_context_.get(), enqueue_mini_cuda_router_logits));
+            rows, input, logits, stream_, enqueue_mini_cuda_router_logits));
 #endif
 #if defined(__HIPCC__)
         const bool iu4 = chunk_iu4_ && iu4_images_[layer].gate_up.codes != nullptr;
@@ -61,10 +58,17 @@
 #endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
-        const auto matrices = matrices_.span().subspan(std::size_t{layer} * kExperts, kExperts);
+        const bool alternate = expert_route_.alternate(integer_kind_);
+        const auto format = weights_.expert_format(layer, alternate);
+        const auto image_layer = layer + (alternate ? kPhysicalLayers : 0U);
+        const auto matrices = matrices_.span().subspan(std::size_t{image_layer} * kExperts, kExperts);
         const bool grouped_decode = block_scaled_decode ||
             (integer_kind_ == MiniAppendKind::decode &&
-             wide_grouped_decode_.admits(rows, weights_.expert_format(layer)));
+             wide_grouped_decode_.admits(rows, format));
+#if !defined(__HIPCC__)
+        if (!block_scaled_decode && chunk_kind_ != MiniAppendKind::prefill)
+            mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
+#endif
         std::optional<mini_grouped::ExpertCalibration> calibration;
         if (expert_calibration_ && calibration_window_ &&
             mini_expert_format(layer) == weight::microscaled::MatrixFormat::mxfp8) {
@@ -77,21 +81,26 @@
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
+#if defined(__HIPCC__)
+                                  router,
+#endif
                                   prune, planned.combine_rows, planned.assignment_weights, tail,
                                   {moe_bf16_.span().size(), packed_route_scratch, moe_fp32_.span()});
             return;
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
+        const std::array projection{Projection{router.data(), kExperts, logits.data()}};
+        dense(input.data(), kHiddenWidth, rows, projection);
         if (weights_.sp3_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
                                                                       gate_route_tap_));
-        else if (weights_.expert_format(layer) == weight::microscaled::MatrixFormat::affine4)
+        else if (format == weight::microscaled::MatrixFormat::affine4)
             check(enqueue_mini_hip_resident_moe_for<MiniMoeAffine4Config>(layer, rows, input, logits, bias, output,
                                                                         buffers, matrices, csr, planned, workspace,
                                                                         stream_, gate_route_tap_));
-        else if (weights_.narrow_experts())
+        else if (weights_.narrow_experts(alternate))
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
                                                                          gate_route_tap_, {},

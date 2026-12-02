@@ -168,6 +168,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.prepared_round_fold = mini_prepared_round_fold(resolution);
     if (const auto policy = mini_expert_nvfp4_policy(resolution)) {
         out.experts_nvfp4 = true;
+        out.expert_width_trial = mini_expert_width_trial(resolution);
         out.expert_nvfp4_policy = *policy;
     }
     out.experts_sp3 = mini_experts_sp3(resolution);

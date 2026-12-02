@@ -17,7 +17,9 @@
 #include "strix/moe/route_policy.hpp"
 
 #if defined(__HIPCC__)
+#include "core/dense_linear.hpp"
 #include "moe_core/route_wave_grid.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/moe/combine.hpp"
 #include <hip/hip_runtime.h>
@@ -29,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 namespace strix::exec { struct StepBlock; }
@@ -201,6 +204,66 @@ __global__ __launch_bounds__(RouteWaveGrid::threads_per_block) void route_wave_g
     const float* logits, const float* bias, std::uint32_t* ids, float* w, unsigned* status, unsigned rows) {
     static_assert(Traits::checked_status);
     route_wave_body<P, Math, Traits, GridRows>(logits, bias, ids, w, status, rows);
+}
+
+namespace detail {
+
+struct RouteAfterProjection {
+    // The selector uses a wave fence inside the multi-wave projection CTA.
+    static constexpr unsigned kWaves = 4U;
+    __device__ static unsigned row(unsigned wave) { return wave; }
+};
+
+template <class Policy, class Math, class Traits>
+__global__ __launch_bounds__(128) void bf16_route_topk_hip(
+    core::dense_linear::View view, const float* input, float* logits, const float* bias,
+    std::uint32_t* ids, float* weights, unsigned* status) {
+    namespace dense = core::dense_linear;
+    dense::body<1U, 1U, core::weight_decode::Format::bf16, dense::Epilogue::store_tight_rows>(
+        view, view, input, logits, 1U, blockIdx.x);
+
+    // Every logit owner releases its store before its block publishes.
+    // The last arrival acquires the preceding blocks without spinning.
+    __shared__ bool last;
+    if (threadIdx.x % 32U == 0U) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0U)
+        last = __hip_atomic_fetch_add(status, 1U, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1U;
+    __syncthreads();
+    if (last && threadIdx.x < 32U) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        route_wave_body<Policy::value, Math, Traits, RouteAfterProjection>(
+            logits, bias, ids, weights, status, 1U);
+    }
+}
+
+}  // namespace detail
+
+inline bool hip_bf16_route_topk_enabled() {
+    static const bool enabled = ::strix::env_flag_default_off("STRIX_HIP_MOE_ROUTE_TOPK");
+    return enabled;
+}
+
+// The status word is zero on entry and has the usual checked-router value
+// on exit. Each in-flight call owns its logits and status until completion.
+template <class Policy, class Math, class Traits>
+std::optional<hipError_t> try_enqueue_bf16_route_topk(
+    unsigned rows, unsigned width, const float* input, const std::uint16_t* router, float* logits,
+    const float* bias, std::uint32_t* ids, float* weights, unsigned* status, hipStream_t stream,
+    bool enabled = hip_bf16_route_topk_enabled()) {
+    static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
+    if (!enabled || rows != 1U || width == 0U || width % 16U != 0U || !input || !router ||
+        reinterpret_cast<std::uintptr_t>(input) % 16U != 0U || reinterpret_cast<std::uintptr_t>(router) % 16U != 0U ||
+        !logits || !bias || !ids || !weights || !status)
+        return std::nullopt;
+    constexpr unsigned experts = Policy::value.experts;
+    const core::dense_linear::View view{reinterpret_cast<const std::uint8_t*>(router), width, experts,
+                                        std::size_t{width} * sizeof(*router)};
+    constexpr unsigned waves = detail::RouteAfterProjection::kWaves;
+    hipLaunchKernelGGL((detail::bf16_route_topk_hip<Policy, Math, Traits>),
+                       dim3(experts / waves), dim3(waves * 32U), 0, stream,
+                       view, input, logits, bias, ids, weights, status);
+    return hipGetLastError();
 }
 
 // The four-argument entry (GLM and HY4) keeps its own body; route_wave_body above is the checked trait form of the

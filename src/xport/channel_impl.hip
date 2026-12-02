@@ -1,13 +1,14 @@
 // Template implementation; included by each engine instantiation TU.
 #include "channel_hip.hpp"
 #include "strix/dist/deadline.hpp"
-#include "channel_device.hpp"
+#include "channel_publish_hip.hpp"
 #include "wire.hpp"
 #include "small_progress.hpp"
 #include "failure_log.hpp"
 #include "stream_retirement.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_argmax_core.hpp"
+#include "strix/pair/replicated_state.hpp"
 
 #include <immintrin.h>
 #include <pthread.h>
@@ -58,18 +59,6 @@ __global__ void load_replay_base(std::uint64_t* device_base, const std::uint64_t
 }
 
 __global__ void wait_replay_payload(RxView view) { wait_view(view); }
-
-constexpr unsigned kCopyThreads = 256;
-__global__ __launch_bounds__(kCopyThreads) void copy_publish_kernel(std::byte* dst, const std::byte* src, std::size_t bytes,
-                                                                    ProducerTarget target) {
-    const std::size_t vec = bytes / 16, stride = static_cast<std::size_t>(gridDim.x) * kCopyThreads;
-    auto* d = reinterpret_cast<uint4*>(dst);
-    const auto* s = reinterpret_cast<const uint4*>(src);
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * kCopyThreads + threadIdx.x; i < vec; i += stride) d[i] = s[i];
-    if (blockIdx.x == 0)
-        for (std::size_t i = vec * 16 + threadIdx.x; i < bytes; i += kCopyThreads) dst[i] = src[i];
-    publish(target, gridDim.x);
-}
 
 constexpr unsigned kArgThreads = 1024;
 __device__ __forceinline__ bool better(float v, std::uint32_t i, float bv, std::uint32_t bi) { return v > bv || (v == bv && i < bi); }
@@ -255,6 +244,8 @@ Channel<Traits>::Channel(dist::Transport& borrowed, Options options) : transport
 template<class Traits>
 void Channel<Traits>::init() {
     if (transport_ == nullptr) throw std::invalid_argument("glmxfer: no transport");
+    options_.plan = pair::replicated_state_plan(options_.plan, options_.replicated_state_check);
+    if (options_.replicated_state_check) options_.run_ahead_jobs = 0;
     run_ahead_jobs_.resize(options_.run_ahead_jobs);
     if (options_.rank > 1) throw std::invalid_argument("glmxfer: rank must be 0 or 1");
     // A deferred CRC releases the RX flag before the payload is checked: allowed only when the transport verified the
@@ -570,8 +561,8 @@ void Channel<Traits>::publish_jobs() {
 template<class Traits>
 void Channel<Traits>::send_copy(const void* local, std::size_t bytes, const Tag& tag) {
     auto* dst = static_cast<std::byte*>(tx());
-    const unsigned blocks = static_cast<unsigned>(std::clamp<std::size_t>((bytes + 16 * kCopyThreads - 1) / (16 * kCopyThreads), 1, 64));
-    hipLaunchKernelGGL(copy_publish_kernel, dim3(blocks), dim3(kCopyThreads), 0, options_.stream, dst,
+    const unsigned blocks = static_cast<unsigned>(std::clamp<std::size_t>((bytes + 16 * hip::kCopyThreads - 1) / (16 * hip::kCopyThreads), 1, 64));
+    hipLaunchKernelGGL(hip::copy_publish_kernel, dim3(blocks), dim3(hip::kCopyThreads), 0, options_.stream, dst,
                        static_cast<const std::byte*>(local), bytes, producer_target());
     hip_check(hipGetLastError(), "copy kernel");
     send(bytes, tag, Publish::producer);
@@ -717,6 +708,28 @@ template<class Traits>
 Stats Channel<Traits>::stats() const { return stats_; }
 
 template<class Traits>
+void Channel<Traits>::exchange_device_state_digest(const void* device_state, std::size_t bytes, const Tag& control_tag) {
+    bool equal = false;
+    try {
+        std::vector<std::byte> snapshot(bytes);
+        hip_check(hipStreamSynchronize(options_.stream), "replicated state: producer retirement");
+        hip_check(hipMemcpy(snapshot.data(), device_state, bytes, hipMemcpyDeviceToHost), "replicated state: snapshot");
+        const auto digest = pair::replicated_state_digest(snapshot);
+        equal = pair::exchange_matching_state_digest(digest, [&](auto local, auto peer) {
+            exchange_control(local, peer, control_tag);
+        });
+    } catch (const std::exception& error) {
+        fail(error.what(), pair::FailureReason::worker);
+    }
+    if (!equal)
+        fail("xport: replicated state digest mismatch at sequence " + std::to_string(next_) +
+             " step " + std::to_string(control_tag.step) + " layer " + std::to_string(control_tag.layer));
+    std::fprintf(stderr, "xport rank %u: replicated state digest matched sequence %llu step %llu layer %u bytes %zu\n",
+                 options_.rank, static_cast<unsigned long long>(next_),
+                 static_cast<unsigned long long>(control_tag.step), control_tag.layer, bytes);
+}
+
+template<class Traits>
 std::string Channel<Traits>::name() const {
     const char* pub = options_.publish == Publish::kernel ? "kernel" : options_.publish == Publish::write_value ? "write_value" : "producer";
     return "glmxfer(" + transport_->name() + ", depth " + std::to_string(options_.depth) + ", publish " + pub +
@@ -813,10 +826,20 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     if (job.head != 0) t.flags |= kTrailerSplit;
     Trailer p;
     try {
-        peer_wait_.measure(static_cast<std::uint32_t>(job.tag.kind), [&] {
-            if (job.direct_rx) exchange_frame_direct(*transport_, tx, rx, job.bytes, t, p);
-            else exchange_frame(*transport_, (job.seal ? seal_tx_ : tx_slot(job.sequence)) + job.head, rx + job.head,
-                                job.bytes - job.head, t);
+        const auto kind = static_cast<std::uint32_t>(job.tag.kind);
+        peer_wait_.measure(kind, [&] {
+            if (job.direct_rx) {
+                const auto wire = [&](auto out, auto in, DirectFramePart part) {
+                    if (part == DirectFramePart::trailer)
+                        direct_trailer_wait_.measure(kind, [&] { transport_->exchange(out, in); });
+                    else
+                        transport_->exchange(out, in);
+                };
+                exchange_frame_direct(wire, tx, rx, job.bytes, t, p);
+            } else {
+                exchange_frame(*transport_, (job.seal ? seal_tx_ : tx_slot(job.sequence)) + job.head, rx + job.head,
+                               job.bytes - job.head, t);
+            }
         });
     } catch (const std::exception& e) {
         fail(std::string("glmxfer: transport: ") + e.what());
@@ -857,8 +880,8 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     stats_.wire += seconds(t1, t2);
     stats_.check += seconds(t2, t3);
     if (!rx_trace_path_.empty() && rx_trace_.size() < rx_trace_.capacity()) {
-        auto ns = [](Clock::time_point t) {
-            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+        auto ns = [](Clock::time_point moment) {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(moment.time_since_epoch()).count());
         };
         rx_trace_.push_back(RxTrace{job.sequence, static_cast<std::uint64_t>(job.tag.kind), job.bytes, ns(t1), ns(t2), ns(t3)});
     }

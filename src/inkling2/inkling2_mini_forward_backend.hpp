@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/controller_fusion.hpp"
+#include "strix/serve/resident_expert_route.hpp"
 
 #include "serve/resident_forward_programs.hpp"
 
@@ -143,7 +144,7 @@ public:
               weights.sp4_split_k_units())),
 #endif
           lag_weights_(kPhysicalLayers * kMiniConvLayerElements),
-          matrices_(kPhysicalLayers * kExperts), route_data_(route_elements(max_rows_, tiles_)),
+          matrices_(kPhysicalLayers * kExperts * (weights.has_alternate_experts() ? 2U : 1U)), route_data_(route_elements(max_rows_, tiles_)),
           route_floats_(std::size_t{max_rows_} * (kExperts + 2U * kExpertsPerToken)),
           route_scratch_(Planner::scratch_bytes(max_rows_) / sizeof(unsigned)),
           descriptors_(2U * tiles_), moe_bf16_(mini_moe_workspace_elements(max_rows_)),
@@ -184,6 +185,11 @@ public:
                 const auto matrices = weights_.experts(layer);
                 mini_gpu::copy(matrices_.data() + layer * kExperts, matrices.data(), matrices.size_bytes(),
                               mini_gpu::host_to_device, stream_);
+                if (weights_.has_alternate_experts()) {
+                    const auto alternate = weights_.experts(layer, true);
+                    mini_gpu::copy(matrices_.data() + (kPhysicalLayers + layer) * kExperts,
+                                  alternate.data(), alternate.size_bytes(), mini_gpu::host_to_device, stream_);
+                }
             }
             check(bind_mini_convolution_weights(weights_, lag_weights_.data(), stream_));
             mini_gpu::clear(zero_padding_.data(), zero_padding_.span().size_bytes(), stream_);
@@ -524,6 +530,8 @@ public:
                                         decode_cohort_width);
     }
     // The current chunk reads the compact roles (attention projections here, the head in the decoder).
+    bool select_expert_image(bool alternate) noexcept { return expert_route_.select(alternate); }
+
     [[nodiscard]] bool lowbit_chunk() const noexcept { return lowbit_chunk_; }
     [[nodiscard]] core::LowBitArithmetic lowbit_arithmetic() const noexcept { return lowbit_arithmetic_; }
     void set_lowbit_arithmetic(core::LowBitArithmetic arithmetic) noexcept {
@@ -542,12 +550,6 @@ public:
 
     void prepare_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
         select_route(rows, kind, decode_cohort_width);
-#if !defined(__HIPCC__)
-        constexpr unsigned widths[] = {kHiddenWidth, 2U * kHiddenWidth, kQueryWidth, kMiniController.rank};
-        mini_gpu::check_device_allocation(dense_tables_.prepare(dense_policy_, kind, route_.packed_moe, rows,
-                                                                big_context_.get(), widths),
-                                          "Inkling 2 Mini: prepare CUDA dense tables");
-#endif
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
@@ -1414,6 +1416,7 @@ private:
     std::array<const float*, 2> batched_bank_{};
 #endif
     MiniResidentRoute route_{};
+    serve::ResidentExpertRoute expert_route_{weights_.has_alternate_experts()};
     MiniAppendKind chunk_kind_ = MiniAppendKind::prefill;
     bool packed_prompt_projections_ = false;
     bool route_prune_ = false;
@@ -1458,7 +1461,6 @@ private:
     std::optional<mini_gpu::Buffer<float>> rows_split_scratch_;
     std::unique_ptr<cuda_core::BigCtx, decltype(&cuda_core::dense_big_ctx_destroy)>
         big_context_{nullptr, cuda_core::dense_big_ctx_destroy};
-    serve::ResidentCudaDenseTables dense_tables_;
 #endif
     friend Programs;
     static constexpr std::size_t inline_status_words = (1U + kMiniMaxVerifyRows) * kLogicalVisits;

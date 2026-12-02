@@ -70,7 +70,7 @@ struct MiniServeOptions {
     // Resolved prepared-attention round fold (mini_prepared_round_fold), the CLI's setting from the same resolution.
     bool prepared_round_fold = false;
     // Resolved narrow expert image lever (mini_experts_nvfp4): the MXFP8 expert layers load as NVFP4.
-    bool experts_nvfp4 = false, experts_sp3 = false;
+    bool experts_nvfp4 = false, experts_sp3 = false, expert_width_trial = false;
     bool hip_explicit_tall_chunk = false;
     std::filesystem::path expert_affine4_dir;
     weight::microscaled::Nvfp4ScaleSearch expert_nvfp4_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;

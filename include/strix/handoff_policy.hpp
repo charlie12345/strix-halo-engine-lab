@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -64,6 +65,26 @@ inline constexpr std::array<LinkClass, 6> link_classes{{
         if (l.name == name) return &l;
     return nullptr;
 }
+
+// A deployment can pin the minimum prompt length from its own end-to-end receipt.
+// Zero keeps an explicitly requested hand-off enabled at all prompt lengths.
+struct PromptOffloadPolicy {
+    std::uint64_t min_prompt_tokens = 0;
+
+    [[nodiscard]] bool offload(std::uint64_t prompt_tokens) const noexcept {
+        return prompt_tokens >= min_prompt_tokens;
+    }
+
+    [[nodiscard]] static PromptOffloadPolicy parse(std::string_view text) {
+        PromptOffloadPolicy result;
+        if (text.empty()) throw std::invalid_argument("expected a nonnegative prompt token threshold");
+        const auto end = text.data() + text.size();
+        const auto n = std::from_chars(text.data(), end, result.min_prompt_tokens);
+        if (n.ec != std::errc{} || n.ptr != end)
+            throw std::invalid_argument("expected a nonnegative prompt token threshold");
+        return result;
+    }
+};
 
 enum class DataClass : std::uint8_t { bf16, fp32, raw };
 

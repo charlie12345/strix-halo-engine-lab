@@ -229,7 +229,7 @@ struct Chain final : sp::ChainDrafter {
     }
 };
 
-void test_speculator_two_arms() {
+void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
     World w;
     for (std::uint32_t i = 0; i < 32; ++i) w.prompt.push_back(1000U + i);
     for (std::uint32_t i = 0; i < 900; ++i) w.response.push_back(100U + std::uint32_t(mix(i + 7U) % 50000U));
@@ -249,6 +249,7 @@ void test_speculator_two_arms() {
     }
     sp::ArmSelectorConfig cfg;
     cfg.clock_ms = [] { return g_clock; };
+    cfg.cold_reprobe_every = cold_reprobe_every;
     sp::ArmSelector sel(cfg);
     sel.add(d0, "bundled");
     sel.add(d1, "block");
@@ -809,6 +810,105 @@ void test_reprobe_after_plain_base() {
     }
 }
 
+void test_reprobe_after_cold_demotion() {
+    sp::ArmSelectorConfig cfg;
+    cfg.cold_reprobe_every = 16U;
+    cfg.first_probe = 8U;
+    cfg.probe_passes = 2U;
+    sp::ArmSelector selector(cfg);
+    const auto incumbent = selector.add("incumbent");
+    const auto challenger = selector.add("challenger");
+    const std::uint32_t ids[] = {7U, 8U, 9U};
+    for (std::uint32_t pass = 0; pass < cfg.first_probe; ++pass) {
+        AS_CHECK(selector.begin_pass() == incumbent, "incumbent measures its cold passes");
+        selector.end_pass(incumbent, ids, 65.0);
+    }
+    for (std::uint32_t pass = 0; pass < cfg.probe_passes; ++pass) {
+        AS_CHECK(selector.begin_pass() == challenger, "first probe measures the challenger");
+        selector.end_pass(challenger, ids, 60.0);
+    }
+    for (std::uint32_t pass = 0; pass < cfg.cold_reprobe_every; ++pass) {
+        AS_CHECK(selector.begin_pass() == challenger, "cold recheck waits its cadence after demotion");
+        selector.end_pass(challenger, ids, 60.0);
+    }
+    for (std::uint32_t pass = 0; pass < cfg.probe_passes; ++pass) {
+        AS_CHECK(selector.begin_pass() == incumbent, "recheck the demoted cold arm at pass 16");
+        selector.end_pass(incumbent, ids, 55.0);
+    }
+    AS_CHECK(selector.active() == incumbent && selector.switches() == 2U, "the fresh warm rate wins");
+}
+
+void test_backoff_after_incomplete_probe() {
+    const std::uint32_t one[] = {7U}, three[] = {7U, 8U, 9U};
+    for (const auto cadence : {0U, 16U}) {
+        for (const auto credit : {0.01, 0.10}) {
+            sp::ArmSelectorConfig cfg;
+            cfg.first_probe = 2U;
+            cfg.cold_reprobe_every = cadence;
+            cfg.probe_loss = credit;
+            cfg.exit_after = 0U;
+            sp::ArmSelector selector(cfg);
+            const auto base = selector.add("base");
+            const auto draft = selector.add("draft");
+            for (std::uint32_t pass = 0; pass < cfg.first_probe; ++pass)
+                selector.end_pass(selector.begin_pass(), one, 40.6);
+            for (std::uint32_t pass = 0; pass < 2U; ++pass) {
+                AS_CHECK(selector.begin_pass() == draft, "measure the initial two-pass loss");
+                selector.end_pass(draft, one, 75.0);
+            }
+            AS_CHECK(selector.probing() == sp::ArmSelector::kNone, "the early stop closed the probe");
+            const auto wait = cadence == 0U ? 2U * cfg.probe_every : cadence;
+            for (std::uint32_t pass = 0; pass < wait; ++pass) {
+                AS_CHECK(selector.begin_pass() == base, "probe may not run before its recheck");
+                selector.end_pass(base, one, 40.6);
+            }
+            if (credit < 0.10) {
+                AS_CHECK(selector.begin_pass() == base, "early recheck still has to repay the probe ledger");
+                continue;
+            }
+            for (std::uint32_t pass = 0; pass < cfg.probe_passes; ++pass) {
+                AS_CHECK(selector.begin_pass() == draft, "recheck the drafter after %u passes", wait);
+                selector.end_pass(draft, three, 75.0);
+            }
+            AS_CHECK(selector.active() == draft, "a drafter that recovers has a chance to win");
+        }
+    }
+}
+
+void test_declared_probe_prices() {
+    World world;
+    Chain chain(world, 0.1, 0.1, 0U, 9.2, 0.0);
+    const auto choose = [&](bool enabled, bool seed, double incumbent_ms, std::uint32_t room) {
+        sp::BlockConfig config;
+        config.fixed_costs = true;
+        config.chain_seed_flush_ms = 9.2;
+        config.chain_seed_step_ms = 0.0;
+        config.arbiter.windows = {1U, 2U, 4U};
+        config.max_block = 4U;
+        config.chain_max_k = 3U;
+        sp::BlockDrafter drafter(config, &chain);
+        const std::array<double, 3> survival{0.1, 0.1, 0.1};
+        drafter.seed_chain_survival(survival, 32.0);
+        drafter.seed_verify_ms(1U, 21.0);
+        if (seed) drafter.seed_verify_ms(2U, 25.0);
+        drafter.seed_verify_ms(4U, 70.0);
+        sp::ArmSelectorConfig policy;
+        policy.first_probe = 1U;
+        policy.price_model_probes = enabled;
+        sp::ArmSelector selector(policy);
+        const auto base = selector.add("base");
+        selector.add(drafter, "priced", 2.0);
+        const std::uint32_t ids[] = {7U, 8U, 9U};
+        selector.end_pass(base, ids, incumbent_ms);
+        return selector.begin_pass(1024U, room);
+    };
+    AS_CHECK(choose(false, true, 63.0, 4U) == 1U, "the opt-out keeps first-probe behavior");
+    AS_CHECK(choose(true, true, 63.0, 4U) == 0U, "decline a drafter whose expected tokens do not pay");
+    AS_CHECK(choose(true, false, 63.0, 4U) == 1U, "a missing absolute window price leaves the probe eligible");
+    AS_CHECK(choose(true, true, 100.0, 1U) == 0U, "there is no legal draft at width one");
+    AS_CHECK(choose(true, true, 100.0, 2U) == 1U, "the affordable shallow width opens when the incumbent slows");
+}
+
 int main() {
     test_plain_skip_schedule();
     test_config_refused();
@@ -824,6 +924,7 @@ int main() {
     test_wins_ties_lower_edge();
     test_context_limit();
     test_speculator_two_arms();
+    test_speculator_two_arms(16U);
     test_shared_frontier_arms();
     test_verify_preserves_greedy_prefix_and_stop();
     test_qwen_declared_arms();
@@ -833,6 +934,9 @@ int main() {
     test_retired_follow();
     test_probe_drafts();
     test_reprobe_after_plain_base();
+    test_reprobe_after_cold_demotion();
+    test_backoff_after_incomplete_probe();
+    test_declared_probe_prices();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

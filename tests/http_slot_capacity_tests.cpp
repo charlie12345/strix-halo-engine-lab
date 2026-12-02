@@ -137,7 +137,14 @@ int main() {
     o.http_batch_explicit = false; o.mtp.copy_wide_rows.clear(); o.mtp.draft_chain = false;
     resolve_http_route(o); expect(o.http_batch == 0U);
     o.mtp.draft_chain = true; o.rtx_state_import = true;
-    resolve_http_route(o); expect(o.http_batch == 0U && o.http_slot_reason == "single-only state import");
+    resolve_http_route(o);
+    expect(o.http_batch == 0U && o.http_slot_reason == "state import batch needs an explicit slot cap");
+    o.http_batch_explicit = true; o.http_batch_cap = 2U;
+    resolve_http_route(o);
+    expect(o.http_batch == 2U && serve_route_cohort(o) && admit_http_batch_slots(o, 2U, false) == 2U);
+    o.http_batch_cap = 0;
+    resolve_http_route(o);
+    expect(o.http_batch == 0U && !serve_route_cohort(o));
     o.rtx_state_import = false; o.http_sampling = "sample";
     o.http_batch_explicit = true; o.http_batch_cap = 1U;
     resolve_http_route(o); expect(o.http_batch == 1U);

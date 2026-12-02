@@ -66,6 +66,14 @@ constexpr unsigned decode_tile_stages(unsigned rows) {
     return rows == 64U ? 3U : 4U;
 }
 
+// Resolve the automatic native decode form. The launchers may still accept
+// explicit tiles from operator fixtures and non-decode callers.
+constexpr Tile select_decode_tile(Tile tile, unsigned max_tile_rows, bool adaptive) {
+    if (!adaptive || tile != Tile{}) return tile;
+    const auto rows = decode_tile_rows(max_tile_rows);
+    return {rows, kTileOutputs, rows == kTileRows ? 0U : decode_tile_stages(rows)};
+}
+
 inline bool adaptive_decode_rows_enabled() {
     static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_ADAPTIVE_ROWS");
     return enabled;

@@ -634,6 +634,9 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
 }
 
 int run(int argc, char** argv) {
+    namespace kvp = strix::session::kv_precision;
+    namespace kvf = strix::session::kv_forms;
+    kvp::Request kv_request;
     strix::serve::SamplingCli sampling;
     auto layout = pr::RankLayout::automatic;
     unsigned generate = 16;
@@ -652,6 +655,7 @@ int run(int argc, char** argv) {
             if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
             return args[++i];
         };
+        if (kvp::take(a, value, kv_request)) continue;
         if (a == "--tp" || a == "--layer-cut") {
             const auto requested = a == "--tp" ? pr::RankLayout::tensor : pr::RankLayout::layer_cut;
             if (layout != pr::RankLayout::automatic && layout != requested)
@@ -690,17 +694,19 @@ int run(int argc, char** argv) {
             chats.push_back(std::move(c));
         } else throw std::invalid_argument("unknown argument " + a);
     }
+    const auto kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, settings.product.profile, kv_request);
+    kvp::emit_receipt(kv);
     if (print_effective_config) {
         auto config = pr::profile_json(settings);
         config.pop_back();
-        config += ",\"rank_layout_requested\":\"" + std::string(pr::rank_layout_name(layout)) + "\"}";
+        config += ",\"rank_layout_requested\":\"" + std::string(pr::rank_layout_name(layout)) + "\",\"kv\":" + kv.json() + "}";
         std::printf("%s\n", config.c_str());
         return 0;
     }
     const auto sampling_policy = sampling.policy();
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
-        throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--expert-pack FILE]"
+        throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
                                     " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
     pr::resolve_settings(settings);
@@ -837,8 +843,6 @@ int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        // --kv through the shared KV form registry (bf16 native; other forms refused with their table state).
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::ernie, strix::session::kv_forms::Backend::hip);
         return run(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strix-ernie-rank: %s\n", e.what());

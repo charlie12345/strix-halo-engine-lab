@@ -442,6 +442,24 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
             std::cerr << "Staged grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
             return false;
         }
+#if defined(__HIPCC__)
+        if (rows > grouped::kTileAssignments) {
+            std::ranges::fill(output.span(), -171.0F);
+            std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
+            const auto whole = r1::try_launch_whole_decode_tiles<format, experts, top_k>(
+                args, rows, scratch, stream);
+            if (!whole) return false;
+            Device::require(*whole);
+            Device::sync(stream);
+            if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
+                std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
+                std::cerr << "Whole grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
+                return false;
+            }
+            std::cout << "PASS whole grouped decode format=" << (Nvfp4 ? "nvfp4" : "mxfp8")
+                      << " rows=" << rows << " top_k=" << top_k << '\n';
+        }
+#endif
     }
 #if defined(__HIPCC__)
     if (rows <= strix::moe::expert_union::max_rows) {

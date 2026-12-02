@@ -552,18 +552,27 @@ public:
                 cv_.notify_all();
             }
             std::unique_lock<std::mutex> l(m_);
-            if (!cv_.wait_for(l, std::chrono::seconds(5), [&] { return !q_[1 - s].empty(); }))
+            if (!cv_.wait_for(l, std::chrono::seconds(5), [&] { return !error_.empty() || !q_[1 - s].empty(); }))
                 throw std::runtime_error("loopback: peer timeout");
+            if (!error_.empty()) throw std::runtime_error("loopback: pair closed: " + error_);
             auto msg = std::move(q_[1 - s].front());
             q_[1 - s].pop_front();
             if (msg.size() != in.size()) throw std::runtime_error("loopback: size mismatch");
             std::copy(msg.begin(), msg.end(), in.begin());
         };
     }
+
+    void abort(const char* reason) {
+        std::lock_guard<std::mutex> l(m_);
+        if (error_.empty()) error_ = reason;
+        cv_.notify_all();
+    }
+
 private:
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::vector<std::byte>> q_[2];
+    std::string error_;
 };
 
 std::vector<std::vector<std::uint32_t>> prompts(unsigned n) {
@@ -586,6 +595,66 @@ gs::Hello hello_for(std::uint32_t slots, std::uint64_t cap, std::uint32_t world)
     h.step_rows = gs::kMaxRows;
     h.world = world;
     return h;
+}
+
+void test_step_fault(unsigned fault_rank) {
+    struct FaultEngine : FakeEng {
+        using FakeEng::FakeEng;
+        bool inject_fault = false;
+        bool abandoned = false;
+
+        std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows) {
+            if (inject_fault) throw std::runtime_error("injected local step fault");
+            return FakeEng::step(rows);
+        }
+
+        void owner_abandon() { abandoned = true; }
+    };
+
+    FaultEngine engine0(1), engine1(1);
+    engine0.inject_fault = fault_rank == 0U;
+    engine1.inject_fault = fault_rank == 1U;
+    Loopback link;
+    unsigned notices[2]{};
+    bool lead_notified_before_abandon = false;
+    gs::Channel ch0(link.side(0), 0, [&](const char* reason) {
+        ++notices[0];
+        lead_notified_before_abandon = !engine0.abandoned;
+        link.abort(reason);
+    });
+    gs::Channel ch1(link.side(1), 1, [&](const char* reason) {
+        ++notices[1];
+        link.abort(reason);
+    });
+    const auto hello = hello_for(1, 64, 2);
+    std::string errors[2];
+    std::thread follower([&] {
+        try { gs::follow(engine1, ch1, hello, 1, 64); }
+        catch (const std::runtime_error& e) { errors[1] = e.what(); }
+    });
+    sv::GenerationQueue queue(2);
+    sv::GenerationJob job;
+    job.prompt = {1, 2, 3};
+    job.max_tokens = 8;
+    const auto ticket = queue.submit(std::move(job));
+    gs::LeadConfig cfg;
+    cfg.slots = 1;
+    cfg.capacity = 64;
+    cfg.stops.clear();
+    std::atomic<bool> stop{false};
+    gs::Lead<FaultEngine> lead(engine0, ch0, queue, cfg, stop);
+    try {
+        ch0.hello(hello);
+        lead.loop();
+    } catch (const std::runtime_error& e) {
+        errors[0] = e.what();
+    }
+    follower.join();
+    CHECK(errors[fault_rank] == "injected local step fault");
+    CHECK(errors[1U - fault_rank] == "loopback: pair closed: injected local step fault");
+    CHECK(notices[0] == 1U && notices[1] == 1U);
+    CHECK(engine0.abandoned && lead_notified_before_abandon);
+    CHECK(ticket->error() == "engine failure: " + errors[0]);
 }
 
 struct PairRun {
@@ -1916,6 +1985,12 @@ void prefix_refusal_after_eviction() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--pair-step-fault") {
+        test_step_fault(0U);
+        test_step_fault(1U);
+        std::printf("one-rank step faults: %s\n", failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    }
     pair_idle_quiesce();
     test_sampled_mtp_replay();
     test_sampled_mtp_serve();
@@ -2785,6 +2860,9 @@ int main(int argc, char** argv) {
         CHECK(!r.result.exact);
         std::printf("  lead: %s\n  follower: %s\n", r.lead_error.c_str(), r.follow_error.c_str());
     }
+    std::printf("one-rank step fault (each rank in turn):\n");
+    test_step_fault(0U);
+    test_step_fault(1U);
     std::printf("hello mismatch (capacity):\n");
     {
         auto h1 = hello_for(4, 8192, 2);

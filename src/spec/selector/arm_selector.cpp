@@ -7,11 +7,40 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
 namespace strix::spec {
+
+namespace {
+
+bool model_probe_pays(const BlockDrafter& drafter, std::uint64_t context, std::uint32_t rows, double incumbent_rate) {
+    const auto& arbiter = drafter.arbiter();
+    const auto& windows = arbiter.config().windows;
+    const auto end = std::ranges::upper_bound(windows, rows);
+    if (end == windows.begin() || *std::prev(end) == 1U) return false;
+    const auto max_k = *std::prev(end) - 1U;
+    std::array<double, max_proposal + 1U> tokens{};
+    if (!arbiter.model_probe_prefix(std::span(tokens).first(max_k + 1U))) return true;
+
+    // Price each draft depth at its actual (possibly padded) verify width.
+    // Missing absolute prices leave the incumbent exploration policy in charge.
+    std::uint32_t k = 1U;
+    for (auto width = std::next(windows.begin()); width != end; ++width) {
+        const auto verify = arbiter.seeded_verify_ms(*width, context);
+        if (!(verify > 0.0) || !std::isfinite(verify)) return true;
+        for (; k < *width; ++k) {
+            const auto draft = drafter.chain_cost_ms(k);
+            if (!(draft >= 0.0) || !std::isfinite(draft) || tokens[k] > incumbent_rate * (verify + draft))
+                return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 bool continuous_draft_probes_enabled() {
     return envcfg::flag("STRIX_SPEC_CONTINUOUS_DRAFT_PROBES", true, EnvFlagMatch::exact);
@@ -21,6 +50,8 @@ ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
     cfg_.quiesce_retired = envcfg::flag("STRIX_SPEC_QUIESCE_RETIRED", cfg_.quiesce_retired,
                                         EnvFlagMatch::exact);
     cfg_.warmup_passes = envcfg::number("STRIX_SPEC_ARM_WARMUP", cfg_.warmup_passes);
+    cfg_.cold_reprobe_every = envcfg::number("STRIX_SPEC_ARM_COLD_REPROBE", cfg_.cold_reprobe_every);
+    cfg_.price_model_probes = envcfg::flag("STRIX_SPEC_ARM_PRICE_PROBES", cfg_.price_model_probes, EnvFlagMatch::exact);
     if (!(cfg_.decay > 0.0 && cfg_.decay <= 1.0)) throw std::invalid_argument("ArmSelector: decay outside (0, 1]");
     if (!(cfg_.switch_in >= 1.0)) throw std::invalid_argument("ArmSelector: switch_in below 1");
     if (cfg_.probe_passes == 0U || cfg_.probe_passes_max < cfg_.probe_passes || cfg_.probe_every == 0U ||
@@ -113,6 +144,21 @@ void ArmSelector::start_probe(std::size_t arm) {
     ep_net_ = 0.0;
 }
 
+bool ArmSelector::schedule_cold_reprobe(Arm& arm, bool incomplete) {
+    arm.cold_backoff = incomplete && cfg_.cold_reprobe_every != 0U;
+    if (!arm.cold_backoff) return false;
+    arm.interval = std::min(cfg_.cold_reprobe_every, cfg_.probe_every);
+    arm.last = pass_;
+    return true;
+}
+
+void ArmSelector::back_off(Arm& arm, bool incomplete) {
+    if (!schedule_cold_reprobe(arm, incomplete)) {
+        arm.interval = std::max(arm.interval, cfg_.probe_every);
+        arm.interval += std::min(arm.interval, cfg_.probe_max - arm.interval);
+    }
+}
+
 void ArmSelector::set_probing(std::size_t arm) {
     const auto mark = [&](bool on) {
         if (cfg_.probe_drafts && probing_ != kNone && arms_[probing_].drafter) arms_[probing_].drafter->set_probe(on);
@@ -152,7 +198,9 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
             a.plain >= cfg_.reprobe_plain_every && elapsed >= cfg_.reprobe_plain_every;
         const bool due = plain_base || (elapsed >= b.interval && ledger_ <= cfg_.probe_loss * run_ms_);
         bool go = false;
-        if (b.ms > 0.0) {
+        if (b.cold_backoff) {
+            go = due;
+        } else if (b.ms > 0.0) {
             go = a_rate < cfg_.drop * (b.tok / b.ms) || due;
         } else if (cfg_.warmup_passes == 0U || b.stats.probes == 0U) {
             go = pass_ >= cfg_.first_probe;
@@ -160,7 +208,8 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
             // A cold probe can exhaust its budget before recording a warm sample.
             go = due;
         }
-        if (go) {
+        if (go && (!cfg_.price_model_probes || !b.drafter || b.min_tokens == 0.0 ||
+                   model_probe_pays(*b.drafter, context, rows, a_rate))) {
             start_probe(j);
             return j;
         }
@@ -206,14 +255,14 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
         : (warm_sample ? x.tok / x.n : n) < cfg_.exit_tokens;
     const bool exit = enough && cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
                       (arm == probing_ || (arm != base_ && losing));
-    const auto leave = [&] {
+    const auto leave = [&](bool incomplete) {
         x.dry = 0;
-        x.interval = std::min(x.interval * 2U, cfg_.probe_max);
+        back_off(x, incomplete);
         ++exits_;
         if (arm != base_ && cfg_.retire_after != 0U && ++x.exits >= cfg_.retire_after) retire(arm);
     };
     if (exit && arm != probing_) {
-        leave();
+        leave(warm_passes <= cfg_.cold_reprobe_every);
         active_ = base_;
         return;
     }
@@ -226,7 +275,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     if (net < 0.0) ledger_ -= net;
     if (warm_sample) ++ep_n_;
     if (exit) {  // the probe ends as lost (its losses are in the ledger)
-        leave();
+        leave(ep_n_ < cfg_.probe_passes);
         set_probing(kNone);
         return;
     }
@@ -242,13 +291,16 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     // least (1 - tie_band) x the active rate); an arm a few % slower keeps losing however long its episode measured.
     const bool tie = open && rb >= (1.0 - cfg_.tie_band) * ra;
     if (!lost && (rb > cfg_.switch_in * ra || tie)) {
-        arms_[active_].interval = cfg_.probe_every;
+        auto& old = arms_[active_];
+        const auto old_warm = old.stats.passes > cfg_.warmup_passes ? old.stats.passes - cfg_.warmup_passes : 0U;
+        if (!schedule_cold_reprobe(old, old_warm <= cfg_.cold_reprobe_every)) old.interval = cfg_.probe_every;
         x.interval = cfg_.probe_every;
+        x.cold_backoff = false;
         active_ = arm;
         ++switches_;
         ++x.stats.wins;
     } else {
-        x.interval = std::min(x.interval * 2U, cfg_.probe_max);
+        back_off(x, ep_n_ < cfg_.probe_passes);
     }
     set_probing(kNone);
 }

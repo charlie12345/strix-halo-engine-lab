@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "pf_crc.hpp"
 #include "xport/row_slabs.hpp"
 
 namespace strix::minimax::pfx {
@@ -60,6 +61,17 @@ inline bool same_identity(const Header& a, const Header& b) {
 // MiniMax prefill exactness is row-dependent: preserve complete FP32 rows,
 // the caller's row batch, and rank-0-then-rank-1 reduction at the consumer.
 struct PrefillTraits {
+    using Header = pfx::Header;
+    using Tag = pfx::Tag;
+    using SlabTiming = pfx::SlabTiming;
+    static constexpr std::uint64_t kPlan = 0x5846504dULL;  // "MPFX"
+    static constexpr std::uint64_t kTrailerMagic = pfx::kTrailerMagic;
+    static constexpr std::size_t kRowBytes = pfx::kRowBytes;
+    static constexpr const char* kLabel = "mmpfx";
+    static constexpr const char* kOwner = "minimax-prefill";
+    static constexpr auto same_identity = pfx::same_identity;
+    static constexpr auto crc32c = pfx::crc32c;
+
     static constexpr std::size_t payload_bytes(std::size_t rows, std::size_t width) {
         return rows * width * sizeof(float);
     }

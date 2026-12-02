@@ -8,6 +8,7 @@
 //      validation, effective-config lines and envcfg records.
 #include "strix/handoff.hpp"
 #include "strix/handoff_policy.hpp"
+#include "strix/handoff_transaction.hpp"
 #include "strix/pair/state_commit.hpp"
 
 #include <atomic>
@@ -286,6 +287,39 @@ void test_resolver() {
     check(so.codec == hf::Codec::identity && so.streams == 3 && so.encode_threads == 0 && so.encode_batch == 4, "sender_options");
 }
 
+void test_prompt_admission() {
+    namespace hf = strix::handoff;
+    check(hf::PromptOffloadPolicy{}.offload(2), "unconfigured prompt routing preserves offload");
+    const auto policy = hf::PromptOffloadPolicy::parse("4096");
+    check(!policy.offload(4095) && policy.offload(4096) && policy.offload(4097), "inclusive prompt cutoff");
+    bool refused = false;
+    try { (void)hf::PromptOffloadPolicy::parse("-1"); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "negative prompt cutoff refused");
+}
+
+void test_piece_admission() {
+    namespace hf = strix::handoff;
+    const std::uint32_t lengths[] = {16, 8, 24};
+    check(hf::valid_piece_directory(lengths, 3, 48, 48), "matching directory admitted");
+    check(!hf::valid_piece_directory(lengths, 2, 48, 48), "unexpected segment count refused");
+    check(!hf::valid_piece_directory(lengths, 3, 47, 48), "short allocation refused");
+    check(!hf::valid_piece_directory(lengths, 3, 49, 50), "trailing bytes refused");
+    check(!hf::valid_piece_directory(lengths, 3, 48, 47), "receive cap applied");
+    hf::OrderedImportPieces pieces(2);
+    const auto rejects = [](auto&& call) {
+        try { call(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    pieces.accept(0);
+    check(rejects([&] { pieces.finish(0); }), "missing layer prevents commit");
+    check(rejects([&] { pieces.accept(0); }), "duplicate layer refused");
+    check(rejects([&] { pieces.accept(2); }), "skipped layer refused");
+    pieces.accept(1);
+    check(rejects([&] { pieces.finish(1); }), "payload on end refused");
+    pieces.finish(0);
+    check(hf::legacy_bp_piece_limit(1U << 20U) > 1U << 20U, "encoded bound includes framing");
+}
+
 void test_import_publication() {
     namespace state = strix::pair::state;
     state::ImportPublication cancelled;
@@ -412,6 +446,8 @@ int main() {
     test_resolver();
     test_sessions();
     test_encoding_budget();
+    test_prompt_admission();
+    test_piece_admission();
     test_import_publication();
     test_pair_commit_after_cut();
     test_bad_frames();

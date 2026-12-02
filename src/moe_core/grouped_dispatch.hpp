@@ -561,6 +561,17 @@ template <class Config, class Banks, class Format>
     return result;
 }
 
+inline bool block_scaled_trace_enabled() {
+    static const bool trace = ::strix::env_flag_default_off("STRIX_CUDA_MOE_BLOCK_SCALED_TRACE");
+    return trace;
+}
+
+inline void trace_incumbent_decode(unsigned layer, unsigned rows, bool packed) {
+    if (block_scaled_trace_enabled())
+        std::fprintf(stderr, "strix-moe-block-scaled-plan layer=%u rows=%u adaptive=inactive dispatch=%s\n",
+                     layer, rows, packed ? "packed" : "grouped");
+}
+
 // Load-time admission of the small form (grouped_microscaled::Form::small_f16) for one layer's experts: both banks
 // (gate-up and down) of every expert pass fits_small_matrix (shape, 16-byte codes, 4-byte aligned scale plane). A
 // caller that uploads its own descriptors (enqueue with DevicePlan::form = small_f16) admits them here or through
@@ -1018,19 +1029,19 @@ inline typename Backend::Status enqueue_resident(
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit))
         return status_at("projection geometry or workspace admission", Backend::invalid_value);
 
-    if constexpr (requires { &Backend::launch_w4a4; }) {
-        if (block_scaled_decode) {
-            static const bool trace = ::strix::env_flag_default_off("STRIX_CUDA_MOE_BLOCK_SCALED_TRACE");
-            if (trace) {
-                const unsigned cta_rows = grouped_w4a4::adaptive_decode_rows_enabled()
-                    ? grouped_w4a4::decode_tile_rows(visit.gate_up.max_tile_rows) : grouped_w4a4::kTileRows;
-                std::fprintf(stderr, "strix-moe-block-scaled-plan layer=%u rows=%u assignments=%zu mean=%u "
-                             "descriptor_rows=%u descriptor_bound=%u tile_rows=%u gate_n=%u gate_k=%u down_n=%u down_k=%u "
-                             "operands=%s\n", layer, rows, assignments, visit.gate_up.mean_tile_rows, descriptor_rows,
-                             tiles, cta_rows, visit.gate_up.outputs, visit.gate_up.inputs, visit.down.outputs,
-                             visit.down.inputs, grouped_w4a4::identity(activations));
-            }
-        }
+    if (block_scaled_decode && block_scaled_trace_enabled()) {
+        const bool adaptive = grouped_w4a4::adaptive_decode_rows_enabled();
+        const auto gate = grouped_w4a4::select_decode_tile(plan.gate_up_tile, visit.gate_up.max_tile_rows, adaptive);
+        const auto down = grouped_w4a4::select_decode_tile(plan.down_tile, visit.down.max_tile_rows, adaptive);
+        std::fprintf(stderr, "strix-moe-block-scaled-plan layer=%u rows=%u assignments=%zu mean=%u "
+                     "descriptor_rows=%u descriptor_bound=%u tile_rows=%u gate_n=%u gate_k=%u down_n=%u down_k=%u "
+                     "operands=%s adaptive=%s dispatch=block-scaled max_tile_rows=%u "
+                     "gate_form=M%uN%uS%u down_form=M%uN%uS%u\n",
+                     layer, rows, assignments, visit.gate_up.mean_tile_rows, descriptor_rows, tiles, gate.rows,
+                     visit.gate_up.outputs, visit.gate_up.inputs, visit.down.outputs, visit.down.inputs,
+                     grouped_w4a4::identity(activations), adaptive ? "on" : "off", visit.gate_up.max_tile_rows,
+                     gate.rows, gate.outputs, grouped_w4a4::decode_tile_stages(gate.rows),
+                     down.rows, down.outputs, grouped_w4a4::decode_tile_stages(down.rows));
     }
     auto status = select(logits, bias, route, rows, stream);
     if (status != Backend::success) return status_at("expert routing", status);

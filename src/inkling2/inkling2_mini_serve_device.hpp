@@ -6,6 +6,7 @@
 #include "inkling2_mini_serve_options.hpp"
 #include "inkling2_mini_weight_device.hpp"
 #include "strix/device/gate.hpp"
+#include "strix/profile/admission.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
@@ -75,11 +76,16 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted() ||
         (!kServeHip && !kMiniCudaSp4Bands.empty()), probe.cost_device, opt.checkpoint, "serve", 1U);
     const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows, kMiniBuildBackend, &promotion};
-    const auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
-                                                           serve::request_weight_routing_enabled());
-    const auto& weight_options = weight_selection.options;
+    auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
+                                                     serve::request_weight_routing_enabled());
+    auto& weight_options = weight_selection.options;
     const auto& lowbit_head = weight_selection.instance;
+    if constexpr (kServeHip)
+        weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head);
     const auto integer = opt.integer_projection;
+    const bool live_experts = opt.expert_width_trial;
+    if (live_experts && (!kServeHip || probe.device_class != kMiniCodaWidthBand.device || integer.active()))
+        throw std::invalid_argument("NVFP4 decode width trial requires gfx1151 without integer projection overrides");
     if (weight_selection.per_request && weight_selection.residency.resident) {
         std::cerr << weight_selection.residency.reason << '\n';
     } else {
@@ -93,10 +99,12 @@ inline MiniServeCohort make_mini_device_cohort(
     // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
     if (const auto decline = mini_lowbit_row_decline(opt.tier, weight_options, kMiniWeightBackend, extent);
         !decline.empty()) {
+        const auto requested_tier = profile::resolve(kMiniProfile, opt.weight_options.tier);
+        profile::decline_admission(
+            profile::Decline{std::string(kMiniLowBitTurbo), "1", "0", profile::DeclineOrigin::load,
+                             profile::decline_regime("decode", extent.context, extent.lanes), decline},
+            requested_tier.find(kMiniLowBitTurbo), std::cerr);
         std::cerr << "strix-lowbit-pack/v2 declined (" << decline << "); using incumbent weights\n";
-        profile::record_decline({std::string(kMiniLowBitTurbo), "1", "0", profile::DeclineOrigin::load,
-                                 profile::decline_regime("decode", extent.context, extent.lanes), decline},
-                                std::cerr);
     }
     const auto scope = mini_weight_scope(opt.checkpoint, opt.tier, weight_options, extent);
     auto weights = resolve_mini_resident_weight_load(opt.tier, weight_options, scope.view(), extent);
@@ -196,7 +204,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats, opt.expert_nvfp4_policy,
-                opt.expert_affine4_dir, resident_draft, wide);
+                opt.expert_affine4_dir, resident_draft, wide, live_experts);
             decoder->set_sampling_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier);
@@ -356,7 +364,7 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool request_weights = weight_selection.per_request && calibrated;
             // The governed HIP FAST pack changes only decode. Bind its ordinary
             // BF16 prompt identity when no alternate prompt arithmetic is selected.
-            if (kServeHip && request_weights && decode_only_pack && opt.tier == profile::Name::fast &&
+            if (kServeHip && (live_experts || (request_weights && decode_only_pack && opt.tier == profile::Name::fast)) &&
                 opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
                 !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
                 decoder->bind_decode_only_weight_routes();
@@ -364,12 +372,15 @@ inline MiniServeCohort make_mini_device_cohort(
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
             candidate->bind_request_weights(
-                [request_weights, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
+                [request_weights, live_experts, tier = opt.tier, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
                  cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
                  device = scope.device_class,
                  product = scope.cost_device, chunk](MiniResidentDecoder& resident,
                                                       const serve::CohortPrefillScope& request) {
+                    const bool coda = live_experts && kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
+                    if (live_experts) resident.set_request_expert_weights(coda);
                     if (!request_weights) {
+                        if (live_experts) return coda ? "nvfp4-coda" : "incumbent";
                         if (!calibrated) return "incumbent";
                         if (cuda_sp4) return kMiniCudaSp4Identity.data();
                         if (governed_sp4) return "sp4t-attn";
@@ -378,8 +389,9 @@ inline MiniServeCohort make_mini_device_cohort(
                     const bool compact = mini_serve_request_compact(options, device, {product, 0U, chunk},
                                                                     request, kServeHip);
                     resident.set_request_compact_weights(compact);
+                    if (coda) return compact ? "nvfp4-coda+sp4t-attn" : "nvfp4-coda";
                     return compact ? "sp4t-attn" : "incumbent";
-                }, request_weights && (automatic_weights || lanes > 1U));
+                }, live_experts || (request_weights && (automatic_weights || lanes > 1U)));
             lanes_bound = binding != nullptr;
             if (binding) lanes_name = binding->drafters_name();
             if (binding) candidate->bind_lanes(std::move(binding));
@@ -443,7 +455,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")
               << " co_forward_tokens " << cohort->forward_prompt_rows().co_forward_rows
               << " moe_decode " << mini_decode_form_name(packed_decode)
-              << " wide_dense_gemm " << (dense_policy.cuda_candidate
+              << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << (dense_policy.candidate ? serve::ResidentDensePolicy::candidate_identity : "off")
               << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
@@ -468,7 +480,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " down_image " << mini_down_image_name(levers.down_image, opt.combine_image)
               << " dense_a4w4 " << (levers.dense_a4w4 ? opt.dense_a4w4 : 0U)
               << " head " << mini_head_field(levers.head)
-              << " experts " << (!opt.expert_affine4_dir.empty() ? "affine4" : opt.experts_sp3 ? "sp3" : opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
+              << " experts " << (!opt.expert_affine4_dir.empty() ? "affine4" : opt.experts_sp3 ? "sp3" : live_experts ? "nvfp4-coda+checkpoint" : opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
               << " speculation " << (windows ? "auto" : opt.speculation_requested ? "declined" : "off")
               << " verify_window_rows " << cohort->max_window(0U)
               << " prefill_route " << (cohort->prefill_emits_first() ? "emits-first" : "plain")

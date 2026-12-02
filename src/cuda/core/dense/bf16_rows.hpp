@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 
 namespace strix::cuda_core {
@@ -37,11 +38,42 @@ constexpr int bf16_tall_terms(DenseArith arithmetic, core::Bf16Operand operand =
     return 0;
 }
 
-inline bool resident_wide_bf16_gemm_admitted(const Bf16DenseRowGroup& group, unsigned rows) {
-    return rows > kMaxShortRows && valid_bf16_dense_row_group(group, rows, true) &&
-        std::ranges::all_of(group.projections, [&](const auto& p) {
-            return bf16_mma3_tile(group.input_width, p.outputs);
-        }) && core::image_routes_order_free(group.input, group.input_width, rows, group.projections, true);
+inline cudaError_t enqueue_bf16_simt_siblings(const Bf16DenseRowGroup& group, unsigned rows, cudaStream_t stream) {
+    std::array<DenseWeight, kMaxBf16RowProjections> weights;
+    std::array<float*, kMaxBf16RowProjections> outputs;
+    int count = 0;
+    for (const auto& p : group.projections) {
+        if (bf16_mma3_tile(group.input_width, p.outputs)) continue;
+        weights[count] = {p.weights, WeightFormat::bf16, p.outputs, group.input_width};
+        outputs[count++] = p.output;
+    }
+    if (count == 0) return cudaSuccess;
+    if (rows <= kMaxShortRows)
+        return dense_rows_multi(weights.data(), outputs.data(), count, group.input, rows, nullptr,
+                                stream, DenseArith::fp32);
+    for (int i = 0; i < count; ++i) {
+        const auto status = dense_fp32_rows_grid(weights[i], group.input, outputs[i], rows, stream);
+        if (status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+}
+
+// A narrow SIMT sibling, such as a sink projection, keeps its FP32 dot.
+// Batch the tensor projections together when all sibling operands are disjoint.
+inline std::optional<cudaError_t> try_fused_bf16_rows(const Bf16DenseRowGroup& group, unsigned rows,
+                                                     core::Bf16Operand operand, cudaStream_t stream) {
+    const auto [input, width, projections] = group;
+    if (!valid_bf16_dense_row_group(group, rows, true) ||
+        !core::image_routes_order_free(input, width, rows, projections, true))
+        return std::nullopt;
+    std::array<core::Bf16RowProjection, kMaxBf16RowProjections> tensor;
+    std::size_t tensor_count = 0;
+    for (const auto& p : projections)
+        if (bf16_mma3_tile(width, p.outputs)) tensor[tensor_count++] = p;
+    const Bf16DenseRowGroup fused{input, width, std::span(tensor).first(tensor_count)};
+    if (!fused_bf16_rows_admitted(fused, rows)) return std::nullopt;
+    if (const auto status = enqueue_bf16_simt_siblings(group, rows, stream); status != cudaSuccess) return status;
+    return dense_big_bf16_fused_rows(fused, rows, operand, stream);
 }
 
 }  // namespace detail
@@ -72,24 +104,7 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
 
     const auto enqueue_fp32 = [&] {
         for (const auto& group : groups) {
-            std::array<DenseWeight, kMaxBf16RowProjections> weights;
-            std::array<float*, kMaxBf16RowProjections> outputs;
-            int count = 0;
-            for (const auto& projection : group.projections) {
-                if (detail::bf16_mma3_tile(group.input_width, projection.outputs)) continue;
-                weights[count] = {projection.weights, WeightFormat::bf16, projection.outputs, group.input_width};
-                outputs[count++] = projection.output;
-            }
-            if (count == 0) continue;
-            if (rows > kMaxShortRows) {
-                for (int i = 0; i < count; ++i) {
-                    const auto status = dense_fp32_rows_grid(weights[i], group.input, outputs[i], rows, stream);
-                    if (status != cudaSuccess) return status;
-                }
-                continue;
-            }
-            const auto status = dense_rows_multi(weights.data(), outputs.data(), count, group.input, rows, nullptr,
-                                                 stream, DenseArith::fp32);
+            const auto status = detail::enqueue_bf16_simt_siblings(group, rows, stream);
             if (status != cudaSuccess) return status;
         }
         return cudaSuccess;
@@ -140,14 +155,18 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
         }
         profile = nullptr;  // A declined window uses the ordinary short projection.
     }
-    const bool wide = route == serve::ResidentDenseRows::packed || route == serve::ResidentDenseRows::tensor;
-    const bool wide_gemm = route == serve::ResidentDenseRows::tensor && context &&
-        arithmetic == DenseArith::mma3 && detail::resident_wide_bf16_gemm_admitted(group, rows);
-    if (wide && !wide_gemm) context = nullptr;
+    if (route == serve::ResidentDenseRows::tensor) {
+        if (arithmetic == DenseArith::mma3)
+            if (const auto status = detail::try_fused_bf16_rows(group, rows, operand, stream)) return *status;
+        if (rows <= kMaxShortRows) profile = nullptr;  // the ordinary packed decode has no short-row plan
+    }
+    const bool wide = route == serve::ResidentDenseRows::packed ||
+        (route == serve::ResidentDenseRows::tensor && rows > kMaxShortRows);
+    if (wide) context = nullptr;
     const bool planned_verify = wide && rows <= kMaxWideBf16Rows;
-    if (profile && arithmetic == DenseArith::mma3 && (rows <= kMaxShortRows || (planned_verify && !context)))
+    if (profile && arithmetic == DenseArith::mma3 && (rows <= kMaxShortRows || planned_verify))
         return enqueue_bf16_dense_row_groups(std::span(&group, 1), rows, *profile, stream, planned_verify);
-    if (!wide_gemm && !detail::valid_bf16_dense_row_group(group, rows, arithmetic == DenseArith::mma3))
+    if (!detail::valid_bf16_dense_row_group(group, rows, arithmetic == DenseArith::mma3))
         return cudaErrorInvalidValue;
 
     const bool round_bf16 = projections.front().round_bf16;

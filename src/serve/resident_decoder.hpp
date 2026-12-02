@@ -184,7 +184,7 @@ public:
                         TensorFormats tensor_formats = {},
                         weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                         const std::filesystem::path& affine_dir = {}, bool resident_draft_window = false,
-                        bool wide_serve = false);
+                        bool wide_serve = false, bool keep_checkpoint_experts = false);
 
     ~ResidentDecoder();
 
@@ -562,7 +562,9 @@ public:
         validate_inputs(state, ids, {});
         last_logit_rows_ = 0U;  // the window's score rows are not a decode_slots window
         const auto picks = std::span(verify_top_).first(ids.size());
-        (void)append(state, ids, true, {}, ResidentAppendKind::verify, picks, nullptr, reads_scores);
+        backend_.programs().with_greedy_slot_window(!reads_scores, [&] {
+            (void)append(state, ids, true, {}, ResidentAppendKind::verify, picks, nullptr, reads_scores);
+        });
         staged_window_ = slot;
         staged_window_score_rows_ = reads_scores ? static_cast<unsigned>(ids.size()) : 0U;
         std::ranges::copy(picks, top.begin());
@@ -730,7 +732,8 @@ public:
         return token;
     }
     void set_co_forward(bool enabled) {
-        co_forward_enabled_ = enabled && served_cli_route_ &&
+        // A shared forward uses one expert bank for its prompt and decode rows.
+        co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !lowbit_timing_ && !backend_.integer_prefill() &&
             !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
             !backend_.lowbit_applies(ResidentAppendKind::prefill, prefill_rows_);
@@ -828,7 +831,7 @@ public:
 #else
         constexpr bool hip = false;
 #endif
-        if (!served_cli_route_ && (prefill_emits_first() || weight_plan_.narrow_bytes() != 0U)) return {};
+        if (!served_cli_route_ && (prefill_emits_first() || weight_plan_.repacked_prompt_experts())) return {};
         return Model::prefill_piece_rule(hip, served_cli_route_);
     }
     // The prompt chunk this decoder was built with (its row-scaled workspaces and KV rings hold it).
@@ -1288,6 +1291,10 @@ public:
     // Positions, chunk capacity, levers and the tap scale cache are unchanged.
     void rewind() { reset_gate_session(); }
 
+    void set_request_expert_weights(bool alternate) noexcept {
+        if (backend_.select_expert_image(alternate)) backend_.programs().select_expert_image(alternate);
+    }
+
     void set_request_compact_weights(bool enabled) noexcept { backend_.set_request_compact_weights(enabled); }
     void set_gate_route_tap(moe::RouteTap* tap) { backend_.set_gate_route_tap(tap); }
     void set_calibration_moments(weight::calib::MomentSet* moments) { backend_.set_calibration_moments(moments); }
@@ -1331,7 +1338,8 @@ public:
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
     // Bind the numerical policy before any resident programs are captured.
     ResidentDensePolicy bind_dense_profile(profile::Name tier) {
-        if (std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}) <= ResidentDensePolicy::short_rows)
+        constexpr unsigned minimum = ResidentDensePolicy::short_rows + (Backend::kBackendHip ? 1U : 0U);
+        if (std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}) < minimum)
             return {};
         dense_policy_ = ResidentDensePolicy::from_env(Model::integer_tier(tier), Backend::kBackendHip);
         backend_.bind_dense_policy(dense_policy_);
@@ -2072,7 +2080,7 @@ private:
         // Static integer projections are load-wide. Request-scoped classes are checked per candidate.
         facts.integer_class = backend_.integer_prefill() || (!sliced_prefill_group_ && !prompt_integer_rows_ &&
             (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected()));
-        facts.narrow_expert_image = !sliced_prefill_group_ && weight_plan_.narrow_bytes() != 0U;
+        facts.narrow_expert_image = !sliced_prefill_group_ && weight_plan_.repacked_prompt_experts();
         facts.draft_taps = !draft_taps_.span().empty() &&
             (group_refuse_draft_taps_ ? *group_refuse_draft_taps_ : Model::refuse_group_taps());
         return Model::group_refusal(facts);

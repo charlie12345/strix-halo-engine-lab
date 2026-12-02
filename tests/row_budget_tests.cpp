@@ -598,8 +598,12 @@ void hip_live_cohort_tiles() {
 
     constexpr auto wmma = strix::attn::HipDecodeWmma::resolve(Name::fast, "gfx1151", true);
     static_assert(wmma.enabled && !wmma.for_decode(false, true).enabled);
-    static_assert(wmma.panels(5U, 3U) == 1U && wmma.panels(8U, 3U) == 2U);
-    static_assert(wmma.for_decode(true, true).panels(64U, 3U) == 1U);
+    // The launcher packs by the window rows it is given (fx_attnpack). A
+    // window of verified rows packs them together; independent queries each
+    // pack as one row, which keeps the one-panel BQ16 tile.
+    static_assert(wmma.for_window(5U, 64U).max_window_rows == 5U && wmma.for_window(8U, 64U).max_window_rows == 8U);
+    static_assert(wmma.for_decode(true, true).for_window(64U, 64U).max_window_rows == 1U);
+    static_assert(wmma.for_decode(true, true).for_window(64U, 64U).enabled);
 
     std::array<strix::exec::CohortLane, 64> lanes{};
     for (unsigned row = 0; row < lanes.size(); ++row) lanes[row] = {row, row + 1U, row + 2U};

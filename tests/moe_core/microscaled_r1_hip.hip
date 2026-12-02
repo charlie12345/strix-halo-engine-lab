@@ -11,6 +11,7 @@
 //          above kMaxRows also "chnk" (launch_rows' default chunks of kMaxRows rows, the incumbent cohort launch) and
 //          "untl" (the one launch in the incumbent (block, unit) start order). Each timed launch takes the next of 16
 //          route sets, so consecutive launches read different experts.
+//   --bench-verify-rows times 1 / 2 / 4 / 8 uniform rows without the digest suite.
 // Exit 0 only when every check passes.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -376,8 +377,9 @@ __global__ __launch_bounds__(256) void read_floor(const Expert* matrices, const 
 }
 
 template <MatrixFormat F>
-void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bool only_one_row = false) {
-    constexpr unsigned kRounds = 8U;
+void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bool only_one_row = false,
+           bool verify_smoke = false) {
+    const unsigned rounds = verify_smoke ? 2U : 8U;
     constexpr bool kNv = F == MatrixFormat::nvfp4;
     hipEvent_t start, stop;
     CHECK_HIP(hipEventCreate(&start));
@@ -388,7 +390,9 @@ void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bo
     CHECK_HIP(hipMemset(sink, 0, sizeof(unsigned)));
     for (unsigned rows : {1U, 2U, 4U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U}) {
         if (only_one_row && rows != 1U) continue;
+        if (verify_smoke && rows > 8U) break;
         for (Mode mode : {Mode::uniform, Mode::skewed, Mode::collide}) {
+            if (verify_smoke && mode != Mode::uniform) continue;
             if (rows == 1U && mode == Mode::skewed) continue;
             // Every row count of one launch above kMaxRows is measured on uniform routes; 12 and 16 on all three.
             if (rows > r1::kMaxRows && rows != 12U && rows != 16U && mode != Mode::uniform) continue;
@@ -411,13 +415,13 @@ void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bo
             for (unsigned part = 0; part < (rows > r1::kMaxRows ? 5U : 3U); ++part) {
                 for (unsigned s = 0; s < kSets; ++s) CHECK_HIP(launch_part<F>(bank, b, rows, s, 0U));  // warm + activation
                 CHECK_HIP(hipEventRecord(start, nullptr));
-                for (unsigned i = 0; i < kRounds * kSets; ++i) CHECK_HIP(launch_part<F>(bank, b, rows, i % kSets, part));
+                for (unsigned i = 0; i < rounds * kSets; ++i) CHECK_HIP(launch_part<F>(bank, b, rows, i % kSets, part));
                 CHECK_HIP(hipEventRecord(stop, nullptr));
                 CHECK_HIP(hipEventSynchronize(stop));
                 CHECK_HIP(hipGetLastError());
                 float ms = 0.0F;
                 CHECK_HIP(hipEventElapsedTime(&ms, start, stop));
-                const double per = static_cast<double>(ms) / (kRounds * kSets);
+                const double per = static_cast<double>(ms) / (rounds * kSets);
                 const double share = part == 1U ? 2.0 / 3.0 : part == 2U ? 1.0 / 3.0 : 1.0;
                 const char* label = part == 0U ? "both" : part == 1U ? "gate" : part == 2U ? "down" : part == 3U ? "chnk"
                                                                                                                   : "untl";
@@ -441,13 +445,13 @@ void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bo
                 };
                 for (unsigned s = 0; s < kSets; ++s) run(s);
                 CHECK_HIP(hipEventRecord(start, nullptr));
-                for (unsigned i = 0; i < kRounds * kSets; ++i) run(i % kSets);
+                for (unsigned i = 0; i < rounds * kSets; ++i) run(i % kSets);
                 CHECK_HIP(hipEventRecord(stop, nullptr));
                 CHECK_HIP(hipEventSynchronize(stop));
                 CHECK_HIP(hipGetLastError());
                 float ms = 0.0F;
                 CHECK_HIP(hipEventElapsedTime(&ms, start, stop));
-                const double per = static_cast<double>(ms) / (kRounds * kSets);
+                const double per = static_cast<double>(ms) / (rounds * kSets);
                 std::printf("bench %s rows %u mode %-7s %-4s %.4f ms/launch  assignments %u  distinct %.1f  "
                             "%.1f GB/s distinct  read floor\n",
                             name, rows, mode_name(mode), which == 0U ? "fgat" : "fdwn", per, rows * kTopK, distinct,
@@ -493,6 +497,17 @@ int main(int argc, char** argv) {
     }
     std::mt19937 rng(20261124U);
     Buffers b;
+    if (argc > 1 && std::strcmp(argv[1], "--bench-verify-rows") == 0) {
+        {
+            const Bank nv(MatrixFormat::nvfp4);
+            bench<MatrixFormat::nvfp4>(nv, b, rng, "nvfp4", false, true);
+        }
+        {
+            const Bank mx(MatrixFormat::mxfp8);
+            bench<MatrixFormat::mxfp8>(mx, b, rng, "mxfp8", false, true);
+        }
+        return 0;
+    }
     bool ok = true;
     {
         const Bank nv(MatrixFormat::nvfp4);

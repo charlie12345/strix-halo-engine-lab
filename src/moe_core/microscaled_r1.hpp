@@ -17,6 +17,7 @@
 #include "strix/serve/resident_tail.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include "core/nvfp4_bf16_table.hpp"
 #include "core/streaming_weight_load.hpp"
 
+#include <cstdio>
 #include <mutex>
 #elif defined(__CUDACC__) && !defined(STRIX_MOE_R1_SCALAR_DOT)
 // CUDA runs the packed one-row body (same lane chunks, FMA order, BF16 rounds and butterfly; fixture
@@ -218,6 +220,27 @@ constexpr unsigned decode_union_capacity(bool selected, unsigned rows, bool wide
     return rows <= 8U ? 8U : rows <= kMaxLaunchRows ? kMaxLaunchRows : kWideLaunchRows;
 }
 
+// A whole-expert HIP tile keeps one FP32 accumulator per routed row and lane.
+inline constexpr unsigned hip_whole_expert_capacity(bool selected, unsigned rows) {
+    if (!selected || rows < 2U || rows > kMaxLaunchRows) return 0U;
+    return rows <= 4U ? 4U : rows <= 8U ? 8U : kMaxLaunchRows;
+}
+
+// A row can have several slots for one expert. Preserve their original
+// slot order even when the assignment mask crosses a word boundary.
+template <unsigned TopK, unsigned Words>
+STRIX_R1_HD constexpr unsigned hip_expert_row_slots(const unsigned (&mask)[Words], unsigned row) {
+    unsigned slots = 0U;
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+    for (unsigned slot = 0; slot < TopK; ++slot) {
+        const unsigned a = row * TopK + slot;
+        slots |= ((mask[a / 32U] >> (a % 32U)) & 1U) << slot;
+    }
+    return slots;
+}
+
 // Formats whose decode plan also runs down_combine as a union (launch). HIP: MXFP8 only (gfx1151 union bench, served-like
 // routes, R = 8: MXFP8 down union 704 vs rows 800 us; the NVFP4 down union, half the bytes per FMA and global
 // activation rows, ran 460-498 vs rows 390 us at either column count, so NVFP4 keeps the rows down after the union
@@ -343,9 +366,9 @@ inline bool fits_cuda_plain_rows(const Args& a, unsigned rows, Grids grids) {
 // of one expert in passes of at most MaxRows inputs. Grids: gate (gate_blocks, union_groups), down (down_blocks, 1);
 // each launch checks the one it submits.
 template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows>
-inline bool fits_union(const Args& a, unsigned rows, const GridLimits& limits, Grids grids = Grids::both) {
+inline bool fits_union(const Args& a, unsigned rows, const GridLimits& limits, Grids grids = Grids::both,
+                       Geometry geometry = kUnionGeometry<MaxRows>) {
     static_assert(MaxRows >= 1U && MaxRows <= r1_route::kWideUnionRows && MaxRows * TopK <= 256U);
-    constexpr auto geometry = kUnionGeometry<MaxRows>;
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     if ((grids != Grids::down && cuda_union_stage_bytes<Format>(a.hidden, 2U * geometry.gate_columns) == 0U) ||
         (grids != Grids::gate && cuda_union_stage_bytes<Format>(a.intermediate, geometry.down_columns) == 0U))
@@ -562,11 +585,10 @@ static_assert(kThreads == kBlockThreads, "fits_rows checks the grids at kBlockTh
 #if defined(__HIPCC__)
 // HIP launch bounds express the occupancy target in waves per execution unit.
 inline constexpr unsigned kMinWavesPerEu = 8;
-// The one-row down_combine (every Tail form) of NVFP4: at 8 it takes 154 VGPRs = 9 waves per SIMD on gfx1151; at 10
-// it fits 144 VGPRs without scratch (12 spills) and the one-row bench measured the down launch 178 -> 188 GB/s.
-// MXFP8 (100 VGPRs, 12 waves either way) and the other kernels keep kMinWavesPerEu. Same bits (registers only).
+// The single-row NVFP4 decoder limits live tables to one output so it can
+// target 12 waves without using scratch for the streamed dot.
 template <packed::MatrixFormat Format>
-inline constexpr unsigned kDownMinWavesPerEu = Format == packed::MatrixFormat::nvfp4 ? 10U : kMinWavesPerEu;
+inline constexpr unsigned kSingleRowMinWavesPerEu = Format == packed::MatrixFormat::nvfp4 ? 12U : kMinWavesPerEu;
 #endif
 inline constexpr unsigned kGateColumns = kGeometry.gate_columns;
 inline constexpr unsigned kDownColumns = kGeometry.down_columns;
@@ -686,9 +708,21 @@ __device__ __forceinline__ void load_chunk(const typename Operand::Tile16Address
 }
 
 // Decode one loaded chunk (values k .. k + chunk - 1) of each row into its accumulator, in ascending K.
-template <class Operand, unsigned Outputs, class Input>
+template <bool Trim = false, class Operand, unsigned Outputs, class Input>
 __device__ __forceinline__ void decode_chunk(const Operand& weights, LaneChunk<Operand, Outputs>& chunk,
                                              Input input, unsigned k, float (&out)[Outputs]) {
+    // Keep only one NVFP4 scale table live at a time. The weight loads
+    // are still issued together and each output keeps its own K order.
+    if constexpr (Trim && Operand::kNvfp4 && Outputs > 1U) {
+#pragma unroll
+        for (unsigned i = 0; i < Outputs; ++i) {
+            LaneChunk<Operand, 1U> one{{chunk.codes[i]}, {chunk.scales[i]}};
+            float acc[]{out[i]};
+            decode_chunk(weights, one, input, k, acc);
+            out[i] = acc[0];
+        }
+        return;
+    }
     constexpr unsigned codes_per_pair = Operand::kCodesPerPair;
     constexpr unsigned values_per_word = 8U / codes_per_pair;
     constexpr unsigned scale_count = LaneChunk<Operand, Outputs>::kScales;
@@ -816,7 +850,7 @@ __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRo
     if (ahead) load_tail_chunk<Operand>(row_of, sub, tail_k, tail);
     if (k + span < full) load_chunk<Operand>(rows, k + span, next, row_of.stream_weights);
     while (k < full) {
-        decode_chunk(weights, chunk, input, k, out);
+        decode_chunk<!TailAhead>(weights, chunk, input, k, out);
         k += span;
         if (k < full) {
             chunk = next;
@@ -1338,7 +1372,7 @@ __device__ __forceinline__ void gate_up_assignment(Args args, unsigned assignmen
 template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns = kGateColumns, class Entry = EntryComplete,
           class... Route>
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(kThreads, kMinWavesPerEu)
+__global__ __launch_bounds__(kThreads, kSingleRowMinWavesPerEu<Format>)
 #else
 __global__ __launch_bounds__(kThreads)
 #endif
@@ -1782,6 +1816,109 @@ __device__ __forceinline__ void project_grouped_gate_up(Args args, unsigned expe
     }
 }
 
+#if defined(__HIPCC__)
+template <unsigned TopK, unsigned MaxRows>
+struct HipExpertRows {
+    unsigned lane;
+    unsigned slots;
+    unsigned rows;
+
+    template <unsigned Words>
+    __device__ __forceinline__ explicit HipExpertRows(const unsigned (&mask)[Words])
+        : lane(threadIdx.x % kWarp), slots(lane < MaxRows ? hip_expert_row_slots<TopK>(mask, lane) : 0U),
+          rows(wave_ballot(slots != 0U)) {}
+
+    __device__ __forceinline__ unsigned slots_for(unsigned row) const {
+        return __shfl(slots, static_cast<int>(row), static_cast<int>(kWarp));
+    }
+};
+
+// One column per wave. Each K16 fragment stays packed as BF16 pairs in
+// registers while all routed rows consume it. LDS holds lane-private FP32
+// accumulators across fragments. No weight data is staged there.
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, class Input, class Finish>
+__device__ __forceinline__ void project_hip_whole_expert(
+    const packed::PackedMatrix& matrix, unsigned col, unsigned width,
+    const HipExpertRows<TopK, MaxRows>& routed, float (&partial)[MaxRows][kThreads],
+    const Input& input, const Finish& finish) {
+    using Operand = packed::PackedOperand<Format>;
+    const Operand weights{matrix};
+    const auto address = weights.tile16_address(col, 0U);
+    const unsigned tid = threadIdx.x;
+    const auto each_row = [&](const auto& operation) {
+        for (unsigned active = routed.rows; active != 0U; active &= active - 1U) {
+            operation(static_cast<unsigned>(__ffs(static_cast<int>(active))) - 1U);
+        }
+    };
+    each_row([&](unsigned row) { partial[row][tid] = 0.0F; });
+
+    // Match dot_rows_with's per-lane K sequence for both storage layouts.
+    if (streams<Operand>(matrix, input(0U), width)) {
+        gemv::lane_chunks<Operand::kLaneValues>(width, routed.lane, [&](unsigned k) {
+#pragma unroll
+            for (unsigned block = 0; block < Operand::kLaneValues / Operand::kTileColumns; ++block) {
+                const unsigned at = k + block * Operand::kTileColumns;
+                std::uint32_t pairs[8];
+                core::decode_tile_bf16(weights, weights.template load_tile16<true>(col, at), pairs);
+                each_row([&](unsigned row) {
+                    const auto* x = input(row) + at;
+                    float sum = partial[row][tid];
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j) {
+                        sum = __fmaf_rn(widen(static_cast<std::uint16_t>(pairs[j])), input_bf16(x[2U * j]), sum);
+                        sum = __fmaf_rn(widen(static_cast<std::uint16_t>(pairs[j] >> 16U)), input_bf16(x[2U * j + 1U]), sum);
+                    }
+                    partial[row][tid] = sum;
+                });
+            }
+        });
+    } else {
+        gemv::lane_chunks<2U>(width, routed.lane, [&](unsigned k) {
+            const auto code = k / Operand::kValuesPerCodeByte;
+            const auto scale = Operand::decode_scale(address.scale_code[k / Operand::kBlockColumns]);
+            const auto pair = weights.decode_pair(address.codes + code, scale);
+            each_row([&](unsigned row) {
+                const auto* x = input(row) + k;
+                float sum = __fmaf_rn(widen(static_cast<std::uint16_t>(pair)), input_bf16(x[0]), partial[row][tid]);
+                sum = __fmaf_rn(widen(static_cast<std::uint16_t>(pair >> 16U)), input_bf16(x[1]), sum);
+                partial[row][tid] = sum;
+            });
+        });
+    }
+    each_row([&](unsigned row) {
+        const float sum = gemv::butterfly_sum(partial[row][tid]);
+        const unsigned slots = routed.slots_for(row);
+        if (routed.lane == 0U) finish(row, slots, sum);
+    });
+}
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned Words>
+__device__ __forceinline__ void gate_up_hip_whole_expert(Args args, unsigned expert, const unsigned (&mask)[Words]) {
+    const unsigned wave = threadIdx.x / kWarp;
+    const unsigned col = gate_first_column(blockIdx.x, wave, 1U);
+    if (col >= args.intermediate) return;
+    const HipExpertRows<TopK, MaxRows> routed{mask};
+    const auto input = [&](unsigned row) { return args.input + std::size_t{row} * args.hidden; };
+    const auto& matrix = args.matrices[expert].gate_up;
+    __shared__ float partial[MaxRows][kThreads];
+    __shared__ float gate[MaxRows][kWarps];
+    project_hip_whole_expert<Format>(matrix, col, args.hidden, routed, partial, input,
+        [&](unsigned row, unsigned, float sum) { gate[row][wave] = sum; });
+    project_hip_whole_expert<Format>(matrix, col + args.intermediate, args.hidden, routed, partial, input,
+        [&](unsigned row, unsigned slots, float up) {
+            const moe::SoftcappedSwiglu<activation::DeviceMath> swiglu{args.gate_cap, args.up_cap};
+            const auto encoded = args.activation_form == expert_activation::Form::gelu_tanh
+                ? expert_activation::encode<expert_activation::Form::gelu_tanh, activation::DeviceMath>(
+                      gate[row][wave], up, 0.0F, 0.0F)
+                : activation::activate_bf16(swiglu, gate[row][wave], up);
+            for (; slots != 0U; slots &= slots - 1U) {
+                const unsigned slot = static_cast<unsigned>(__ffs(static_cast<int>(slots))) - 1U;
+                args.activation[std::size_t{row * TopK + slot} * args.intermediate + col] = encoded;
+            }
+        });
+}
+#endif
+
 template <unsigned Words>
 struct MaskAssignments {
     unsigned (&mask)[Words];
@@ -1810,9 +1947,9 @@ __device__ __forceinline__ void gate_up_union_expert(Args args, unsigned expert,
 // row w (MaxRows <= kWarps) and CTA (0, 0) publishes every row's route. step (may be null): rows invalid in the step block
 // take no part (their activations are not written).
 template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows,
-          unsigned GateColumns = kUnionGeometry<MaxRows>.gate_columns, class Entry = EntryComplete, class... Route>
-__global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned rows, const exec::StepBlock* step,
-                                                           Route... route) {
+          unsigned GateColumns, bool WholeExpert, class Entry, class... Route>
+__device__ __forceinline__ void gate_up_union_body(Args args, unsigned rows, const exec::StepBlock* step,
+                                                  Route... route) {
     static_assert(sizeof...(Route) <= 1U && (sizeof...(Route) == 0U || MaxRows <= kWarps));
     using Plan = UnionPlan<TopK, MaxRows>;
     enter<Entry>();
@@ -1839,7 +1976,11 @@ __global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned ro
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
             atomicExch(&plan.expert, plan.ids[a]);
 #else
-            plan.expert = plan.ids[a];
+#if defined(__HIPCC__)
+            if constexpr (WholeExpert) atomicExch(&plan.expert, plan.ids[a]);
+            else
+#endif
+                plan.expert = plan.ids[a];
 #endif
         }
     }
@@ -1849,8 +1990,29 @@ __global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned ro
     unsigned mask[Plan::kAssignmentWords];
 #pragma unroll
     for (unsigned w = 0; w < Plan::kAssignmentWords; ++w) mask[w] = plan.group[w];
-    gate_up_union_expert<Format, TopK, GateColumns, kUnionInputs<MaxRows>>(args, expert, mask);
+#if defined(__HIPCC__)
+    if constexpr (WholeExpert) {
+        gate_up_hip_whole_expert<Format, TopK, MaxRows>(args, expert, mask);
+    } else
+#endif
+    {
+        gate_up_union_expert<Format, TopK, GateColumns, kUnionInputs<MaxRows>>(args, expert, mask);
+    }
 }
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows,
+          unsigned GateColumns = kUnionGeometry<MaxRows>.gate_columns, class Entry = EntryComplete, class... Route>
+__global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned rows, const exec::StepBlock* step,
+                                                           Route... route) {
+    gate_up_union_body<Format, TopK, MaxRows, GateColumns, false, Entry>(args, rows, step, route...);
+}
+
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows>
+__global__ __launch_bounds__(kThreads, 12U) void gate_up_whole_expert(Args args, unsigned rows) {
+    gate_up_union_body<Format, TopK, MaxRows, 1U, true, EntryComplete>(args, rows, nullptr);
+}
+#endif
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>
 __global__ __launch_bounds__(kThreads)
@@ -1921,6 +2083,42 @@ __device__ __forceinline__ void down_union_expert(Args args, const unsigned* rou
         });
 }
 
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned Words>
+__device__ __forceinline__ void down_hip_whole_expert(
+    Args args, const unsigned* ids, const float* weights, float (&terms)[MaxRows][1][TopK],
+    unsigned expert, unsigned col, const unsigned (&mask)[Words]) {
+    const HipExpertRows<TopK, MaxRows> routed{mask};
+    // A combined launch wrote the same activation for duplicate slots.
+    // Ballot the representative slot before the K loop can mask off lanes.
+    const unsigned first = routed.slots == 0U ? 0U
+        : static_cast<unsigned>(__ffs(static_cast<int>(routed.slots))) - 1U;
+    constexpr unsigned slot_bits = std::bit_width(TopK - 1U);
+    std::array<unsigned, slot_bits> slot_planes{};
+#pragma unroll
+    for (unsigned bit = 0; bit < slot_bits; ++bit)
+        slot_planes[bit] = wave_ballot(((first >> bit) & 1U) != 0U);
+    const auto input = [&](unsigned row) {
+        unsigned slot = 0U;
+#pragma unroll
+        for (unsigned bit = 0; bit < slot_bits; ++bit) slot |= ((slot_planes[bit] >> row) & 1U) << bit;
+        return args.activation + std::size_t{row * TopK + slot} * args.intermediate;
+    };
+    __shared__ float partial[MaxRows][kThreads];
+    project_hip_whole_expert<Format>(args.matrices[expert].down, col, args.intermediate, routed, partial, input,
+        [&](unsigned row, unsigned slots, float sum) {
+            for (; slots != 0U; slots &= slots - 1U) {
+                const unsigned slot = static_cast<unsigned>(__ffs(static_cast<int>(slots))) - 1U;
+                const auto* row_ids = ids + row * TopK;
+                unsigned rank = 0U;
+#pragma unroll
+                for (unsigned i = 0; i < TopK; ++i) rank += row_ids[i] < expert || (row_ids[i] == expert && i < slot);
+                terms[row][0][rank] = combine::weighted_bf16<false>(weights[row * TopK + slot], sum);
+            }
+        });
+}
+#endif
+
 template <unsigned TopK, unsigned MaxRows, unsigned DownColumns>
 __device__ __forceinline__ void store_union_row(Args args, const float (&terms)[MaxRows][DownColumns][TopK],
                                                unsigned row, unsigned col, unsigned live) {
@@ -1941,7 +2139,7 @@ __device__ __forceinline__ void store_union_row(Args args, const float (&terms)[
 // Thread r then adds row r's terms in that order and stores the combined value: every live row's output equals the rows
 // launch (and the one-row launch) bit for bit. Rows that are not live, or route an invalid id, are not stored.
 template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned DownColumns,
-          bool ShortExpertTiles = false>
+          bool ShortExpertTiles = false, bool WholeExpert = false>
 __device__ __forceinline__ void down_union_body(Args args, unsigned rows, const exec::StepBlock* step) {
     static_assert(MaxRows <= kWarp);
     using Plan = UnionPlan<TopK, MaxRows>;
@@ -1966,17 +2164,24 @@ __device__ __forceinline__ void down_union_body(Args args, unsigned rows, const 
             const unsigned a = w * kWarp + lane;
             mask[w] = wave_ballot(a < rows * TopK && union_member(plan, a, args.experts) && plan.ids[a] == expert);
         }
-        if constexpr (ShortExpertTiles && kUnionInputs<MaxRows> > 2U) {
-            if (union_assignment_count(mask) <= 2U) {
-                down_union_expert<Format, TopK, MaxRows, DownColumns, 2U, false>(
-                    args, plan.ids, plan.weights, terms, expert, col, live, lane, mask);
-                continue;
+#if defined(__HIPCC__)
+        if constexpr (WholeExpert) {
+            down_hip_whole_expert<Format>(args, plan.ids, plan.weights, terms, expert, col, mask);
+        } else
+#endif
+        {
+            if constexpr (ShortExpertTiles && kUnionInputs<MaxRows> > 2U) {
+                if (union_assignment_count(mask) <= 2U) {
+                    down_union_expert<Format, TopK, MaxRows, DownColumns, 2U, false>(
+                        args, plan.ids, plan.weights, terms, expert, col, live, lane, mask);
+                    continue;
+                }
             }
+            // A short row tile typically fits in one pass. Replayed duplicate
+            // slots can still take more passes without reserving packed staging.
+            down_union_expert<Format, TopK, MaxRows, DownColumns, kUnionInputs<MaxRows>, !ShortExpertTiles>(
+                args, plan.ids, plan.weights, terms, expert, col, live, lane, mask);
         }
-        // A short row tile typically fits in one pass. Replayed duplicate
-        // slots can still take more passes without reserving packed staging.
-        down_union_expert<Format, TopK, MaxRows, DownColumns, kUnionInputs<MaxRows>, !ShortExpertTiles>(
-            args, plan.ids, plan.weights, terms, expert, col, live, lane, mask);
     }
     __syncthreads();
     const unsigned row = threadIdx.x;
@@ -1994,6 +2199,13 @@ __global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows,
     enter<Entry>();
     down_union_body<Format, TopK, MaxRows, DownColumns>(args, rows, step);
 }
+
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows>
+__global__ __launch_bounds__(kThreads, 12U) void down_whole_expert(Args args, unsigned rows) {
+    down_union_body<Format, TopK, MaxRows, 1U, false, true>(args, rows, nullptr);
+}
+#endif
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>
 __global__ __launch_bounds__(kThreads)
@@ -2034,7 +2246,7 @@ void down_verify_union(Args args, unsigned rows, const verify_union::Plan* plan)
 template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns = kDownColumns, class Entry = EntryComplete,
           class... Tail>
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(kThreads, kDownMinWavesPerEu<Format>)
+__global__ __launch_bounds__(kThreads, kSingleRowMinWavesPerEu<Format>)
 #else
 __global__ __launch_bounds__(kThreads)
 #endif
@@ -2052,9 +2264,8 @@ __global__ __launch_bounds__(kThreads, kMinWavesPerEu) void down_combine_rows(Ar
 template <unsigned TopK>
 inline constexpr unsigned kPairedDownThreads = kPairedDownGroups * TopK * kWarp;
 
-// The larger workgroup uses the general wave bound to leave registers for staging.
 template <packed::MatrixFormat Format, unsigned TopK, class... Tail>
-__global__ __launch_bounds__(kPairedDownThreads<TopK>, kMinWavesPerEu)
+__global__ __launch_bounds__(kPairedDownThreads<TopK>, kSingleRowMinWavesPerEu<Format>)
 void down_combine_paired(Args args, unsigned stage_stride, Tail... tail) {
     down_combine_ranked<Format, TopK, kDownColumns, false, true>(args, StableExpertRank{}, stage_stride, tail...);
 }
@@ -2335,6 +2546,25 @@ inline cudaError_t enqueue_step(const StepArgs& args, cudaStream_t stream) {
 #endif
 
 #if defined(__HIPCC__)
+// Only the combined entry can reuse one activation for all duplicate
+// slots. The independent down launch accepts caller-owned activation rows.
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows>
+inline hipError_t enqueue_hip_whole_expert(const Args& args, unsigned rows, hipStream_t stream) {
+    static const bool reported = [rows] {
+        std::fprintf(stderr, "strix-r1-whole-expert/v1 format=%s rows=%u capacity=%u\n",
+                     Format == packed::MatrixFormat::nvfp4 ? "nvfp4" : "mxfp8", rows, MaxRows);
+        return true;
+    }();
+    (void)reported;
+    const unsigned groups = r1_route::union_groups(rows, TopK, args.experts);
+    const unsigned gate = gate_blocks(args.intermediate, 1U);
+    detail::gate_up_whole_expert<Format, TopK, MaxRows><<<dim3(gate, groups), detail::kThreads, 0U, stream>>>(
+        args, rows);
+    if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    detail::down_whole_expert<Format, TopK, MaxRows><<<args.hidden, detail::kThreads, 0U, stream>>>(args, rows);
+    return hipGetLastError();
+}
+
 // Expert-union rows launches on HIP (the CUDA forms above): gate_up / down_combine of `rows` <= MaxRows routed rows
 // (row_offsets layout, checked route) with one CTA group per distinct expert; every output equals the rows launch bit
 // for bit. Opt-in forms, not the served default: the HIP dot_inputs re-reads each expert per input from cache.
@@ -2450,6 +2680,21 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
 #endif
     const auto row_limit = wide_rows ? kWideLaunchRows : kMaxLaunchRows;
     if (!fits_rows<Format, TopK>(args, rows, kBackendGridLimits, Grids::both, row_limit)) return invalid;
+
+#if defined(__HIPCC__)
+    if constexpr (TopK <= 256U / kMaxLaunchRows &&
+                  (Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8)) {
+        static const bool whole_expert =
+            strix::envcfg::flag("STRIX_MOE_R1_WHOLE_EXPERT", false, strix::EnvFlagMatch::exact);
+        const unsigned capacity = hip_whole_expert_capacity(whole_expert, rows);
+        if (capacity != 0U && fits_union<Format, TopK, kMaxLaunchRows>(
+                args, rows, kHipGridLimits, Grids::both, Geometry{1U, 1U})) {
+            if (capacity == 4U) return enqueue_hip_whole_expert<Format, TopK, 4U>(args, rows, stream);
+            if (capacity == 8U) return enqueue_hip_whole_expert<Format, TopK, 8U>(args, rows, stream);
+            return enqueue_hip_whole_expert<Format, TopK, kMaxLaunchRows>(args, rows, stream);
+        }
+    }
+#endif
 
     // Both downs read the same activation layout. Select the capacity and format policy in this plan for either backend.
     bool union_gate = false;

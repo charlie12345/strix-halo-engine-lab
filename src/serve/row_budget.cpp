@@ -42,10 +42,12 @@ CohortRowPlan plan_cohort_rows(CohortRowGeometry geometry, CohortStepLimits step
     const auto verify_limit = step.rows(geometry.wide_cohort_enabled ? geometry.native_verify_rows :
                                         std::min(geometry.native_verify_rows, 512U));
     std::uint32_t verify_override = 0U;
-    if (geometry.packed && (!split_backend || geometry.wide_rows)) {
+    const bool native_verify = !split_backend || geometry.wide_rows;
+    if (geometry.packed && (native_verify || geometry.bind_split_verify_override)) {
         constexpr auto primary = "STRIX_SERVE_MIXED_VERIFY_ROWS";
         const auto* name = legacy_verify_override && !envcfg::lookup_unrecorded(primary) ? legacy_verify_override : primary;
-        verify_override = envcfg::number<std::uint32_t>(name, wide && reserve_wide_verify ? verify_limit : 0U, 0U, verify_limit);
+        const auto fallback = native_verify && wide && reserve_wide_verify ? verify_limit : 0U;
+        verify_override = envcfg::number<std::uint32_t>(name, fallback, 0U, verify_limit);
     }
     const bool extend_mixed = geometry.wide_rows && verify_override == 0U;
     return {

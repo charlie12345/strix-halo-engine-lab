@@ -94,7 +94,8 @@
         const std::array projection{Projection{router.data(), kExperts, logits.data()}};
         dense(input.data(), kHiddenWidth, rows, projection);
         using Schedule = moe_core::grouped_microscaled::Schedule;
-        const auto schedule = grouped_decode && wide_grouped_decode_.register_wmma ? Schedule::register_decode : Schedule::automatic;
+        const auto schedule = grouped_decode && wide_grouped_decode_.register_wmma ? Schedule::histogram : Schedule::automatic;
+        if (schedule == Schedule::histogram && register_scales_) workspace.register_scales = register_scales_->view(image_layer);
         if (weights_.sp3_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,

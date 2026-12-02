@@ -12,12 +12,6 @@ namespace strix::serve {
 // Only native routes whose arithmetic is width invariant bind this setting.
 [[nodiscard]] bool wide_cohort_rows_enabled();
 
-// An explicitly selected native-pass route owns its geometry. Other routes
-// use the common switch, including the legacy split comparison arm.
-[[nodiscard]] inline bool wide_cohort_rows_enabled(bool native_pass_selected) {
-    return native_pass_selected || wide_cohort_rows_enabled();
-}
-
 // Candidate for wide packed serving. The slot reservation is independent of
 // the rows executed by one pass.
 struct LiveCohortTiles {

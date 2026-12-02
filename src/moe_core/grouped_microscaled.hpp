@@ -24,8 +24,9 @@ namespace gemm = strix::core::f16_tile_gemm;
 inline constexpr unsigned kRowsPerTile = 256U;
 
 inline bool fits(const Args& args) {
-    if (args.schedule == Schedule::register_decode &&
-        (args.form != Form::bf16_tile || args.inputs % kRegisterDecodeStageK != 0U)) return false;
+    if ((args.schedule == Schedule::register_decode || args.register_selected) &&
+        (args.form != Form::bf16_tile || args.inputs % kRegisterDecodeStageK != 0U ||
+         (args.nvfp4_scales && !args.descriptor_experts))) return false;
     return args.form == Form::small_f16 ? fits_small(args) : fits_args(args, gemm::kBK, gemm::kBN);
 }
 
@@ -328,33 +329,40 @@ inline hipError_t launch_tile_schedule(const A& args, hipStream_t stream) {
         args, args.inputs, args.outputs, args.count, stream, slices, bounded_grid_tiles(args, slices));
 }
 
+// The verdict lives in the same graph-owned arena as the CSR. Launch both
+// existing bodies when calibrated; only the selected body enters its tiles.
+template <class Binding, bool Register>
+struct HistogramBinding : Binding {
+    using Args = typename Binding::Args;
+    __device__ static __forceinline__ bool active(const Args& args, unsigned tile) {
+        return Binding::active(args, tile) && (*args.register_selected != 0U) == Register;
+    }
+};
+
 template <class Binding, class A>
 inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
-    if (args.schedule == Schedule::register_decode) {
+    const bool adaptive = args.schedule == Schedule::histogram && args.register_selected;
+    if (args.schedule == Schedule::register_decode || adaptive) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
         if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
                       std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
             const auto& device = hip::arch::detail::current_device_caps();
-            if (lowprec::hip_register_decode_capability(device.arch).register_wmma)
-                return register_wmma::launch_decode<Binding>(args, stream);
+            if (!lowprec::hip_register_decode_capability(device.arch).register_wmma) return hipErrorInvalidValue;
+            if (!adaptive) return register_wmma::launch_decode<Binding>(args, stream);
+            const auto status = launch_tile_schedule<HistogramBinding<Binding, false>, NarrowSchedule>(args, stream);
+            if (status != hipSuccess) return status;
+            return register_wmma::launch_decode<HistogramBinding<Binding, true>>(args, stream);
         }
         return hipErrorInvalidValue;
     }
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
-    switch (resolve_schedule(args.schedule, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
+    const auto requested = args.schedule == Schedule::histogram ? Schedule::automatic : args.schedule;
+    switch (resolve_schedule(requested, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
     case Schedule::tall:
         if (!k64) return hipErrorInvalidValue;
         return launch_tile_schedule<Binding, TallSchedule>(args, stream);
     case Schedule::narrow:
         if (!k64) return hipErrorInvalidValue;
-        if (args.schedule == Schedule::automatic && register_wmma::enabled()) {
-            const auto& device = hip::arch::detail::current_device_caps();
-            if (hip::arch::target_from_name(device.arch) == hip::arch::Target::Gfx1151) {
-                const unsigned workers = wave_row_workers(args.max_tile_rows, kRowsPerTile);
-                const auto tiles = bounded_grid_tiles(args, workers, register_wmma::kColumns);
-                return register_wmma::launch<Binding>(args, workers, tiles, stream);
-            }
-        }
         return launch_tile_schedule<Binding, NarrowSchedule>(args, stream);
     default:
         return launch_tile_schedule<Binding>(args, stream);

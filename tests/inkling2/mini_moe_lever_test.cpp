@@ -154,7 +154,7 @@ void test_wide_grouped_decode() {
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
     const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
-    require(reg.register_wmma && !reg.shares_prefill_program() &&
+    require(reg.register_wmma && !reg.shares_prefill_program() && reg.identity() == hip.identity() &&
             reg.admits(1U, nvfp4) && reg.admits(2U, mxfp8) &&
             reg.admits(17U, nvfp4) && reg.admits(64U, mxfp8) && !reg.admits(0U, nvfp4) &&
             !reg.admits(64U, sp3) && !lp::hip_register_decode_capability("gfx1150").register_wmma,

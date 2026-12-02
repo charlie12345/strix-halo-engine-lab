@@ -115,9 +115,10 @@ struct Weights {
 };
 
 struct Plan {
-    unsigned rows_per_tile;
+    unsigned rows_per_tile, max_tile_rows;
     std::vector<gm::TileRows> gu, pair, down;
     gm::TileRows *d_gu, *d_pair, *d_down;
+    unsigned* d_experts;
     unsigned count;
 };
 
@@ -126,7 +127,8 @@ Plan make_plan(unsigned per_tile, const std::vector<unsigned>& n, const Weights&
                std::uint16_t* act, float* out) {
     constexpr bool nvfp4 = F == packed::MatrixFormat::nvfp4;
     const float outer = nvfp4 ? 0.0625F : 1.0F;
-    Plan p{per_tile, {}, {}, {}, nullptr, nullptr, nullptr, 0U};
+    Plan p{per_tile, 0U, {}, {}, {}, nullptr, nullptr, nullptr, nullptr, 0U};
+    std::vector<unsigned> expert_index;
     unsigned row0 = 0;
     for (unsigned e = 0; e < kExperts; ++e) {
         const packed::PackedMatrix gu{w.gu_codes + e * kHidden * w.gu_code_row, w.gu_scales + e * kHidden * w.gu_scale_row,
@@ -135,6 +137,8 @@ Plan make_plan(unsigned per_tile, const std::vector<unsigned>& n, const Weights&
                                       kHidden, kInter, outer, packed::RowOrder::contiguous};
         for (unsigned t = 0; t * per_tile < n[e]; ++t) {
             const unsigned r = row0 + t * per_tile, rows = std::min(per_tile, n[e] - t * per_tile);
+            p.max_tile_rows = std::max(p.max_tile_rows, rows);
+            expert_index.push_back(e);
             p.gu.push_back({gu, tokens + std::size_t{r} * kHidden, out, kHidden, 2U * kInter, rows});  // output unused (paired)
             p.pair.push_back({dn, act + std::size_t{r} * kInter, nullptr, kInter, 0U, rows});
             p.down.push_back({dn, act + std::size_t{r} * kInter, out + std::size_t{r} * kHidden, kInter, kHidden, rows});
@@ -146,6 +150,9 @@ Plan make_plan(unsigned per_tile, const std::vector<unsigned>& n, const Weights&
         row0 += n[e];
     }
     p.count = static_cast<unsigned>(p.gu.size());
+    p.d_experts = dalloc<unsigned>(expert_index.size());
+    check(hipMemcpy(p.d_experts, expert_index.data(), expert_index.size() * sizeof(unsigned),
+                    hipMemcpyHostToDevice), "descriptor experts");
     for (auto [host, dev] : {std::pair{&p.gu, &p.d_gu}, std::pair{&p.pair, &p.d_pair}, std::pair{&p.down, &p.d_down}}) {
         *dev = dalloc<gm::TileRows>(host->size());
         check(hipMemcpy(*dev, host->data(), host->size() * sizeof(gm::TileRows), hipMemcpyHostToDevice), "plan copy");
@@ -157,9 +164,22 @@ struct Buffers {
     const std::uint16_t* tokens;
     const std::uint32_t* gather;
     std::uint16_t* act_ref;  // pair-row base of every plan (rebase_from); down input
+    const strix::core::Nvfp4Bf16ScaleCache* nvfp4_scales;
+    const unsigned* verdicts;
 };
 
-struct RegisterDecode {};
+struct NarrowDecode {};
+template<int Verdict = -1>
+struct RegisterDecode {
+    static constexpr int verdict = Verdict;
+
+    static void bind(gm::Args& a, const Plan& p, const Buffers& b) {
+        a.schedule = Verdict < 0 ? gm::Schedule::register_decode : gm::Schedule::histogram;
+        if constexpr (Verdict >= 0) a.register_selected = b.verdicts + Verdict;
+        a.descriptor_experts = p.d_experts;
+        a.nvfp4_scales = b.nvfp4_scales;
+    }
+};
 
 template <class Binding, bool Paired>
 void register_resources(const char* format, const char* projection) {
@@ -176,16 +196,17 @@ void register_resources(const char* format, const char* projection) {
 template <packed::MatrixFormat F, class Sched>
 hipError_t gate_up(const Plan& p, const Buffers& b, std::uint16_t* act_out, hipStream_t s) {
     gm::IndirectArgs a{};
-    a.tiles = p.d_gu; a.count = p.count; a.inputs = kHidden; a.outputs = 2U * kInter; a.max_tile_rows = p.rows_per_tile;
+    a.tiles = p.d_gu; a.count = p.count; a.inputs = kHidden; a.outputs = 2U * kInter; a.max_tile_rows = p.max_tile_rows;
     a.rebase_from = b.act_ref; a.rebase_to = act_out; a.pair_rows = p.d_pair; a.gate_cap = 10.0F; a.up_cap = 10.0F;
     a.gather_rows = b.gather; a.gather_from = b.tokens;
-    if constexpr (std::is_same_v<Sched, RegisterDecode>) {
-        a.schedule = gm::Schedule::register_decode;
+    if constexpr (requires { Sched::verdict; }) {
+        Sched::bind(a, p, b);
         return gm::launch_activated_indirect<F>(a, s);
-    } else if constexpr (std::is_void_v<Sched>) {
+    } else if constexpr (std::is_void_v<Sched> || std::is_same_v<Sched, NarrowDecode>) {
+        if constexpr (std::is_same_v<Sched, NarrowDecode>) a.schedule = gm::Schedule::narrow;
         return gm::launch_activated_indirect<F>(a, s);  // the production selection
     } else {
-        const unsigned slices = gm::tile_row_slices(p.rows_per_tile, p.rows_per_tile, Sched::kRows);
+        const unsigned slices = gm::tile_row_slices(p.max_tile_rows, p.rows_per_tile, Sched::kRows);
         return gemm::gemm_packed_bf16<gm::IndirectRows<gm::ActivatedTileBinding<F, strix::moe_core::expert_activation::Form::softcapped_swiglu>>, Sched>(a, a.inputs, a.outputs, a.count, s,
                                                                                             slices);
     }
@@ -195,15 +216,16 @@ hipError_t gate_up(const Plan& p, const Buffers& b, std::uint16_t* act_out, hipS
 template <packed::MatrixFormat F, class Sched>
 hipError_t down(const Plan& p, const gm::TileRows* tiles, const Buffers& b, hipStream_t s) {
     gm::Args a{};
-    a.tiles = tiles; a.count = p.count; a.inputs = kInter; a.outputs = kHidden; a.max_tile_rows = p.rows_per_tile;
+    a.tiles = tiles; a.count = p.count; a.inputs = kInter; a.outputs = kHidden; a.max_tile_rows = p.max_tile_rows;
     a.rebase_from = b.act_ref; a.rebase_to = b.act_ref;
-    if constexpr (std::is_same_v<Sched, RegisterDecode>) {
-        a.schedule = gm::Schedule::register_decode;
+    if constexpr (requires { Sched::verdict; }) {
+        Sched::bind(a, p, b);
         return gm::launch<F>(a, s);
-    } else if constexpr (std::is_void_v<Sched>) {
+    } else if constexpr (std::is_void_v<Sched> || std::is_same_v<Sched, NarrowDecode>) {
+        if constexpr (std::is_same_v<Sched, NarrowDecode>) a.schedule = gm::Schedule::narrow;
         return gm::launch<F>(a, s);  // the production selection
     } else {
-        const unsigned slices = gm::tile_row_slices(p.rows_per_tile, p.rows_per_tile, Sched::kRows);
+        const unsigned slices = gm::tile_row_slices(p.max_tile_rows, p.rows_per_tile, Sched::kRows);
         return gemm::gemm_packed_bf16<gm::TileBinding<F>, Sched>(a, a.inputs, a.outputs, a.count, s, slices);
     }
 }
@@ -253,9 +275,29 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only, bool
     auto* out_test = dalloc<float>(out_n);
     fill_dev(act_ref, act_n, 31U, 4);  // down input until the reference gate-up overwrites it
     auto* scratch = dalloc<unsigned long long>(1);
-    const Buffers b{tokens, d_gather, act_ref};
+    using Cache = strix::core::Nvfp4Bf16ScaleCache;
+    Cache* d_cache = nullptr;
+    if constexpr (nvfp4) {
+        if (register_decode) {
+            const packed::PackedMatrix scale_source{nullptr, nullptr, 0U, 0U, 0.0625F};
+            const std::vector<Cache> tables(kExperts, Cache::build(scale_source));
+            d_cache = dalloc<Cache>(tables.size());
+            check(hipMemcpy(d_cache, tables.data(), tables.size() * sizeof(Cache), hipMemcpyHostToDevice), "scale cache");
+        }
+    }
+    unsigned* d_verdicts = nullptr;
+    if (register_decode) {
+        constexpr unsigned verdicts[]{0U, 1U};
+        d_verdicts = dalloc<unsigned>(std::size(verdicts));
+        check(hipMemcpy(d_verdicts, verdicts, sizeof(verdicts), hipMemcpyHostToDevice), "benchmark verdicts");
+    }
+    const Buffers b{tokens, d_gather, act_ref, d_cache, d_verdicts};
 
     Plan plans[2] = {make_plan<F>(128U, n, w, tokens, act_ref, out_ref), make_plan<F>(256U, n, w, tokens, act_ref, out_ref)};
+    if (register_decode) {
+        const auto pass_rows = (routed + kTopK - 1U) / kTopK;
+        for (auto& p : plans) p.max_tile_rows = std::max(p.max_tile_rows, pass_rows);
+    }
     // Down tiles writing out_test: same rows, shifted output base.
     gm::TileRows* test_down[2];
     for (int i = 0; i < 2; ++i) {
@@ -273,7 +315,12 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only, bool
         variant<F, gm::TallSchedule>("S3 tall r256 w16 k64", 256U),
         variant<F, void>("P  production launch", 256U),
     };
-    if (register_decode) all.push_back(variant<F, RegisterDecode>("RW register M16/M32", 256U));
+    if (register_decode) {
+        all.push_back(variant<F, NarrowDecode>("N64 staged narrow", 256U));
+        all.push_back(variant<F, RegisterDecode<>>("RW register K64", 256U));
+        all.push_back(variant<F, RegisterDecode<0>>("H0 histogram staged", 256U));
+        all.push_back(variant<F, RegisterDecode<1>>("H1 histogram register", 256U));
+    }
     hipStream_t s;
     check(hipStreamCreate(&s), "stream");
     // Reference outputs (incumbent on plan128).
@@ -347,7 +394,8 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only, bool
         check(hipFree(image), "free down image");
     }
     for (int r = 0; r < reps; ++r)
-        for (std::size_t v = 0; v < all.size(); ++v) {
+        for (std::size_t turn = 0; turn < all.size(); ++turn) {
+            const auto v = r % 2 == 0 ? turn : all.size() - turn - 1U;
             if (!selected[v]) continue;
             const int pi = all[v].plan == 128U ? 0 : 1;
             tg[v].push_back(timed([&] { return all[v].gu(plans[pi], b, act_test, s); }));
@@ -362,6 +410,8 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only, bool
                     100.0 * (d / d0 - 1.0), *std::min_element(td[v].begin(), td[v].end()));
     }
     check(hipStreamDestroy(s), "stream");
+    if (d_cache) check(hipFree(d_cache), "free scale cache");
+    if (d_verdicts) check(hipFree(d_verdicts), "free benchmark verdicts");
     for (void* p : {static_cast<void*>(w.gu_codes), static_cast<void*>(w.gu_scales), static_cast<void*>(w.dn_codes),
                     static_cast<void*>(w.dn_scales), static_cast<void*>(tokens), static_cast<void*>(d_gather),
                     static_cast<void*>(act_ref), static_cast<void*>(act_test), static_cast<void*>(out_ref),
@@ -370,6 +420,7 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only, bool
     for (int i = 0; i < 2; ++i) {
         check(hipFree(plans[i].d_gu), "free"); check(hipFree(plans[i].d_pair), "free");
         check(hipFree(plans[i].d_down), "free"); check(hipFree(test_down[i]), "free");
+        check(hipFree(plans[i].d_experts), "free descriptor experts");
     }
     return ok;
 }
@@ -478,7 +529,7 @@ bool k16_order_oracle(bool register_decode) {
 
 }  // namespace
 
-// Usage: strix-hip-grouped-tile-schedules [reps=7] [nvfp4|mxfp8|both] [variant prefixes] [--decode]
+// Usage: strix-hip-grouped-tile-schedules [reps=7] [nvfp4|mxfp8|both] [variant prefixes] [--decode [rows-per-expert]]
 int main(int argc, char** argv) {
     const int reps = argc > 1 ? std::max(1, std::atoi(argv[1])) : 7;
     const std::string formats = argc > 2 ? argv[2] : "both";
@@ -491,7 +542,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto n = decode ? std::vector<unsigned>(kExperts) : expert_rows();
-    if (decode) {
+    if (decode && argc > 5) {
+        const int rows = std::atoi(argv[5]);
+        if (rows < 1 || rows > 64) return 1;
+        const auto count = static_cast<unsigned>(rows);
+        const auto active = std::min(kExperts, 64U * kTopK / count);
+        std::fill_n(n.begin(), active, count);
+    } else if (decode) {
         // Exercise both M16/M32 sides, an M16 tail after M32, and two full M32 panels.
         constexpr unsigned counts[]{1U, 2U, 16U, 17U, 32U, 33U, 64U};
         std::ranges::copy(counts, n.begin());
@@ -500,8 +557,10 @@ int main(int argc, char** argv) {
     }
     const auto [lo, hi] = std::ranges::minmax_element(n);
     const auto routed = std::accumulate(n.begin(), n.end(), 0U);
-    std::printf("experts %u routed rows %u (per expert min %u max %u mean %u)\n",
-                kExperts, routed, *lo, *hi, routed / kExperts);
+    const auto active = static_cast<unsigned>(std::ranges::count_if(n, [](unsigned rows) { return rows != 0U; }));
+    const auto sparse = static_cast<unsigned>(std::ranges::count_if(n, [](unsigned rows) { return rows == 1U || rows == 2U; }));
+    std::printf("active experts %u routed rows %u sparse experts %u (min including empty %u max %u mean live %.3f)\n",
+                active, routed, sparse, *lo, *hi, static_cast<double>(routed) / active);
     bool ok = k16_order_oracle(register_decode);
     if (formats != "mxfp8") ok = run<packed::MatrixFormat::nvfp4>(n, reps, only, decode) && ok;
     if (formats != "nvfp4") ok = run<packed::MatrixFormat::mxfp8>(n, reps, only, decode) && ok;

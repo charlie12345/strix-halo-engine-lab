@@ -444,7 +444,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             if (!grouped.register_wmma)
                 throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
             decoder->set_wide_grouped_decode(grouped);
-            std::cerr << "Inkling grouped MoE " << lowprec::kHipRegisterDecodeIdentity << '\n';
+            std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
         }
         decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
 #endif

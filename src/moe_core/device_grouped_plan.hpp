@@ -51,6 +51,8 @@ struct Args {
     CsrTables csr;
     Output out;
     Workspace workspace;
+    unsigned register_crossover{};
+    unsigned* register_selected{};
 };
 
 // Number of launch descriptors sufficient for any routing of the chunk.
@@ -85,12 +87,12 @@ namespace strix::moe_core::device_grouped {
 
 // Bind the existing packed three-phase CSR planner. No new route counting,
 // prefix scan or scatter is needed to build the grouped operand views.
-template<unsigned Experts, unsigned TopK>
+template<unsigned Experts, unsigned TopK, bool SelectRegister = false>
 struct CsrPolicy {
     static constexpr unsigned kExperts = Experts, kTopK = TopK;
     static constexpr unsigned kThreads = Experts < 256U ? 256U : Experts;
     static constexpr unsigned kAssignmentsPerWave = 128U, kCountLimit = 65535U;
-    static constexpr unsigned kHistogramBins = 1U, kInvalid = 2U;
+    static constexpr unsigned kHistogramBins = SelectRegister ? 3U : 1U, kInvalid = 2U;
     static constexpr bool kCheckLaunch = true;
     static constexpr bool kSingleWriterScatter = true;
     using View = Args;
@@ -115,12 +117,16 @@ struct CsrPolicy {
             *v.out.tile_count = 0U;
         }
     }
-    __device__ static void summary(const View& v, unsigned tid, unsigned status_bits, unsigned, unsigned tiles,
-                                   unsigned, unsigned duplicates, unsigned, unsigned, const unsigned*) {
+    __device__ static void summary(const View& v, unsigned tid, unsigned status_bits, unsigned active, unsigned tiles,
+                                   unsigned assignments, unsigned duplicates, unsigned, unsigned, const unsigned* bins) {
         if (tid == 0U) {
             const unsigned bits = duplicates == 0U ? status_bits : status_bits | kInvalid;
             *v.out.failure = bits;
             *v.out.tile_count = bits == 0U ? tiles : 0U;
+            if constexpr (SelectRegister) {
+                const grouped_microscaled::DecodeHistogram histogram{assignments, active, bins[0], bins[1]};
+                *v.register_selected = bits == 0U && histogram.use_register(v.register_crossover);
+            }
         }
     }
 };
@@ -163,6 +169,11 @@ __global__ void materialize(Args a) {
 template<unsigned Experts, unsigned TopK>
 using Planner = device_plan::PackedPlan<CsrPolicy<Experts, TopK>>;
 
+// PackedPlan uses word 1 for count status through scan. After the summary,
+// scatter and materialization only read failure, offsets and block prefixes.
+// The two projections can read the verdict until the next reuse of this arena.
+inline constexpr unsigned kRegisterVerdictWord = 1U;
+
 template<unsigned Experts, unsigned TopK>
 #if defined(__HIPCC__)
 hipError_t enqueue(const Args& a, std::span<unsigned> scratch, hipStream_t stream) {
@@ -176,7 +187,15 @@ cudaError_t enqueue(const Args& a, std::span<unsigned> scratch, cudaStream_t str
     using Plan = Planner<Experts, TopK>;
     if (!fits(a) || a.experts != Experts || a.top_k != TopK ||
         scratch.size() < Plan::scratch_bytes(a.rows) / sizeof(unsigned)) return invalid_value;
+#if defined(__HIPCC__)
+    using HistogramPlan = device_plan::PackedPlan<CsrPolicy<Experts, TopK, true>>;
+    static_assert(Plan::kHead == HistogramPlan::kHead && Plan::kSpan == HistogramPlan::kSpan);
+    const auto status = a.register_selected
+        ? HistogramPlan::enqueue(a, a.rows, Experts, TopK, a.rows_per_tile, scratch.data(), stream)
+        : Plan::enqueue(a, a.rows, Experts, TopK, a.rows_per_tile, scratch.data(), stream);
+#else
     const auto status = Plan::enqueue(a, a.rows, Experts, TopK, a.rows_per_tile, scratch.data(), stream);
+#endif
     if (status != success) return status;
     constexpr unsigned threads = 256U;
     const auto blocks = (a.rows * TopK - 1U) / threads + 1U;

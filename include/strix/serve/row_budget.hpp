@@ -47,6 +47,7 @@ struct CohortRowGeometry {
     bool packed;
     bool wide_rows;
     bool wide_cohort_enabled;
+    bool bind_split_verify_override = false;  // Explicit verify budget for split decode.
 };
 
 struct CohortRowPlan {

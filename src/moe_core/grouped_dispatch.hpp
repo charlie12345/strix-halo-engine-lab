@@ -38,11 +38,16 @@
 #include <type_traits>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#if defined(__HIPCC__)
+#include "strix/device/runtime.hpp"
+#endif
 
 namespace strix::moe_core::grouped_dispatch {
 
@@ -152,6 +157,51 @@ inline cudaError_t cuda_router_logits(const cuda_core::DenseWeight& router, unsi
 
 struct ExpertCalibration;
 
+struct RegisterScales {
+    const core::Nvfp4Bf16ScaleCache* gate_up{};
+    const core::Nvfp4Bf16ScaleCache* down{};
+};
+
+#if defined(__HIPCC__)
+// One immutable image for each resident NVFP4 bank. Source matrices are
+// host-owned descriptors, so no weight reads or device kernels are needed.
+class RegisterScaleBank {
+    using Cache = core::Nvfp4Bf16ScaleCache;
+    using Buffer = device::native::Buffer<Cache>;
+
+public:
+    template <class Bank>
+    RegisterScaleBank(unsigned banks, Bank source, hipStream_t stream) : banks_(banks) {
+        std::vector<Cache> host;
+        for (unsigned i = 0; i < banks; ++i) {
+            const auto matrices = source(i);
+            if (matrices.empty()) continue;
+            const auto count = matrices.size();
+            host.resize(2U * count);
+            for (std::size_t e = 0; e < count; ++e) {
+                host[e] = Cache::build(matrices[e].gate_up);
+                host[count + e] = Cache::build(matrices[e].down);
+            }
+            auto image = std::make_unique<Buffer>(host.size());
+            // A load-only copy, published before any forward or capture.
+            device::native::copy(image->data(), host.data(), host.size() * sizeof(Cache),
+                                 device::native::host_to_device, stream);
+            device::native::synchronize(stream);
+            banks_[i] = std::move(image);
+        }
+    }
+
+    [[nodiscard]] RegisterScales view(unsigned bank) const {
+        const auto& image = banks_[bank];
+        if (!image) return {};
+        return {image->data(), image->data() + image->span().size() / 2U};
+    }
+
+private:
+    std::vector<std::unique_ptr<Buffer>> banks_;
+};
+#endif
+
 struct Workspace {
     // Gather/activation reuse BF16, gate-up/down reuse FP32, in stream order.
     std::span<std::uint16_t> bf16;
@@ -169,6 +219,7 @@ struct Workspace {
     // the combine reads it there (grouped_rows::combine_image: the output bits of combine for every sum).
     unsigned* nan_seen{};
     const ExpertCalibration* calibration{};
+    RegisterScales register_scales{};
 };
 
 struct WorkspaceElements {
@@ -674,7 +725,8 @@ inline bool preflight_visit(
         if (!grouped_microscaled::fits_small(gate_up) || !grouped_microscaled::fits_small(down))
             return false;
     }
-    if (plan.schedule == grouped_microscaled::Schedule::register_decode) {
+    if (plan.schedule == grouped_microscaled::Schedule::register_decode ||
+        plan.schedule == grouped_microscaled::Schedule::histogram) {
         if constexpr (!requires { Backend::register_decode; }) return false;
         using enum weight::microscaled::MatrixFormat;
         const auto format = Config::format(plan.physical_layer);
@@ -995,7 +1047,8 @@ inline typename Backend::Status enqueue_resident(
         return detail::block_scaled_status<Backend>(block_scaled_decode, layer, rows, activations, stage, status);
     };
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
-        if (schedule == grouped_microscaled::Schedule::register_decode && projection_override)
+        if ((schedule == grouped_microscaled::Schedule::register_decode ||
+             schedule == grouped_microscaled::Schedule::histogram) && projection_override)
             return Backend::invalid_value;
     if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, small_host_matrices))
         return status_at("small projection bank admission", Backend::invalid_value);
@@ -1041,6 +1094,27 @@ inline typename Backend::Status enqueue_resident(
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit))
         return status_at("projection geometry or workspace admission", Backend::invalid_value);
 
+#if defined(__HIPCC__)
+    if constexpr (requires { Backend::register_decode; }) {
+        constexpr unsigned k64 = grouped_microscaled::kRegisterDecodeStageK;
+        if (schedule == grouped_microscaled::Schedule::histogram &&
+            Config::hidden % k64 == 0U && Config::intermediate % k64 == 0U &&
+            rows >= grouped_microscaled::kMinRegisterRowsPerExpert) {
+            args.register_crossover = grouped_microscaled::register_wmma::crossover();
+            // No expert can own more than one assignment per token.
+            if (args.register_crossover != 0U && rows >= args.register_crossover &&
+                lowprec::hip_register_decode_capability(hip::arch::detail::current_device_caps().arch).register_wmma) {
+                args.register_selected = route.scratch.data() + device_grouped::kRegisterVerdictWord;
+                visit.gate_up.register_selected = visit.down.register_selected = args.register_selected;
+            }
+        }
+        if (args.register_selected || schedule == grouped_microscaled::Schedule::register_decode) {
+            visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
+            visit.gate_up.nvfp4_scales = workspace.register_scales.gate_up;
+            visit.down.nvfp4_scales = workspace.register_scales.down;
+        }
+    }
+#endif
     if (block_scaled_decode && block_scaled_trace_enabled()) {
         const bool adaptive = grouped_w4a4::adaptive_decode_rows_enabled();
         const auto gate = grouped_w4a4::select_decode_tile(plan.gate_up_tile, visit.gate_up.max_tile_rows, adaptive);

@@ -501,7 +501,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
                     << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");
             if (opt.hip_register_moe)
-                out << " wide_moe_requested " << lowprec::kHipRegisterDecodeIdentity;
+                out << " wide_moe_requested " << lowprec::kHipGroupedBf16DecodeIdentity << " wide_moe_schedule_requested histogram";
             const auto extent = mini_serve_weight_extent(opt, capacity.slots);
             const bool sp4_pending = backend == weight::Backend::hip && std::ranges::any_of(kMiniLadder, [&](const auto& row) {
                 if (row.lever != kMiniLowBitHead) return false;

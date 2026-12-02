@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <vector>
@@ -20,6 +21,7 @@ namespace {
 namespace moe = strix::moe;
 namespace grouped = strix::moe_core::grouped_dispatch;
 namespace csr = strix::moe_core::device_grouped;
+namespace gm = strix::moe_core::grouped_microscaled;
 namespace packed = strix::weight::microscaled;
 
 struct Caps {
@@ -150,7 +152,8 @@ struct Fixture {
     }
 
     template<packed::MatrixFormat Format>
-    Result run(std::span<const unsigned> arrival) const {
+    Result run(std::span<const unsigned> arrival, gm::Schedule schedule = gm::Schedule::automatic,
+               grouped::RegisterScales caches = {}) const {
         const auto width = static_cast<unsigned>(arrival.size());
         const auto assignments = std::size_t{width} * Shape::top_k;
         std::vector<float> x(std::size_t{width} * Shape::hidden), scores(std::size_t{width} * Shape::experts);
@@ -179,7 +182,9 @@ struct Fixture {
             {ids.span(), status.span(), scratch.span(), route_weights.span()}, matrices.span(),
             {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
             {weights.data(), combine.data(), gate_up.data(), down.data(), count.data(), failure.data(), kTiles},
-            {bf16.span(), fp32.span(), activation.span(), {}, nan_seen.data()}, nullptr, grouped::LogitExtent::exact, select),
+            {bf16.span(), fp32.span(), activation.span(), {}, nan_seen.data(), nullptr, caches}, nullptr,
+            grouped::LogitExtent::exact, select, gm::Decode::reference,
+            strix::moe_core::grouped_w4a4::Activations::bf16, schedule),
             "enqueue grouped BF16");
         require(failure.download(1U)[0] == 0U, "invalid route plan", width, 0U);
 
@@ -196,6 +201,20 @@ struct Fixture {
         const auto combine_rows = combine.download(assignments);
         const auto grouped_weights = weights.download(assignments);
         const auto by_expert = offsets.download(Shape::experts + 1U);
+
+        if (schedule == gm::Schedule::histogram) {
+            unsigned live = 0U, sparse = 0U;
+            for (unsigned e = 0U; e < Shape::experts; ++e) {
+                const auto n = by_expert[e + 1U] - by_expert[e];
+                live += n != 0U;
+                sparse += n == 1U || n == 2U;
+            }
+            const auto crossover = gm::register_wmma::crossover();
+            const bool register_expected = crossover != 0U &&
+                sparse < live - sparse && assignments >= std::size_t{live} * crossover;
+            const auto verdict = scratch.download(csr::kRegisterVerdictWord + 1U).back();
+            require(verdict == static_cast<unsigned>(register_expected), "histogram verdict", width, 0U);
+        }
 
         // Independent source-order oracle for every slot and every expert.
         auto cursors = by_expert;
@@ -242,6 +261,13 @@ void test(const Fixture& fixture, std::mt19937& rng) {
     std::array<csr::ExpertWeights, Shape::experts> experts{};
     for (unsigned e = 0; e < Shape::experts; ++e) experts[e] = {gate.at(e), down.at(e)};
     fixture.matrices.upload(experts);
+    const auto& device = strix::hip::arch::detail::current_device_caps();
+    const bool native_register = strix::lowprec::hip_register_decode_capability(device.arch).register_wmma;
+    std::optional<grouped::RegisterScaleBank> tables;
+    if constexpr (Format == packed::MatrixFormat::nvfp4)
+        if (native_register)
+            tables.emplace(1U, [&](unsigned) { return std::span(experts); }, nullptr);
+    const auto cache = tables ? tables->view(0U) : grouped::RegisterScales{};
 
     std::array<unsigned, Shape::max_rows> ordered{};
     std::iota(ordered.begin(), ordered.end(), 0U);
@@ -249,10 +275,20 @@ void test(const Fixture& fixture, std::mt19937& rng) {
     for (unsigned width : {1U, 8U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
         const auto rows = std::span(ordered).first(width);
         const auto reference = fixture.run<Format>(rows);
-        compare(reference, fixture.run<Format>(rows), rows);
+        compare(reference, fixture.run<Format>(rows, gm::Schedule::staged), rows);
+        compare(reference, fixture.run<Format>(rows, gm::Schedule::narrow), rows);
+        compare(reference, fixture.run<Format>(rows, gm::Schedule::tall), rows);
+        if (native_register) {
+            compare(reference, fixture.run<Format>(rows, gm::Schedule::register_decode), rows);
+            compare(reference, fixture.run<Format>(rows, gm::Schedule::histogram, cache), rows);
+            if constexpr (Format == packed::MatrixFormat::nvfp4)
+                compare(reference, fixture.run<Format>(rows, gm::Schedule::register_decode, cache), rows);
+        }
         auto permuted = std::vector<unsigned>(rows.begin(), rows.end());
         std::shuffle(permuted.begin(), permuted.end(), rng);
         compare(reference, fixture.run<Format>(permuted), permuted);
+        if (native_register)
+            compare(reference, fixture.run<Format>(permuted, gm::Schedule::histogram, cache), permuted);
         // Keep the selected rows and replace the rest of the batch.
         for (unsigned row : {0U, width / 2U, width - 1U}) {
             if (width == 1U) break;

@@ -53,7 +53,7 @@ inline MiniServeCohort make_mini_device_cohort(
     // The physical row cap of a CUDA pass: the explicit STRIX_CUDA_COHORT_ROWS override, else the cohort table cap.
     const auto cohort_override = exec::cuda_cohort_row_override();
     const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
-    const bool wide_rows = packed_decode && serve::wide_cohort_rows_enabled(wide_grouped_moe.register_wmma);
+    const bool wide_rows = packed_decode && serve::wide_cohort_rows_enabled();
     const auto live_tiles = serve::LiveCohortTiles::from_env(opt.tier, kServeHip, wide_rows, slot_cap);
     // Bind the same resolved sidecars as the CLI before sizing the verify rows.
     const auto block_arm = mini_block_arm(opt.tier);
@@ -80,6 +80,7 @@ inline MiniServeCohort make_mini_device_cohort(
         .packed = packed_decode,
         .wide_rows = wide_rows,
         .wide_cohort_enabled = serve::wide_cohort_enabled(),
+        .bind_split_verify_override = kServeHip && opt.tier != profile::Name::standard,
     }, step_limits, opt.speculation && mixed_requested, "STRIX_INKLING_MIXED_VERIFY_ROWS");
     const bool wide = row_plan.wide_cohort;
     const serve::ResidentKvBudget slot_budget{budget.device_bytes, opt.kv_bytes, slot_cap};
@@ -484,6 +485,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " weight_routing " << (cohort->live_decode_weight_routes() ? "live-width" : "instance")
               << " physical_rows " << cohort->rows_per_forward() << " round_rows " << cohort->rows_per_round()
               << " wide_reservation " << (wide ? "on" : "off")
+              << " decode_pass_cap " << row_plan.decode_pass
               << " verify_rows " << cohort->max_batch_verify_rows()
               << " wide_cohort " << ((wide_rows || !kServeHip) && cohort->rows_per_forward() > exec::kStepMaskRows ? "on" : "off")
               << " live_row_tiles " << (live_tiles.enabled ? "on" : "off")
@@ -503,6 +505,10 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
                                     std::min(rows, lanes) >= wide_grouped_moe.min_rows
                   ? wide_grouped_moe.identity() : std::string_view("off"))
+#if defined(__HIPCC__)
+              << " wide_moe_register_min_rows " << (wide_grouped_moe.register_wmma
+                  ? moe_core::grouped_microscaled::register_wmma::crossover() : 0U)
+#endif
               << " " << selected_kv.precision.identity()
               << " KV and history bytes per slot " << slot_bytes
               << " slot budget free bytes " << admission_free

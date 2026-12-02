@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 #include <iostream>
 #include <numeric>
 #include <vector>
@@ -503,6 +505,29 @@ void resident_cohort_plan_tests() {
     check(split.decode_pass == 16U && split.verify_pass == 128U &&
               split.mixed_rows(384U, 128U, 8U) == 32U,
           "resident HIP split decode and verify retain their independent pass widths");
+
+    {
+        constexpr auto key = "STRIX_SERVE_MIXED_VERIFY_ROWS";
+        const char* old = strix::envcfg::lookup_unrecorded(key);
+        const bool present = old != nullptr;
+        const std::string saved = present ? old : "";
+#ifdef _WIN32
+        check(_putenv_s(key, "64") == 0, "set mixed verify override");
+#else
+        check(setenv(key, "64", 1) == 0, "set mixed verify override");
+#endif
+        const auto incumbent = plan_cohort_rows(geometry, {64U, 128U}, true);
+        geometry.bind_split_verify_override = true;
+        const auto verify = plan_cohort_rows(geometry, {64U, 128U}, true);
+#ifdef _WIN32
+        check(_putenv_s(key, saved.c_str()) == 0, "restore mixed verify override");
+#else
+        check((present ? setenv(key, saved.c_str(), 1) : unsetenv(key)) == 0, "restore mixed verify override");
+#endif
+        check(incumbent.mixed_capacity == 32U && verify.mixed_capacity == 64U &&
+              verify.decode_pass == split.decode_pass && verify.verify_pass == split.verify_pass,
+              "an explicit split verify budget respects its own limit and preserves the decode pass");
+    }
 
     const ResidentKvBudget budget{0U, 0U, 5U};
     check(budget.replacement_slots(300U, 1000U, 100U, {150U, 150U}, 0U) ==

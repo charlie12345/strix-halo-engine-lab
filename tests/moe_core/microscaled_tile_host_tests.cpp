@@ -1,5 +1,6 @@
 #include "cuda/core/mma_tile.cuh"
 #include "core/microscaled_f16_staging.hpp"
+#include "core/nvfp4_bf16_table.hpp"
 #include "inkling2/inkling2_mini_config.hpp"
 #include "moe_core/grouped_dispatch.hpp"
 #include "strix/weight/host_lowbit.hpp"
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -24,6 +26,52 @@ namespace model = strix::inkling2;
 namespace packed = strix::weight::microscaled;
 using Small = tile::TileShape<native::kDecodeMBlocks, tile::kDecodeOutputs>;
 using Wide = tile::TileShape<native::kTileMBlocks, tile::kTileOutputs>;
+
+template <packed::MatrixFormat Format>
+bool k64_fragments() {
+    using Operand = packed::PackedOperand<Format>;
+    constexpr unsigned rows = 4U, columns = 128U;
+    std::array<std::uint8_t, rows * columns / Operand::kValuesPerCodeByte> codes{};
+    std::array<std::uint8_t, rows * columns / Operand::kBlockColumns> scales{};
+    std::mt19937 rng(12345U);
+    for (auto& code : codes) code = static_cast<std::uint8_t>(rng());
+    for (auto& scale : scales) scale = static_cast<std::uint8_t>(rng());
+    for (const auto order : {packed::RowOrder::contiguous, packed::RowOrder::interleaved_halves}) {
+        const Operand operand{{codes.data(), scales.data(), rows, columns, 0.125F, order}};
+        for (unsigned row = 0; row < rows; ++row)
+            for (unsigned k = 0; k < columns; k += 64U) {
+                auto stage = operand.load_tile64(row, k);
+                for (unsigned i = 0; i < 4U; ++i) {
+                    const auto a = stage.take_fragment(i), b = operand.load_tile16(row, k + 16U * i);
+                    if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
+                }
+            }
+    }
+    return true;
+}
+
+bool cached_nvfp4_tables() {
+    using Cache = strix::core::Nvfp4Bf16ScaleCache;
+    using Operand = strix::core::Nvfp4Bf16Table::Operand;
+    for (float outer : {0.0F, -0.0F, 0.123F, -0.123F, std::numeric_limits<float>::denorm_min(),
+                        std::numeric_limits<float>::max(), std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+        const Operand operand{{nullptr, nullptr, 0U, 0U, outer}};
+        const auto cache = Cache::build(operand.matrix);
+        for (unsigned scale = 0U; scale < 256U; ++scale) {
+            Operand::Tile16 tile{};
+            tile.scale_code = static_cast<std::uint8_t>(scale);
+            for (unsigned first = 0U; first < 256U; first += 8U) {
+                for (unsigned i = 0; i < 8U; ++i) tile.codes[i] = static_cast<std::uint8_t>(first + i);
+                std::uint32_t reference[8], actual[8];
+                operand.decode_bf16(tile, reference);
+                strix::core::decode_tile_bf16(operand, tile, actual, &cache);
+                if (!std::ranges::equal(reference, actual)) return false;
+            }
+        }
+    }
+    return true;
+}
 
 bool small_mxfp8_weight_codes() {
     using strix::core::microscaled_f16::e4m3_f16_pair;
@@ -528,6 +576,19 @@ bool wave_panel_coverage() {
 }  // namespace
 
 int main() {
+    using moe::grouped_microscaled::DecodeHistogram;
+    static_assert(!DecodeHistogram{16U, 16U, 16U, 0U}.use_register(3U));
+    static_assert(!DecodeHistogram{32U, 16U, 0U, 16U}.use_register(3U));
+    static_assert(!DecodeHistogram{64U, 16U, 15U, 0U}.use_register(3U));
+    static_assert(!DecodeHistogram{48U, 16U, 0U, 0U}.use_register(4U));
+    static_assert(!DecodeHistogram{64U, 16U, 0U, 0U}.use_register(0U));
+    static_assert(DecodeHistogram{64U, 16U, 0U, 0U}.use_register(4U));
+    if (!k64_fragments<packed::MatrixFormat::nvfp4>() || !k64_fragments<packed::MatrixFormat::mxfp8>() ||
+        !cached_nvfp4_tables()) {
+        std::cerr << "K64 and cached scale operands differ from the K16 reference\n";
+        return 1;
+    }
+    std::cout << "K64 and cached scale operands: bitwise equal\n";
     if (!wave_panel_coverage()) {
         std::cerr << "WMMA expert row panel coverage failed\n";
         return 1;

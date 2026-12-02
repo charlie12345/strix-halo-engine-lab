@@ -11,7 +11,6 @@ namespace strix::lowprec {
 // Packed R1 and grouped BF16 tiles have different accumulation orders. This
 // candidate keeps the expert weight storage and uses the existing BF16 tile.
 inline constexpr std::string_view kGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v1";
-inline constexpr std::string_view kHipRegisterDecodeIdentity = "grouped-bf16-register-decode-v1";
 // HIP selects the same arithmetic from singleton decode through wide verify.
 inline constexpr std::string_view kHipGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v2";
 
@@ -31,7 +30,6 @@ struct GroupedDecodeCapability {
     }
 
     [[nodiscard]] constexpr std::string_view identity() const noexcept {
-        if (register_wmma) return kHipRegisterDecodeIdentity;
         return all_target_rows ? kHipGroupedBf16DecodeIdentity : kGroupedBf16DecodeIdentity;
     }
 
@@ -52,9 +50,7 @@ struct GroupedDecodeCapability {
     return {};
 }
 
-// The register schedule is an opt-in replacement for packed R1 at every
-// target width, including a one-row append. Verify and the commit step must
-// have the same expert arithmetic for the same row.
+// gfx1151 can also request register scheduling for the grouped BF16 target.
 [[nodiscard]] constexpr GroupedDecodeCapability hip_register_decode_capability(std::string_view target) noexcept {
     const auto arch = target.substr(0, target.find(':'));
     if (arch != "gfx1151") return {};

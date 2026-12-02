@@ -10,87 +10,27 @@ namespace strix::moe_core::grouped_microscaled::register_wmma {
 namespace gemm = core::f16_tile_gemm;
 namespace ops = attn_core::tile;
 
-inline constexpr unsigned kColumns = 64U, kGateColumns = kColumns / 2U, kThreads = 128U;
-inline constexpr unsigned kScorePlane = kWavePanelRows * kGateColumns;
+inline constexpr unsigned kThreads = 128U;
 
-inline bool enabled() {
-    static const bool on = envcfg::flag("STRIX_HIP_MOE_REGISTER_WMMA", true, EnvFlagMatch::exact);
-    return on;
+// A zero crossover keeps production on the staged schedule until the
+// workload is calibrated. The flag is the comparison arm at fixed geometry.
+inline unsigned crossover() {
+    static const unsigned rows = envcfg::flag("STRIX_HIP_MOE_REGISTER_WMMA", false, EnvFlagMatch::exact)
+        ? envcfg::number<unsigned>("STRIX_HIP_MOE_REGISTER_MIN_ROWS", 0U, 0U, 65535U) : 0U;
+    return rows >= kMinRegisterRowsPerExpert ? rows : 0U;
 }
 
 template <class Weights>
-__device__ __forceinline__ ops::Frag weight_fragment(const Weights& weights, const typename Weights::Tile16& tile) {
+__device__ __forceinline__ ops::Frag weight_fragment(const Weights& weights, const typename Weights::Tile16& tile,
+                                                     const core::Nvfp4Bf16ScaleCache* cache) {
     std::uint32_t words[8];
-    core::decode_tile_bf16(weights, tile, words);
+    core::decode_tile_bf16(weights, tile, words, cache);
     return __builtin_bit_cast(ops::Frag, words);
 }
 
 __device__ __forceinline__ ops::Acc accumulate(const std::uint32_t* input, ops::Frag weight, ops::Acc acc) {
     return ops::mma<ops::Operand::bf16>(
         __builtin_bit_cast(ops::Frag, gemm::detail::fragment(input)), weight, acc);
-}
-
-// A wave owns one output fragment. Holding one B fragment across its two
-// accumulators keeps the M32 weight traffic identical to M16.
-template <unsigned RowTiles, class Tile>
-__device__ __forceinline__ void project(const Tile& tile, unsigned batch, unsigned first_row,
-                                        unsigned column, unsigned lane, bool up, float* scores) {
-    constexpr bool paired = requires { tile.pair; };
-    unsigned weight_column = column;
-    if constexpr (paired) weight_column += up ? tile.pair.half : 0U;
-    const auto& shape = tile.shape;
-    const unsigned within = lane & 15U;
-    const std::uint16_t* input[RowTiles];
-#pragma unroll
-    for (unsigned m = 0; m < RowTiles; ++m) {
-        unsigned row = first_row + 16U * m + within;
-        if (row >= shape.rows) row = 0U;  // the existing grouped padding operand
-        if constexpr (requires { tile.rows; }) row = tile.rows(row);
-        input[m] = shape.a16 + std::size_t{row} * shape.a_row;
-    }
-
-    ops::Acc acc[RowTiles]{};
-    auto ready = tile.weights.template load_tile16<true>(weight_column, 0U);
-    for (unsigned k = 0U; k < shape.K; k += 16U) {
-        const auto current = ready;
-        if (k + 16U < shape.K) ready = tile.weights.template load_tile16<true>(weight_column, k + 16U);
-        const auto weight = weight_fragment(tile.weights, current);
-#pragma unroll
-        for (unsigned m = 0; m < RowTiles; ++m) {
-            acc[m] = accumulate(reinterpret_cast<const std::uint32_t*>(input[m] + k), weight, acc[m]);
-        }
-    }
-
-    // Publish the original accumulator bits before running the paired
-    // activation. Only this epilogue uses LDS, and all waves store output.
-    if constexpr (paired) {
-        auto* plane = scores + (up ? kScorePlane : 0U);
-#pragma unroll
-        for (unsigned m = 0; m < RowTiles; ++m)
-#pragma unroll
-            for (unsigned i = 0; i < 8U; ++i) {
-                const unsigned local = 16U * m + 2U * i + (lane >> 4U);
-                if (first_row + local < shape.rows)
-                    plane[local * kGateColumns + column % kGateColumns] = acc[m][i];
-            }
-        __syncthreads();
-        const unsigned block_column = column / kGateColumns * kGateColumns;
-#pragma unroll
-        for (unsigned e = threadIdx.x; e < 16U * RowTiles * kGateColumns; e += kThreads) {
-            const unsigned row = first_row + e / kGateColumns;
-            if (row < shape.rows)
-                tile.pair.put(row, block_column + e % kGateColumns, scores[e], scores[kScorePlane + e]);
-        }
-        __syncthreads();  // the next panel can reuse the score planes
-    } else {
-#pragma unroll
-        for (unsigned m = 0; m < RowTiles; ++m)
-#pragma unroll
-            for (unsigned i = 0; i < 8U; ++i) {
-                const unsigned row = first_row + 16U * m + 2U * i + (lane >> 4U);
-                if (row < shape.rows) tile.store.put(batch, row, column, acc[m][i]);
-            }
-    }
 }
 
 inline constexpr unsigned kDecodeStageVectors = kRegisterDecodeStageK / 8U;
@@ -102,7 +42,9 @@ using DecodeStage = gemm::U4[kWavePanelRows][kDecodeStageVectors + 1U];
 // so their original accumulator bits can go straight into the activation.
 template <unsigned RowTiles, class Tile>
 __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch, unsigned first_row,
-                                               unsigned lane, unsigned wave, DecodeStage& stage) {
+                                               unsigned lane, unsigned wave, DecodeStage (&stages)[2],
+                                               const core::Nvfp4Bf16ScaleCache* cache) {
+    static_assert(decltype(tile.weights)::kStageColumns == kRegisterDecodeStageK);
     constexpr bool paired = requires { tile.pair; };
     const unsigned column = blockIdx.x * (paired ? gemm::kBN / 2U : gemm::kBN) +
                             wave * (paired ? 16U : 32U) + (lane & 15U);
@@ -122,26 +64,28 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
 
     const bool upper = lane >= 16U;
     const unsigned weight_column = upper ? second : column;
-    auto ready = tile.weights.template load_tile16<true>(weight_column, 0U);
+    auto ready = tile.weights.load_tile64(weight_column, 0U);
     ops::Acc acc0[RowTiles]{}, acc1[RowTiles]{};
     for (unsigned stage_k = 0U; stage_k < shape.K; stage_k += kRegisterDecodeStageK) {
-        __syncthreads();  // all waves have consumed the previous stage
+        auto current = ready;
+        // The publish barrier also retires readers of the other half. The
+        // next iteration writes that half while this one is still in use.
+        auto& stage = stages[(stage_k / kRegisterDecodeStageK) & 1U];
 #pragma unroll
         for (unsigned m = 0; m < RowTiles; ++m)
             stage[16U * m + loader_row][loader_vector] = input[m] ? input[m][stage_k / 8U] : gemm::U4{};
         __syncthreads();
 
-#pragma unroll 1
-        for (unsigned k = 0U; k < kRegisterDecodeStageK; k += 16U) {
-            const auto current = ready;
-            const auto next = stage_k + k + 16U;
-            if (next < shape.K)
-                ready = tile.weights.template load_tile16<true>(weight_column, next);
-
+        const auto step = [&](unsigned k, bool prefetch) {
             // The instruction expects both halves of a wave to carry the
             // same B. Generate one column on each half, then swap to form
             // the two replicated fragments without a duplicate decode.
-            const auto mine = __builtin_bit_cast(gemm::Frag, weight_fragment(tile.weights, current));
+            const auto fragment = current.take_fragment(k / 16U);
+            const auto mine = __builtin_bit_cast(gemm::Frag, weight_fragment(tile.weights, fragment, cache));
+            // Start the next packed run after decoding the last fragment,
+            // while its lane exchange and WMMA are still pending.
+            if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
+                ready = tile.weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
             gemm::Frag peer;
 #pragma unroll
             for (unsigned i = 0; i < 8U; ++i)
@@ -154,7 +98,10 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
                 acc0[m] = accumulate(a, weight0, acc0[m]);
                 acc1[m] = accumulate(a, weight1, acc1[m]);
             }
-        }
+        };
+#pragma unroll 1
+        for (unsigned k = 0U; k < kRegisterDecodeStageK - 16U; k += 16U) step(k, false);
+        step(kRegisterDecodeStageK - 16U, true);
     }
 
 #pragma unroll
@@ -171,57 +118,36 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
         }
 }
 
-template <class Binding, bool Paired, bool Decode = false>
-__global__ __launch_bounds__(kThreads) void kernel(typename Binding::Args descriptors,
-                                                  unsigned row_workers, unsigned tile_workers) {
+template <class Binding>
+__global__ __launch_bounds__(kThreads) void kernel(typename Binding::Args descriptors) {
+    const unsigned batch = blockIdx.z;
+    if (!Binding::active(descriptors, batch)) return;
+    const auto tile = Binding::bind(descriptors, batch);
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wave = threadIdx.x >> 5U;
-    float* scores = nullptr;
-    if constexpr (Paired && !Decode) {
-        __shared__ float shared_scores[2U * kScorePlane];
-        scores = shared_scores;
+    const core::Nvfp4Bf16ScaleCache* cache = nullptr;
+    if constexpr (decltype(tile.weights)::kNvfp4) {
+        if (descriptors.nvfp4_scales)
+            cache = descriptors.nvfp4_scales + descriptors.descriptor_experts[batch];
     }
-    const unsigned column = Paired ? blockIdx.x * kGateColumns + (wave & 1U) * 16U + (lane & 15U)
-                                   : blockIdx.x * kColumns + wave * 16U + (lane & 15U);
-    for (unsigned batch = blockIdx.z; batch < descriptors.count && Binding::active(descriptors, batch);
-         batch += tile_workers) {
-        const auto tile = Binding::bind(descriptors, batch);
-        // Consume the expert-major plan directly. A short tile has no work
-        // past its first panel. A hot expert's worker advances to its next
-        // panel without another descriptor read or CTA launch.
-        for (unsigned panel = blockIdx.y, width = wave_row_tiles(tile.shape.rows, panel); width != 0U;
-             panel += row_workers, width = wave_row_tiles(tile.shape.rows, panel)) {
-            const unsigned first = panel * kWavePanelRows;
-            const bool up = Paired && wave >= 2U;
-            if constexpr (Decode) {
-                __shared__ DecodeStage stage;
-                if (width == 2U) project_decode<2U>(tile, batch, first, lane, wave, stage);
-                else project_decode<1U>(tile, batch, first, lane, wave, stage);
-            } else {
-                if (width == 2U) project<2U>(tile, batch, first, column, lane, up, scores);
-                else project<1U>(tile, batch, first, column, lane, up, scores);
-            }
-        }
+    __shared__ DecodeStage stages[2];
+    for (unsigned first = 0U; first < tile.shape.rows; first += kWavePanelRows) {
+        if (wave_row_tiles(tile.shape.rows, first / kWavePanelRows) == 2U)
+            project_decode<2U>(tile, batch, first, lane, wave, stages, cache);
+        else
+            project_decode<1U>(tile, batch, first, lane, wave, stages, cache);
+        // Both panel forms start by writing half zero. With an odd number
+        // of K64 stages it is the half still being read by other waves.
+        if (first + kWavePanelRows < tile.shape.rows && (tile.shape.K / kRegisterDecodeStageK) % 2U != 0U)
+            __syncthreads();
     }
 }
 
-template <class Binding>
-inline hipError_t launch(const typename Binding::Args& args, unsigned row_workers, unsigned grid_tiles, hipStream_t stream) {
-    constexpr bool paired = requires (typename Binding::Tile tile) { tile.pair; };
-    static_assert(2U * kColumns == gemm::kBN);
-    const unsigned tile_workers = grid_tiles == 0U ? args.count : grid_tiles;
-    const dim3 grid(args.outputs / kColumns, row_workers, tile_workers);
-    STRIX_HIP_LAUNCH(Rdna3Layout, kernel<Binding, paired><<<grid, kThreads, 0, stream>>>(args, row_workers, tile_workers));
-    return hipGetLastError();
-}
-
-// A decode worker covers all the M16/M32 panels of its expert and column
-// slice. Short experts leave no empty row workers in the grid.
+// One worker handles every live panel for its expert and column slice.
 template <class Binding>
 inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t stream) {
-    constexpr bool paired = requires (typename Binding::Tile tile) { tile.pair; };
     const dim3 grid(args.outputs / gemm::kBN, 1U, args.count);
-    STRIX_HIP_LAUNCH(Rdna3Layout, kernel<Binding, paired, true><<<grid, kThreads, 0, stream>>>(args, 1U, args.count));
+    STRIX_HIP_LAUNCH(Rdna3Layout, kernel<Binding><<<grid, kThreads, 0, stream>>>(args));
     return hipGetLastError();
 }
 

@@ -16,6 +16,8 @@
 #define STRIX_GROUPED_ROWS_HD
 #endif
 
+namespace strix::core { struct Nvfp4Bf16ScaleCache; }
+
 namespace strix::moe_core::grouped_microscaled {
 
 namespace packed = strix::weight::microscaled;
@@ -45,7 +47,23 @@ enum class Decode : std::uint8_t { reference, shift };
 // refused where the shape does not fit its stage; a backend without a narrow body runs staged. automatic: the backend's
 // resolve_schedule below. register_decode: HIP wave32 M16/M32 decode with an A-only LDS stage and in-register B.
 // It preserves grouped BF16 tile bits. Choosing grouped BF16 in place of packed R1 is a FAST numerical change.
-enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode };
+// histogram: gated register decode, with the staged narrow body below the calibrated crossover.
+enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode, histogram };
+
+// The first two histogram bins count experts with one or two assignments.
+// A zero crossover has no calibration. Sparse experts must be a minority
+// before the pass pays for the register schedule (even with a hot expert).
+inline constexpr unsigned kMinRegisterRowsPerExpert = 3U;
+
+struct DecodeHistogram {
+    unsigned assignments, active_experts, one_row, two_rows;
+
+    STRIX_GROUPED_ROWS_HD constexpr bool use_register(unsigned rows_per_expert) const {
+        return rows_per_expert >= kMinRegisterRowsPerExpert && active_experts != 0U &&
+               one_row + two_rows < active_experts - (one_row + two_rows) &&
+               std::uint64_t(assignments) >= std::uint64_t(active_experts) * rows_per_expert;
+    }
+};
 
 inline constexpr unsigned kRegisterDecodeStageK = 64U;
 
@@ -115,6 +133,9 @@ struct Args {
     Form form{Form::bf16_tile};
     // Host-known mean live rows per tile (ceil(assignments / experts)); zero means unknown. Schedule choice only.
     unsigned mean_tile_rows{};
+    const unsigned* register_selected{};  // CSR verdict for Schedule::histogram.
+    const unsigned* descriptor_experts{};
+    const core::Nvfp4Bf16ScaleCache* nvfp4_scales{};  // Indexed by expert, optional.
 };
 
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row

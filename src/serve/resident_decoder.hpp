@@ -1748,6 +1748,17 @@ private:
         return has_tensor_head() && tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16;
     }
 
+    void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches) {
+        if (rows <= kLegacyResidentScreenRows || rows > exec::kCohortTableMaxRows || !resident_head_receipt_enabled())
+            return;
+        const auto index = static_cast<std::size_t>(path);
+        auto& seen = reported_head_rows_[index];
+        if (seen.test(rows - 1U)) return;
+        seen.set(rows - 1U);
+        std::fprintf(stderr, "strix-resident-head/v1 model=%s backend=%s path=%s rows=%u batches=%u\n",
+                     Model::short_name, Model::backend_kind.data(), kResidentHeadPaths[index], rows, batches);
+    }
+
     bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
                              unsigned pitch, bool softcap) {
         if (!has_tensor_head()) return false;
@@ -1756,6 +1767,9 @@ private:
         backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
             softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
             *tensor_weights_->workspace, stream_.get(), Model::logit_softcap));
+        if (softcap)
+            note_resident_head(ResidentHeadPath::tensor, rows, resident_head_batches(
+                rows, lowprec::tensor_projection_chunk_rows(tensor_weights_->head->activation(rows))));
         return true;
     }
 
@@ -1771,10 +1785,12 @@ private:
         if (weights_.compact_head_bound() && backend_.lowbit_chunk()) {
             backend_.check(enqueue_cuda_resident_compact_head(weights_.compact_head(), Model::output_vocabulary,
                 pitch, input, rows, scores, Model::logit_softcap, stream_.get(), backend_.lowbit_arithmetic()));
+            note_resident_head(ResidentHeadPath::compact, rows, 1U);
         } else {
             backend_.check(enqueue_cuda_resident_bf16_head(input, rows,
                 {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
                 pitch, Model::unembed(weights_).data(), scores, stream_.get()));
+            note_resident_head(ResidentHeadPath::bf16, rows, 1U);
         }
 #endif
         return true;
@@ -1833,7 +1849,7 @@ private:
             // row per slot); the one-row pick uses lane 0.
             screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width, Model::logit_softcap,
                             stream_.get(), 8U, std::min(Model::screen_lanes(max_verify_rows(), decode_rows_),
-                                                       core::screened_head_plan::kMaxLanes));
+                                                       resident_screen_capacity(core::screened_head_plan::kMaxLanes)));
         } catch (const std::exception& error) {
             screen_.reset();
             static_cast<void>(cudaGetLastError());
@@ -1896,16 +1912,17 @@ private:
         int device = 0;
         device::native::check(hipGetDevice(&device), "query the resident head device");
         const auto group = core::hip_screened_head::pass1_lanes(Model::hidden_width, kMaxVerifyRows, device);
+        const auto capacity = resident_screen_capacity(core::screened_head_plan::kMaxLanes);
+        const auto cohort = resident_batched_head_enabled() && wide_served_rows_
+            ? decode_rows_ : std::min(decode_rows_, kCohortPassRows);
         const auto lanes = Model::screen_lanes(served_cli_route_ || explicit_packed_cohort_, served_head_wide_, group,
-                                             std::min(decode_rows_, kCohortPassRows), core::screened_head_plan::kMaxLanes);
+                                             cohort, capacity);
         if (lanes < 2U) return false;
-        emplace_screen(lanes);
-        if (screen_) {
-            screen_group_lanes_ = std::min(group, lanes);
-            return true;
-        }
-        emplace_screen(1U);
-        return false;
+        if (!screen_->reserve_lanes(lanes) &&
+            (lanes <= kCohortPassRows || !screen_->reserve_lanes(kCohortPassRows)))
+            return false;
+        screen_group_lanes_ = std::min(group, screen_->max_lanes());
+        return true;
     }
 
     // Rows a verify window (or the incumbent cohort body) screens through the lanes pick: one pass-1 group, as before the
@@ -2014,6 +2031,7 @@ private:
 #endif
     TensorFormats tensor_formats_{};
     std::unique_ptr<TargetTensorWeights> tensor_weights_;
+    std::array<std::bitset<exec::kCohortTableMaxRows>, kResidentHeadPaths.size()> reported_head_rows_{};
     Backend backend_;
     std::optional<LowBitTiming> lowbit_timing_;
     std::vector<std::unique_ptr<Slot>> slots_;

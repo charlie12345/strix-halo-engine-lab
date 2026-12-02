@@ -102,8 +102,8 @@ void run(unsigned width, unsigned bits, unsigned rows, bool identical, unsigned 
         check(hipMemcpy(y.data(), dy, rows * 4U, hipMemcpyDeviceToHost), "copy y");
         full[l] = sh::pick_reference(y);
     }
-    hs::ResidentScreen screen(dw, rows, width, cap, nullptr, bits, lanes);
-    if (!screen.usable() || screen.max_lanes() != lanes) {
+    hs::ResidentScreen screen(dw, rows, width, cap, nullptr, bits);
+    if (!screen.reserve_lanes(lanes) || screen.max_lanes() != lanes) {
         std::printf("FAIL screened-head-lanes-hip K=%u bits=%u lanes=%u: screen not usable\n", width, bits, lanes);
         ++failures;
     } else {
@@ -114,7 +114,7 @@ void run(unsigned width, unsigned bits, unsigned rows, bool identical, unsigned 
         const std::vector<HipGreedyRowsReply> single(one.host, one.host + lanes);
         strix::core::ResidentGreedy resident(lanes, rows);
         resident.enqueue_produced_rows(lanes, [&](HipGreedyRowsReply* replies) {
-            return screen.enqueue_lanes(dx, lanes, stride, replies, nullptr);
+            return screen.enqueue_lanes(dx, lanes, stride, replies, nullptr, true);
         });
         check(hipDeviceSynchronize(), "sync resident replies");
         for (unsigned lane = 0; lane < lanes; ++lane) {
@@ -123,8 +123,8 @@ void run(unsigned width, unsigned bits, unsigned rows, bool identical, unsigned 
                 ++failures;
             }
         }
-        for (unsigned repeat = 0; repeat < 2U; ++repeat) {  // the second launch reuses the scratch state
-            check(screen.enqueue_lanes(dx, lanes, stride, many.device, nullptr), "lanes");
+        for (unsigned repeat = 0; repeat < 3U; ++repeat) {  // reuse scratch before comparing the old launch schedule
+            check(screen.enqueue_lanes(dx, lanes, stride, many.device, nullptr, repeat < 2U), "lanes");
             check(hipDeviceSynchronize(), "sync lanes");
             for (unsigned l = 0; l < lanes; ++l) {
                 const auto got = many.host[l];
@@ -189,7 +189,7 @@ void bench(std::mt19937& rng) {
                     for (unsigned l = 0; l < lanes; ++l)
                         check(screen.enqueue(dx + std::size_t{l} * width, one.device + l, nullptr), "one-row");
                 } else {
-                    check(screen.enqueue_lanes(dx, lanes, width, many.device, nullptr), "lanes");
+                    check(screen.enqueue_lanes(dx, lanes, width, many.device, nullptr, true), "lanes");
                 }
             }
             check(hipEventRecord(stop, nullptr), "record");
@@ -219,7 +219,7 @@ int main() {
         for (const unsigned bits : {8U, 4U})
             for (const unsigned lanes : {1U, 2U, 3U, 4U, 5U, 8U}) run(width, bits, 6000U, false, lanes, rng);
     for (const unsigned lanes : {2U, 4U}) run(2304U, 8U, 20000U, true, lanes, rng);
-    for (const unsigned lanes : {16U, 32U}) run(2304U, 8U, 6000U, false, lanes, rng);
+    for (const unsigned lanes : {16U, 32U, 33U, 64U}) run(2304U, 8U, 6000U, false, lanes, rng);
     bench(rng);
     if (failures != 0) {
         std::fprintf(stderr, "screened_head_lanes_hip: %d failure(s)\n", failures);

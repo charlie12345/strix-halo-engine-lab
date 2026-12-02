@@ -285,13 +285,18 @@ struct MappedRows {
 };
 
 template <weight_decode::Format Format>
-__global__ void __launch_bounds__(128) mapped_rows_kernel(View w, const float* x, float* out, MappedRows m) {
+__device__ __forceinline__ void mapped_rows_body(View w, const float* x, float* out, MappedRows m) {
     const unsigned count = *m.count;
     const bool all = count > m.capacity;
     if (!all) w.outputs = count;
     const unsigned blocks = (w.outputs + 3U) / 4U;
     for (unsigned block = blockIdx.x; block < blocks; block += gridDim.x)
         body<1U, 1U, Format, Epilogue::store_mapped>(w, w, x, out, 1U, block, all ? nullptr : m.ids);
+}
+
+template <weight_decode::Format Format>
+__global__ void __launch_bounds__(128) mapped_rows_kernel(View w, const float* x, float* out, MappedRows m) {
+    mapped_rows_body<Format>(w, x, out, m);
 }
 
 // Projections of one input x in one launch (TightBlocks). Single-matrix epilogues only.

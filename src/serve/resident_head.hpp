@@ -2,6 +2,8 @@
 
 #include "strix/env_flags.hpp"
 
+#include <array>
+
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include "core/resident_q8_rows.hpp"
 #include "cuda/core/dense/bf16_row_abi.hpp"
@@ -14,6 +16,24 @@ namespace strix::serve {
 
 inline bool resident_batched_head_enabled() {
     static const bool enabled = envcfg::flag("STRIX_RESIDENT_BATCHED_HEAD", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline constexpr unsigned kLegacyResidentScreenRows = 32U;
+
+[[nodiscard]] inline unsigned resident_screen_capacity(unsigned native_capacity) {
+    return resident_batched_head_enabled() ? native_capacity : kLegacyResidentScreenRows;
+}
+
+[[nodiscard]] constexpr unsigned resident_head_batches(unsigned rows, unsigned capacity) noexcept {
+    return rows == 0U || capacity == 0U ? 0U : 1U + (rows - 1U) / capacity;
+}
+
+enum class ResidentHeadPath { screened, bf16, compact, tensor, per_row };
+inline constexpr std::array kResidentHeadPaths{"screened", "bf16", "compact", "tensor", "per-row"};
+
+inline bool resident_head_receipt_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_RESIDENT_HEAD_RECEIPT", false, EnvFlagMatch::exact);
     return enabled;
 }
 

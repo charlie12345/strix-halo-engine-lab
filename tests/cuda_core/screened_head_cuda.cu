@@ -30,6 +30,7 @@
 #include "core/bf16_lm_head.hpp"
 #include "core/resident_greedy.hpp"
 #include "cuda/core/dense/bf16_rows.hpp"
+#include "cuda/core/dense/rows_bf16_epilogue.cuh"
 #include "strix/weight/formats/scalar_float.hpp"
 
 namespace {
@@ -142,12 +143,13 @@ struct EngineHead {
     ha::Pick2* out2;
     cudaError_t enqueue(const std::uint16_t* w, const float* x, unsigned width, float cap, cudaStream_t s) const {
         const strix::core::Bf16RowProjection projection{w, rows, y};
-        if (const auto e = strix::core::enqueue_bf16_softcap_head(lanes, projection, cap, s,
+        const auto status = lanes > cc::kMaxShortRows
+            ? cc::dense_bf16_fp32_softcap_rows(w, x, y, width, rows, lanes, rows, cap, s)
+            : strix::core::enqueue_bf16_softcap_head(lanes, projection, cap, s,
                 [&](std::span<const strix::core::Bf16RowProjection> p) {
                     return cc::enqueue_bf16_dense_rows(x, width, lanes, p, s, cc::DenseArith::mma3, nullptr);
                 });
-            e != cudaSuccess)
-            return e;
+        if (status != cudaSuccess) return status;
         hp::View v;
         v.logits = y;
         v.stride = rows;
@@ -233,7 +235,7 @@ void mapped_identity(const std::uint16_t* dw, const float* dx, unsigned rows, un
     std::mt19937 rng(77U);
     constexpr unsigned count = 1500U, capacity = 2048U;
     std::vector<std::uint32_t> ids(count);
-    for (auto& i : ids) i = rng() % rows;
+    for (auto& i : ids) i = static_cast<std::uint32_t>(rng() % rows);
     auto* did = device_alloc<std::uint32_t>(count);
     auto* dcount = device_alloc<std::uint32_t>(1);
     auto* dy = device_alloc<float>(std::max(rows, capacity));
@@ -383,6 +385,20 @@ void lanes_case(unsigned lanes, unsigned width, unsigned bits_per_code, std::mt1
         std::printf("FAIL screened-head-cuda lanes=%u: screen not usable\n", lanes);
         ++failures;
     } else {
+        if (lanes > 32U) {
+            cudaStream_t stream{};
+            cudaGraph_t graph{};
+            CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            CK(screen.enqueue(dxs, EmitPick{dpick}, stream, lanes, stride));
+            CK(cudaStreamEndCapture(stream, &graph));
+            std::size_t nodes = 0U;
+            CK(cudaGraphGetNodes(graph, nullptr, &nodes));
+            if (nodes != 5U) ++failures;
+            std::printf("%s screened-head-cuda capture lanes=%u nodes=%zu\n", nodes == 5U ? "PASS" : "FAIL", lanes, nodes);
+            CK(cudaGraphDestroy(graph));
+            CK(cudaStreamDestroy(stream));
+        }
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {  // the second launch reuses the scratch state
             CK(cudaMemset(dpick, 0xff, lanes * sizeof(ha::Pick)));
             CK(screen.enqueue(dxs, EmitPick{dpick}, nullptr, lanes, stride));
@@ -488,6 +504,7 @@ bool run_tests() {
             for (const auto& c : cases) run(c, width, 30.0F, bits_per_code, rng);
     for (const unsigned lanes : {1U, 2U, 3U, 4U, 8U})
         for (const unsigned bits_per_code : {8U, 4U, 2U}) lanes_case(lanes, 2304U, bits_per_code, rng);
+    for (const unsigned lanes : {33U, 64U}) lanes_case(lanes, 2304U, 8U, rng);
     lanes_case(5U, 512U, 8U, rng);
     fused_verify_rows(rng);
     return failures == 0;
@@ -499,7 +516,7 @@ void bench() {
     constexpr unsigned rows = 200058U, width = 2304U, iterations = 50U;
     std::mt19937 rng(4321U);
     std::normal_distribution<float> normal(0.0F, 1.0F);
-    constexpr unsigned max_lanes = 32U;
+    constexpr unsigned max_lanes = 64U;
     std::vector<float> xl(std::size_t{max_lanes} * width);
     for (auto& v : xl) v = normal(rng);
     // 1,024 random rows repeated (cheap to generate; repeated rows only add exact ties far below the dominant rows).
@@ -597,7 +614,7 @@ void bench() {
     {
         hs::ResidentScreen wide(dw, rows, width, 30.0F, stream, 8U, max_lanes);
         auto* dpicks = device_alloc<ha::Pick>(max_lanes);
-        for (const unsigned lanes : {1U, 2U, 4U, 8U, 16U, 32U}) {
+        for (const unsigned lanes : {1U, 2U, 4U, 8U, 16U, 32U, 33U, 64U}) {
             auto engine = make_engine(rows, lanes);
             CK(engine.enqueue(dw, dxl, width, 30.0F, stream));
             CK(cudaStreamSynchronize(stream));

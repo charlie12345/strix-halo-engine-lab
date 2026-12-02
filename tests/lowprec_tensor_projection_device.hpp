@@ -53,7 +53,9 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     const gpu::Buffer<float> x(input.size()), y(output.size());
     gpu::copy(x.data(), input.data(), input.size() * sizeof(float), gpu::host_to_device, stream);
     gpu::synchronize(stream);
-    for (const unsigned rows : {1U, 9U, 16U, 17U, 33U, m}) {
+    for (const unsigned rows : {1U, 9U, 16U, 17U, 33U, 64U, 65U,
+                                lp::kTensorW8A8MaxRows, lp::kTensorW8A8MaxRows + 1U}) {
+        if (rows > m) continue;
         for (const auto epilogue : {lp::TensorEpilogue::raw, lp::TensorEpilogue::bf16, lp::TensorEpilogue::bf16_softcap}) {
             std::ranges::fill(output, canary);
             gpu::copy(y.data(), output.data(), output.size() * sizeof(float), gpu::host_to_device, stream);

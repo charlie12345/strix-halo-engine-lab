@@ -61,7 +61,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       weights_(weight_storage_.upload(stream_.get(), controller_one_plane, lowbit, tensor_formats.attention())),
       tensor_formats_(tensor_formats),
       tensor_weights_(tensor_formats.target() ? std::make_unique<TargetTensorWeights>(
-          checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows, stream_.get()) : nullptr),
+          checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows, max_rows_, stream_.get()) : nullptr),
       backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && replayable_kv() && cold_layers == 0U,
                admits_served_route(served_route) || explicit_packed_cohort, lowbit.arithmetic, verify_limit_,
                cold_layers ? std::function<void(unsigned)>{[this](unsigned layer) {
@@ -85,7 +85,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
     // of their largest scores (core::hip_screened_head::ResidentRescore; STRIX_HEAD_RESCORE=0: the SP4 scores).
     if (weights_.compact_head_bound() && weights_.bf16_bound() && core::screened_head_plan::rescore_enabled()) {
         rescore_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width, Model::logit_softcap,
-                         std::min(decode_rows_, core::screened_head_plan::kMaxLanes));
+                         std::min(decode_rows_, core::screened_head_plan::kMaxRescoreLanes));
         if (!rescore_->usable()) rescore_.reset();
         if (rescore_)
             std::cerr << Model::log_name << " head rescore k " << core::screened_head_plan::kRescoreResidentK << " lanes "
@@ -531,7 +531,8 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
         const auto heads = static_cast<unsigned>(members);
 #if defined(__HIPCC__)
         greedy_.enqueue_produced_rows(heads, [&](HipGreedyRowsReply* replies) {
-            return screen_->enqueue_lanes(group_heads_->data(), heads, Model::hidden_width, replies, stream_.get());
+            return screen_->enqueue_lanes(group_heads_->data(), heads, Model::hidden_width, replies, stream_.get(),
+                                          resident_batched_head_enabled());
         });
 #else
         greedy_.enqueue_produced_rows(heads, [&](std::uint32_t* device_tokens) {
@@ -659,7 +660,8 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
 #if defined(__HIPCC__)
             if (lanes_screened) {
                 greedy_.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
-                    return screen_->enqueue_lanes(output.data(), rows, Model::hidden_width, replies, stream_.get());
+                    return screen_->enqueue_lanes(output.data(), rows, Model::hidden_width, replies, stream_.get(),
+                                                  resident_batched_head_enabled());
                 });
                 return;
             }
@@ -755,7 +757,8 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         const auto output = [this, screened, rows, hidden, scores, logits, can_advance] {
             if (screened) {
                 greedy_.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
-                    return screen_->enqueue_lanes(hidden.data(), rows, Model::hidden_width, replies, stream_.get());
+                    return screen_->enqueue_lanes(hidden.data(), rows, Model::hidden_width, replies, stream_.get(),
+                                                  resident_batched_head_enabled());
                 }, !can_advance);
                 return;
             }
@@ -816,6 +819,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         // The one pass's head inputs stay in hidden_ until the next forward (materialize_scores reads them).
         if (!async_decode_.pending()) pending_scores_ = {hidden_.data(), lanes, logits_.data()};
         ++lanes_picks_;
+        note_resident_head(ResidentHeadPath::screened, lanes, 1U);
         if (served_screened_passes_++ == 0U)
             std::cerr << Model::short_name << " HIP served cohort head screened lanes=" << lanes << '\n';
     }
@@ -1120,6 +1124,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     }
     if (lanes_screened) {
         pending_scores_ = {hidden_.data(), rows, logits.data()};
+        note_resident_head(ResidentHeadPath::screened, rows, resident_head_batches(rows, screen_->max_lanes()));
         if (lanes_picks_++ == 0U)
             std::fprintf(stderr, "%s CUDA cohort head screened lanes=%u max_lanes=%u\n", Model::short_name, rows,
                          screen_->max_lanes());
@@ -1222,13 +1227,18 @@ void ResidentDecoder<Binding>::project_head_rows(const float* input, unsigned ro
     }
     if (rows > 1U) {
         const auto matrix = Model::unembed(weights_);
+        const bool wide = resident_batched_head_enabled() &&
+                          rows > kLegacyResidentScreenRows && rows <= exec::kCohortTableMaxRows;
+        const unsigned batch = wide ? rows : core::gemv_rows::max_rows;
         backend_.check(core::enqueue_bf16_softcap_head_rows(
-            rows, core::gemv_rows::max_rows, {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
+            rows, batch, {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
             static_cast<unsigned>(kLogitPitch), matrix, scores, stream_.get(),
             [&](unsigned first, unsigned launch, std::span<const DenseProjection> projections) {
+                // The wide verify geometry keeps the tight-row reduction for each activation.
                 return Model::dense_rows_hip(input + std::size_t{first} * Model::hidden_width, Model::hidden_width, launch,
-                                                   projections, stream_.get());
+                                             projections, stream_.get(), wide);
             }));
+        note_resident_head(ResidentHeadPath::bf16, rows, resident_head_batches(rows, batch));
         return;
     }
     project_head(input, scores.first(Model::output_vocabulary), true);
@@ -1251,11 +1261,13 @@ void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, un
         const auto matrix = Model::unembed(weights_);
         backend_.check(cuda_core::dense_bf16_fp32_softcap_rows(matrix.data(), input, logits.data(),
             Model::hidden_width, Model::output_vocabulary, rows, static_cast<unsigned>(kLogitPitch), Model::logit_softcap, stream_.get()));
+        note_resident_head(ResidentHeadPath::bf16, rows, 1U);
         return;
     }
     for (unsigned row = 0; row < rows; ++row)
         project_head(input + std::size_t{row} * Model::hidden_width,
                      logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
+    note_resident_head(ResidentHeadPath::per_row, rows, rows);
 }
 #endif
 
@@ -1443,7 +1455,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 if (lanes_screened) {
                     greedy.enqueue_produced_rows(static_cast<unsigned>(head_rows), [&](HipGreedyRowsReply* replies) {
                         return screen_->enqueue_lanes(tail.data(), static_cast<unsigned>(head_rows), Model::hidden_width,
-                                                      replies, stream_.get());
+                                                      replies, stream_.get(), resident_batched_head_enabled());
                     });
                     return;
                 }
@@ -1701,7 +1713,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         if (lanes_screened) {
 #if defined(__HIPCC__)
             greedy_.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
-                return screen_->enqueue_lanes(hidden.data(), rows, Model::hidden_width, replies, stream_.get());
+                return screen_->enqueue_lanes(hidden.data(), rows, Model::hidden_width, replies, stream_.get(),
+                                              resident_batched_head_enabled());
             }, !device_only);
 #else
             greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
@@ -1794,6 +1807,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     }
     if (lanes_screened) {
         pending_scores_ = {hidden.data(), rows, logits.data()};  // a score read projects from hidden_ (materialize)
+        note_resident_head(ResidentHeadPath::screened, rows, 1U);
         ++mixed_screened_;
     }
     const auto physical_rows = graphed || speculative.launched ? bucket : rows;

@@ -1,4 +1,5 @@
 #include "strix/weight/source.hpp"
+#include "resident_source.hpp"
 #include "strix/weight/confined_file.hpp"
 #include "core/sha256.hpp"
 #include "strix/file_snapshot.hpp"
@@ -24,6 +25,9 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include "posix_read.hpp"
 #endif
 namespace strix::weight {
 namespace {
@@ -123,6 +127,21 @@ public:
         catch(const std::exception& e){return {Error::stale_source,e.what()};}
         return {Error::ok,{}};
     }
+#if defined(__linux__)
+    Status read_positioned(ByteRange range, std::span<Byte> out) const {
+        if (range.offset > size_ || range.bytes > size_ - range.offset || range.bytes != out.size())
+            return {Error::malformed, "source read outside bounds"};
+        if (out.empty()) return {Error::ok, {}};
+        try {
+            if (snapshot() != snapshot_) return {Error::stale_source, "source changed after indexing"};
+            posix_read::pread_all(fileno(file_), out.data(), range.bytes, range.offset, shard_);
+            if (snapshot() != snapshot_) return {Error::stale_source, "source changed during read"};
+        } catch (const std::runtime_error& error) {
+            return {Error::stale_source, error.what()};
+        }
+        return {Error::ok, {}};
+    }
+#endif
     Status map(ByteRange range, MappedBytes& out) const override {
         out = {};
         if (range.offset > size_ || range.bytes > size_ - range.offset)
@@ -169,6 +188,7 @@ public:
     Digest256 identity() const override{return source_->identity();}
     std::string shard_name() const override{return shard_;}
     void discard(ByteRange range) const noexcept override{source_->discard(range);}
+    const Source& inner() const noexcept { return *source_; }
 };
 class MemorySource final : public Source {
     std::vector<Byte> data_; std::string shard_;
@@ -225,6 +245,15 @@ class SourceStream final:public std::istream {
     SourceBuffer buffer_;
 public: explicit SourceStream(std::shared_ptr<const Source> source):std::istream(nullptr),buffer_(std::move(source)){rdbuf(&buffer_);}
 };
+}
+
+Status read_for_resident_load(const Source& source, ByteRange range, std::span<Byte> out) {
+#if defined(__linux__)
+    const Source* inner = &source;
+    while (const auto* named = dynamic_cast<const NamespaceSource*>(inner)) inner = &named->inner();
+    if (const auto* file = dynamic_cast<const FileSource*>(inner)) return file->read_positioned(range, out);
+#endif
+    return source.read(range, out);
 }
 
 struct ConfinedDirectory::Impl {

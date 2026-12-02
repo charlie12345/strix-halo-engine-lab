@@ -7,17 +7,20 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <new>
 
 enum cudaError_t {
-    cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorMemoryAllocation = 2, cudaErrorStreamCaptureInvalidated = 901
+    cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorMemoryAllocation = 2, cudaErrorNotReady = 600,
+    cudaErrorStreamCaptureInvalidated = 901
 };
 enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };
 enum cudaStreamCaptureMode { cudaStreamCaptureModeThreadLocal = 1 };
 enum cudaStreamCaptureStatus { cudaStreamCaptureStatusNone = 0, cudaStreamCaptureStatusActive = 1 };
 enum { cudaGraphExecUpdateSuccess = 0 };
-constexpr unsigned cudaStreamNonBlocking = 1U;
+constexpr unsigned cudaStreamNonBlocking = 1U, cudaEventDisableTiming = 2U;
 
 using cudaStream_t = void*;
+using cudaEvent_t = std::size_t*;
 using cudaGraph_t = void*;
 using cudaGraphExec_t = void*;
 enum cudaGraphNodeType {
@@ -58,6 +61,9 @@ inline cudaError_t malloc_host_status = cudaSuccess;  // cudaMallocHost (pinned 
 // Free device memory: a cudaMalloc larger than this is refused with cudaErrorMemoryAllocation (default: no limit).
 inline std::size_t malloc_free_bytes = static_cast<std::size_t>(-1);
 inline unsigned malloc_calls = 0, malloc_host_calls = 0;
+inline std::size_t upload_tail = 0, upload_done = 0;
+inline unsigned events_created = 0, stream_waits = 0;
+inline cudaError_t event_record_status = cudaSuccess;
 // The runtime's last-error slot: a failed call records its status, cudaGetLastError reads and resets it.
 inline cudaError_t last_error = cudaSuccess;
 inline cudaError_t fail(cudaError_t status) { return last_error = status; }
@@ -115,14 +121,43 @@ inline cudaError_t cudaMemGetInfo(std::size_t* free, std::size_t* total) {
     *free = *total = 0;
     return cudaSuccess;
 }
-inline cudaError_t cudaMemcpyAsync(void*, const void*, std::size_t, cudaMemcpyKind, cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaMemcpyAsync(void*, const void*, std::size_t, cudaMemcpyKind, cudaStream_t) {
+    ++cuda_status_stub::upload_tail;
+    return cudaSuccess;
+}
 inline cudaError_t cudaMemsetAsync(void*, int, std::size_t, cudaStream_t) { return cudaSuccess; }
 inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned) {
     *stream = nullptr;
     return cudaSuccess;
 }
 inline cudaError_t cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
-inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) {
+    ++cuda_status_stub::stream_waits;
+    cuda_status_stub::upload_done = cuda_status_stub::upload_tail;
+    return cudaSuccess;
+}
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* event, unsigned) {
+    *event = new (std::nothrow) std::size_t{};
+    if (!*event) return cudaErrorMemoryAllocation;
+    ++cuda_status_stub::events_created;
+    return cudaSuccess;
+}
+inline cudaError_t cudaEventDestroy(cudaEvent_t event) {
+    delete event;
+    return cudaSuccess;
+}
+inline cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t) {
+    if (cuda_status_stub::event_record_status != cudaSuccess) return cuda_status_stub::event_record_status;
+    *event = cuda_status_stub::upload_tail;
+    return cudaSuccess;
+}
+inline cudaError_t cudaEventQuery(cudaEvent_t event) {
+    return *event <= cuda_status_stub::upload_done ? cudaSuccess : cudaErrorNotReady;
+}
+inline cudaError_t cudaEventSynchronize(cudaEvent_t event) {
+    if (*event > cuda_status_stub::upload_done) cuda_status_stub::upload_done = *event;
+    return cudaSuccess;
+}
 inline cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { return cudaSuccess; }
 inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* status) {
     *status = cudaStreamCaptureStatusNone;

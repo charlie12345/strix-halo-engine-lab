@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <new>
 #include <iostream>
 #include <map>
@@ -15,6 +17,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #ifdef _MSC_VER
 #include <crtdbg.h>
 #include <malloc.h>
@@ -541,6 +546,58 @@ static void resident_slice_ranges() {
             loader.stats().upload_bytes == raw.size(), "resident load drains queued copies and preserves padding");
 }
 
+#if defined(__linux__)
+static void positioned_resident_reads() {
+    namespace weight = strix::weight;
+    struct TempFile {
+        std::string path = (std::filesystem::temp_directory_path() / "strix-resident-read-XXXXXX").string();
+        TempFile() {
+            const int fd = ::mkstemp(path.data());
+            if (fd < 0) throw std::runtime_error("could not create resident read fixture");
+            ::close(fd);
+        }
+        ~TempFile() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } file;
+    constexpr std::size_t mib = std::size_t{1} << 20U;
+    const MemorySource expected(7U * mib + 117U, 1U, 17U);
+    {
+        std::ofstream out(file.path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(expected.bytes()), static_cast<std::streamsize>(expected.size()));
+        out.close();
+        require(out.good(), "write resident read fixture");
+    }
+    std::shared_ptr<const weight::Source> source;
+    require(static_cast<bool>(weight::open_source(file.path, source)), "open file-backed resident source");
+    const auto named = weight::namespace_source(source, "resident");
+    const weight::Slice slice{named, {117U, expected.size() - 117U}};
+    for (const bool positioned : {false, true}) {
+        std::vector<std::uint8_t> destination(static_cast<std::size_t>(slice.range.bytes));
+        HostUploader uploader(std::chrono::milliseconds(2));
+        {
+            WeightSliceLoader loader(uploader, {4U, 3U * mib, nullptr, false}, positioned);
+            loader.load(slice, destination);
+            loader.ready();
+            require(loader.stats().tickets > 1U, "file-backed range spans multiple staging tickets");
+        }
+        require(uploader.clean() &&
+                std::memcmp(destination.data(), expected.bytes() + slice.range.offset, destination.size()) == 0,
+                "both resident read arms deliver every byte from the same indexed file");
+    }
+    {
+        std::ofstream append(file.path, std::ios::binary | std::ios::app);
+        append.put('x');
+        append.close();
+        require(append.good(), "mutate the resident read fixture");
+    }
+    std::array<weight::Byte, 1> out{};
+    require(weight::read_for_resident_load(*named, {117U, out.size()}, out).code == weight::Error::stale_source,
+            "positioned staging rejects a changed file before publishing its bytes");
+}
+#endif
+
 int main() {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -563,6 +620,9 @@ int main() {
         small_budget_ranges();
         gguf_tensor_ranges();
         resident_slice_ranges();
+#if defined(__linux__)
+        positioned_resident_reads();
+#endif
     } catch (const std::exception& e) {
         std::cerr << "weight load queue tests: " << e.what() << "\n";
         return 1;

@@ -123,6 +123,7 @@
 #include "strix/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/hip_ds41_dspark.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
@@ -4371,6 +4372,9 @@ struct CohortEngineOps {
         fwd.release(slot);
         hist.at(slot).clear();
     }
+    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
+        overlap.bind_stream(fwd.stream(), forward);
+    }
     std::span<const std::uint32_t> step(std::span<const strix::deepseek41::serve::CohortRow> r) {
         step_rows.clear();
         sample_rows.clear();
@@ -4590,6 +4594,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         hooks.retention.policy.max_bytes = a.prefix_cache_mb << 20U;
     }
     auto scheduling = dsv::ds41_cohort_scheduling(cc);
+    scheduling.trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
     if (scheduling.lane_speculation.enabled) local->bind_lanes(std::make_unique<dsv::Ds41LaneDraft>(pair, scheduling));
     serve::CohortSession cohort(queue, pair, std::move(scheduling), std::move(hooks));
     serve::ApiConfig config;

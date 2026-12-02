@@ -211,8 +211,10 @@ public:
     // certificate declares, on this backend's stream and dense context. `planes_report` observes each dispatch.
     [[nodiscard]] detail::MiniPreparedCudaBackend attention_operand_backend(int* planes_report = nullptr) const {
         const auto route = cuda_dense_rows();
+        const auto split = rows_split_scratch_ && chunk_kind_ != MiniAppendKind::prefill
+            ? cuda_core::Bf16RowsSplit{step_projection_profile(), rows_split_scratch_->span()} : cuda_core::Bf16RowsSplit{};
         return detail::mini_attention_backend(stream_, big_context_.get(), weights_.attention_certificate(),
-                                              planes_report, nullptr, route, cuda_rows_profile(route));
+                                              planes_report, nullptr, route, cuda_rows_profile(route), split);
     }
 #endif
 #if !defined(__HIPCC__)

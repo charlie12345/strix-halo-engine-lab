@@ -1,11 +1,12 @@
 #pragma once
+#include "strix/core/rows.hpp"
 #include "strix/cuda_core/types.hpp"
 #include "strix/head_argmax.hpp"
 
 #include <span>
 #include <string_view>
 
-namespace strix::core::rows { class Plan; struct A8WriteView; }
+namespace strix::core::rows { struct A8WriteView; }
 
 namespace strix::weight { enum class Exactness : std::uint8_t; }
 
@@ -52,10 +53,11 @@ cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, i
 // contiguous, 16-byte-aligned FP32 [rows][in] inputs and empty prologues.
 inline constexpr std::uint16_t kRowsAddResidual = 1;
 inline constexpr std::uint16_t kRowsRoundBf16 = 2;
-// An optional device scratch plane lets one-row BF16 jobs spread their
-// existing K chains across CTAs. A short plane keeps the unsplit launch.
+// An optional device scratch plane lets underfilled small-row BF16 jobs
+// spread their existing K chains across CTAs. A short plane keeps the unsplit launch.
 // The plane is disjoint from all job operands and owned by this stream.
-inline constexpr unsigned kBf16RowsSplitChains = 8U;
+using core::rows::kBf16RowsSplitChains;
+using core::rows::kMaxBf16RowsSplitK;
 std::size_t dense_mma3_rows_split_floats(const core::rows::Plan& plan);
 cudaError_t dense_mma3_rows_grouped(const core::rows::Plan& plan, cudaStream_t stream, bool fill_waves = false,
                                     std::span<float> split_scratch = {});

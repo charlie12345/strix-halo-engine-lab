@@ -175,6 +175,7 @@ class Plan {
 public:
     [[nodiscard]] std::span<const Launch> launches() const { return launches_; }
     [[nodiscard]] std::uint32_t rows() const { return rows_; }
+    [[nodiscard]] std::uint32_t compute_units() const { return compute_units_; }
     [[nodiscard]] ChainId prologue() const { return prologue_; }
     [[nodiscard]] std::uint64_t target_tiles() const { return target_tiles_; }
     // CTA work per row slice across the group's launches. Empty split-grid cells do not
@@ -190,6 +191,7 @@ public:
     [[nodiscard]] Plan select_launch(std::size_t index) const {
         Plan selected;
         selected.rows_ = rows_;
+        selected.compute_units_ = compute_units_;
         selected.prologue_ = prologue_;
         selected.target_tiles_ = target_tiles_;
         selected.launches_.push_back(launches_.at(index));
@@ -203,6 +205,7 @@ private:
     std::vector<Launch> launches_;
     std::uint64_t target_tiles_ = 0;
     std::uint32_t rows_ = 0;
+    std::uint32_t compute_units_ = 0;
     ChainId prologue_ = 0;
 };
 
@@ -219,6 +222,7 @@ private:
 
     Plan result;
     result.rows_ = group.rows;
+    result.compute_units_ = device.units;
     result.prologue_ = group.prologue;
     result.target_tiles_ = verify ? wave_target(device.units) : std::uint64_t{device.units} * kTargetWaves;
     for (const auto& job : group.jobs) {
@@ -258,6 +262,36 @@ private:
         launch.jobs[member] = job;
     }
     return result;
+}
+
+// BF16 MMA3 splits whole incumbent K chains. The number of chains per dot and
+// their fold order are fixed even when scheduling a different number of CTAs.
+inline constexpr unsigned kBf16RowsSplitChains = 8U, kMaxBf16RowsSplitK = 16U;
+
+struct Bf16KChains {
+    unsigned ctas_per_tile = 0;
+    std::size_t scratch_floats = 0;
+};
+
+// For a BF16 MMA3 launch. Keep the singleton schedule and spread K for
+// several rows only if even independent row stripes fall short of one wave.
+[[nodiscard]] inline Bf16KChains bf16_k_chains(const Plan& plan, const Launch& launch, bool fill_waves) {
+    const auto live = plan.rows();
+    if (!fill_waves || live == 0U || live > kMaxBf16RowsSplitK) return {};
+    const auto target = plan.target_tiles();
+    const auto tiles = launch.tiles.total();
+    const auto tile_cells = live * kTileOut;
+    const auto chain_cells = std::size_t{kBf16RowsSplitChains} * tile_cells;
+    if (tiles > std::numeric_limits<unsigned>::max() / tile_cells ||
+        tiles > std::numeric_limits<std::size_t>::max() / sizeof(float) / chain_cells) return {};
+    const auto grid = row_grid(live, tiles, 8U, kMaxBf16RowsSplitK, target);
+    if (live > 1U && grid.blocks >= plan.compute_units()) return {};
+    const auto splits = occupancy_splits(tiles, kBf16RowsSplitChains, target);
+    if (splits <= 1U) return {};
+    constexpr unsigned min_k = kBf16RowsSplitChains * 4U * kBlockIn;
+    for (const auto& job : std::span(launch.jobs).first(launch.tiles.count))
+        if (job.in < min_k) return {};
+    return {splits, tiles * chain_cells};
 }
 
 }  // namespace strix::core::rows

@@ -26,6 +26,33 @@ void expect_invalid(const rows::Group& group, const strix::device::Profile& devi
     }
 }
 
+void fixed_k_chains() {
+    float w{}, x{}, y{};
+    strix::device::Profile device{};
+    device.units = 64U;
+    const auto schedule = [&](unsigned m, unsigned n, unsigned k, rows::RowDomain domain, bool fill = true) {
+        const rows::Job job{{&w, weight::kBf16WeightStorage}, n, k, {&x}, {&y}, 0, {}};
+        const auto plan = rows::plan({std::span(&job, 1), m, 0, rows::Packing::fewest_launches, domain}, device);
+        const auto selected = plan.select_launch(0);
+        return rows::bf16_k_chains(selected, selected.launches()[0], fill);
+    };
+    using enum rows::RowDomain;
+    for (const unsigned m : {1U, 2U, 5U, 8U, 9U, 13U, 16U}) {
+        const auto narrow = schedule(m, 16U * 8U, 1024U, verify);
+        check(narrow.ctas_per_tile == 8U && narrow.scratch_floats == std::size_t{m} * 128U * 8U,
+              "narrow BF16 preserves eight partials per live row and output");
+    }
+    // Two row stripes already fill the 64-unit device when N has 32 tiles.
+    check(schedule(9U, 16U * 32U, 1024U, verify).scratch_floats == 0U, "row stripes take priority over split K");
+    const auto single_group = schedule(8U, 16U * 32U, 1024U, incumbent);
+    check(single_group.ctas_per_tile == 4U, "one-wave threshold follows device units in either domain");
+    check(schedule(1U, 16U * 64U, 1024U, verify).ctas_per_tile == 4U, "singleton keeps incumbent split policy");
+    check(schedule(2U, 16U * 64U, 1024U, verify).scratch_floats == 0U, "one wave of output tiles is enough");
+    check(schedule(16U, 128U, 992U, verify).scratch_floats == 0U, "short K keeps the unsplit launch");
+    check(schedule(17U, 128U, 1024U, verify).scratch_floats == 0U, "M above 16 keeps the unsplit launch");
+    check(schedule(16U, 128U, 1024U, verify, false).scratch_floats == 0U, "fill-waves off keeps the unsplit launch");
+}
+
 void split_formats() {
     std::array<float, 7> weights{}, inputs{}, outputs{}, scales{};
     std::array<rows::Job, 7> jobs{};
@@ -96,6 +123,7 @@ void split_formats() {
 }  // namespace
 
 int main() {
+    fixed_k_chains();
     split_formats();
     std::array<rows::Job, 10> jobs{};
     std::array<float, jobs.size()> weights{}, inputs{}, outputs{}, residuals{}, extra{};

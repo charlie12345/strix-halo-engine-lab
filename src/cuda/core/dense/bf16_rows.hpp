@@ -81,10 +81,13 @@ inline std::optional<cudaError_t> try_fused_bf16_rows(const Bf16DenseRowGroup& g
 // One short MMA3 dispatch across independent groups, with at most eight
 // projections in total. Outputs must be disjoint from all other operands.
 // Keep each original group's unsupported shapes on its incumbent FP32 route.
+// With split_admitted, a successful decline leaves it false and queues no work.
 inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGroup> groups, unsigned rows,
                                                  const device::Profile& profile, cudaStream_t stream,
-                                                 bool verify_rows = false, std::span<float> split_scratch = {}) {
+                                                 bool verify_rows = false, std::span<float> split_scratch = {},
+                                                 bool* split_admitted = nullptr) {
     namespace plan_rows = core::rows;
+    if (split_admitted) *split_admitted = false;
     if (rows == 0 || rows > (verify_rows ? kMaxWideBf16Rows : kMaxShortRows) || groups.empty() || groups.size() > plan_rows::kMaxJobs || profile.units == 0)
         return cudaErrorInvalidValue;
 
@@ -110,11 +113,16 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
         return cudaSuccess;
     };
 
-    if (job_count == 0) return enqueue_fp32();
+    if (job_count == 0) return split_admitted ? cudaSuccess : enqueue_fp32();
     try {
         const auto domain = verify_rows ? plan_rows::RowDomain::verify : plan_rows::RowDomain::incumbent;
         const auto plan = plan_rows::plan({std::span(jobs).first(job_count), rows, 0, plan_rows::Packing::fewest_launches,
                                           domain}, profile);
+        if (split_admitted) {
+            const auto need = dense_mma3_rows_split_floats(plan);
+            if (!verify_rows || need == 0U || need > split_scratch.size()) return cudaSuccess;
+            *split_admitted = true;
+        }
         if (const auto status = enqueue_fp32(); status != cudaSuccess) return status;
         return dense_mma3_rows_grouped(plan, stream, verify_rows, split_scratch);
     } catch (const std::invalid_argument&) {
@@ -123,6 +131,13 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
         return cudaErrorMemoryAllocation;
     }
 }
+
+// Optional fixed-address device workspace for the small-row split-K arm.
+// The profile belongs to the stream's device and the scratch to this stream.
+struct Bf16RowsSplit {
+    const device::Profile* profile = nullptr;
+    std::span<float> scratch{};
+};
 
 // Tall MMA projections share a split activation with the arithmetic's term
 // count (mma3 3, mma2 2, mma1 1), one plane when the caller declares the input
@@ -140,16 +155,26 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
                                            const device::Profile* profile = nullptr,
                                            core::Bf16Operand operand = core::Bf16Operand::fp32,
                                            int* planes_report = nullptr,
-                                           serve::ResidentDenseRows route = serve::ResidentDenseRows::automatic) {
+                                           serve::ResidentDenseRows route = serve::ResidentDenseRows::automatic,
+                                           Bf16RowsSplit split = {}) {
     if (planes_report) *planes_report = 0;
     const Bf16DenseRowGroup group{input, input_width, projections};
-    if (route == serve::ResidentDenseRows::packed_window) {
-        const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16U == 0U; };
-        if (profile && rows > 1U && rows <= kMaxShortRows && arithmetic == DenseArith::mma3 &&
+    const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16U == 0U; };
+    const auto short_mma3_group = [&] {
+        return arithmetic == DenseArith::mma3 &&
             detail::valid_bf16_dense_row_group(group, rows, true) && aligned(input) &&
             std::ranges::all_of(projections, [&](const auto& p) {
                 return aligned(p.weights) && detail::bf16_mma3_tile(input_width, p.outputs);
-            }) && core::image_routes_order_free(input, input_width, rows, projections, true)) {
+            }) && core::image_routes_order_free(input, input_width, rows, projections, true);
+    };
+    if (split.profile && !split.scratch.empty() && rows > 1U && rows <= kMaxBf16RowsSplitK && short_mma3_group()) {
+        bool admitted = false;
+        const auto status = enqueue_bf16_dense_row_groups(std::span(&group, 1), rows, *split.profile, stream,
+                                                          true, split.scratch, &admitted);
+        if (status != cudaSuccess || admitted) return status;
+    }
+    if (route == serve::ResidentDenseRows::packed_window) {
+        if (profile && rows > 1U && rows <= kMaxShortRows && short_mma3_group()) {
             // Both launches use the same per-row MMA3 chains and epilogue.
             return enqueue_bf16_dense_row_groups(std::span(&group, 1), rows, *profile, stream, true);
         }
@@ -209,7 +234,6 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
     // One row of one rounded narrow projection: the output split of the incumbent rounded MMA3 rows kernel (bitwise
     // against it: tests/cuda_core/mixlat_cuda_fixture.cu). Its 16-byte weight and input loads keep the incumbent on
     // any other alignment. The operand class does not reach this path: the rows kernel always splits three terms.
-    const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16U == 0U; };
     if (short_count != 0 && bf16_narrow_selected(rows, short_count, round_bf16, input_width, short_weights[0].out) &&
         aligned(short_weights[0].data) && aligned(input)) {
         status = dense_bf16_mma3_r1_output_split(short_weights[0], short_outputs[0], input, stream);

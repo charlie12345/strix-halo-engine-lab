@@ -1,4 +1,5 @@
 // Run on a CUDA device with BF16 MMA and programmatic dependent launch support.
+#include "cuda/core/dense/bf16_rows.hpp"
 #include "cuda/core/dense/dense_mma.hpp"
 #include "cuda/core/dense/q8_a8_packed.cuh"
 #include "strix/core/rows_plan.hpp"
@@ -73,7 +74,7 @@ std::vector<float> activations(std::size_t count, std::mt19937& rng) {
 }
 
 void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::Profile& device,
-         cudaStream_t stream, bool verify = false) {
+         cudaStream_t stream, bool verify = false, std::string_view order = {}) {
     const bool bf16 = format == cc::WeightFormat::bf16;
     const auto storage = bf16 ? weight::kBf16WeightStorage : weight::kQ8WeightStorage;
     constexpr std::array<std::uint32_t, rows::kMaxJobs> inputs{32, 256, 288, 512, 1056, 2304, 4096, 4352};
@@ -82,7 +83,7 @@ void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::
     std::mt19937 rng(0xd35e1234U);
     for (unsigned j = 0; j < rows::kMaxJobs; ++j) {
         auto& buf = buffers[j];
-        const auto in = verify && row_count == 1U ? std::max(inputs[j], 1024U) : inputs[j];
+        const auto in = verify && row_count <= cc::kMaxBf16RowsSplitK ? std::max(inputs[j], 1024U) : inputs[j];
         const auto out = (j % 4 + 1) * 16;
         const auto count = static_cast<std::size_t>(row_count) * out;
         buf.w = upload(weights(format, out, in, rng));
@@ -135,10 +136,27 @@ void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::
     if (plan.launches().size() != 1 || plan.launches()[0].tiles.count != rows::kMaxJobs)
         throw std::runtime_error("fixture requires one eight-job launch");
     const auto scratch_size = verify ? cc::dense_mma3_rows_split_floats(plan) : 0U;
+    if (order.empty() && verify && bf16 && row_count <= cc::kMaxBf16RowsSplitK &&
+        scratch_size != std::size_t{row_count} * cc::kBf16RowsSplitChains * 320U)
+        throw std::runtime_error("underfilled BF16 fixture did not plan fixed K chains");
     DeviceBuffer<float> scratch;
-    if (scratch_size != 0U) check_cuda(cudaMalloc(scratch.put(), scratch_size * sizeof(float)));
-    check_cuda(cc::dense_mma3_rows_grouped(plan, stream, verify, {scratch.get(), scratch_size}));
+    std::span<float> work;
+    constexpr float canary = 0x1p20f;
+    if (scratch_size != 0U) {
+        scratch = upload(std::vector<float>(scratch_size + 2U, canary));
+        work = {scratch.get() + 1U, scratch_size};
+    }
+    check_cuda(cc::dense_mma3_rows_grouped(plan, stream, verify, work));
     check_cuda(cudaStreamSynchronize(stream));
+    if (!work.empty()) {
+        std::vector<float> values(scratch_size + 2U);
+        check_cuda(cudaMemcpy(values.data(), scratch.get(), values.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (values.front() != canary || values.back() != canary ||
+            std::ranges::any_of(std::span(values).subspan(1U, scratch_size), [](float value) {
+                return value == canary || !std::isfinite(value);
+            }))
+            throw std::runtime_error("fixed K chain scratch was not written exactly within its extent");
+    }
 
     for (unsigned j = 0; j < rows::kMaxJobs; ++j) {
         const auto count = static_cast<std::size_t>(row_count) * jobs[j].out;
@@ -157,6 +175,30 @@ void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::
     }
     std::printf("PASS %s rows=%u jobs=%u grouped == separate (bitwise)\n",
                 bf16 ? "BF16" : "Q8_0", row_count, rows::kMaxJobs);
+    if (!order.empty()) {
+        if (work.empty()) {
+            std::printf("BF16_SPLIT order=%.*s rows=%u declined\n", static_cast<int>(order.size()), order.data(), row_count);
+            return;
+        }
+        cc::UniqueHandle<cudaEvent_t, cudaEventDestroy> start, stop;
+        check_cuda(cudaEventCreate(start.put()));
+        check_cuda(cudaEventCreate(stop.put()));
+        for (const bool split : {order == "ba", order == "ab"}) {
+            const auto enqueue = [&] {
+                check_cuda(cc::dense_mma3_rows_grouped(plan, stream, true, split ? work : std::span<float>{}));
+            };
+            constexpr unsigned iterations = 32U;
+            enqueue();
+            check_cuda(cudaEventRecord(start.get(), stream));
+            for (unsigned sample = 0; sample < iterations; ++sample) enqueue();
+            check_cuda(cudaEventRecord(stop.get(), stream));
+            check_cuda(cudaEventSynchronize(stop.get()));
+            float ms = 0.0F;
+            check_cuda(cudaEventElapsedTime(&ms, start.get(), stop.get()));
+            std::printf("BF16_SPLIT order=%.*s rows=%u arm=%s us=%.2f\n", static_cast<int>(order.size()), order.data(),
+                        row_count, split ? "on" : "off", 1000.0 * ms / iterations);
+        }
+    }
 }
 
 template <class T>
@@ -166,7 +208,48 @@ void compare_device(const T* a, const T* b, std::size_t elements) {
     check_cuda(cudaMemcpy(actual.data(), a, bytes, cudaMemcpyDeviceToHost));
     check_cuda(cudaMemcpy(expected.data(), b, bytes, cudaMemcpyDeviceToHost));
     if (std::memcmp(actual.data(), expected.data(), bytes) != 0)
-        throw std::runtime_error("fused A8 producer or decode differs from separate launches");
+        throw std::runtime_error("device outputs differ bitwise");
+}
+
+void verify_split_dispatch(const strix::device::Profile& device, cudaStream_t stream) {
+    constexpr unsigned live = 13U, in = 2304U, out = 384U;
+    constexpr std::size_t cells = live * out, needed = cells * cc::kBf16RowsSplitChains;
+    std::mt19937 rng(0xbf160013U);
+    const auto x = upload(activations(live * in, rng));
+    const auto w = upload(weights(cc::WeightFormat::bf16, out, in, rng));
+    const auto y = upload(std::vector<float>(cells + out, -11.0F));
+    const auto ref = upload(std::vector<float>(cells + out, -11.0F));
+    const auto scratch = upload(std::vector<float>(needed, -11.0F));
+    const auto untouched = upload(std::vector<float>(needed, -11.0F));
+    const auto* weight = reinterpret_cast<const std::uint16_t*>(w.get());
+    const strix::core::Bf16RowProjection candidate{weight, out, y.get(), true};
+    const strix::core::Bf16RowProjection reference{weight, out, ref.get(), true};
+    const auto enqueue = [&](const auto& projection, cc::Bf16RowsSplit split) {
+        check_cuda(cc::enqueue_bf16_dense_rows(x.get(), in, live, {&projection, 1U}, stream, cc::DenseArith::mma3,
+            nullptr, nullptr, strix::core::Bf16Operand::fp32, nullptr, strix::serve::ResidentDenseRows::automatic, split));
+    };
+    enqueue(reference, {});
+    enqueue(candidate, {&device, {scratch.get(), needed - 1U}});
+    check_cuda(cudaStreamSynchronize(stream));
+    compare_device(y.get(), ref.get(), cells + out);
+    compare_device(scratch.get(), untouched.get(), needed);
+    for (bool pdl : {false, true}) {
+        cc::set_programmatic_launch(pdl);
+        cc::UniqueHandle<cudaGraph_t, cudaGraphDestroy> graph;
+        cc::UniqueHandle<cudaGraphExec_t, cudaGraphExecDestroy> exec;
+        check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        enqueue(candidate, {&device, {scratch.get(), needed}});
+        check_cuda(cudaStreamEndCapture(stream, graph.put()));
+        std::size_t nodes = 0;
+        check_cuda(cudaGraphGetNodes(graph.get(), nullptr, &nodes));
+        if (nodes != 2U) throw std::runtime_error("expected one producer and one fold in the split-K graph");
+        check_cuda(cudaGraphInstantiate(exec.put(), graph.get(), 0U));
+        check_cuda(cudaMemsetAsync(y.get(), 0, cells * sizeof(float), stream));
+        check_cuda(cudaGraphLaunch(exec.get(), stream));
+        check_cuda(cudaStreamSynchronize(stream));
+        compare_device(y.get(), ref.get(), cells + out);
+        std::printf("PASS CUDA split-K scratch fallback and capture pdl=%s (bitwise)\n", pdl ? "on" : "off");
+    }
 }
 
 void verify_a8(cudaStream_t stream, unsigned live = 17U, std::string_view order = {}) {
@@ -263,11 +346,14 @@ int main(int argc, char** argv) {
         }
         for (auto format : {cc::WeightFormat::bf16, cc::WeightFormat::q8_0})
             for (auto row_count : {1U, 2U, 4U, 8U, 16U, 24U, 32U}) run(format, row_count, device, stream.get());
-        run(cc::WeightFormat::bf16, 1U, device, stream.get(), true);
+        auto narrow_fixture = device;
+        narrow_fixture.units = std::max(narrow_fixture.units, 64U);
+        for (auto row_count : {1U, 2U, 4U, 5U, 8U, 9U, 13U, 16U, 17U, 32U, 64U})
+            run(cc::WeightFormat::bf16, row_count, narrow_fixture, stream.get(), true);
+        verify_split_dispatch(narrow_fixture, stream.get());
         std::puts("PASS CUDA fixed K chains == single CTA (bitwise)");
-        for (auto row_count : {2U, 4U, 8U, 16U, 17U, 32U, 64U})
-            run(cc::WeightFormat::bf16, row_count, device, stream.get(), true);
-        std::puts("PASS CUDA verify lane bits widths=2,4,8,16,17,32,64");
+        for (auto order : {"ab", "ba"})
+            for (unsigned rows : {2U, 8U, 16U}) run(cc::WeightFormat::bf16, rows, device, stream.get(), true, order);
         verify_a8(stream.get());
         std::puts("PASS CUDA grouped MMA3 rows");
         return 0;

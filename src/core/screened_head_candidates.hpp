@@ -13,6 +13,7 @@ struct View {
     const std::uint8_t* data{};
     const float* scales{};
     Format format{};
+    bool tiled{};
 };
 
 constexpr std::size_t row_bytes(Format format, unsigned width) noexcept {
@@ -26,7 +27,7 @@ constexpr std::size_t row_bytes(Format format, unsigned width) noexcept {
 
 inline bool valid(View view, unsigned width) noexcept {
     if (!view.data || width == 0U || width % 32U != 0U) return false;
-    return view.format == Format::int8_row ? view.scales != nullptr &&
+    return view.format == Format::int8_row ? !view.tiled && view.scales != nullptr &&
         reinterpret_cast<std::uintptr_t>(view.scales) % alignof(float) == 0U :
         view.format == Format::q6p32 && view.scales == nullptr;
 }
@@ -46,7 +47,7 @@ STRIX_HEAD_CANDIDATE_HD int int8_code(std::uint8_t bits) noexcept {
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // Four waves per block, one candidate per wave. Overflow replays the
 // complete packed image through the same arithmetic and the usual pick.
-template <Format Kind, class Sum, class Transform>
+template <Format Kind, bool Tiled = false, class Sum, class Transform>
 __device__ __forceinline__ void rescore(View view, unsigned width, unsigned rows, unsigned capacity,
     const float* input, float* output, const std::uint32_t* ids, unsigned count, Sum sum, Transform transform) {
     const bool all = count > capacity;
@@ -63,7 +64,8 @@ __device__ __forceinline__ void rescore(View view, unsigned width, unsigned rows
         } else {
             const auto* codes = view.data + std::size_t{row} * (width / 32U) * 26U;
             for (unsigned k = lane; k < width; k += 32U) {
-                const auto w = lowprec::w6::scalar_value(codes, width, k);
+                const auto w = Tiled ? lowprec::w6::tiled_scalar_value(view.data, width, row, k)
+                                     : lowprec::w6::scalar_value(codes, width, k);
                 dot = __fmaf_rn(w, weight::scalar_float::bf16_round(input[k]), dot);
             }
             dot = sum(dot);

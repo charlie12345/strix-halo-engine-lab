@@ -85,7 +85,13 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         throw std::runtime_error("tensor projection fixture did not bind split-K");
     }
     rp::WorkspaceShape shape;
-    image->include_workspace(shape, candidate ? std::min(m, lp::kTensorProjectionMaxRows) : m);
+    const unsigned max_projection_rows = candidate ? std::min(m, lp::kTensorProjectionMaxRows) : m;
+    image->include_workspace(shape, max_projection_rows);
+#if defined(__HIPCC__)
+    const bool tiled = image->matrix().storage == lp::w6::kTiledStorage;
+    const std::array<const rp::Image*, 2U> images{image.get(), image.get()};
+    rp::Image::include_group_workspace(shape, max_projection_rows, images);
+#endif
     rp::Workspace work(shape);
     std::vector<float> input(std::size_t{m} * k), output(std::size_t{m} * pitch);
     std::vector<float> raw_output(output.size());
@@ -176,7 +182,12 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     }
 
     constexpr unsigned batch_rows = 8U;
-    const gpu::Buffer<float> other(std::size_t{batch_rows} * n);
+#if defined(__HIPCC__)
+    const unsigned group_rows = tiled ? lp::kTensorProjectionMaxRows : batch_rows;
+#else
+    constexpr unsigned group_rows = batch_rows;
+#endif
+    const gpu::Buffer<float> other(std::size_t{group_rows} * n);
     const auto matrix = image->matrix();
     const std::array<core::ResidentRowProjection, 2U> projections{{{matrix, n, y.data()}, {matrix, n, other.data()}}};
     const auto forward = [&] {
@@ -202,6 +213,22 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         if (!std::equal(reference, reference + n, output.begin() + static_cast<std::ptrdiff_t>(row) * n, same_bits))
             throw std::runtime_error("grouped attention projection changed bits from independent replay");
     }
+#if defined(__HIPCC__)
+    if (tiled) {
+        const auto status = rp::Image::project_group(x.data(), 0U, group_rows, images, projections,
+            lp::TensorEpilogue::raw, work, stream);
+        if (!status) throw std::runtime_error("tiled W6 wide group declined");
+        gpu::check(*status, "run tiled W6 wide group");
+        std::vector<float> wide_other(std::size_t{group_rows} * n);
+        const auto bytes = wide_other.size() * sizeof(float);
+        gpu::copy(wide_other.data(), other.data(), bytes, gpu::device_to_host, stream);
+        gpu::copy(output.data(), y.data(), bytes, gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        if (!std::equal(wide_other.begin(), wide_other.end(), output.begin(), same_bits) ||
+            !std::equal(single.begin(), single.end(), output.begin(), same_bits))
+            throw std::runtime_error("tiled W6 wide group changed projection bits");
+    }
+#endif
 }
 
 inline void projection_bench(std::string_view order, device::native::Stream stream) {

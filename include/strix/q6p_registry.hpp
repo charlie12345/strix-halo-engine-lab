@@ -32,10 +32,10 @@
 
 namespace strix::q6p {
 
-enum class Kind : std::uint8_t { q6p32, bf16 };
+enum class Kind : std::uint8_t { q6p32, bf16, q6p32_tiled };
 
 struct Tensor {
-    const unsigned char* base = nullptr;  // device address of the Q6P32 rows (or the BF16 values)
+    const unsigned char* base = nullptr;  // device address of the image named by kind
     std::uint32_t rows = 0, cols = 0;
     Kind kind = Kind::q6p32;
     // Load-time requantised copy (FAST decode, core/q6p_onfly.hpp) whose values differ from the Q8_0 original: hidden

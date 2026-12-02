@@ -114,6 +114,7 @@ struct TileSchedule {
     static constexpr unsigned kRowTiles = RowTiles, kWavesM = WavesM, kStageK = StageK;
     static_assert(Columns == kBN || Columns == 64U);
     static constexpr unsigned kColumns = Columns;
+    static constexpr unsigned kWaveColumns = 64U;
     static constexpr unsigned kRows = 16U * RowTiles * WavesM, kThreads = (Columns / 2U) * WavesM, kUnits = StageK / 16U;
     static constexpr unsigned kPitch = StageK / 2U + 4U;  // dwords per LDS row: data + 4 pad
     static constexpr unsigned kAChunks = kRows * kUnits / kThreads, kWChunks = Columns * kUnits / kThreads;  // per thread
@@ -131,6 +132,14 @@ struct TileSchedule {
     // The paired epilogue exchanges 2 x 8 rows x 64 columns FP32 per wave through the stage memory.
     static_assert(sizeof(Storage) >= 2U * WavesM * 8U * 64U * sizeof(float) && sizeof(Storage) <= 65536U);
 };
+// Four independent N16 waves share the A tile. Each thread stages a
+// single K16 weight fragment, and each wave holds just one column tile.
+template <unsigned RowTiles>
+struct ColumnWaveSchedule : TileSchedule<RowTiles, 1U, 32U, 64U> {
+    static constexpr unsigned kWaveColumns = 16U;
+    static constexpr unsigned kThreads = 128U, kAChunks = 1U, kWChunks = 1U;
+};
+
 using IncumbentSchedule = TileSchedule<>;
 using Storage = IncumbentSchedule::Storage;
 static_assert(sizeof(Storage) == 20480 && IncumbentSchedule::kPitch == kPitch && IncumbentSchedule::kRows == kBM);

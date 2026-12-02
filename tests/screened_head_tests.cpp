@@ -596,6 +596,19 @@ void test_packed_candidates() {
            "W6 screening includes a positive high-code coefficient");
     expect(!plan::plan_packed_resident({w6.data(), scales.data(), packed::Format::q6p32}, rows, width).usable,
            "packed W6 shape forbids an INT8 scale plane");
+    namespace layout = strix::lowprec::w6;
+    std::vector<std::uint8_t> tiled(layout::storage_bytes(layout::tiled_outputs(rows), width));
+    expect(layout::tile_rows(w6, tiled, rows, width), "pack a partial W6 screen panel");
+    const auto tiled_screen = plan::read_packed_resident({tiled.data(), nullptr, packed::Format::q6p32, true},
+        rows, width, [&](void* dest, const void* src, std::size_t bytes) {
+            expect(src == tiled.data() && bytes == tiled.size(), "screen reads the padded W6 panel");
+            std::memcpy(dest, src, bytes);
+        });
+    expect(tiled_screen.usable && tiled_screen.plane.data == narrow.plane.data &&
+           tiled_screen.plane.residual == narrow.plane.residual &&
+           tiled_screen.plane.amplitude == narrow.plane.amplitude &&
+           tiled_screen.plane.max_amplitude == narrow.plane.max_amplitude,
+           "reordering W6 preserves the screening plane and its bounds");
     expect(plan::outcome({0.0F, 1U, plan::kAllRows, 0U}, rows, 2U).fallback &&
            plan::outcome({0.0F, 0U, 3U, 0U}, rows, 2U).candidates == rows,
            "both screen fallbacks rescore the whole packed image");

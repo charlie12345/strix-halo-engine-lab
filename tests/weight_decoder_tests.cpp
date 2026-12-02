@@ -714,6 +714,25 @@ void q6_bf16_projection_weights() {
         }
     }
     check(error > 0.0 && error < 0.002 * energy, "W6 BF16 operand reconstruction error");
+    // Load in two chunks, ending the second chunk inside both an N16 panel
+    // and a short canonical K chunk. The live prefix must keep its bits.
+    constexpr unsigned first_rows = 128U;
+    constexpr auto tiled_size = w6::storage_bytes(w6::tiled_outputs(outputs), inputs);
+    std::vector<std::uint8_t> tiled_buffer(tiled_size + 2U, 0xab);
+    const auto tiled = std::span(tiled_buffer).subspan(1U, tiled_size);
+    check(w6::tile_rows(data.first(first_rows * pitch), tiled.first(first_rows * pitch), first_rows, inputs) &&
+          w6::tile_rows(data.subspan(first_rows * pitch), tiled.subspan(first_rows * pitch), outputs - first_rows, inputs),
+          "reorder W6 panels in separate staging chunks");
+    check(!w6::tile_rows(data, tiled.first(tiled.size() - 1U), outputs, inputs), "W6 tiled size check");
+    check(tiled_buffer.front() == 0xab && tiled_buffer.back() == 0xab, "W6 tiled canaries");
+    for (unsigned row = 0U; row < outputs; ++row)
+        for (unsigned col = 0U; col < inputs; ++col)
+            check(std::bit_cast<std::uint32_t>(w6::scalar_value(data.data() + row * pitch, inputs, col)) ==
+                  std::bit_cast<std::uint32_t>(w6::tiled_scalar_value(tiled.data(), inputs, row, col)),
+                  "tiled W6 scalar operand matches the pack");
+    const q6p::Tensor tiled_head{tiled.data(), outputs, inputs, q6p::Kind::q6p32_tiled};
+    check(w6::output_prefix(tiled_head, outputs - 1U, inputs).base == tiled_head.base,
+          "tiled W6 selector can trim inside the last panel");
     const q6p::Tensor target_head{data.data(), outputs, inputs};
     const auto selector = w6::output_prefix(target_head, outputs - 1U, inputs);
     check(selector.base == target_head.base && w6::matches(selector, outputs - 1U, inputs) &&

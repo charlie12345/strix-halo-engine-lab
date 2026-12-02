@@ -5022,7 +5022,7 @@ static int run_decode_entry(
             parents->serve_batch = options.http_serve
                 ? strix::decode_cli::make_http_batch_serve(options, "native MTP batched decode (" + std::to_string(batch_slots) +
                     " slots), profile " + std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
-                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(), scoped)
+                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(), scoped, parents->tiled.rtx_import)
                 : strix::decode_cli::make_cohort_tiled_run(options, model, std::cout);
         }
         if(strix::decode_cli::mtp_prompt_phase_separation(options)) {

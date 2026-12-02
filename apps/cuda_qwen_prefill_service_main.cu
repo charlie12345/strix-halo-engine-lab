@@ -116,9 +116,9 @@ struct Job : qreq::PrefillRequest {
 class Service {
 public:
     Service(qp::Prefill& p, const qp::Config& config, std::string handoff_key, qh::Options handoff,
-            std::optional<strix::handoff::SplitModel> coop = std::nullopt)
+            std::optional<strix::handoff::SplitModel> coop, strix::handoff::PromptOffloadPolicy placement)
         : p_(p), config_(config), max_positions_(config.max_positions), handoff_key_(std::move(handoff_key)), handoff_(std::move(handoff)),
-          coop_(std::move(coop)) {
+          coop_(std::move(coop)), placement_(placement) {
         worker_ = std::thread([this] { loop(); });
     }
     ~Service() {
@@ -135,6 +135,8 @@ public:
         j.set("model", Json("qwen3.8-flash-next"));
         j.set("max_positions", Json(static_cast<std::uint64_t>(max_positions_)));
         j.set("served", Json(served_));
+        if (placement_.min_prompt_tokens)
+            j.set("handoff_min_prompt_tokens", Json(placement_.min_prompt_tokens));
         j.set("arithmetic_contract", Json(qo::config_arithmetic_contract(config_)));
         j.set("expert_dispatch", qo::expert_dispatch_json(config_, p_.weight_pack_id(), p_.native_experts(), p_.moe_rows()));
         j.set("block_schedule", Json(config_.tail_large ? "tail-large" : "default"));
@@ -145,6 +147,15 @@ public:
     }
     std::future<std::pair<int, std::string>> submit(std::unique_ptr<Job> job) {
         auto f = job->reply.get_future();
+        if (!placement_.offload(job->tokens.size())) {
+            Json reply = Json::object();
+            reply.set("route", Json("local"));
+            reply.set("reason", Json("below-handoff-min-prompt-tokens"));
+            reply.set("tokens", Json(static_cast<std::uint64_t>(job->tokens.size())));
+            reply.set("min_prompt_tokens", Json(placement_.min_prompt_tokens));
+            job->reply.set_value({200, reply.dump()});
+            return f;
+        }
         std::lock_guard<std::mutex> l(m_);
         if (failed_) { job->reply.set_value({503, R"({"error":"service failed"})"}); return f; }
         if (q_.size() >= 16) { job->reply.set_value({503, R"({"error":"queue full"})"}); return f; }
@@ -315,6 +326,7 @@ private:
     std::string handoff_key_;
     qh::Options handoff_;
     std::optional<strix::handoff::SplitModel> coop_;  // set by --coop-local-rate; enables "local_rows":"auto"
+    strix::handoff::PromptOffloadPolicy placement_;
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::unique_ptr<Job>> q_;
@@ -375,6 +387,7 @@ int main(int argc, char** argv) {
             std::printf("usage: strix-cuda-qwen-prefill-service --model FILE.gguf --tables DIR --rope-table FILE\n"
                         "         [--mtp-sidecar FILE] [--max-positions N] [--bind ADDR] [--port N]\n"
                         "         [--devices FILE | --device-id ID]\n"
+                        "         [--handoff-min-prompt-tokens N] reply route=local below N (0 disables)\n"
                         "Exact CUDA Qwen prefill for a node (state hand-off). Protocol and options:\n"
                         "docs/engine/serving/qwen-cuda-prefill.md\n");
             return 0;
@@ -394,6 +407,7 @@ int main(int argc, char** argv) {
     // family defaults; --handoff-link CLASS|MB/s declares the link so `auto` can choose codec and encode threads.
     const strix::handoff::Choice handoff_family{strix::handoff::Codec::bp_v1, 2, 4, 1};
     strix::handoff::Request handoff_req;
+    strix::handoff::PromptOffloadPolicy placement;
     std::vector<strix::handoff::RatePoint> coop_local;
     std::uint64_t coop_unit = 4096;
     double coop_remote_rate = 0.0, coop_remote_fixed_s = 0.0;
@@ -413,6 +427,10 @@ int main(int argc, char** argv) {
         else if (a == "--handoff-encode-threads") handoff_req.encode_threads = next();
         else if (a == "--handoff-connections") handoff_req.streams = next();
         else if (a == "--handoff-link") handoff_req.link = next();
+        else if (a == "--handoff-min-prompt-tokens") {
+            try { placement = strix::handoff::PromptOffloadPolicy::parse(next()); }
+            catch (const std::invalid_argument& e) { std::fprintf(stderr, "%s: %s\n", a.c_str(), e.what()); return 1; }
+        }
         else if (a == "--handoff-chunk-mib") handoff.chunk_bytes = static_cast<std::uint64_t>(std::max(1, std::atoi(next().c_str()))) << 20;
         // Cooperative cut ("local_rows":"auto", strix/handoff_split.hpp): the node's measured one-node prefill curve,
         // its checkpoint interval (--prefix-cache-every, node default 4096), optional producer rate / fixed seconds.
@@ -497,7 +515,7 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { std::fprintf(stderr, "invalid configuration: %s\n", e.what()); return 1; }
     qp::Prefill& p = *loaded;
     std::printf("{\"event\":\"loaded\",\"describe\":%s}\n", p.describe().c_str());
-    Service svc(p, c, handoff_key, handoff, coop);
+    Service svc(p, c, handoff_key, handoff, coop, placement);
     std::printf("{\"event\":\"READY\",\"bind\":\"%s\",\"port\":%s}\n", bind.c_str(), port.c_str());
     std::fflush(stdout);
     // At most kMaxLiveConnections handlers run at once (a handler closes its own socket); a refused connection, or

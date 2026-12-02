@@ -445,7 +445,7 @@ public:
             request_root_capture();
         }
         pos_=restored_;
-        if(restored_ && !session_resume && !tiled_.rtx_import && !legacy_cache()) {
+        if(restored_ && !session_resume && !tiled_.cache->request().rtx_import && !legacy_cache()) {
             const auto& cursor=tiled_.cache->continuation();
             if(!cursor) throw std::logic_error("prefix restore lacks a preflighted cold continuation");
             phase_=cursor->phase; tail_=cursor->tail; balanced_=cursor->balanced;
@@ -2632,7 +2632,11 @@ private:
         if(state_digest && s.parents->tiled.cache)
             s.result.prompt_state_digest=model_content_identity_hex(s.parents->tiled.cache->state_digest(s.session->next_position));
         s.result.restored_tokens = s.prefill->restored();
-        if(s.parents->tiled.cache) s.result.cache_refusal=s.parents->tiled.cache->request().refusal;
+        if (s.parents->tiled.cache) {
+            const auto& cache = s.parents->tiled.cache->request();
+            s.result.cache_refusal = cache.refusal;
+            if (cache.rtx_import) s.result.rtx_import_json = rtx_import_receipt(cache);
+        }
         s.prefill.reset();
         s.prefilling = false;
         end_prefix_entries(s);
@@ -3250,26 +3254,37 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     }
                 }
             };
-            const auto bind_cache=[&] {
-            if(parents->tiled.cache) {
-                extend_cache(*parents->tiled.cache,*native,tiled_held,
-                    [&](std::uint64_t position){runtime->restore_cache_frontier(qualified,activated,position-1U);});
-                // --rtx-state-import / STRIX_RTX_EXPORT_STATE: what a state at position p must carry besides its bytes.
-                // Every prompt row (tiled or serial) runs each step of the serial plan once, and each step's writes
-                // advance the generation of every flag it writes: generation f = base + p * (steps writing f).
-                if(parents->tiled.rtx_import || rtx_state_export_request()) {
-                    RtxStateImportFacts facts;
-                    for(const auto& step:compiled.execution.steps) {
-                        const auto written=static_cast<std::uint32_t>(step.writes_state);
-                        facts.valid_union=facts.valid_union|step.writes_state;
-                        for(std::size_t f=0;f<facts.generations_per_row.size();++f) if(written&(1U<<f)) ++facts.generations_per_row[f];
-                    }
-                    facts.model_content=assets->shared_target().target_model_content_identity;
-                    parents->tiled.cache->set_rtx_facts(facts);
-                    if(parents->tiled.rtx_import) parents->tiled.cache->enable_rtx_import(parents->tiled.rtx_import,parents->tiled.fresh);
+            // Every lane binds the same execution facts to its own state addresses.
+            std::optional<RtxStateImportFacts> rtx_facts;
+            if (parents->tiled.rtx_import || rtx_state_export_request()) {
+                auto& facts = rtx_facts.emplace();
+                for (const auto& step : compiled.execution.steps) {
+                    const auto written = static_cast<std::uint32_t>(step.writes_state);
+                    facts.valid_union = facts.valid_union | step.writes_state;
+                    for (std::size_t f = 0; f < facts.generations_per_row.size(); ++f)
+                        if (written & (1U << f)) ++facts.generations_per_row[f];
                 }
-            } else if(parents->tiled.rtx_import)
-                throw std::invalid_argument("--rtx-state-import needs the state component registry of the tiled MTP prompt");
+                facts.model_content = assets->shared_target().target_model_content_identity;
+            }
+            const auto bind_rtx = [&](auto& tiled, bool first) {
+                const auto& imports = parents->tiled.rtx_import;
+                if (!rtx_facts || (!imports && !first)) return;
+                if (!tiled.cache) {
+                    if (imports)
+                        throw std::invalid_argument("--rtx-state-import needs the state component registry of the tiled MTP prompt");
+                    return;
+                }
+                tiled.cache->set_rtx_facts(*rtx_facts);
+                if (imports) {
+                    tiled.cache->enable_rtx_import(imports, tiled.fresh, first);
+                    tiled.rtx_import = imports;
+                }
+            };
+            const auto bind_cache = [&] {
+                if (parents->tiled.cache)
+                    extend_cache(*parents->tiled.cache, *native, tiled_held,
+                        [&](std::uint64_t position) { runtime->restore_cache_frontier(qualified, activated, position - 1U); });
+                bind_rtx(parents->tiled, true);
             };
             // Required diagnostic/import observers must reach exactly the OFF binding
             // before the optional transaction. Required setup failures propagate.
@@ -3476,6 +3491,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         throw std::runtime_error("batched MTP held hidden allocation failed");
                     held_rows.push_back(held);slot->held=held;
                     if(setup.parents->tiled.cache) extend_cache(*setup.parents->tiled.cache,*slot->native,held);
+                    bind_rtx(setup.parents->tiled, false);
                     install_restore(*slot);
                     // STRIX_HTTP_SLOT_TIMING=1: MTP resources, target capture and window owners of every slot.
                     static const bool slot_timing=strix::envcfg::flag("STRIX_HTTP_SLOT_TIMING", false);

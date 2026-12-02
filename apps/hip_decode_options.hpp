@@ -607,7 +607,7 @@ struct Options {
     std::uint32_t http_max_queue = 65536;
     std::uint32_t http_max_connections = 4096;
     // --rtx-state-import: opt-in /admin/rtx-import/* routes; a request whose prompt starts with a parked imported
-    // state starts from it (docs/rtx-state-import.md). Single-request serving only (not --http-batch).
+    // state starts from it (docs/rtx-state-import.md). Batched import requires an explicit slot cap.
     bool rtx_state_import = false;
     std::uint64_t rtx_state_import_position = 0; // CPU-validated CLI prefix boundary.
     std::string rtx_state_import_file;  // CLI canonical JSON/bin pair; shares the import registry.
@@ -1331,7 +1331,7 @@ inline void validate_release_manifest(const Options& o) {
 inline std::string& speculation_default_note() { thread_local std::string note; return note; }
 // Resolve compatibility before route-dependent validation. A cap never enables missing prerequisites.
 inline std::string http_batch_incompatibility(const Options& o) {
-    if (o.rtx_state_import) return "single-only state import";
+    if (o.rtx_state_import && !o.http_batch_explicit) return "state import batch needs an explicit slot cap";
     if (!o.mtp.window_prefix || !o.mtp.draft_chain ||
         o.mtp.window_rows_set != std::vector<std::uint32_t>{2U, 4U, 8U})
         return "missing prefix windows, draft chain or rows 2,4,8";
@@ -1397,8 +1397,8 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
         throw std::invalid_argument("--http-slot-build admission requires batched HTTP serving");
     if (o.serve_route == "cohort" && (!o.http_serve || !o.http_batch || o.session_live_control))
         throw std::invalid_argument("--serve-route cohort requires batched HTTP serving without live session control");
-    if (o.rtx_state_import && o.rtx_state_import_file.empty() && (!o.http_serve || o.http_batch))
-        throw std::invalid_argument("--rtx-state-import requires --http-serve (the tiled MTP prompt) without --http-batch");
+    if (o.rtx_state_import && o.rtx_state_import_file.empty() && !o.http_serve)
+        throw std::invalid_argument("--rtx-state-import requires --http-serve (the tiled MTP prompt)");
     if (!o.rtx_state_import_file.empty()) {
         for (const auto& flag : o.supplied_options)
             if (flag.starts_with("--http-") || flag == "--rtx-state-import")

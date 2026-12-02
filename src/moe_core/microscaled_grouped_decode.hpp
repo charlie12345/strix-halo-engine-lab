@@ -5,11 +5,19 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #include <optional>
+#include <span>
 
 namespace strix::moe_core::microscaled_r1 {
 
 inline constexpr unsigned kGroupedGateRows = 16U;
 inline constexpr unsigned kGroupedDownRows = 4U;
+
+struct GroupedDecodeWorkspace {
+    std::size_t activations;
+    // Disjoint device scratch, borrowed from the grouped prefill workspace.
+    std::span<unsigned> routes;
+    std::span<float> projections;
+};
 
 template<packed::MatrixFormat Format, unsigned TopK>
 inline bool fits_grouped_decode(const Args& args, unsigned rows, std::size_t activations) {
@@ -87,6 +95,90 @@ __global__ __launch_bounds__(kThreads) void down_grouped_decode(Args args, unsig
         band, min(rows - first, kGroupedDownRows), nullptr);
 }
 
+#if defined(__HIPCC__)
+// Keep the gate/up accumulators and the four down inputs within a
+// smaller register tile. Gate uses one output pair per wave.
+inline constexpr Geometry kStagedDecodeGeometry{1U, 2U};
+
+struct TileAssignments {
+    const unsigned* slots;
+    unsigned remaining;
+
+    template<unsigned Inputs>
+    __device__ unsigned take(unsigned (&taken)[Inputs]) {
+        const unsigned count = min(remaining, Inputs);
+#pragma unroll
+        for (unsigned i = 0U; i < Inputs; ++i)
+            taken[i] = i < count ? slots[i] : 0U;
+        slots += count;
+        remaining -= count;
+        return count;
+    }
+};
+
+inline constexpr unsigned kStagedCombineThreads = 128U;
+
+// The compact plan is reused across columns and projections. A tile owns its
+// expert's assignments even when they came from different row bands.
+template<packed::MatrixFormat Format, unsigned TopK, bool Gate>
+__global__ __launch_bounds__(kThreads)
+void project_decode_tiles(Args args, grouped_decode::CompactOutput plan, std::uint16_t* projections) {
+    const auto tile = grouped_decode::tile(plan, blockIdx.y);
+    if (tile.count == 0U) return;
+    const TileAssignments assignments{tile.slots, tile.count};
+    const auto project = [&]<unsigned Inputs>() {
+        if constexpr (Gate) {
+            project_grouped_gate_up<Format, TopK, kStagedDecodeGeometry.gate_columns, Inputs, false>(
+                args, tile.expert, assignments);
+        } else {
+            constexpr unsigned columns = kStagedDecodeGeometry.down_columns;
+            const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, columns);
+            if (col >= args.hidden) return;
+            const unsigned live = min(args.hidden - col, columns);
+            project_grouped_down<Format, columns, Inputs, false>(
+                args, tile.expert, col, live, threadIdx.x % kWarp, assignments,
+                [&](unsigned assignment, const float (&values)[columns]) {
+                    auto* dst = projections + std::size_t{assignment} * args.hidden + col;
+#pragma unroll
+                    for (unsigned i = 0U; i < columns; ++i)
+                        if (i < live) dst[i] = scalar::bf16_encode(values[i]);
+                });
+        }
+    };
+    if (tile.count <= 2U) project.template operator()<2U>();
+    else project.template operator()<4U>();
+}
+
+template<unsigned TopK>
+__global__ __launch_bounds__(kStagedCombineThreads)
+void combine_decode_tiles(Args args, const std::uint16_t* projections) {
+    const unsigned row = blockIdx.y;
+    if (args.failure && args.failure[row] != 0U) return;
+    const auto row_args = rows_chunk<TopK>(args, row);
+    __shared__ unsigned slots[TopK], valid;
+    __shared__ float weights[TopK];
+    const unsigned slot = threadIdx.x;
+    if (slot < TopK) {
+        const auto expert = row_args.ids[slot];
+        const auto rank = StableExpertRank{}.template position<TopK>(row_args, slot, expert);
+        slots[rank] = slot;
+        weights[rank] = row_args.weights[slot];
+        if (rank == TopK - 1U) valid = expert < args.experts;
+    }
+    __syncthreads();
+    const auto col = std::size_t{blockIdx.x} * kStagedCombineThreads + threadIdx.x;
+    if (valid == 0U || col >= args.hidden) return;
+    const auto* src = projections + std::size_t{row} * TopK * args.hidden + col;
+    float result = 0.0F;
+#pragma unroll
+    for (unsigned rank = 0U; rank < TopK; ++rank) {
+        const auto code = src[std::size_t{slots[rank]} * args.hidden];
+        result = __fadd_rn(result, __fmul_rn(weights[rank], scalar::u2f(std::uint32_t{code} << 16U)));
+    }
+    row_args.output[col] = combine::rounded_bf16<false>(result);
+}
+#endif
+
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
@@ -121,22 +213,77 @@ inline VerifyUnionError launch_grouped_decode(const Args& args, unsigned rows, s
 #endif
 }
 
+#if defined(__HIPCC__)
+template<packed::MatrixFormat Format, unsigned Experts, unsigned TopK>
+[[nodiscard]] inline std::optional<VerifyUnionError> try_launch_staged_grouped_decode(
+    const Args& args, unsigned rows, const GroupedDecodeWorkspace& scratch, VerifyUnionStream stream) {
+    if (args.experts != Experts || !fits_grouped_decode<Format, TopK>(args, rows, scratch.activations))
+        return std::nullopt;
+    const auto tiles = grouped_decode::tile_capacity(rows, TopK, Experts);
+    const auto gate_x = gate_blocks(args.intermediate, detail::kStagedDecodeGeometry.gate_columns);
+    const auto down_x = gate_blocks(args.hidden, detail::kStagedDecodeGeometry.down_columns);
+    constexpr auto combine_threads = detail::kStagedCombineThreads;
+    const auto combine_x = 1U + (args.hidden - 1U) / combine_threads;
+    if (scratch.routes.size_bytes() < grouped_decode::compact_tile_bytes(rows, TopK, Experts) ||
+        std::uint64_t{rows} * TopK > scratch.projections.size_bytes() / sizeof(std::uint16_t) / args.hidden ||
+        !grid_launchable(gate_x, tiles, kBlockThreads, kHipGridLimits) ||
+        !grid_launchable(down_x, tiles, kBlockThreads, kHipGridLimits) ||
+        !grid_launchable(combine_x, rows, combine_threads, kHipGridLimits))
+        return std::nullopt;
+
+    auto plan = grouped_decode::compact_tile_output(scratch.routes.data(), rows, TopK, Experts);
+    plan.local_slots = false;  // Projections address the original assignment images.
+    if (const auto status = grouped_decode::enqueue_compact<Experts>(
+            {args.ids, args.failure, rows * TopK, TopK, 0U, Experts}, plan, stream);
+        status != kVerifyUnionSuccess) return status;
+
+    auto* projections = reinterpret_cast<std::uint16_t*>(scratch.projections.data());
+    constexpr auto threads = detail::kThreads;
+    const unsigned stage = std::max(union_stage_bytes<Format, 2U>(args.hidden),
+                                    union_stage_bytes<Format, 4U>(args.hidden));
+    detail::project_decode_tiles<Format, TopK, true><<<dim3(gate_x, tiles), threads, stage, stream>>>(
+        args, plan, projections);
+    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+    detail::project_decode_tiles<Format, TopK, false><<<dim3(down_x, tiles), threads, 0U, stream>>>(
+        args, plan, projections);
+    if (const auto status = verify_union_last_error(); status != kVerifyUnionSuccess) return status;
+    detail::combine_decode_tiles<TopK><<<dim3(combine_x, rows), combine_threads, 0U, stream>>>(args, projections);
+    return verify_union_last_error();
+}
+#endif
+
 }  // namespace strix::moe_core::microscaled_r1
 
 namespace strix::moe_core::grouped_decode {
 
-template<unsigned TopK>
+#if defined(__HIPCC__)
+inline bool staged_decode_selected() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_STAGED_DECODE", true, EnvFlagMatch::exact);
+    return enabled;
+}
+#endif
+
+template<unsigned Experts, unsigned TopK>
 [[nodiscard]] inline std::optional<microscaled_r1::VerifyUnionError> try_launch(
     weight::microscaled::MatrixFormat format, unsigned rows, const microscaled_r1::Args& args,
-    std::size_t activations, microscaled_r1::VerifyUnionStream stream) {
+    const microscaled_r1::GroupedDecodeWorkspace& scratch, microscaled_r1::VerifyUnionStream stream) {
     if (!admit_packed_rows(rows, packed_rows_mode())) return std::nullopt;
     using enum weight::microscaled::MatrixFormat;
-    using microscaled_r1::fits_grouped_decode;
-    using microscaled_r1::launch_grouped_decode;
-    if (format == nvfp4 && fits_grouped_decode<nvfp4, TopK>(args, rows, activations))
-        return launch_grouped_decode<nvfp4, TopK>(args, rows, activations, stream);
-    if (format == mxfp8 && fits_grouped_decode<mxfp8, TopK>(args, rows, activations))
-        return launch_grouped_decode<mxfp8, TopK>(args, rows, activations, stream);
+    const auto launch = [&]<weight::microscaled::MatrixFormat Format>()
+        -> std::optional<microscaled_r1::VerifyUnionError> {
+#if defined(__HIPCC__)
+        if (staged_decode_selected()) {
+            if (const auto status = microscaled_r1::try_launch_staged_grouped_decode<Format, Experts, TopK>(
+                    args, rows, scratch, stream))
+                return status;
+        }
+#endif
+        if (!microscaled_r1::fits_grouped_decode<Format, TopK>(args, rows, scratch.activations))
+            return std::nullopt;
+        return microscaled_r1::launch_grouped_decode<Format, TopK>(args, rows, scratch.activations, stream);
+    };
+    if (format == nvfp4) return launch.template operator()<nvfp4>();
+    if (format == mxfp8) return launch.template operator()<mxfp8>();
     return std::nullopt;
 }
 

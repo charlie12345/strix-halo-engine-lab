@@ -361,10 +361,10 @@ bool run_r1_rows(typename Device::Stream stream) {
 
 // Compare packed arithmetic, including a split expert, short expert tails, a
 // replayed duplicate, an invalid id, and a failed row in a healthy batch.
-template <class Device, bool Nvfp4>
+template <class Device, bool Nvfp4, unsigned TopK = model::kExpertsPerToken>
 bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
     namespace r1 = strix::moe_core::microscaled_r1;
-    constexpr unsigned top_k = model::kExpertsPerToken, experts = model::kExperts;
+    constexpr unsigned top_k = TopK, experts = model::kExperts;
     constexpr auto format = Nvfp4 ? packed::MatrixFormat::nvfp4 : packed::MatrixFormat::mxfp8;
     const unsigned assignments = rows * top_k;
     Matrices<Device, Nvfp4> positive(false), negative(true);
@@ -411,6 +411,29 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
         std::cerr << "Packed grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
         return false;
     }
+
+#if defined(__HIPCC__)
+    namespace grouped = strix::moe_core::grouped_decode;
+    Managed<Device, unsigned> plan(grouped::compact_tile_bytes(rows, top_k, experts) / sizeof(unsigned));
+    Managed<Device, float> projections(std::size_t{assignments} * kHiddenWidth / 2U);
+    const r1::GroupedDecodeWorkspace scratch{activation.size, plan.span(), projections.span()};
+    if (r1::try_launch_staged_grouped_decode<format, experts, top_k>(
+            args, rows, {activation.size, plan.span().first(plan.size - 1U), projections.span()}, stream) ||
+        r1::try_launch_staged_grouped_decode<format, experts, top_k>(
+            args, rows, {activation.size, plan.span(), projections.span().first(projections.size - 1U)}, stream))
+        return false;
+    std::ranges::fill(output.span(), -171.0F);
+    std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
+    const auto staged = r1::try_launch_staged_grouped_decode<format, experts, top_k>(args, rows, scratch, stream);
+    if (!staged) return false;
+    Device::require(*staged);
+    Device::sync(stream);
+    if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
+        std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
+        std::cerr << "Staged grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
+        return false;
+    }
+#endif
 
     return true;
 }
@@ -583,6 +606,10 @@ bool verify_r1(typename Device::Stream stream) {
            run_r1_rows<Device, false, 32U>(stream) &&
            run_r1_grouped<Device, true>(stream, 8U) && run_r1_grouped<Device, false>(stream, 8U) &&
            run_r1_grouped<Device, true>(stream, 17U) && run_r1_grouped<Device, false>(stream, 17U) &&
+#if defined(__HIPCC__)
+           run_r1_grouped<Device, true>(stream, 32U) && run_r1_grouped<Device, false>(stream, 32U) &&
+           run_r1_grouped<Device, true, 6U>(stream, 32U) && run_r1_grouped<Device, false, 6U>(stream, 32U) &&
+#endif
            run_r1_grouped<Device, true>(stream, 64U) && run_r1_grouped<Device, false>(stream, 64U) &&
            run_r1_dot<Device, MatrixFormat::nvfp4, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
            run_r1_dot<Device, MatrixFormat::mxfp8, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&

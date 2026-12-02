@@ -1253,12 +1253,14 @@ private:
     void enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
-                               unsigned* packed_ids, float* packed_weights, const Tail& tail);
+                               unsigned* packed_ids, float* packed_weights, const Tail& tail,
+                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
 
     template <unsigned TopK, class Tail>
     void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
-                                unsigned* failure, [[maybe_unused]] const Tail& tail);
+                                unsigned* failure, [[maybe_unused]] const Tail& tail,
+                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
 #endif
 
 #if defined(__HIPCC__)

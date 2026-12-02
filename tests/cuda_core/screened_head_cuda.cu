@@ -277,6 +277,8 @@ int screened_pdl_witness() {
     namespace candidates = strix::core::screened_head_candidates;
     hs::ResidentScreen screen(candidates::View{dcodes, dscales, candidates::Format::int8_row},
                               rows, width, cap, stream, lanes);
+    // The resident plane uploads on the default stream; this test stream is nonblocking.
+    CK(cudaStreamSynchronize(nullptr));
     if (!screen.usable()) {
         std::puts("FAIL screened-head PDL witness setup");
         return 1;
@@ -524,16 +526,26 @@ void lanes_case(unsigned lanes, unsigned width, unsigned bits_per_code, std::mt1
     } else {
         if (lanes > 32U) {
             cudaStream_t stream{};
-            cudaGraph_t graph{};
             CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            CK(screen.enqueue(dxs, EmitPick{dpick}, stream, lanes, stride));
-            CK(cudaStreamEndCapture(stream, &graph));
-            std::size_t nodes = 0U;
-            CK(cudaGraphGetNodes(graph, nullptr, &nodes));
-            if (nodes != 5U) ++failures;
-            std::printf("%s screened-head-cuda capture lanes=%u nodes=%zu\n", nodes == 5U ? "PASS" : "FAIL", lanes, nodes);
-            CK(cudaGraphDestroy(graph));
+            const auto capture = [&](bool explicit_edges) {
+                cudaGraph_t graph{};
+                CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                if (explicit_edges) {
+                    const cc::ScopedExplicitGraphEdges ordered;
+                    CK(screen.enqueue(dxs, EmitPick{dpick}, stream, lanes, stride));
+                } else {
+                    CK(screen.enqueue(dxs, EmitPick{dpick}, stream, lanes, stride));
+                }
+                CK(cudaStreamEndCapture(stream, &graph));
+                std::size_t nodes = 0U;
+                CK(cudaGraphGetNodes(graph, nullptr, &nodes));
+                if (nodes != 5U) ++failures;
+                std::printf("%s screened-head-cuda capture lanes=%u nodes=%zu%s\n",
+                            nodes == 5U ? "PASS" : "FAIL", lanes, nodes, explicit_edges ? " explicit_edges=1" : "");
+                CK(cudaGraphDestroy(graph));
+            };
+            capture(false);
+            if (hs::detail::stage_pdl_enabled()) capture(true);
             CK(cudaStreamDestroy(stream));
         }
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {  // the second launch reuses the scratch state

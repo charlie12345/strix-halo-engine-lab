@@ -74,10 +74,13 @@ namespace detail {
 
 // The explicit graph executor owns its edge types. Only eager submission and
 // stream capture can opt these stages into the runtime's programmatic edges.
-inline bool stage_pdl_enabled() {
+inline bool stage_pdl_requested() {
     static const bool enabled = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_PDL", false, EnvFlagMatch::exact);
-    return enabled && serve::resident_tail_overlap_enabled() &&
-           !cuda_core::explicit_graph_edges && cuda_core::pdl_enabled();
+    return enabled && serve::resident_tail_overlap_enabled();
+}
+
+inline bool stage_pdl_enabled() {
+    return stage_pdl_requested() && !cuda_core::explicit_graph_edges && cuda_core::pdl_enabled();
 }
 
 inline bool stage_stream_weights_enabled() {
@@ -423,11 +426,20 @@ cudaError_t pass1_form(const Launch& a, const Parts& p, cudaStream_t stream, boo
     // whenever the next group can reuse the code lines from this group.
     const bool stream_weights = stage_stream_weights_enabled() && groups == 1U;
     const bool pdl = stage_pdl_enabled();
+    const auto bind = [&]<unsigned Lanes, bool StreamWeights>() {
+        // Eager and explicit-edge execution can use the same ResidentScreen.
+        // Set the other form's dynamic shared-memory limit at prepare too.
+        if (!launch && stage_pdl_requested()) {
+            const auto e = pdl ? ensure_pass1_shared<Bits, Lanes, Top2, false, StreamWeights>(smem)
+                               : ensure_pass1_shared<Bits, Lanes, Top2, true, StreamWeights>(smem);
+            if (e != cudaSuccess) return e;
+        }
+        return pdl ? run.template operator()<Lanes, true, StreamWeights>()
+                   : run.template operator()<Lanes, false, StreamWeights>();
+    };
     const auto select = [&]<unsigned Lanes>() {
-        if (pdl) return stream_weights ? run.template operator()<Lanes, true, true>()
-                                      : run.template operator()<Lanes, true, false>();
-        return stream_weights ? run.template operator()<Lanes, false, true>()
-                              : run.template operator()<Lanes, false, false>();
+        return stream_weights ? bind.template operator()<Lanes, true>()
+                              : bind.template operator()<Lanes, false>();
     };
     switch (per_group) {
     case 1U: return select.template operator()<1U>();

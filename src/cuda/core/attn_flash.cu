@@ -1861,7 +1861,9 @@ flash_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Flash shape, Prepare
         using attn_core::mask::window_lo;
         const auto begin = window_lo(b.pos0, shape.window), last = b.pos0 + rows - 1U;
         const auto plan = attn_core::DecodeStepKeySplit::plan(begin, last, gridDim.z);
-        const bool merge = plan.shard(begin) != plan.shard(last);
+        // The packed epilogue owns its partials; only the per-row layout
+        // takes the direct output when one shard holds the whole window.
+        const bool merge = Packed || plan.shard(begin) != plan.shard(last);
         if (!merge && blockIdx.z != 0U) return;
         partials = {plan, merge ? workspace + 2U * step.lanes.lanes : nullptr, step.lanes.lanes, first};
         // The merge needs each row's own shard count, including differences

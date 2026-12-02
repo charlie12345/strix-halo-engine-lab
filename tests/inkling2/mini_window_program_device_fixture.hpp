@@ -1,14 +1,13 @@
 #pragma once
 
-// Verify window program vs the eager verify pass, bit for bit, on the model checkpoint (CUDA).
+// Verify window program vs the eager verify pass on the same loaded weight and KV formats.
 //
 // Two decoders built alike step in lock step through the same windows: A runs every staged verify window eagerly
-// (set_window_programs(false), the incumbent route the speculation identity was proven on), B through the captured
-// window program (set_window_programs(true): captured at the first window of each width, replayed afterwards at any
-// position). After every window the fixture compares, in forward order, per visit: the convolution histories of
+// (set_window_programs(false)), B through programs prewarmed at an empty frontier and replayed at later positions.
+// After every window the fixture compares, in forward order, per visit: the convolution histories of
 // each stream and the K/V rows the window wrote at its positions; then the final hidden rows, the DSpark tap rows and
 // the picks. The FIRST differing item names the stage (visit = layer, stream or K/V, window row). Each window is
-// compared three times: as staged (B's first run), replayed at the same position after a discard (commit 0), and
+// compared three times: as staged, replayed at the same position after a discard (commit 0), and
 // after the partial / full commit both decoders then make (a rollback rebuilds histories from the checkpoint and the
 // window's convolution tape, so a tape the program recorded wrongly shows there). Widths 1..8 each appear several
 // times at different positions (capture, then replays), with kept rows 0..K. Exit 0 PASS, 1 FIRST DIFF, 2 error.
@@ -38,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::inkling2::test {
@@ -74,13 +74,25 @@ inline std::vector<WindowItem> window_state(MiniResidentDecoder& decoder, unsign
                              std::vector<unsigned char>(begin, begin + static_cast<std::ptrdiff_t>(elements * sizeof(float)))});
         }
         if (layout.kv_rows == 0U) continue;
+        const auto cache = session::slice_kv_visit(view.plan, visit, view.kv);
         for (unsigned row = 0; row < rows; ++row) {
-            const auto offset = static_cast<std::size_t>(layout.kv_offset +
-                                                         attn::cache_rows::row_offset(layout.kv, first + row));
-            items.push_back({"visit " + layer + " K row " + std::to_string(row),
-                             window_device_bytes(view.kv.keys.data() + offset, layout.kv.width)});
-            items.push_back({"visit " + layer + " V row " + std::to_string(row),
-                             window_device_bytes(view.kv.values.data() + offset, layout.kv.width)});
+            const unsigned position = first + row;
+            for (const bool value : {false, true}) {
+                std::vector<unsigned char> bytes;
+                if (cache.host_pages) {
+                    const auto slot = attn::kv_grouped_rows::physical_slot(position, layout.kv.ring);
+                    const auto stride = layout.kv_row_words() * sizeof(std::uint16_t);
+                    const auto payload = static_cast<std::size_t>(kv::bytes_per_token(cache.form,
+                        {layout.kv.width / layout.head_dim, layout.head_dim}) / 2U);
+                    bytes = window_device_bytes(cache.host_pages.row(slot, value, stride), payload);
+                } else {
+                    const auto* base = value ? cache.values : cache.keys;
+                    bytes = window_device_bytes(base + attn::cache_rows::row_offset(layout.kv, position),
+                                                layout.kv.width);
+                }
+                items.push_back({"visit " + layer + (value ? " V row " : " K row ") + std::to_string(row),
+                                 std::move(bytes)});
+            }
         }
     }
     if (with_hidden) {
@@ -159,16 +171,32 @@ inline constexpr unsigned kWindowPromptRows = 658U;  // the q51 code prompt leng
 inline constexpr unsigned kWindowContext = 2048U;
 inline constexpr unsigned kWindowChunk = 512U;
 
-inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoint, bool programs, bool screened,
-                                                          bool wide) {
-    // The command line's single-session drafting decoder: packed decode, step graphs, verify windows with taps.
-    // Enable the EXACT profile's projected bias and screened head as configure_mini_decoder does.
+struct WindowFixtureOptions {
+    bool screened = true;
+    bool hybrid = false;
+    bool paged = false;
+    std::string_view dspark;
+    kv::Form kv_form = kv::Form::bf16;
+    profile::Name tier = profile::Name::standard;
+};
+
+inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoint, bool programs, bool wide,
+                                                          const WindowFixtureOptions& options) {
+    MiniWeightOptions weight_options;
+    weight_options.tier.profile = options.tier;
+    constexpr bool hip = MiniForwardBackend::kBackendHip;
+    weight_options.tier.backend = hip ? "hip" : "cuda";
+    const auto tier = resolve_mini_profile(weight_options, true);
+    const auto experts = mini_expert_nvfp4_policy(tier);
+    const auto tensor = mini_tensor_weights(tier, hip);
     const unsigned max_rows = mini_verify_limit(wide, true);
     auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, kWindowContext, kWindowChunk, true,
-        MiniForwardBackend::default_step_graphs, weight::RoleStorage{}, max_rows, true, 1U, 0U, false, false,
-        false, MiniLowBitRows{}, 0U, wide);
+        true, weight::RoleStorage{}, max_rows, true, 1U, 0U, experts.has_value(), false,
+        false, MiniLowBitRows{}, 0U, wide, false, options.kv_form, 0U, false, 0U, 0U, options.paged,
+        tensor, experts.value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2));
     decoder->set_attention_projected_bias(true);
-    (void)decoder->set_screened_head(screened);
+    (void)decoder->set_screened_head(options.screened);
+    if constexpr (hip) (void)decoder->set_verify_rows(options.screened ? 2U : 1U);
     decoder->set_window_programs(programs);
     return decoder;
 }
@@ -208,29 +236,30 @@ inline std::string window_ids(const std::vector<std::uint32_t>& ids) {
     return "[" + text + "]";
 }
 
-inline int window_program_identity(const char* checkpoint, bool screened, std::string_view dspark = {},
-                                   bool hybrid = false) {
-    const bool wide = mini_verify_limit(true) == kMiniWideVerifyRows;  // STRIX_INKLING_VERIFY16
-    auto eager_owner = window_decoder(checkpoint, false, screened, wide);
-    auto program_owner = window_decoder(checkpoint, true, screened, wide);
+inline int window_program_identity(const char* checkpoint, const WindowFixtureOptions& options) {
+    const bool wide = mini_verify_limit(true) == kMiniWideVerifyRows;
+    if (options.hybrid && (options.paged || options.tier != profile::Name::standard))
+        throw std::invalid_argument("--hybrid requires the exact linear-KV fixture");
+    auto eager_owner = window_decoder(checkpoint, false, wide, options);
+    auto program_owner = window_decoder(checkpoint, true, wide, options);
     auto& eager = *eager_owner;
     auto& program = *program_owner;
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
     // --hybrid: both decoders bind the command line's plain-row route (the CUDA step program over the decoder's state,
     // its default forms, recording the DSpark taps); a plain row then runs between windows (q53 ran this way).
     std::optional<MiniCudaProgramDecoder> eager_plain, program_plain;
-    if (hybrid) {
+    if (options.hybrid) {
         eager_plain.emplace(eager, true, mini_latency_forms(kMiniDefaultForms));
         program_plain.emplace(program, true, mini_latency_forms(kMiniDefaultForms));
         eager.set_plain_row_route([&](unsigned id, std::span<float> logits) { return eager_plain->decode(id, logits); });
         program.set_plain_row_route([&](unsigned id, std::span<float> logits) { return program_plain->decode(id, logits); });
     }
-    std::cout << "WINFIX plain rows " << (hybrid ? "step program between windows" : "none") << '\n';
+    std::cout << "WINFIX plain rows " << (options.hybrid ? "step program between windows" : "none") << '\n';
 #else
-    if (hybrid) throw std::invalid_argument("--hybrid needs the step program build (STRIX_INKLING2_STEP_PROGRAM)");
+    if (options.hybrid) throw std::invalid_argument("--hybrid needs the CUDA step program build");
 #endif
     // The command line's drafter: an explicit file, else the MTP block beside the checkpoint when present.
-    const auto drafter_file = spec::resolve_drafter_file({.file = dspark, .off = false, .speculating = true},
+    const auto drafter_file = spec::resolve_drafter_file({.file = options.dspark, .off = false, .speculating = true},
                                                          checkpoint, model_data::inkling2_mini::drafter::policy::drafter);
     std::optional<MiniResidentDSpark> eager_drafter, program_drafter;
     if (!drafter_file.path.empty()) {
@@ -240,7 +269,12 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
     std::cout << "WINFIX drafter " << (drafter_file.path.empty() ? std::string("none") : drafter_file.path) << '\n';
     unsigned drafts_compared = 0U, drafts_differing = 0U;
     std::vector<std::uint32_t> proposals_eager, proposals_program;
-    const unsigned prompt_rows = wide ? 1023U : kWindowPromptRows;
+    const auto max_rows = program.max_verify_rows();
+    const auto prewarmed = program.prewarm_window_programs();
+    if (prewarmed != max_rows - 1U) throw std::runtime_error("verify prewarm did not capture every taped width");
+    std::cout << "WINFIX profile " << profile::name(options.tier) << " KV " << kv::name(options.kv_form)
+              << " page_rows " << program.paged_kv_block_rows() << " prewarmed " << prewarmed << '\n';
+    const unsigned prompt_rows = wide ? 1022U : (options.paged ? 638U : kWindowPromptRows);
     std::vector<unsigned> prompt(prompt_rows);
     for (unsigned i = 0; i < prompt.size(); ++i) prompt[i] = window_token(0U, i);
     unsigned token = eager.prefill(prompt);
@@ -263,15 +297,20 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
                   << (same ? " == " : " != ") << "program " << window_ids(proposals_program) << '\n';
     };
     compare_drafters(token, "after prefill");
+    const auto plain_input = token;
+    token = eager.decode(plain_input, {});
+    if (program.decode(plain_input, {}) != token)
+        throw std::runtime_error("initial plain decode differs");
+    compare_window(window_state(eager, prompt_rows, 1U, {}, true),
+                   window_state(program, prompt_rows, 1U, {}, true), "after initial plain decode", result);
     auto& graphs = program.step_program_backend().programs().window_graphs();
-    const auto max_rows = program.max_verify_rows();
     std::vector<WindowTrial> trials(kWindowTrials.begin(), kWindowTrials.end());
     if (wide) {
         for (unsigned width = kMiniMaxVerifyRows + 1U; width < max_rows; ++width) trials.push_back({width, width - 1U});
         for (unsigned keep = 0U; keep <= max_rows; ++keep) trials.push_back({max_rows, keep});
     }
     std::vector<unsigned> replays(max_rows + 1U);
-    unsigned position = prompt_rows;
+    unsigned position = prompt_rows + 1U;
     std::vector<unsigned> ids;
     for (std::size_t trial = 0; trial < trials.size(); ++trial) {
         const auto [width, keep] = trials[trial];
@@ -292,13 +331,18 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
         const auto runs_before = program.step_program_backend().programs().window_runs();
         const auto first_run = run(program, top_program);
         const bool replayed = program.step_program_backend().programs().window_runs() != runs_before;
+        if (width > 1U && (!replayed || graphs.instantiations() != before))
+            throw std::runtime_error("width " + std::to_string(width) + " did not replay its prewarmed graph");
         compare_window(staged, first_run, tag + (graphs.instantiations() != before ? " captured" : " staged"), result);
         // The same window again at the same position after a discard: the second replay of this width's program.
         program.commit(0U);
         const auto runs_second = program.step_program_backend().programs().window_runs();
         const auto second_run = run(program, top_program);
         compare_window(staged, second_run, tag + " replay at the same position", result);
-        replays[width] += (replayed ? 1U : 0U) + (program.step_program_backend().programs().window_runs() != runs_second ? 1U : 0U);
+        const bool replayed_again = program.step_program_backend().programs().window_runs() != runs_second;
+        if (width > 1U && (!replayed_again || graphs.instantiations() != before))
+            throw std::runtime_error("width " + std::to_string(width) + " lost its graph after discard");
+        replays[width] += (replayed ? 1U : 0U) + (replayed_again ? 1U : 0U);
         eager.commit(keep);
         program.commit(keep);
         compare_window(window_state(eager, position, keep, {}, false), window_state(program, position, keep, {}, false),
@@ -339,23 +383,17 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
             result.first = "continuation decode logits";
         }
     }
-    unsigned programs_ran = 0U;
     for (unsigned width = 2U; width < replays.size(); ++width) {
         std::cout << "WINFIX width " << width << " program runs " << replays[width] << " nodes " << graphs.nodes(width)
                   << '\n';
-        programs_ran += replays[width];
-        if (wide && width > kMiniMaxVerifyRows && replays[width] == 0U) {
-            std::cout << "WINFIX RESULT INVALID: wide window program declined at width " << width << '\n';
+        if (replays[width] == 0U) {
+            std::cout << "WINFIX RESULT INVALID: window program declined at width " << width << '\n';
             return 2;
         }
     }
     std::cout << "WINFIX instantiations " << graphs.instantiations() << " compared items " << result.items
               << " differing " << result.differing << '\n';
     std::cout << "WINFIX drafts compared " << drafts_compared << " proposals differing " << drafts_differing << '\n';
-    if (programs_ran == 0U) {
-        std::cout << "WINFIX RESULT INVALID: no window program ran (every width declined)\n";
-        return 2;
-    }
     if (result.failed) {
         std::cout << "WINFIX RESULT FAIL FIRST DIFF " << result.first << '\n';
         return 1;
@@ -363,6 +401,29 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
     std::cout << "WINFIX RESULT PASS: every window (captured, replayed at the same and at other positions, after "
                  "commits 0..K) equals the eager verify pass bit for bit\n";
     return 0;
+}
+
+inline int window_program_command(const char* checkpoint, std::span<char*> args) {
+    WindowFixtureOptions options;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view option{args[i]};
+        if (option == "--full-head") options.screened = false;
+        else if (option == "--hybrid") options.hybrid = true;
+        else if (option == "--dspark" && i + 1U < args.size()) options.dspark = args[++i];
+        else if (option == "--profile" && i + 1U < args.size()) options.tier = profile::parse(args[++i]);
+        else if (option == "--paged-kv" && i + 1U < args.size()) {
+            const std::string_view form{args[++i]};
+            using enum kv::Form;
+            constexpr std::array formats{bf16, int8_token, int4_g16, e4m3_e8m0_g32, nvfp4_g16_row, nvfp4_g16_paged};
+            const auto match = std::ranges::find_if(formats, [&](auto candidate) { return kv::name(candidate) == form; });
+            if (match == formats.end()) throw std::invalid_argument("unsupported paged KV form: " + std::string(form));
+            options.paged = true;
+            options.kv_form = *match;
+        } else throw std::invalid_argument("unknown option: " + std::string(option));
+    }
+    if (options.kv_form != kv::Form::bf16 && options.tier != profile::Name::fast && options.tier != profile::Name::turbo)
+        throw std::invalid_argument("quantized KV requires --profile fast or turbo");
+    return window_program_identity(checkpoint, options);
 }
 
 }  // namespace strix::inkling2::test

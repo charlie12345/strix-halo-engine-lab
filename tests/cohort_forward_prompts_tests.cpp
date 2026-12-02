@@ -18,6 +18,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace strix::serve;
@@ -353,6 +354,46 @@ void unified_token_budget() {
                     check(result.error.empty() && result.ids == solo(*q), "unified windows preserve the solo IDs");
             }
         }
+    }
+}
+
+void lane_speculation_with_prompt_rider() {
+    const bool enabled = strix::envcfg::flag("STRIX_SERVE_CO_FORWARD_LANE_SPECULATION", false,
+                                             strix::EnvFlagMatch::exact);
+    for (const auto& [windows, budget, max_live, round_drafts] :
+         {std::tuple{true, 6U, 2U, 0U}, std::tuple{false, 6U, 2U, 0U},
+          std::tuple{true, 2U, 2U, 0U}, std::tuple{true, 6U, 1U, 0U}, std::tuple{true, 6U, 2U, 1U}}) {
+        MixBackend be(2U, 8U, {8U, 8U, 0U, 4096U, 8U, 2U, windows}, true);
+        be.offer_drafts = true;
+        CohortConfig cfg;
+        cfg.max_num_batched_tokens = budget;
+        cfg.max_draft = round_drafts;
+        cfg.context_draft = false;
+        cfg.verify_first_device_draft = true;
+        cfg.lane_speculation.enabled = true;
+        cfg.lane_speculation.max_live = max_live;
+        cfg.lane_speculation.max_rows = 4U;
+        const auto anchor = request(1U, 2U, 20U, 1U);
+        const auto prompt = request(2U, 16U, 7U, 2U);
+        CohortDecoder dec(be, cfg);
+        dec.submit(anchor);
+        dec.step();
+        dec.submit(prompt);
+        const auto forwards = be.forwards;
+        dec.step();
+        const bool speculates = round_drafts != 0U || (enabled && windows && budget > 2U && max_live == 2U);
+        check(be.last_mixed_decode_lanes == 1U && be.riding_rows != 0U && be.forwards == forwards + 1U,
+              "lane speculation shares one forward with the arriving prompt");
+        check((be.last_mixed_verify_rows > 1U) == speculates,
+              "only the admitted lane policy buys drafts in the mixed forward");
+        if (round_drafts != 0U)
+            check(be.last_mixed_verify_rows <= 1U + round_drafts, "the mixed arm respects the ordinary draft depth");
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == 2U, "lane speculation and prompt rider finish");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(result.id == anchor.id ? anchor : prompt),
+                  "lane speculation with a prompt rider preserves each solo stream");
     }
 }
 
@@ -792,6 +833,7 @@ int main() {
         pressure_recomputes_committed_rows(whole, true, true);
     }
     unified_token_budget();
+    lane_speculation_with_prompt_rider();
     separate_prefill_budget(false, false, 4U);
     separate_prefill_budget(true, false, 4U);
     separate_prefill_budget(true, false, 6U);

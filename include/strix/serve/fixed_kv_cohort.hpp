@@ -1087,13 +1087,26 @@ public:
             const bool mixed = mixed_scores_ready_ || (staged_ && co_forward_scores_.has_value());
             if (!mixed && (!staged_ || mixed_staged_)) return;
             const auto first_score = co_forward_scores_.value_or(0U);
+            CohortSampleWindow* classic = nullptr;
             for (auto& sample : samples) {
                 const auto w = std::ranges::find(windows_, sample.lane, &Window::lane);
+                if (!mixed && w == windows_.end() && sample.drafts.empty() &&
+                    std::ranges::find(window_, sample.lane) != window_.end()) {
+                    // The companion decode has its own score image. Its
+                    // one-row sampler runs after the window submission.
+                    sample.result = {};
+                    continue;
+                }
                 if (w == windows_.end() || !w->reads_scores || sample.drafts.size() >= w->rows)
                     throw std::logic_error("fixed KV cohort: no sampled window rows for the lane");
                 sample.lane = mixed ? first_score + w->offset : 0U;
+                if (!mixed) {
+                    if (classic != nullptr) throw std::logic_error("fixed KV cohort: duplicate sampled window");
+                    classic = &sample;
+                }
             }
-            decoder_->sample_slot_windows(samples, mixed);
+            if (mixed) decoder_->sample_slot_windows(samples, true);
+            else if (classic) decoder_->sample_slot_windows(std::span(classic, 1U), false);
         }
     }
     [[nodiscard]] bool samples_in_round() const override {
@@ -1515,6 +1528,12 @@ private:
         if (staged_rows > staged_limit)
             throw std::logic_error("fixed KV cohort: mixed verify exceeds its round budget");
         try {
+            if (staged_rows == 0U && !window_.empty()) {
+                // Every group is a scored anchor using the decode score image.
+                decode(tokens, top, true);
+                verify_pending_ = true;
+                return;
+            }
             // All-greedy mixed rounds already have the target's row order.
             // Only a companion score pass needs scratch and a scatter.
             auto packed_top = top;
@@ -1537,9 +1556,11 @@ private:
                 else decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
             } else if constexpr (requires { decoder_->stage_slot_rows(lanes, tokens, top, reads_scores, stops, keep); })
                 decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
-            else if constexpr (kSelectiveMixedScores)
-                decoder_->stage_slot_rows(mixed_lanes_, window_tokens_, packed_top, groups);
-            else if constexpr (kMixedScoreReads)
+            else if constexpr (kSelectiveMixedScores) {
+                // Companion anchors own the score reads when they are split out.
+                if (window_.empty()) decoder_->stage_slot_rows(mixed_lanes_, window_tokens_, packed_top, groups);
+                else decoder_->stage_slot_rows(lanes, window_tokens_, packed_top);
+            } else if constexpr (kMixedScoreReads)
                 decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores);
             else
                 decoder_->stage_slot_rows(lanes, window_tokens_, packed_top);

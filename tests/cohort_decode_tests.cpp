@@ -510,13 +510,19 @@ void test_named_block_lane() {
 
 class SampledWindowFixture final : public FakeBackend {
 public:
-    explicit SampledWindowFixture(bool batch, bool resident = false)
-        : FakeBackend(3U, 24U, 23U), batch_(batch), resident_(resident) {}
+    explicit SampledWindowFixture(bool batch, bool resident = false, std::uint32_t lanes = 3U,
+                                  std::uint32_t rows = 24U)
+        : FakeBackend(lanes, rows, 23U), batch_(batch), resident_(resident) {}
     [[nodiscard]] bool supports_final_logits() const override { return true; }
     [[nodiscard]] bool reads_window_rows() const override { return true; }
+    [[nodiscard]] bool samples_on_device() const override { return device_rows; }
     [[nodiscard]] bool samples_windows_in_round() const override { return batch_; }
     [[nodiscard]] bool device_drafts() const override { return true; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
+    [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
+        return group_prompts ? PrefillGroupCapacity{.members = lanes_, .rows = rows_}
+                             : CohortBackend::prompt_group_capacity();
+    }
 
     [[nodiscard]] bool supports_resident_sampled() const override { return resident_; }
     [[nodiscard]] bool proposes_in_round() const override { return resident_; }
@@ -560,6 +566,9 @@ public:
         ++row_reads;
         return sampler.decide(scores(lane, row), position, nullptr).token;
     }
+    std::uint32_t sample_final(std::uint32_t lane, strix::TokenSampler& sampler, std::uint64_t position) override {
+        return sample_row(lane, 0U, sampler, position);
+    }
 
     void propose(const CohortProposal& p, std::vector<std::uint32_t>& ids, std::vector<double>& prob) override {
         auto ctx = ctx_.at(p.lane);
@@ -583,8 +592,15 @@ public:
 
     void sample_windows(std::span<CohortSampleWindow> windows) override {
         max_sample_lanes = std::max(max_sample_lanes, windows.size());
+        std::size_t submission_rows = 0;
         for (auto& sample : windows) {
             if (sample.lane == 2U) continue;  // leave a window on the reference path
+            const auto rows = sample.drafts.size() + 1U;
+            if (submission_rows + rows > strix::spec::sampled_window_batch_max_rows) {
+                ++overflow_windows;
+                continue;
+            }
+            submission_rows += rows;
             for (std::uint32_t row = 0; row <= sample.drafts.size(); ++row) {
                 const bool has_draft = row < sample.drafts.size();
                 const auto draft = has_draft ? sample.drafts[row] : 0U;
@@ -605,7 +621,9 @@ public:
         }
     }
 
+    bool device_rows = false, group_prompts = false;
     std::size_t max_sample_lanes = 0, row_reads = 0, rejections = 0;
+    std::size_t overflow_windows = 0;
     std::size_t resident_passes = 0, resident_rows = 0, unavailable = 0;
 
 private:
@@ -663,6 +681,58 @@ void test_batched_sampled_windows() {
     }
     check(device.max_sample_lanes > 1U && device.row_reads > 0U && device.row_reads < reference.row_reads &&
           device.rejections > 0U, "batch has concurrent windows, a rejection and a reference fallback");
+}
+
+void test_wide_nonresident_sampled_windows() {
+    constexpr std::uint32_t lanes = 128U, rows = 768U;
+    SampledWindowFixture device(true, false, lanes, rows), reference(false, false, lanes, rows);
+    device.device_rows = reference.device_rows = true;
+    device.group_prompts = reference.group_prompts = true;
+    CohortConfig cfg;
+    cfg.max_num_seqs = lanes;
+    cfg.max_num_batched_tokens = rows;
+    cfg.prompt_group.max_members = lanes;
+    cfg.prompt_group.max_rows = rows;
+    cfg.prompt_slice = rows;
+    cfg.context_draft = false;
+    cfg.max_draft = 5U;
+    cfg.verify_first_device_draft = true;
+    cfg.prior = {1000.0, 0.01, 0.0, 0.0};
+    cfg.learn_cost = false;
+    cfg.round_arms.enabled = false;
+    CohortDecoder on(device, cfg), off(reference, cfg);
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        CohortRequest request;
+        request.id = lane;
+        request.prompt = {1U, 2U, 7U, lane % 23U};
+        request.max_tokens = 13U;
+        request.sampling.temperature = 0.6F;
+        request.sampling.seed = 123U + lane;
+        request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+        on.submit(request);
+        off.submit(request);
+    }
+    on.run();
+    off.run();
+    auto batched = on.take_finished();
+    auto solo_rows = off.take_finished();
+    std::ranges::sort(batched, {}, &CohortResult::id);
+    std::ranges::sort(solo_rows, {}, &CohortResult::id);
+    check(batched.size() == lanes && batched.size() == solo_rows.size(), "wide sampled windows all finish");
+    for (std::size_t i = 0; i < std::min(batched.size(), solo_rows.size()); ++i) {
+        const auto& a = batched[i];
+        const auto& b = solo_rows[i];
+        check(a.error.empty() && b.error.empty() && a.ids == b.ids && a.accepted == b.accepted &&
+              a.drafted == b.drafted && a.sampling_receipt == b.sampling_receipt,
+              "wide non-resident sampling preserves IDs, accepted prefixes and counters");
+    }
+    const bool wide = strix::envcfg::flag("STRIX_SERVE_BATCH_SAMPLED_WINDOWS_WIDE", false,
+                                          strix::EnvFlagMatch::exact);
+    check(device.max_total > strix::spec::sampled_window_batch_max_rows && device.resident_passes == 0U,
+          "wide test scores over one sampler submission in a non-resident verify");
+    check((device.overflow_windows == 0U) == wide,
+          "bounded window submissions avoid overflow fallback only with wide batching enabled");
+    std::cout << "wide sampled windows rows " << device.max_total << " overflow " << device.overflow_windows << '\n';
 }
 
 void test_sampled_resident_round() {
@@ -2700,6 +2770,7 @@ int main() {
     test_sampled_resident_lane();
     test_named_block_lane();
     test_batched_sampled_windows();
+    test_wide_nonresident_sampled_windows();
     test_sampled_resident_round();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);

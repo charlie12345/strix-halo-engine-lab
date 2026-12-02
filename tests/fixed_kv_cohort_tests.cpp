@@ -666,6 +666,51 @@ struct AloneWindowDecoder : WindowDecoder {
     [[nodiscard]] bool slot_window_alone() const { return true; }
 };
 
+struct ScoredWindowDecoder : WindowDecoder {
+    std::vector<std::uint32_t> window_picks;
+    [[nodiscard]] bool final_logits_supported() const { return true; }
+    [[nodiscard]] std::uint32_t logit_width() const { return 1U; }
+    void read_slot_logits(std::uint32_t row, std::span<float> out) const {
+        out.front() = static_cast<float>(model(history.at(last_slots.at(row))));
+    }
+    void read_slot_window_logits(std::uint32_t, std::uint32_t row, std::span<float> out) const {
+        out.front() = static_cast<float>(window_picks.at(row));
+    }
+    void stage_slot_window(std::uint32_t lane, std::span<const std::uint32_t> tokens,
+                           std::span<std::uint32_t> top, bool scores = false) {
+        WindowDecoder::stage_slot_window(lane, tokens, top);
+        check(scores, "classic window retains its score image");
+        window_picks.assign(top.begin(), top.end());
+    }
+    [[nodiscard]] bool samples_windows_in_round() const { return true; }
+    void sample_slot_windows(std::span<strix::serve::CohortSampleWindow> requests, bool mixed) {
+        check(!mixed && requests.size() == 1U && requests.front().lane == 0U,
+              "classic sampler receives only the staged window at offset zero");
+        requests.front().result = {1U, {window_picks.front()}};
+    }
+};
+
+void test_classic_window_and_companion_scores() {
+    FixedKvCohort<ScoredWindowDecoder> cohort(std::make_unique<ScoredWindowDecoder>(), 64U, 4U, 2U);
+    const std::uint32_t prompt[] = {30U};
+    cohort.prefill(0U, prompt, true);
+    cohort.prefill(1U, prompt, true);
+    const CohortGroup groups[] = {{0U, 1U, true}, {1U, 2U, true}};
+    const std::uint32_t tokens[] = {40U, 41U, 42U};
+    std::uint32_t top[3] = {};
+    cohort.verify(groups, tokens, top);
+    strix::serve::CohortSampleWindow samples[] = {
+        {0U, nullptr, 1U, {}, {}, {}}, {1U, nullptr, 1U, std::span(tokens).last(1U), {}, {}}
+    };
+    cohort.sample_windows(samples);
+    check(samples[0].result.keep == 0U && cohort.read_final_logits(0U).front() == static_cast<float>(top[0]),
+          "classic companion scores stay available to the one-row decision");
+    check(samples[1].result.keep == 1U && samples[1].result.last.token == top[1],
+          "classic window sampling uses its own score image");
+    const std::uint32_t keep[] = {1U, 1U};
+    cohort.commit(keep);
+}
+
 std::vector<std::uint32_t> solo_ids(const strix::serve::CohortRequest& request) {
     std::vector<std::uint32_t> h(request.prompt.begin(), request.prompt.end());
     std::vector<std::uint32_t> ids;
@@ -1304,6 +1349,64 @@ void test_retained_scores() {
     cohort.commit(kept);
 }
 
+struct SelectiveScoreDecoder : RetainedScoreDecoder {
+    std::uint32_t score_rows = 2U;
+    [[nodiscard]] std::uint32_t max_mixed_score_rows() const { return score_rows; }
+    using RetainedScoreDecoder::stage_slot_rows;
+    void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                         std::span<std::uint32_t> top, std::span<const CohortGroup> groups) {
+        check(lanes.size() == groups.size() && std::ranges::any_of(groups, &CohortGroup::reads_scores),
+              "selective scores cover all staged groups");
+        RetainedScoreDecoder::stage_slot_rows(lanes, tokens, top, true);
+    }
+    void decode_slots(std::span<const std::uint32_t> slots, std::span<const std::uint32_t> tokens,
+                      std::span<std::uint32_t> top) {
+        MixedDecoder::decode_slots(slots, tokens, top);
+        scores.assign(top.begin(), top.end());
+    }
+};
+
+void test_selective_scored_verify() {
+    auto decoder = std::make_unique<SelectiveScoreDecoder>();
+    auto& engine = *decoder;
+    FixedKvCohort<SelectiveScoreDecoder> cohort(std::move(decoder), 64U, 4U, 3U, {}, 12U);
+    const std::uint32_t prompt[] = {30U};
+    for (std::uint32_t lane = 0; lane < 3U; ++lane) cohort.prefill(lane, prompt, true);
+    const CohortGroup anchors[] = {{2U, 1U, true}, {0U, 1U, true}, {1U, 1U, true}};
+    const std::uint32_t pending[] = {31U, 32U, 33U};
+    std::uint32_t picked[3] = {};
+    cohort.verify(anchors, pending, picked);
+    check(engine.passes == 0U && engine.decode_passes == 1U, "score overflow uses only the anchor decode");
+    check(cohort.read_final_logits(2U).front() == static_cast<float>(picked[0]),
+          "score overflow publishes the anchor decode's scores");
+    const std::uint32_t all[] = {1U, 1U, 1U};
+    cohort.commit(all);
+
+    const auto histories = engine.history;
+    const CohortGroup groups[] = {{0U, 3U, false}, {2U, 1U, true}};
+    const std::uint32_t tokens[] = {34U, 35U, 36U, 37U};
+    std::uint32_t separate[4] = {}, together[4] = {};
+    cohort.verify(groups, tokens, separate);
+    check(engine.passes == 1U && engine.decode_passes == 2U,
+          "unretained anchor scores use the companion decode");
+    check(cohort.read_final_logits(2U).front() == static_cast<float>(separate[3]),
+          "the companion decode publishes the scored anchor");
+    const std::uint32_t keep[] = {2U, 1U};
+    cohort.commit(keep);
+    const auto committed = engine.history;
+
+    engine.history = histories;
+    engine.score_rows = 4U;
+    cohort.verify(groups, tokens, together);
+    check(engine.passes == 2U && engine.decode_passes == 2U,
+          "retained anchor scores and draft rows share one forward");
+    check(std::ranges::equal(separate, together) &&
+          cohort.read_final_logits(2U).front() == static_cast<float>(together[3]),
+          "the mixed score pass has identical picks and anchor score");
+    cohort.commit(keep);
+    check(engine.history == committed, "the mixed score pass commits the same per-lane prefixes");
+}
+
 MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft,
                    std::vector<std::uint32_t> by_live, bool priced = false) {
     using strix::serve::CohortConfig;
@@ -1719,11 +1822,13 @@ int main() {
     test_prefill_route_selected();
     test_prompt_group();
     test_verify_windows();
+    test_classic_window_and_companion_scores();
     test_lane_binding();
     test_mixed_switches_default_off();
     test_mixed_pass();
     test_mixed_scores();
     test_retained_scores();
+    test_selective_scored_verify();
     if (failures != 0) {
         std::fprintf(stderr, "fixed-kv-cohort: %d failures\n", failures);
         return EXIT_FAILURE;

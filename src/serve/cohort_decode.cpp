@@ -1690,19 +1690,36 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
     // A surviving lane may still have a native round drafter after the
     // other requests drain, even when it has no solo drafter binding.
-    const bool batch_policy = lane_speculation.enabled && lane_speculation.batch_verify &&
+    const bool ordinary_batch_policy = lane_speculation.enabled && lane_speculation.batch_verify &&
         (live_lanes > 1U || (plan.decode_lanes.size() == 1U && backend_.device_drafts() &&
                              !backend_.lane_speculation_ready(plan.decode_lanes.front())));
+    // A prompt rider and a legacy lane verify cannot share a forward. Use the
+    // same proposal and commit path as a batched arm when the backend admits
+    // mixed windows and the lanes use greedy target decisions.
+    const auto co_forward_lane_speculation = [] {
+        static const bool enabled = envcfg::flag("STRIX_SERVE_CO_FORWARD_LANE_SPECULATION", false, EnvFlagMatch::exact);
+        return enabled;
+    };
+    const auto greedy_lane = [&](std::uint32_t id) {
+        const auto& lane = *lanes_[id];
+        return !lane.sampler && !lane.request.selection;
+    };
+    const bool mixed_lane_policy = !ordinary_batch_policy && speculate && config_.unified_token_budget &&
+        mixed_windows && !plan.decode_lanes.empty() && co_forward_lane_speculation() &&
+        (!lane_speculation.model_only || backend_.device_drafts()) &&
+        std::ranges::all_of(plan.decode_lanes, greedy_lane);
+    const bool batch_policy = ordinary_batch_policy || mixed_lane_policy;
     const bool adaptive_geometry = config_.adaptive_draft_depth && !any_ride && !config_.uniform_verify_windows &&
         plan.decode_lanes.size() >= spec::kAdaptiveDraftMinLanes && backend_.max_batch_verify_rows() > 1U &&
-        std::ranges::all_of(plan.decode_lanes, [&](std::uint32_t id) {
-            const auto& lane = *lanes_[id];
-            return !lane.sampler && !lane.request.selection;
-        });
-    auto joint_rows = batch_policy
-        ? std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_tokens}) : 0U;
-    if (batch_policy && lane_speculation.single_verify_pass)
-        joint_rows = std::min(joint_rows, backend_.max_batch_verify_rows());
+        std::ranges::all_of(plan.decode_lanes, greedy_lane);
+    std::uint32_t joint_rows = 0U;
+    if (mixed_lane_policy) {
+        joint_rows = std::min({backend_.rows_per_round(), decode_tokens, mixed_budget - rider_rows,
+                               fwd.unified_verify_rows == 0U ? mixed_budget : fwd.unified_verify_rows});
+    } else if (ordinary_batch_policy) {
+        joint_rows = std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_tokens});
+        if (lane_speculation.single_verify_pass) joint_rows = std::min(joint_rows, backend_.max_batch_verify_rows());
+    }
     const bool batch_available = (!any_ride || (config_.unified_token_budget && mixed_windows)) && !plan.decode_lanes.empty() &&
                                  joint_rows > plan.decode_lanes.size();
     if (batch_policy) speculate = speculate && batch_available;
@@ -2047,7 +2064,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // The adaptive policy reserves the anchors itself and buys depth within
     // the same spare rows, so it starts from the configured maximum.
     auto draft_cap = std::min(adaptive ? config_.max_draft : max_draft_for_live(config_, live_lanes), spare);
-    if (batch_policy) {
+    if (mixed_lane_policy && batch_speculate) {
+        // A lane-only policy can have zero ordinary round depth. Its own
+        // depth remains bounded by the unified verify grant.
+        const auto lane_cap = std::min(spec_rows, lane_spec_rows_) - 1U;
+        if (config_.max_draft == 0U) draft_cap = spare;
+        draft_cap = std::min({draft_cap, lane_cap, joint_rows - width});
+    } else if (batch_policy) {
         draft_cap = batch_speculate
             ? std::min({draft_cap, spec_rows - 1U, joint_rows - static_cast<std::uint32_t>(n)}) : 0U;
     }
@@ -2139,7 +2162,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         auto window = backend_.max_window(decode_ids[k]);
         if (co_forward && config_.unified_token_budget && fwd.unified_window_rows != 0U)
             window = std::min(window, fwd.unified_window_rows);
-        const auto window_cap = batch_speculate
+        const auto window_cap = batch_speculate && !mixed_lane_policy
             ? std::min(window, backend_.max_batch_verify_rows()) : window;
         rooms[k] = spec::round_proposal_room({left, room_pos, window_cap, draft_cap, one_row});
     }
@@ -2566,17 +2589,46 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 base += groups[k].rows;
             }
             if (!sample_windows.empty()) {
+                std::size_t sample_passes = 0;
                 if (batch_sampled_windows) {
-                    backend_.sample_windows(sample_windows);
+                    static const bool batch_wide_sampled_windows =
+                        envcfg::flag("STRIX_SERVE_BATCH_SAMPLED_WINDOWS_WIDE", false, EnvFlagMatch::exact);
+                    auto pending = std::span(sample_windows);
+                    if (batch_wide_sampled_windows && !resident_sampled && !scored_commit &&
+                        std::ranges::all_of(sample_windows, [&](const CohortSampleWindow& sample) {
+                            return sample.sampler->coupled() &&
+                                sample.sampler->options().force_reject_row == TokenSamplerOptions::forced_rejection_off &&
+                                backend_.samples_policy_on_device(sample.sampler->policy());
+                        })) {
+                        // Keep a window intact. The shared CUDA and HIP sampler
+                        // can consume this many score rows in one submission.
+                        // A host rejection sampler keeps its existing draws.
+                        std::size_t count = 0, rows = 0;
+                        for (const auto& sample : sample_windows) {
+                            const auto next = sample.drafts.size() + 1U;
+                            if (rows + next > spec::sampled_window_batch_max_rows) {
+                                backend_.sample_windows(pending.first(count));
+                                pending = pending.subspan(count);
+                                ++sample_passes;
+                                count = rows = 0;
+                            }
+                            ++count;
+                            rows += next;
+                        }
+                    }
+                    backend_.sample_windows(pending);
+                    ++sample_passes;
                 } else {
                     // The scored commit route keeps the device policy in the
                     // A/B reference arm and submits one window at a time.
                     for (auto& sample : sample_windows) backend_.sample_windows(std::span(&sample, 1U));
+                    sample_passes = sample_windows.size();
                 }
                 if (config_.trace_steps) {
                     const auto settled = std::ranges::count_if(sample_windows, [](const auto& w) { return w.result.keep != 0U; });
-                    std::fprintf(stderr, "cohort sampled windows lanes=%zu settled=%zu mode=%s\n", sample_windows.size(),
-                                 static_cast<std::size_t>(settled), batch_sampled_windows ? "batch" : "one");
+                    std::fprintf(stderr, "cohort sampled windows lanes=%zu settled=%zu mode=%s passes=%zu\n",
+                                 sample_windows.size(), static_cast<std::size_t>(settled),
+                                 batch_sampled_windows ? "batch" : "one", sample_passes);
                 }
             }
         }

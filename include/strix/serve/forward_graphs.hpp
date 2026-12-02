@@ -94,10 +94,12 @@ private:
     return envcfg::flag(setting, production_default && forward_graphs_enabled(), EnvFlagMatch::exact);
 }
 
-// A caller that required replay before automatic admission can retain that
-// default. The explicit scalar switch takes precedence over either default.
-[[nodiscard]] inline bool resolve_hip_resident_step_replay(bool resident_requested, bool run_ahead, kv::Form form) {
-    const bool automatic = form == kv::Form::bf16 && !run_ahead && forward_graphs_enabled();
+// A paged binding can use the same staged descriptor as BF16 once its
+// KV layout is admitted for windows. The explicit scalar switch also
+// controls callers that request replay for a resident drafter.
+[[nodiscard]] inline bool resolve_hip_resident_step_replay(bool resident_requested, bool run_ahead, kv::Form form,
+                                                           bool paged_window_supported = false) {
+    const bool automatic = (form == kv::Form::bf16 || paged_window_supported) && !run_ahead && forward_graphs_enabled();
     return envcfg::flag("STRIX_DECODE_STEP_REPLAY", resident_requested || automatic);
 }
 

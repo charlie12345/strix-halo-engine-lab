@@ -44,9 +44,11 @@ public:
 #endif
 
     [[nodiscard]] static bool resolve_step_graphs(bool resident_requested = false,
-                                                  [[maybe_unused]] kv::Form form = kv::Form::bf16) {
+                                                  [[maybe_unused]] kv::Form form = kv::Form::bf16,
+                                                  [[maybe_unused]] bool paged_window_supported = false) {
 #if defined(__HIPCC__)
-        return resolve_hip_resident_step_replay(resident_requested, dist::hip_run_ahead_enabled(), form);
+        return resolve_hip_resident_step_replay(resident_requested, dist::hip_run_ahead_enabled(), form,
+                                                paged_window_supported);
 #else
         return resident_requested || default_step_graphs;
 #endif

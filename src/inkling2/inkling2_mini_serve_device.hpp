@@ -174,7 +174,8 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));
             const bool step_graphs = MiniForwardBackend::resolve_step_graphs(
-                resident_draft && exec::resident_draft_verify_requested(), mini_kv_form(opt.kv));
+                resident_draft && exec::resident_draft_verify_requested(), mini_kv_form(opt.kv),
+                opt.kv_paged && kv_windows);
 
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its
@@ -359,9 +360,9 @@ inline MiniServeCohort make_mini_device_cohort(
             const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             const auto round_rows = row_plan.round_rows(offered_round);
             const bool request_weights = weight_selection.per_request && calibrated;
-            // The governed HIP FAST pack changes only decode. Bind its ordinary
+            // The governed HIP pack changes only decode. Bind its ordinary
             // BF16 prompt identity when no alternate prompt arithmetic is selected.
-            if (kServeHip && (live_experts || (request_weights && decode_only_pack && opt.tier == profile::Name::fast)) &&
+            if (kServeHip && (live_experts || (request_weights && decode_only_pack)) &&
                 opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
                 !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
                 decoder->bind_decode_only_weight_routes();

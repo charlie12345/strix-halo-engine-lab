@@ -115,8 +115,9 @@ public:
     }
 
     static constexpr bool default_step_graphs = Programs::default_step_graphs;
-    [[nodiscard]] static bool resolve_step_graphs(bool resident_requested = false, kv::Form form = kv::Form::bf16) {
-        return Programs::resolve_step_graphs(resident_requested, form);
+    [[nodiscard]] static bool resolve_step_graphs(bool resident_requested = false, kv::Form form = kv::Form::bf16,
+                                                  bool paged_window_supported = false) {
+        return Programs::resolve_step_graphs(resident_requested, form, paged_window_supported);
     }
 
     static constexpr bool kBackendHip =

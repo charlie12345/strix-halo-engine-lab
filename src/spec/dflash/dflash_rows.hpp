@@ -380,6 +380,11 @@ struct BatchEdgeScores {
     }
 };
 
+[[nodiscard]] inline const float* path_score_storage(unsigned selector_rank, bool tail_overlap,
+                                                     const float* unary, const float* edges) noexcept {
+    return selector_rank == 0U && tail_overlap ? unary : edges;
+}
+
 // Greedy path over the edge scores (one thread): the argmax per step from the chosen predecessor (ties: lower index).
 // Without a selector (K = 1 candidates per row) it is the per-row argmax.
 struct GreedyPath {

@@ -753,7 +753,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     const bool lanes_screened = !screen_replaced_by_compact(ResidentAppendKind::decode, rows) &&
                                 verify_lanes_pick_ && !reads_scores && rows > 1U && rows <= verify_screen_lanes();
 #endif
-    select_lowbit_cohort(groups_, rows);
+    select_lowbit_cohort(groups_, {.live_lanes = rows, .physical_rows = rows});
     Forward forward(backend_, workspace());
     const auto batch = [&] {
         forward.template append_batch<true>(groups_, rows, embeddings, hidden, [&] {
@@ -889,7 +889,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         // Verify routing gives each packed row the decode MoE and attention arithmetic.
         const auto kind = kind_of(rows);
         const auto groups = std::span<const AppendGroup>(groups_).subspan(first, rows);
-        select_lowbit_cohort(groups, lanes);
+        select_lowbit_cohort(groups, {.live_lanes = lanes, .physical_rows = rows});
         // Head (Model::served_pass_screened): a one-pass cohort whose scores nobody reads picks through the lanes
         // form of the EXACT screened head; its score rows are recomputed on a read (pending_scores_ below).
         screened = Model::served_pass_screened(served_lanes_pick_, reads_scores,
@@ -1570,7 +1570,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     reserve_staged_logits(host_logits.size());
     settle_pending_scores(pick_next && verify_top.size() <= 1U);
     const auto context = kind == ResidentAppendKind::verify ? 0U : state.committed() + rows;
-    select_lowbit_arithmetic(kind, context, 1U, rows);
+    select_lowbit_arithmetic(kind, context, {.live_lanes = 1U, .physical_rows = rows});
     const bool multi_pick = verify_top.size() > 1U;
     if (multi_pick && !verify_greedy_) {
         if (!verify_logits_) verify_logits_.emplace(std::size_t{max_verify_rows()} * kLogitPitch);
@@ -1901,7 +1901,6 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     const auto kind = rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
 #endif
     pass_ids_.assign(ids.begin(), ids.end());
-    select_lowbit_cohort(groups_, rows);
 #if defined(__HIPCC__)
     const bool lanes_screened = Model::served_pass_screened(served_lanes_pick_, reads_scores,
         screen_replaced_by_compact(ResidentAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
@@ -1912,7 +1911,9 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         reads_scores, rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
     const auto width = dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));
-    const auto bucket = width == 0U ? rows : width;
+    const auto calibration = ResidentLowBitShape::mixed_pass(lanes, rows, width);
+    select_lowbit_cohort(groups_, calibration);
+    const auto bucket = calibration.physical_rows;
     const auto cohort_width = width == 0U ? rows : 0U;
     auto* graphs = width == 0U ? nullptr : &backend_.programs().mixed_graphs(mixed_verify_rows_);
     const auto captures_before = graphs ? graphs->instantiations() : 0U;
@@ -1991,6 +1992,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         }
         if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs, store_taps);
         if (!graphed) {
+            if (bucket != rows) select_lowbit_cohort(groups_, ResidentLowBitShape::mixed_pass(lanes, rows, 0U));
             forward.run_batch(groups_, rows, embeddings, hidden, [&] {
                 embed(pass_ids_, embeddings, rows, kind, rows);
             });

@@ -2077,7 +2077,8 @@ private:
     }
 
     [[nodiscard]] const float* path_scores() const {
-        return c_.selector_rank == 0U && serve::resident_tail_overlap_enabled() ? unary_.data() : edges_.data();
+        return row_ops::path_score_storage(c_.selector_rank, serve::resident_tail_overlap_enabled(),
+                                           unary_.data(), edges_.data());
     }
 
     void project_round_context(std::span<const LaneRequest> lanes, const RoundDraftNext* next) {
@@ -2132,11 +2133,12 @@ private:
             device_ops::transform(std::size_t{blocks} * depth * K * K,
                 device_ops::BatchEdgeScores{edge_scores(0U, 0U), lanes, depth}, stream_, "DFlash batch selector scores");
         }
+        const auto* scores = path_scores();
         if (sampled) {
-            device_ops::transform(blocks, device_ops::BatchPaths<true>{edges_.data(), cand_.data(), lanes, depth,
+            device_ops::transform(blocks, device_ops::BatchPaths<true>{scores, cand_.data(), lanes, depth,
                 K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch sample paths");
         } else {
-            device_ops::transform(blocks, device_ops::BatchPaths<false>{path_scores(), cand_.data(), lanes, depth,
+            device_ops::transform(blocks, device_ops::BatchPaths<false>{scores, cand_.data(), lanes, depth,
                 K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch greedy paths");
         }
     }

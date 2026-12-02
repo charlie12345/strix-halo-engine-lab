@@ -625,6 +625,32 @@ void test_batched_proposals() {
     expect(failure != 0U, "invalid draft sampling parameters flag the reply");
 }
 
+void test_selectorless_batch_scores() {
+    constexpr unsigned lanes = 2U, depth = 2U, vocab = 17U;
+    const std::array<LaneInput, lanes> inputs{{{0U, 5U, depth, 0.6}, {1U, 9U, depth, 0.0}}};
+    const std::array<std::uint32_t, lanes * depth> ids{3U, 7U, 11U, 13U};
+    const std::array<float, lanes * depth> unary{-2.0F, 4.0F, 5.0F, -3.0F};
+    auto edges = unary;
+    edges.fill(std::numeric_limits<float>::quiet_NaN());
+    std::array<std::uint32_t, lanes * depth> picked{}, scalar{};
+    std::array<float, lanes * depth> confidence{}, scalar_confidence{};
+    unsigned failure = 0U;
+
+    run(lanes, BatchPaths<true>{path_score_storage(0U, true, unary.data(), edges.data()), ids.data(),
+        inputs.data(), depth, 1U, vocab, picked.data(), confidence.data(), &failure});
+    for (unsigned lane = 0U; lane < lanes; ++lane) {
+        const auto first = lane * depth;
+        GreedyPath{unary.data() + first, ids.data() + first, depth, 1U,
+                   scalar.data() + first, scalar_confidence.data() + first}(0U);
+    }
+    expect(picked == scalar && picked == ids && failure == 0U, "selectorless sampled batch preserves IDs");
+    expect(confidence == scalar_confidence && std::ranges::all_of(confidence, [](float p) { return p == 1.0F; }),
+           "selectorless sampled batch reads valid unary confidence with poisoned edge storage");
+    expect(path_score_storage(0U, false, unary.data(), edges.data()) == edges.data() &&
+           path_score_storage(8U, true, unary.data(), edges.data()) == edges.data(),
+           "selector scores or a completed unary copy use edge storage");
+}
+
 }  // namespace
 
 int main() {
@@ -639,6 +665,7 @@ int main() {
     test_widen_round_taps();
     test_selector();
     test_batched_proposals();
+    test_selectorless_batch_scores();
     if (failures) {
         std::fprintf(stderr, "spec_dflash_rows_tests: %d failures\n", failures);
         return 1;

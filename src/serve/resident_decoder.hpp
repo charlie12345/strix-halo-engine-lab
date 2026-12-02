@@ -9,6 +9,7 @@
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
+#include "strix/serve/resident_lowbit_calibration.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -1157,9 +1158,11 @@ public:
         for (unsigned rows = 2U; rows <= width; rows *= 2U)
             if (backend_.lowbit_applies(ResidentAppendKind::verify, rows) != compact) return false;
         if (!compact || !lowbit_timing_) return true;
-        const auto plain = resolve_lowbit_arithmetic(ResidentAppendKind::decode, std::uint64_t{first} + 1U, 1U, 1U);
+        const auto plain = resolve_lowbit_arithmetic(ResidentAppendKind::decode, std::uint64_t{first} + 1U,
+                                                     {.live_lanes = 1U, .physical_rows = 1U});
         for (unsigned rows = 2U; rows <= width; rows *= 2U)
-            if (resolve_lowbit_arithmetic(ResidentAppendKind::verify, 0U, 1U, rows) != plain) return false;
+            if (resolve_lowbit_arithmetic(ResidentAppendKind::verify, 0U,
+                                          {.live_lanes = 1U, .physical_rows = rows}) != plain) return false;
         return true;
     }
 
@@ -1206,7 +1209,7 @@ public:
         auto& state = slots_.front()->state();
         pending_scores_ = {};
         last_logit_rows_ = 0U;
-        select_lowbit_arithmetic(ResidentAppendKind::verify, 0U, 1U, width);
+        select_lowbit_arithmetic(ResidentAppendKind::verify, 0U, {.live_lanes = 1U, .physical_rows = width});
         const auto elements = std::size_t{width} * Model::hidden_width;
         const auto embeddings = embeddings_.span().first(elements);
         const auto ws = workspace(&state);
@@ -1747,12 +1750,12 @@ private:
     }
 
     [[nodiscard]] core::LowBitArithmetic resolve_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context,
-                                                                  unsigned lanes, unsigned rows) const {
+                                                                  ResidentLowBitShape shape) const {
         const auto phase = kind == ResidentAppendKind::prefill ? profile::Phase::prefill : profile::Phase::decode;
         const std::string route = " packed=" + std::to_string(backend_.packed_decode()) +
             " tail=" + std::to_string(tail_rows_) + " served=" + std::to_string(served_cli_route_) +
             " graphs=" + std::to_string(backend_.programs().step_graphs());
-        return lowbit_timing_->select(phase, context, lanes, rows, prefill_rows_, route);
+        return lowbit_timing_->select(phase, context, shape.live_lanes, shape.physical_rows, prefill_rows_, route);
     }
 
     // A selector for a decode-only pack has no effect on a BF16 pass.
@@ -1760,19 +1763,18 @@ private:
         return lowbit_timing_ && !decode_only_weight_routes_;
     }
 
-    void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
-        if (lowbit_timing_ && (!decode_only_weight_routes_ || backend_.lowbit_applies(kind, rows)))
-            backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, lanes, rows));
+    void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, ResidentLowBitShape shape) {
+        if (lowbit_timing_ && (!decode_only_weight_routes_ || backend_.lowbit_applies(kind, shape.physical_rows)))
+            backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, shape));
     }
 
-    void select_lowbit_cohort(std::span<const AppendGroup> groups, unsigned lanes) {
+    void select_lowbit_cohort(std::span<const AppendGroup> groups, ResidentLowBitShape shape) {
         if (!lowbit_timing_ || incumbent_decode_weight_route()) return;
         const auto context = groups.front().state->committed();
         const bool uniform = std::ranges::all_of(groups, [context](const auto& group) {
             return group.state->committed() == context;
         });
-        backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(ResidentAppendKind::decode,
-            uniform ? context + 1U : 0U, lanes, static_cast<unsigned>(groups.size())));
+        backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(ResidentAppendKind::decode, uniform ? context + 1U : 0U, shape));
     }
 
     [[nodiscard]] static unsigned checked_pick(unsigned selected) {
@@ -2701,7 +2703,8 @@ private:
                       (static_cast<std::uint64_t>(sampled_inputs.picks != nullptr) << 3U) |
                       (static_cast<std::uint64_t>(resident) << 2U) |
                       static_cast<std::uint64_t>(backend_.compact_weight_format()),
-            .profile = (static_cast<std::uint64_t>(kind) << 32U) |
+            .profile = (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 40U) |
+                       (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
             .arena_epoch = draft_key, .capture_output = true};
         const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;

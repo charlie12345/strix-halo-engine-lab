@@ -534,6 +534,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         config_.lane_speculation.select_by_live = false;
         config_.adaptive_draft_depth = false;
         config_.price_mixed_rows = false;
+    }
+    if (config_.exact_schedule || config_.deterministic_mixed_rounds) {
         config_.round_arms.enabled = false;
         config_.learn_cost = false;
     }

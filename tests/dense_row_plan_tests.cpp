@@ -8,6 +8,7 @@
 #include "cuda/core/dense/bf16_row_abi.hpp"
 #include "cuda/core/dense/row_plan.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
+#include "strix/serve/resident_lowbit_calibration.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,25 @@
 namespace {
 
 enum class Status { ok, failed };
+
+bool check_mixed_lowbit_shape() {
+    using strix::serve::ResidentLowBitShape;
+    using strix::session::SlotRows;
+    const auto live_rows = [](std::span<const SlotRows> lanes) {
+        unsigned rows = 0U;
+        for (const auto& lane : lanes) rows += lane.rows;
+        return rows;
+    };
+    const std::array<SlotRows, 7U> ragged{{{0U, 1U}, {2U, 2U}, {4U, 3U}, {5U, 1U}, {6U, 2U}, {7U, 3U}, {8U, 4U}}};
+    const std::array<SlotRows, 8U> wide{{{1U, 7U}, {2U, 7U}, {3U, 7U}, {4U, 7U}, {5U, 7U}, {6U, 7U}, {7U, 7U}, {8U, 7U}}};
+    const auto seven = ResidentLowBitShape::mixed_pass(ragged, live_rows(ragged), 0U);
+    const auto eight = ResidentLowBitShape::mixed_pass(wide, live_rows(wide), 64U);
+    const auto eager = ResidentLowBitShape::mixed_pass(wide, live_rows(wide), 0U);
+    if (seven.live_lanes == 7U && seven.physical_rows == 16U && eight.live_lanes == 8U && eight.physical_rows == 64U &&
+        eager.live_lanes == 8U && eager.physical_rows == 56U) return true;
+    std::cerr << "mixed low-bit calibration must use live lane count and executed width\n";
+    return false;
+}
 
 bool check_row_chunks() {
     std::vector<std::pair<unsigned, unsigned>> chunks;
@@ -947,7 +967,7 @@ int main() {
         !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() ||
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||
         !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split() ||
-        !check_resident_warp_k() || !check_resident_dense_rows()) {
+        !check_resident_warp_k() || !check_resident_dense_rows() || !check_mixed_lowbit_shape()) {
         std::cerr << "Dense row or projection chunk policy failed\n";
         return 1;
     }

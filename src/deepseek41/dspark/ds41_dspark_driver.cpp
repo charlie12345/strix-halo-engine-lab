@@ -152,6 +152,20 @@ void BatchWindowController::seed(const BinTable& seen, const BinTable& hits) {
         }
 }
 
+void BatchWindowController::seed_serving_prior() {
+    // The measured acceptance prior (pseudo-observations, capped at 32 per cell; depth x confidence bin, bins
+    // < -2, -2, -1, 0, 1, 2, 4, >= 8) from full-window DSpark runs of this model and drafter (held-out route statistics),
+    // and the request's own evidence at weight 4 (design notes)
+    static constexpr BinTable prior_seen = {{
+        {8, 32, 32, 32, 32, 32, 32, 32}, {0, 11, 32, 32, 32, 32, 32, 32}, {0, 8, 32, 32, 32, 32, 32, 32},
+        {0, 9, 31, 32, 32, 32, 32, 32}, {0, 4, 31, 32, 22, 32, 32, 31}}};
+    static constexpr BinTable prior_hits = {{
+        {0, 4, 11, 18, 28, 31, 31, 32}, {0, 3, 16, 20, 29, 32, 32, 32}, {0, 2, 14, 22, 28, 31, 32, 32},
+        {0, 3, 17, 28, 27, 32, 31, 32}, {0, 1, 8, 30, 21, 28, 31, 31}}};
+    seed(prior_seen, prior_hits);
+    set_request_weight(4.0);
+}
+
 void BatchWindowController::reset(std::uint32_t slot) {
     slot_seen_.at(slot).fill(0U);
     slot_hits_.at(slot).fill(0U);

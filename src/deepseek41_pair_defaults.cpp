@@ -11,6 +11,7 @@
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/serve/decode_route.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 
@@ -493,7 +494,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         automatic_cohort = !has(user, "--serve-route") && !baseline && !native_features;
         // Keep space for anchors and draft rows in one physical pass even when
         // DSpark is off. An explicit width still selects the A/B control.
-        const bool cohort = route == "cohort" || automatic_cohort;
+        const bool cohort = route == serve::decode_route_name(serve::DecodeRoute::cohort) ||
+            route == serve::decode_route_name(serve::DecodeRoute::automatic) || automatic_cohort;
         if (cohort) put("STRIX_DS41_BATCH_ROWS16", "1");
         r.serve_prefill_group = serve_prefill_group_policy(cohort, env).describe();
     }
@@ -576,7 +578,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     }
     if (app == App::serve) {
         def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
-        if (automatic_cohort) def.insert(def.end(), {"--serve-route", "cohort"});
+        if (automatic_cohort)
+            def.insert(def.end(), {"--serve-route", std::string(serve::decode_route_name(serve::DecodeRoute::automatic))});
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
             model.empty()) {
         } else if (strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {

@@ -194,6 +194,7 @@ public:
     void seed(const BinTable& seen, const BinTable& hits);
     // Stage 2 with the request's own evidence: P(depth) = (its hits + w * pooled) / (its verified + w); 0 = off.
     void set_request_weight(double w) noexcept { request_weight_ = w; }
+    void seed_serving_prior();
 
 private:
     // the best rows per request for expected tokens expected[i][R - 1] under the budget; the step pays `drafting`

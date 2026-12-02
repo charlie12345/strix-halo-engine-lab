@@ -22,7 +22,8 @@
 //       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 1024]
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
 //       [--connect-timeout 60] [--peer-timeout 60]
-//       [--prefill-path rows|device] [--prefill-rows 4096] [--prefill-min 0] [--vision VISION.gguf]
+//       [--serve-route auto|native|cohort] [--prefill-path rows|device] [--prefill-rows 4096] [--prefill-min 0]
+//       [--vision VISION.gguf]
 //       [--prefix-cache-mb 512] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1] [--import-timeout-ms 300000]
 //       [--prefix-cache-dir DIR [--prefix-cache-disk-mb 0]] [--prefix-before-tail] [--prefix-session-snapshots]
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
@@ -259,10 +260,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t hetero_cut = 22, hetero_groups = 2;
     std::string deploy;
     bool deploy_check = false;
-    // --serve-route native|cohort (both ranks): cohort = the shared multi-request decoder (CohortSession over
-    // CohortDecoder, ReplicatedCohort on the pair, the shared KV home when --prefix-cache-mb is set) instead of the
-    // native lead / follow scheduler. Text requests.
-    bool cohort = false;
+    // Auto and cohort share the text server and its KV owner. Native also supports the legacy session and handoff APIs.
+    serve::DecodeRoute decode_route = serve::DecodeRoute::native;
+    [[nodiscard]] bool cohort() const { return decode_route != serve::DecodeRoute::native; }
     bool cohort_lane_spec = false;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
@@ -467,8 +467,9 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
     const std::uint64_t flags = (a.tp ? 1U : 0U) | (dspark_coop_on() ? 2U : 0U) | (a.device_prefill ? 4U : 0U) |
         (a.engram_direct ? 8U : 0U) | (direct ? 16U : 0U) | (a.prefix_before_tail ? 32U : 0U) |
         (a.prefix_session ? 64U : 0U) | (a.prefix_inrun ? 128U : 0U) | (a.prefix_dir.empty() ? 0U : 256U) |
-        (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort ? 1024U : 0U) |
-        (a.cohort && a.no_spec ? 2048U : 0U) | (a.cohort_lane_spec ? 4096U : 0U);
+        (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort() ? 1024U : 0U) |
+        (a.cohort() && a.no_spec ? 2048U : 0U) | (a.cohort_lane_spec ? 4096U : 0U) |
+        (a.decode_route == serve::DecodeRoute::automatic ? 8192U : 0U);
     c.contract = {fnv(a.deployment_plan ? a.group_id + "/" + a.deployment_plan->hash() : a.group_id), a.epoch,
                   (std::uint64_t{a.layers} << 32U) | a.pool, flags, a.prefix_cache_mb, a.prefix_disk_mb,
                   (std::uint64_t{a.prefix_block} << 32U) | (a.prefix_inrun ? a.prefix_inrun_reach : 0U),
@@ -590,7 +591,7 @@ const serve::PrefillGroupPolicy& prefill_group_policy() {
 const serve::PrefillGroupPolicy& route_group_policy(const Args& a) {
     static const auto sized = strix::deepseek41::pair_defaults::serve_prefill_group_policy(
         true, [](const char* key) { return strix::envcfg::text(key); });
-    return a.cohort ? sized : prefill_group_policy();
+    return a.cohort() ? sized : prefill_group_policy();
 }
 
 // DAYAUDIT 4: both ranks right after building their prefill (before the disk reconcile), with the prefill present on
@@ -4469,6 +4470,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         throw std::invalid_argument("--serve-route cohort serves text requests on the device prefill path: no --vision, "
                                     "--hetero-listen, --import-frames or session options on this route");
     const auto draft_ranks = a.cohort_lane_spec ? a.dspark_ranks : 0U;
+    const auto route = serve::decode_route_name(a.decode_route);
     if (draft_ranks != 0U) dog.pause(true);
     std::unique_ptr<CohortDspark> drafter;
     if (rank < draft_ranks) {
@@ -4504,11 +4506,17 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.max_draft = a.no_spec ? 0U : BatchForward::max_rows - 1U;
     cc.rank = rank;
     cc.draft_ranks = draft_ranks;
+    cc.local_slot_proposal_rounds = serve::local_slot_proposal_rounds_enabled();
+    cc.keep_draft_probes = strix::spec::continuous_draft_probes_enabled();
+    cc.decode_route = a.decode_route;
+    cc.native_calibration = strix::envcfg::flag("STRIX_DS41_DSPARK_CALIB", serve_warm_on());
     cc.draft_live = draft_ranks != 0U ? a.dspark_max_inflight : 0U;
     cc.context_draft = !a.no_spec && strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
     cc.price_mixed_rows = draft_ranks != 0U && strix::serve::mixed_row_cost_enabled(true);
-    if (draft_ranks != 0U && a.dspark_window.starts_with("fixed:"))
-        cc.max_draft = static_cast<std::uint32_t>(a.dspark_window.back() - '1');
+    if (draft_ranks != 0U && a.dspark_window.starts_with("fixed:")) {
+        cc.native_fixed_rows = static_cast<std::uint32_t>(a.dspark_window.back() - '0');
+        cc.max_draft = cc.native_fixed_rows - 1U;
+    }
     if (a.prefix_cache_mb != 0U && a.prefix_block % BatchForward::max_rows == 0U) cc.prefix_block = a.prefix_block;
     if (group_pair.policy.groups()) {
         cc.group = group_pair.capacity;
@@ -4519,6 +4527,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     replica.local_ops = true;          // commit and release touch rank-local state only (positions, slot room)
     replica.collective_reads = true;  // sampling and split-owner DSpark proposals use both ranks
     replica.local_proposals = draft_ranks != 2U;
+    replica.local_slot_proposal_rounds = cc.local_slot_proposal_rounds;
     // GPU-direct: a receive posted early for a guessed next exchange must not outlive an idle period (the driver's DMA
     // deadline resets the host interface): both ranks quiesce at each idle keepalive and after the last message, as the
     // native lead's quiesce command does when it goes idle.
@@ -4540,7 +4549,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         ready.set("rank", serve::Json(1));
         ready.set("group_id", serve::Json(a.group_id));
         ready.set("epoch", serve::Json(a.epoch));
-        ready.set("route", serve::Json("cohort"));
+        ready.set("route", serve::Json(std::string(route)));
         event(ready);
         const auto rounds = serve::follow_cohort(*local, comm.transport(), replica);
         if (comm_direct) fwd.quiesce();
@@ -4595,8 +4604,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     }
     cohort.configure_api(config);
     config.capabilities_extra = [existing = std::move(config.capabilities_extra),
-                                 admission = a.prefill_admission, draft_mode, cc](serve::Json& out) {
+                                 admission = a.prefill_admission, draft_mode, cc, route](serve::Json& out) {
         if (existing) existing(out);
+        out.set("decode_route", serve::Json(std::string(route)));
         admission.record_decline(out, "whole_prompt_prefill");
         auto draft = serve::Json::object();
         draft.set("mode", serve::Json(draft_mode));
@@ -4607,7 +4617,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         draft.set("mixed_row_pricing", serve::Json(cc.price_mixed_rows));
         out.set("cohort_speculation", std::move(draft));
     };
-    serve::ApiService api(config, tokenizer, queue, a.context, false);
+    serve::ApiService api(config, tokenizer, queue, a.context, true);
     serve::HttpServerConfig http;
     http.bind_address = a.http_bind;
     http.port = static_cast<std::uint16_t>(a.http_port);
@@ -4622,7 +4632,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     });
     dog.pause(true);  // the shared owner waits for work in the queue; the pair heartbeat is hooks.idle
     api.set_state("ready");
-    std::cerr << "strix serve: listening on " << a.http_bind << ':' << server.port() << " model " << a.model_id << " route cohort" << std::endl;
+    std::cerr << "strix serve: listening on " << a.http_bind << ':' << server.port() << " model " << a.model_id << " route " << route << std::endl;
     {
         serve::Json ready = serve::Json::object();
         ready.set("event", serve::Json("READY"));
@@ -4633,7 +4643,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         ready.set("context", serve::Json(static_cast<std::uint64_t>(a.context)));
         ready.set("group_id", serve::Json(a.group_id));
         ready.set("epoch", serve::Json(a.epoch));
-        ready.set("route", serve::Json("cohort"));
+        ready.set("route", serve::Json(std::string(route)));
         event(ready);
     }
     const auto finish = [&] {
@@ -4756,7 +4766,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     StepTokenDigest step_tokens;
     StepProfile step_profile;
     const strix::dist::PairAbortOnUnwind abort_on_failure(&comm.transport(), rank);
-    if (a.cohort) {
+    if (a.cohort()) {
         serve_cohort(a, fwd, comm, dog, make_prefill, rank);
         serve::Json stopped = serve::Json::object();
         stopped.set("event", serve::Json("STOPPED"));
@@ -4918,11 +4928,7 @@ int main(int argc, char** argv) try {
         else if (s == "--http-api-key-file") a.api_key_file = next();
         else if (s == "--http-max-queue") a.max_queue = u32();
         else if (s == "--http-max-connections") a.max_connections = u32();
-        else if (s == "--serve-route") {
-            const auto v = next();
-            if (v != "native" && v != "cohort") throw std::invalid_argument(s + " requires native|cohort");
-            a.cohort = v == "cohort";
-        }
+        else if (s == "--serve-route") a.decode_route = serve::parse_decode_route(next());
         else if (s == "--default-thinking") {
             const auto v = next();
             if (v != "on" && v != "off") throw std::invalid_argument(s + " requires on|off");
@@ -4986,8 +4992,8 @@ int main(int argc, char** argv) try {
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
-    if (a.cohort && !route_explicit && a.pool != 0U) {
-        a.cohort = false;
+    if (a.cohort() && !route_explicit && a.pool != 0U) {
+        a.decode_route = serve::DecodeRoute::native;
         std::fprintf(stderr, "serve route: native (manifest KV pool)\n");
     }
     if (a.no_spec || strix::session::speculation_environment_requested_off()) {
@@ -4996,7 +5002,7 @@ int main(int argc, char** argv) try {
     }
     // Lane speculation follows the shared regime (serve::lane_spec_switch): on by default on the cohort route with a
     // drafter, rounds wider than kLaneSpecRegimeMaxLive stay plain; STRIX_DS41_LANE_SPEC=0 is the off switch.
-    a.cohort_lane_spec = a.cohort && !a.dspark.empty() && strix::serve::lane_spec_switch("STRIX_DS41_LANE_SPEC", true);
+    a.cohort_lane_spec = a.cohort() && !a.dspark.empty() && strix::serve::lane_spec_switch("STRIX_DS41_LANE_SPEC", true);
     if (a.cohort_lane_spec && strix::serve::lane_spec_by_regime("STRIX_DS41_LANE_SPEC") &&
         a.dspark_max_inflight == UINT32_MAX)
         a.dspark_max_inflight = strix::serve::lane_spec_regime_max_live();

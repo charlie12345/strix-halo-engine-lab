@@ -23,6 +23,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -356,6 +357,43 @@ void test_group_preserves_prefix_checkpoint() {
     }
 }
 
+void test_live_decode_route() {
+    using strix::serve::DecodeRoute;
+    check(strix::serve::resolve_decode_route(DecodeRoute::automatic, 0U) == DecodeRoute::cohort &&
+          strix::serve::resolve_decode_route(DecodeRoute::automatic, 1U) == DecodeRoute::native &&
+          strix::serve::resolve_decode_route(DecodeRoute::automatic, 2U) == DecodeRoute::cohort &&
+          strix::serve::resolve_decode_route(DecodeRoute::cohort, 1U) == DecodeRoute::cohort,
+          "only a singleton dispatches to native in automatic mode");
+    FakeOps ops(8U);
+    const auto cfg = config(8U, 0U);
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.decode_route = DecodeRoute::automatic;
+    CohortDecoder decoder(*backend, scheduling);
+    const auto long_prompt = prompt_of(23U, 1U);
+    const auto short_prompt = prompt_of(7U, 2U);
+    decoder.submit(CohortRequest{31U, long_prompt, 14U, {}});
+    decoder.step();
+    decoder.step();
+    decoder.submit(CohortRequest{32U, short_prompt, 4U, {}});
+    std::vector<CohortResult> finished;
+    for (unsigned step = 0; step < 32U && !decoder.idle(); ++step) {
+        decoder.step();
+        for (auto& result : decoder.take_finished()) finished.push_back(std::move(result));
+    }
+    check(decoder.idle() && finished.size() == 2U, "native/cohort transitions completed both requests");
+    for (const auto& result : finished) {
+        if (result.id == 31U) {
+            check(result.error.empty() && result.ids == solo(long_prompt, 14U) &&
+                  result.native_steps > 1U && result.native_steps < result.steps,
+                  "long request preserved IDs across native -> cohort -> native");
+        } else {
+            check(result.id == 32U && result.error.empty() && result.ids == solo(short_prompt, 4U) &&
+                  result.native_steps == 0U, "short request used the cohort while the long request was live");
+        }
+    }
+}
+
 void test_capture_position() {
     FakeOps ops(1);
     const auto cfg = config(1, 0);
@@ -461,7 +499,9 @@ struct DraftOps : FakeOps {
         ++draft_calls;
         return synthetic_draft(taps[slot], anchor);
     }
+    std::uint64_t proposal_exchanges = 0;
     void exchange_drafts(std::span<const std::byte> out, std::span<std::byte> in) {
+        ++proposal_exchanges;
         if (!link) throw std::logic_error("unexpected two-rank draft");
         link->exchange(out, in);
     }
@@ -617,12 +657,91 @@ void test_sampled_window_offsets() {
 }
 
 #ifdef STRIX_DS41_TEST_PAIR
-void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
+void test_seeded_pair_routes() {
+    struct SamplingOps : FakeOps {
+        using FakeOps::FakeOps;
+
+        std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+            first = FakeOps::prefill(slot, tokens, at);
+            return *first;
+        }
+        std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+            first.reset();
+            return FakeOps::step(rows);
+        }
+        std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+            return first ? select(*first, sampler, position) : sample_window_row(row, sampler, position);
+        }
+        std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+            return select(ids.at(row), sampler, position);
+        }
+        static std::uint32_t select(std::uint32_t top, strix::TokenSampler& sampler, std::uint64_t position) {
+            std::array<float, kVocab> scores{};
+            scores.fill(-10.0F);
+            scores[top] = 0.1F;
+            scores[(top + 1U) % kVocab] = 0.0F;
+            return sampler.decide(scores, position, nullptr).token;
+        }
+        std::optional<std::uint32_t> first;
+    };
+    const auto run = [](sv::DecodeRoute route, unsigned requests) {
+        auto [lead, follow] = strix::dist::memory_pair();
+        SamplingOps a(4U), b(4U);
+        auto cfg = config(4U, 0U);
+        cfg.decode_route = route;
+        auto local = ds::make_ds41_cohort(a, cfg);
+        cfg.rank = 1U;
+        auto remote = ds::make_ds41_cohort(b, cfg);
+        sv::ReplicaOptions options;
+        options.collective_reads = true;
+        sv::ReplicatedCohort pair(*local, *lead, options);
+        auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, options); });
+        std::vector<CohortResult> result;
+        try {
+            CohortDecoder decoder(pair, ds::ds41_cohort_scheduling(cfg));
+            CohortRequest request{1U, prompt_of(11U, 3U), 16U, {}};
+            request.sampling.temperature = 0.6F;
+            request.sampling.top_k = 2U;
+            request.sampling.seed = 123U;
+            request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            for (unsigned i = 0; i < requests; ++i) {
+                request.id = i + 1U;
+                decoder.submit(request);
+            }
+            for (unsigned step = 0; step < 32U && !decoder.idle(); ++step) decoder.step();
+            result = decoder.take_finished();
+            pair.close();
+        } catch (...) {
+            lead->abort("seeded pair fixture");
+            throw;
+        }
+        (void)replica.get();
+        check(result.size() == requests, "sampled pair completed every request");
+        return result;
+    };
+    const auto native = run(sv::DecodeRoute::automatic, 1U);
+    const auto cohort = run(sv::DecodeRoute::cohort, 2U);
+    if (native.size() == 1U && cohort.size() == 2U) {
+        check(native.front().native_steps == 15U, "single sampled request used the native decode path");
+        for (const auto& result : cohort)
+            check(result.error.empty() && result.sampling == "sampling-v1" &&
+                  result.ids.size() == 16U && result.ids == native.front().ids && result.native_steps == 0U,
+                  "seeded pair IDs agree across native and concurrently sampled cohort lanes");
+    }
+}
+
+void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_proposals = true,
+                      bool automatic = false) {
     auto [lead, follow] = strix::dist::memory_pair();
     DraftOps a(8U, 0U, ranks), b(8U, 1U, ranks);
     a.link = lead.get();
     b.link = follow.get();
     auto cfg = draft_config(ranks);
+    cfg.local_slot_proposal_rounds = local_slot_proposals;
+    if (automatic) {
+        cfg.decode_route = sv::DecodeRoute::automatic;
+        cfg.native_fixed_rows = 4U;
+    }
     cfg.context_draft = ranks != 0U && requests == 1U;  // also exercise the lone lane's DSpark/lookup arms
     auto local = ds::make_ds41_cohort(a, cfg);
     auto follower = cfg;
@@ -631,6 +750,7 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
     sv::ReplicaOptions options;
     options.collective_reads = true;
     options.local_proposals = ranks != 2U;
+    options.local_slot_proposal_rounds = local_slot_proposals;
     sv::ReplicatedCohort pair(*local, *lead, options);
     const auto scheduling = ds::ds41_cohort_scheduling(cfg);
     if (scheduling.lane_speculation.enabled)
@@ -649,6 +769,12 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
     if (ranks == 2U && requests > 1U)
         check(b.draft_calls > 0U && b.kept_rows > 0U, "rank 1 proposed for its own slots");
     if (ranks < 2U) check(b.draft_calls == 0U, "the rank-local drafter leaves rank 1 target-only");
+    if (ranks == 2U && requests == 1U) {
+        check(a.draft_calls > 0U && b.draft_calls == 0U, "the single lead-owned slot drafts only on the leader");
+        check(a.proposal_exchanges == b.proposal_exchanges &&
+                  (a.proposal_exchanges == 0U) == local_slot_proposals,
+              "only the rollback arm exchanges lead-owned proposals");
+    }
 }
 #endif
 
@@ -663,11 +789,16 @@ int main() {
     test_burst_prefix(false);
     test_group_preserves_prefix_checkpoint();
     test_capture_position();
+    test_live_decode_route();
     test_dspark_binding();
     test_served_width_policy();
     test_mixed_sampling();
     test_sampled_window_offsets();
 #ifdef STRIX_DS41_TEST_PAIR
+    test_seeded_pair_routes();
+    test_dspark_pair(1U, 2U, false);
+    test_dspark_pair(1U, 2U, true, true);
+    test_dspark_pair(2U, 2U, true, true);
     for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
         test_dspark_pair(requests, 2U);
         test_dspark_pair(requests, 1U);

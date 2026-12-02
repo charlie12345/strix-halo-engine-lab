@@ -159,7 +159,7 @@ void test_equivalence() {
         if (rc.app == pd::App::serve) expected_env["STRIX_DS41_BATCH_ROWS16"] = "1";
         check(env_of(r) == expected_env, name + ": environment == receipt EXTRA_ENV plus serving width\n" + pd::describe(rc.app, r));
         auto want = flags(words(MODEL + " --rank 0 --transport " + rc.transport + " --connect-timeout 60 " + rc.args));
-        if (rc.app == pd::App::serve) want["--serve-route"] = "cohort";
+        if (rc.app == pd::App::serve) want["--serve-route"] = "auto";
         auto got = flags(r.args);
         for (const auto& [k, v] : code_defaults(rc.app)) {
             if (want.count(k) && want[k] == v && !got.count(k)) want.erase(k);
@@ -176,10 +176,13 @@ void test_serve_route() {
         args.insert(args.end(), extra);
         return w.run(pd::App::serve, args);
     };
-    const auto cohort = run({"--session-cache", "off"});
-    check(flags(cohort.args).at("--serve-route") == "cohort" &&
-          cohort.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,
+    const auto automatic = run({"--session-cache", "off"});
+    check(flags(automatic.args).at("--serve-route") == "auto" &&
+          automatic.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,
           "inspection resolves the default grouped prompt geometry");
+    const auto cohort = run({"--serve-route", "cohort"});
+    check(flags(cohort.args).at("--serve-route") == "cohort" &&
+          env_of(cohort).at("STRIX_DS41_BATCH_ROWS16") == "1", "explicit cohort disables live routing");
     const auto native = run({"--serve-route", "native"});
     check(!env_of(native).contains("STRIX_DS41_BATCH_ROWS16") &&
           flags(native.args).at("--serve-route") == "native", "explicit native uses the original step admission");

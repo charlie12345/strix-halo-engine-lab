@@ -1,6 +1,7 @@
 #include "strix/weight/lowbit_pack.hpp"
 
 #include "core/sha256.hpp"
+#include "strix/lowprec/q6p32.hpp"
 #include "strix/weight/host_q8.hpp"
 #include "strix/weight/pack_source.hpp"
 
@@ -25,11 +26,12 @@ const Status kOk{Error::ok, {}};
 std::uint64_t align_up(std::uint64_t v) { return (v + kAlign - 1U) / kAlign * kAlign; }
 
 bool supported(FormatId id) {
-    return id == kQ4G64WeightStorage || id == kQ6G64WeightStorage || id == kSP4TWeightStorage || is_strixpack_storage(id);
+    return id == kQ4G64WeightStorage || id == kQ6G64WeightStorage || id == kQ6P32WeightStorage ||
+        id == kSP4TWeightStorage || is_strixpack_storage(id);
 }
 
 std::optional<FormatId> parse_format(std::string_view name, std::uint32_t version) {
-    for (const auto id : {kQ4G64WeightStorage, kQ6G64WeightStorage, kSP4TWeightStorage,
+    for (const auto id : {kQ4G64WeightStorage, kQ6G64WeightStorage, kQ6P32WeightStorage, kSP4TWeightStorage,
                           kSP4WeightStorage, kSP3WeightStorage, kSP2WeightStorage})
         if (name == id.name && version == id.revision) return id;
     return std::nullopt;
@@ -113,6 +115,12 @@ std::vector<std::string_view> split(std::string_view line) {
 }
 
 Status expected_bytes(FormatId storage, std::uint64_t rows, std::uint64_t columns, std::uint64_t& bytes) {
+    if (storage == kQ6P32WeightStorage) {
+        if (rows > UINT32_MAX || columns > UINT32_MAX)
+            return fail(Error::unsupported_shape, "Q6P32 matrix dimensions exceed the resident range");
+        bytes = lowprec::w6::storage_bytes(static_cast<unsigned>(rows), static_cast<unsigned>(columns));
+        return bytes != 0U ? kOk : fail(Error::unsupported_shape, "invalid Q6P32 matrix geometry");
+    }
     Shape shape{};
     shape.rank = 2;
     shape.dims = {rows, columns, 0, 0};
@@ -153,7 +161,7 @@ std::string pack_header(std::size_t count, const Digest256& checkpoint, PackVers
 
 void describe_scales(LowbitPackEntry& entry) {
     const bool sp = lowbit_storage_has_header(entry.storage);
-    entry.group_size = sp ? 32U : 64U;
+    entry.group_size = sp || entry.storage == kQ6P32WeightStorage ? 32U : 64U;
     entry.scale_form = sp ? "e5m3+tensor-base" : "fp16";
 }
 
@@ -198,7 +206,10 @@ unsigned storage_bits(FormatId storage) {
 bool lowbit_storage_has_header(FormatId storage) noexcept { return storage_bits(storage) != 0U; }
 
 std::string lowbit_header_defect(FormatId storage, const std::optional<sp::Header>& header) {
-    if (!lowbit_storage_has_header(storage)) return header ? "a q4_g64 / q6_g64 entry carries no header" : "";
+    if (!lowbit_storage_has_header(storage)) {
+        if (!header) return "";
+        return storage == kQ6P32WeightStorage ? "a Q6P32 entry carries no header" : "a q4_g64 / q6_g64 entry carries no header";
+    }
     if (!header) return "a Strix pack entry needs its tensor header";
     if (const char* why = header->invalid(); *why != '\0') return why;
     if (header->bits != storage_bits(storage)) return "Strix pack header width disagrees with storage";

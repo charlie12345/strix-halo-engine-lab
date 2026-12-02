@@ -39,18 +39,18 @@
 
 namespace strix::inkling2 {
 
-using MiniTensorWeights = profile::TensorWeights;
+using MiniTensorWeights = profile::TensorW6Weights;
 
 inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip) {
     namespace formats = model_data::inkling2_mini::weights::tensor_formats;
     using lowprec::tensor_weight;
-    return profile::apply_tensor_w6(profile::resolve_tensor_weights(tier,
+    const auto incumbent = profile::resolve_tensor_weights(tier,
         {kMiniTensorHead, kMiniTensorAttention, kMiniTensorDraft, kMiniTensorW8A8},
         {tensor_weight(hip ? formats::hip::head : formats::cuda::head),
          tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
          tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),
-         tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip),
-        tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft);
+         tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip);
+    return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft);
 }
 
 struct MiniWeightOptions {

@@ -8,7 +8,6 @@ namespace strix::profile {
 struct TensorWeights {
     lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
     bool activation8{};
-    bool w6_head{}, w6_attention{};  // set by apply_tensor_w6 (tensor_w6.hpp)
 
     [[nodiscard]] bool attention() const noexcept {
         return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;

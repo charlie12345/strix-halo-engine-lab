@@ -1,7 +1,6 @@
 #pragma once
 
-#include "strix/engine_profile.hpp"
-#include "strix/lowprec/tensor_projection.hpp"
+#include "strix/profile/tensor_weights.hpp"
 
 namespace strix::profile {
 
@@ -9,18 +8,12 @@ inline constexpr std::string_view kTensorW6Identity = "tensor-q6p32-a16@1";
 
 [[nodiscard]] constexpr Lever tensor_w6_lever(std::string_view name, std::string_view env,
     std::span<const LadderRow> bands) {
-    const bool qualified = std::ranges::any_of(bands, [&](const auto& band) {
-        return band.lever == name && band.tier == Name::turbo && band.value == "1" &&
-               band.identity == kTensorW6Identity && !band.incumbent && !band.promotion.empty() &&
-               band.speedup > 1.0 + band.noise;
-    });
-    return {.name = name, .env = env, .option = "", .value = {"", "", "", "1"}, .builtin = "0",
-            .kind = Kind::bit_changing, .ready = {false, false, false, qualified},
-            .runnable = {false, false, false, true}, .target = "1", .off = "0",
-            .source = "Requires TURBO Gate v2 and a same-device workload timing per backend",
-            .omit_builtin_fingerprint = true,
-            .identity = {{{"0", "v1"}, {"1", kTensorW6Identity}}},
-            .omit_builtin_ladder = true};
+    auto lever = tensor_weight_lever(name, env, kTensorW6Identity, bands);
+    lever.value[static_cast<unsigned>(Name::fast)] = "";
+    lever.ready[static_cast<unsigned>(Name::fast)] = false;
+    lever.runnable[static_cast<unsigned>(Name::fast)] = false;
+    lever.source = "Requires TURBO Gate v2 and a same-device workload timing per backend";
+    return lever;
 }
 
 [[nodiscard]] inline bool tensor_w6_selected(const Resolution& tier, std::string_view name) {
@@ -31,11 +24,16 @@ inline constexpr std::string_view kTensorW6Identity = "tensor-q6p32-a16@1";
     return true;
 }
 
+struct TensorW6Weights : TensorWeights {
+    bool w6_head{}, w6_attention{};
+};
+
 // The model supplies role names. All consumers use the same tier admission
 // and activation conflict policy before allocating any resident image.
-template <class Weights>
-[[nodiscard]] Weights apply_tensor_w6(Weights weights, const Resolution& tier, std::string_view head,
+[[nodiscard]] inline TensorW6Weights apply_tensor_w6(const TensorWeights& baseline, const Resolution& tier,
+    std::string_view head,
     std::string_view attention, std::string_view draft) {
+    TensorW6Weights weights{baseline};
     weights.w6_head = tensor_w6_selected(tier, head);
     weights.w6_attention = tensor_w6_selected(tier, attention);
     if (weights.activation8 && (weights.w6_head || weights.w6_attention))

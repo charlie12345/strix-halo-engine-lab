@@ -154,7 +154,7 @@ void test_tensor_projection_profiles() {
         strix::profile::Inputs inputs;
         inputs.profile = tier;
         inputs.env = [=](const char* name) -> const char* { return flag == name ? value : nullptr; };
-        return strix::inkling2::mini_tensor_weights(inputs, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
+        return strix::inkling2::mini_tensor_weights({.tier = inputs}, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
     };
     for (const bool hip : {false, true}) {
         for (const auto tier : {Name::standard, Name::fast}) {

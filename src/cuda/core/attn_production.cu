@@ -1166,7 +1166,8 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
 cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                  const PreparedBf16LaneImages& images,
                                                  std::span<const attn::lanes::PreparedBf16Lane> lanes,
-                                                 cudaStream_t stream, FlashPipe pipe, unsigned* failure) {
+                                                 cudaStream_t stream, FlashPipe pipe, unsigned* failure,
+                                                 PreparedDecodeLanes layout) {
     // Admit every lane before the first store (the one-lane call admits its own row the same way).
     if (!can_launch_prepared_bf16_lanes(d, shape, images, lanes, pipe)) return cudaErrorInvalidValue;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -1182,7 +1183,7 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
         auto status = resident_tail::launch_step(kv_store_prepared_lanes_kernel, dim3(d.kv_heads, block.count), threads, 0, stream,
             d, shape, images, block);
         if (status == cudaSuccess)
-            status = lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe);
+            status = lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe, layout);
         if (status != cudaSuccess) return status;
     }
     if (!failure) return cudaSuccess;
@@ -1218,13 +1219,14 @@ bool can_launch_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedB
 cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                       const PreparedBf16LaneImages& images,
                                                       const PreparedBf16StepLanes& lanes, cudaStream_t stream,
-                                                      FlashPipe pipe, unsigned* failure) {
+                                                      FlashPipe pipe, unsigned* failure,
+                                                      PreparedDecodeLanes layout) {
     if (!can_launch_prepared_bf16_step_lanes(d, shape, images, lanes, pipe)) return cudaErrorInvalidValue;
     const auto threads = d.head_dim < 256U ? d.head_dim : 256U;
     auto status = resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, dim3(d.kv_heads, lanes.lanes.lanes), threads, 0, stream,
         d, shape, images, lanes);
     if (status == cudaSuccess)
-        status = lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe);
+        status = lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout);
     if (status != cudaSuccess || !failure) return status;
     // Element-wise and row independent over the packed rows, as in the host-lane form.
     return attn_core::enqueue_validate_prepared_finite(

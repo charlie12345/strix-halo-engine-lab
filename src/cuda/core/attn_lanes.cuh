@@ -57,12 +57,12 @@ __host__ __device__ inline attn::lanes::PreparedBf16Lane resolve_step_lane(const
 cudaError_t launch_prepared_bf16_step_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                   const PreparedBf16LaneImages& images,
                                                   const PreparedBf16StepLanes& lanes, cudaStream_t stream,
-                                                  FlashPipe pipe);
+                                                  FlashPipe pipe, PreparedDecodeLanes layout);
 
 // Flash stage of one launch block (attn_flash.cu); lanes already admitted and stored.
 cudaError_t launch_prepared_bf16_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,
                                              const PreparedBf16LaneImages& images,
                                              const attn::lanes::LaneBlock& block, cudaStream_t stream,
-                                             FlashPipe pipe);
+                                             FlashPipe pipe, PreparedDecodeLanes layout);
 
 }  // namespace strix::cuda_core::lanes_detail

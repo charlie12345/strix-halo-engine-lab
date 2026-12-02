@@ -1,5 +1,9 @@
 #pragma once
 
+#if !defined(__HIPCC__)
+#include "serve/resident_attention_layout.hpp"
+#endif
+
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_resident_cohort.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
@@ -359,6 +363,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env));
             decoder->step_program_backend().set_step_attention_split(!mode.paged && kv_form == kv::Form::bf16 &&
                 serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env));
+            decoder->step_program_backend().set_cuda_decode_lane_layout(
+                serve::cuda_decode_lane_layout(opt.tier, opt.weight_options.tier.env));
 #endif
             const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
                 {profile::Phase::prefill, opt.context, lanes, scope.device_class});

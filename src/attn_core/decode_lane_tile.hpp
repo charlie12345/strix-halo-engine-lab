@@ -45,6 +45,28 @@ struct DecodeLaneTile {
     }
 };
 
+// A matrix panel contains complete GQA groups, in (position, head-in-group) order.
+template <unsigned Group, unsigned PanelQueries>
+struct DecodeQueryPanel {
+    static_assert(Group > 0U && Group <= PanelQueries);
+    static constexpr unsigned positions = PanelQueries / Group;
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    static constexpr unsigned row(unsigned panel, unsigned query) { return panel * positions + query / Group; }
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    static constexpr unsigned head(unsigned query) { return query % Group; }
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    static constexpr bool valid(unsigned query) { return query < positions * Group; }
+};
+
 // All shards start at whole-page boundaries in logical position space.
 // A row's shard boundaries depend on the cache geometry and its own absolute
 // position. The other rows in the tile only affect which CTAs have work.

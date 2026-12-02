@@ -3,7 +3,7 @@
 // Prepared BF16 attention over the lanes of a replayed multi-request decode step (strix/state/lane_view.hpp).
 //
 // Same contract as append_attention_prepared_bf16_lanes (strix/cuda_core/attention.hpp): lane l is packed row
-// l of the images. With the default split policy, each lane's cache bytes and output bits are those of
+// l of the images. With the default layout and split policy, each lane's bytes are those of
 // append_attention_prepared_bf16 on that row alone. A lane's position and cache addresses are read on
 // the device from the lane columns and the slot directory, so one captured launch set serves every request set
 // of the program width. Padding never writes K/V. Packed flash clears its output without reading the cache.
@@ -40,10 +40,12 @@ struct PreparedBf16StepLanes {
                                                        const PreparedBf16StepLanes& lanes, FlashPipe pipe);
 // One cache store, one flash grid and an optional finite check over the packed rows. Valid lanes
 // use the one-row arithmetic by default. An admitted FAST workspace enables a split and merge.
+// The optional FAST packed layout shares one matrix panel's K/V operands across positions.
 cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                       const PreparedBf16LaneImages& images,
                                                       const PreparedBf16StepLanes& lanes, cudaStream_t stream,
-                                                      FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr);
+                                                      FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr,
+                                                      PreparedDecodeLanes layout = PreparedDecodeLanes::legacy);
 
 // Paged variant over the same step columns. The owner maps the live pages
 // and publishes their tables on this stream before launching the program.

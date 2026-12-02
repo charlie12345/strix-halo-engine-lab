@@ -281,7 +281,7 @@
                 const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
                     replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U,
                     step_attention_split_.launch()};
-                check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
+                check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_));
                 return;
             }
             if (const auto paged = bind_paged_lanes(lanes); !paged.host.empty()) {
@@ -323,7 +323,7 @@
             }
             auto packed = image_of(lanes.front(), 0U);
             packed.count = static_cast<unsigned>(base);
-            check(enqueue_mini_cuda_attention_lanes(visit, packed, lane_scratch_, stream_, failure));
+            check(enqueue_mini_cuda_attention_lanes(visit, packed, lane_scratch_, stream_, failure, cuda_decode_lanes_));
         };
 #endif
         prep_groups_.clear();

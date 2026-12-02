@@ -315,6 +315,8 @@ public:
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
+    void set_cuda_decode_lane_layout(cuda_core::PreparedDecodeLanes layout) { cuda_decode_lanes_ = layout; }
+
     void set_step_attention_split(bool selected) {
         step_attention_split_.configure(selected, kQueryHeads, kKvHeads, kHeadWidth);
     }
@@ -1463,6 +1465,7 @@ private:
     bool moe_w4a4_ = false, chunk_w4a4_ = false;
     serve::ResidentPackedPagedAttention packed_paged_attention_;
     serve::ResidentStepAttentionSplit step_attention_split_;
+    cuda_core::PreparedDecodeLanes cuda_decode_lanes_ = cuda_core::PreparedDecodeLanes::legacy;
     bool attention_projected_bias_ = false;  // lever inkling2-mini-attn-projected-bias@1 (resolved; set once after load)
     std::uint64_t projected_dispatches_ = 0;  // projected-bias appends submitted (projected_attention_dispatches)
     moe_core::grouped_w4a4::Activations moe_w4a4_class_ = moe_core::grouped_w4a4::Activations::nvfp4;

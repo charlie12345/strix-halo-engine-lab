@@ -187,7 +187,7 @@ bool refuses_before_store() {
 // the one-lane append row by row on a copy of that cache (the serial decode order); the lanes call must write the
 // same cache bytes and output bits. A full cache and a wrapped ring of window + 64 slots (>= window - 1 + run).
 bool run_sequence_case(const char* name, bool sliding, cc::FlashPipe pipe, unsigned first, unsigned run,
-                       std::uint32_t seed) {
+                       std::uint32_t seed, cc::PreparedDecodeLanes layout = cc::PreparedDecodeLanes::legacy) {
     const unsigned slots = sliding ? kWindow + 64U : 4096U;
     const std::size_t cache = std::size_t{slots} * kKvHeads * kDim;
     Values values(seed);
@@ -219,9 +219,16 @@ bool run_sequence_case(const char* name, bool sliding, cc::FlashPipe pipe, unsig
                         first + i, slots, sliding ? 1U : 0U});
     }
     const auto status = cc::append_attention_prepared_bf16_lanes(dims, shape, images, desc, nullptr, pipe,
-                                                                 fail_lanes.data());
+                                                                 fail_lanes.data(), layout);
     check(cudaDeviceSynchronize(), "sync");
-    const bool ok = status == cudaSuccess && same_bytes(out_ref.download(), out_lanes.download()) &&
+    const auto ref = out_ref.download(), result = out_lanes.download();
+    bool outputs_match = same_bytes(ref, result);
+    if (layout == cc::PreparedDecodeLanes::packed_queries) {
+        outputs_match = true;
+        for (std::size_t i = 0; i < ref.size(); ++i)
+            outputs_match = outputs_match && std::abs(ref[i] - result[i]) <= 0.00002F;
+    }
+    const bool ok = status == cudaSuccess && outputs_match &&
                     same_bytes(fail_ref.download(), fail_lanes.download()) && fail_lanes.download()[0] == 0U &&
                     same_bytes(kr.download(), kl.download()) && same_bytes(vr.download(), vl.download());
     std::printf("attn-lanes %s %s%s\n", name, ok ? "PASS" : "FAIL", status == cudaSuccess ? "" : " (refused)");
@@ -343,6 +350,10 @@ int main() {
         run(run_sequence_case(pad ? "sequence-sliding-8-pad2" : "sequence-sliding-8-swz3", true, pipe, 2500U, 8U, 23));
         run(run_sequence_case(pad ? "sequence-sliding-17-pad2" : "sequence-sliding-17-swz3", true, pipe, 3000U, 17U, 24));
     }
+    constexpr auto packed = cc::PreparedDecodeLanes::packed_queries;
+    run(run_sequence_case("query-pack-full-5", false, cc::FlashPipe::pad2, 29U, 5U, 25, packed));
+    run(run_sequence_case("query-pack-full-17", false, cc::FlashPipe::pad2, 1023U, 17U, 26, packed));
+    run(run_sequence_case("query-pack-sliding-8", true, cc::FlashPipe::pad2, 1085U, 8U, 27, packed));
     for (const bool row_window : {false, true}) {
         run(run_block_case(1U, 8U, row_window));
         run(run_block_case(17U, 8U, row_window));

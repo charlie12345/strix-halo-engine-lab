@@ -429,6 +429,10 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
                                            std::uint32_t rows, float* out, cudaStream_t stream,
                                            FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr);
 
+// Contiguous BF16 decode/verify schedule. The default retains the historical
+// per-position MMA layout and its environment-controlled 4/8-row CTA.
+enum class PreparedDecodeLanes { legacy, four_rows, packed_queries };
+
 // Decode lanes (strix/attn/prepared_lanes.hpp, the backend-neutral lane contract): lane l is packed
 // row l of these images, with its own cache and position. Row widths: queries/output heads x dim,
 // keys/values kv_heads x dim, relative logits heads x extent, sinks heads.
@@ -453,14 +457,15 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& dims, con
 // Lane-batched prepared append + attend: for every lane, the result of append_attention_prepared_bf16
 // on that lane's row alone (rows = 1 at its first_position, its cache_slots and wrapped), issued as one
 // cache store and one flash grid per launch block, then one finite check over the packed rows. The packed
-// flash shares a K/V head across query heads and consecutive positions of its sequence. Each lane keeps
-// its one-row arithmetic and operands, independently of the other lanes (EXACT, batch invariant). `shape`
+// flash shares a K/V head across query heads and consecutive positions of its sequence. The default
+// layout keeps the one-row arithmetic and operands, independently of the other lanes (EXACT, batch invariant). `shape`
 // supplies window and relative extent (its bias, sinks and wrapped are per lane); d.max_positions is
 // ignored (per lane). Lanes write distinct caches, or one sequence's consecutive rows on one cache whose ring
 // holds them (attn::lanes::sequence_lane_caches: a verify window's rows, each at its own position; a block stores
 // every row before its flash and a lane reads only positions up to its own, so it reads the keys of the row-by-row
 // sequence). Refused: bidirectional shapes, any other shared cache, any lane the one-lane call refuses; every
-// lane is admitted before the first store.
+// lane is admitted before the first store. The optional FAST packed layout
+// shares one matrix panel's K/V operands across positions.
 [[nodiscard]] bool can_launch_prepared_bf16_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                   const PreparedBf16LaneImages& images,
                                                   std::span<const attn::lanes::PreparedBf16Lane> lanes,
@@ -469,7 +474,8 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
                                                  const PreparedBf16LaneImages& images,
                                                  std::span<const attn::lanes::PreparedBf16Lane> lanes,
                                                  cudaStream_t stream, FlashPipe pipe = FlashPipe::pad2,
-                                                 unsigned* failure = nullptr);
+                                                 unsigned* failure = nullptr,
+                                                 PreparedDecodeLanes layout = PreparedDecodeLanes::legacy);
 // Unsplit bidirectional blocks with one width and an independent prepared
 // ring per lane. The caller enqueues each block's K/V store before the flash.
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,

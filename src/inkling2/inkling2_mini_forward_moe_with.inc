@@ -62,10 +62,8 @@
              wide_grouped_decode_.admits(rows, weights_.expert_format(layer)));
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
-            // These grouped-plan arrays are idle on the packed path and disjoint from the full router output.
             enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
-                                  prune, planned.combine_rows, planned.assignment_weights, tail,
-                                  {csr, tile_count, tiles_, buffers.scratch, moe_fp32_.span(), moe_bf16_.span().size()});
+                                  prune, planned.combine_rows, planned.assignment_weights, tail);
             return;
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");

@@ -132,11 +132,7 @@ public:
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
           lowbit_arithmetic_(lowbit_arithmetic), cold_load_(std::move(cold_load)),
-          tiles_(std::max(
-              moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile),
-              packed_decode && moe_core::grouped_decode::selected() ?
-                  moe_core::grouped_decode::tile_capacity(std::min(max_rows_, exec::kCohortTableMaxRows),
-                                                         kExpertsPerToken, kExperts) : 0U)),
+          tiles_(moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
           attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
@@ -1250,14 +1246,12 @@ private:
     void enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
-                               unsigned* packed_ids, float* packed_weights, const Tail& tail,
-                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& grouped);
+                               unsigned* packed_ids, float* packed_weights, const Tail& tail);
 
     template <unsigned TopK, class Tail>
     void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
-                                unsigned* failure, [[maybe_unused]] const Tail& tail,
-                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& grouped);
+                                unsigned* failure, [[maybe_unused]] const Tail& tail);
 #endif
 
 #if defined(__HIPCC__)

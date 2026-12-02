@@ -15,7 +15,7 @@
 //           line to be EQUAL and every requested file to provide compatible records.
 //   --verify-window-only compares the prepared small-window union with serial one-row identity,
 //   then times R=1..8 against the incumbent decode plan on the same routes. R=1 is a control.
-//   --grouped-decode-only compares grouped gate/up and down against packed rows at R=8/32/64.
+//   --grouped-decode-only compares grouped gate/up and down against packed rows at R=8/17/32/33/64.
 
 #include "cuda/core/common.cuh"
 #include "moe_core/microscaled_grouped_decode.hpp"
@@ -704,36 +704,20 @@ void run_verify_windows(Bench& b, int iters, bool check_only, const std::vector<
 
 template <MatrixFormat F>
 void run_grouped_decode(int iters, bool check_only) {
-    namespace decode = strix::moe_core::grouped_decode;
-    constexpr unsigned capacity = 64U, assignments = capacity * kTop;
-    constexpr unsigned tiles = decode::tile_capacity(capacity, kTop, kExperts);
-    constexpr auto scratch_words = decode::Planner<kExperts, kTop>::scratch_bytes(capacity) / sizeof(unsigned);
-    static_assert(r1::cuda_union_stage_bytes<F>(kHidden, 2U * r1::kGroupedDecodeGeometry.gate_columns) != 0U);
+    constexpr unsigned capacity = 64U;
     const auto b = make<F>(capacity);
-    auto* offsets = device<unsigned>(kExperts + 1U);
-    auto* touched = device<unsigned>(kExperts);
-    auto* experts = device<unsigned>(tiles);
-    auto* begins = device<unsigned>(tiles + 1U);
-    auto* plan_rows = device<unsigned>(assignments);
-    auto* slots = device<unsigned>(assignments);
-    auto* tile_count = device<unsigned>(1U);
-    auto* scratch = device<unsigned>(scratch_words);
-    constexpr std::size_t projections = std::size_t{assignments} * kHidden / 2U;
-    auto* down = device<float>(projections);
-    const r1::GroupedDecodeWorkspace workspace{
-        {offsets, touched, experts, begins, plan_rows, slots}, tile_count, tiles,
-        {scratch, scratch_words}, {down, projections}, std::size_t{assignments} * kInter};
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cohort stream");
     const auto incumbent = [&](r1::Args args, unsigned rows) {
         check(r1::launch_rows<F, kTop>(args, stream, rows, capacity, false, false), "packed rows");
     };
     const auto candidate = [&](r1::Args args, unsigned rows) {
-        check(r1::launch_grouped_decode<F, kExperts, kTop>(args, rows, workspace, stream), "grouped expert plan");
+        check(r1::launch_grouped_decode<F, kTop>(args, rows, std::size_t{capacity} * kTop * kInter, stream),
+              "grouped decode");
     };
     const auto activation_count = std::size_t{capacity} * kTop * kInter;
     const auto output_count = std::size_t{capacity} * kHidden;
-    for (const unsigned rows : {8U, 32U, capacity}) {
+    for (const unsigned rows : {8U, 17U, 32U, 33U, capacity}) {
         std::vector<r1::Args> visits;
         for (unsigned set = 0; set < kSets; ++set) {
             auto args = args_of(b, b.b);
@@ -796,9 +780,6 @@ void run_grouped_decode(int iters, bool check_only) {
             check(cudaFree(const_cast<float*>(visit.weights)), "free cohort weights");
         }
     }
-    for (auto* ptr : {offsets, touched, experts, begins, plan_rows, slots, tile_count, scratch})
-        check(cudaFree(ptr), "free cohort plan");
-    check(cudaFree(down), "free grouped projections");
     check(cudaStreamDestroy(stream), "destroy cohort stream");
 }
 

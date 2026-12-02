@@ -1933,12 +1933,11 @@ __device__ __forceinline__ void store_union_row(Args args, const float (&terms)[
 // it; lane 0 stores each assignment's weighted term at the rank down_combine gives it (ascending expert, slot on ties).
 // Thread r then adds row r's terms in that order and stores the combined value: every live row's output equals the rows
 // launch (and the one-row launch) bit for bit. Rows that are not live, or route an invalid id, are not stored.
-template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows,
-          unsigned DownColumns = kUnionGeometry<MaxRows>.down_columns, class Entry = EntryComplete>
-__global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows, const exec::StepBlock* step) {
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned DownColumns,
+          bool ShortExpertTiles = false>
+__device__ __forceinline__ void down_union_body(Args args, unsigned rows, const exec::StepBlock* step) {
     static_assert(MaxRows <= kWarp);
     using Plan = UnionPlan<TopK, MaxRows>;
-    enter<Entry>();
     __shared__ Plan plan;
     __shared__ float terms[MaxRows][DownColumns][TopK];
     union_clear(plan, args.experts);
@@ -1960,7 +1959,16 @@ __global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows,
             const unsigned a = w * kWarp + lane;
             mask[w] = wave_ballot(a < rows * TopK && union_member(plan, a, args.experts) && plan.ids[a] == expert);
         }
-        down_union_expert<Format, TopK, MaxRows, DownColumns, kUnionInputs<MaxRows>>(
+        if constexpr (ShortExpertTiles && kUnionInputs<MaxRows> > 2U) {
+            if (union_assignment_count(mask) <= 2U) {
+                down_union_expert<Format, TopK, MaxRows, DownColumns, 2U, false>(
+                    args, plan.ids, plan.weights, terms, expert, col, live, lane, mask);
+                continue;
+            }
+        }
+        // A short row tile typically fits in one pass. Replayed duplicate
+        // slots can still take more passes without reserving packed staging.
+        down_union_expert<Format, TopK, MaxRows, DownColumns, kUnionInputs<MaxRows>, !ShortExpertTiles>(
             args, plan.ids, plan.weights, terms, expert, col, live, lane, mask);
     }
     __syncthreads();
@@ -1971,6 +1979,13 @@ __global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows,
         if (plan.ids[row * TopK + slot] >= args.experts) return;
     }
     store_union_row<TopK>(args, terms, row, col, live);
+}
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows,
+          unsigned DownColumns = kUnionGeometry<MaxRows>.down_columns, class Entry = EntryComplete>
+__global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows, const exec::StepBlock* step) {
+    enter<Entry>();
+    down_union_body<Format, TopK, MaxRows, DownColumns>(args, rows, step);
 }
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>

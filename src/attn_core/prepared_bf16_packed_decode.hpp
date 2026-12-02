@@ -7,9 +7,11 @@
 
 namespace strix::attn_core::dense {
 
-inline bool packed_hip_decode_attention_enabled() {
+inline bool packed_hip_decode_attention_enabled(bool lowbit_paged = false) {
     static const bool enabled = envcfg::flag("STRIX_HIP_PACKED_DECODE_ATTENTION", true, EnvFlagMatch::exact);
-    return enabled;
+    if (!enabled || !lowbit_paged) return enabled;
+    static const bool lowbit = envcfg::flag("STRIX_HIP_PACKED_LOWBIT_KV", true, EnvFlagMatch::exact);
+    return lowbit;
 }
 
 template <class Lanes>
@@ -44,6 +46,15 @@ inline constexpr unsigned waves = 1U + (Policy::Shape::frags - 1U) / value_fragm
 template <class Policy>
 inline constexpr unsigned threads = wave_width * waves<Policy>;
 
+template <class Policy>
+inline constexpr bool lowbit_paged = [] {
+    if constexpr (DensePagedPieces<Policy> && requires { Policy::kv_form; }) {
+        return Policy::kv_form == kv::Form::int4_g16 || Policy::kv_form == kv::Form::nvfp4_g16_row ||
+               Policy::kv_form == kv::Form::nvfp4_g16_paged;
+    }
+    return false;
+}();
+
 // Keep the incumbent prepared row split, including its empty tail splits.
 __device__ __forceinline__ mask::Range split_tiles(DecodeKeyPartition p, unsigned split) {
     if (split >= p.splits) return {p.end, p.end};
@@ -53,7 +64,8 @@ __device__ __forceinline__ mask::Range split_tiles(DecodeKeyPartition p, unsigne
 template <class Policy>
 inline constexpr bool supported = [] {
     if constexpr (requires { Policy::kv_form; }) {
-        if (Policy::kv_form != kv::Form::bf16 && Policy::kv_form != kv::Form::int8_token) return false;
+        if (Policy::kv_form != kv::Form::bf16 && Policy::kv_form != kv::Form::int8_token && !lowbit_paged<Policy>)
+            return false;
     }
     return threads<Policy> <= 1024U && Policy::Shape::group <= columns && Policy::Shape::split == 1U &&
            Policy::kOp == tile::Operand::bf16 && DenseValueRows<Policy> && !DenseProjectedBias<Policy> &&

@@ -11,6 +11,7 @@
 #include "inkling2_mini_expert_layout.hpp"
 #include "inkling2_mini_moe_dispatch.hpp"
 #include "inkling2_mini_resident_forward.hpp"
+#include "inkling2_mini_resident_route.hpp"
 #include "strix/attention_split_plan.hpp"
 #include "strix/graph/launch_plan.hpp"
 #include "strix/serve/serial_generation_cli.hpp"

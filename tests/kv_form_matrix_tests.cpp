@@ -632,16 +632,16 @@ void compact_paged_nvfp4() {
     });
     slot.reset([](std::span<float> h) { std::ranges::fill(h, 0.0F); });
     const auto planes = slot.planes();
-    planes.ensure_pages(planes.page_owner, 16U);
+    planes.ensure_pages(planes.page_owner, 0U, 16U);
     check(uploaded == 2U, "page 0 allocated for both geometries");
-    planes.ensure_pages(planes.page_owner, 17U);
+    planes.ensure_pages(planes.page_owner, 16U, 1U);
     check(uploaded == 4U, "position 16 allocates a new page in both geometries");
 
     auto& state = slot.state();
     const auto ordinary = state.visit(0U).kv;
-    auto* before = ordinary.host_pages.row(15U, false, row.bytes(), block_rows);
-    auto* after = ordinary.host_pages.row(16U, false, row.bytes(), block_rows);
-    check(before != after && ordinary.host_pages.row(16U, true, row.bytes(), block_rows) == after + 16U * row.bytes(),
+    auto* before = ordinary.host_pages.row(15U, false, row.bytes());
+    auto* after = ordinary.host_pages.row(16U, false, row.bytes());
+    check(before != after && ordinary.host_pages.row(16U, true, row.bytes()) == after + 16U * row.bytes(),
           "cross-page addresses and K/V plane offsets");
     const auto [table, host] = state.paged_attention_table(0U);
     check(table && host[0] + 15U * row.bytes() == reinterpret_cast<std::uintptr_t>(before) &&
@@ -669,7 +669,7 @@ void compact_paged_nvfp4() {
     ss::visit_page_regions(ordinary.host_pages, 15U, 2U, false, row.bytes(), [&](auto bytes) {
         check(bytes.size() == row.bytes(), "checkpoint is split at the 16-token boundary");
         ++regions;
-    }, block_rows);
+    });
     check(regions == 2U, "checkpoint visits both pages separately");
 }
 

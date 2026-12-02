@@ -79,6 +79,8 @@ NATIVE_HEADERS = {
     "src/attn_core/prepared_bf16_attention.hpp",
     "src/attn_core/recurrent_gated_rms.hpp",
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
+    "src/core/row_weight_activations.hpp",  # CUDA/HIP body of the W8A8 per-row activation quantizer.
+    "src/moe_core/hip_microscaled_wmma.hpp",  # HIP register-fed wave32 WMMA body of grouped microscaled MoE.
     "src/attn_core/select.hpp",
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",

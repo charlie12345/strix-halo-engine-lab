@@ -351,7 +351,7 @@ constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::st
             .omit_builtin_ladder = true};
 }
 
-inline constexpr std::array<profile::Lever, 35> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 36> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "

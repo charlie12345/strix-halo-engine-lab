@@ -2295,7 +2295,8 @@ private:
     [[nodiscard]] bool stages_speculative_bucket() const {
         // The fixed forward uses the lane directory for all KV and history
         // accesses. Eager page metadata remains on its existing capture route.
-        return speculative_bucket_graph_enabled() && !eager_kv();
+        return speculative_bucket_graph_enabled() && !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
+               layout_.host_kv_elements_per_plane() == 0U;
     }
 
     template <class Forward>

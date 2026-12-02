@@ -324,7 +324,17 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             for (unsigned i = 0; i < 16; ++i) bad_half |= (qf[f][i] & exponent) == exponent;
         }
     }
-    U4 kreg[S::per_thread], vreg[S::per_thread];
+    // Compressed paged policies can carry codes and scales across prefetch
+    // and expand just before staging the existing operands in LDS.
+    using KvPrefetch = decltype([] {
+        if constexpr (requires { typename P::KvPrefetchPiece; }) return typename P::KvPrefetchPiece{};
+        else return U4{};
+    }());
+    const auto expand_kv = [](KvPrefetch piece) {
+        if constexpr (requires { P::expand_kv_piece(piece); }) return P::expand_kv_piece(piece);
+        else return piece;
+    };
+    KvPrefetch kreg[S::per_thread], vreg[S::per_thread];
     [[maybe_unused]] U4 klreg[Two ? S::per_thread : 1], vlreg[Two ? S::per_thread : 1];
     [[maybe_unused]] const unsigned read_begin = window_lo(pos_first, window);
     const auto fetch = [&](unsigned kt) {
@@ -393,12 +403,12 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             const unsigned idx = tid + i * T;
             if (S::pieces % T == 0 || idx < S::pieces) {
                 const unsigned key = idx / (D / 8U), c = idx % (D / 8U);
-                *reinterpret_cast<U4*>(&ks[key * KP + 8U * c]) = kreg[i];
+                *reinterpret_cast<U4*>(&ks[key * KP + 8U * c]) = expand_kv(kreg[i]);
                 [[maybe_unused]] const unsigned d = idx >> 1, h = idx & 1U;
                 if constexpr (VRows) {  // V[key][8 vc + e] -> the V^T row d = 8 vc + e, column key (same slot32 rows)
-                    stage_value_piece(vs, idx % 16U, idx / 16U, vreg[i]);
+                    stage_value_piece(vs, idx % 16U, idx / 16U, expand_kv(vreg[i]));
                 } else {
-                    *reinterpret_cast<U4*>(&vs[8U * ::strix::core::lds_rows::slot32(d, h)]) = vreg[i];
+                    *reinterpret_cast<U4*>(&vs[8U * ::strix::core::lds_rows::slot32(d, h)]) = expand_kv(vreg[i]);
                 }
                 if constexpr (Two) {
                     *reinterpret_cast<U4*>(&ks_lo[key * KP + 8U * c]) = klreg[i];

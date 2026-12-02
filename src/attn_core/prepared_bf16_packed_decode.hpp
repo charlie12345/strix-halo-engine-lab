@@ -2,7 +2,7 @@
 
 #include "decode_lane_tile.hpp"
 #include "dense_flash_prefill.hpp"
-#include "hip_paged_int8_read.hpp"
+#include "hip_paged_lowbit_read.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
 
@@ -236,9 +236,9 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
                                    : args.zero_padding;
                     };
                     return direct(head_row(k), head_row(v));
-                } else if constexpr (requires { requires Policy::kPairedInt8; }) {
-                    const auto key = HipPagedInt8Head::bind(page.layout, k, kv_head);
-                    const auto value = HipPagedInt8Head::bind(page.layout, v, kv_head);
+                } else if constexpr (requires { requires Policy::kPairedPagedKv; }) {
+                    const auto key = HipPagedHead<Policy::kv_form>::bind(page.layout, k, kv_head);
+                    const auto value = HipPagedHead<Policy::kv_form>::bind(page.layout, v, kv_head);
                     return tile_score.template operator()<true>([&](unsigned d, bool values) {
                         return (values ? value : key).template load<tile::U4>(d);
                     });

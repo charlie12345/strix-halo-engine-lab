@@ -34,15 +34,16 @@ struct PreparedPolicy : strix::attn_core::dense::PreparedBf16Policy<128U, 2U, tr
     static constexpr float kScaleLog2 = 0.125F * 1.4426950408889634F;
 };
 
-__global__ void compare_paired_int8(const std::uint8_t* rows, unsigned* failure) {
-    using strix::attn_core::dense::HipPagedInt8Head;
+template <strix::kv::Form Form>
+__global__ void compare_paired_kv(const std::uint8_t* rows, unsigned* failure) {
+    using Head = strix::attn_core::dense::HipPagedHead<Form>;
     using strix::attn_core::tile::U4;
-    constexpr HipPagedInt8Head::Layout layout{2U, 128U};
+    constexpr typename Head::Layout layout{2U, 128U};
     const unsigned col = threadIdx.x * 8U;
     const auto* row = rows + blockIdx.x * layout.bytes();
-    const auto value = HipPagedInt8Head::bind(layout, row, 1U).load<U4>(col);
+    const auto value = Head::bind(layout, row, 1U).template load<U4>(col);
     const auto reference = strix::attn::kv_grouped_rows::read_piece<U4>(layout, row, 1U, col);
-    const auto masked = HipPagedInt8Head::bind(layout, nullptr, 1U).load<U4>(col);
+    const auto masked = Head::bind(layout, nullptr, 1U).template load<U4>(col);
     for (unsigned i = 0U; i < 4U; ++i)
         if (value[i] != reference[i] || masked[i] != 0U) atomicOr(failure, 1U);
 }
@@ -60,7 +61,37 @@ bool paired_int8_bits() {
         for (unsigned col = 0U; col < layout.dim; ++col)
             layout.codes(row, 1U)[col] = static_cast<std::uint8_t>(128U * (i % 2U) + col);
     }
-    compare_paired_int8<<<static_cast<unsigned>(2U * scales.size()), 16U>>>(rows.get(), failure.get());
+    compare_paired_kv<strix::kv::Form::int8_token><<<static_cast<unsigned>(2U * scales.size()), 16U>>>(rows.get(), failure.get());
+    Runtime::check(hipGetLastError());
+    Runtime::synchronize();
+    return *failure.get() == 0U;
+}
+
+template <strix::kv::Form Form>
+bool paired_4bit_bits() {
+    using F = strix::kv::Form;
+    constexpr strix::attn::kv_grouped_rows::Row<Form> layout{2U, 128U};
+    constexpr unsigned scale_count = Form == F::int4_g16 ? 65536U : 256U;
+    constexpr unsigned groups = layout.dim / layout.group;
+    constexpr unsigned count = scale_count / groups;
+    kv_q_cases::Buffer<Runtime, std::uint8_t> rows(count * layout.bytes());
+    kv_q_cases::Buffer<Runtime, unsigned> failure(1U);
+    *failure.get() = 0U;
+    for (unsigned i = 0U; i < count; ++i) {
+        auto* row = rows.get() + i * layout.bytes();
+        auto* codes = layout.codes(row, 1U);
+        auto* scales = layout.scales(row, 1U);
+        for (unsigned group = 0U; group < groups; ++group) {
+            const unsigned scale = i * groups + group;
+            if constexpr (Form == F::int4_g16)
+                reinterpret_cast<std::uint16_t*>(scales)[group] = static_cast<std::uint16_t>(scale);
+            else
+                scales[group] = static_cast<std::uint8_t>(scale);
+            for (unsigned j = 0U; j < layout.group / 2U; ++j)
+                codes[group * layout.group / 2U + j] = static_cast<std::uint8_t>(2U * j | (2U * j + 1U) << 4U);
+        }
+    }
+    compare_paired_kv<Form><<<count, 16U>>>(rows.get(), failure.get());
     Runtime::check(hipGetLastError());
     Runtime::synchronize();
     return *failure.get() == 0U;
@@ -74,16 +105,17 @@ struct GlueShape {
         kQkClip = 1.0F, kRelativeClip = 1.0F;
 };
 
-bool producer_int8_bits() {
+template <strix::kv::Form Form>
+bool producer_paged_bits() {
     namespace ac = strix::attn_core;
     namespace grouped = strix::attn::kv_grouped_rows;
-    using F = strix::kv::Form;
-    constexpr unsigned dim = GlueShape::kHeadWidth, slots = grouped::page_rows;
-    constexpr grouped::Row<F::int8_token> layout{1U, dim};
+    constexpr unsigned dim = GlueShape::kHeadWidth, slots = grouped::page_rows_for(Form);
+    constexpr grouped::Row<Form> layout{1U, dim};
     constexpr auto bytes = slots * layout.bytes();
     kv_q_cases::Buffer<Runtime, std::uint8_t> fused(2U * bytes), separate(2U * bytes);
     kv_q_cases::Buffer<Runtime, std::uintptr_t> tables(2U);
-    const grouped::Pages fused_pages{tables.get(), 0U, bytes}, separate_pages{tables.get() + 1U, 0U, bytes};
+    const grouped::Pages fused_pages{tables.get(), 0U, bytes, {}, slots},
+        separate_pages{tables.get() + 1U, 0U, bytes, {}, slots};
     tables.get()[0] = reinterpret_cast<std::uintptr_t>(fused.get());
     tables.get()[1] = reinterpret_cast<std::uintptr_t>(separate.get());
     kv_q_cases::Buffer<Runtime, float> raw(dim), conv(3U * dim), key_history(2U * dim), value_history(2U * dim),
@@ -113,13 +145,13 @@ bool producer_int8_bits() {
     args.value_rms_epsilon = GlueShape::kAttentionEpsilon;
     args.kv = {nullptr, nullptr, slots, true, failure};
     args.device_position = position;
-    const auto prepare = [&](grouped::Pages pages) {
+    const auto prepare = [&](ac::PreparedPagedKvDestination destination) {
         std::fill_n(key_history.get(), 2U * dim, -0.125F);
         std::fill_n(value_history.get(), 2U * dim, 0.25F);
         std::fill_n(query.get(), 2U * dim, 0.25F);
         std::fill_n(relative.get(), 32U, 0.5F);
         std::fill_n(sinks.get(), 2U, 0.0F);
-        Runtime::check(ac::enqueue_prepared_gqa_glue<GlueShape>(args, nullptr, pages));
+        Runtime::check(ac::enqueue_prepared_gqa_glue<GlueShape>(args, nullptr, destination));
     };
     for (const bool full : {false, true}) {
         args.full = full;
@@ -130,13 +162,13 @@ bool producer_int8_bits() {
         prepare({});
         const ac::paged_kv::Append store{separate_pages, key.get(), value.get(), 0U, 1U, 1U, dim, slots, true, failure};
         const ac::paged_kv::AppendRows lane{separate_pages, 0U, position, 0U, 1U};
-        Runtime::check(ac::paged_kv::enqueue_quantized<F::int8_token>(store, lane, nullptr, false));
+        Runtime::check(ac::paged_kv::enqueue_quantized<Form>(store, lane, nullptr, false));
         Runtime::synchronize();
-        prepare(fused_pages);
+        prepare({fused_pages, Form});
         Runtime::synchronize();
         if (*failure || std::memcmp(fused.get(), separate.get(), 2U * bytes) != 0) return false;
         const auto* row = fused_pages.row(*position % slots, false, layout.bytes());
-        if (std::all_of(row, row + layout.dim, [](auto code) { return code == 0xa5U; })) return false;
+        if (std::all_of(row, row + layout.codes_per_head(), [](auto code) { return code == 0xa5U; })) return false;
     }
     return true;
 }
@@ -367,15 +399,30 @@ int main(int argc, char** argv) {
         return prepared_row_pages(Form::bf16, true, 4160U, 0U) &&
                prepared_row_pages(Form::int8_token, true, 4160U, 0U) ? 0 : 1;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-prepared-4bit-4k") == 0) {
+        if (!native) return 77;
+        using strix::kv::Form;
+        for (const auto form : {Form::bf16, Form::int4_g16, Form::nvfp4_g16_paged})
+            if (!prepared_row_pages(form, true, 4160U, 0U)) return 1;
+        return 0;
+    }
     const bool bench = argc == 2 && std::strcmp(argv[1], "--bench-prepared-paged") == 0;
     if (bench && !native) return 77;
     if (native) {
         using strix::kv::Form;
-        if (!bench && (!paged_store_fixture::run<Runtime>() || !paired_int8_bits() || !producer_int8_bits())) {
-            std::fputs("prepared paged INT8 packet or producer byte check failed\n", stderr);
-            return 1;
+        if (!bench) {
+            if (!paged_store_fixture::run<Runtime>() || !paired_int8_bits() || !producer_paged_bits<Form::int8_token>()) {
+                std::fputs("prepared paged INT8 packet or producer byte check failed\n", stderr);
+                return 1;
+            }
+            std::puts("prepared paged INT8 packet and producer bytes PASS");
+            if (!paired_4bit_bits<Form::int4_g16>() || !paired_4bit_bits<Form::nvfp4_g16_paged>() ||
+                !producer_paged_bits<Form::int4_g16>() || !producer_paged_bits<Form::nvfp4_g16_paged>()) {
+                std::fputs("prepared paged 4-bit packet or producer byte check failed\n", stderr);
+                return 1;
+            }
+            std::puts("prepared paged INT4/NVFP4 packet and producer bytes PASS");
         }
-        if (!bench) std::puts("prepared paged INT8 packet and producer bytes PASS");
         for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16,
                                 Form::nvfp4_g16_row, Form::nvfp4_g16_paged}) {
             if (!prepared_row_pages(form, bench)) {

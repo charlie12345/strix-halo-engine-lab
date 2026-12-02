@@ -576,10 +576,10 @@ typename Backend::Status enqueue_prepared_gqa(
                 image = !backend.relative_bias_in_attention(rows);
             auto glue = bind_glue(image, backend.value_rms_epsilon());
             if constexpr (Shape::kHeadWidth == 128U &&
-                          requires(attn::kv_grouped_rows::Pages pages) { backend.decode_glue(glue, pages); }) {
-                if (kv_write && kv_write->paged_int8) {
+                          requires(PreparedPagedKvDestination paged) { backend.decode_glue(glue, paged); }) {
+                if (kv_write && kv_write->paged) {
                     glue.kv = kv_write->destination;
-                    const auto status = backend.decode_glue(glue, kv_write->paged_int8);
+                    const auto status = backend.decode_glue(glue, kv_write->paged);
                     kv_write->written = status == Backend::success;
                     return status;
                 }

@@ -38,41 +38,44 @@ __device__ inline unsigned head_max(const auto& source, unsigned width) {
     return warp_max(maximum);
 }
 
+// Each subgroup reduces both scale errors in the codec's pair order.
+__device__ __forceinline__ void pack_nvfp4_pair(std::uint16_t lo, std::uint16_t hi, unsigned col,
+                                               std::uint8_t* codes, std::uint8_t* scales) {
+    namespace group = strix::attn::nvfp4_group;
+    unsigned maximum = max(codec::magnitude(lo), codec::magnitude(hi));
+    for (int delta = 4; delta > 0; delta >>= 1)
+        maximum = max(maximum, exchange(maximum, delta));
+    const auto scale_bits = group::pack_scales(group::scale_candidates(codec::sf::u2f(maximum << 16U)));
+    const auto scale = group::unpack_scales(scale_bits);
+    const group::Pair input{codec::sf::u2f(unsigned{lo} << 16U), codec::sf::u2f(unsigned{hi} << 16U)};
+    const auto low = group::quantize(input, scale.low);
+    const auto high = group::quantize(input, scale.high);
+    float low_error = group::error(input, low, scale.low);
+    float high_error = group::error(input, high, scale.high);
+    for (int delta = 4; delta > 0; delta >>= 1) {
+        low_error += exchange(low_error, delta);
+        high_error += exchange(high_error, delta);
+    }
+    const bool use_high = high_error < low_error;
+    codes[col / 2U] = use_high ? high : low;
+    if (col % group::width == 0U)
+        scales[col / group::width] = static_cast<std::uint8_t>(use_high ? scale_bits >> 8U : scale_bits);
+}
+
 // Eight lanes own the pairs of a group. The warp writes four independent
 // groups per pass and chooses the E4M3 scale after measuring reconstruction.
 template <bool Write>
 __device__ void pack_paged_nvfp4(const auto& source, unsigned width, std::uint8_t* codes,
                                  std::uint8_t* scales, unsigned* failure) {
-    namespace group = strix::attn::nvfp4_group;
-    constexpr unsigned pairs = group::width / 2U;
-    const unsigned pair = threadIdx.x % pairs;
     for (unsigned start = 0; start < width; start += 64U) {
-        const unsigned group_start = start + threadIdx.x / pairs * group::width;
-        const unsigned col = group_start + pair * 2U;
+        const unsigned col = start + threadIdx.x * 2U;
         const auto lo = source[col];
         const auto hi = source[col + 1U];
-        if constexpr (!Write) {
+        if constexpr (Write) {
+            pack_nvfp4_pair(lo, hi, col, codes, scales);
+        } else {
             if (!codec::finite(codec::magnitude(lo)) || !codec::finite(codec::magnitude(hi)))
                 atomicOr(failure, 1U);
-        } else {
-            unsigned maximum = max(codec::magnitude(lo), codec::magnitude(hi));
-            for (int delta = 4; delta > 0; delta >>= 1)
-                maximum = max(maximum, exchange(maximum, delta));
-            const auto scale_bits = group::pack_scales(group::scale_candidates(codec::sf::u2f(maximum << 16U)));
-            const auto scale = group::unpack_scales(scale_bits);
-            const group::Pair input{codec::sf::u2f(unsigned{lo} << 16U), codec::sf::u2f(unsigned{hi} << 16U)};
-            const auto low = group::quantize(input, scale.low);
-            const auto high = group::quantize(input, scale.high);
-            float low_error = group::error(input, low, scale.low);
-            float high_error = group::error(input, high, scale.high);
-            for (int delta = 4; delta > 0; delta >>= 1) {
-                low_error += exchange(low_error, delta);
-                high_error += exchange(high_error, delta);
-            }
-            const bool use_high = high_error < low_error;
-            codes[col / 2U] = use_high ? high : low;
-            if (pair == 0U)
-                scales[group_start / group::width] = static_cast<std::uint8_t>(use_high ? scale_bits >> 8U : scale_bits);
         }
     }
 }

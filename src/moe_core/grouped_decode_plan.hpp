@@ -29,6 +29,16 @@ constexpr unsigned tile_capacity(unsigned rows, unsigned top_k, unsigned experts
     return device_grouped::tile_bound(rows, top_k, experts, kTileAssignments);
 }
 
+// Size the register tile from a single expert's live assignments. A compact
+// descriptor with more rows streams multiple passes through the same CTA.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr unsigned nvfp4_register_rows(unsigned assignments) {
+    if (assignments <= 2U) return assignments;
+    return assignments <= 4U ? 4U : 8U;
+}
+
 // The small decode tables have the same expert/row order in both arms.
 inline bool admit(unsigned rows, unsigned min_rows) {
     return rows >= min_rows && selected();

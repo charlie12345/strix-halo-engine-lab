@@ -1,7 +1,6 @@
 #pragma once
 
 #include "strix/serve/startup_phases.hpp"
-#include "strix/serve/startup_warmup.hpp"
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -172,11 +171,12 @@ public:
     using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
     using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 
-    unsigned prewarm_window_programs(StartupWindowWarmup mode)
-        requires requires(Decoder& decoder) { decoder.window_programs(); decoder.prewarm_window_programs(mode); }
-    {
-        if (!decoder_->window_programs()) return 0U;
-        return measure_startup("verify_graph_warmup", [&] { return decoder_->prewarm_window_programs(mode); });
+    unsigned prewarm_window_programs() {
+        if constexpr (requires(Decoder& decoder) { decoder.window_programs(); decoder.prewarm_window_programs(); }) {
+            if (decoder_->window_programs())
+                return measure_startup("verify_graph_warmup", [&] { return decoder_->prewarm_window_programs(); });
+        }
+        return 0U;
     }
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,

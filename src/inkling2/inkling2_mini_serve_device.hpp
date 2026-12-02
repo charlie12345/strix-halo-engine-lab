@@ -10,6 +10,7 @@
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/serve/startup_warmup.hpp"
 #include "strix/spec/drafter_source.hpp"
 
 #include <functional>
@@ -137,10 +138,7 @@ inline MiniServeCohort make_mini_device_cohort(
     bool lanes_bound = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
     [[maybe_unused]] bool window_programs = false, window_programs_declined = false;
-    [[maybe_unused]] unsigned window_prewarmed = 0U;
-#if !defined(__HIPCC__)
-    const bool lazy_windows = serve::startup_lazy_windows_enabled();
-#endif
+    unsigned window_prewarmed = 0U;
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
@@ -395,9 +393,6 @@ inline MiniServeCohort make_mini_device_cohort(
             lanes_bound = binding != nullptr;
             if (binding) lanes_name = binding->drafters_name();
             if (binding) candidate->bind_lanes(std::move(binding));
-#if !defined(__HIPCC__)
-            if (!lazy_windows) window_prewarmed = candidate->prewarm_window_programs(serve::StartupWindowWarmup::all);
-#endif
             projected_bias_dispatches = nullptr;
             if (opt.attn_projected_bias)
                 projected_bias_dispatches = [observed] { return observed->projected_attention_dispatches(); };
@@ -415,13 +410,12 @@ inline MiniServeCohort make_mini_device_cohort(
             return slot_budget.replacement_slots(incumbent_free, memory.total, incumbent_resident, slot, incumbent_plane);
         };
         chunk_slot_floor = calibrated && !automatic_weights ? 0U : geometry.chunk_slot_floor;
-        auto admitted = serve::load_with_chunk_ladder(ladder.view(), slot_cap, std::cerr, load, bound, chunk_slot_floor);
+        auto admitted = serve::load_with_chunk_ladder(ladder.view(), slot_cap, std::cerr, load, bound, chunk_slot_floor,
+            [&](const std::unique_ptr<Cohort>& service) { window_prewarmed = service->prewarm_window_programs(); },
+            kServeHip || serve::startup_lazy_windows_enabled());
         chunk_rows = admitted.chunk;
         return std::move(admitted.service);
     });
-#if !defined(__HIPCC__)
-    if (lazy_windows) window_prewarmed = cohort->prewarm_window_programs(serve::StartupWindowWarmup::endpoints);
-#endif
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
     const bool cohort_verify_matches_decode = packed_decode;

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <ostream>
@@ -109,9 +110,13 @@ struct ChunkLadderPick {
 //   2. the incumbent: its slots (bounded by the optional minimum) are the capacity to keep;
 //   3. the other candidates, largest first: the first that reaches the capacity is kept; else the incumbent again.
 // The returned service is always the last one loaded, so side outputs of `load` describe it. One line names a change.
-template <class Load, class Bound>
+// `prepare(service)` completes startup work before the service is returned. Normally it runs only for a pick that
+// meets the slot target. With `prepare_on_selection` off, it is part of every successful load. In either case an
+// allocation failure preparing a non-incumbent is handled like an allocation failure loading it.
+template <class Load, class Bound, class Prepare = std::identity>
 auto load_with_chunk_ladder(std::span<const std::uint32_t> chunks, std::uint32_t cap, std::ostream& log, Load&& load,
-                            Bound&& bound, std::uint32_t minimum = 0U) {
+                            Bound&& bound, std::uint32_t minimum = 0U, Prepare&& prepare = {},
+                            bool prepare_on_selection = true) {
     using Service = decltype(load(std::uint32_t{}, true).service);
     using Admission = ChunkLadderPick<Service>;
     if (chunks.empty()) throw std::invalid_argument("chunk ladder: no candidate chunk");
@@ -120,16 +125,27 @@ auto load_with_chunk_ladder(std::span<const std::uint32_t> chunks, std::uint32_t
     const std::size_t last = chunks.size() - 1U;
     const auto admit = [&](std::size_t i, bool final_load) {
         auto loaded = load(chunks[i], final_load);
+        if (!prepare_on_selection && loaded.slots != 0U) (void)prepare(loaded.service);
         return Admission{std::move(loaded.service), loaded.slots, chunks[i]};
     };
-    if (last == 0U) return admit(0U, true);
+    const auto finish = [&](Admission& admitted) {
+        if (prepare_on_selection && admitted.slots != 0U) (void)prepare(admitted.service);
+    };
+    if (last == 0U) {
+        auto admitted = admit(0U, true);
+        finish(admitted);
+        return admitted;
+    }
     constexpr std::uint32_t kUnmeasured = std::numeric_limits<std::uint32_t>::max();
     std::vector<std::uint32_t> slots(chunks.size(), kUnmeasured);
-    const auto attempt = [&](std::size_t i) -> std::optional<Admission> {
+    const auto attempt = [&](std::size_t i, std::uint32_t target) -> std::optional<Admission> {
         try {
             auto admitted = admit(i, false);
             slots[i] = admitted.slots;
-            if (admitted.slots != 0U) return admitted;
+            if (admitted.slots != 0U && admitted.slots >= target) {
+                finish(admitted);
+                return admitted;
+            }
         } catch (const DeviceAllocationError&) {
             slots[i] = 0U;
         }
@@ -142,7 +158,7 @@ auto load_with_chunk_ladder(std::span<const std::uint32_t> chunks, std::uint32_t
         else log << " useful concurrency";
         log << ")\n";
     };
-    if (auto first = attempt(0U); first && first->slots >= desired) return std::move(*first);
+    if (auto first = attempt(0U, desired)) return std::move(*first);
     std::uint32_t target = 0;
     std::vector<bool> reachable(last, false);
     {
@@ -154,18 +170,20 @@ auto load_with_chunk_ladder(std::span<const std::uint32_t> chunks, std::uint32_t
             any = any || reachable[i];
         }
         if (!any) {
+            finish(incumbent);
             changed(incumbent, target);
             return incumbent;
         }
     }  // the incumbent is released before a larger candidate loads
     for (std::size_t i = 0; i < last; ++i) {
         if (!reachable[i]) continue;
-        if (auto admitted = attempt(i); admitted && admitted->slots >= target) {
+        if (auto admitted = attempt(i, target)) {
             if (i != 0U) changed(*admitted, target);
             return std::move(*admitted);
         }
     }
     auto incumbent = admit(last, true);
+    finish(incumbent);
     changed(incumbent, target);
     return incumbent;
 }

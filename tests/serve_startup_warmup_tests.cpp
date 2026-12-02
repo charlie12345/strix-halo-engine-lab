@@ -1,17 +1,52 @@
 // Server start warm-up (strix/serve/startup_warmup.hpp): the plan bounds, the synthetic ids and the run wrapper.
 // Host-only.
+#include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/startup_warmup.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
 namespace {
 void require(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
+}
+
+void test_verify_preparation() {
+    using namespace strix::serve;
+    struct Service {
+        std::uint32_t chunk;
+        bool ready = false;
+    };
+    const std::uint32_t chunks[]{4096U, 1024U, 128U};
+    const auto run = [&](std::span<const std::uint32_t> ladder, bool selected_only, std::uint32_t first_slots,
+                         std::uint32_t fail_prepare, std::uint32_t expected,
+                         const std::vector<std::uint32_t>& expected_prepared) {
+        const auto capacity = [&](std::uint32_t chunk) { return chunk == chunks[0] ? first_slots : 16U; };
+        std::vector<std::uint32_t> prepared;
+        std::ostringstream log;
+        const auto picked = load_with_chunk_ladder(ladder, 16U, log,
+            [&](std::uint32_t chunk, bool) { return ChunkAdmission{Service{chunk}, capacity(chunk)}; }, capacity, 0U,
+            [&](Service& service) {
+                require(!service.ready, "a candidate is prepared once");
+                prepared.push_back(service.chunk);
+                if (service.chunk == fail_prepare) throw strix::DeviceAllocationError("warm-up pressure", 2);
+                service.ready = true;
+            }, selected_only);
+        require(picked.service.ready && picked.chunk == expected && picked.slots == capacity(expected),
+                "the returned service is prepared and keeps its admitted capacity");
+        require(prepared == expected_prepared, "only the intended candidates are prepared in load order");
+    };
+    run(chunks, true, 16U, 0U, 4096U, {4096U});
+    run(chunks, true, 8U, 0U, 1024U, {1024U});
+    run(chunks, false, 8U, 0U, 1024U, {4096U, 128U, 1024U});
+    run(chunks, true, 8U, 1024U, 128U, {1024U, 128U});
+    run(chunks, true, 16U, 4096U, 1024U, {4096U, 1024U});
+    run(std::span(chunks).first(1U), true, 8U, 0U, 4096U, {4096U});
 }
 }  // namespace
 
@@ -20,18 +55,8 @@ int main() {
     require(startup_warmup_lever.default_on, "warm-up is on by default");
     require(startup_warmup_lever.exactness == strix::lever::Exactness::bitwise, "warm-up is bitwise for later requests");
     require(startup_lazy_windows_lever.default_on && startup_lazy_windows_lever.exactness == strix::lever::Exactness::bitwise,
-            "deferred verify capture is a default startup schedule");
-    for (unsigned limit = 0; limit <= 16U; ++limit) {
-        unsigned eager = 0, selected = 0;
-        for (unsigned rows = 0; rows <= 17U; ++rows) {
-            eager += warm_startup_window(StartupWindowWarmup::all, rows, limit) ? 1U : 0U;
-            selected += warm_startup_window(StartupWindowWarmup::endpoints, rows, limit) ? 1U : 0U;
-            if (warm_startup_window(StartupWindowWarmup::endpoints, rows, limit))
-                require(rows == 2U || rows == limit, "only the endpoint widths are selected");
-        }
-        require(eager == (limit >= 2U ? limit - 1U : 0U) && selected == std::min(eager, 2U),
-                "empty, two-row and wide verify ranges warm the intended widths");
-    }
+            "preparing verify graphs on selection is a default startup schedule");
+    test_verify_preparation();
 
     // The tile bounds the rows; a short context leaves room for the output token.
     const auto tile = plan_startup_warmup(true, 8192U, 40960U);

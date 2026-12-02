@@ -45,7 +45,7 @@
 {"include/strix/serve/cohort_session.hpp", 0x6b0baf0200495ae5ULL},
 {"include/strix/serve/cohort_session_cli.hpp", 0xc58ef7da0ddd8a96ULL},
 {"include/strix/serve/engine.hpp", 0xa86cc8fd047e55f4ULL},
-{"include/strix/serve/fixed_kv_cohort.hpp", 0x27ed86d68277f2e4ULL},
+{"include/strix/serve/fixed_kv_cohort.hpp", 0x230505f52ded33ffULL},
 {"include/strix/serve/forward_graphs.hpp", 0x666adbbe5abbb02aULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0xa07fa4207176554aULL},
 {"include/strix/serve/proposal_depth.hpp", 0x84268813c0d6912fULL},

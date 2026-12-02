@@ -563,7 +563,7 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
 
 #if !defined(__HIPCC__)  // declared for the CUDA build only (resident_decoder.hpp)
 template <class Binding>
-unsigned ResidentDecoder<Binding>::prewarm_window_programs(StartupWindowWarmup mode) {
+unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
     auto& state = slots_.front()->state();
     if (!window_programs_ || !backend_.programs().step_graphs() || state.committed() != 0U || state.staged()) return 0U;
     const bool screened = !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
@@ -582,7 +582,6 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(StartupWindowWarmup m
     try {
         const unsigned limit = max_verify_rows();
         for (unsigned rows = 2U; rows <= limit; ++rows) {
-            if (!warm_startup_window(mode, rows, limit)) continue;
             active_rows = rows;
             (void)forward_rows(ids.data(), rows, LogitRows::all);
             reset_slot(0U);
@@ -1410,10 +1409,12 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
         backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U));
     if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_)) {
-#if defined(__HIPCC__)
-        backend_.programs().abandon_step_capture();
+#if !defined(__HIPCC__)
+        // Reply delivery only changes the one-row graph. Verify windows have their own head binding.
+        if (screened != screened_graph_) backend_.programs().abandon_capture();
+        else backend_.programs().abandon_step_capture();
 #else
-        backend_.programs().abandon_capture();
+        backend_.programs().abandon_step_capture();
 #endif
         screened_graph_ = screened;
         device_picks_graph_ = device_only;

@@ -4474,10 +4474,12 @@ PreparedHyperRows prepare_hyper_rows(std::span<const ExecutionDispatchContext> r
 
 }  // namespace
 
+#if !defined(STRIX_HYPER_MIX_PREFILL_TU)  // public window entry point: defined in the launcher TU only
 void hyper_mix_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config) {
     (void)prepare_hyper_rows(rows, config);
 }
+#endif
 
 namespace {
 template <class Rows> std::uint32_t looped(const Rows& rows) {

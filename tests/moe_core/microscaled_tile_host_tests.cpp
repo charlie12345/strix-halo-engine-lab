@@ -435,7 +435,8 @@ bool resident_visit_admission() {
         }
         const auto result = dispatch::enqueue_resident<Config, ResidentVisitBackend>(
             0U, rows, input, logits, bias, output, route, matrices, csr, plan_out, workspace, 0,
-            dispatch::LogitExtent::exact, select, gm::Decode::reference, activations, gm::Schedule::automatic, {}, form);
+            dispatch::LogitExtent::exact, select, gm::Decode::reference, activations, gm::Schedule::automatic, {}, form,
+            false, nullptr, false, matrices);
         const bool untouched = ids[0] == sentinel && offsets[0] == sentinel && workspace.bf16[0] == 0x1234U;
         const int expected = expected_submissions == 0 ? ResidentVisitBackend::invalid_value : ResidentVisitBackend::success;
         if (result != expected || visit_submissions != expected_submissions || untouched != (expected_submissions == 0)) {

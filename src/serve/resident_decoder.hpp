@@ -19,6 +19,7 @@
 #include "core/cohort_greedy_prefix.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/weight/levers.hpp"
 #include "serve/speculative_round.hpp"
 #include "serve/speculative_target_preview.hpp"
@@ -1264,7 +1265,20 @@ public:
     void enable_block_scaled_moe_decode()
         requires requires(Backend& backend) { backend.enable_block_scaled_moe_decode(); }
     {
-        backend_.enable_block_scaled_moe_decode();
+        const auto record_failure = [](std::string reason) {
+            profile::record_decline({std::string(lowprec::kBlockScaledDecodeIdentity), "on", "failed",
+                profile::DeclineOrigin::load, {}, std::move(reason)}, std::cerr);
+        };
+        try {
+            backend_.enable_block_scaled_moe_decode();
+        } catch (const std::exception& error) {
+            const char* message = error.what();
+            record_failure(*message ? message : "resident expert bank admission failed");
+            throw;
+        } catch (...) {
+            record_failure("unknown exception during resident expert bank admission");
+            throw;
+        }
     }
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
     // Bind the numerical policy before any resident programs are captured.

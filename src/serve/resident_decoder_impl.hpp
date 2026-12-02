@@ -567,11 +567,26 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs() {
     }
     const auto before = backend_.programs().window_graphs().instantiations();
     const std::array<unsigned, Model::wide_verify_rows> ids{};
-    for (unsigned rows = 2U; rows <= max_verify_rows(); ++rows) {
-        (void)forward_rows(ids.data(), rows, LogitRows::all);
-        reset_slot(0U);
+    unsigned active_rows = 0U;
+    const auto record_failure = [&](std::string reason) {
+        profile::record_decline({"serve-verify-window-prewarm", "on", "failed", profile::DeclineOrigin::backend,
+            "rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
+    };
+    try {
+        for (unsigned rows = 2U; rows <= max_verify_rows(); ++rows) {
+            active_rows = rows;
+            (void)forward_rows(ids.data(), rows, LogitRows::all);
+            reset_slot(0U);
+        }
+        device::native::synchronize(stream_.get());
+    } catch (const std::exception& error) {
+        const char* message = error.what();
+        record_failure(*message ? message : "device verification failed");
+        throw;
+    } catch (...) {
+        record_failure("unknown exception during device verification");
+        throw;
     }
-    device::native::synchronize(stream_.get());
     return backend_.programs().window_graphs().instantiations() - before;
 }
 #endif

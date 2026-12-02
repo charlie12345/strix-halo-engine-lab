@@ -1841,25 +1841,19 @@ struct HipExpertRows {
 // One column per wave. Each K16 fragment stays packed as BF16 pairs in
 // registers while all routed rows consume it. LDS holds lane-private FP32
 // accumulators across fragments. No weight data is staged there.
-template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, class Input, class Finish>
-__device__ __forceinline__ void project_hip_whole_expert(
-    const packed::PackedMatrix& matrix, unsigned col, unsigned width,
-    const HipExpertRows<TopK, MaxRows>& routed, float (&partial)[MaxRows][kThreads],
-    const Input& input, const Finish& finish) {
+template <packed::MatrixFormat Format, class Partial, class EachRow, class Input, class Finish>
+__device__ __forceinline__ void project_hip_expert_rows(
+    const packed::PackedMatrix& matrix, unsigned col, unsigned width, unsigned lane,
+    Partial& partial, const EachRow& each_row, const Input& input, const Finish& finish) {
     using Operand = packed::PackedOperand<Format>;
     const Operand weights{matrix};
     const auto address = weights.tile16_address(col, 0U);
     const unsigned tid = threadIdx.x;
-    const auto each_row = [&](const auto& operation) {
-        for (unsigned active = routed.rows; active != 0U; active &= active - 1U) {
-            operation(static_cast<unsigned>(__ffs(static_cast<int>(active))) - 1U);
-        }
-    };
     each_row([&](unsigned row) { partial[row][tid] = 0.0F; });
 
     // Match dot_rows_with's per-lane K sequence for both storage layouts.
     if (streams<Operand>(matrix, input(0U), width)) {
-        gemv::lane_chunks<Operand::kLaneValues>(width, routed.lane, [&](unsigned k) {
+        gemv::lane_chunks<Operand::kLaneValues>(width, lane, [&](unsigned k) {
 #pragma unroll
             for (unsigned block = 0; block < Operand::kLaneValues / Operand::kTileColumns; ++block) {
                 const unsigned at = k + block * Operand::kTileColumns;
@@ -1878,7 +1872,7 @@ __device__ __forceinline__ void project_hip_whole_expert(
             }
         });
     } else {
-        gemv::lane_chunks<2U>(width, routed.lane, [&](unsigned k) {
+        gemv::lane_chunks<2U>(width, lane, [&](unsigned k) {
             const auto code = k / Operand::kValuesPerCodeByte;
             const auto scale = Operand::decode_scale(address.scale_code[k / Operand::kBlockColumns]);
             const auto pair = weights.decode_pair(address.codes + code, scale);
@@ -1892,9 +1886,26 @@ __device__ __forceinline__ void project_hip_whole_expert(
     }
     each_row([&](unsigned row) {
         const float sum = gemv::butterfly_sum(partial[row][tid]);
-        const unsigned slots = routed.slots_for(row);
-        if (routed.lane == 0U) finish(row, slots, sum);
+        finish(row, sum);
     });
+}
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, class Input, class Finish>
+__device__ __forceinline__ void project_hip_whole_expert(
+    const packed::PackedMatrix& matrix, unsigned col, unsigned width,
+    const HipExpertRows<TopK, MaxRows>& routed, float (&partial)[MaxRows][kThreads],
+    const Input& input, const Finish& finish) {
+    const auto each_row = [&](const auto& operation) {
+        for (unsigned active = routed.rows; active != 0U; active &= active - 1U) {
+            operation(static_cast<unsigned>(__ffs(static_cast<int>(active))) - 1U);
+        }
+    };
+    project_hip_expert_rows<Format>(matrix, col, width, routed.lane, partial, each_row, input,
+        [&](unsigned row, float sum) {
+            // Every lane participates in reading the slot mask.
+            const unsigned slots = routed.slots_for(row);
+            if (routed.lane == 0U) finish(row, slots, sum);
+        });
 }
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows, unsigned Words>
@@ -2278,6 +2289,7 @@ void down_combine_paired(Args args, unsigned stage_stride, Tail... tail) {
 struct HipRowsDeviceKey {
     std::array<char, sizeof(hipDeviceProp_t::gcnArchName)> arch{};
     unsigned multiprocessors = 0U;
+    std::size_t shared_per_block = 0U;
 };
 
 inline const HipRowsDeviceKey& rows_device_key(int device) {
@@ -2291,6 +2303,7 @@ inline const HipRowsDeviceKey& rows_device_key(int device) {
             keys[index].arch[i] = properties.gcnArchName[i];
         }
         keys[index].multiprocessors = static_cast<unsigned>(properties.multiProcessorCount);
+        keys[index].shared_per_block = properties.sharedMemPerBlock;
     });
     return keys[index];
 }

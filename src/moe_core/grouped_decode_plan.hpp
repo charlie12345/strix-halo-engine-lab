@@ -5,6 +5,9 @@
 #include "strix/moe/expert_union.hpp"
 #include "moe_core/compact_route_plan.hpp"
 
+#include <array>
+#include <cstddef>
+
 namespace strix::moe_core::grouped_decode {
 
 // A long run of one expert is split to keep enough independent work on the grid.
@@ -26,8 +29,26 @@ inline PackedRowsMode packed_rows_mode() {
     return mode;
 }
 
-constexpr unsigned tile_capacity(unsigned rows, unsigned top_k, unsigned experts) {
-    return device_grouped::tile_bound(rows, top_k, experts, kTileAssignments);
+constexpr unsigned tile_capacity(unsigned rows, unsigned top_k, unsigned experts,
+                                 unsigned tile_rows = kTileAssignments) {
+    return device_grouped::tile_bound(rows, top_k, experts, tile_rows);
+}
+
+// Packed expert tiles retain their weight fragment while streaming every
+// assignment. Choose the largest useful height that fits the backend's
+// budget. For any expert it minimizes ceil(assignments / height) weight
+// traversals among the admitted heights. Zero declines the schedule.
+inline constexpr std::array kExpertTileHeights{kTileAssignments, 32U, 48U};
+constexpr unsigned budgeted_tile_rows(unsigned rows, std::size_t per_row_bytes, std::size_t budget_bytes) {
+    if (rows == 0U || per_row_bytes == 0U) return 0U;
+    const auto fit = budget_bytes / per_row_bytes;
+    unsigned chosen = 0U;
+    for (const unsigned height : kExpertTileHeights) {
+        if (height > fit) break;
+        chosen = height;
+        if (height >= rows) break;
+    }
+    return chosen;
 }
 
 // Size the register tile from a single expert's live assignments. A compact
@@ -46,8 +67,9 @@ inline bool admit(unsigned rows, unsigned min_rows) {
 }
 
 // Count, tile experts, tile starts plus sentinel, rows, slots.
-constexpr std::uint64_t compact_tile_bytes(unsigned rows, unsigned top_k, unsigned experts) {
-    return (2U + 2U * std::uint64_t{tile_capacity(rows, top_k, experts)} +
+constexpr std::uint64_t compact_tile_bytes(unsigned rows, unsigned top_k, unsigned experts,
+                                           unsigned tile_rows = kTileAssignments) {
+    return (2U + 2U * std::uint64_t{tile_capacity(rows, top_k, experts, tile_rows)} +
             2U * std::uint64_t{rows} * top_k) * sizeof(unsigned);
 }
 
@@ -69,13 +91,14 @@ STRIX_GROUPED_DECODE_HD inline bool valid_route_assignment(const unsigned* ids, 
 #undef STRIX_GROUPED_DECODE_HD
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
-inline CompactOutput compact_tile_output(unsigned* count, unsigned rows, unsigned top_k, unsigned experts) {
-    const unsigned capacity = tile_capacity(rows, top_k, experts);
+inline CompactOutput compact_tile_output(unsigned* count, unsigned rows, unsigned top_k, unsigned experts,
+                                         unsigned tile_rows = kTileAssignments) {
+    const unsigned capacity = tile_capacity(rows, top_k, experts, tile_rows);
     auto* tile_experts = count + 1U;
     auto* begins = tile_experts + capacity;
     auto* token_rows = begins + capacity + 1U;
     return {count, tile_experts, begins, token_rows, token_rows + rows * top_k,
-            nullptr, nullptr, nullptr, 0U, kTileAssignments, true};
+            nullptr, nullptr, nullptr, 0U, tile_rows, true};
 }
 
 template<unsigned Experts, unsigned Threads, unsigned InvalidRoute>

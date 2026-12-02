@@ -55,10 +55,41 @@ constexpr bool expert_tiles() {
     return true;
 }
 
+constexpr bool packed_tile_budget() {
+    namespace decode = strix::moe_core::grouped_decode;
+    constexpr std::size_t row_bytes = 528U;
+    if (decode::budgeted_tile_rows(64U, row_bytes, 16U * row_bytes - 1U) != 0U ||
+        decode::budgeted_tile_rows(64U, row_bytes, 32U * row_bytes - 1U) != 16U ||
+        decode::budgeted_tile_rows(64U, row_bytes, 48U * row_bytes - 1U) != 32U ||
+        decode::budgeted_tile_rows(64U, row_bytes, 48U * row_bytes) != 48U ||
+        decode::budgeted_tile_rows(16U, row_bytes, 48U * row_bytes) != 16U ||
+        decode::budgeted_tile_rows(17U, row_bytes, 48U * row_bytes) != 32U ||
+        decode::budgeted_tile_rows(0U, row_bytes, 48U * row_bytes) != 0U ||
+        decode::budgeted_tile_rows(64U, 0U, 48U * row_bytes) != 0U) return false;
+
+    constexpr std::array counts{33U, 34U, 1U};
+    const auto traversals = [&](unsigned cap) {
+        unsigned total = 0U;
+        for (const unsigned rows : counts) total += decode::slices(rows, cap);
+        return total;
+    };
+    if (traversals(4U) != 19U || traversals(16U) != 7U || traversals(32U) != 5U || traversals(48U) != 3U)
+        return false;
+
+    for (unsigned rows = 1U; rows <= 1024U; ++rows) {
+        for (const unsigned height : decode::kExpertTileHeights) {
+            if (decode::compact_tile_bytes(rows, 8U, 128U, height) > decode::compact_tile_bytes(rows, 8U, 128U))
+                return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
     static_assert(expert_tiles());
+    static_assert(packed_tile_budget());
     using Geometry = strix::device::LaunchGeometry;
     static_assert(r1::gate_up_launch(1152U, 8U, 8U) == Geometry{{72, 64, 1}, {256, 1, 1}, 0});
     static_assert(r1::down_combine_launch(2304U, 8U) == Geometry{{576, 8, 1}, {256, 1, 1}, 0});

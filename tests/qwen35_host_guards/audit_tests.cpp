@@ -48,6 +48,11 @@ void dense_big_cache_destroy(BigOperandCache*) {}
 void dense_big_ctx_attach_cache(BigCtx*, BigOperandCache*) {}
 void dense_big_ctx_set_tile_feed(BigCtx* ctx, ftile::Feed feed) { if (ctx) ctx->feed = feed; }
 bool dense_big_fast4_supported() { return false; }  // FAST4 is not audited here (generic-build answer); fast8 is, extracted
+// get_table reports the CUDA status and publishes the table only on success; nullptr stands for any failure here.
+const Table* plan_table(BigCtx& ctx, std::uint32_t in = 128) {
+    const Table* table = nullptr;
+    return get_table(ctx, kChain, 16, in, 1, table) == cudaSuccess ? table : nullptr;
+}
 }
 struct Engine {
     using PrefillArith = q::PrefillArith;
@@ -218,9 +223,9 @@ int main() {
         current_device = device;
         auto ctx = std::unique_ptr<cc::BigCtx>(cc::dense_big_ctx_create());
         CK(cc::bind_device(*ctx));
-        const auto* table = cc::get_table(*ctx, cc::kChain, 16, 128, 1);
+        const auto* table = cc::plan_table(*ctx);
         check(table && live_allocations.at(table->kbs) == device, "686-4 device-local plan");
-        check(cc::get_table(*ctx, cc::kChain, 16, 128, 1) == table, "686-4 plan reuse");
+        check(cc::plan_table(*ctx) == table, "686-4 plan reuse");
         current_device = 1 - device;
         check(cc::bind_device(*ctx) == cudaErrorInvalidValue, "686-4 reject cross-device context");
     }
@@ -233,8 +238,13 @@ int main() {
     }
     current_device = 0;
     { cc::BigCtx ctx; CK(cc::bind_device(ctx)); fail_after = 1;
-      check(cc::get_table(ctx, cc::kChain, 16, 128, 1) == nullptr && live_allocations.empty(), "686-4 partial plan allocation cleanup"); fail_after = -1; }
-    auto worker = [] { auto& ctx = cc::scratch(); CK(cc::bind_device(ctx)); runtime_require(cc::get_table(ctx, cc::kChain, 16, 128, 1)); };
+      check(cc::plan_table(ctx) == nullptr && live_allocations.empty(), "686-4 partial plan allocation cleanup"); fail_after = -1; }
+    { cc::BigCtx ctx; CK(cc::bind_device(ctx)); lifetime.clear();
+      const cc::Table* table = nullptr;
+      check(cc::get_table(ctx, cc::kChain, 16, 256, 1, table) == cudaSuccess && table && !lifetime.empty() && lifetime.back() == 'S',
+            "tall K table published only after the upload is synchronized");
+      lifetime.clear(); check(cc::plan_table(ctx, 256) == table && lifetime.empty(), "cached K table needs no second synchronization"); }
+    auto worker = [] { auto& ctx = cc::scratch(); CK(cc::bind_device(ctx)); runtime_require(cc::plan_table(ctx)); };
     std::thread t1(worker), t2(worker); t1.join(); t2.join();
     check(live_allocations.empty(), "686-4 concurrent implicit contexts released");
     for (auto policy : {cc::DenseArith::fp32, cc::DenseArith::mma1, cc::DenseArith::mma2, cc::DenseArith::mma3}) {

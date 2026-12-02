@@ -533,6 +533,12 @@ public:
 
     void prepare_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
         select_route(rows, kind, decode_cohort_width);
+#if !defined(__HIPCC__)
+        constexpr unsigned widths[] = {kHiddenWidth, 2U * kHiddenWidth, kQueryWidth, kMiniController.rank};
+        mini_gpu::check_device_allocation(dense_tables_.prepare(dense_policy_, kind, route_.packed_moe, rows,
+                                                                big_context_.get(), widths),
+                                          "Inkling 2 Mini: prepare CUDA dense tables");
+#endif
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
@@ -561,9 +567,10 @@ public:
             throw std::invalid_argument("block-scaled decode found no eligible expert banks");
         moe_decode_image_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(binding.workspace_bytes);
         moe_decode_operands_ = binding.operands;
-        std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu\n",
+        programs_.reset_step_graph();
+        std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
                      lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
-                     binding.workspace_bytes);
+                     binding.workspace_bytes, tiles_);
 #endif
     }
 
@@ -606,14 +613,7 @@ public:
 
     void set_wide_served_rows(bool enabled) noexcept { wide_served_rows_ = enabled; }
 
-    void bind_dense_policy(serve::ResidentDensePolicy policy) {
-#if !defined(__HIPCC__)
-        constexpr unsigned widths[] = {kHiddenWidth, 2U * kHiddenWidth, kQueryWidth, kMiniController.rank};
-        mini_gpu::check_device_allocation(cuda_core::prepare_resident_bf16_dense_rows(policy, big_context_.get(), widths),
-                                          "Inkling 2 Mini: prepare CUDA dense tables");
-#endif
-        dense_policy_ = policy;
-    }
+    void bind_dense_policy(serve::ResidentDensePolicy policy) noexcept { dense_policy_ = policy; }
 
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections) {
         dense(input, width, rows, projections, stream_);
@@ -1442,6 +1442,7 @@ private:
     std::optional<mini_gpu::Buffer<float>> rows_split_scratch_;
     std::unique_ptr<cuda_core::BigCtx, decltype(&cuda_core::dense_big_ctx_destroy)>
         big_context_{nullptr, cuda_core::dense_big_ctx_destroy};
+    serve::ResidentCudaDenseTables dense_tables_;
 #endif
     friend Programs;
     static constexpr std::size_t inline_status_words = (1U + kMiniMaxVerifyRows) * kLogicalVisits;

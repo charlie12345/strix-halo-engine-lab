@@ -10,28 +10,33 @@ enum class ResidentDenseRows { automatic, packed, tensor };
 
 struct ResidentDensePolicy {
     static constexpr unsigned short_rows = 32U;
-    static constexpr auto exact_control = "STRIX_SERVE_WIDE_DENSE_GEMM";
+    static constexpr auto cuda_candidate_control = "STRIX_SERVE_WIDE_DENSE_GEMM";
     static constexpr auto candidate_control = "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE";
-    static constexpr auto exact_identity = "resident-wide-dense-gemm@1";
+    static constexpr auto cuda_candidate_identity = "resident-wide-dense-gemm-candidate@2";
     static constexpr auto candidate_identity = "resident-wide-dense-gemm-candidate@1";
 
-    bool cuda_exact = false;
+    bool cuda_candidate = false;
     bool candidate = false;
 
     [[nodiscard]] static constexpr ResidentDensePolicy resolve(profile::all_on::Tier tier, bool hip,
-                                                               bool exact_enabled, bool candidate_requested) {
-        return {!hip && exact_enabled,
-                candidate_requested && (tier == profile::all_on::Tier::fast || tier == profile::all_on::Tier::turbo)};
+                                                               bool cuda_requested, bool candidate_requested) {
+        const bool lossy = tier == profile::all_on::Tier::fast || tier == profile::all_on::Tier::turbo;
+        return {lossy && !hip && cuda_requested, lossy && candidate_requested};
     }
 
     [[nodiscard]] static ResidentDensePolicy from_env(profile::all_on::Tier tier, bool hip) {
-        return resolve(tier, hip, envcfg::flag(exact_control, true, EnvFlagMatch::exact),
+        return resolve(tier, hip, envcfg::flag(cuda_candidate_control, false, EnvFlagMatch::exact),
                        envcfg::flag(candidate_control, false, EnvFlagMatch::exact));
     }
 
     // The CUDA FP32 router and the HIP tight-row dot have a different reduction from their GEMM.
     [[nodiscard]] constexpr bool prefers_candidate(unsigned rows) const {
         return candidate && rows > short_rows;
+    }
+
+    // A padded program must stay in the same numerical regime as its live rows.
+    [[nodiscard]] constexpr unsigned graph_width(unsigned live_rows, unsigned width) const noexcept {
+        return (cuda_candidate || candidate) && live_rows <= short_rows && width > short_rows ? live_rows : width;
     }
 
     [[nodiscard]] constexpr bool hip_packed_decode(ResidentAppendKind kind, bool packed,
@@ -42,7 +47,7 @@ struct ResidentDensePolicy {
     [[nodiscard]] constexpr ResidentDenseRows packed_route(ResidentAppendKind kind, bool packed,
                                                            unsigned rows) const {
         if (!packed || rows <= short_rows) return ResidentDenseRows::automatic;
-        if (kind != ResidentAppendKind::prefill && cuda_exact) return ResidentDenseRows::tensor;
+        if (kind != ResidentAppendKind::prefill && cuda_candidate) return ResidentDenseRows::tensor;
         return ResidentDenseRows::packed;
     }
 };

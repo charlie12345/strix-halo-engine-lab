@@ -255,10 +255,10 @@ void rescore_plan_tests() {
     static_assert(plan::kRescoreResidentK >= 1U && plan::kRescoreResidentK <= plan::kRescoreMaxK);
     static_assert(plan::kRescoreResidentCapacity >= plan::kRescoreResidentK &&
                   plan::kRescoreResidentCapacity <= plan::kCapacity);
-    const auto resident = plan::rescore_layout(200064U, plan::kRescoreResidentCapacity, plan::kMaxLanes);
+    const auto resident = plan::rescore_layout(200064U, plan::kRescoreResidentCapacity, plan::kMaxRescoreLanes);
     expect(resident.bytes != 0U && resident.bytes < (std::size_t{32} << 20U), "resident scratch of 32 lanes < 32 MiB");
     expect(resident.cleared == resident.ids &&
-               resident.cleared - resident.hist == std::size_t{plan::kMaxLanes} * 2U * plan::kRescoreBins * 4U,
+               resident.cleared - resident.hist == std::size_t{plan::kMaxRescoreLanes} * 2U * plan::kRescoreBins * 4U,
            "resident rescore cleared prefix");
     // Host storage stands in for device ranges. Put lane 1 at a scratch-aligned address.
     alignas(256) static std::uint8_t scratch[plan::rescore_layout(32U, 16U, 2U).bytes];
@@ -458,7 +458,7 @@ void pass1_schedule_tests() {
                     expect(once, "every (row, lane group) bound computed exactly once", rows, lanes);
                 }
         }
-    std::puts("screened-head pass1 schedule: lanes 1..32, tiles 1/2/4, one-wave grids, folded groups ok");
+    std::printf("screened-head pass1 schedule: lanes 1..%u, tiles 1/2/4, one-wave grids, folded groups ok\n", plan::kMaxLanes);
 }
 
 void sampled_head_tests() {

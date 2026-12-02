@@ -42,7 +42,7 @@ constexpr unsigned tile_smem_bytes(unsigned outputs, unsigned rows, unsigned sta
 }
 template <unsigned Outputs, unsigned Rows>
 struct TileLayout {
-    static constexpr unsigned warp_row_groups = Rows == 16U ? 1U : 4U;
+    static constexpr unsigned warp_row_groups = Rows <= 64U ? Rows / 16U : 4U;
     static constexpr unsigned threads = 32U * (Outputs / 64U) * warp_row_groups;
     static constexpr unsigned rows_per_warp = Rows / warp_row_groups;
     static constexpr unsigned row_fragments = rows_per_warp / 8U;

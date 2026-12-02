@@ -134,7 +134,7 @@ inline bool enabled() { return env_flag_default_on("STRIX_SCREENED_HEAD"); }
 // (emitted as row l). Pass 1 reads each plane row once for a group of up to kMaxPass1Lanes lanes (the bytes that make the
 // multi-row head worth screening); everything after pass 1 is per lane. One lane is the R=1 form, with the same
 // scratch addresses as scratch_layout(rows, capacity).
-inline constexpr unsigned kMaxLanes = 32U;
+inline constexpr unsigned kMaxLanes = 64U;
 inline constexpr unsigned kMaxPass1Lanes = 8U;
 
 // Scratch: State[lanes] | ids[lanes][capacity] | upper[lanes][rows] | y[lanes][max(capacity, rows)] | key2[lanes]; every
@@ -323,6 +323,7 @@ private:
 inline constexpr unsigned kRescoreBins = 4096U;
 inline constexpr unsigned kRescoreMaxK = 4096U;
 inline constexpr unsigned kRescorePass2Threads = 128U;
+inline constexpr unsigned kMaxRescoreLanes = 32U;
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
@@ -362,7 +363,7 @@ struct RescoreLayout {
     std::size_t hist_stride, ids_stride, y_stride;
 };
 constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigned lanes) noexcept {
-    if (lanes == 0U || lanes > kMaxLanes) return {};
+    if (lanes == 0U || lanes > kMaxRescoreLanes) return {};
     const auto up = [](std::uint64_t v) { return (v + 255U) / 256U * 256U; };
     constexpr std::size_t hist_stride = 2U * kRescoreBins;
     const auto ids_bytes = up(std::uint64_t{capacity} * 4U);
@@ -400,7 +401,7 @@ inline bool rescore_launch_valid(const RescoreLaunch& a) noexcept {
     const auto aligned = [](const void* p, std::uintptr_t n) {
         return p != nullptr && reinterpret_cast<std::uintptr_t>(p) % n == 0U;
     };
-    if (a.lanes == 0U || a.lanes > kMaxLanes || a.k == 0U || a.k > kRescoreMaxK || a.capacity < a.k ||
+    if (a.lanes == 0U || a.lanes > kMaxRescoreLanes || a.k == 0U || a.k > kRescoreMaxK || a.capacity < a.k ||
         a.capacity > kCapacity || a.pass2_blocks == 0U ||
         a.pass2_blocks > std::numeric_limits<unsigned>::max() / kRescorePass2Threads)
         return false;

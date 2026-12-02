@@ -14,6 +14,7 @@
 #include "core/mxfp8_quant.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "moe_core/nvfp4_act_rule.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -45,7 +46,7 @@ struct Tile {
 };
 
 constexpr bool valid_tile(Tile tile) {
-    if (tile.rows == 16U)
+    if (tile.rows == 16U || tile.rows == 32U)
         return tile.outputs == kTileOutputs && (tile.stages == 0U || tile.stages == 2U);
     return (tile.rows == 64U || tile.rows == kTileRows) &&
            (tile.outputs == 64U || tile.outputs == kTileOutputs) &&
@@ -56,7 +57,18 @@ constexpr bool valid_tile(Tile tile) {
 // staging inactive rows, while a large tile reads its expert panel once.
 constexpr unsigned decode_tile_rows(unsigned max_tile_rows) {
     if (max_tile_rows == 0U || max_tile_rows > 64U) return kTileRows;
-    return max_tile_rows <= 16U ? 16U : 64U;
+    if (max_tile_rows <= 16U) return 16U;
+    return max_tile_rows <= 32U ? 32U : 64U;
+}
+
+constexpr unsigned decode_tile_stages(unsigned rows) {
+    if (rows <= 32U) return 2U;
+    return rows == 64U ? 3U : 4U;
+}
+
+inline bool adaptive_decode_rows_enabled() {
+    static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_ADAPTIVE_ROWS");
+    return enabled;
 }
 
 // Activation operand class of a grouped projection pair (backend-neutral trait; bf16 = grouped_microscaled, the default).
@@ -236,6 +248,9 @@ struct Args {
     // Optional W8A8 gate-up epilogue. The output row uses assignment order.
     Image activated{};
     bool adaptive_decode_rows = false;
+    // Optional NVFP4 gate-up epilogue. Write the compact BF16 activation to
+    // tiles.rebase_to in assignment order, with tiles.outputs / 2 elements per row.
+    bool store_bf16_activation = false;
 };
 
 // Quantiser launch: dst row a = quantise(source row (index ? index[a] : a)), rows x width.
@@ -271,14 +286,18 @@ inline bool fits(const Args& args) {
     return valid_tile(args.tile) && grouped_microscaled::fits_args(args.tiles, kInputBlock, args.tile.outputs) && args.row_base &&
            args.tiles.max_tile_rows <= kMaxTileRows &&
            valid_terms(args.terms) && args.tiles.inputs <= ~0U / args.terms &&
-           fits_image(args.input, args.tiles.inputs * args.terms);
+           fits_image(args.input, args.tiles.inputs * args.terms) &&
+           (!args.store_bf16_activation || (args.tiles.rebase_to && args.terms == 1U && args.tile.outputs == kTileOutputs &&
+             (args.tile.stages == 0U || args.tile.stages == decode_tile_stages(args.tile.rows)) &&
+             std::isfinite(args.tiles.gate_cap) && args.tiles.gate_cap > 0.F &&
+             std::isfinite(args.tiles.up_cap) && args.tiles.up_cap > 0.F));
 }
 
 inline bool fits_mxfp8(const Args& args) {
     const auto& tiles = args.tiles;
     if (!valid_tile(args.tile) || args.tile.outputs != kTileOutputs || args.tile.stages != 0U ||
         !grouped_microscaled::fits_args(tiles, kInputBlock, kTileOutputs) || !args.row_base ||
-        tiles.max_tile_rows > kMaxTileRows || args.terms != 1U || !fits_mxfp8_image(args.input, tiles.inputs))
+        tiles.max_tile_rows > kMaxTileRows || args.terms != 1U || args.store_bf16_activation || !fits_mxfp8_image(args.input, tiles.inputs))
         return false;
     if (!args.activated.codes) return !args.activated.scales;
     return args.activated.codes != args.input.codes &&

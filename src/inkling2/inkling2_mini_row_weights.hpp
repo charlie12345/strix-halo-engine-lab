@@ -45,13 +45,14 @@ public:
     using Layer = std::array<std::unique_ptr<Image>, attn_core::ResidentPreparedGqaWeights::role_count>;
 
     MiniTargetTensorWeights(const std::string& checkpoint, MiniTensorWeights formats,
-        unsigned max_rows, tensor_projection::gpu::Stream stream) {
+        unsigned max_rows, unsigned head_rows, tensor_projection::gpu::Stream stream) {
         MiniTextWeights source;
         if (const auto status = source.open(checkpoint); !status) throw std::runtime_error(status.detail);
         const auto device = tensor_projection::Device::current();
         tensor_projection::WorkspaceShape scratch;
         std::size_t packed_bytes = 0U, source_bytes = 0U;
-        const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k) {
+        const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k,
+                              unsigned projection_rows) {
             const auto* tensor = source.find(std::string(kMiniTextTensorPrefix) + std::string(name));
             if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
                 tensor->shape.dims[1] != k || tensor->shape.dims[0] < n)
@@ -61,13 +62,13 @@ public:
                                                      rows); !status)
                 throw std::runtime_error(status.detail);
             auto image = Image::load(format, device, rows, n, k, stream, formats.activation8);
-            image->include_workspace(scratch, max_rows);
+            image->include_workspace(scratch, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
             return image;
         };
         if (formats.head != lowprec::TensorWeight::bf16)
-            head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth);
+            head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth, head_rows);
         if (formats.attention()) {
             for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
                 const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -78,7 +79,7 @@ public:
                     if (format == lowprec::TensorWeight::bf16) continue;
                     const auto spec = mini_attention_projection_spec(role);
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
-                                       spec.output_width, spec.input_width);
+                                       spec.output_width, spec.input_width, max_rows);
                 }
             }
         }

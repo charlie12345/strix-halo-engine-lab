@@ -489,21 +489,31 @@ cudaError_t cached_operand(BigCtx& S, const DenseWeight& w, operand_cache::Kind 
     return cudaSuccess;
 }
 
-const Table* get_table(BigCtx& ctx, Mode mode, std::uint32_t out, std::uint32_t in, int bkb) {
+cudaError_t get_table(BigCtx& ctx, Mode mode, std::uint32_t out, std::uint32_t in, int bkb, const Table*& table) {
     std::uint32_t key2 = 0;
     if (mode == kSplit) key2 = nvfp4_split_k(out, in);
     const auto key = std::make_tuple(static_cast<int>(mode), in, mode == kSplit ? key2 : 0u, static_cast<std::uint32_t>(bkb));
-    auto it = ctx.tables.find(key);
-    if (it != ctx.tables.end()) return it->second.get();
+    if (const auto it = ctx.tables.find(key); it != ctx.tables.end()) {
+        table = it->second.get();
+        return cudaSuccess;
+    }
     const auto [kbs, ends] = core::tall::k_plan(reduction(mode), in, key2, bkb);
     auto t = std::make_unique<Table>();
     t->nkb = static_cast<std::uint32_t>(kbs.size());
     t->nseg = static_cast<std::uint32_t>(ends.size());
-    if (cudaMalloc(reinterpret_cast<void**>(&t->kbs), kbs.size() * sizeof(int)) != cudaSuccess) return nullptr;
-    if (cudaMalloc(reinterpret_cast<void**>(&t->seg_end), ends.size() * sizeof(int)) != cudaSuccess) return nullptr;
-    if (cudaMemcpy(t->kbs, kbs.data(), kbs.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
-    if (cudaMemcpy(t->seg_end, ends.data(), ends.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
-    return ctx.tables.emplace(key, std::move(t)).first->second.get();
+    if (auto status = cudaMalloc(reinterpret_cast<void**>(&t->kbs), kbs.size() * sizeof(int)); status != cudaSuccess)
+        return status;
+    if (auto status = cudaMalloc(reinterpret_cast<void**>(&t->seg_end), ends.size() * sizeof(int)); status != cudaSuccess)
+        return status;
+    if (auto status = cudaMemcpy(t->kbs, kbs.data(), kbs.size() * sizeof(int), cudaMemcpyHostToDevice);
+        status != cudaSuccess) return status;
+    if (auto status = cudaMemcpy(t->seg_end, ends.data(), ends.size() * sizeof(int), cudaMemcpyHostToDevice);
+        status != cudaSuccess) return status;
+    // The pageable copies can return before the device transfer completes.
+    // Publish only after nonblocking consumer streams can safely read the table.
+    if (auto status = cudaStreamSynchronize(nullptr); status != cudaSuccess) return status;
+    table = ctx.tables.emplace(key, std::move(t)).first->second.get();
+    return cudaSuccess;
 }
 
 // big_epilogue issues a thread's aux / row-scale loads before its y stores: aux must be y itself or disjoint from it, and the
@@ -703,9 +713,10 @@ cudaError_t dense_big_prepare_bf16(std::span<const unsigned> input_widths, BigCt
     if (const auto status = bind_device(ctx); status != cudaSuccess) return status;
     for (const auto width : input_widths) {
         if (width == 0U || width % 32U != 0U) return cudaErrorInvalidValue;
-        if (!get_table(ctx, kChain, 0U, width, 1) ||
-            (g_bkb2 && width % 128U == 0U && !get_table(ctx, kChain, 0U, width, 2)))
-            return cudaErrorMemoryAllocation;
+        const Table* table = nullptr;
+        if (const auto status = get_table(ctx, kChain, 0U, width, 1, table); status != cudaSuccess) return status;
+        if (!g_bkb2 || width % 128U != 0U) continue;
+        if (const auto status = get_table(ctx, kChain, 0U, width, 2, table); status != cudaSuccess) return status;
     }
     return cudaSuccess;
 }
@@ -1206,8 +1217,8 @@ static cudaError_t dense_big_gemm_impl(const DenseWeight& w, const BigAct& a, fl
         }
     }
     const int bkb = (w.in % 128 == 0 && a.terms <= 2 && g_bkb2) ? 2 : 1;
-    const Table* tb = get_table(S, mode, w.out, w.in, bkb);
-    if (tb == nullptr) return cudaErrorMemoryAllocation;
+    const Table* tb = nullptr;
+    if (const auto status = get_table(S, mode, w.out, w.in, bkb, tb); status != cudaSuccess) return status;
     ba.kbs = tb->kbs;
     ba.seg_end = tb->seg_end;
     ba.nseg = tb->nseg;

@@ -61,7 +61,7 @@ parts = [body(big, "struct Table {") + ";", body(big, "struct BigCtx {") + ";",
          "using Scratch = BigCtx; enum Mode { kChain, kFold, kSplit };",
          body(big, "constexpr tall::Reduction reduction("),
          body(big, "Scratch& scratch()"), body(big, "cudaError_t bind_device("),
-         body(big, "const Table* get_table("), body(big, "void dense_big_release("),
+         body(big, "cudaError_t get_table("), body(big, "void dense_big_release("),
          body(big, "BigCtx::~BigCtx()"), body(big, "BigCtx* dense_big_ctx_create()"),
          body(big, "void dense_big_ctx_destroy("), body(big, "bool dense_big_fast8_supported()"),
          body(big, "bool dense_big_supported(")]

@@ -141,12 +141,20 @@ void test_wide_grouped_decode() {
             !capability.admits(strix::exec::kCohortTableMaxRows + 1U, mxfp8) && !capability.admits(64U, sp3),
             "grouped BF16 decode only admits the implemented widths and weight storage");
     const auto hip = lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151));
-    require(!hip.admits(7U, nvfp4) && hip.admits(8U, nvfp4) && hip.admits(64U, mxfp8) &&
-            !hip.admits(64U, affine4), "HIP WMMA candidate covers the declared packed formats");
+    require(!hip.admits(0U, nvfp4) && hip.admits(1U, nvfp4) && hip.admits(7U, mxfp8) &&
+            hip.admits(8U, nvfp4) && hip.admits(64U, mxfp8) && !hip.admits(64U, affine4),
+            "HIP grouped BF16 admits all target widths on the declared packed formats");
+    require(hip.uses_target_phase(true, false) && hip.uses_target_phase(false, false) &&
+            !hip.uses_target_phase(false, true) && !hip.shares_prefill_program() &&
+            hip.identity() == lp::kHipGroupedBf16DecodeIdentity,
+            "HIP decode and verify share one expert arithmetic across passes");
+    require(capability.uses_target_phase(true, false) && !capability.uses_target_phase(false, false) &&
+            capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity,
+            "CUDA retains its existing candidate phase and identity");
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
     const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
-    require(reg.register_wmma && !reg.shares_prefill_program() && hip.shares_prefill_program() &&
+    require(reg.register_wmma && !reg.shares_prefill_program() &&
             reg.admits(1U, nvfp4) && reg.admits(2U, mxfp8) &&
             reg.admits(17U, nvfp4) && reg.admits(64U, mxfp8) && !reg.admits(0U, nvfp4) &&
             !reg.admits(64U, sp3) && !lp::hip_register_decode_capability("gfx1150").register_wmma,

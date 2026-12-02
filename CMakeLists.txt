@@ -5109,6 +5109,16 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         add_test(NAME strix-hip-grouped-schedule-test COMMAND strix-hip-grouped-schedule-test)
         set_tests_properties(strix-hip-grouped-schedule-test PROPERTIES LABELS "hip;moe")
+        # Resident route, CSR and BF16 expert outputs across batch widths and arrival orders.
+        add_executable(strix-hip-grouped-bf16-decode-test tests/moe_core/grouped_bf16_decode_hip.hip)
+        target_link_libraries(strix-hip-grouped-bf16-decode-test PRIVATE strix_tiled_core)
+        strix_target_warnings(strix-hip-grouped-bf16-decode-test)
+        target_compile_options(strix-hip-grouped-bf16-decode-test PRIVATE -O3 -mno-wavefrontsize64
+            -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+        set_target_properties(strix-hip-grouped-bf16-decode-test PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_test(NAME strix-hip-grouped-bf16-decode-test COMMAND strix-hip-grouped-bf16-decode-test)
+        set_tests_properties(strix-hip-grouped-bf16-decode-test PROPERTIES LABELS "hip;moe")
         # Grouped rotated A4W4 expert class grouped-iu4a4-rot-v1 (moe_core/grouped_iu4a4.hpp): expert images and routed
         # outputs bit for bit against iu4a4_rot (ctest); --bench [tokens] times the pass at Inkling shapes.
         add_executable(strix-hip-grouped-iu4a4-tests tests/hip_grouped_iu4a4_tests.hip)

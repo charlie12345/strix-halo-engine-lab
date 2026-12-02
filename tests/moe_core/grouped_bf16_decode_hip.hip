@@ -1,0 +1,278 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "moe_core/grouped_dispatch.hpp"
+#include "moe_core/route_wave_kernel.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <span>
+#include <vector>
+
+namespace {
+
+namespace moe = strix::moe;
+namespace grouped = strix::moe_core::grouped_dispatch;
+namespace csr = strix::moe_core::device_grouped;
+namespace packed = strix::weight::microscaled;
+
+struct Caps {
+    static constexpr float gate = 4.0F, up = 25.0F;
+};
+
+template<packed::MatrixFormat Format>
+struct Config {
+    static constexpr unsigned layers = 1U, experts = 128U, top_k = 8U;
+    static constexpr unsigned hidden = 128U, intermediate = 64U, max_rows = 513U;
+    using Activation = grouped::SoftcappedSwigluBf16<Caps>;
+    using Combine = grouped::Bf16Combine;
+    static constexpr packed::MatrixFormat format(unsigned) { return Format; }
+};
+
+using Shape = Config<packed::MatrixFormat::nvfp4>;
+using Backend = grouped::HipBackend;
+constexpr unsigned kAssignments = Shape::max_rows * Shape::top_k;
+constexpr unsigned kTiles = csr::tile_bound(Shape::max_rows, Shape::top_k, Shape::experts, Backend::rows_per_tile);
+constexpr auto kWorkspace = grouped::workspace_requirement<Shape>(Shape::max_rows);
+
+struct Route {
+    static constexpr moe::RoutePolicy value{
+        moe::RouteScore::sigmoid, true, moe::RouteKey::float_serial, moe::RouteOrder::selection,
+        Shape::experts, Shape::top_k, 1U, 1U, true, true, 1e-20F, 1.0F};
+};
+
+struct Math {
+    __host__ __device__ static float exp(float x) { return ::expf(x); }
+};
+
+void check(hipError_t status, const char* operation) {
+    if (status == hipSuccess) return;
+    std::fprintf(stderr, "%s: %s\n", operation, hipGetErrorString(status));
+    std::exit(2);
+}
+
+void require(bool ok, const char* what, unsigned width, unsigned row) {
+    if (ok) return;
+    std::fprintf(stderr, "%s: width=%u row=%u\n", what, width, row);
+    std::exit(1);
+}
+
+template<class T>
+struct Device : strix::device::native::Buffer<T> {
+    using strix::device::native::Buffer<T>::Buffer;
+
+    void upload(std::span<const T> input) const {
+        check(hipMemcpy(this->data(), input.data(), input.size_bytes(), hipMemcpyHostToDevice), "upload fixture buffer");
+    }
+    [[nodiscard]] std::vector<T> download(std::size_t count) const {
+        std::vector<T> output(count);
+        check(hipMemcpy(output.data(), this->data(), count * sizeof(T), hipMemcpyDeviceToHost), "download fixture buffer");
+        return output;
+    }
+    void poison() const { check(hipMemset(this->data(), 0xff, this->span().size_bytes()), "poison fixture buffer"); }
+};
+
+template<packed::MatrixFormat Format>
+struct MatrixBank {
+    static constexpr bool nvfp4 = Format == packed::MatrixFormat::nvfp4;
+
+    MatrixBank(unsigned rows, unsigned inputs, packed::RowOrder order, std::mt19937& rng)
+        : width(rows), cols(inputs), row_order(order),
+          code_stride(std::size_t{rows} * inputs / (nvfp4 ? 2U : 1U)),
+          scale_stride(std::size_t{rows} * inputs / (nvfp4 ? 16U : 32U)),
+          codes(Shape::experts * code_stride), scales(Shape::experts * scale_stride) {
+        std::vector<std::uint8_t> code_image(codes.span().size()), scale_image(scales.span().size());
+        for (auto& code : code_image) {
+            code = static_cast<std::uint8_t>(rng());
+            if (!nvfp4 && (code & 0x7fU) == 0x7fU) code = static_cast<std::uint8_t>(code ^ 1U); // finite E4M3
+        }
+        for (auto& scale : scale_image)
+            scale = static_cast<std::uint8_t>(nvfp4 ? 0x25U + rng() % 8U : 118U + rng() % 4U);
+        codes.upload(code_image);
+        scales.upload(scale_image);
+    }
+    [[nodiscard]] packed::PackedMatrix at(unsigned expert) const {
+        return {codes.data() + expert * code_stride, scales.data() + expert * scale_stride, width, cols,
+                nvfp4 ? 0.125F + static_cast<float>(expert) * 0.001F : 1.0F, row_order};
+    }
+
+    unsigned width, cols;
+    packed::RowOrder row_order;
+    std::size_t code_stride, scale_stride;
+    Device<std::uint8_t> codes, scales;
+};
+
+struct Result {
+    std::vector<float> output, route_weights;
+    std::vector<unsigned> route_ids;
+};
+
+struct Fixture {
+    using Planner = csr::Planner<Shape::experts, Shape::top_k>;
+    Device<csr::ExpertWeights> matrices{Shape::experts};
+    Device<float> input{Shape::max_rows * Shape::hidden}, logits{Shape::max_rows * Shape::experts},
+        bias{Shape::experts}, output{Shape::max_rows * Shape::hidden}, route_weights{kAssignments}, weights{kAssignments},
+        fp32{kWorkspace.fp32};
+    Device<unsigned> ids{kAssignments}, status{Shape::max_rows}, scratch{Planner::scratch_bytes(Shape::max_rows) / sizeof(unsigned)},
+        offsets{Shape::experts + 1U}, touched{Shape::experts}, experts{kTiles}, begins{kTiles + 1U},
+        rows{kAssignments}, slots{kAssignments}, combine{kAssignments}, count{1U}, failure{1U}, nan_seen{1U};
+    Device<csr::TileRows> gate_up{kTiles}, down{kTiles};
+    Device<std::uint16_t> bf16{kWorkspace.bf16}, activation{kWorkspace.activation};
+    std::array<float, Shape::experts> host_bias{};
+    std::vector<float> host_input, host_logits;
+    std::vector<unsigned> expected;
+
+    Fixture() : host_input(input.span().size()), host_logits(logits.span().size()), expected(kAssignments) {
+        host_bias[0] = host_bias[1] = 0.25F;
+        bias.upload(host_bias);
+        check(hipMemset(nan_seen.data(), 0, sizeof(unsigned)), "reset NaN word");
+        std::mt19937 rng(535U);
+        for (auto& x : host_input) x = static_cast<float>(static_cast<int>(rng() % 4096U) - 2048) / 2048.0F;
+        for (unsigned row = 0; row < Shape::max_rows; ++row) {
+            const unsigned lead = 96U + row % 32U;
+            auto at = std::span(host_logits).subspan(std::size_t{row} * Shape::experts, Shape::experts);
+            std::ranges::fill(at, -2.0F);
+            at[lead] = 5.0F;
+            at[0] = at[1] = 0.5F;
+            // Cutoff ties span lanes and candidate groups. The two hot adjacent
+            // experts also share a packed prefix and both cross a tile boundary.
+            for (unsigned slot = 0; slot < 9U; ++slot) at[2U + (row * 7U + slot * 17U) % 94U] = 1.0F;
+            std::array<float, Shape::top_k> ignored{};
+            auto picks = std::span(expected).subspan(std::size_t{row} * Shape::top_k, Shape::top_k);
+            moe::route_rows_ref<Math>(Route::value, at, host_bias, picks, ignored);
+        }
+    }
+
+    template<packed::MatrixFormat Format>
+    Result run(std::span<const unsigned> arrival) const {
+        const auto width = static_cast<unsigned>(arrival.size());
+        const auto assignments = std::size_t{width} * Shape::top_k;
+        std::vector<float> x(std::size_t{width} * Shape::hidden), scores(std::size_t{width} * Shape::experts);
+        for (unsigned row = 0; row < width; ++row) {
+            std::copy_n(host_input.data() + std::size_t{arrival[row]} * Shape::hidden, Shape::hidden,
+                        x.data() + std::size_t{row} * Shape::hidden);
+            std::copy_n(host_logits.data() + std::size_t{arrival[row]} * Shape::experts, Shape::experts,
+                        scores.data() + std::size_t{row} * Shape::experts);
+        }
+        input.upload(x);
+        logits.upload(scores);
+        output.poison();
+        bf16.poison();
+        fp32.poison();
+        activation.poison();
+        rows.poison();
+        slots.poison();
+        combine.poison();
+        const auto select = [](std::span<const float> scores_d, std::span<const float> bias_d,
+                               grouped::RouteBuffers route, unsigned n, hipStream_t stream) {
+            return strix::moe_core::enqueue_route_wave<Route, Math, moe::RouteWaveTraits<true, true>>(
+                scores_d.data(), bias_d.data(), route.ids.data(), route.weights.data(), route.status.data(), n, stream);
+        };
+        check(grouped::enqueue_resident<Config<Format>, Backend>(
+            0U, width, input.span().first(x.size()), logits.span().first(scores.size()), bias.span(), output.span(),
+            {ids.span(), status.span(), scratch.span(), route_weights.span()}, matrices.span(),
+            {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
+            {weights.data(), combine.data(), gate_up.data(), down.data(), count.data(), failure.data(), kTiles},
+            {bf16.span(), fp32.span(), activation.span(), {}, nan_seen.data()}, nullptr, grouped::LogitExtent::exact, select),
+            "enqueue grouped BF16");
+        require(failure.download(1U)[0] == 0U, "invalid route plan", width, 0U);
+
+        Result result{output.download(x.size() + (width < Shape::max_rows ? 1U : 0U)),
+                      route_weights.download(assignments), ids.download(assignments)};
+        if (width < Shape::max_rows) {
+            require(std::isnan(result.output.back()), "write past live output rows", width, width);
+            result.output.pop_back();
+        }
+        require(std::ranges::all_of(result.output, [](float v) { return std::isfinite(v); }),
+                "non-finite output or unwritten row", width, 0U);
+        const auto grouped_rows = rows.download(assignments);
+        const auto grouped_slots = slots.download(assignments);
+        const auto combine_rows = combine.download(assignments);
+        const auto grouped_weights = weights.download(assignments);
+        const auto by_expert = offsets.download(Shape::experts + 1U);
+
+        // Independent source-order oracle for every slot and every expert.
+        auto cursors = by_expert;
+        for (unsigned row = 0; row < width; ++row) {
+            const auto first = std::size_t{row} * Shape::top_k;
+            const auto* picks = result.route_ids.data() + first;
+            require(std::equal(picks, picks + Shape::top_k, expected.data() + std::size_t{arrival[row]} * Shape::top_k),
+                    "top-k selection or tie-break", width, row);
+            for (unsigned slot = 0; slot < Shape::top_k; ++slot) {
+                const auto expert = picks[slot];
+                const auto pos = cursors[expert]++;
+                const auto rank = static_cast<std::size_t>(std::count_if(
+                    picks, picks + Shape::top_k, [expert](unsigned e) { return e < expert; }));
+                require(pos < assignments && grouped_rows[pos] == row && grouped_slots[pos] == slot &&
+                        combine_rows[first + rank] == pos &&
+                        std::memcmp(&grouped_weights[pos], &result.route_weights[first + slot], sizeof(float)) == 0,
+                        "CSR order, scatter or combine map", width, row);
+            }
+        }
+        require(by_expert.front() == 0U && by_expert.back() == assignments &&
+                std::equal(cursors.begin(), cursors.end() - 1, by_expert.begin() + 1), "CSR offsets", width, 0U);
+        return result;
+    }
+};
+
+void compare(const Result& reference, const Result& result, std::span<const unsigned> rows) {
+    const auto width = static_cast<unsigned>(rows.size());
+    for (unsigned i = 0; i < width; ++i) {
+        const auto row = rows[i];
+        const auto from = std::size_t{row} * Shape::hidden;
+        const auto to = std::size_t{i} * Shape::hidden;
+        require(std::memcmp(reference.output.data() + from, result.output.data() + to,
+                            Shape::hidden * sizeof(float)) == 0, "output bits differ", width, row);
+        require(std::memcmp(reference.route_weights.data() + std::size_t{row} * Shape::top_k,
+                            result.route_weights.data() + std::size_t{i} * Shape::top_k,
+                            Shape::top_k * sizeof(float)) == 0, "route weight bits differ", width, row);
+    }
+}
+
+template<packed::MatrixFormat Format>
+void test(const Fixture& fixture, std::mt19937& rng) {
+    const MatrixBank<Format> gate(2U * Shape::intermediate, Shape::hidden, packed::RowOrder::interleaved_halves, rng);
+    const MatrixBank<Format> down(Shape::hidden, Shape::intermediate, packed::RowOrder::contiguous, rng);
+    std::array<csr::ExpertWeights, Shape::experts> experts{};
+    for (unsigned e = 0; e < Shape::experts; ++e) experts[e] = {gate.at(e), down.at(e)};
+    fixture.matrices.upload(experts);
+
+    std::array<unsigned, Shape::max_rows> ordered{};
+    std::iota(ordered.begin(), ordered.end(), 0U);
+    // Include a multi-block CSR, a split expert and the transition to the tall schedule.
+    for (unsigned width : {1U, 8U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
+        const auto rows = std::span(ordered).first(width);
+        const auto reference = fixture.run<Format>(rows);
+        compare(reference, fixture.run<Format>(rows), rows);
+        auto permuted = std::vector<unsigned>(rows.begin(), rows.end());
+        std::shuffle(permuted.begin(), permuted.end(), rng);
+        compare(reference, fixture.run<Format>(permuted), permuted);
+        // Keep the selected rows and replace the rest of the batch.
+        for (unsigned row : {0U, width / 2U, width - 1U}) {
+            if (width == 1U) break;
+            const std::array single{row};
+            compare(reference, fixture.run<Format>(single), single);
+        }
+        if (width > 8U) {
+            const std::span<const unsigned> subset{permuted.data() + width - 8U, 8U};
+            compare(reference, fixture.run<Format>(subset), subset);
+        }
+        std::printf("grouped BF16 %s rows=%u PASS\n",
+                    Format == packed::MatrixFormat::nvfp4 ? "NVFP4" : "MXFP8", width);
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::mt19937 rng(20261202U);
+    const Fixture fixture;
+    test<packed::MatrixFormat::nvfp4>(fixture, rng);
+    test<packed::MatrixFormat::mxfp8>(fixture, rng);
+}

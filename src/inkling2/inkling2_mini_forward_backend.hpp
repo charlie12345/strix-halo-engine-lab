@@ -1028,7 +1028,7 @@ public:
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool moe_tail_enabled() const noexcept {
         return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U &&
-               !(wide_grouped_decode_.register_wmma && chunk_kind_ != MiniAppendKind::prefill);
+               (wide_grouped_decode_.shares_prefill_program() || chunk_kind_ == MiniAppendKind::prefill);
     }
 
     // moe(), then convolve(moe stream) and add(residual, conv, sum, BF16 round) as one down-combine launch: the tail

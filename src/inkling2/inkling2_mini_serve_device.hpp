@@ -500,9 +500,9 @@ inline MiniServeCohort make_mini_device_cohort(
               << " cuda_controller_split_k " << (serve::controller_fusion_enabled() &&
                     dense_policy.cuda_controller != serve::ResidentCudaControllerBand::off
                     ? serve::kCudaControllerIdentity : "off")
-              << " wide_moe " << (wide_grouped_moe.register_wmma ? lowprec::kHipRegisterDecodeIdentity :
-                  wide_grouped_moe.min_rows != 0U && std::min(rows, lanes) >= wide_grouped_moe.min_rows
-                  ? lowprec::kGroupedBf16DecodeIdentity : std::string_view("off"))
+              << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
+                                    std::min(rows, lanes) >= wide_grouped_moe.min_rows
+                  ? wide_grouped_moe.identity() : std::string_view("off"))
               << " " << selected_kv.precision.identity()
               << " KV and history bytes per slot " << slot_bytes
               << " slot budget free bytes " << admission_free

@@ -92,6 +92,7 @@ struct CsrPolicy {
     static constexpr unsigned kAssignmentsPerWave = 128U, kCountLimit = 65535U;
     static constexpr unsigned kHistogramBins = 1U, kInvalid = 2U;
     static constexpr bool kCheckLaunch = true;
+    static constexpr bool kSingleWriterScatter = true;
     using View = Args;
 
     __device__ static const CsrTables& tables(const View& v) { return v.csr; }

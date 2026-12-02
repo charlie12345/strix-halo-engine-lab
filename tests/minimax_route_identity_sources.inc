@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xdef84d08ba2acd7bULL},
+{"CMakeLists.txt", 0xd60de8d32d3cf7ccULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -262,8 +262,8 @@
 {"src/moe_core/decode_schedule.hpp", 0x78763af93d4930e6ULL},
 {"src/moe_core/dense_a8_small.inc", 0xfbe4238d39f9fcb5ULL},
 {"src/moe_core/dense_a8_small_layout.hpp", 0x61bf1cc95aac0b4aULL},
-{"src/moe_core/device_grouped_plan.hpp", 0xbef3206b9004fd5bULL},
-{"src/moe_core/device_plan.hpp", 0x84ed641968ca3a74ULL},
+{"src/moe_core/device_grouped_plan.hpp", 0x12250a7092901953ULL},
+{"src/moe_core/device_plan.hpp", 0x39081040e088c528ULL},
 {"src/moe_core/device_plan_index.hpp", 0xd7eeb9ff8344098cULL},
 {"src/moe_core/exl3_lane_window.hpp", 0x885875a408b04391ULL},
 {"src/moe_core/exl3_trellis.hpp", 0x527b1af487b2a7c9ULL},

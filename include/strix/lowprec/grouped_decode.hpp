@@ -12,16 +12,28 @@ namespace strix::lowprec {
 // candidate keeps the expert weight storage and uses the existing BF16 tile.
 inline constexpr std::string_view kGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v1";
 inline constexpr std::string_view kHipRegisterDecodeIdentity = "grouped-bf16-register-decode-v1";
+// HIP selects the same arithmetic from singleton decode through wide verify.
+inline constexpr std::string_view kHipGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v2";
 
 struct GroupedDecodeCapability {
     MatrixClass activation = MatrixClass::none;
     unsigned min_rows = 0;
     unsigned max_rows = 0;
     bool register_wmma = false;
+    bool all_target_rows = false;
 
-    // A unified pass runs prefill MoE on all of its rows. The register
-    // decode identity verifies its target rows on a separate pass.
-    [[nodiscard]] constexpr bool shares_prefill_program() const noexcept { return !register_wmma; }
+    // A unified pass uses prefill arithmetic for every row. Each target row
+    // needs the selected arithmetic through decode, verify and commit.
+    [[nodiscard]] constexpr bool shares_prefill_program() const noexcept { return !all_target_rows; }
+
+    [[nodiscard]] constexpr bool uses_target_phase(bool decode, bool prefill) const noexcept {
+        return all_target_rows ? !prefill : decode;
+    }
+
+    [[nodiscard]] constexpr std::string_view identity() const noexcept {
+        if (register_wmma) return kHipRegisterDecodeIdentity;
+        return all_target_rows ? kHipGroupedBf16DecodeIdentity : kGroupedBf16DecodeIdentity;
+    }
 
     [[nodiscard]] constexpr bool admits(unsigned rows, weight::microscaled::MatrixFormat weights) const noexcept {
         using enum weight::microscaled::MatrixFormat;
@@ -36,7 +48,7 @@ struct GroupedDecodeCapability {
     if (!caps.supports(MatrixClass::bf16)) return {};
     if (caps.device == Device::sm_120) return {MatrixClass::bf16, 33U, exec::kCohortTableMaxRows};
     if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
-        return {MatrixClass::bf16, 8U, exec::kCohortTableMaxRows};
+        return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, false, true};
     return {};
 }
 
@@ -46,7 +58,7 @@ struct GroupedDecodeCapability {
 [[nodiscard]] constexpr GroupedDecodeCapability hip_register_decode_capability(std::string_view target) noexcept {
     const auto arch = target.substr(0, target.find(':'));
     if (arch != "gfx1151") return {};
-    return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, true};
+    return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, true, true};
 }
 
 // Block-scaled activations and MMA reductions change the decode identity,

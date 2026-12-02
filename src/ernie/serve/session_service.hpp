@@ -13,6 +13,7 @@
 #include "strix/serve/ernie_chat.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -35,6 +36,7 @@ struct Options {
     std::uint32_t session_cache_mb = 0U;
     std::optional<sv::CohortCliOptions> session_cli;
     pair::Settings pair;                    // --rank / --model / --port / --ctx (the native rank's parser)
+    session::kv_precision::Resolution kv;
     std::string tokenizer;                  // --tokenizer PATH: default MODEL/tokenizer.json
     std::string prompt_u32;                 // raw token input for the served route's one-shot CLI
     std::uint32_t max_tokens = pair::kDefaultMaxTokens;  // --max-tokens N: default reply cap (shared ApiConfig)

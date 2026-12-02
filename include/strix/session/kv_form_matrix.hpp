@@ -89,6 +89,7 @@ struct Row {
     std::string_view fp8_form{};
     unsigned paged_only = 0U;          // format needs the paged storage binding
     unsigned fast_turbo_only = 0U;     // explicit forms also refused by the quality tier
+    rf::Geometry compressed_geometry{}; // additional compressed attention row where the engine also has MLA
     [[nodiscard]] constexpr const Cell& cell(kvp::Precision p) const { return cells[form_index(p)]; }
 };
 
@@ -168,21 +169,25 @@ inline constexpr std::array<Row, 20> kRows{{
      detail::latent(448, 64), true, detail::ds41_cells, kvp::Precision::fp8, kvp::Precision::fp8},
     {Engine::ds41, Backend::cuda, "deepseek41-rtx", kvp::Precision::fp8, "ds41-fp8-ring+fp4-compressed (model-defined)", 0U,
      detail::latent(448, 64), false, detail::ds41_cells, kvp::Precision::fp8, kvp::Precision::fp8},
-    // ERNIE 5.5: BF16 compressed / MLA rows (head 512 with a 64 rope tail); BF16 vector decode.
-    {Engine::ernie, Backend::hip, "ernie-hip", kvp::Precision::bf16, {}, 0U, detail::latent(448, 64), true, detail::latent_contract},
-    {Engine::ernie, Backend::cuda, "ernie-cuda", kvp::Precision::bf16, {}, 0U, detail::latent(448, 64), false, detail::none_built},
+    // ERNIE 5.5 has separate MLA (512 + 64) and HCA (448 + 64) cache layouts.
+    {.engine = Engine::ernie, .backend = Backend::hip, .caps_engine = "ernie-hip",
+     .native = kvp::Precision::bf16, .native_form = {}, .geometry = detail::latent(512, 64), .pair = true,
+     .cells = detail::latent_contract, .compressed_geometry = detail::latent(448, 64)},
+    {.engine = Engine::ernie, .backend = Backend::cuda, .caps_engine = "ernie-cuda",
+     .native = kvp::Precision::bf16, .native_form = {}, .geometry = detail::latent(512, 64),
+     .cells = detail::none_built, .compressed_geometry = detail::latent(448, 64)},
     // Hy4 flash: MLA latent BF16 ("bf16 latent", kv_lora 512 + rope 64).
     {Engine::hy4, Backend::hip, "hy4-hip", kvp::Precision::bf16, "bf16 latent", 0U, detail::latent(512, 64), true, detail::latent_contract},
     {Engine::hy4, Backend::cuda, "hy4-cuda", kvp::Precision::bf16, "bf16 latent", 0U, detail::latent(512, 64), false, detail::none_built},
     // gemma4 engine (Nemotron 3.5 Bolt E4B; Gemma = the same engine family): FP32 KV, FP16 and Int8G16 decode mirrors of
     // the global layers (decode_attention lever: g4-dattn-f1 / Int8G16).
     {Engine::nemotron, Backend::hip, "gemma4", kvp::Precision::fp32, {}, kvp::bit(kvp::Precision::fp16), detail::heads(2, 512), true,
-     {detail::D(write | decode, Gate::none, "Int8G16 mirror of the global layers (decode_attention lever)"),
+      {detail::D(write | decode, Gate::turbo, "Int8G16 global decode mirror; TURBO defaults follow the timed decode_attention bands"),
       detail::C, detail::C, detail::C, detail::C}, kvp::Precision::fp32, kvp::Precision::fp32, "kv-shadow-i8g16-v1"},
     {Engine::nemotron, Backend::cuda, "gemma4-cuda", kvp::Precision::fp32, {}, 0U, detail::heads(2, 512), false, detail::none_built,
      kvp::Precision::fp32, kvp::Precision::fp32},
     {Engine::gemma, Backend::hip, "gemma4", kvp::Precision::fp32, {}, kvp::bit(kvp::Precision::fp16), detail::heads(2, 512), true,
-     {detail::D(write | decode, Gate::none, "same engine as nemotron (gemma4)"),
+      {detail::D(write | decode, Gate::turbo, "same timed TURBO bands as nemotron (gemma4)"),
       detail::C, detail::C, detail::C, detail::C}, kvp::Precision::fp32, kvp::Precision::fp32, "kv-shadow-i8g16-v1"},
     {Engine::gemma, Backend::cuda, "gemma4-cuda", kvp::Precision::fp32, {}, 0U, detail::heads(2, 512), false, detail::none_built,
      kvp::Precision::fp32, kvp::Precision::fp32},

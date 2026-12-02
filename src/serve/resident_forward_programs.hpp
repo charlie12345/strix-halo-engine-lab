@@ -169,8 +169,10 @@ public:
     // The host route of a chunk whose device work replays (the captured start_chunk also clears the flags).
     template <class Graphs, class Submission, class MakeLanes, class Work>
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
-                                Work& work, const exec::CohortProgramKey& key) {
-        const exec::GraphRouteScope route(key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
+                                Work& work, const exec::CohortProgramKey& key,
+                                bool full_step = false) {
+        const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step :
+            key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
             std::is_same_v<Graphs, exec::CohortTableGraphs> ? exec::GraphRoute::cohort_wide : exec::GraphRoute::cohort);
         return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block,
             [&] {
@@ -366,12 +368,30 @@ public:
 #else
         constexpr bool capture_upload = false;
 #endif
-        const exec::GraphRouteScope route(exec::GraphRoute::plain);
+#if defined(__HIPCC__)
+        const bool full_step = hip_full_step_graph_enabled();
+        const auto captures = graph_.instantiations();
+        const auto nodes = graph_.submissions().nodes;
+#else
+        constexpr bool full_step = false;
+#endif
+        const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step : exec::GraphRoute::plain);
         if (graph_.try_launch(stream_, step_graphs_, chunk.rows, true, model_.host_taps_off(),
                               {chunk.first_position, *step_token_}, enqueue, capture_upload)) {
+#if defined(__HIPCC__)
+            if (full_step && graph_.instantiations() != captures)
+                HipFullStepReceipt::capture("decode", chunk.rows, chunk.rows, graph_.submissions().nodes - nodes);
+            else if (!full_step)
+                scalar_full_step_receipt_.decline("decode", exec::FullStepDecline::forward_graphs_off, chunk.rows);
+#endif
             step_replayed_ = true;
             return true;
         }
+#if defined(__HIPCC__)
+        using enum exec::FullStepDecline;
+        scalar_full_step_receipt_.decline("decode", !full_step ? forward_graphs_off :
+            !step_graphs_ || !model_.host_taps_off() ? route_unavailable : capture_unavailable, chunk.rows);
+#endif
         model_.clear_flags();
         return false;
     }
@@ -508,6 +528,9 @@ private:
     bool window_replayed_{};
     std::uint64_t window_runs_{};
     device::native::StepGraph graph_;
+#if defined(__HIPCC__)
+    HipFullStepReceipt scalar_full_step_receipt_;
+#endif
     bool step_replayed_{};
 };
 

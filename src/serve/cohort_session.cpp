@@ -38,7 +38,8 @@ CohortConfig with_home(CohortConfig config, CohortLaneStore* home) {
 
 constexpr auto graph_names = std::to_array({"plain", "cohort", "cohort_wide", "mixed", "window", "draft",
     "draft_lanes", "draft_staged_lanes", "speculative_round", "speculative_target", "speculative_continuation",
-    "speculative_full_step", "resident_verify", "resident_lookahead", "resident_preview"});
+    "speculative_full_step", "resident_verify", "resident_lookahead", "resident_preview",
+    "decode_full_step", "resident_full_step", "speculative_host_full_step"});
 constexpr auto window_decline_names = std::to_array({"no_binding", "replay_off", "row_mismatch", "unsupported", "unavailable"});
 constexpr auto fusion_names = std::to_array({"read_norm", "read_norm_queries", "scalar_conv_add", "lane_conv_add"});
 constexpr auto advance_names = std::to_array({"plain", "solo_verify", "mixed_verify"});
@@ -67,6 +68,7 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
         {"schema", Json(route_counter_schema)}, {"finished_requests", Json(finished_requests)},
         {"graphs", Json(std::move(graphs))}, {"window_admissions", Json(counts.windows_admitted)},
         {"window_declines", named_counts(window_decline_names, counts.window_declines)},
+        {"hip_full_step_declines", named_counts(exec::full_step_decline_names, counts.full_step_declines)},
         {"fusion_sites", named_counts(fusion_names, counts.fusion)},
         {"advance_used", named_counts(advance_names, counts.advance_used)},
     });

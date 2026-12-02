@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/kv_storage.hpp"
 
@@ -94,13 +95,53 @@ private:
     return envcfg::flag(setting, production_default && forward_graphs_enabled(), EnvFlagMatch::exact);
 }
 
+[[nodiscard]] inline bool hip_full_step_graph_requested() {
+    static const bool requested = envcfg::flag("STRIX_HIP_FULL_STEP_GRAPH", false, EnvFlagMatch::exact);
+    return requested;
+}
+
+[[nodiscard]] inline bool hip_full_step_graph_enabled() {
+    return hip_full_step_graph_requested() && forward_graphs_enabled();
+}
+
+// Keep the decline actionable even with graph tracing off. The live snapshot
+// counts later occurrences without printing on every scheduler turn.
+class HipFullStepReceipt {
+public:
+    void decline(const char* route, exec::FullStepDecline reason, unsigned width) {
+        if (!hip_full_step_graph_requested()) return;
+        exec::record_full_step_decline(reason);
+        const auto index = static_cast<std::size_t>(reason);
+        if (declines_[index]) return;
+        declines_[index] = true;
+        std::fprintf(stderr, "strix-decode-graph/v1 route=hip-full-step step=%s width=%u "
+                     "effective=0 reason=%s\n", route, width, exec::full_step_decline_names[index]);
+    }
+
+    static void capture(const char* route, unsigned width, unsigned rows, std::uint64_t nodes) {
+        if (trace())
+            std::fprintf(stderr, "strix-decode-graph/v1 route=hip-full-step step=%s width=%u "
+                         "rows=%u nodes=%llu effective=1 capture=1\n", route, width, rows,
+                         static_cast<unsigned long long>(nodes));
+    }
+
+private:
+    static bool trace() {
+        static const bool enabled = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
+        return enabled;
+    }
+
+    std::array<bool, static_cast<std::size_t>(exec::FullStepDecline::count)> declines_{};
+};
+
 // A paged binding can use the same staged descriptor as BF16 once its
 // KV layout is admitted for windows. The explicit scalar switch also
 // controls callers that request replay for a resident drafter.
 [[nodiscard]] inline bool resolve_hip_resident_step_replay(bool resident_requested, kv::Form form,
                                                            bool paged_window_supported = false) {
     const bool automatic = (form == kv::Form::bf16 || paged_window_supported) && forward_graphs_enabled();
-    return envcfg::flag("STRIX_DECODE_STEP_REPLAY", resident_requested || automatic);
+    return envcfg::flag("STRIX_DECODE_STEP_REPLAY", resident_requested || automatic ||
+                        (hip_full_step_graph_enabled() && (form == kv::Form::bf16 || paged_window_supported)));
 }
 
 struct ForwardGraphDiagnostics {
@@ -157,11 +198,6 @@ private:
     return resolve_forward_graph_opt_in("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
 }
 
-[[nodiscard]] inline bool hip_full_step_graph_enabled() {
-    static const bool enabled = forward_graphs_enabled() &&
-        envcfg::flag("STRIX_HIP_FULL_STEP_GRAPH", false, EnvFlagMatch::exact);
-    return enabled;
-}
 
 }  // namespace strix::serve
 

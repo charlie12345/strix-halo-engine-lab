@@ -104,16 +104,22 @@ check_hip_resident(hip-paged-off on on off on off on STRIX_RESIDENT_PAGED_GRAPH=
 check_hip_resident(hip-legacy-opt-in on on on on on on
     STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_DECODE_STEP_REPLAY=1 STRIX_DSPARK_GRAPH=1)
 
-function(check_hip_full_step name expected)
+function(check_hip_full_step name requested enabled scalar)
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${unset_options} ${ARGN} --
-        "${STRIX_COHORT_GRAPH_TEST}" hip-full-step "${expected}"
+        "${STRIX_COHORT_GRAPH_TEST}" hip-full-step "${requested}" "${enabled}" "${scalar}"
         RESULT_VARIABLE status ERROR_VARIABLE error)
     if(NOT status STREQUAL "0")
         message(FATAL_ERROR "${name}: ${error}")
     endif()
+    string(REGEX MATCHALL "route=hip-full-step step=test width=8 effective=0 reason=binding_mismatch" receipts "${error}")
+    list(LENGTH receipts count)
+    if((requested STREQUAL "on" AND NOT count EQUAL 1) OR (requested STREQUAL "off" AND NOT count EQUAL 0))
+        message(FATAL_ERROR "${name}: expected one decline receipt per reason when requested: ${error}")
+    endif()
 endfunction()
 
-check_hip_full_step(hip-full-step-default off)
-check_hip_full_step(hip-full-step-on on STRIX_HIP_FULL_STEP_GRAPH=1)
-check_hip_full_step(hip-full-step-off off STRIX_HIP_FULL_STEP_GRAPH=0)
-check_hip_full_step(hip-full-step-forward-off off STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_HIP_FULL_STEP_GRAPH=1)
+check_hip_full_step(hip-full-step-default off off off)
+check_hip_full_step(hip-full-step-on on on on STRIX_HIP_FULL_STEP_GRAPH=1)
+check_hip_full_step(hip-full-step-off off off off STRIX_HIP_FULL_STEP_GRAPH=0)
+check_hip_full_step(hip-full-step-forward-off on off off STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_HIP_FULL_STEP_GRAPH=1)
+check_hip_full_step(hip-full-step-scalar-off on on off STRIX_HIP_FULL_STEP_GRAPH=1 STRIX_DECODE_STEP_REPLAY=0)

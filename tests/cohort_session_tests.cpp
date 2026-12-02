@@ -69,7 +69,7 @@ public:
         backend_contract(pending.empty(), "verify overlaps an uncommitted batch");
         if (record_routes) {
             if (!graph_installed_) {
-                const ex::GraphRouteScope route(ex::GraphRoute::cohort);
+                const ex::GraphRouteScope route(ex::GraphRoute::decode_full_step);
                 const ex::GraphRecording recording;
                 ex::record_fusion_site(ex::FusionSite::lane_conv_add);
                 graph_.installed(recording);
@@ -77,6 +77,7 @@ public:
             }
             graph_.launched();
             ex::record_window_decline(ex::WindowDecline::unsupported);
+            ex::record_full_step_decline(ex::FullStepDecline::binding_mismatch);
             ex::record_advance_use(ex::AdvanceRoute::plain);
         }
         max_groups = std::max(max_groups, groups.size());
@@ -661,12 +662,13 @@ void exercise_scheduler() {
     check(drain(warm) == solo(follow) && annotated, "prefix hit did not select lane 1 or reach annotate");
     const auto after_warm = sv::parse_json(http("GET", "/stats").body);
     if (const auto* routes = after_warm.find("route_counters")) {
-        const auto* graph = routes->find("graphs")->find("cohort");
+        const auto* graph = routes->find("graphs")->find("decode_full_step");
         const auto launches = graph->find("launches")->as_int();
         check(routes->find("finished_requests")->as_int() == 3 && launches > 1 &&
               graph->find("captures")->as_int() == 1 && graph->find("replays")->as_int() == launches - 1 &&
               routes->find("fusion_sites")->find("lane_conv_add")->as_int() == launches &&
               routes->find("window_declines")->find("unsupported")->as_int() == launches &&
+              routes->find("hip_full_step_declines")->find("binding_mismatch")->as_int() == launches &&
               routes->find("advance_used")->find("plain")->as_int() == launches,
               "request-boundary stats lost or double-counted work");
     }

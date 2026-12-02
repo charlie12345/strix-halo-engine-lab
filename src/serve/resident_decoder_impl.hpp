@@ -958,6 +958,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                 const auto padded_embeddings = embeddings_.span().first(elements);
                 forward.run_batch(padded_groups_, width, padded_embeddings, hidden_.span().first(elements),
                     [&] { embed(pass_ids, padded_embeddings, width, kind, lanes); });
+                if (capture_head) output();
             }, [&](auto& graphs, unsigned width, bool capture_head, const auto& key) {
                 head_captured = capture_head;
                 if (!split && can_advance) replay.bind(graphs);
@@ -1922,32 +1923,65 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     ResidentRoundInputs sampled_inputs{};
     std::uint64_t draft_key = 0U;
     bool repair_tapes = false;
-    if (draft && !speculative_round_allocation_failed_ && admits_speculative_round()) {
+    const bool admits_draft = draft && !speculative_round_allocation_failed_ && admits_speculative_round();
+#if defined(__HIPCC__)
+    const bool full_step = hip_full_step_graph_enabled() && whole_round && !speculative_round_allocation_failed_ &&
+        bucket <= exec::kCohortTableMaxRows && admits_speculative_target_graph();
+    // Served blocks can arrive with proposals already resolved by the host.
+    // The target, head and prefix still form a complete replay in that case.
+    const bool host_fed_full_step = full_step && !resident && width != 0U &&
+        !host_fed_full_step_allocation_failed_;
+#else
+    constexpr bool host_fed_full_step = false;
+#endif
+    bool speculative_ready = false;
+    bool optional_host_setup = false;
+    if (admits_draft || host_fed_full_step) {
         try {
-            if (resident_sampled) {
+            if (admits_draft && resident_sampled) {
                 if (bucket <= exec::kCohortTableMaxRows) {
                     if (!sampled_input_reply_) sampled_input_reply_.emplace(exec::kCohortTableMaxRows);
                     sampled_inputs = draft->enqueue_sampled_inputs();
                     draft_key = reinterpret_cast<std::uintptr_t>(sampled_inputs.picks);
                 }
-            } else {
+            } else if (admits_draft) {
                 draft_key = draft->prepare(lanes, ids, resident);
             }
-            if (draft_key != 0U && bucket <= exec::kCohortTableMaxRows) {
+            if ((draft_key != 0U || host_fed_full_step) && bucket <= exec::kCohortTableMaxRows) {
+                optional_host_setup = draft_key == 0U;
                 if (!speculative_round_graph_)
                     speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows));
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
-                if (!resident_sampled) repair_tapes = prepare_speculative_histories(lanes);
+                if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes);
+                speculative_ready = true;
             }
         } catch (const std::runtime_error& error) {
-            if (resident_sampled) resident_sampled_launch_failed_ = true;
-            else speculative_round_allocation_failed_ = true;
+            if (optional_host_setup) {
+#if defined(__HIPCC__)
+                host_fed_full_step_allocation_failed_ = true;
+#endif
+            } else if (resident_sampled) {
+                resident_sampled_launch_failed_ = true;
+            } else {
+                speculative_round_allocation_failed_ = true;
+            }
             draft_key = 0U;
             profile::record_decline({"serve-speculative-round", "capture", "eager", profile::DeclineOrigin::backend,
                 "model=" + std::string(Model::model_id), error.what()}, std::cerr);
             std::fprintf(stderr, "%s speculative round setup declined: %s\n", Model::short_name, error.what());
         }
     }
+#if defined(__HIPCC__)
+    if (hip_full_step_graph_requested() && (!speculative_ready || !hip_full_step_graph_enabled())) {
+        using enum exec::FullStepDecline;
+        const auto reason = !hip_full_step_graph_enabled() ? forward_graphs_off :
+            !whole_round ? split_pass :
+            !replayable_kv() ? kv_not_replayable :
+            host_fed_full_step_allocation_failed_ && !resident ? capture_unavailable :
+            !full_step || (!resident && width == 0U) ? route_unavailable : continuation_unavailable;
+        mixed_full_step_receipt_.decline("speculative", reason, bucket);
+    }
+#endif
     // The speculative continuation can consume the just-written taps. Only
     // drop tap nodes from programs with no writable tap row or continuation.
     const bool store_taps = !cheap_mixed_verify_ || tap_rows != 0U || draft_key != 0U;
@@ -1979,14 +2013,14 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     Clock::time_point submitted_at, wait_start, wait_end;
     AppendState::stage_batch(backend_.programs(), std::span<const typename AppendState::StagedGroup>(staged_groups_), [&] {
         submitted_at = stamp();
-        if (draft_key != 0U) {
+        if (speculative_ready) {
             speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
-                draft_key, repair_tapes, resident, sampled_inputs, [&](const exec::CohortTableRow* table) {
+                draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
                     run_mixed_program(forward, bucket, kind, cohort_width, table);
                 }, output);
             if (speculative.launched) {
                 greedy_.replayed(rows);
-                if (!resident_sampled) draft->submitted(resident);
+                if (draft_key != 0U && !resident_sampled) draft->submitted(resident);
                 return;
             }
         }
@@ -2079,13 +2113,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                          resident_sampled ? 1U : 0U);
         if (stages_speculative_bucket()) {
             static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
-            if (trace && speculative.full_step_nodes != 0U)
-                std::fprintf(stderr, "strix-decode-graph/v1 model=%s route=hip-full-step width=%u "
-                    "lanes=%zu rows=%u nodes=%llu capture=%u resident_inputs=%u\n",
-                    Model::short_name, bucket, lanes.size(), rows,
-                    static_cast<unsigned long long>(speculative.full_step_nodes),
-                    unsigned{speculative.captured}, unsigned{resident});
-            else if (trace)
+            if (trace && !speculative.full_step)
                 std::fprintf(stderr, "strix-decode-graph/v1 model=%s route=speculative-bucket width=%u "
                     "lanes=%zu rows=%u forward_capture=%u continuation_capture=%u eager_target=%u\n",
                     Model::short_name, bucket, lanes.size(), rows, unsigned{speculative.captured},
@@ -2169,11 +2197,29 @@ bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::s
         if (!group.state->admits_resident_tape(group.chunk, group.history_checkpoint, group.kv_checkpoint))
             return false;
     const bool staged = stages_speculative_bucket();
-    bool rebind = false;
     if (staged) {
         speculative_round_graph_->reserve_history();
         speculative_round_history_views_.resize(lanes.size());
-    } else {
+    }
+#if defined(__HIPCC__)
+    else if (hip_full_step_graph_enabled()) {
+        // Paged rounds keep their existing per-slot repair if optional staging
+        // cannot be reserved. A graph may still reuse the incumbent binding.
+        speculative_round_history_views_.clear();
+        if (speculative_round_graph_->try_reserve_history()) {
+            try {
+                speculative_round_history_views_.resize(lanes.size());
+            } catch (const std::bad_alloc&) {
+                // Leave the per-slot repair in use.
+            }
+        }
+    }
+    const bool stage_history_views = speculative_round_history_views_.size() == lanes.size();
+#else
+    const bool stage_history_views = staged;
+#endif
+    bool rebind = false;
+    if (!staged) {
         rebind = speculative_round_history_slots_.size() != lanes.size() ||
             !std::ranges::equal(lanes, speculative_round_history_slots_, {}, &::strix::session::SlotRows::slot);
         if (rebind) {
@@ -2185,7 +2231,7 @@ bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::s
         const auto& group = staged_groups_[i];
         const auto slot = lanes[i].slot;
         rebind |= bind_round_history(slot, *group.state, group.history_checkpoint);
-        if (staged) speculative_round_history_views_[i] = speculative_round_histories_[slot].plan->view();
+        if (stage_history_views) speculative_round_history_views_[i] = speculative_round_histories_[slot].plan->view();
     }
     if (rebind && !staged) ++speculative_round_history_epoch_;
     return true;

@@ -1573,7 +1573,11 @@ private:
                                const HipCohortHead* head = nullptr) {
         const auto rows = static_cast<unsigned>(slots.size());
         const bool stable = hip_eager_lanes_ && rows > 1U && backend_.programs().admits_eager_lanes();
+        const bool full_step = head && hip_full_step_graph_enabled();
+        if (head && !full_step)
+            decode_full_step_receipt_.decline("cohort", exec::FullStepDecline::forward_graphs_off, rows);
         if (!stable) {
+            if (full_step) decode_full_step_receipt_.decline("cohort", exec::FullStepDecline::route_unavailable, rows);
             work(rows, false);
             ++decode_slot_work_.eager;
             return rows;
@@ -1596,24 +1600,47 @@ private:
         bool ran = false;
         if (width != 0U && backend_.programs().cohort_step_graphs()) {
             backend_.prepare_route(width, kind, cohort_width);
-            const bool capture_head = head && cohort_policy_.capture_unpadded_output(rows, width);
-            // A split pass writes into its logical slice of the stable score arena.
-            const auto score_layout = capture_head ? std::uint64_t{head->score_row} << 32U : 0U;
-            const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
-                .epilogue = capture_head ? head->epilogue : exec::CohortEpilogue::picks,
-                .layout = score_layout | static_cast<std::uint64_t>(kind),
-                .format = static_cast<std::uint64_t>(backend_.compact_weight_format()),
-                .profile = static_cast<std::uint64_t>(capture_head && head->device_only), .capture_output = capture_head};
+            const bool incumbent_head = head && cohort_policy_.capture_unpadded_output(rows, width);
             const auto launch = [&](auto& graphs, const auto& input) {
                 const auto before = graphs.instantiations();
-                const auto program = [&] { work(width, capture_head); };
                 const auto bind = [&] {
                     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input)>, exec::CohortTableSubmission>)
                         return plain_lanes(width, graphs.block());
                     else
                         return plain_lanes(width);
                 };
-                ran = backend_.programs().try_bound_cohort_graph(graphs, true, input, bind, program, key);
+                const auto submit = [&](bool whole, bool capture_head) {
+                    // The head reads only the live prefix of the resident hidden buffer.
+                    const auto score_layout = capture_head ? std::uint64_t{head->score_row} << 32U : 0U;
+                    const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
+                        .epilogue = capture_head ? head->epilogue : exec::CohortEpilogue::picks,
+                        .layout = score_layout | (whole ? std::uint64_t{rows} << 8U : 0U) |
+                                  static_cast<std::uint64_t>(kind),
+                        .format = whole ? resident_draft_identity() :
+                                          static_cast<std::uint64_t>(backend_.compact_weight_format()),
+                        .profile = (whole ? std::uint64_t{cohort_width} << 1U : 0U) |
+                                   static_cast<std::uint64_t>(capture_head && head->device_only),
+                        .capture_output = capture_head};
+                    const auto program = [&] { work(width, capture_head); };
+                    return backend_.programs().try_bound_cohort_graph(graphs, true, input, bind, program, key, whole);
+                };
+                bool capture_head = incumbent_head;
+                if (full_step) {
+                    ran = submit(true, true);
+                    if (ran) {
+                        capture_head = true;
+                        if (graphs.instantiations() != before)
+                            HipFullStepReceipt::capture("cohort", width, rows, graphs.nodes(width));
+                    } else {
+                        decode_full_step_receipt_.decline("cohort", exec::FullStepDecline::capture_unavailable, width);
+                    }
+                }
+                // The narrow cache keeps a distinct key for the incumbent
+                // fallback. The wide cache retains one binding per width.
+                if (!ran && (!full_step || width <= exec::kStepMaskRows)) {
+                    if (full_step) capture_head = false;
+                    ran = submit(false, capture_head);
+                }
                 if (ran) {
                     if (graphs.instantiations() != before) ++decode_slot_work_.captures;
                     else ++decode_slot_work_.replays;
@@ -1631,6 +1658,8 @@ private:
                 const auto input = exec::make_cohort_step(cohort_lanes_, width, slot_count, cohort_context_);
                 launch(backend_.programs().decode_cohort_graphs(), input);
             }
+        } else if (full_step) {
+            decode_full_step_receipt_.decline("cohort", exec::FullStepDecline::route_unavailable, rows);
         }
         if (!ran) {
             const auto eager = [&] { work(rows, false); };
@@ -2620,14 +2649,19 @@ private:
         return taped;
     }
 
-    [[nodiscard]] bool admits_speculative_round() const {
-        return prefers_device_greedy_prefix() && backend_.programs().admits_speculative_round() && !slot_directory_.span().empty() &&
+    [[nodiscard]] bool admits_speculative_target_graph() const {
+        return backend_.programs().admits_speculative_round() && !slot_directory_.span().empty() &&
                backend_.programs().cohort_step_graphs() && cohort_policy_.enabled && replayable_kv();
     }
 
+    [[nodiscard]] bool admits_speculative_round() const {
+        return prefers_device_greedy_prefix() && admits_speculative_target_graph();
+    }
+
     [[nodiscard]] bool stages_speculative_bucket() const {
-        // The fixed forward uses the lane directory for all KV and history
-        // accesses. Eager page metadata remains on its existing capture route.
+        // Preserve the incumbent split route. The HIP full-step program can
+        // also use the paged lane directory, which supplies the per-slot KV
+        // page table. Quantized codes and scales are offsets within each page.
         return speculative_bucket_graph_enabled() && !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
                layout_.host_kv_elements_per_plane() == 0U;
     }
@@ -2659,7 +2693,7 @@ private:
         std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
         unsigned width, ResidentAppendKind kind, unsigned cohort_width, bool screened,
         std::uint64_t draft_key, bool repair_tapes, bool resident, const ResidentRoundInputs& sampled_inputs,
-        Forward&& forward, Output&& output) {
+        [[maybe_unused]] const float* score_data, Forward&& forward, Output&& output) {
         if (width > exec::kCohortTableMaxRows) return {};
         backend_.prepare_route(width, kind, cohort_width);
         const auto taped = describe_mixed_windows(lanes);
@@ -2677,32 +2711,32 @@ private:
             }
             backend_.programs().with_speculative_round_lanes(lane_view, [&] { forward(table); });
         };
-        auto& tail = *speculative_round_draft_;
+        auto* const tail = draft_key != 0U ? speculative_round_draft_ : nullptr;
         const bool native_reply = speculative_round_graph_->native_reply();
         const bool sampled = sampled_inputs.picks != nullptr;
         const auto enqueue_inputs = [&](auto* table) {
             if (resident)
-                speculative_round_graph_->enqueue_resident_inputs(sampled ? sampled_inputs : tail.resident_inputs(),
+                speculative_round_graph_->enqueue_resident_inputs(sampled ? sampled_inputs : tail->resident_inputs(),
                                                                  table, *mixed_greedy_prefix_, lanes.size());
         };
         const auto enqueue_reply = [&](bool capturing) {
             if (sampled) sampled_input_reply_->enqueue(speculative_round_graph_->device_table(), rows, stream_.get());
-            else tail.enqueue(*mixed_greedy_prefix_, greedy_, resident);
+            else if (tail) tail->enqueue(*mixed_greedy_prefix_, greedy_, resident);
             speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing, greedy_.device_picks(), rows);
         };
         const auto enqueue_draft = [&](bool capturing) {
-            if (sampled) return;
-            tail.enqueue_draft(capturing, resident);
-            if (resident) speculative_round_graph_->prepare_next_inputs(tail.resident_inputs());
+            if (!tail || sampled) return;
+            tail->enqueue_draft(capturing, resident);
+            if (resident) speculative_round_graph_->prepare_next_inputs(tail->resident_inputs());
         };
         const auto epilogue = screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores;
+        const auto format = (static_cast<std::uint64_t>(sampled) << 3U) |
+                            (static_cast<std::uint64_t>(resident) << 2U) |
+                            static_cast<std::uint64_t>(backend_.compact_weight_format());
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = epilogue,
             .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
-            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 4U) |
-                      (static_cast<std::uint64_t>(sampled_inputs.picks != nullptr) << 3U) |
-                      (static_cast<std::uint64_t>(resident) << 2U) |
-                      static_cast<std::uint64_t>(backend_.compact_weight_format()),
+            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 4U) | format,
             .profile = (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 40U) |
                        (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
@@ -2714,7 +2748,7 @@ private:
         // reads the current lane geometry after that target has been queued.
         bool submit_preview = false;
         if (resident && repair_tapes && native_reply &&
-            tail.resident_inputs().next_lanes == lanes.size() && reserve_mixed_preview(lanes)) {
+            tail->resident_inputs().next_lanes == lanes.size() && reserve_mixed_preview(lanes)) {
             submit_preview = mixed_preview_->record(width, binding, mixed_greedy_prefix_->host_batch(),
                 [&] { enqueue_target(mixed_preview_->table()); });
         }
@@ -2729,13 +2763,59 @@ private:
             }
             return submitted;
         };
-        if (stages_speculative_bucket()) {
-            std::size_t history_work = 0U;
+        const bool staged_bucket = stages_speculative_bucket();
+#if defined(__HIPCC__)
+        const bool history_ready = !repair_tapes || speculative_round_history_views_.size() == lanes.size();
+        const bool try_full_step = hip_full_step_graph_enabled() && history_ready;
+        if (hip_full_step_graph_enabled() && !history_ready)
+            mixed_full_step_receipt_.decline("speculative", exec::FullStepDecline::history_staging_unavailable, width);
+#else
+        constexpr bool try_full_step = false;
+#endif
+        std::size_t history_work = 0U;
+        if (repair_tapes && (staged_bucket || try_full_step))
+            for (const auto& history : speculative_round_history_views_)
+                history_work = std::max(history_work, history.elements());
+        const auto stage_history = [&] {
+            if (repair_tapes) speculative_round_graph_->stage_history(speculative_round_history_views_);
+        };
+        const auto finish = [&](const auto* table, bool capturing, bool staged_history) {
+            output(resident ? table : nullptr, native_reply);
             if (repair_tapes) {
-                speculative_round_graph_->stage_history(speculative_round_history_views_);
-                for (const auto& history : speculative_round_history_views_)
-                    history_work = std::max(history_work, history.elements());
+                if (staged_history) {
+                    speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);
+                } else {
+                    for (unsigned i = 0U; i < lanes.size(); ++i)
+                        speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
+                }
             }
+            enqueue_reply(capturing);
+        };
+        const auto dispatch = [&](auto* table, bool capturing, bool staged_history) {
+            enqueue_inputs(table);
+            enqueue_target(table);
+            finish(table, capturing, staged_history);
+            enqueue_draft(capturing);
+        };
+#if defined(__HIPCC__)
+        if (try_full_step) {
+            auto inputs = resident && !sampled ? tail->resident_inputs() : sampled_inputs;
+            inputs.reuses_prepared = false;  // the take table selects prepared proposals at replay time
+            auto continuation = key;
+            continuation.format = format;  // the history directory is staged for every launch
+            if (sampled) continuation.epilogue = exec::CohortEpilogue::sampled;
+            const serve::SpeculativeFullStepBinding full_binding{
+                binding, continuation, inputs, screened ? nullptr : score_data, history_work, repair_tapes};
+            const auto submitted = speculative_round_graph_->submit_full_step(submission.rows, rows, full_binding, stage_history,
+                [&](auto* table, bool capturing) { dispatch(table, capturing, true); });
+            if (submitted.launched) return finish_preview(submitted);
+        }
+#endif
+        // A host-fed round only uses this owner for full-step capture. Its
+        // incumbent fallback is the ordinary target program and head.
+        if (!tail) return {};
+        if (staged_bucket) {
+            stage_history();
             std::optional<exec::CohortProgramKey> continuation_binding;
             if (!sampled) {
                 continuation_binding = exec::CohortProgramKey{.width = width, .step = exec::CohortStepClass::mixed,
@@ -2746,24 +2826,11 @@ private:
                     .arena_epoch = draft_key, .capture_output = true};
             }
             return finish_preview(speculative_round_graph_->submit_bucket(submission.rows, binding, rows,
-                continuation_binding, enqueue_inputs, enqueue_target, [&](const auto* table, bool capturing) {
-                    output(resident ? table : nullptr, native_reply);
-                    if (repair_tapes)
-                        speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);
-                    enqueue_reply(capturing);
-                }, enqueue_draft));
+                continuation_binding, enqueue_inputs, enqueue_target,
+                [&](const auto* table, bool capturing) { finish(table, capturing, true); }, enqueue_draft));
         }
         return finish_preview(speculative_round_graph_->submit(submission.rows, key, resident, rows,
-            [&](auto* table, bool capturing) {
-                enqueue_inputs(table);
-                enqueue_target(table);
-                output(resident ? table : nullptr, native_reply);
-                if (repair_tapes)
-                    for (unsigned i = 0U; i < lanes.size(); ++i)
-                        speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
-                enqueue_reply(capturing);
-                enqueue_draft(capturing);
-            }));
+            [&](auto* table, bool capturing) { dispatch(table, capturing, false); }));
     }
 
     [[nodiscard]] bool reserve_mixed_preview(std::span<const ::strix::session::SlotRows> lanes) {
@@ -2857,6 +2924,11 @@ private:
     bool resident_round_launch_failed_ = false;
     bool resident_sampled_launch_failed_ = false;
     std::optional<ResidentSampleInputReply> sampled_input_reply_;
+#if defined(__HIPCC__)
+    HipFullStepReceipt mixed_full_step_receipt_;
+    HipFullStepReceipt decode_full_step_receipt_;
+    bool host_fed_full_step_allocation_failed_ = false;
+#endif
     std::optional<serve::SpeculativeRoundGraph> speculative_round_graph_;
     std::unique_ptr<SpeculativeTargetPreview> mixed_preview_;
     std::vector<SpeculativeTargetPreview::Row> mixed_preview_rows_;

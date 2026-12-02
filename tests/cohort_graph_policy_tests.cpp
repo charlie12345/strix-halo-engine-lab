@@ -18,9 +18,24 @@ void check(bool ok, const char* message) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 3 && std::string_view(argv[1]) == "hip-full-step") {
-        check(strix::serve::hip_full_step_graph_enabled() == (std::string_view(argv[2]) == "on"),
-              "HIP full-step capture setting changed");
+    if (argc == 5 && std::string_view(argv[1]) == "hip-full-step") {
+        namespace serve = strix::serve;
+        namespace exec = strix::exec;
+        using enum strix::kv::Form;
+        const bool requested = std::string_view(argv[2]) == "on";
+        const bool enabled = std::string_view(argv[3]) == "on";
+        check(serve::hip_full_step_graph_requested() == requested, "HIP full-step request lost");
+        check(serve::hip_full_step_graph_enabled() == enabled, "HIP full-step capture setting changed");
+        check(serve::resolve_hip_resident_step_replay(false, true, bf16) ==
+                  (std::string_view(argv[4]) == "on"), "HIP full-step scalar binding changed");
+
+        exec::RouteCounters counts;
+        const exec::RouteCounterScope owner(&counts);
+        serve::HipFullStepReceipt receipt;
+        receipt.decline("test", exec::FullStepDecline::binding_mismatch, 8U);
+        receipt.decline("test", exec::FullStepDecline::binding_mismatch, 8U);
+        const auto at = static_cast<std::size_t>(exec::FullStepDecline::binding_mismatch);
+        check(counts.full_step_declines[at] == (requested ? 2U : 0U), "full-step decline accounting changed");
         return 0;
     }
     if (argc == 8 && std::string_view(argv[1]) == "hip-resident") {

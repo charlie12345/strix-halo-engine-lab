@@ -12,9 +12,19 @@ namespace strix::exec {
 enum class GraphRoute : std::size_t {
     plain, cohort, cohort_wide, mixed, window, draft, draft_lanes, draft_staged_lanes,
     speculative_round, speculative_target, speculative_continuation, speculative_full_step,
-    resident_verify, resident_lookahead, resident_preview, count, untracked = count
+    resident_verify, resident_lookahead, resident_preview, decode_full_step, resident_full_step,
+    speculative_host_full_step, count, untracked = count
 };
 enum class WindowDecline : std::size_t { no_binding, replay_off, row_mismatch, unsupported, unavailable, count };
+enum class FullStepDecline : std::size_t {
+    forward_graphs_off, route_unavailable, kv_not_replayable, continuation_unavailable, split_pass, binding_mismatch,
+    capture_unavailable, history_staging_unavailable, count
+};
+inline constexpr std::array full_step_decline_names{
+    "forward_graphs_off", "route_unavailable", "kv_not_replayable", "continuation_unavailable", "split_pass",
+    "binding_mismatch", "capture_unavailable", "history_staging_unavailable"
+};
+static_assert(full_step_decline_names.size() == static_cast<std::size_t>(FullStepDecline::count));
 enum class FusionSite : std::size_t { read_norm, read_norm_queries, scalar_conv_add, lane_conv_add, count };
 enum class AdvanceRoute : std::size_t { plain, solo_verify, mixed_verify, count };
 
@@ -30,6 +40,7 @@ struct RouteCounters {
     std::array<GraphRouteCounts, static_cast<std::size_t>(GraphRoute::count)> graphs{};
     std::uint64_t windows_admitted = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(WindowDecline::count)> window_declines{};
+    std::array<std::uint64_t, static_cast<std::size_t>(FullStepDecline::count)> full_step_declines{};
     FusionSiteCounts fusion{};
     std::array<std::uint64_t, static_cast<std::size_t>(AdvanceRoute::count)> advance_used{};
 };
@@ -79,6 +90,10 @@ inline void record_window_decline(WindowDecline reason) noexcept {
 
 inline void record_advance_use(AdvanceRoute route) noexcept {
     if (auto* owner = route_counter_detail::owner) ++owner->advance_used[static_cast<std::size_t>(route)];
+}
+
+inline void record_full_step_decline(FullStepDecline reason) noexcept {
+    if (auto* owner = route_counter_detail::owner) ++owner->full_step_declines[static_cast<std::size_t>(reason)];
 }
 
 inline void record_fusion_site(FusionSite site, std::uint64_t count = 1U) noexcept {

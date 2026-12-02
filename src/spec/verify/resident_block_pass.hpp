@@ -269,7 +269,8 @@ public:
     template <class Propose, class Forward>
     void submit(const Input& input, unsigned width, unsigned draft_block, const void* drafter, std::uint64_t binding,
                 const TokenSampler* sampler, std::span<const unsigned> flags, Propose&& propose, Forward&& forward,
-                const LookaheadInput* lookahead = nullptr, bool preview_admitted = false) {
+                const LookaheadInput* lookahead = nullptr, bool preview_admitted = false,
+                [[maybe_unused]] bool served_block = false) {
         if (width < 2U || width > exec::kResidentDraftVerifyRows || width > scores_.span().size() / stride_ || !history_ ||
             ((sampler != nullptr) != (sampler_ != nullptr)))
             throw std::invalid_argument("invalid resident block pass binding");
@@ -302,6 +303,15 @@ public:
                     resident_block_detail::RebuildHistory{history_->data(), result, history_stride_, width},
                     stream_), "rebuild resident verify history");
         };
+#if defined(__HIPCC__)
+        const bool full_step = served_block && serve::hip_full_step_graph_enabled();
+        if (served_block && !full_step)
+            full_step_receipt_.decline("resident-block", exec::FullStepDecline::forward_graphs_off, width);
+        else if (full_step && !lookahead)
+            full_step_receipt_.decline("resident-block", exec::FullStepDecline::continuation_unavailable, width);
+#else
+        constexpr bool full_step = false;
+#endif
         if (lookahead) {
             const LookaheadBinding ahead_key{drafter, binding, draft_block, flags.data(), flags.size(), forward_picks_,
                 sampler ? sampler->policy() : TokenSamplingPolicy{},
@@ -332,8 +342,21 @@ public:
                 propose(&next->verify, &next->context, storage);
             };
             tail_pending_ = true;
-            const exec::GraphRouteScope route(exec::GraphRoute::resident_lookahead);
-            if (!slot.graph.try_launch_resident(stream_, width, work)) {
+#if defined(__HIPCC__)
+            const auto captures = slot.graph.instantiations();
+            const auto nodes = slot.graph.submissions().nodes;
+#endif
+            const exec::GraphRouteScope route(full_step ? exec::GraphRoute::resident_full_step :
+                                                          exec::GraphRoute::resident_lookahead);
+            const bool ran = slot.graph.try_launch_resident(stream_, width, work);
+#if defined(__HIPCC__)
+            if (full_step) {
+                if (!ran) full_step_receipt_.decline("resident-block", exec::FullStepDecline::capture_unavailable, width);
+                else if (slot.graph.instantiations() != captures)
+                    serve::HipFullStepReceipt::capture("resident-block", width, width, slot.graph.submissions().nodes - nodes);
+            }
+#endif
+            if (!ran) {
                 work();
                 ++eager_passes_;
                 eager_rows_ += width;
@@ -550,6 +573,9 @@ private:
         return slot.graph.installed() ? &slot.graph : nullptr;
     }
 
+#if defined(__HIPCC__)
+    serve::HipFullStepReceipt full_step_receipt_;
+#endif
     device::native::Stream stream_;
     std::size_t stride_;
     unsigned vocabulary_;
@@ -730,7 +756,7 @@ public:
                     [&](const exec::ResidentDraftVerifyInput* verify_input, const exec::DraftGraphInput* draft_context,
                         ResidentBlockProposalStorage storage) {
                         return draft.enqueue_block_proposals(verify_input, draft_context, width - 1U, sampler, storage);
-                    }, forward, ahead ? &*ahead : nullptr, submit_preview);
+                    }, forward, ahead ? &*ahead : nullptr, submit_preview, served_block);
                 if constexpr (supports_preview) {
                     if (pass->preview_pending()) target.mark_resident_preview();
                 }

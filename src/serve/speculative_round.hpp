@@ -201,6 +201,7 @@ struct ResidentRoundInputs {
     unsigned vocabulary;
     std::size_t next_lanes = 0U;
     bool reuses_prepared = false;
+    bool operator==(const ResidentRoundInputs&) const = default;
 };
 
 struct PreparedRoundTokens {
@@ -309,6 +310,18 @@ struct SpeculativeForwardBinding {
     bool operator==(const SpeculativeForwardBinding&) const = default;
 };
 
+#if defined(__HIPCC__)
+struct SpeculativeFullStepBinding {
+    SpeculativeForwardBinding target;
+    exec::CohortProgramKey continuation;
+    ResidentRoundInputs inputs;
+    const float* scores;
+    std::size_t history_work;
+    bool repair_tapes;
+    bool operator==(const SpeculativeFullStepBinding&) const = default;
+};
+#endif
+
 class SpeculativeRoundGraph {
     struct Bucket {
         unsigned rows;
@@ -323,13 +336,11 @@ class SpeculativeRoundGraph {
         std::optional<exec::CohortProgramKey> continuation_binding;
         device::native::StepGraph continuation;
 #if defined(__HIPCC__)
-        struct FullStepBinding {
-            SpeculativeForwardBinding target;
-            exec::CohortProgramKey continuation;
-            bool operator==(const FullStepBinding&) const = default;
-        };
-        std::optional<FullStepBinding> full_step_binding;
+        std::optional<SpeculativeFullStepBinding> full_step_binding;
         device::native::StepGraph full_step;
+        bool full_step_failed;
+
+        ForwardBucket() noexcept : full_step_failed(false) {}
 #endif
     };
 
@@ -339,7 +350,7 @@ public:
         bool captured;
         bool eager_target = false;
         bool continuation_captured = false;
-        std::uint64_t full_step_nodes = 0U;
+        bool full_step = false;
     };
 
     SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity)
@@ -368,10 +379,8 @@ public:
     template <class Work>
     Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key,
                       bool resident, unsigned reply_rows, Work&& work) {
-        upload(rows, key.width);
-        const auto width = static_cast<unsigned>(rows.size());
-        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
-        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
+        prepare_submission(rows, key.width, reply_rows);
+        const auto width = key.width;
         auto& bucket = select_bucket(width, key, resident);
         if (bucket.key != key) {
             bucket.graph.reset();
@@ -387,48 +396,65 @@ public:
         return {ran, ran && bucket.graph.instantiations() != before};
     }
 
+#if defined(__HIPCC__)
+    template <class Stage, class Work>
+    Submission submit_full_step(std::span<const exec::CohortTableRow> rows, unsigned reply_rows,
+                                const SpeculativeFullStepBinding& binding, Stage&& stage, Work&& work) {
+        const auto width = static_cast<unsigned>(rows.size());
+        auto& bucket = forward_bucket(width);
+        const bool host_fed = binding.continuation.arena_epoch == 0U;
+        const char* route_name = host_fed ? "speculative-host" :
+            binding.continuation.epilogue == exec::CohortEpilogue::sampled ? "speculative-sampled" : "speculative";
+        // Cold host-fed work may precede the resident continuation at the same
+        // width. Install the resident binding when it first becomes available.
+        if (bucket.full_step_binding && bucket.full_step_binding != binding) {
+            if (host_fed || bucket.full_step_binding->continuation.arena_epoch != 0U) {
+                full_step_receipt_.decline(route_name, exec::FullStepDecline::binding_mismatch, width);
+                return {};
+            }
+            bucket.full_step.reset();
+            bucket.full_step_failed = false;
+        }
+        if (bucket.full_step_failed) {
+            full_step_receipt_.decline(route_name, exec::FullStepDecline::capture_unavailable, width);
+            return {};
+        }
+        stage();
+        prepare_submission(rows, width, reply_rows);
+        bucket.full_step_binding = binding;
+        const auto captures = bucket.full_step.instantiations();
+        const auto nodes = bucket.full_step.submissions().nodes;
+        const exec::GraphRouteScope route(host_fed ? exec::GraphRoute::speculative_host_full_step :
+                                                    exec::GraphRoute::speculative_full_step);
+        if (!bucket.full_step.try_launch_resident(stream_, width, [&] {
+                work(table_.data(), bucket.full_step.capturing());
+            }, static_cast<unsigned>(table_.span().size()))) {
+            // The fallback may immediately reuse the pinned table source.
+            bucket.full_step_failed = true;
+            device::native::synchronize(stream_);
+            full_step_receipt_.decline(route_name, exec::FullStepDecline::capture_unavailable, width);
+            return {};
+        }
+        submit_native_reply();
+        const bool captured = bucket.full_step.instantiations() != captures;
+        if (captured)
+            HipFullStepReceipt::capture(route_name, width, reply_rows, bucket.full_step.submissions().nodes - nodes);
+        return {.launched = true, .captured = captured, .full_step = true};
+    }
+#endif
+
     template <class Before, class Forward, class Finish, class Draft>
     Submission submit_bucket(std::span<const exec::CohortTableRow> rows, const SpeculativeForwardBinding& binding,
                              unsigned reply_rows, std::optional<exec::CohortProgramKey> continuation_binding,
                              Before&& before, Forward&& forward, Finish&& finish, Draft&& draft) {
-        const auto epoch = serve::launch_epoch();
-        if (epoch != launch_epoch_) {
-            forwards_.clear();
-            launch_epoch_ = epoch;
-        }
         const auto width = static_cast<unsigned>(rows.size());
-        upload(rows, width);
-        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
-        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
-        auto& target = forwards_.touch(width);
+        prepare_submission(rows, width, reply_rows);
+        auto& target = forward_bucket(width);
         const auto capacity = static_cast<unsigned>(table_.span().size());
         const auto complete = [&](bool capturing) {
             finish(table_.data(), capturing);
             draft(capturing);
         };
-#if defined(__HIPCC__)
-        if (continuation_binding && hip_full_step_graph_enabled()) {
-            const ForwardBucket::FullStepBinding full_binding{binding, *continuation_binding};
-            if (!target.full_step_binding) target.full_step_binding = full_binding;
-            // Metadata in the table can move. A different head extent or draft
-            // binding still changes native launches. Preserve the installed graph
-            // and use the split path for an incompatible round at the same width.
-            if (target.full_step_binding == full_binding) {
-                const auto captures = target.full_step.instantiations();
-                const auto nodes = target.full_step.submissions().nodes;
-                const exec::GraphRouteScope route(exec::GraphRoute::speculative_full_step);
-                if (target.full_step.try_launch_resident(stream_, width, [&] {
-                        before(table_.data());
-                        forward(table_.data());
-                        complete(target.full_step.capturing());
-                    }, capacity)) {
-                    submit_native_reply();
-                    return {.launched = true, .captured = target.full_step.instantiations() != captures,
-                            .full_step_nodes = target.full_step.submissions().nodes - nodes};
-                }
-            }
-        }
-#endif
         if (!target.binding) target.binding = binding;
         before(table_.data());
         const auto captures = target.graph.instantiations();
@@ -467,6 +493,21 @@ public:
     }
 
     void reserve_history() { (void)histories_.device_data(); }
+
+#if defined(__HIPCC__)
+    [[nodiscard]] bool try_reserve_history() noexcept {
+        if (history_unavailable_) return false;
+        try {
+            reserve_history();
+            return true;
+        } catch (const std::exception&) {
+            (void)hipGetLastError();
+            histories_.reset();
+            history_unavailable_ = true;
+            return false;
+        }
+    }
+#endif
 
     void stage_history(std::span<const RoundHistoryView> views) {
         if (views.size() > table_.span().size()) throw std::invalid_argument("speculative history exceeds capacity");
@@ -534,9 +575,20 @@ public:
     }
 
 private:
-    void upload(std::span<const exec::CohortTableRow> rows, unsigned width) {
+    ForwardBucket& forward_bucket(unsigned width) {
+        const auto epoch = serve::launch_epoch();
+        if (epoch != launch_epoch_) {
+            forwards_.clear();
+            launch_epoch_ = epoch;
+        }
+        return forwards_.touch(width);
+    }
+
+    void prepare_submission(std::span<const exec::CohortTableRow> rows, unsigned width, unsigned reply_rows) {
         if (rows.empty() || rows.size() > table_.span().size() || rows.size() != width)
             throw std::invalid_argument("invalid speculative round bucket");
+        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
+        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
         std::ranges::copy(rows, staging_.host().begin());
         device::native::copy(table_.data(), staging_.host().data(), rows.size_bytes(),
                              device::native::host_to_device, stream_);
@@ -590,6 +642,10 @@ private:
     ForwardGraphInput<RoundHistoryView> histories_{table_.span().size()};
     exec::WidthGraphLru<unsigned, ForwardBucket, 16U> forwards_;
     std::uint64_t launch_epoch_ = 0U;
+#if defined(__HIPCC__)
+    HipFullStepReceipt full_step_receipt_;
+    bool history_unavailable_ = false;
+#endif
     std::unique_ptr<NativeReply> native_reply_;
     std::vector<std::unique_ptr<Bucket>> buckets_;
 };

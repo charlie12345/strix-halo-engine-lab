@@ -16,6 +16,12 @@ inline bool residual_fusion_enabled() {
     return enabled;
 }
 
+// Admission of a fused residual step: decode only (prefill keeps the split chain) and a
+// site whose rows the engine has bound to the fused body's shape.
+inline bool residual_fusion_admitted(bool prefill, bool bound) {
+    return bound && !prefill && residual_fusion_enabled();
+}
+
 constexpr bool fuse_small_ops(bool enabled, unsigned rows) {
     return enabled && rows == 1U;
 }

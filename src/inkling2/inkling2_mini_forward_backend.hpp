@@ -38,6 +38,7 @@
 
 #if defined(__HIPCC__)
 #include "core/controller_block_rows.hpp"
+#include "attn_core/prepared_gqa_residual_hip.hpp"
 #include "core/residual_transition_hip.hpp"
 #include "core/short_convolution_residual_hip.hpp"
 #include "exec/hip_decode_small_ops.hpp"
@@ -890,8 +891,8 @@ public:
 private:
 #if defined(__HIPCC__)
     bool residual_read_norm_enabled(MiniConstRows current) const {
-        return chunk_kind_ != serve::ResidentAppendKind::prefill && current.size() == kHiddenWidth &&
-               exec::hip_decode::residual_fusion_enabled();
+        return exec::hip_decode::residual_fusion_admitted(chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                                          current.size() == kHiddenWidth);
     }
 
     bool try_residual_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
@@ -959,13 +960,13 @@ public:
     bool try_convolve_add_lanes(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
                                 const Groups& groups, MiniMutableRows convolution, MiniConstRows residual,
                                 MiniMutableRows sum, bool convolution_first, bool round_sum) {
-        if (!programs_.active_cohort_lanes() || !exec::hip_decode::residual_fusion_enabled() ||
-            chunk_kind_ == serve::ResidentAppendKind::prefill) return false;
+        if (!exec::hip_decode::residual_fusion_admitted(chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                                        static_cast<bool>(programs_.active_cohort_lanes()))) return false;
         if (residual.size() != input.size() || sum.size() != input.size())
             throw std::invalid_argument("Inkling 2 Mini: incompatible lane residual rows");
-        const auto* lhs = convolution_first ? convolution.data() : residual.data();
-        const auto* rhs = convolution_first ? residual.data() : convolution.data();
-        convolve_lanes(visit, path, input, groups, convolution, {lhs, rhs, sum.data(), sum.size(), round_sum});
+        convolve_lanes(visit, path, input, groups, convolution,
+                       core::residual_mix::ordered_add(convolution.data(), residual.data(), sum.data(), sum.size(),
+                                                       convolution_first, round_sum));
         return true;
     }
 #endif
@@ -989,11 +990,8 @@ public:
                                             programs_.active_cohort_lanes()->tape_plane(groups, stream)};
 #if defined(__HIPCC__)
         if (add.output) {
-            constexpr auto plan = attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>();
-            check(core::causal_conv::launch_lanes_with_residual<attn_core::kPreparedGqaPostConvolutionRound,
-                                                               core::causal_conv::OrderedOps>(
-                plan, core::causal_conv::LaneArgs{rows_of(input), input.data(), weights, nullptr, lanes, output.data()},
-                add, stream_));
+            check(attn_core::launch_prepared_gqa_post_convolution_lanes_add<MiniPreparedGqaShape>(
+                rows_of(input), weights, input.data(), lanes, output.data(), add, stream_));
             return;
         }
         check(attn_core::enqueue_prepared_gqa_post_convolution_lanes<MiniPreparedGqaShape>(

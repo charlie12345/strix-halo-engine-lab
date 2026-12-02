@@ -17,6 +17,7 @@
 #include "core/row_transforms.hpp"
 #include "core/lowprec_resident_projection.hpp"
 #include "strix/env_flags.hpp"
+#include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 #include "spec/dflash/resident_plan.hpp"
 #include "spec/lane/resident_block_replies.hpp"
@@ -1086,7 +1087,7 @@ public:
         // Fixed-storage fallback uses the same geometry for the dequant body.
         if (!launch.plan) launch.plan = shape;
         row_weights_.push_back({source, resolved, offer.pack, offer.activations, offer.partials, launch,
-                                offer.image_generation});
+                                offer.image_generation, is_context_projection(offer.tensor)});
         return resolved.identity();
     }
 
@@ -1133,7 +1134,11 @@ public:
     [[nodiscard]] bool supports_captured_context() const {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
 #if !defined(__HIPCC__)
-            if (!row_weights_.empty()) return false;
+            // Joint graphs get the live tap count from the preceding device
+            // reply. Their fixed projection width cannot select a row-weight
+            // image based on that count.
+            if (!row_weights_.empty() && (!row_weight_graph_enabled_ ||
+                std::ranges::any_of(row_weights_, &BoundRowWeight::projects_context))) return false;
 #endif
             return c_.block <= target_.graph_context_rows() && c_.block <= context_chunk();
         }
@@ -1194,7 +1199,7 @@ public:
         if (!device_input || !has_resident_block_append || (context && !supports_captured_context()))
             throw std::invalid_argument("resident DFlash block append is unbound");
         validate_proposal_storage(count, sampler, storage);
-        if (context) project_captured_context(context);
+        if (context) project_captured_context(context, c_.block);
         forward_block(0U, 0U, count, device_input);
         return select_resident_path(device_input, count, sampler, storage);
     }
@@ -1475,6 +1480,7 @@ private:
         std::span<float> partials;
         cuda::core::lowprec::RowWeightLaunch launch;
         std::uint64_t image_generation;
+        bool projects_context;
     };
 
     [[nodiscard]] auto find_row_weight(const Projection& projection, unsigned rows, unsigned width) const {
@@ -2086,40 +2092,49 @@ private:
             count, K, picks_.data() + first, confidence_.data() + first}, stream_, "DFlash selector path");
     }
 
-    [[nodiscard]] exec::DraftGraphInput stage_context(unsigned anchor, unsigned token, bool graph_io = false) {
+    [[nodiscard]] exec::DraftGraphInput stage_context(unsigned anchor, unsigned token, bool graph_io = false,
+                                                      bool exact_width = false) {
         const auto taps = validated_taps(anchor);
         const auto append = context_append(anchor);
-        const auto first = exec::draft_eager_context_end(append.begin, append.end, context_chunk(), c_.block);
+        const auto tail = context_graph_tail(append.begin, append.end, context_chunk(), c_.block, exact_width, graph_io);
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;
 #endif
         // A cold refresh writes the same status, so clear before that
         // refresh. On a warm pass, the tap-widen node can clear it.
-        const bool clear_in_graph = graph_io && first == append.begin;
-        if (!clear_in_graph) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
-        refresh(taps, {append.begin, first});
-        return {taps.data(), first, anchor - first, anchor, token, clear_in_graph};
+        if (!tail.clear_in_graph) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+        refresh(taps, {append.begin, tail.eager_end});
+        return {taps.data(), tail.eager_end, anchor - tail.eager_end, anchor, token, tail.clear_in_graph};
     }
 
-    void project_captured_context(const exec::DraftGraphInput* input) {
-        device_ops::transform<true>(std::size_t{c_.block} * c_.tap_width(),
+    void project_captured_context(const exec::DraftGraphInput* input, unsigned rows) {
+        device_ops::transform<true>(std::size_t{rows} * c_.tap_width(),
             device_ops::WidenGraphTaps{input, wide_.data(), c_.tap_width(), failure_.data()},
             stream_, "widen captured DFlash taps");
-        project_context_chunk(0U, c_.block, input);
+        project_context_chunk(0U, rows, input);
     }
 
-    // The synchronous greedy adapter owns staging until completion. Each
-    // admitted proposal width gets one program, reused across tap deltas.
+    // The synchronous greedy adapter owns staging until completion. A
+    // width-specific weight image also keys the actual context tail width.
     bool try_graph(unsigned token, unsigned anchor, unsigned proposals) {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
-            if (!graph_enabled_ || proposals >= exec::kResidentDraftVerifyRows || !supports_captured_context()) return false;
-            const auto metadata = stage_context(anchor, token, true);
-            const exec::DraftGraphShape shape{proposals, c_.block, target_.graph_identity()};
-            const bool launched = graphs_.try_launch(stream_, shape, metadata, proposals,
+            if (!graph_enabled_ || proposals >= exec::kResidentDraftVerifyRows) return false;
+            bool exact_width = false;
+            std::uint64_t row_weights = 0U;
+#if !defined(__HIPCC__)
+            exact_width = row_weight_graph_enabled_ && !row_weights_.empty() &&
+                c_.block <= target_.graph_context_rows() && c_.block <= context_chunk();
+            if (exact_width) row_weights = row_weight_graph_identity();
+#endif
+            if (!exact_width && !supports_captured_context()) return false;
+            const auto metadata = stage_context(anchor, token, true, exact_width);
+            const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block, target_.graph_identity(),
+                                                    row_weights, exact_width ? serve::launch_epoch() : 0U);
+            const bool launched = graphs_.try_launch(stream_, key, metadata, proposals,
                                                      [&](const exec::DraftGraphInput* input) {
-                project_captured_context(input);
-                forward_block(0U, 0U, shape.proposals, input);
-                enqueue_greedy_path(shape.proposals);
+                if (key.shape.context_rows != 0U) project_captured_context(input, key.shape.context_rows);
+                forward_block(0U, 0U, proposals, input);
+                enqueue_greedy_path(proposals);
             });
             if (launched) {
                 publish_captured_context(metadata);
@@ -2229,6 +2244,7 @@ private:
 #if !defined(__HIPCC__)
     std::vector<BoundRowWeight> row_weights_;
     bool projection_binding_frozen_ = false;
+    const bool row_weight_graph_enabled_ = envcfg::flag("STRIX_DFLASH_ROW_WEIGHT_GRAPH", false, EnvFlagMatch::exact);
 #endif
     Rings rings_;
     std::vector<LaneContext> lane_contexts_;
@@ -2260,7 +2276,7 @@ private:
     device_ops::gpu::Buffer<float> hsel_, edges_;
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_;
-    serve::DescriptorForwardGraphs<exec::DraftGraphInput, exec::DraftGraphShape,
+    serve::DescriptorForwardGraphs<exec::DraftGraphInput, SoloContextGraphKey,
                                    exec::kResidentDraftVerifyRows> graphs_;
     serve::DescriptorForwardGraphs<LaneGraphInputs, LaneGraphKey, exec::kWidthGraphCacheEntries> lane_graphs_;
     std::optional<device_ops::gpu::Buffer<device_ops::LaneInput>> staged_graph_input_;

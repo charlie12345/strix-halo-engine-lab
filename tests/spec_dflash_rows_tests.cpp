@@ -6,6 +6,7 @@
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/session/step_replay.hpp"
+#include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 
 #include <algorithm>
@@ -233,6 +234,49 @@ void test_draft_graph_metadata() {
         run(1U, GreedyPath{scores.data(), ids.data(), steps, candidates, picks.data(), confidence.data()});
         run(1U, GreedyPath{eager_scores.data(), ids.data(), steps, candidates, eager_picks.data(), eager_confidence.data()});
         expect(picks == eager_picks && confidence == eager_confidence, "metadata replay keeps eager drafter IDs and confidence");
+    }
+}
+
+void test_row_weight_graph_geometry() {
+    using namespace strix::spec::dflash;
+    constexpr unsigned begin = 5U, block = 8U, depth = 3U, target = 11U, weights = 17U, epoch = 21U;
+    for (const unsigned chunk : {block, 16U, 256U}) {
+        for (unsigned delta = 0U; delta <= 3U * chunk; ++delta) {
+            const auto end = begin + delta;
+            const auto plan = context_graph_tail(begin, end, chunk, block, true, true);
+            const auto tap_rows = end - plan.eager_end;
+            const auto key = solo_context_graph_key(depth, tap_rows, block, target, weights, epoch);
+            std::vector<unsigned> eager;
+            for (unsigned first = begin; first < end; first += std::min(chunk, end - first))
+                eager.push_back(std::min(chunk, end - first));
+            std::vector<unsigned> captured;
+            for (unsigned first = begin; first < plan.eager_end; first += std::min(chunk, plan.eager_end - first))
+                captured.push_back(std::min(chunk, plan.eager_end - first));
+            if (key.shape.context_rows != 0U) captured.push_back(key.shape.context_rows);
+            expect(captured == eager && tap_rows <= block, "row-weight capture preserves the eager projection widths");
+            expect(plan.clear_in_graph == (delta != 0U && tap_rows == delta), "exact graph clears failure exactly once");
+        }
+    }
+
+    constexpr auto graph = solo_context_graph_key(depth, 1U, block, target, weights, epoch);
+    static_assert(graph != solo_context_graph_key(depth, 3U, block, target, weights, epoch));
+    static_assert(graph != solo_context_graph_key(depth + 1U, 1U, block, target, weights, epoch));
+    static_assert(graph != solo_context_graph_key(depth, 1U, block, target + 1U, weights, epoch));
+    static_assert(graph != solo_context_graph_key(depth, 1U, block, target, weights + 1U, epoch));
+    static_assert(graph != solo_context_graph_key(depth, 1U, block, target, weights, epoch + 1U));
+    static_assert(solo_context_graph_key(depth, 0U, block, target, 0U, epoch) ==
+                  solo_context_graph_key(depth, 3U, block, target, 0U, epoch + 1U));
+    static_assert(context_graph_tail(begin, begin, 16U, block, false, true).clear_in_graph);
+    static_assert(!context_graph_tail(begin, begin + 3U, 16U, block, true, false).clear_in_graph);
+
+    static_assert(is_context_projection("fc.weight"));
+    for (unsigned layer : {0U, 10U}) {
+        expect(is_context_projection(layer_linear_name(layer, LayerLinear::k)) &&
+               is_context_projection(layer_linear_name(layer, LayerLinear::v)),
+               "joint graph screens out packed context KV");
+        expect(!is_context_projection(layer_linear_name(layer, LayerLinear::q)) &&
+               !is_context_projection(layer_linear_name(layer, LayerLinear::down)),
+               "joint graph admits packed draft-only projections");
     }
 }
 
@@ -587,6 +631,7 @@ int main() {
     test_block_row_window();
     test_block_key_splits();
     test_draft_graph_metadata();
+    test_row_weight_graph_geometry();
     test_top_k();
     test_radix_order();
     test_conv();

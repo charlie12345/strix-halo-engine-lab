@@ -216,6 +216,7 @@ struct MiniLowBitRows {
     std::shared_ptr<const weight::LowbitPack> admitted{};
     core::LowBitArithmetic arithmetic = kMiniLowBitArithmetic;
     std::optional<MiniLowBitTiming> timing{};
+    unsigned sp4_split_k_units{};
 };
 
 inline weight::WeightLoadPlan mini_lowbit_receipt_plan(

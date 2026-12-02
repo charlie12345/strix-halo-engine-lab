@@ -1,4 +1,5 @@
 #pragma once
+
 // Small-M schedule of the f16 tile GEMM family for low-bit resident rows (q4_g64 / q6_g64, strix/weight/host_lowbit.hpp):
 // 16 or 32 rows per row block, FP16 WMMA for the row products (the cost per weight does not grow with the rows the way
 // the VALU rows sweep's does); the row blocks of one panel re-read its bytes from the cache, not from DRAM.
@@ -24,6 +25,7 @@
 #include "core/f16_tile_gemm.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "core/lowbit_f16_staging.hpp"
+#include "strix/core/sp4_split_k_plan.hpp"
 #include "strix/env_flags.hpp"
 
 #if defined(__HIPCC__)
@@ -302,6 +304,65 @@ void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_byt
     run<Sp4Operand, RowTiles, LiveRowsOnly>(tile, blockIdx.y, col0);
 }
 
+// Reuse the SP4 K loop with a stage-aligned subrange of the full activation and packed weight rows.
+// Partial planes are [slice][row][panel][column in panel], so a projection's padded tail is never read.
+struct Sp4SplitProjectionTile {
+    using AChunk = ProjectionTile::AChunk;
+
+    ProjectionTile full;
+    unsigned rows, K, first_stage;
+    std::size_t pitch;
+    float* partial;
+
+    __device__ __forceinline__ unsigned columns() const { return full.columns(); }
+    __device__ __forceinline__ const std::uint8_t* row(unsigned column) const {
+        return full.row(column) + std::size_t{first_stage} * Sp4Operand::Storage::bytes;
+    }
+    __device__ __forceinline__ AChunk load_a(unsigned row, unsigned k, unsigned kl, bool in) const {
+        return full.load_a(row, first_stage * kSp4SplitKStage + k, kl, in);
+    }
+    __device__ __forceinline__ static U4 pack_a(const AChunk& x) { return ProjectionTile::pack_a(x); }
+    __device__ __forceinline__ void store(unsigned r, unsigned column, float sum) const {
+        partial[std::size_t{r} * pitch + column] = sum;
+    }
+};
+
+template <unsigned Capacity, bool LiveRowsOnly, unsigned Slices>
+__global__ __launch_bounds__(128)
+void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
+                Q8ProjectionGroup<Capacity> group, float* partials) {
+    static_assert(Slices == 2U || Slices == 4U);
+    static_assert(kProjectionPanel == kSp4SplitKPanel && Sp4Operand::kSuperK == kSp4SplitKStage &&
+                  Schedule<1U>::kRows == kSp4SplitKMaxRows);
+    const unsigned panel = blockIdx.x, slice = blockIdx.z;
+    unsigned index = 0U;
+    while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
+    const auto& projection = group.projections[index];
+    const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel;
+    const auto stages = ::strix::core::rows::split_range(K / kSp4SplitKStage, Slices, slice);
+    const auto pitch = std::size_t{group.first_panel[group.count]} * kProjectionPanel;
+    auto* partial = partials + std::size_t{slice} * rows * pitch + std::size_t{group.first_panel[index]} * kProjectionPanel;
+    const Sp4SplitProjectionTile tile{{a, rows, K, w_row_bytes, &projection}, rows,
+                                      (stages.end - stages.begin) * kSp4SplitKStage, stages.begin, pitch, partial};
+    run<Sp4Operand, 1U, LiveRowsOnly>(tile, 0U, col0);
+}
+
+template <unsigned Capacity, unsigned Slices>
+__global__ __launch_bounds__(kSp4SplitKPanel)
+void sp4_reduce_kernel(unsigned rows, Q8ProjectionGroup<Capacity> group, OuterScales<Capacity> outer,
+                       const float* partials) {
+    const unsigned panel = blockIdx.x, r = blockIdx.y;
+    unsigned index = 0U;
+    while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
+    const auto& projection = group.projections[index];
+    const unsigned column = (panel - group.first_panel[index]) * kProjectionPanel + threadIdx.x;
+    if (column >= projection.outputs) return;
+    const auto pitch = std::size_t{group.first_panel[group.count]} * kProjectionPanel;
+    const auto at = std::size_t{r} * pitch + std::size_t{panel} * kProjectionPanel + threadIdx.x;
+    projection.output[std::size_t{r} * projection.outputs + column] =
+        reduce_sp4_split_k<Slices>(partials + at, rows * pitch, outer.value[index]);
+}
+
 template <class Storage, unsigned RowTiles, unsigned Capacity, lowbit_f16::ScalePolicy Policy = lowbit_f16::ScalePolicy::group>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
 void lowbit_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group) {
@@ -335,13 +396,17 @@ inline hipError_t gemm_lowbit(const float* a, unsigned rows, unsigned K, const Q
 // SP4 rows (weight::kSP4TWeightStorage), the small-M schedule at every row count (rows >= 1, rows <= 65535 x 16 x the
 // row tiles, K % 128 == 0). The partial tile zeroes the padding rows' LDS once and skips their per-stage stores.
 // Set STRIX_SP4_LIVE_ROWS=0 before startup to use the full-tile staging schedule for those rows.
+inline bool sp4_stage_live_rows(unsigned rows) {
+    static const bool enabled = envcfg::flag("STRIX_SP4_LIVE_ROWS", true);
+    return enabled && rows < 16U;
+}
+
 template <unsigned Capacity>
 inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
                            const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false) {
     static_assert(Capacity <= 32U);
     const auto w_row_bytes = static_cast<std::size_t>(weight::sp::SP4Storage::row_bytes(K));
-    static const bool live_rows = envcfg::flag("STRIX_SP4_LIVE_ROWS", true);
-    if (live_rows && rows < 16U) {
+    if (sp4_stage_live_rows(rows)) {
         const dim3 grid(group.first_panel[group.count], 1U);
         STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
     } else if (wide_block) {
@@ -351,6 +416,28 @@ inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8Pr
         const dim3 grid(group.first_panel[group.count], (rows + 15U) / 16U);
         STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
     }
+    return hipGetLastError();
+}
+
+template <unsigned Slices, unsigned Capacity>
+inline hipError_t gemm_sp4_split(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+                                 const OuterScales<Capacity>& outer, std::span<float> partials, hipStream_t stream) {
+    static_assert(Capacity <= 32U && (Slices == 2U || Slices == 4U));
+    const auto panels = group.first_panel[group.count];
+    if (rows == 0U || rows > kSp4SplitKMaxRows || panels == 0U || K % kSp4SplitKStage != 0U ||
+        K / kSp4SplitKStage < Slices || partials.size() < sp4_split_k_partial_floats(rows, panels, Slices))
+        return hipErrorInvalidValue;
+    const auto w_row_bytes = static_cast<std::size_t>(Sp4Operand::Storage::row_bytes(K));
+    const dim3 compute(panels, 1U, Slices);
+    if (sp4_stage_live_rows(rows))
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<Capacity, true, Slices><<<compute, 128, 0, stream>>>(
+            a, rows, K, w_row_bytes, group, partials.data()));
+    else
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<Capacity, false, Slices><<<compute, 128, 0, stream>>>(
+            a, rows, K, w_row_bytes, group, partials.data()));
+    if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    const dim3 reduce(panels, rows);
+    sp4_reduce_kernel<Capacity, Slices><<<reduce, kSp4SplitKPanel, 0, stream>>>(rows, group, outer, partials.data());
     return hipGetLastError();
 }
 

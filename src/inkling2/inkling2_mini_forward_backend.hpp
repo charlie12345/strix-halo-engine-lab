@@ -136,6 +136,9 @@ public:
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
           attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
+          sp4_split_k_partials_(core::sp4_split_k_workspace_floats(max_rows_,
+              2U * core::sp4_projection_panels(kQueryWidth) + 2U * core::sp4_projection_panels(kKvWidth),
+              weights.sp4_split_k_units())),
 #endif
           lag_weights_(kPhysicalLayers * kMiniConvLayerElements),
           matrices_(kPhysicalLayers * kExperts), route_data_(route_elements(max_rows_, tiles_)),
@@ -1420,6 +1423,7 @@ private:
     mini_gpu::Buffer<float> controller_, attention_;
 #if defined(__HIPCC__)
     mini_gpu::Buffer<float> attention_partials_;
+    mini_gpu::Buffer<float> sp4_split_k_partials_;
 #endif
     mini_gpu::Buffer<float> lag_weights_;
     mini_gpu::Buffer<MiniMoeExpert> matrices_;

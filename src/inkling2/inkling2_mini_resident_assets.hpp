@@ -90,6 +90,7 @@ public:
         auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream, experts_.cold_storage(), packed_attention);
 #if defined(__HIPCC__)
         static_cast<void>(controller_one_plane);
+        weights.bind_sp4_split_k(lowbit.sp4_split_k_units);
         weight::certify_resident_folded_scale(weights, lowbit.arithmetic, lowbit.timing.has_value(), kMiniProfile.ladder,
             stream, [](unsigned layer, unsigned role) {
                 return layer == kPhysicalLayers ? "head" : "layer=" + std::to_string(layer) +

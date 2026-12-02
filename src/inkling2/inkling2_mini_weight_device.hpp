@@ -143,7 +143,11 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
                        const MiniWeightOptions& options, const weight::WeightLoadScope& scope,
                        weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load) {
     const bool lowbit = mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage);
-    const auto arithmetic = core::resident_lowbit_arithmetic(profile::resolve(kMiniProfile, options.tier));
+    const auto resolution = profile::resolve(kMiniProfile, options.tier);
+    const auto arithmetic = core::resident_lowbit_arithmetic(resolution);
+    const bool sp4_split_k = weight::sp4_split_k_enabled(resolution);
+    if (sp4_split_k && (plan.storage != weight::kSP4TWeightStorage || scope.backend != weight::Backend::hip))
+        throw std::invalid_argument("STRIX_SP4_SPLIT_K requires HIP resident SP4T attention weights");
     const auto group_scale_storage = [](weight::FormatId storage) {
         return storage == weight::kQ4G64WeightStorage || storage == weight::kQ6G64WeightStorage;
     };
@@ -170,6 +174,16 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
             throw std::invalid_argument("the selected low-bit arithmetic lost its resident weight image");
         rows.arithmetic = arithmetic;
 #if defined(__HIPCC__)
+        if (sp4_split_k) {
+            if (!rows.admitted || plan.storage != weight::kSP4TWeightStorage)
+                throw std::invalid_argument("STRIX_SP4_SPLIT_K requires an admitted SP4T attention pack");
+            const auto* bound = device::hip_bound();
+            if (!bound || bound->visible.compute_units == 0U)
+                throw std::invalid_argument("STRIX_SP4_SPLIT_K requires a bound HIP compute-unit count");
+            rows.sp4_split_k_units = bound->visible.compute_units;
+            std::cerr << "strix-sp4-split-k identity=" << weight::kSp4SplitKIdentity
+                      << " compute_units=" << rows.sp4_split_k_units << '\n';
+        }
         if (!kMiniProfile.ladder.empty() && !(scope.checkpoint == weight::Digest256{}) &&
             (mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage))) {
             // The plan the launch runs (launch_lowbit_group: the folded-scale candidate never takes the profile plan).

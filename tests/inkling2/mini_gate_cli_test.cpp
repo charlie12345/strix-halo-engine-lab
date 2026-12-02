@@ -148,7 +148,7 @@ void test_tensor_projection_profiles() {
             const std::string_view flag(name);
             return flag.starts_with("STRIX_INK_TENSOR_") && flag != "STRIX_INK_TENSOR_W8A8" ? value : nullptr;
         };
-        return strix::inkling2::mini_tensor_weights(inputs, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
+        return strix::inkling2::mini_tensor_weights({.tier = inputs}, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
     };
     for (const bool hip : {false, true}) {
         for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
@@ -157,10 +157,9 @@ void test_tensor_projection_profiles() {
         }
         for (const auto tier : {Name::fast, Name::turbo}) {
             const auto selected = select(tier, hip, "1");
-            require(selected.head == (hip ? TensorWeight::w6_group32 : TensorWeight::int8_row) &&
-                    selected.qkvr == (hip ? TensorWeight::w8_group32 : TensorWeight::e4m3_row) &&
-                    selected.wo == (hip ? TensorWeight::w6_group32 : TensorWeight::e4m3_row) &&
-                    selected.drafter == TensorWeight::int8_row, "wrong backend-specific tensor format");
+            require(selected.head == TensorWeight::int8_row && selected.qkvr == TensorWeight::e4m3_row &&
+                    selected.wo == TensorWeight::e4m3_row && selected.drafter == TensorWeight::int8_row,
+                    "wrong tensor format");
         }
     }
 }

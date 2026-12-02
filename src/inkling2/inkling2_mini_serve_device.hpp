@@ -71,8 +71,8 @@ inline MiniServeCohort make_mini_device_cohort(
     const bool spec_blocked = !serve::windows_in_split_round(row_plan.verify_pass, slot_cap, split_spec_default);
     const auto extent = mini_serve_weight_extent(opt, slot_cap);
     const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, opt.weight_options, extent);
-    const auto promotion = kServeHip ? profile::PromotionScope{}
-        : profile::promotion_scope(!kMiniCudaSp4Bands.empty(), probe.cost_device, opt.checkpoint, "serve", 1U);
+    const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted() ||
+        (!kServeHip && !kMiniCudaSp4Bands.empty()), probe.cost_device, opt.checkpoint, "serve", 1U);
     const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows, kMiniBuildBackend, &promotion};
     const auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
                                                            serve::request_weight_routing_enabled());
@@ -185,7 +185,9 @@ inline MiniServeCohort make_mini_device_cohort(
             const auto spec_limit = mini_serve_speculation_limit(opt, packed_decode, slot_cap);
             const auto mixed_verify_rows = wants_windows
                 ? row_plan.mixed_rows(chunk, spec_limit, kMiniMaxVerifyRows) : 0U;
-            const auto tensor_formats = mini_tensor_weights(opt.weight_options.tier, kServeHip, scope.device_class, extent);
+            const MiniPromptExecution tensor_run{scope.cost_device, opt.context, chunk, kMiniBuildBackend, &promotion};
+            const auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
+                                                            extent, tensor_run);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,

@@ -3,6 +3,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/serve/device_decode_readback.hpp"
 #include "strix/lowprec/moe_projection.hpp"
+#include "strix/lowprec/tensor_projection.hpp"
 #include "spec/dspark/device/markov_head_device.hpp"
 
 #if defined(__HIPCC__)
@@ -41,10 +42,8 @@ public:
     }
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor prepare_selector_w6() {
-        if (target_->has_tensor_head()) {
-            const auto view = target_->tensor_weights_->head->w6_weights();
-            if (view.base) return view;
-        }
+        if (target_->has_tensor_head())
+            return target_->tensor_weights_->head->w6_weights();
         auto& packed = target_->selector_w6_head_;
         if (!packed) {
             using Image = lowprec::hip_backend::w6::ResidentImage;
@@ -122,13 +121,16 @@ public:
     void with_fold_head(Fold run) const {
         using namespace core::markov_device;
         if (target_.has_tensor_head()) {
+            const auto& head = *target_.tensor_weights_->head;
 #if defined(__HIPCC__)
-            const auto view = target_.tensor_weights_->head->w6_weights();
-            if (!view.base) throw std::invalid_argument("DSpark tensor head fold requires Q6P32");
-            run(lowprec::hip_backend::w6::ScalarMatrix{view});
-#else
-            run(target_.tensor_weights_->head->scalar_weights());
+            if (const auto view = head.w6_weights(); view.base) {
+                run(lowprec::hip_backend::w6::ScalarMatrix{view});
+                return;
+            }
 #endif
+            if (!lowprec::tensor_weight_row_scaled(head.format()))
+                throw std::invalid_argument("DSpark tensor head fold requires Q6P32 or a row-scaled head");
+            run(head.scalar_weights());
             return;
         }
         if (target_.weights_.compact_head_bound() && !target_.weights_.bf16_bound()) {

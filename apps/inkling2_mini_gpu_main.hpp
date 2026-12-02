@@ -348,7 +348,11 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
 ) {
     namespace fs = std::filesystem;
     const auto mode = *options.gate_mode;
-    const auto tensor_formats = mini_tensor_weights(options.weights.tier, kMiniHipSchedule, device, extent);
+    const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted(), std::string(product),
+                                                    checkpoint, "gate", 1U);
+    const MiniPromptExecution tensor_run{product, extent.context, options.generation.prefill_chunk,
+                                         kMiniBuildBackend, &promotion};
+    const auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
     if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16)
         throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
     if (options.dflash) {
@@ -831,9 +835,8 @@ int main(int argc, char** argv) {
             // The SP4 attention + head column in this request's decode regime (same scope as serving).
             weight_options = parsed_weights;
             // The promotion key of the CUDA rows uses the same request as the program route.
-            const auto promotion = kMiniBuildBackend == "cuda"
-                ? strix::profile::promotion_scope(mini_promotion_key_wanted(), product, load.checkpoint, "cli", 1U)
-                : strix::profile::PromotionScope{};
+            const auto promotion = strix::profile::promotion_scope(kMiniBuildBackend == "cuda"
+                ? mini_promotion_key_wanted() : mini_tensor_promotion_key_wanted(), product, load.checkpoint, "cli", 1U);
             const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
             const auto lowbit_head = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
                 load.positions, kMiniWeightBackend == strix::weight::Backend::hip);
@@ -859,7 +862,7 @@ int main(int argc, char** argv) {
                     draft_verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
                     integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
                     options.kv_host_tail_rows, sp3, route_prune, options.kv_paged,
-                    mini_tensor_weights(options.weights.tier, cli::kMiniHipSchedule, loaded->scope.device_class, extent),
+                    mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                     mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                     mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
                     block_scaled_moe_decode);

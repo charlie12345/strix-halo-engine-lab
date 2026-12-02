@@ -194,14 +194,6 @@ cudaError_t dispatch_mixed(bool pdl, void (*kernel)(KArgs...), unsigned blocks, 
 
 } // namespace detail
 
-struct RowWeightScalarMatrix {
-    lp::operand::Bound weights;
-
-    __device__ float load(std::size_t row, unsigned column) const {
-        return lp::operand::value(weights, row, column);
-    }
-};
-
 struct RowWeightLaunch {
     using Producer = void (*)(lp::GemmQArgs, lp::GemmQContract, std::size_t, std::size_t, std::size_t, float*,
                               lp::RowWeightEpilogue, float);

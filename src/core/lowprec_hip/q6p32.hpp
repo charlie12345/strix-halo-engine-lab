@@ -26,7 +26,7 @@ namespace policy = strix::lowprec::w6;
 
 [[nodiscard]] inline bool available(TensorWeight format = TensorWeight::w6_group32) {
     const auto& device = hip::arch::detail::current_device_caps();
-    return (format == TensorWeight::int8_row || q6p::kernels_enabled()) &&
+    return (tensor_weight_row_scaled(format) || q6p::kernels_enabled()) &&
         policy::supports_wmma(capabilities(device_for_gfx(device.arch)), device.rdna3_refusal.empty());
 }
 
@@ -171,7 +171,7 @@ struct Operand {
         const unsigned block = k / 32U;
         const unsigned half = (k / 16U) % 2U;
         Tile16 fragment{};
-        if constexpr (Format == TensorWeight::int8_row) {
+        if constexpr (tensor_weight_row_scaled(Format)) {
             const auto* row = bytes + std::size_t{column} * width;
             __builtin_memcpy(fragment.low, row + k, sizeof(fragment.low));
         } else if constexpr (Format == TensorWeight::w8_group32) {
@@ -191,20 +191,29 @@ struct Operand {
 
     __device__ __forceinline__ void decode_bf16(const Tile16& fragment, std::uint32_t (&out)[8]) const {
         namespace bf16 = strix::attn_core::tile;
-        const float d = Format == TensorWeight::int8_row ? 1.0F :
+        const float d = tensor_weight_row_scaled(Format) ? 1.0F :
             static_cast<float>(__builtin_bit_cast(_Float16, fragment.scale));
 #pragma unroll
         for (unsigned i = 0U; i < 8U; ++i) {
-            float lo, hi;
-            if constexpr (!kGroup6) {
+            if constexpr (Format == TensorWeight::e4m3_row) {
+                namespace sf = weight::scalar_float;
                 const auto pair = fragment.low[i / 2U] >> (16U * (i % 2U));
-                lo = static_cast<float>(static_cast<std::int8_t>(pair & 0xffU));
-                hi = static_cast<float>(static_cast<std::int8_t>((pair >> 8U) & 0xffU));
+                const auto lo = sf::f2u(sf::e4m3(static_cast<std::uint8_t>(pair)));
+                const auto hi = sf::f2u(sf::e4m3(static_cast<std::uint8_t>(pair >> 8U)));
+                // Every E4M3 value widens exactly to BF16.
+                out[i] = (lo >> 16U) | (hi & 0xffff0000U);
             } else {
-                lo = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i));
-                hi = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i + 1U));
+                float lo, hi;
+                if constexpr (!kGroup6) {
+                    const auto pair = fragment.low[i / 2U] >> (16U * (i % 2U));
+                    lo = static_cast<float>(static_cast<std::int8_t>(pair & 0xffU));
+                    hi = static_cast<float>(static_cast<std::int8_t>((pair >> 8U) & 0xffU));
+                } else {
+                    lo = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i));
+                    hi = static_cast<float>(q6p::tile_code(fragment.low[i / 4U], fragment.high, 2U * i + 1U));
+                }
+                out[i] = bf16::pack2<bf16::Operand::bf16>(d * lo, d * hi);
             }
-            out[i] = bf16::pack2<bf16::Operand::bf16>(d * lo, d * hi);
         }
     }
 };
@@ -265,7 +274,7 @@ __global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const st
     shape.N = projection.outputs;
     __shared__ typename Schedule::Storage stage;
     const tile::PackedTileOrigin origin{blockIdx.y * Schedule::kRows, column};
-    using Epilogue = Store<Format == TensorWeight::int8_row && !Split>;
+    using Epilogue = Store<tensor_weight_row_scaled(Format) && !Split>;
     tile::core<tile::Layout::NK, Epilogue, true, Operand<Format>, tile::UnpairedColumns, tile::DirectRows, Schedule, true>(
         shape, stage, Epilogue{projection}, Operand<Format>{projection.bytes, projection.width, first}, {}, {}, origin);
 }
@@ -282,7 +291,7 @@ struct Reduce {
             sum = __fadd_rn(sum, partials[std::size_t{split} * cells + cell]);
         const auto row = cell / projection.outputs;
         const auto column = cell % projection.outputs;
-        if constexpr (Format == TensorWeight::int8_row) sum = __fmul_rn(sum, projection.row_scales[column]);
+        if constexpr (tensor_weight_row_scaled(Format)) sum = __fmul_rn(sum, projection.row_scales[column]);
         projection.output[row * projection.pitch + column] = finish(projection, sum);
     }
 };
@@ -347,7 +356,7 @@ hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows
     const auto plan = row_weight_plan(rows, projection.outputs, projection.width, splits);
     if (!plan || !projection.bytes || !projection.output || projection.pitch < projection.outputs || !activations ||
         !policy::rows_admitted(rows) || projection.width % splits != 0U || projection.width / splits % 32U != 0U ||
-        (format == TensorWeight::int8_row && !projection.row_scales) ||
+        (tensor_weight_row_scaled(format) && !projection.row_scales) ||
         partials.size_bytes() < plan.scratch_bytes) return hipErrorInvalidValue;
     const detail::Group group{{projection}};
     const auto launch = [&]<TensorWeight Format>() {
@@ -364,6 +373,7 @@ hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows
         case TensorWeight::w6_group32: return launch.template operator()<TensorWeight::w6_group32>();
         case TensorWeight::w8_group32: return launch.template operator()<TensorWeight::w8_group32>();
         case TensorWeight::int8_row: return launch.template operator()<TensorWeight::int8_row>();
+        case TensorWeight::e4m3_row: return launch.template operator()<TensorWeight::e4m3_row>();
         default: return hipErrorInvalidValue;
     }
 }

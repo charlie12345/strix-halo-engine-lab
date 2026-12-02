@@ -76,6 +76,15 @@ struct Workspace {
     gpu::Buffer<float> a8_scales;
 };
 
+// Scalar view for a one-time fold over the same resident row image.
+struct RowWeightScalarMatrix {
+    operand::Bound weights;
+
+    __device__ float load(std::size_t row, unsigned column) const {
+        return operand::value(weights, row, column);
+    }
+};
+
 // The shared preparation contract can carry this storage through the same
 // ResidentMatrixView used by other packed linears. Only this binder may
 // dispatch these identities.
@@ -116,10 +125,11 @@ public:
         if (activation8 && wide == TensorActivation::bf16)
             throw std::invalid_argument("unsupported W8A8 tensor projection shape or device");
 
+        const auto operand = format == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
+        const auto layout = row_weight_image_layout(operand, outputs, inputs);
 #if defined(__HIPCC__)
         if (!body::available(format)) throw std::invalid_argument("tensor projection requires the bound RDNA WMMA layout");
         const auto tile = core::f16_tile_gemm::kBN;
-        const auto layout = row_weight_image_layout(int8_row_weight, outputs, inputs);
         const auto sizes = format == TensorWeight::w6_group32 ? w6::storage_bytes(outputs, inputs) :
             format == TensorWeight::w8_group32 ? std::size_t{outputs} * core::onfly::q8_row_bytes(inputs) : layout.bytes;
         auto image = std::unique_ptr<Image>(new Image(format, outputs, inputs,
@@ -130,11 +140,9 @@ public:
         } else if (format == TensorWeight::w8_group32) {
             image->stage_group8(source, stream);
         } else {
-            image->stage_row_weight(int8_row_weight, layout, source, stream);
+            image->stage_row_weight(operand, layout, source, stream);
         }
 #else
-        const auto operand = format == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
-        const auto layout = row_weight_image_layout(operand, outputs, inputs);
         constexpr auto tile = body::detail::kTileN * body::detail::kWarpsPerBlock;
         auto image = std::unique_ptr<Image>(new Image(format, outputs, inputs,
             tensor_projection_splits(outputs, inputs, device.units, tile), layout.bytes));
@@ -175,11 +183,11 @@ public:
 
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor w6_weights() const noexcept { return w6_ ? w6_->view() : q6p::Tensor{}; }
-#else
-    [[nodiscard]] body::RowWeightScalarMatrix scalar_weights() const noexcept {
-        return {{launch_.contract.b, packed_}};
-    }
 #endif
+
+    [[nodiscard]] RowWeightScalarMatrix scalar_weights() const noexcept {
+        return {{format_ == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight, packed_}};
+    }
 
     void include_workspace(WorkspaceShape& shape, unsigned max_rows) const {
         const auto format = activation(max_rows);

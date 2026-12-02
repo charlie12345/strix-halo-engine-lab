@@ -175,6 +175,8 @@ int main() try {
     strix::test::tensor_projection_fixture(lp::TensorWeight::w8_group32, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, stream.handle, true);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, stream.handle);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, stream.handle, false, 256U);
     std::cout << "TENSOR_PROJECTION HIP PASS\n";
 
 

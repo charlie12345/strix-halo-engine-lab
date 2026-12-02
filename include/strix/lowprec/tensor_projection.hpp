@@ -16,6 +16,14 @@ namespace strix::lowprec {
 enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
 
+[[nodiscard]]
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool tensor_weight_row_scaled(TensorWeight weight) noexcept {
+    return weight == TensorWeight::int8_row || weight == TensorWeight::e4m3_row;
+}
+
 enum class TensorActivation : std::uint8_t { bf16, int8_row, e4m3_row };
 inline constexpr std::string_view kTensorW8A8Identity = "tensor-row-w8a8@1";
 inline constexpr unsigned kTensorW8A16MaxRows = 16U;
@@ -57,6 +65,7 @@ inline constexpr std::array kTensorProjectionCapabilities{
     TensorProjectionCapability{"int8-row-bf16-mma@1", TensorWeight::int8_row, InstructionFamily::nv_blackwell, 0, true, true},
     TensorProjectionCapability{"e4m3-row-bf16-mma@1", TensorWeight::e4m3_row, InstructionFamily::nv_blackwell, 0, true, true},
     TensorProjectionCapability{"int8-row-bf16-wmma@1", TensorWeight::int8_row, InstructionFamily::rdna_wmma, 32, true, false},
+    TensorProjectionCapability{"e4m3-row-bf16-wmma@1", TensorWeight::e4m3_row, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"q6p32-bf16-wmma@1", TensorWeight::w6_group32, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"q8-0-bf16-wmma@1", TensorWeight::w8_group32, InstructionFamily::rdna_wmma, 32, true, false},
 };

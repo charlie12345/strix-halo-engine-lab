@@ -65,6 +65,16 @@ int main() {
     static_assert(row_bytes < 1048576U);
 
     expect("banks", cb::admits(base), true);
+    auto wide = base;
+    wide.rows = 64U;
+    wide.scratch_elements = cb::scratch_elements_for(wide.rows, width);
+    expect("wide needs a row limit", cb::admits(wide), false);
+    expect("wide exact", cb::admits(wide, 64U), true);
+    expect("wide too few rows", cb::admits(wide, 63U), false);
+    --wide.scratch_elements;
+    expect("wide undersized scratch", cb::admits(wide, 64U), false);
+    wide.rows = cb::kMaxGridRows + 1U;
+    expect("wide grid overflow", cb::admits(wide, wide.rows), false);
     // decode route policy: every row count of the band, nothing outside it
     expect("preferred 0", cb::preferred(0U), false);
     expect("preferred 1", cb::preferred(1U), true);

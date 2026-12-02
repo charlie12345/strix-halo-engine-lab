@@ -237,8 +237,8 @@ __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
 
 // The fused controller over a.rows rows (two launches). hipErrorInvalidValue, nothing launched, where the arguments are
 // not admitted.
-inline hipError_t enqueue(const Args& a, hipStream_t stream) {
-    if (!admits(a)) return hipErrorInvalidValue;
+inline hipError_t enqueue(const Args& a, hipStream_t stream, unsigned row_limit = kMaxRows) {
+    if (!admits(a, row_limit)) return hipErrorInvalidValue;
     switch (row_regs(a.width)) {
     case 9U: {
         detail::controller_down_kernel<9U><<<dim3(kDownBlocks, a.rows), kThreads, 0, stream>>>(a);

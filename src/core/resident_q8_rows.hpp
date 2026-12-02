@@ -120,6 +120,9 @@ inline row_transforms::Status enqueue_resident_q8_rows(
     , cuda_core::BigCtx* context = nullptr
 #endif
     , LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep
+#if defined(__HIPCC__)
+    , bool q8_decode_rows = false
+#endif
 ) {
     if (matrix.storage == weight::kQ4G64WeightStorage || matrix.storage == weight::kQ6G64WeightStorage ||
         matrix.storage == weight::kSP4TWeightStorage)
@@ -128,7 +131,7 @@ inline row_transforms::Status enqueue_resident_q8_rows(
 
     const auto width = static_cast<unsigned>(matrix.columns);
 #if defined(__HIPCC__)
-    if (use_resident_q8_tile(rows)) {
+    if (!q8_decode_rows && use_resident_q8_tile(rows)) {
         f16_tile_gemm::Q8ProjectionGroup<1> group{};
         group.append({matrix.bytes.data(), live_outputs, output});
         return f16_tile_gemm::gemm_q8_projections(input, rows, width, group, stream);
@@ -201,6 +204,9 @@ inline row_transforms::Status enqueue_resident_q8_projections(
     , cuda_core::BigCtx* context = nullptr
 #endif
     , LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep
+#if defined(__HIPCC__)
+    , bool q8_decode_rows = false
+#endif
 ) {
     // Every descriptor is checked before submission. A live prefix uses the standalone entry.
     if (!resident_q8_projections_admitted<Capacity>(input, width, rows, projections, arithmetic))
@@ -233,7 +239,8 @@ inline row_transforms::Status enqueue_resident_q8_projections(
             continue;
         }
         const bool q4 = storage == weight::kQ4G64WeightStorage;
-        const bool tile = q4 || storage == weight::kQ6G64WeightStorage || use_resident_q8_tile(rows);
+        const bool tile = q4 || storage == weight::kQ6G64WeightStorage ||
+                          (!q8_decode_rows && use_resident_q8_tile(rows));
         if (tile) {
             f16_tile_gemm::Q8ProjectionGroup<Capacity> group{};
             auto run_arithmetic = grouped_lowbit_arithmetic(arithmetic);
@@ -253,7 +260,8 @@ inline row_transforms::Status enqueue_resident_q8_projections(
         } else {
             for (const auto& projection : run) {
                 const auto status = enqueue_resident_q8_rows(std::get<weight::ResidentMatrixView>(projection.weights),
-                                                             projection.outputs, input, rows, projection.output, stream);
+                    projection.outputs, input, rows, projection.output, stream,
+                    LowBitArithmetic::fp32_sweep, q8_decode_rows);
                 if (status != success) return status;
             }
         }

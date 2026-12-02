@@ -34,6 +34,11 @@ struct ResidentDensePolicy {
         return candidate && rows > short_rows;
     }
 
+    [[nodiscard]] constexpr bool hip_packed_decode(ResidentAppendKind kind, bool packed,
+                                                      bool wide_enabled) const {
+        return wide_enabled && packed && kind != ResidentAppendKind::prefill;
+    }
+
     [[nodiscard]] constexpr ResidentDenseRows packed_route(ResidentAppendKind kind, bool packed,
                                                            unsigned rows) const {
         if (!packed || rows <= short_rows) return ResidentDenseRows::automatic;

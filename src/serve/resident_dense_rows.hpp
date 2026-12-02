@@ -3,15 +3,35 @@
 #include "strix/serve/resident_dense_policy.hpp"
 
 #if defined(__HIPCC__)
+#include "core/controller_block_plan.hpp"
 #include "core/fma_bf16_rows.hpp"
 
 namespace strix::serve {
+
+// The short controller uses a wave FP32 dot. Its prefill-only image and
+// fused gate epilogues bind WMMA, even when the ordinary dense call is tight.
+struct ResidentHipControllerRows {
+    ResidentDensePolicy policy;
+    bool packed_decode;
+
+    [[nodiscard]] bool allow_tiled(unsigned rows) const noexcept {
+        return !packed_decode || policy.prefers_candidate(rows);
+    }
+
+    [[nodiscard]] unsigned fused_row_limit(unsigned rows) const noexcept {
+        return allow_tiled(rows) ? core::controller_block::kMaxRows : exec::kCohortTableMaxRows;
+    }
+};
 
 struct ResidentHipDenseRows {
     ResidentDensePolicy policy;
     unsigned max_outputs;
     bool verify;
     bool tight_groups;
+
+    [[nodiscard]] bool preserves_decode_rows(unsigned rows) const noexcept {
+        return verify && !policy.prefers_candidate(rows);
+    }
 
     [[nodiscard]] bool admits(const float* input, unsigned width, unsigned rows,
                               std::span<const core::Bf16RowProjection> projections) const {

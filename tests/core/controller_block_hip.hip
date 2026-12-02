@@ -2,8 +2,9 @@
 // controller scratch) stores the same output bits whether the backend runs the six launches (readout, operand-norm pair,
 // down projection, gate pair, pointwise controller, final norm) or core::controller_block (the down launch and the gate
 // launch with the row-ticket final norm), apart and in place, over a scratch filled with 0x5A bytes (the fused launches
-// zero their own tickets). Rows 1..16 take the fused launches; 17 rows keep the launches. Value classes per row: random, exact and negative zeros,
-// denormals, large magnitudes, and (a separate class) infinities and NaNs, compared with every NaN equal to every NaN.
+// zero their own tickets). The default admits up to 16 rows. The packed decode policy also exercises a fused
+// 32- and 64-row grid against the per-row sweep. Inputs include signed zeros, denormals, large magnitudes, and
+// a separate class with infinities and NaNs, compared with every NaN equal to every NaN.
 // Prints "controller-fused rows R: identical N/N" per row count; exits non-zero on any mismatch.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -96,12 +97,14 @@ std::vector<std::uint16_t> bf16_weights(std::size_t count, std::mt19937& random,
 struct Operations {
     static constexpr float kEpsilon = 1e-6F;
     hipStream_t s = nullptr;  // the bench captures on its own stream
+    bool exact_wide = false;
     hipStream_t stream() const { return s; }
     void check(hipError_t status) const {
         if (!ok(status)) throw std::runtime_error("controller-fused: launch failed");
     }
     void dense(const float* input, unsigned input_width, unsigned rows, std::span<const Bf16RowProjection> projections) {
-        check(rows_ns::enqueue_bf16_rows(input, input_width, rows, projections, 1U << 20U, s));
+        const auto purpose = exact_wide ? rows_ns::Bf16RowsPurpose::verify : rows_ns::Bf16RowsPurpose::automatic;
+        check(rows_ns::enqueue_bf16_rows(input, input_width, rows, projections, 1U << 20U, s, nullptr, purpose));
     }
     void rms(const float* input, const std::uint16_t* scale, float* output, unsigned rows) {
         check(strix::ops::norm::enqueue_rms_bf16_rows({input, scale, output, rows, kWidth, kWidth, kWidth}, kEpsilon,
@@ -114,6 +117,7 @@ struct Operations {
 struct ServedOperations : Operations {
     bool dense_controller(const float* input, unsigned input_width, unsigned rows, std::span<const Bf16RowProjection> gates,
                           const mix::ControllerArgs& control) {
+        if (exact_wide) return false;
         const auto status = rows_ns::enqueue_bf16_controller_rows(input, input_width, rows, gates, control.current,
                                                                   control.message, control.output, s);
         if (status == hipErrorNotSupported) return false;
@@ -126,8 +130,9 @@ struct FusedOperations : Operations {
     unsigned taken = 0;
     bool fused_controller(block::Args args) {
         args.norm_epsilon = kEpsilon;
-        if (!block::admits(args)) return false;
-        check(block::enqueue(args, s));
+        const auto row_limit = exact_wide ? strix::exec::kCohortTableMaxRows : block::kMaxRows;
+        if (!block::admits(args, row_limit)) return false;
+        check(block::enqueue(args, s, row_limit));
         ++taken;
         return true;
     }
@@ -148,7 +153,8 @@ std::size_t identical(const std::vector<float>& a, const std::vector<float>& b, 
 }
 
 // One case: both forms, apart and in place. Adds to same / total; returns false on a launch failure or a form not taken.
-bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std::size_t& total) {
+bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std::size_t& total,
+         bool exact_wide) {
     const mix::LowRankController plan{kWidth, kRank, 2U, 1e-6F, true, true};
     const std::size_t elements = std::size_t{rows} * kWidth, scratch_elements = plan.scratch_elements(rows);
     const bool edge = kind != Kind::random;
@@ -182,6 +188,7 @@ bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std:
         const mix::ControllerWeights weights{{query, kWidth}, down, forget, gain, norm};
         Operations base;
         FusedOperations fused, fused_tail;
+        base.exact_wide = fused.exact_wide = fused_tail.exact_wide = exact_wide;
         // In place for the second pass of the larger cases: output = raw.
         const bool in_place = rows == 8U || rows == 3U;
         float* const target_ref = in_place ? raw_ref : out_ref;
@@ -208,7 +215,7 @@ bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std:
         } catch (const std::exception&) {
             launched = false;
         }
-        const unsigned expected = rows <= block::kMaxRows ? 1U : 0U;
+        const unsigned expected = rows <= block::kMaxRows || exact_wide ? 1U : 0U;
         good = launched && ok(hipDeviceSynchronize()) && fused.taken == expected && fused_tail.taken == expected &&
                ok(hipMemcpy(ref.data(), target_ref, bytes, hipMemcpyDeviceToHost)) &&
                ok(hipMemcpy(got.data(), target_fused, bytes, hipMemcpyDeviceToHost)) &&
@@ -234,7 +241,7 @@ bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std:
 // "controller-fused bench rows R: launches X us fused Y us per controller (ratio)".
 constexpr unsigned kBenchControllers = 96U, kBenchReps = 15U;
 
-bool bench(unsigned rows, std::mt19937& random) {
+bool bench(unsigned rows, std::mt19937& random, bool exact_wide = false) {
     const mix::LowRankController plan{kWidth, kRank, 2U, 1e-6F, true, true};
     const std::size_t elements = std::size_t{rows} * kWidth, scratch_elements = plan.scratch_elements(rows);
     const std::size_t down_count = std::size_t{kRank} * 2U * kWidth, gate_count = std::size_t{kWidth} * kRank;
@@ -260,6 +267,7 @@ bool bench(unsigned rows, std::mt19937& random) {
         ServedOperations served;
         FusedOperations fused;
         six.s = served.s = fused.s = stream;
+        six.exact_wide = served.exact_wide = fused.exact_wide = exact_wide;
         hipGraph_t graph = nullptr;
         good = ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
         try {
@@ -335,12 +343,17 @@ int main(int argc, char** argv) {
         for (const unsigned rows : {1U, 2U, 4U, 8U, 9U, 12U, 16U}) good = bench(rows, random) && good;
         return good ? 0 : 1;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--bench-wide") == 0) {
+        bool good = true;
+        for (const unsigned rows : {17U, 32U, 64U}) good = bench(rows, random, true) && good;
+        return good ? 0 : 1;
+    }
     int failures = 0;
-    for (const unsigned rows : {1U, 2U, 3U, 5U, 8U, 9U, 12U, 16U, 17U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 5U, 8U, 9U, 12U, 16U, 17U, 32U, 64U}) {
         std::size_t same = 0, total = 0;
         bool good = true;
         for (const Kind kind : {Kind::random, Kind::random, Kind::edge, Kind::nonfinite})
-            good = run(rows, kind, random, same, total) && good;
+            good = run(rows, kind, random, same, total, rows >= 32U) && good;
         std::printf("controller-fused rows %u: identical %zu/%zu\n", rows, same, total);
         if (!good || same != total) ++failures;
     }

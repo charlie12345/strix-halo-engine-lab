@@ -52,7 +52,11 @@ struct MiniResidentGqaBackend : Base {
 #if !defined(__HIPCC__)
                     , this->big_context
 #endif
-                    , lowbit_arithmetic);
+                    , lowbit_arithmetic
+#if defined(__HIPCC__)
+                    , this->dense_rows(rows).preserves_decode_rows(rows)
+#endif
+                );
             },
             [&](std::span<const MiniAttentionLinear> group) {
                 return Base::linear_admitted(input, width, rows, group);

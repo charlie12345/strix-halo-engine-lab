@@ -6,11 +6,17 @@ from pathlib import Path
 from statistics import mean
 from subprocess import CalledProcessError
 
-from check_promotion_manifest import check_manifest
+from check_promotion_manifest import LITERAL, check_manifest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILES = "include/strix/profiles/"
+PAIR_TABLES = (
+    "include/strix/deepseek41_pair_profile_table.hpp",
+    "include/strix/glm_pair_profile_table.hpp",
+    "include/strix/qwen_profile_table.hpp",
+    "src/minimax/engine/mm_profile_table.hpp",
+)
 QWEN = "docs/models/qwen3.8-27b/README.md"
 LOWBIT = "docs/engine/lowbit-calibration.md"
 REGISTER = "docs/decisions/evidence-register.md"
@@ -25,7 +31,7 @@ def reject_unless(condition, message):
         raise ValueError(message)
 
 
-def section(path, anchor):
+def section(path, anchor, *, link_only=False):
     source = read(path)
     if not anchor:
         return source
@@ -35,6 +41,8 @@ def section(path, anchor):
         if slug == anchor:
             end = headings[i + 1].start() if i + 1 < len(headings) else len(source)
             return source[heading.end():end]
+    if link_only and re.search(rf'<a\s+(?:id|name)=["\']{re.escape(anchor)}["\']\s*>', source):
+        return ""
     raise ValueError(f"missing heading #{anchor} in {path}")
 
 
@@ -50,10 +58,15 @@ def matches_number(value, text, label):
 
 
 def check_doc_links():
-    for path in sorted((ROOT / PROFILES).glob("*.hpp")):
-        # C++ strings, including compact rows that use positional initialization.
-        for file, anchor in re.findall(r'"(docs/[\w./-]+\.md)(?:#([\w-]+))?', path.read_text(encoding="utf-8", errors="surrogateescape")):
-            section(file, anchor)
+    paths = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / PROFILES).glob("*.hpp"))
+    links = set()
+    for path in (*paths, *PAIR_TABLES):
+        # A receipt may cite a document in the middle of a C++ string.
+        for literal in LITERAL.finditer(read(path)):
+            if literal[0].startswith('"'):
+                links.update(re.findall(r'(?<![\w/])(docs/[\w./-]+\.md)(?:#([\w-]+))?', literal[0]))
+    for file, anchor in sorted(links):
+        section(file, anchor, link_only=True)
 
 
 def check_qwen():

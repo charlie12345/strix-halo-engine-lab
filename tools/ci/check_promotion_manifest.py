@@ -35,6 +35,17 @@ LITERAL = re.compile(r"""R"([^ ()\\]{0,16})\(.*?\)\1"|/\*.*?\*/|//[^\n]*|"(?:[^"
 # A LadderRow designated initializer `.promotion = ...` must be a literal promotion_band("id"); a member assignment
 # of a run scope (`regime.promotion = promotion_scope(...)`, `o.promotion = scope`) is not a manifest ID.
 DESIGNATED_PROMOTION = re.compile(r"(?<![\w)\]])\.promotion\s*=(?!=)")
+# In Lever the builtin and kind are adjacent fields in both initializer forms.
+# Match an optional designated row name so only the named historical rows can
+# keep this form. Positional rows and new rows must use qualified columns.
+LOSSY_BUILTIN = re.compile(
+    r'(?:\{\s*\.name\s*=\s*(?P<name>"[\w@.-]+"|[\w:]+)\s*,(?:[^{}]|\{[^{}]*\})*?)?'
+    r'(?:\.builtin\s*=\s*"1"\s*,\s*\.kind\s*=\s*|"1"\s*,\s*)(?:\w+::)*Kind::bit_changing\b')
+LEGACY_LOSSY_BUILTINS = {
+    "include/strix/profiles/ernie.hpp": {"expert_grouping"},
+    "include/strix/profiles/inkling2_mini.hpp": {"kMiniServedCliRoute"},
+    "include/strix/qwen_profile_table.hpp": {"prefill_f16wmma", "hc_output_wmma", "gsq_prefill_f16"},
+}
 
 
 def check(valid, message):
@@ -252,6 +263,15 @@ def unversioned_table_rows(code):
     return count
 
 
+def check_lossy_builtins(path, code):
+    remaining = set(LEGACY_LOSSY_BUILTINS.get(path, ()))
+    for row in LOSSY_BUILTIN.finditer(code):
+        name = (row["name"] or "").strip('"')
+        check(name in remaining,
+              f'{path}: {name or "unnamed row"}: bit-changing builtin "1" bypasses ready columns and scoped receipts')
+        remaining.remove(name)
+
+
 def source_inventory():
     bindings, historical = {}, {}
     for tree in ("include/strix", "src", "apps"):
@@ -263,6 +283,7 @@ def source_inventory():
             source = path.read_text(encoding="utf-8", errors="surrogateescape")
             name = path.relative_to(ROOT).as_posix()
             without_comments = LITERAL.sub(lambda m: m[0] if m[0].startswith('"') else " ", source)
+            check_lossy_builtins(name, without_comments)
             for key in BINDING.findall(without_comments):
                 check(key not in bindings, f"{key}: promotion registered more than once")
                 bindings[key] = name

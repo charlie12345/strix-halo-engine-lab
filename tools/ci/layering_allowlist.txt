@@ -172,7 +172,6 @@ model-kernel src/minimax/engine/mm_kernels.hpp 9
 model-kernel src/minimax/moe/mmx_moe.hip 23
 model-kernel src/minimax/moe/mmx_prefill.hip 15
 model-kernel src/minimax/moe/mmx_prefill_core.hpp 7
-model-kernel src/minimax/pfx/pf_exchange.hip 3
 model-kernel src/minimax/rtxpf/fp32_identity.hip 5
 model-kernel src/moe_core/hip_ds41_prefill_grouped.inc 4
 model-kernel src/moe_core/hip_ds41_prefill_variants.inc 5
@@ -396,7 +395,6 @@ raw-getenv src/minimax/model_graph.cpp 2
 raw-getenv src/minimax/moe/mmx_moe.hip 17
 raw-getenv src/minimax/moe/mmx_prefill.hip 11
 raw-getenv src/minimax/moe/mmx_prefill_iu4.inc 3
-raw-getenv src/minimax/pfx/pf_exchange.hip 3
 raw-getenv src/minimax/serve/minimax_lead.hpp 2
 raw-getenv src/minimax/serve/serve_runner.hpp 1
 raw-getenv src/minimax/serve/serve_runtime.cpp 9
@@ -427,8 +425,7 @@ spin-wait apps/deepseek41_rank_main.cpp 1
 spin-wait src/cpu/core/routed_expert.cpp 1
 spin-wait src/cuda/models/ds41/ds41_prefill_driver.cu 1
 spin-wait src/cuda/models/qwen/qwen_prefill_driver.cu 1
-spin-wait src/dist_communicator.cpp 2
-spin-wait src/dist_gpu_direct.cpp 1
+spin-wait src/dist_communicator.cpp 1
 spin-wait src/glm/serve/glm_serve_lead.hpp 1
 spin-wait src/hip_minimax_moe.hip 1
 spin-wait src/hip_qsa_fast_prefill_share.inc 1

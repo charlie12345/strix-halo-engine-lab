@@ -99,11 +99,11 @@ inline MiniServeCohort make_mini_device_cohort(
     // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
     if (const auto decline = mini_lowbit_row_decline(opt.tier, weight_options, kMiniWeightBackend, extent);
         !decline.empty()) {
-        const auto requested = profile::resolve(kMiniProfile, opt.weight_options.tier);
+        const auto requested_tier = profile::resolve(kMiniProfile, opt.weight_options.tier);
         profile::decline_admission(
             profile::Decline{std::string(kMiniLowBitTurbo), "1", "0", profile::DeclineOrigin::load,
                              profile::decline_regime("decode", extent.context, extent.lanes), decline},
-            requested.find(kMiniLowBitTurbo), std::cerr);
+            requested_tier.find(kMiniLowBitTurbo), std::cerr);
         std::cerr << "strix-lowbit-pack/v2 declined (" << decline << "); using incumbent weights\n";
     }
     const auto scope = mini_weight_scope(opt.checkpoint, opt.tier, weight_options, extent);

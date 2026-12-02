@@ -72,7 +72,8 @@ bool render(std::ostream& out, bool json) {
              << "|---|---|---:|---:|---|---|---|---|---|\n";
     bool first = true;
     for (const auto& binding : bindings) for (const auto& row : binding.rows) {
-        if (row.incumbent) continue;
+        // A startup row fixes a resident image at load (LadderRow::startup_backends): no prompt band to time.
+        if (row.incumbent || !row.startup_backends.empty()) continue;
         const auto floor = p::ladder_min_context(row);
         std::uint64_t measured_floor = 0;
         for (const auto tokens : row.band_evidence.timed)

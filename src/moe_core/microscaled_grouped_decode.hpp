@@ -4,6 +4,7 @@
 #include "moe_core/microscaled_r1.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
+#include <bit>
 #include <optional>
 #include <span>
 
@@ -97,11 +98,13 @@ __global__ __launch_bounds__(kThreads) void down_grouped_decode(Args args, unsig
 
 // Down projections scale over expert tiles and columns independently; the
 // combine reads one BF16 projection per assignment in stable expert order.
+template<unsigned TopK>
 inline constexpr Geometry kStagedDecodeGeometry =
 #if defined(__HIPCC__)
     {1U, 2U};
 #else
-    {2U, 2U};
+    // Non-power-of-two gate routes need more registers to recover input rows.
+    {std::has_single_bit(TopK) ? 2U : 1U, 2U};
 #endif
 
 struct TileAssignments {
@@ -134,10 +137,10 @@ void project_decode_tiles(Args args, grouped_decode::CompactOutput plan, std::ui
     const TileAssignments assignments{tile.slots, tile.count};
     const auto project = [&]<unsigned Inputs>() {
         if constexpr (Gate) {
-            project_grouped_gate_up<Format, TopK, kStagedDecodeGeometry.gate_columns, Inputs, false>(
+            project_grouped_gate_up<Format, TopK, kStagedDecodeGeometry<TopK>.gate_columns, Inputs, false>(
                 args, tile.expert, assignments);
         } else {
-            constexpr unsigned columns = kStagedDecodeGeometry.down_columns;
+            constexpr unsigned columns = kStagedDecodeGeometry<TopK>.down_columns;
             const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, columns);
             if (col >= args.hidden) return;
             const unsigned span = args.hidden - col;
@@ -238,8 +241,9 @@ template<packed::MatrixFormat Format, unsigned Experts, unsigned TopK>
     if (args.experts != Experts || !fits_grouped_decode<Format, TopK>(args, rows, scratch.activations))
         return std::nullopt;
     const auto tiles = grouped_decode::tile_capacity(rows, TopK, Experts);
-    const auto gate_x = gate_blocks(args.intermediate, detail::kStagedDecodeGeometry.gate_columns);
-    const auto down_x = gate_blocks(args.hidden, detail::kStagedDecodeGeometry.down_columns);
+    constexpr auto geometry = detail::kStagedDecodeGeometry<TopK>;
+    const auto gate_x = gate_blocks(args.intermediate, geometry.gate_columns);
+    const auto down_x = gate_blocks(args.hidden, geometry.down_columns);
     constexpr auto combine_threads = detail::kStagedCombineThreads;
     const auto combine_x = 1U + (args.hidden - 1U) / combine_threads;
     if (scratch.routes.size_bytes() < grouped_decode::compact_tile_bytes(rows, TopK, Experts) ||

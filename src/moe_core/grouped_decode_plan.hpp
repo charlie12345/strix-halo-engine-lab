@@ -12,8 +12,9 @@ namespace strix::moe_core::grouped_decode {
 inline constexpr unsigned kTileAssignments = 16U;
 enum class PackedRowsMode { automatic, off, on };
 
-constexpr bool admit_packed_rows(unsigned rows, PackedRowsMode mode) {
-    return mode != PackedRowsMode::off && rows >= 8U && rows <= exec::kCohortTableMaxRows;
+constexpr bool admit_packed_rows(unsigned rows, PackedRowsMode mode, bool narrow_verify = false) {
+    return mode != PackedRowsMode::off && rows >= (narrow_verify ? 2U : 8U) &&
+           rows <= exec::kCohortTableMaxRows;
 }
 
 inline PackedRowsMode packed_rows_mode() {

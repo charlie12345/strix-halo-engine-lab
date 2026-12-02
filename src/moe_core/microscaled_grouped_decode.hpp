@@ -295,12 +295,22 @@ inline bool cuda_nvfp4_tiles_selected() {
 template<unsigned Experts, unsigned TopK>
 [[nodiscard]] inline std::optional<microscaled_r1::VerifyUnionError> try_launch(
     weight::microscaled::MatrixFormat format, unsigned rows, const microscaled_r1::Args& args,
-    const microscaled_r1::GroupedDecodeWorkspace& scratch, microscaled_r1::VerifyUnionStream stream) {
-    if (!admit_packed_rows(rows, packed_rows_mode())) return std::nullopt;
+    const microscaled_r1::GroupedDecodeWorkspace& scratch, microscaled_r1::VerifyUnionStream stream,
+    bool verify_window = false) {
+    static const bool narrow_verify = envcfg::flag("STRIX_MOE_GROUPED_VERIFY", true, EnvFlagMatch::exact);
+    if (!admit_packed_rows(rows, packed_rows_mode(), verify_window && narrow_verify)) return std::nullopt;
     using enum weight::microscaled::MatrixFormat;
     const auto launch = [&]<weight::microscaled::MatrixFormat Format>()
         -> std::optional<microscaled_r1::VerifyUnionError> {
+        if (!microscaled_r1::fits_grouped_decode<Format, TopK>(args, rows, scratch.activations))
+            return std::nullopt;
 #if defined(__HIPCC__)
+        // A short verify window can retain each expert's weight fragment while
+        // all of its routed rows consume it, with no global projection scratch.
+        if (verify_window && narrow_verify && rows <= row_mask::max_rows) {
+            if (const auto status = microscaled_r1::try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, true))
+                return status;
+        }
         if (staged_decode_selected()) {
             if (const auto status = microscaled_r1::try_launch_staged_grouped_decode<Format, Experts, TopK>(
                     args, rows, scratch, stream))
@@ -315,8 +325,6 @@ template<unsigned Experts, unsigned TopK>
             }
         }
 #endif
-        if (!microscaled_r1::fits_grouped_decode<Format, TopK>(args, rows, scratch.activations))
-            return std::nullopt;
         return microscaled_r1::launch_grouped_decode<Format, TopK>(args, rows, scratch.activations, stream);
     };
     if (format == nvfp4) return launch.template operator()<nvfp4>();

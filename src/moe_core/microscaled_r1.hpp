@@ -31,6 +31,7 @@
 
 #include <cstdio>
 #include <mutex>
+#include <optional>
 #elif defined(__CUDACC__) && !defined(STRIX_MOE_R1_SCALAR_DOT)
 // CUDA runs the packed one-row body (same lane chunks, FMA order, BF16 rounds and butterfly; fixture
 // microscaled_r1_cuda_fixture). Fixture translation units define STRIX_MOE_R1_SCALAR_DOT to keep the scalar
@@ -2569,6 +2570,22 @@ inline hipError_t enqueue_hip_whole_expert(const Args& args, unsigned rows, hipS
     return hipGetLastError();
 }
 
+template <packed::MatrixFormat Format, unsigned TopK>
+inline std::optional<hipError_t> try_launch_hip_whole_expert(const Args& args, unsigned rows, hipStream_t stream,
+                                                          bool selected) {
+    if constexpr (TopK <= 256U / kMaxLaunchRows &&
+                  (Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8)) {
+        const unsigned capacity = hip_whole_expert_capacity(selected, rows);
+        if (capacity != 0U && fits_union<Format, TopK, kMaxLaunchRows>(
+                args, rows, kHipGridLimits, Grids::both, Geometry{1U, 1U})) {
+            if (capacity == 4U) return enqueue_hip_whole_expert<Format, TopK, 4U>(args, rows, stream);
+            if (capacity == 8U) return enqueue_hip_whole_expert<Format, TopK, 8U>(args, rows, stream);
+            return enqueue_hip_whole_expert<Format, TopK, kMaxLaunchRows>(args, rows, stream);
+        }
+    }
+    return std::nullopt;
+}
+
 // Expert-union rows launches on HIP (the CUDA forms above): gate_up / down_combine of `rows` <= MaxRows routed rows
 // (row_offsets layout, checked route) with one CTA group per distinct expert; every output equals the rows launch bit
 // for bit. Opt-in forms, not the served default: the HIP dot_inputs re-reads each expert per input from cache.
@@ -2690,13 +2707,8 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
                   (Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8)) {
         static const bool whole_expert =
             strix::envcfg::flag("STRIX_MOE_R1_WHOLE_EXPERT", false, strix::EnvFlagMatch::exact);
-        const unsigned capacity = hip_whole_expert_capacity(whole_expert, rows);
-        if (capacity != 0U && fits_union<Format, TopK, kMaxLaunchRows>(
-                args, rows, kHipGridLimits, Grids::both, Geometry{1U, 1U})) {
-            if (capacity == 4U) return enqueue_hip_whole_expert<Format, TopK, 4U>(args, rows, stream);
-            if (capacity == 8U) return enqueue_hip_whole_expert<Format, TopK, 8U>(args, rows, stream);
-            return enqueue_hip_whole_expert<Format, TopK, kMaxLaunchRows>(args, rows, stream);
-        }
+        if (const auto status = try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, whole_expert))
+            return *status;
     }
 #endif
 

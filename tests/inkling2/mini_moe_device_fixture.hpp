@@ -387,9 +387,11 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
         input.data[i] = static_cast<float>(static_cast<int>((i * 37U + i / kHiddenWidth) % 23U) - 11) / 8.0F;
 
     std::ranges::fill(status.span(), 0U);
-    status.data[1] = 1U;
-    ids.data[2U * top_k + 1U] = ids.data[2U * top_k];
-    ids.data[3U * top_k + 1U] = experts;
+    if (rows >= 4U) {
+        status.data[1] = 1U;
+        ids.data[2U * top_k + 1U] = ids.data[2U * top_k];
+        ids.data[3U * top_k + 1U] = experts;
+    }
     std::ranges::fill(output.span(), -171.0F);
     std::ranges::fill(reference.span(), -171.0F);
     std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
@@ -441,6 +443,21 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
             return false;
         }
     }
+#if defined(__HIPCC__)
+    if (rows <= strix::moe::expert_union::max_rows) {
+        std::ranges::fill(output.span(), -171.0F);
+        std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
+        const auto whole = r1::try_launch_hip_whole_expert<format, top_k>(args, rows, stream, true);
+        if (!whole) return false;
+        Device::require(*whole);
+        Device::sync(stream);
+        if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
+            std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
+            std::cerr << "Whole-expert verify differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
+            return false;
+        }
+    }
+#endif
 
     return true;
 }
@@ -611,6 +628,9 @@ bool verify_r1(typename Device::Stream stream) {
            run_r1_rows<Device, true>(stream) && run_r1_rows<Device, false>(stream) &&
            run_r1_rows<Device, true, 8U>(stream) && run_r1_rows<Device, false, 8U>(stream) &&
            run_r1_rows<Device, false, 32U>(stream) &&
+           run_r1_grouped<Device, true>(stream, 2U) && run_r1_grouped<Device, false>(stream, 2U) &&
+           run_r1_grouped<Device, true>(stream, 4U) && run_r1_grouped<Device, false>(stream, 4U) &&
+           run_r1_grouped<Device, true>(stream, 7U) && run_r1_grouped<Device, false>(stream, 7U) &&
            run_r1_grouped<Device, true>(stream, 8U) && run_r1_grouped<Device, false>(stream, 8U) &&
            run_r1_grouped<Device, true>(stream, 17U) && run_r1_grouped<Device, false>(stream, 17U) &&
 #if defined(__HIPCC__)

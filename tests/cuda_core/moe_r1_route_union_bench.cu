@@ -717,7 +717,7 @@ void run_grouped_decode(int iters, bool check_only) {
     };
     const auto activation_count = std::size_t{capacity} * kTop * kInter;
     const auto output_count = std::size_t{capacity} * kHidden;
-    for (const unsigned rows : {8U, 17U, 32U, 33U, capacity}) {
+    for (const unsigned rows : {2U, 4U, 7U, 8U, 17U, 32U, 33U, capacity}) {
         std::vector<r1::Args> visits;
         for (unsigned set = 0; set < kSets; ++set) {
             auto args = args_of(b, b.b);
@@ -758,7 +758,7 @@ void run_grouped_decode(int iters, bool check_only) {
         std::vector<unsigned> ids(rows * kTop), status(rows, 0U);
         for (unsigned a = 0; a < ids.size(); ++a) ids[a] = a % kTop;
         ids[1] = ids[0];
-        ids[2U * kTop] = kExperts;
+        if (rows > 2U) ids[2U * kTop] = kExperts;
         status[1] = 1U;
         auto faults = visits[0];
         faults.ids = upload(ids);

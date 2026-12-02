@@ -4,7 +4,9 @@
 #include "serve/speculative_graph.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/draft_graph.hpp"
+#include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
@@ -19,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <memory>
@@ -593,10 +596,11 @@ public:
     [[nodiscard]] exec::ResidentDraftVerifyOutput step(Target& target, Draft& draft,
         unsigned anchor, unsigned first, unsigned room, std::span<const unsigned> stops, TokenSampler* sampler,
         bool served_block = false) {
+        using Clock = std::chrono::steady_clock;
         const auto context = target.resident_draft_context();
         const auto block = draft.resident_block();
         const auto capacity = std::bit_floor(std::min({block, target.max_verify_rows(), exec::kResidentDraftVerifyRows}));
-        const auto width = std::bit_floor(std::min(capacity, room));
+        auto width = std::bit_floor(std::min(capacity, room));
         constexpr bool supports_preview = requires(Target& target_binding) {
             target_binding.admits_resident_preview(first, width);
             target_binding.resident_preview_pending();
@@ -611,14 +615,64 @@ public:
             discard_lookahead();
             return {};
         }
+        const auto lease = target.resident_draft_lease(++pass_id_);
+        RoundDepth* prices = nullptr;
+        bool probe = false;
+        if constexpr (requires {
+                          target.decode_committed_row(anchor, std::span<float>{});
+                          target.admits_resident_width_pricing(first, width);
+                      }) {
+            // Greedy verification and direct decode commit the same target IDs.
+            if (served_block && !sampler && served_block_adaptive_width_enabled() &&
+                target.admits_resident_width_pricing(first, width)) {
+                if (lease.generation != depth_generation_) {
+                    depth_prices_ = {};
+                    depth_generation_ = lease.generation;
+                }
+                auto& band = depth_prices_[context_bin(first)];
+                static constexpr std::array<std::uint32_t, 3> depths{1U, 3U, 7U};
+                if (!band) band.emplace(depths);
+                prices = &*band;
+                const auto choice = prices->choose(true, 1.0, width - 1U);
+                width = choice.depth + 1U;
+                probe = choice.probe;
+            }
+        }
+        static const bool trace = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_TRACE", false, EnvFlagMatch::exact);
+        const auto started = prices || trace ? Clock::now() : Clock::time_point{};
+        const auto observe = [&](const Output& reply, bool steady) {
+            if (!prices && !trace) return;
+            const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+            // Terminal truncation and graph creation don't estimate steady decode rate.
+            const bool priced = steady && reply.keep != 0U && !reply.stop && reply.keep < room;
+            if (prices && priced) prices->observe(width - 1U, static_cast<double>(reply.keep - 1U), ms);
+            if (trace)
+                std::fprintf(stderr, "strix-resident-verify-width/v1 context=%u rows=%u proposed=%u accepted=%u "
+                    "emitted=%u probe=%u steady=%u cycle_ms=%.4f\n", first, width, reply.proposed, reply.accepted,
+                    reply.keep, probe ? 1U : 0U, priced ? 1U : 0U, ms);
+        };
+        if constexpr (requires { target.decode_committed_row(anchor, std::span<float>{}); }) {
+            if (width == 1U) {
+                if constexpr (supports_preview) target.discard_resident_preview();
+                discard_lookahead();
+                Output reply{.lease = lease, .frontier = first + 1U, .keep = 1U,
+                    .status = exec::ResidentDraftVerifyStatus::committed};
+                reply.ids[0] = target.decode_committed_row(anchor, {});
+                reply.stop = std::ranges::find(stops, reply.ids[0]) != stops.end();
+                // A switch away from lookahead may still wait for its speculative tail.
+                observe(reply, previous.drafter == nullptr);
+                return reply;
+            }
+        }
         const auto mode = sampler ? 1U : 0U;
         auto& pass = passes_[mode];
         if (!pass)
             pass.emplace(target.resident_draft_stream(), target.scored_vocab(), Target::kLogitPitch, capacity,
                          sampler != nullptr, exec::resident_draft_graph_requested());
         last_pass_ = &*pass;
+        const auto captures = prices || trace ? pass->graph_captures() : 0U;
         exec::ResidentDraftVerifyInput input{
-            .lease = target.resident_draft_lease(++pass_id_),
+            .lease = lease,
             .rng_key = sampler ? speculation_rng_detail::identity_key(sampler->rng_identity()) : 0U,
             .frontier = first, .anchor = anchor, .context = context, .remaining = room,
             .tap_frontier = draft.projected_tap_frontier(), .window = draft.resident_context_window(),
@@ -702,8 +756,10 @@ public:
             return committed;
         };
         const auto retire = [&] { target.retire_resident_draft(); };
-        if (resident_runtime_enabled()) return settle_resident_draft(verify, commit, retire);
-        return resident_draft_transaction([&] { return commit(verify()); }, retire);
+        const auto reply = resident_runtime_enabled() ? settle_resident_draft(verify, commit, retire)
+            : resident_draft_transaction([&] { return commit(verify()); }, retire);
+        if (prices || trace) observe(reply, captures == pass->graph_captures());
+        return reply;
     }
 
     void report(const char* source) const {
@@ -730,6 +786,8 @@ public:
     }
 
 private:
+    using Output = exec::ResidentDraftVerifyOutput;
+
     static void count_decisions(TokenSampler& sampler, const exec::ResidentDraftVerifyOutput& reply) {
         for (unsigned row = 0U; row < reply.proposed; ++row) sampler.count_draft();
         const auto first = std::uint64_t{reply.frontier} - reply.keep + 1U;
@@ -754,6 +812,8 @@ private:
     const ResidentBlockPass* last_pass_ = nullptr;
     Prefetched prefetched_;
     std::uint64_t pass_id_ = 0U;
+    std::uint64_t depth_generation_ = 0U;
+    std::array<std::optional<RoundDepth>, context_bins> depth_prices_;
 };
 
 }  // namespace strix::spec

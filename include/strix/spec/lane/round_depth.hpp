@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <span>
 #include <vector>
 
 namespace strix::spec {
@@ -14,6 +16,13 @@ inline constexpr std::size_t kAdaptiveDraftMinLanes = 8U;
 // including any extra target passes, draft catch-up and prefix commit.
 class RoundDepth {
 public:
+    // Some resident targets can replay only particular physical widths.
+    explicit RoundDepth(std::span<const std::uint32_t> drafts) {
+        add(0U);
+        for (const auto depth : drafts) add(depth);
+        std::ranges::sort(arms_, {}, &Arm::depth);
+    }
+
     RoundDepth(std::uint32_t cap, std::uint32_t one_pass) {
         add(0U);
         for (std::uint32_t k = 1U; k < cap; k *= 2U) {
@@ -32,9 +41,12 @@ public:
         double gain = 0.0;
     };
 
-    [[nodiscard]] Choice choose(bool probe, double min_gain = 1.0) const {
+    [[nodiscard]] Choice choose(bool probe, double min_gain = 1.0,
+                                std::uint32_t cap = std::numeric_limits<std::uint32_t>::max()) const {
+        const auto end = std::ranges::upper_bound(arms_, cap, {}, &Arm::depth);
         const Arm* best = &arms_.front();
-        for (const auto& arm : arms_) {
+        for (auto it = arms_.begin(); it != end; ++it) {
+            const auto& arm = *it;
             if (arm.ms == 0.0) {
                 if (probe) return {arm.depth, true};
                 continue;
@@ -42,8 +54,10 @@ public:
             if (best->ms == 0.0 || (1.0 + arm.accepted) * best->ms > (1.0 + best->accepted) * arm.ms)
                 best = &arm;
         }
-        if (probe && observations_ != 0U && observations_ % kReprobeRounds == 0U)
-            return {arms_[(observations_ / kReprobeRounds - 1U) % arms_.size()].depth, true};
+        if (probe && observations_ != 0U && observations_ % kReprobeRounds == 0U) {
+            const auto count = static_cast<std::size_t>(end - arms_.begin());
+            return {arms_[(observations_ / kReprobeRounds - 1U) % count].depth, true};
+        }
         const auto plain = arms_.front().ms;
         const double gain = best->ms > 0.0 ? (1.0 + best->accepted) * plain / best->ms : 0.0;
         return gain >= min_gain ? Choice{best->depth, false, best->ms, gain} : Choice{0U, false, plain, 1.0};

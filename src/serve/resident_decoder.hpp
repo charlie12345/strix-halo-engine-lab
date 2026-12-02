@@ -1108,6 +1108,17 @@ public:
                state.admits_resident_tape({first, width}, history_backup_.span(), kv_backup_.span());
     }
 
+    [[nodiscard]] bool admits_resident_width_pricing(unsigned first, unsigned width) const {
+        const bool compact = backend_.lowbit_applies(ResidentAppendKind::decode, 1U);
+        for (unsigned rows = 2U; rows <= width; rows *= 2U)
+            if (backend_.lowbit_applies(ResidentAppendKind::verify, rows) != compact) return false;
+        if (!compact || !lowbit_timing_) return true;
+        const auto plain = resolve_lowbit_arithmetic(ResidentAppendKind::decode, std::uint64_t{first} + 1U, 1U, 1U);
+        for (unsigned rows = 2U; rows <= width; rows *= 2U)
+            if (resolve_lowbit_arithmetic(ResidentAppendKind::verify, 0U, 1U, rows) != plain) return false;
+        return true;
+    }
+
     // Check room and rollback safety at the furthest start the accepted
     // prefix can select, including a full-width acceptance.
     [[nodiscard]] bool admits_resident_preview(unsigned first, unsigned width) {
@@ -1641,13 +1652,17 @@ private:
         return work;
     }
 
-    void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
-        if (!lowbit_timing_) return;
+    [[nodiscard]] core::LowBitArithmetic resolve_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context,
+                                                                  unsigned lanes, unsigned rows) const {
         const auto phase = kind == ResidentAppendKind::prefill ? profile::Phase::prefill : profile::Phase::decode;
         const std::string route = " packed=" + std::to_string(backend_.packed_decode()) +
             " tail=" + std::to_string(tail_rows_) + " served=" + std::to_string(served_cli_route_) +
             " graphs=" + std::to_string(backend_.programs().step_graphs());
-        backend_.set_lowbit_arithmetic(lowbit_timing_->select(phase, context, lanes, rows, prefill_rows_, route));
+        return lowbit_timing_->select(phase, context, lanes, rows, prefill_rows_, route);
+    }
+
+    void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
+        if (lowbit_timing_) backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, lanes, rows));
     }
 
     void select_lowbit_cohort(std::span<const AppendGroup> groups, unsigned lanes) {

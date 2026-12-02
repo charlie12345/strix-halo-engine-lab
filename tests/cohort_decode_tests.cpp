@@ -6,6 +6,7 @@
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
+#include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/round_frontier.hpp"
 #include "strix/token_sampling_device.hpp"
 
@@ -293,6 +294,25 @@ void test_proposal_depth() {
           padded_verify_width(1025U, 2048U) == 0U, "mixed verify rejects empty or oversized rounds");
     check(padded_verify_width(42U, 45U) == 42U && padded_verify_width(129U, 160U) == 129U,
           "mixed verify can replay live rows at a capacity between classes");
+}
+
+void test_resident_width_prices() {
+    const std::array<std::uint32_t, 3> supported{1U, 3U, 7U};
+    strix::spec::RoundDepth prices(supported);
+    check(prices.choose(true).depth == 0U, "resident width measures plain first");
+    prices.observe(0U, 0.0, 10.0);
+    check(prices.choose(true, 1.0, 1U).depth == 1U, "resident width probes only an admitted window");
+    prices.observe(1U, 0.8, 14.0);
+    check(prices.choose(true).depth == 3U, "resident width probes physical width four after two");
+    prices.observe(3U, 1.9, 18.0);
+    prices.observe(7U, 2.4, 30.0);
+    check(prices.choose(false).depth == 3U, "resident width maximizes tokens per measured cycle wall");
+    check(prices.choose(false, 1.0, 2U).depth == 1U, "resident width clips to replayable rows");
+
+    strix::spec::RoundDepth rejecting(supported);
+    rejecting.observe(0U, 0.0, 10.0);
+    for (const auto depth : supported) rejecting.observe(depth, 0.0, 12.0);
+    check(rejecting.choose(false).depth == 0U, "resident width returns to plain on sustained rejection");
 }
 
 class ResidentRoundFixture : public ProposalDepthFixture {
@@ -2675,6 +2695,7 @@ int main() {
     test_decode_overlap();
     test_lane_spec_regime();
     test_proposal_depth();
+    test_resident_width_prices();
     test_resident_round_inputs();
     test_sampled_resident_lane();
     test_named_block_lane();

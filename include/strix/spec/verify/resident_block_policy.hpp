@@ -23,6 +23,11 @@ namespace strix::spec {
         envcfg::flag("STRIX_SERVE_BLOCK_VERIFY", true, EnvFlagMatch::exact);
 }
 
+[[nodiscard]] inline bool served_block_adaptive_width_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_ADAPTIVE_WIDTH", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
 [[nodiscard]] inline bool served_block_screened_head_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_HEAD", true, EnvFlagMatch::exact);
     return enabled;

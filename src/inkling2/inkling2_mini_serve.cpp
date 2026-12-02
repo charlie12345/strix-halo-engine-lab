@@ -305,6 +305,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
             !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots), native_block_round);
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
+    config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

@@ -10,6 +10,7 @@
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/session/kv_row_append.hpp"
 #include "strix/serve/paged_attention_metadata.hpp"
+#include "strix/serve/resident_kv.hpp"
 
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
@@ -680,6 +681,16 @@ void paged_inkling_policy() {
     using strix::inkling2::resolve_mini_kv;
     using strix::profile::Name;
     using strix::inkling2::mini_kv_paged;
+    using strix::kv::Form;
+    using strix::serve::resident_draft_graph_kv_supported;
+    check(resident_draft_graph_kv_supported(Form::bf16, false, false, true), "CUDA linear BF16 admits draft/verify");
+    check(!resident_draft_graph_kv_supported(Form::int8_token, true, false, true),
+          "CUDA quantized paged KV declines the chained draft/verify graph");
+    check(!resident_draft_graph_kv_supported(Form::bf16, false, true, true),
+          "mapped host KV declines the chained draft/verify graph");
+    kvp::Request cuda_int8;
+    kvp::set(cuda_int8, "int8");
+    check(!mini_kv_paged("cuda", Name::fast, 0U, cuda_int8), "CUDA page-only forms still require the layout switch");
     // HIP: the gated tier defaults (FAST int8, TURBO int4) read pages; EXACT and an explicit bf16 / native request keep
     // the linear BF16 cache (the OFF switch); an explicit page-only form selects pages without the layout switch.
     // CUDA: no gate receipt, BF16 in every tier.

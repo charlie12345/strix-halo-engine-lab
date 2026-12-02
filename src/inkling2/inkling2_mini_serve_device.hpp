@@ -163,8 +163,8 @@ inline MiniServeCohort make_mini_device_cohort(
             if (calibrated && weight_selection.per_request && !route)
                 throw std::runtime_error("request weight residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
-            const bool kv_windows = serve::resident_kv_windows_supported(mini_kv_form(opt.kv), opt.kv_paged,
-                                                                         opt.kv_host_tail_rows != 0U);
+            const bool kv_windows = serve::resident_draft_graph_kv_supported(mini_kv_form(opt.kv), opt.kv_paged,
+                                                                            opt.kv_host_tail_rows != 0U, !kServeHip);
             const bool served_block = spec::served_block_verify_enabled(!opt.dflash.empty() && drafters.block.enabled());
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));

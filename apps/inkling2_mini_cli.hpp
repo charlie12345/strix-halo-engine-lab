@@ -119,6 +119,7 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
     if (native && !gate && !options.forced_verify_rows && !generation.tokenize_file && !options.weights.tier.profile)
         options.weights.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
+    if (!generation.tokenize_file) options.weights.tier.backend = backend;
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
     options.kv_paged = !generation.tokenize_file && mini_kv_paged(backend, options.tier.profile, options.kv_host_tail_rows, kv_request);
     options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend, options.kv_paged);

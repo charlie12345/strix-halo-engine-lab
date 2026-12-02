@@ -902,6 +902,13 @@ inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& 
     const auto* cli = profile::last_setting(inputs.cli, kMiniExpertsSp3);
     const char* env = profile::environment(inputs.env, kMiniExpertsSp3Lever.env);
     const bool sp3 = cli ? *cli != "0" : env && std::string_view(env) != "0";
+    const auto* affine_cli = profile::last_setting(inputs.cli, kMiniExpertsAffine4);
+    const char* affine_env = profile::environment(inputs.env, "STRIX_MOE_EXPERTS_C1");
+    const bool affine = affine_cli ? *affine_cli == "1" : affine_env && std::string_view(affine_env) == "1";
+    if (sp3 || affine) {
+        inputs.startup_device.clear();
+        inputs.regime.startup_device = {};
+    }
     auto resolved = profile::resolve(sp3 ? mini_sp3_engine(engine) : engine, inputs);
     for (auto& entry : resolved.entries) {
         if (entry.lever && entry.lever->name == kMiniCudaSp4 && entry.value != "0" &&

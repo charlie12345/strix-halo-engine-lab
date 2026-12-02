@@ -16,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -88,7 +89,7 @@ struct Lever {
 };
 
 // True when `value` is one whole item of the comma list `list`.
-[[nodiscard]] inline bool bit_class_member(std::string_view list, std::string_view value) {
+[[nodiscard]] constexpr bool bit_class_member(std::string_view list, std::string_view value) {
     while (!value.empty() && !list.empty()) {
         const auto comma = list.find(',');
         if (list.substr(0, comma) == value) return true;
@@ -135,6 +136,7 @@ struct Regime {
     // the run scope (pack content identity, route, rank count) first in its settings. Only a sealed promotion row
     // (LadderRow::promotion) binds through it; every other row keeps `execution`. Empty: no promotion row decides.
     std::string_view promotion_execution{};
+    std::string_view backend{}, startup_device{};  // device resolved before loading resident images
 };
 
 // At startup a server often knows its capacity but cannot resolve per request before a real prompt arrives.
@@ -403,6 +405,9 @@ struct LadderRow {
     std::string_view compatibility_over{};  // populated only on resolver-owned copies of historical rows
     // Manifest entry for a recaptured execution. Only prompt length and lanes may vary across its band.
     std::string_view promotion{};
+    // A resident image is fixed at startup. Its receipt can qualify a backend, or a backend and its bound architecture.
+    // These rows do not depend on a request's shape or an execution key assembled after loading the weights.
+    std::string_view startup_backends{};
 };
 
 // Whether an adapter spells the promotion key (Regime::promotion_execution; it costs the pack content identity, a
@@ -556,16 +561,21 @@ struct BandReference {
            recorded.remainder == actual.remainder;
 }
 
-// The one matching rule of every timing receipt (ordinary and paired): equality of the lever, the measured value, the
-// tier, the phase and the device class, the regime inside the row's band, and EXACT equality of the complete key (the
-// ordinary reference spelling, or the paired scope). No prefix, no partial key: a receipt that does not match has no
-// effect on the cell (it neither admits, nor lowers, nor revokes an incumbent grant). Incumbent grants are not timing
-// receipts and never match.
+[[nodiscard]] constexpr bool startup_scope_matches(const LadderRow& row, const Regime& regime) noexcept {
+    return bit_class_member(row.startup_backends, regime.backend) &&
+           (row.device.empty() || row.device == regime.startup_device);
+}
+
+// All timing receipts name the lever, value and tier. Startup receipts also bind the implementation and startup
+// scope. Request-band receipts bind the phase, device class, coordinates and full execution key (ordinary or paired).
+// Incumbent grants are handled separately.
 [[nodiscard]] constexpr bool ladder_receipt_matches(const LadderRow& row, const ReceiptKey& key) noexcept {
     if (row.incumbent || key.regime == nullptr || row.value.empty() || row.lever != key.lever ||
         row.value != key.value || row.tier != key.tier || row.joint != key.joint)
         return false;
     const auto& regime = *key.regime;
+    if (!row.startup_backends.empty())
+        return row.identity == key.identity && startup_scope_matches(row, regime);
     if (!ladder_covers_band(row, regime)) return false;
     if (key.joint.empty()) {
         if (row.band_bound && row.identity != key.identity) return false;
@@ -798,6 +808,7 @@ struct Entry {
     bool ladder_lowered = false;  // the ladder ran a lower cell than the column's (its route line is a notice)
     std::string ladder_reference{};  // the reference the deciding timing rows must name (LadderRow::over)
     std::string promotion_reference{};  // the same over the promotion execution (what a sealed promotion row records)
+    bool explicit_outside_startup_scope = false;
 };
 
 // True when the entry's column (not an explicit setting) asked for a value this regime does not run, or the column
@@ -836,6 +847,9 @@ template <class ResolvedEntry>
     using EntryStatus = decltype(entry.status);
     if constexpr (requires { EntryStatus::provisional; }) {
         if (entry.status == EntryStatus::provisional) return Status::provisional;
+    }
+    if constexpr (requires { entry.explicit_outside_startup_scope; }) {
+        if (entry.explicit_outside_startup_scope) return Status::unqualified;
     }
     if (entry.status == EntryStatus::unqualified ||
         ((entry.status == EntryStatus::explicit_cli || entry.status == EntryStatus::explicit_env) &&
@@ -1268,6 +1282,7 @@ struct Inputs {
     Regime regime{};
     std::vector<VariantRequest> variants{};  // explicit identity-variant requests (request_variant)
     std::string backend{};        // backend the run resolves to ("hip", "cuda"); required when a variant is requested
+    std::string startup_device{}; // actual architecture, when bound before selecting resident images
 };
 
 // Records an explicit identity-variant request: `token` is "id" or "id@version" from any origin, the variant's option
@@ -1546,6 +1561,10 @@ template <class Row, class Admission>
             char ratio[64];
             std::snprintf(ratio, sizeof ratio, " x%.3f noise %.3f", verdict.row->speedup, verdict.row->noise);
             step += ratio;
+        }
+        if (!verdict.row->startup_backends.empty()) {
+            step += " startup " + std::string(regime.backend);
+            if (!regime.startup_device.empty()) step += "/" + std::string(regime.startup_device);
         }
         step += " (" + std::string(verdict.row->receipt) + ")";
     }
@@ -1884,7 +1903,9 @@ inline Resolution resolve(const Engine& engine, const Inputs& inputs) {
     const auto admit = [&](const Lever& lever, unsigned column) {
         return column_admission(lever, column, out.allow_pending, preset);
     };
-    const auto regime = measured_receipt_regime(inputs.regime, inputs.env);
+    auto regime = measured_receipt_regime(inputs.regime, inputs.env);
+    if (!inputs.backend.empty()) regime.backend = inputs.backend;
+    if (!inputs.startup_device.empty()) regime.startup_device = inputs.startup_device;
     out.decision_regime =
         decline_regime(regime.phase == Phase::prefill ? "prefill" : "decode", regime.context, regime.lanes, regime.device);
     out.entries = resolve_switches(engine.table, profile_column, regime, out.allow_pending,
@@ -1894,6 +1915,19 @@ inline Resolution resolve(const Engine& engine, const Inputs& inputs) {
                 return SwitchSetting{effective_env_value(lever, env), env};
             return std::nullopt;
         });
+    for (auto& entry : out.entries) {
+        if (entry.status != Status::explicit_cli && entry.status != Status::explicit_env) continue;
+        auto scopes = engine.ladder | std::views::filter([&](const LadderRow& row) {
+            return !row.startup_backends.empty() && row.lever == entry.lever->name && row.value == entry.value;
+        });
+        const auto identity = declared_identity(entry.lever->identity, entry.value);
+        if (!scopes.empty() && std::ranges::none_of(scopes, [&](const LadderRow& row) {
+                return row.identity == identity && startup_scope_matches(row, regime);
+            })) {
+            entry.explicit_outside_startup_scope = true;
+            entry.reason = "explicit selection outside the qualified startup scope";
+        }
+    }
     out.admitted_ = Resolution::resolve_variants(engine, inputs, out);
     out.admitted_engine_ = &engine;
     out.admitted_profile_ = out.profile;
@@ -1978,6 +2012,13 @@ template <class ResolveAt>
             if (!row.joint.empty()) return where + ": incumbent grant cannot be a paired row";
             continue;
         }
+        if (!row.startup_backends.empty()) {
+            if (row.value.empty() || row.receipt.empty() || !ladder_gain(row.speedup, row.noise) ||
+                row.identity != declared_identity(lever->identity, row.value) || row.identity.empty() ||
+                row.band_bound || !row.over.empty() || !row.joint.empty() || !row.promotion.empty())
+                return where + ": malformed startup receipt";
+            continue;
+        }
         if (!row.joint.empty()) {
             if (row.value.empty() || !row.joint_scope.complete()) return where + ": paired row requires a complete execution scope";
             const auto same = [&](const Lever& candidate) { return candidate.name == row.joint; };
@@ -2025,6 +2066,16 @@ template <class ResolveAt>
                         out.push_back({phase, context, lanes, device});
     for (const auto& row : engine.ladder) {
         if (row.incumbent) continue;
+        if (!row.startup_backends.empty()) {
+            auto backends = row.startup_backends;
+            while (!backends.empty()) {
+                const auto comma = backends.find(',');
+                out.push_back({.backend = backends.substr(0, comma), .startup_device = row.device});
+                if (comma == backends.npos) break;
+                backends.remove_prefix(comma + 1U);
+            }
+            continue;
+        }
         const auto floor = ladder_min_context(row);
         if (floor == 0) continue;
         const std::uint64_t contexts[] = {row.min_context, floor, floor - 1, row.max_context, row.min_context - 1,

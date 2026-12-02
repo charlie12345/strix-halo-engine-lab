@@ -63,14 +63,15 @@ public:
                      MiniTensorWeights tensor_formats = {},
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
-                     bool block_scaled_moe_decode = false)
+                     bool block_scaled_moe_decode = false, bool named_block_verify = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
                    narrow_policy, affine_dir),
-          projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties), tier_(tier) {
+          projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),
+          named_block_verify_(named_block_verify), tier_(tier) {
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
@@ -213,7 +214,8 @@ public:
     }
 
     [[nodiscard]] bool admits_resident_speculation(const TokenSampler* sampler) const override {
-        if ((!dflash_ && !drafter_) || !spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_)))
+        if ((!dflash_ && !drafter_) || !spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_),
+                                                                           named_block_verify_ && can_resident_dflash()))
             return false;
         const bool admitted = (can_resident_dflash() || (drafter_ && !drafter_->failed())) &&
                               decoder_.admits_resident_draft_verify();
@@ -224,7 +226,9 @@ public:
 
     exec::ResidentDraftVerifyOutput resident_speculation_step(std::uint32_t anchor, std::uint32_t first,
         std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
-        if (can_resident_dflash()) return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler);
+        if (can_resident_dflash())
+            return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler,
+                                        named_block_verify_);
         return resident_owner_.step(decoder_, *drafter_, anchor, first, room, std::span(&eos, 1U), sampler);
     }
 
@@ -326,10 +330,21 @@ private:
     std::vector<std::uint32_t> prompt_ids_;
     bool projected_bias_ = false;
     bool block_wins_ties_ = false;
+    bool named_block_verify_ = false;
     profile::Name tier_;
 };
 
-inline void run_gate(const char* checkpoint, const Options& options, std::span<const session::HeadGateWindow> windows,
+inline void bind_startup_expert_image(Options& options, std::string_view arch) {
+#if defined(__HIPCC__)
+    if (const auto* bound = device::hip_bound()) arch = bound->visible.arch;
+#endif
+    if (options.weights.tier.backend != "hip" || options.weights.tier.startup_device == arch) return;
+    options.weights.tier.startup_device = arch;
+    const auto resolved = resolve_mini_weight_profile(options.weights, options.weights.tier);
+    if (const auto* coda = resolved.find(kMiniExpertsNvfp4)) mini_record_decode_entry(options.tier, *coda);
+}
+
+inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
                      weight::WeightLoadExtent extent, weight::WeightLoadPlan& weights,
                      const weight::WeightLoadScope& scope, std::string_view device, std::string_view product
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -342,9 +357,13 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
                                                     checkpoint, "gate", 1U);
     const MiniPromptExecution tensor_run{product, extent.context, options.generation.prefill_chunk,
                                          kMiniBuildBackend, &promotion};
-    const auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
-    if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16)
-        throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
+    auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
+    if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16) {
+        const auto* draft = options.tier.find(kMiniTensorDraft);
+        if (tensor_formats.drafter != lowprec::TensorWeight::int8_row || !draft || draft->status != profile::Status::set)
+            throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
+        tensor_formats.drafter = lowprec::TensorWeight::bf16;
+    }
     if (options.dflash) {
         if (const auto problem = mini_dflash_asset_problem(options.dflash); !problem.empty())
             throw std::invalid_argument("--dflash " + std::string(options.dflash) + ": " + problem);
@@ -384,6 +403,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     MiniDecoderLevers levers;
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
+        bind_startup_expert_image(options, device);
         if (tensor_formats.attention() && (mini_integer_selection(options.tier).active() ||
                                            mini_dense_a4w4(options.tier) != 0U))
             throw std::invalid_argument("choose one attention projection format");
@@ -731,10 +751,6 @@ int main(int argc, char** argv) {
             options.generation.speculation == serve::CliSpeculation::automatic;
         const bool resident_sampling = auto_speculation && strix::spec::resident_block_sampling_requested(
             options.generation.sampling, options.generation.sampler_options, mini_resident_sampling_tier(options.tier.profile));
-        const bool resident_candidate = resident_sampling ||
-            (auto_speculation && strix::exec::resident_draft_verify_requested());
-        const auto step_graphs = options.step_graphs.value_or(
-            MiniForwardBackend::resolve_step_graphs(resident_candidate, mini_kv_form(options.kv)));
         const bool route_prune = mini_route_prune(options.tier);
         const bool block_scaled_moe_decode = mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend);
         require_mini_route_prune_decode(route_prune, options.generation.packed_decode);
@@ -797,6 +813,11 @@ int main(int argc, char** argv) {
             });
         const auto& block_drafter = drafters.block;
         const auto& drafter = drafters.dspark;
+        const bool named_block_verify = strix::spec::served_block_verify_enabled(options.dflash && block_drafter.enabled());
+        const bool resident_candidate = resident_sampling ||
+            (auto_speculation && strix::exec::resident_draft_verify_requested(named_block_verify));
+        const auto step_graphs = options.step_graphs.value_or(
+            MiniForwardBackend::resolve_step_graphs(resident_candidate, mini_kv_form(options.kv)));
         family.sampled_speculation = resident_sampling && (block_drafter.enabled() || drafter.enabled());
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
@@ -837,11 +858,11 @@ int main(int argc, char** argv) {
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, step_graphs, &drafter, &block_drafter, plain_program,
-                       block_arm, integer, resident_candidate, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, resident_candidate, named_block_verify, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
-                       narrow = mini_experts_nvfp4(options.tier), sp3 = mini_experts_sp3(options.tier),
+                       sp3 = mini_experts_sp3(options.tier),
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
@@ -875,19 +896,22 @@ int main(int argc, char** argv) {
                                                      {loaded->scope.cost_device, 0U, load.prefill_chunk,
                                                       kMiniBuildBackend, &promotion},
                                                      load.prompt_tokens, load.positions));
-            const auto draft_verify_rows = cli::kMiniHipSchedule && resident_candidate && (dflash || dspark) &&
-                options.tier.profile != strix::profile::Name::standard ? std::max(verify_rows, 1U) : verify_rows;
+            const auto draft_verify_rows = strix::spec::served_block_verify_rows(
+                verify_rows, cli::kMiniHipSchedule && resident_candidate && (dflash || dspark),
+                named_block_verify, options.tier.profile != strix::profile::Name::standard);
             auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
+                cli::bind_startup_expert_image(options, loaded->scope.device_class);
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
-                    moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
+                    moe_w4a4, combine_image, round_fold, mini_experts_nvfp4(options.tier), controller_one_plane,
+                    projected_bias, screened_head,
                     draft_verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
                     integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
                     options.kv_host_tail_rows, sp3, route_prune, options.kv_paged,
                     mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                     mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                     mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                    block_scaled_moe_decode);
+                    block_scaled_moe_decode, named_block_verify);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

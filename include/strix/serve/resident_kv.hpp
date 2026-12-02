@@ -14,4 +14,10 @@ namespace strix::serve {
     return enabled && attn::kv_grouped_rows::supported(form);
 }
 
+// The chained draft/verify graph has a narrower KV contract than standalone windows on CUDA.
+[[nodiscard]] inline bool resident_draft_graph_kv_supported(kv::Form form, bool paged, bool host_tail,
+                                                            bool cuda) noexcept {
+    return (!cuda || form == kv::Form::bf16) && resident_kv_windows_supported(form, paged, host_tail);
+}
+
 }  // namespace strix::serve

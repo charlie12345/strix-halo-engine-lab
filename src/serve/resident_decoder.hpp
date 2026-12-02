@@ -1083,7 +1083,12 @@ public:
     [[nodiscard]] bool admits_resident_draft_verify() const {
 #if defined(__HIPCC__)
         if (!verify_rows_) return false;
+        constexpr bool cuda = false;
+#else
+        constexpr bool cuda = true;
 #endif
+        if (!resident_draft_graph_kv_supported(layout_.kv_form(), layout_.paged(),
+                                               layout_.host_kv_elements_per_plane() != 0U, cuda)) return false;
         return (resident_draft_window_ || backend_.programs().step_graphs()) && backend_.programs().admits_resident_window() && tape_rows_ >= 2U &&
                !slot_directory_.span().empty() && slot0_taps_complete();
     }

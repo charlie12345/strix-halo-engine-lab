@@ -71,6 +71,7 @@ struct MiniServeOptions {
     bool prepared_round_fold = false;
     // Resolved narrow expert image lever (mini_experts_nvfp4): the MXFP8 expert layers load as NVFP4.
     bool experts_nvfp4 = false, experts_sp3 = false;
+    bool hip_explicit_tall_chunk = false;
     std::filesystem::path expert_affine4_dir;
     weight::microscaled::Nvfp4ScaleSearch expert_nvfp4_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     // Resolved exact down-image lever (mini_combine_image): the HIP resident prefill stores the BF16 down image where the

@@ -839,7 +839,27 @@ void profile_parity() {
                 const auto cli = parse_cli(tier, backend);
                 const auto service = factory->create(selection);
                 const bool narrow = value && std::string_view(value) == "1";
-                require(service && loaded && loaded->checkpoint == "MODEL.safetensors" &&
+                require(service && loaded, "CLI/server profile inputs reach the decoder");
+                auto cli_weights = cli.weights;
+                auto server_weights = loaded->weight_options;
+                const bool hip = std::string_view(backend) == "hip";
+                cli_weights.tier.startup_device = server_weights.tier.startup_device = hip ? "gfx1151" : "sm_120";
+                const auto cli_startup = mini::resolve_mini_weight_profile(cli_weights, cli_weights.tier);
+                const auto server_startup = mini::resolve_mini_weight_profile(server_weights, server_weights.tier);
+                require(mini::mini_expert_nvfp4_policy(cli_startup) == mini::mini_expert_nvfp4_policy(server_startup) &&
+                            mini::mini_experts_nvfp4(server_startup) == (value ? narrow : hip && !exact),
+                        "the bound architecture decides the same coda default for CLI and server");
+                const auto expected_draft = exact ? strix::lowprec::TensorWeight::bf16 : strix::lowprec::TensorWeight::int8_row;
+                require(mini::mini_tensor_weights(cli_startup, hip).drafter == expected_draft &&
+                            mini::mini_tensor_weights(server_startup, hip).drafter == expected_draft,
+                        "CLI and server select the same startup draft image");
+                const auto expected_kv = exact || !hip ? strix::session::kv_precision::Precision::bf16
+                    : std::string_view(tier) == "fast" ? strix::session::kv_precision::Precision::int8
+                                                        : strix::session::kv_precision::Precision::int4;
+                require(cli.kv.precision == expected_kv && loaded->kv.precision == expected_kv &&
+                            cli.kv_paged == loaded->kv_paged,
+                        "CLI and server resolve the same KV form and layout");
+                require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
                         loaded->experts_nvfp4 == narrow && loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
                         loaded->moe_w4a4 == cli.moe_w4a4 &&
@@ -1392,10 +1412,11 @@ void profile_parity() {
     // resident positions, the request-sized command-line key on the sealed device product and pack): FAST and TURBO
     // (inherited) inside it, the tier below elsewhere and without the key, EXACT never; the off switch stands in the band.
     {
-        const auto& row = mini::kMiniLadder.back();
-        require(row.lever == mini::kMiniDecodeSplit && row.device == "sm_120" && row.promotion == row.receipt &&
-                    !row.over.empty(),
-                "the split's sealed promotion row closes the ladder");
+        const auto split_row = std::ranges::find(mini::kMiniLadder, mini::kMiniDecodeSplit, &strix::profile::LadderRow::lever);
+        require(split_row != mini::kMiniLadder.end() && split_row->device == "sm_120" &&
+                    split_row->promotion == split_row->receipt && !split_row->over.empty(),
+                "the split has its sealed promotion row");
+        const auto& row = *split_row;
         // A run on the sealed product with the sealed pack spells the same key (the row's recorded reference).
         const std::string_view over = row.over;
         const auto device_at = over.find(" device=") + 8U;

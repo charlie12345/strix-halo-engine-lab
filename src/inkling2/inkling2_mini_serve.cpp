@@ -239,6 +239,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                                        : out.tier == profile::Name::standard ? "EXACT: the tall chunk changes decode ids"
                                                                              : "not admitted for this route, tile or context",
                                        std::cerr);
+    out.hip_explicit_tall_chunk = hip_tall_chunk;
     if (hip_tall_chunk) schedule.chunk = mini_prefill_schedule(hip, out.tier).chunk;
     out.prefill_rows = std::min(explicit_rows.value_or(schedule.chunk), out.context);
     if (!out.served_cli_route) {

@@ -109,6 +109,8 @@ void dsa_store(const DsaRows& d, const float* latent, const float* key, const fl
 // p_bound: grid bound (>= every P_r), key_stride >= p_bound.
 using IndexerScoreLaunch = ::strix::attn::group_scan::ScoreLaunch;
 [[nodiscard]] IndexerScoreLaunch indexer_score_launch(unsigned rows, unsigned p_bound, bool same_slot);
+// MLA score schedule the launch will take (staged vs lane); part of the forward-graph key.
+[[nodiscard]] bool mla_scores_staged(unsigned max_tokens, unsigned rows);
 
 void indexer_score(const DsaRows& d, const float* qI, const float* wraw, std::uint32_t* keys, unsigned key_stride,
                    std::uint32_t* hist0, unsigned p_bound, hipStream_t s, bool same_slot = false);

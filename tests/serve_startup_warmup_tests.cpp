@@ -19,6 +19,19 @@ int main() {
     using namespace strix::serve;
     require(startup_warmup_lever.default_on, "warm-up is on by default");
     require(startup_warmup_lever.exactness == strix::lever::Exactness::bitwise, "warm-up is bitwise for later requests");
+    require(startup_lazy_windows_lever.default_on && startup_lazy_windows_lever.exactness == strix::lever::Exactness::bitwise,
+            "deferred verify capture is a default startup schedule");
+    for (unsigned limit = 0; limit <= 16U; ++limit) {
+        unsigned eager = 0, selected = 0;
+        for (unsigned rows = 0; rows <= 17U; ++rows) {
+            eager += warm_startup_window(StartupWindowWarmup::all, rows, limit) ? 1U : 0U;
+            selected += warm_startup_window(StartupWindowWarmup::endpoints, rows, limit) ? 1U : 0U;
+            if (warm_startup_window(StartupWindowWarmup::endpoints, rows, limit))
+                require(rows == 2U || rows == limit, "only the endpoint widths are selected");
+        }
+        require(eager == (limit >= 2U ? limit - 1U : 0U) && selected == std::min(eager, 2U),
+                "empty, two-row and wide verify ranges warm the intended widths");
+    }
 
     // The tile bounds the rows; a short context leaves room for the output token.
     const auto tile = plan_startup_warmup(true, 8192U, 40960U);

@@ -8,6 +8,7 @@
 #include "strix/serve/device_sampled_windows.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
+#include "strix/serve/startup_warmup.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -838,14 +839,14 @@ public:
     // staged verify window runs eagerly.
     void set_window_programs(bool enabled) noexcept { window_programs_ = enabled && kv_windows_supported(); }
     [[nodiscard]] bool window_programs() const noexcept { return window_programs_; }
-    // Capture the verify window program of every width 2..max_verify_rows() before the first request (load time, slot 0
-    // empty): the first window of a width otherwise captures inside the timed decode (+18..+28 ms per width on the RTX
+    // Capture selected verify window programs before the first request (load time, slot 0 empty). A deferred width
+    // captures on first use (+18..+28 ms per width on the RTX
     // PRO, q53), and those one-time walls steered the arbiter's probe episodes (the q53 / q60 collapses, the q62 prose
     // deficit). Each width runs one staged window of token 0 at position 0 through the program route, then the slot is
     // reset (fresh frontier, histories cleared; the prompt overwrites the rows and taps it wrote). The head form is
     // settled first as the greedy one-row decode step would settle it, so that step does not drop the programs again.
     // Returns the number of widths captured (0: programs off, graphs off, or not at load).
-    unsigned prewarm_window_programs();
+    unsigned prewarm_window_programs(StartupWindowWarmup mode = StartupWindowWarmup::all);
     // Verify window programs captured over this decoder's lifetime (prewarm included): a count that does not grow during
     // a timed decode shows that no capture wall entered it.
     [[nodiscard]] unsigned window_program_captures() const noexcept {

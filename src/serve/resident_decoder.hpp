@@ -206,12 +206,13 @@ public:
         backend_.programs().invalidate_width_graphs();
         screened_graph_ = false;
         screen_.reset();
-        head_ = Model::select_head(selected && (!has_tensor_head() || admit_packed_candidate_head()), [&] { return build_screen(); });
+        head_ = Model::select_head(selected && (!uses_packed_screen_weights() || admit_packed_candidate_head()),
+                                   [&] { return build_screen(); });
 #endif
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
         if (head_.screened && screen_) {
             std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
-            if (has_tensor_head())
+            if (uses_packed_screen_weights())
                 std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
                           << " identity " << core::screened_head_plan::kPackedCandidateIdentity;
 #if defined(__HIPCC__)
@@ -1216,7 +1217,7 @@ public:
         pass.bind_history(state, ws.convolution_checkpoint);
         const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
         const bool can_screen = spec::served_block_screened_head_enabled() && pass.greedy_head() && screen_ &&
-            !screen_replaced_by_compact(ResidentAppendKind::verify, width);
+            !screen_replaced_by_compact(ResidentAppendKind::verify, width) && !tensor_head_replaces_bf16_screen(width);
 #if defined(__HIPCC__)
         const bool screened = resident_screened_rows(can_screen && served_block && verify_lanes_pick_,
                                                      false, width, verify_screen_lanes());
@@ -1460,7 +1461,7 @@ public:
     [[nodiscard]] std::uint64_t gate_null_applications() const { return backend_.gate_null_applications(); }
 
     [[nodiscard]] bool packed_head_screen_active() const noexcept {
-        return head_.screened && screen_ && has_tensor_head();
+        return head_.screened && screen_ && uses_packed_screen_weights();
     }
 
     // Decode-gate observer, called immediately after a scored teacher row.
@@ -2008,6 +2009,18 @@ private:
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
+    [[nodiscard]] bool tensor_head_preferred(unsigned rows) const noexcept {
+        return has_tensor_head() && tensor_formats_.tensor_head_rows(rows);
+    }
+
+    [[nodiscard]] bool uses_packed_screen_weights() const noexcept {
+        return has_tensor_head() && !tensor_formats_.retain_bf16_head();
+    }
+
+    [[nodiscard]] bool tensor_head_replaces_bf16_screen(unsigned rows) const noexcept {
+        return tensor_formats_.retain_bf16_head() && tensor_head_preferred(rows);
+    }
+
 #if defined(__HIPCC__)
     [[nodiscard]] bool has_w6_head() const noexcept {
         return has_tensor_head() && tensor_weights_->head->format() == lowprec::TensorWeight::w6_group32;
@@ -2026,7 +2039,7 @@ private:
     }
 
     [[nodiscard]] bool tensor_head_w8a8(unsigned rows) const noexcept {
-        return has_tensor_head() && tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16;
+        return tensor_head_preferred(rows) && tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16;
     }
 
     void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches) {
@@ -2047,7 +2060,7 @@ private:
 
     bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
                              unsigned pitch, bool softcap) {
-        if (!has_tensor_head()) return false;
+        if (!tensor_head_preferred(rows)) return false;
         if (output.size() < ::strix::head::logit_rows_elements(rows, Model::output_vocabulary, pitch))
             throw std::invalid_argument("invalid tensor head output extent");
         backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
@@ -2081,7 +2094,7 @@ private:
             rows <= exec::kCohortTableMaxRows && kLogitPitch > Model::output_vocabulary &&
             kLogitPitch == resident_cuda_mma_head_outputs(Model::hidden_width, Model::output_vocabulary,
                                                           Model::vocabulary) &&
-            !has_tensor_head() && !(weights_.compact_head_bound() && backend_.lowbit_chunk()) &&
+            !tensor_head_preferred(rows) && !(weights_.compact_head_bound() && backend_.lowbit_chunk()) &&
             resident_batched_head_enabled();
     }
 
@@ -2153,7 +2166,7 @@ private:
     }
 
     void bind_screen(unsigned lanes) {
-        if (has_tensor_head()) {
+        if (uses_packed_screen_weights()) {
             const auto& image = *tensor_weights_->head;
             screen_.emplace(packed_candidate_rows(image.matrix(), image.format()), Model::output_vocabulary,
                             Model::hidden_width, Model::logit_softcap, stream_.get(), lanes);
@@ -2165,7 +2178,7 @@ private:
 
     bool build_screen(unsigned lanes) {
 #if !defined(__HIPCC__)
-        if (weights_.compact() && !has_tensor_head()) return false;
+        if (weights_.compact() && !uses_packed_screen_weights()) return false;
 #endif
         try {
             bind_screen(lanes);
@@ -2182,7 +2195,7 @@ private:
         }
         if (screen_->usable()) return true;
         screen_.reset();
-        if (has_tensor_head()) {
+        if (uses_packed_screen_weights()) {
             std::cerr << Model::log_name << " head packed screen declined: unsupported shape or plane\n";
             profile::record_decline({"head-packed-screen", "on", "full head", profile::DeclineOrigin::backend, {},
                                      "unsupported shape or plane"}, std::cerr);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/weight/levers.hpp"
 
@@ -11,6 +12,21 @@ struct TensorWeights {
     bool activation8{};
     bool cuda_head_activation8{};
     bool wide_bf16_head{};
+    bool cuda_head_all_rows{};
+
+    [[nodiscard]] constexpr bool banded_cuda_head() const noexcept {
+        return cuda_head_activation8 && head == lowprec::TensorWeight::int8_row;
+    }
+
+    [[nodiscard]] constexpr bool retain_bf16_head() const noexcept {
+        return banded_cuda_head() && !cuda_head_all_rows;
+    }
+
+    [[nodiscard]] constexpr bool tensor_head_rows(unsigned rows) const noexcept {
+        if (rows == 0U || head == lowprec::TensorWeight::bf16) return false;
+        return !banded_cuda_head() || lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head,
+            rows, cuda_head_all_rows) != lowprec::CudaRowWeightRoute::incumbent;
+    }
 
     [[nodiscard]] bool head_activation8() const noexcept {
         return activation8 || (cuda_head_activation8 && head == lowprec::TensorWeight::int8_row);
@@ -98,6 +114,8 @@ struct TensorWeightLevers {
     out.activation8 = selected(levers.activation8);
     // CUDA INT8-head activation is part of the head's own versioned identity.
     out.cuda_head_activation8 = !hip && out.head == int8_row;
+    out.cuda_head_all_rows = out.cuda_head_activation8 &&
+        envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", false, EnvFlagMatch::exact);
     out.wide_bf16_head = selected(levers.wide_bf16_head) && !hip;
     if (out.activation8 && !out.target())
         throw std::invalid_argument(std::string(levers.activation8) + " requires a tensor head or attention image");

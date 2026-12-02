@@ -551,7 +551,7 @@ inline constexpr std::array<profile::Lever, 46> kMiniLevers{{
                                 kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniWideBf16Head, "STRIX_RESIDENT_CUDA_HEAD_MMA3", serve::kResidentWideBf16HeadIdentity,
                                 kMiniTensorFormatBands),
-    profile::tensor_weight_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION", "tensor-attention-e4m3-row@2",
+    profile::tensor_weight_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION", lowprec::kTensorCudaW8AttentionIdentity,
                                 kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniTensorAttentionSchedule, "STRIX_ROW_WEIGHT_ATTENTION",
                                 lowprec::kTensorAttentionIdentity, kMiniTensorFormatBands),

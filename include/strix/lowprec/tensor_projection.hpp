@@ -55,6 +55,35 @@ constexpr bool tensor_weight_row_scaled(TensorWeight weight) noexcept {
 enum class TensorActivation : std::uint8_t { bf16, int8_row, e4m3_row };
 inline constexpr std::string_view kTensorW8A8Identity = "tensor-row-w8a8@1";
 inline constexpr unsigned kTensorW8A16MaxRows = 16U;
+inline constexpr unsigned kTensorCudaHeadW8A8MaxRows = 32U;
+inline constexpr std::string_view kTensorCudaW8AttentionIdentity = "tensor-attention-e4m3-row@3";
+
+enum class CudaRowWeightRole : std::uint8_t { dense, head };
+enum class CudaRowWeightRoute : std::uint8_t { incumbent, w8a16, w8a8 };
+
+struct CudaRowWeightBand {
+    unsigned last_rows;
+    CudaRowWeightRoute dense, head;
+};
+
+inline constexpr std::array kCudaRowWeightBands{
+    CudaRowWeightBand{kTensorW8A16MaxRows, CudaRowWeightRoute::w8a16, CudaRowWeightRoute::incumbent},
+    CudaRowWeightBand{kTensorCudaHeadW8A8MaxRows, CudaRowWeightRoute::w8a8, CudaRowWeightRoute::w8a8},
+    CudaRowWeightBand{std::numeric_limits<unsigned>::max(), CudaRowWeightRoute::w8a8, CudaRowWeightRoute::incumbent},
+};
+
+// An all-rows head experiment shares both dense bodies. Width counts
+// score rows for the head and projected rows for the dense pass.
+[[nodiscard]] constexpr CudaRowWeightRoute tensor_cuda_row_weight_route(
+    CudaRowWeightRole role, unsigned rows, bool head_all_rows = false) noexcept {
+    if (rows != 0U) {
+        for (const auto& band : kCudaRowWeightBands) {
+            if (rows > band.last_rows) continue;
+            return role == CudaRowWeightRole::dense || head_all_rows ? band.dense : band.head;
+        }
+    }
+    return CudaRowWeightRoute::incumbent;
+}
 
 // A single full-K INT32 dot also has to fit with the full signed byte range
 // of an already staged image, irrespective of how its codes were produced.
@@ -85,7 +114,8 @@ inline constexpr unsigned kTensorInt8DotMaxK =
 
 [[nodiscard]] constexpr TensorActivation tensor_projection_activation(
     TensorActivation wide, unsigned rows, bool native_fp8_attention = false) noexcept {
-    return rows > kTensorW8A16MaxRows || (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
+    return tensor_cuda_row_weight_route(CudaRowWeightRole::dense, rows) == CudaRowWeightRoute::w8a8 ||
+        (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
 }
 
 struct TensorProjectionCapability {

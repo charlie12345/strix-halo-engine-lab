@@ -195,6 +195,12 @@ public:
                                                  cuda_fp8_attention ? device.units : 0U)
                 : body::prepare_row_weight(contract, plan, cap->pdl, image->launch_, reuse);
             gpu::check(status, "bind tensor projection body");
+            if (tight && envcfg::flag("STRIX_CUDA_ROW_WEIGHT_FUSE_A16", true, EnvFlagMatch::exact)) {
+                auto fused = contract;
+                fused.a = {Format::fp32};
+                gpu::check(body::prepare_tight_row_weight(fused, plan, device.caps, cap->pdl, image->fused_launch_,
+                    cuda_fp8_attention ? device.units : 0U), "bind fused W8A16 tensor projection body");
+            }
             if (wide != TensorActivation::bf16)
                 gpu::check(body::prepare_row_weight_a8(operand, inputs, image->launch_.pdl, image->wide_launch_),
                            "bind W8A8 tensor projection body");
@@ -210,6 +216,14 @@ public:
         return tensor_projection_activation(wide_activation_, rows, native_fp8_attention_);
     }
 
+    [[nodiscard]] bool fused_w8a16() const noexcept {
+#if defined(__HIPCC__)
+        return false;
+#else
+        return fused_launch_.tight_mixed && fused_launch_.producer;
+#endif
+    }
+
     [[nodiscard]] unsigned inputs() const noexcept { return inputs_; }
     [[nodiscard]] unsigned outputs() const noexcept { return outputs_; }
     [[nodiscard]] TensorWeight format() const noexcept { return format_; }
@@ -220,18 +234,15 @@ public:
 
     [[nodiscard]] bool fuse_activation(const float* input, const float* output, unsigned output_pitch,
                                        unsigned rows) const noexcept {
-        const bool available = format_ == TensorWeight::w6_group32
 #if defined(__HIPCC__)
-            || format_ == TensorWeight::e4m3_row
+        const bool fused = (attention_candidate_ || tiled_w6_) &&
+            (format_ == TensorWeight::w6_group32 || format_ == TensorWeight::e4m3_row);
+        constexpr unsigned max_rows = kTensorW6SmallRows;
+#else
+        const bool fused = fused_launch_.producer != nullptr;
+        const unsigned max_rows = fused_launch_.tight_mixed ? kTensorW8A16MaxRows : kTensorW6SmallRows;
 #endif
-            ;
-        const bool fused = attention_candidate_
-#if defined(__HIPCC__)
-            || tiled_w6_
-#endif
-            ;
-        return fused && rows != 0U && rows <= kTensorW6SmallRows &&
-            activation(rows) == TensorActivation::bf16 && available &&
+        return fused && rows != 0U && rows <= max_rows && activation(rows) == TensorActivation::bf16 &&
             reinterpret_cast<std::uintptr_t>(input) % 16U == 0U &&
             core::disjoint_float_ranges(input, std::size_t{rows} * inputs_, output,
                                        std::size_t{rows - 1U} * output_pitch + outputs_);
@@ -372,6 +383,8 @@ public:
         launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
         const GemmQArgs args{{.data = input}, packed_,
             {.data = output, .row_stride_bytes = std::size_t{output_pitch} * sizeof(float)}, rows, outputs_, inputs_};
+        if (launch.tight_mixed)
+            return body::enqueue_fused_a16_row_weight(launch, args, work.partials.span(), stream, tail, softcap);
         return body::enqueue_q6p_row_weight(launch, w6_weights(), args, work.partials.span(), stream, tail, softcap);
 #endif
     }
@@ -395,8 +408,11 @@ public:
         if (wide && (!first_image.tiled_w6_ || rows > w6::kMaxRows)) return std::nullopt;
 #else
         if (wide) return std::nullopt;
-        const bool mixed = logical_rows <= kTensorW8A16MaxRows &&
-            first_image.launch_.tight_mixed && first_image.launch_.local_producer;
+        const bool mixed = tensor_cuda_row_weight_route(CudaRowWeightRole::dense, logical_rows) ==
+            CudaRowWeightRoute::w8a16 && first_image.launch_.tight_mixed && first_image.launch_.local_producer;
+        const bool fused_mixed = mixed && first_image.fused_launch_.local_producer &&
+            reinterpret_cast<std::uintptr_t>(input) % 16U == 0U;
+        const bool staged_mixed = mixed && !fused_mixed;
 #endif
         const auto destination = [&](std::size_t i) {
             return projections[i].output + std::size_t{first} * projections[i].outputs;
@@ -426,7 +442,7 @@ public:
         return body::project_attention_batch(batch, input, rows, format, work.partials.span(), stream,
                                              first_image.tiled_w6_, work.activations.span());
 #else
-        const auto& first_launch = fp8 || mixed ? first_image.launch_ : first_image.fused_launch_;
+        const auto& first_launch = fp8 || staged_mixed ? first_image.launch_ : first_image.fused_launch_;
         if (!first_launch.local_producer) return std::nullopt;
         constexpr unsigned max_grid = 0x7fffffffU;
         body::LocalRowWeightBatch batch{};
@@ -434,7 +450,7 @@ public:
         unsigned tiles = 0U, max_splits = 0U;
         for (std::size_t i = 0U; i < images.size(); ++i) {
             const auto& image = *images[i];
-            const auto& launch = fp8 || mixed ? image.launch_ : image.fused_launch_;
+            const auto& launch = fp8 || staged_mixed ? image.launch_ : image.fused_launch_;
             const auto splits = image.splits(rows);
             if (launch.local_producer != first_launch.local_producer || launch.pdl != first_launch.pdl ||
                 splits > kTensorAttentionMaxSplits) return std::nullopt;
@@ -445,7 +461,7 @@ public:
                 const auto narrow = work.narrow();
                 args.a = {.data = narrow.codes, .scales = narrow.scales};
             }
-            if (mixed) args.a = {.data = work.activations.data()};
+            if (staged_mixed) args.a = {.data = work.activations.data()};
             const auto plan = row_weight_plan(rows, image.outputs_, image.inputs_, splits);
             const bool valid = mixed ? body::bind_tight_row_weight_args(launch, plan, args)
                 : fp8 ? body::bind_fp8_attention_args(launch, plan, args)
@@ -456,7 +472,7 @@ public:
             max_splits = std::max(max_splits, splits);
         }
         if (tiles < first_launch.local_min_blocks) return std::nullopt;
-        if (fp8 || mixed) {
+        if (fp8 || staged_mixed) {
             const auto activation_format = fp8 ? TensorActivation::e4m3_row : TensorActivation::bf16;
             const auto status = prepare_activations(activation_format, input, rows, first_image.inputs_, work, stream);
             if (status != success) return status;
@@ -476,7 +492,7 @@ public:
             const unsigned live = std::min(limit, rows - first);
             const auto* x = input + std::size_t{first} * inputs_;
             auto* y = output + std::size_t{first} * output_pitch;
-            if (fuse_activation(x, y, output_pitch, live)) {
+            if (format == TensorActivation::bf16 && fuse_activation(x, y, output_pitch, live)) {
                 if (const auto result = project_fused(x, live, y, output_pitch, epilogue, work, stream, softcap);
                     result != success) return result;
             } else {

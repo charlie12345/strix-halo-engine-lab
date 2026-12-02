@@ -1,6 +1,7 @@
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/profile/tensor_weights.hpp"
 
 #include <array>
 #include <cmath>
@@ -185,6 +186,29 @@ void tensor_projection_capabilities() {
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");
 }
 
+void cuda_head_width_bands() {
+    using enum lp::CudaRowWeightRoute;
+    using enum lp::CudaRowWeightRole;
+    constexpr strix::profile::TensorWeights cuda{.head = lp::TensorWeight::int8_row, .cuda_head_activation8 = true};
+    constexpr strix::profile::TensorWeights all_rows{.head = lp::TensorWeight::int8_row,
+        .cuda_head_activation8 = true, .cuda_head_all_rows = true};
+    constexpr strix::profile::TensorWeights hip{.head = lp::TensorWeight::int8_row};
+    constexpr strix::profile::TensorWeights exact{};
+    require(cuda.retain_bf16_head() && !all_rows.retain_bf16_head() && !hip.retain_bf16_head(),
+            "only the banded CUDA head keeps the incumbent weights");
+    require(!cuda.tensor_head_rows(0U) && !all_rows.tensor_head_rows(0U), "zero rows have no tensor route");
+    for (unsigned rows : {1U, 8U, 16U, 17U, 32U, 33U, 64U, std::numeric_limits<unsigned>::max()}) {
+        const bool wide = rows > lp::kTensorW8A16MaxRows;
+        const bool band = wide && rows <= lp::kTensorCudaHeadW8A8MaxRows;
+        require(lp::tensor_cuda_row_weight_route(dense, rows) == (wide ? w8a8 : w8a16) &&
+                lp::tensor_cuda_row_weight_route(head, rows) == (band ? w8a8 : incumbent) &&
+                lp::tensor_cuda_row_weight_route(head, rows, true) == (wide ? w8a8 : w8a16),
+                "dense and head width bands");
+        require(cuda.tensor_head_rows(rows) == band && all_rows.tensor_head_rows(rows) &&
+                hip.tensor_head_rows(rows) && !exact.tensor_head_rows(rows), "resident head admission by backend and width");
+    }
+}
+
 void nvfp4_outer_pitches() {
     constexpr lp::Operand row_outer{lp::Format::nvfp4,
         {lp::ScaleGranularity::group, lp::ScaleEncoding::e4m3, 16U, lp::ScaleGranularity::row}};
@@ -225,6 +249,7 @@ int main() try {
     source_and_sizes();
     plans_and_resolution();
     tensor_projection_capabilities();
+    cuda_head_width_bands();
     nvfp4_outer_pitches();
     interleaved_operands();
     return 0;

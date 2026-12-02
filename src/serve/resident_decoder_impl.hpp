@@ -1230,7 +1230,8 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     const bool compact_head = backend_.cuda_sp4_decode_bound() ||
         (weights_.compact_head_bound() && backend_.lowbit_chunk());
     const bool lanes_screened = resident_screened_rows(
-        screen_ && head_.reason == HeadReason::lever && !compact_head && !wide_bf16_head(rows),
+        screen_ && head_.reason == HeadReason::lever && !compact_head && !wide_bf16_head(rows) &&
+            !tensor_head_replaces_bf16_screen(rows),
         reads_scores, rows, exec::kCohortTableMaxRows);
     cohort_lanes_.clear();
     for (unsigned row = 0; row < rows; ++row)
@@ -1471,7 +1472,7 @@ void ResidentDecoder<Binding>::project_head_rows(const float* input, unsigned ro
 template <class Binding>
 void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
     if (try_project_batched_head(input, rows, logits)) return;
-    const bool packed_head = has_tensor_head();
+    const bool packed_head = tensor_head_preferred(rows);
     if (packed_head && (tensor_batch || tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
         project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
     static const bool batch_bf16_head = env_flag_default_off("STRIX_CUDA_COHORT_HEAD_ROWS");
@@ -1498,7 +1499,7 @@ template <class Binding>
 void ResidentDecoder<Binding>::project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
     if (try_project_batched_head(input, rows, scores)) return;
     static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
-    if (has_tensor_head() && (batch || tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
+    if (tensor_head_preferred(rows) && (batch || tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
         project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
     if (batch) {
         if (!(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
@@ -1587,8 +1588,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool lowbit = backend_.lowbit_applies(kind, rows);
     const bool compact_head = screen_replaced_by_compact(kind, rows);
     // A captured step graph replays its bound head. A change of head drops the graph for recapture.
-    bool need_scores = !host_logits.empty() || (has_tensor_head() && scores_read);
 #if defined(__HIPCC__)
+    bool need_scores = !host_logits.empty() || (has_tensor_head() && scores_read);
     // Level 2 keeps the full single-row head for announced score reads and screens unread verify windows in lanes.
     need_scores = need_scores || (verify_lanes_pick_ && scores_read);
     const bool lanes_screened = resident_screened_rows(
@@ -1599,10 +1600,13 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     // lanes form of the EXACT screened head (cuda/core/head_screened.cuh: lane l is the R=1 head of its row, the
     // incumbent full-head token and status): the plane is read once for the window instead of the full BF16 head
     // once per row. Under the screened-head lever only, like the one-row pick.
-    need_scores = need_scores || (kind == ResidentAppendKind::verify && scores_read);
+    const auto pick_rows = multi_pick ? static_cast<unsigned>(verify_top.size()) : 1U;
+    const bool need_scores = !host_logits.empty() ||
+        (scores_read && (tensor_head_preferred(pick_rows) || kind == ResidentAppendKind::verify));
     const bool lanes_screened = resident_screened_rows(
-        !compact_head && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever,
-        need_scores || scores_read, static_cast<unsigned>(verify_top.size()), screen_ ? screen_->max_lanes() : 0U);
+        !compact_head && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever &&
+            !tensor_head_replaces_bf16_screen(pick_rows),
+        need_scores || scores_read, pick_rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
     const bool screened = resident_screened_pick(!compact_head && screen_,
                                                  pick_next, multi_pick, need_scores);
@@ -1909,7 +1913,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
 #else
     const bool lanes_screened = resident_screened_rows(
         mixed_screened_head_enabled() && screen_ && head_.reason == HeadReason::lever &&
-            !(weights_.compact_head_bound() && backend_.lowbit_chunk()),
+            !(weights_.compact_head_bound() && backend_.lowbit_chunk()) && !tensor_head_replaces_bf16_screen(rows),
         reads_scores, rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
     const auto width = dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));

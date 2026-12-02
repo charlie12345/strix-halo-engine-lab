@@ -26,7 +26,8 @@ namespace tensor_projection = lowprec::resident_projection;
 
 [[nodiscard]] inline std::vector<std::string> mini_replaced_tensor_weights(MiniTensorWeights formats) {
     std::vector<std::string> names;
-    if (formats.head != lowprec::TensorWeight::bf16) names.emplace_back("unembed.weight");
+    if (formats.head != lowprec::TensorWeight::bf16 && !formats.retain_bf16_head())
+        names.emplace_back("unembed.weight");
     if (!formats.attention()) return names;
     for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
         const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -79,6 +80,9 @@ public:
             head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth, head_rows,
                         formats.w6_head ? w6_decode : incumbent, formats.head_activation8());
         bool native_fp8_attention = false;
+#if !defined(__HIPCC__)
+        unsigned fused_attention_images = 0U;
+#endif
         if (formats.attention()) {
             for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
                 const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -93,6 +97,9 @@ public:
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
                                        spec.output_width, spec.input_width, max_rows, schedule, formats.activation8);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
+#if !defined(__HIPCC__)
+                    fused_attention_images += static_cast<unsigned>(bindings[i]->fused_w8a16());
+#endif
                 }
 #if defined(__HIPCC__)
                 using Role = MiniAttentionProjection;
@@ -114,8 +121,19 @@ public:
                       lowprec::TensorActivation::bf16 ? lowprec::kTensorW8A8Identity : "bf16")
                   << " attention_schedule " << (formats.w6_tiled_attention ? lowprec::kW6TiledAttentionIdentity :
                       formats.attention_candidate ? lowprec::kTensorAttentionIdentity : "incumbent")
-                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16")
-                  << '\n';
+                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16");
+#if !defined(__HIPCC__)
+        if (formats.banded_cuda_head()) {
+            if (formats.retain_bf16_head())
+                std::cerr << " head_w8a8_rows " << lowprec::kTensorW8A16MaxRows + 1U << '-'
+                          << lowprec::kTensorCudaHeadW8A8MaxRows;
+            else
+                std::cerr << " head_w8a8_rows " << lowprec::kTensorW8A16MaxRows + 1U << "+ head_short "
+                          << (head->fused_w8a16() ? "w8a16-fused@1" : "w8a16-staged@1");
+        }
+        std::cerr << " attention_fused_w8a16_images " << fused_attention_images;
+#endif
+        std::cerr << '\n';
     }
 
     [[nodiscard]] static const Image* find(const Layer& layer, const weight::ResidentMatrixView& view) {

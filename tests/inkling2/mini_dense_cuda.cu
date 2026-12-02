@@ -2,9 +2,11 @@
 #include "mini_dense_cuda_support.hpp"
 #include "serve/resident_head.hpp"
 #include "strix/attn/group_indexer.hpp"
+#include "strix/device/runtime.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -139,6 +141,7 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
     std::unique_ptr<cc::BigCtx, decltype(&cc::dense_big_ctx_destroy)> ctx(
         cc::dense_big_ctx_create(), cc::dense_big_ctx_destroy);
     if (!ctx) return false;
+    const strix::device::native::StreamOwner stream;
     if (wide_short) {
         require(cc::dense_big_reserve(rows, width, 0U, 3, ctx.get()));
         require(cc::dense_big_prepare_bf16(std::span(&width, 1U), *ctx));
@@ -157,27 +160,33 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
         Buffer<float> expected(output_elements);
         Buffer<float> actual(output_elements + 4U, -1234.5F);
         const cc::DenseWeight matrix{weight.data, cc::WeightFormat::bf16, out, width};
+        const std::array project{mini::MiniCudaDenseProjection{weight.data, out, actual.data, round_bf16}};
+        using strix::profile::all_on::Tier;
+        using strix::serve::ResidentAppendKind;
+        using strix::serve::ResidentDensePolicy;
+        constexpr auto exact = ResidentDensePolicy::resolve(Tier::exact, false, true, false);
+        const auto route = exact.packed_route(ResidentAppendKind::decode, wide_short, rows);
+        // The tall fixture consumes the first K-table upload on a nonblocking
+        // stream. Its explicit reference runs afterwards using the warm table.
+        require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, stream.get(),
+                                                   cc::DenseArith::mma3, ctx.get(), strix::core::Bf16Operand::fp32,
+                                                   nullptr, route));
         if (wide_short) {
             const std::array reference{mini::MiniCudaDenseProjection{weight.data, out, expected.data, round_bf16}};
-            require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, reference, nullptr));
+            require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, reference, stream.get()));
         } else if (cc::dense_big_supported(matrix)) {
             cc::BigAct act{};
-            require(cc::dense_big_split(input.data, rows, width, cc::WeightFormat::bf16, 3, &act, nullptr, ctx.get()));
+            require(cc::dense_big_split(input.data, rows, width, cc::WeightFormat::bf16, 3, &act, stream.get(), ctx.get()));
             require(cc::dense_big_gemm(matrix, act, expected.data, nullptr,
-                                      round_bf16 ? cc::BigEpi::round_bf16 : cc::BigEpi::none, nullptr, ctx.get()));
+                                      round_bf16 ? cc::BigEpi::round_bf16 : cc::BigEpi::none, stream.get(), ctx.get()));
         } else {
             require(strix::core::for_each_dense_chunk<cc::kMaxRows>(rows, cudaSuccess,
                 [&](unsigned first, unsigned count) {
                     return cc::dense_rows(matrix, input.data + std::size_t{first} * width,
-                        expected.data + std::size_t{first} * out, count, nullptr, nullptr, cc::DenseArith::fp32);
+                        expected.data + std::size_t{first} * out, count, nullptr, stream.get(), cc::DenseArith::fp32);
                 }));
         }
-        const std::array project{mini::MiniCudaDenseProjection{weight.data, out, actual.data, round_bf16}};
-        using strix::serve::ResidentDenseRows;
-        const auto route = wide_short ? ResidentDenseRows::packed : ResidentDenseRows::automatic;
-        require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, nullptr, cc::DenseArith::mma3,
-                                                   ctx.get(), strix::core::Bf16Operand::fp32, nullptr, route));
-        require(cudaDeviceSynchronize());
+        require(cudaStreamSynchronize(stream.get()));
         if (std::memcmp(expected.data, actual.data, output_elements * sizeof(float)) ||
             !std::all_of(actual.data + output_elements, actual.data + output_elements + 4U,
                          [](float value) { return value == -1234.5F; })) {
@@ -188,13 +197,19 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
         if (wide_short) {
             std::fill_n(actual.data, output_elements, -1234.5F);
             int planes = -1;
-            require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, nullptr, cc::DenseArith::mma3,
+            constexpr auto candidate = ResidentDensePolicy::resolve(Tier::fast, false, true, false);
+            require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, stream.get(), cc::DenseArith::mma3,
                                                        ctx.get(), strix::core::Bf16Operand::fp32, &planes,
-                                                       ResidentDenseRows::tensor));
-            require(cudaDeviceSynchronize());
-            if (planes != (cc::dense_big_supported(matrix) ? 3 : 0) ||
-                std::memcmp(expected.data, actual.data, output_elements * sizeof(float))) {
-                std::cerr << "CUDA resident GEMM route or identity failed for role " << static_cast<unsigned>(role)
+                                                       candidate.packed_route(ResidentAppendKind::decode, true, rows)));
+            require(cudaStreamSynchronize(stream.get()));
+            const bool uses_tensor = rows > cc::kMaxShortRows && cc::dense_big_supported(matrix);
+            if (planes != (uses_tensor ? 3 : 0) ||
+                (!uses_tensor && std::memcmp(expected.data, actual.data, output_elements * sizeof(float))) ||
+                !std::all_of(actual.data, actual.data + output_elements,
+                             [](float value) { return std::isfinite(value) && value != -1234.5F; }) ||
+                !std::all_of(actual.data + output_elements, actual.data + output_elements + 4U,
+                             [](float value) { return value == -1234.5F; })) {
+                std::cerr << "CUDA resident GEMM candidate routing failed for role " << static_cast<unsigned>(role)
                           << ", rows " << rows << '\n';
                 return false;
             }
@@ -530,6 +545,8 @@ int main(int argc, char** argv) {
         {"pitched compact cohort head", check_pitched_compact_head},
         {"norm and embedding", check_norm_and_embedding},
         {"attention prepare and output", check_attention_prepare_and_output},
+        {"resident projection bits, 1 row", [] { return check_tall_attention_projection_bits(1U, true); }},
+        {"resident projection bits, 32 rows", [] { return check_tall_attention_projection_bits(32U, true); }},
         {"wide short projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U, true); }},
         {"wide short projection bits, 64 rows", [] { return check_tall_attention_projection_bits(64U, true); }},
         {"striped short projection bits, 65 rows", [] { return check_tall_attention_projection_bits(65U, true); }},

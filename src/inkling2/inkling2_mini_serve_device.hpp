@@ -445,7 +445,8 @@ inline MiniServeCohort make_mini_device_cohort(
               << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")
               << " co_forward_tokens " << cohort->forward_prompt_rows().co_forward_rows
               << " moe_decode " << mini_decode_form_name(packed_decode)
-              << " wide_dense_gemm " << (dense_policy.cuda_exact ? serve::ResidentDensePolicy::exact_identity : "off")
+              << " wide_dense_gemm " << (dense_policy.cuda_candidate
+                    ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << (dense_policy.candidate ? serve::ResidentDensePolicy::candidate_identity : "off")
               << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
                                     std::min(rows, lanes) >= wide_grouped_moe.min_rows

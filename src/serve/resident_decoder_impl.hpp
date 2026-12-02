@@ -622,7 +622,8 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     // row decoded inside it leaves slot 0's tap plane short of its frontier (slot0_taps_complete() false until
     // the slot's next sequence), so the cohort keeps its programs and slot 0 drafts without the model afterwards.
     if (!(slots.size() == 1U && slots.front() == 0U)) {
-        const auto width = cohort_policy_.decode_width(static_cast<std::uint32_t>(slots.size()), decode_rows_);
+        const auto rows = static_cast<std::uint32_t>(slots.size());
+        const auto width = dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, decode_rows_));
         if (width != 0U) {
             taps_skip_group(slots);
             decode_cohort(slots, ids, top, width, reads_scores);
@@ -1668,7 +1669,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         weights_.compact_head_bound() && backend_.lowbit_chunk());
 #endif
     Forward forward(backend_, workspace());
-    const auto width = mixed_program_width(lanes, rows, kind, resident);
+    const auto width = dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));
     const auto bucket = width == 0U ? rows : width;
     const auto cohort_width = width == 0U ? rows : 0U;
     auto* graphs = width == 0U ? nullptr : &backend_.programs().mixed_graphs(mixed_verify_rows_);

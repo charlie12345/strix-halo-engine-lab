@@ -795,13 +795,22 @@ static bool check_resident_dense_rows() {
     constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::turbo, true, true, true);
     static_assert(exact.packed_route(ResidentAppendKind::decode, true, 32U) == ResidentDenseRows::automatic);
     static_assert(exact.packed_route(ResidentAppendKind::decode, false, 64U) == ResidentDenseRows::automatic);
-    static_assert(exact.packed_route(ResidentAppendKind::decode, true, 33U) == ResidentDenseRows::tensor);
-    static_assert(exact.packed_route(ResidentAppendKind::verify, true, 1024U) == ResidentDenseRows::tensor);
+    static_assert(exact.packed_route(ResidentAppendKind::decode, true, 33U) == ResidentDenseRows::packed);
+    static_assert(exact.packed_route(ResidentAppendKind::verify, true, 1024U) == ResidentDenseRows::packed);
     static_assert(exact.packed_route(ResidentAppendKind::prefill, true, 64U) == ResidentDenseRows::packed);
     static_assert(off.packed_route(ResidentAppendKind::verify, true, 64U) == ResidentDenseRows::packed);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::decode, true, 1U) == ResidentDenseRows::automatic);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::decode, true, 32U) == ResidentDenseRows::automatic);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::decode, true, 33U) == ResidentDenseRows::tensor);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::verify, true, 64U) == ResidentDenseRows::tensor);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::prefill, true, 64U) == ResidentDenseRows::packed);
+    static_assert(exact.graph_width(1U, 64U) == 64U && off.graph_width(32U, 64U) == 64U);
+    static_assert(fast_cuda.graph_width(1U, 64U) == 1U && fast_cuda.graph_width(32U, 64U) == 32U);
+    static_assert(fast_cuda.graph_width(1U, 0U) == 0U && fast_cuda.graph_width(8U, 16U) == 16U);
+    static_assert(fast_cuda.graph_width(33U, 64U) == 64U && fast_hip.graph_width(32U, 64U) == 32U);
     static_assert(!exact.prefers_candidate(64U) && !off.prefers_candidate(64U) && fast_cuda.prefers_candidate(64U));
     static_assert(!exact_hip.prefers_candidate(64U) && !fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
-    static_assert(!fast_hip.cuda_exact);
+    static_assert(!exact.cuda_candidate && !fast_hip.cuda_candidate);
 
     alignas(16) std::array<float, 33U * 64U> input{};
     alignas(16) std::array<float, 33U * 32U> output{};

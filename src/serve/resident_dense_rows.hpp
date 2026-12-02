@@ -75,6 +75,24 @@ private:
 
 namespace strix::serve {
 
+// Eager dispatch can create its K tables on demand. Prepare them ahead of
+// capture only once a forward reaches the candidate's live-row regime.
+class ResidentCudaDenseTables {
+public:
+    cudaError_t prepare(const ResidentDensePolicy& policy, ResidentAppendKind kind, bool packed,
+                        unsigned rows, cuda_core::BigCtx* context, std::span<const unsigned> widths) {
+        if (ready_ || !context || kind == ResidentAppendKind::prefill ||
+            (policy.packed_route(kind, packed, rows) != ResidentDenseRows::tensor && !policy.prefers_candidate(rows)))
+            return cudaSuccess;
+        const auto status = cuda_core::dense_big_prepare_bf16(widths, *context);
+        ready_ = status == cudaSuccess;
+        return status;
+    }
+
+private:
+    bool ready_ = false;
+};
+
 // The FP32 router may switch to the BF16-weight MMA3 tile only as a numerical candidate.
 // Unsupported shapes follow the bound FP32 router, including its validation.
 template <class Incumbent>

@@ -39,18 +39,12 @@ constexpr int bf16_tall_terms(DenseArith arithmetic, core::Bf16Operand operand =
 
 inline bool resident_wide_bf16_gemm_admitted(const Bf16DenseRowGroup& group, unsigned rows) {
     return rows > kMaxShortRows && valid_bf16_dense_row_group(group, rows, true) &&
-        std::ranges::any_of(group.projections, [&](const auto& p) {
+        std::ranges::all_of(group.projections, [&](const auto& p) {
             return bf16_mma3_tile(group.input_width, p.outputs);
         }) && core::image_routes_order_free(group.input, group.input_width, rows, group.projections, true);
 }
 
 }  // namespace detail
-
-inline cudaError_t prepare_resident_bf16_dense_rows(serve::ResidentDensePolicy policy, BigCtx* context,
-                                                    std::span<const unsigned> input_widths) {
-    return (policy.cuda_exact || policy.candidate) && context
-        ? dense_big_prepare_bf16(input_widths, *context) : cudaSuccess;
-}
 
 // One short MMA3 dispatch across independent groups, with at most eight
 // projections in total. Outputs must be disjoint from all other operands.
@@ -144,8 +138,6 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
     if (!wide_gemm && !detail::valid_bf16_dense_row_group(group, rows, arithmetic == DenseArith::mma3))
         return cudaErrorInvalidValue;
 
-    // The packed route only changes MMA-eligible projections. Preserve how it submits the other projections.
-    const bool fp32_grid = !wide_gemm || (profile && planned_verify);
     const bool round_bf16 = projections.front().round_bf16;
     std::array<DenseWeight, kMaxBf16RowProjections> short_weights{};
     std::array<float*, kMaxBf16RowProjections> short_outputs{};
@@ -169,7 +161,7 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
                 ? dense_big_bf16_compact(weight, activation, projection.output, epilogue, stream, context)
                 : dense_big_gemm(weight, activation, projection.output, nullptr, epilogue, stream, context);
             if (status != cudaSuccess) return status;
-        } else if (path == core::Bf16RowPath::fp32_grid && fp32_grid) {
+        } else if (path == core::Bf16RowPath::fp32_grid) {
             const auto status = dense_fp32_rows_grid(weight, input, projection.output, rows, stream);
             if (status != cudaSuccess) return status;
         } else {

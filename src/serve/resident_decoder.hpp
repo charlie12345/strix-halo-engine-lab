@@ -1267,13 +1267,13 @@ public:
         backend_.enable_block_scaled_moe_decode();
     }
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
-    // Bind once at load so the CUDA workspace and its tables are ready before graph capture.
+    // Bind the numerical policy before any resident programs are captured.
     ResidentDensePolicy bind_dense_profile(profile::Name tier) {
         if (std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}) <= ResidentDensePolicy::short_rows)
             return {};
-        const auto policy = ResidentDensePolicy::from_env(Model::integer_tier(tier), Backend::kBackendHip);
-        backend_.bind_dense_policy(policy);
-        return policy;
+        dense_policy_ = ResidentDensePolicy::from_env(Model::integer_tier(tier), Backend::kBackendHip);
+        backend_.bind_dense_policy(dense_policy_);
+        return dense_policy_;
     }
 
     void set_integer_projection(IntegerSelection selection, profile::Name tier) {
@@ -1438,7 +1438,7 @@ private:
         for (unsigned row = 0; row < rows; ++row)
             cohort_lanes_.push_back({slots[row], groups[row].state->committed(), ids[row]});
         const auto slot_count = static_cast<std::uint32_t>(slots_.size());
-        auto width = cohort_policy_.decode_width(rows, capacity);
+        auto width = dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, capacity));
         if (kind == ResidentAppendKind::verify && width > kMaxVerifyRows) width = rows;
         bool ran = false;
         if (width != 0U && backend_.programs().cohort_step_graphs()) {
@@ -2600,6 +2600,7 @@ private:
     std::vector<exec::CohortLane> cohort_lanes_;
     serve::CohortVerifyWork decode_slot_work_{};
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs(backend_.packed_decode())};
+    ResidentDensePolicy dense_policy_{};
     // Packed decode and wide serving replay the mixed pass by default.
     const bool mixed_graphs_enabled_{serve::mixed_forward_graphs_enabled(backend_.packed_decode() || wide_serve_)};
     std::vector<exec::CohortTableRow> cohort_table_;

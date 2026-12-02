@@ -140,7 +140,7 @@ public:
         // Off switch STRIX_INKLING_WINDOW_PROGRAMS=0. With a drafter every width is captured here, at load, so no capture
         // wall enters a timed decode (prewarm_window_programs; the line counts them, and the end line counts any later).
         const bool asked = mini_window_programs_requested();  // the server's rule too (inkling2_mini_weight_options.hpp)
-        const bool proven = !integer.active() && !kv_paged && kv_form == kv::Form::bf16 && kv_host_tail_rows == 0U &&
+        const bool proven = !integer.active() && mini_window_programs_kv_proven(kv_form, kv_paged, kv_host_tail_rows != 0U) &&
                             mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
                                                         controller_one_plane, moe_w4a4, attn_projected_bias, storage);
         if (asked && proven) decoder_.set_window_programs(true);

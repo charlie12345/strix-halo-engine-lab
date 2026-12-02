@@ -704,6 +704,12 @@ inline bool mini_window_programs_requested() {
     const char* value = strix::envcfg::text("STRIX_INKLING_WINDOW_PROGRAMS");
     return !(value && std::string_view(value) == "0");
 }
+// The KV the identity fixture proves for window programs: linear BF16 on the device, no mapped host tail. Paged or
+// quantised KV (resident replay may still bind it, serve::resident_kv_windows_supported) declines the window programs
+// in the command line and in the server alike.
+inline bool mini_window_programs_kv_proven(kv::Form form, bool paged, bool host_tail) noexcept {
+    return form == kv::Form::bf16 && !paged && !host_tail;
+}
 inline bool mini_window_programs_proven(bool combine_image, bool prepared_round_fold, bool narrow_experts,
                                         bool controller_one_plane, moe_core::grouped_w4a4::Activations moe_w4a4,
                                         bool attn_projected_bias, weight::RoleStorage storage) {

@@ -120,6 +120,19 @@ void test_receipt() {
     std::cout << "exact (default): " << on << "\nexact (STRIX_INK_PREPARED_ROUND_FOLD=0): " << off << '\n';
 }
 
+// Window programs (CUDA verify windows) run only on the KV the identity fixture proves: linear BF16, no host tail. The
+// command line and the server call this one predicate; paged or quantised KV declines them (the served paged int8 arm
+// that kept them on crashed at load with an illegal address, kv_gate 12-02).
+void test_window_programs_kv() {
+    using strix::kv::Form;
+    require(mini::mini_window_programs_kv_proven(Form::bf16, false, false), "linear BF16 KV keeps window programs");
+    require(!mini::mini_window_programs_kv_proven(Form::bf16, true, false), "paged BF16 declines");
+    require(!mini::mini_window_programs_kv_proven(Form::bf16, false, true), "mapped host tail declines");
+    for (const Form form : {Form::int8_token, Form::int4_g16, Form::e4m3_e8m0_g32, Form::nvfp4_g16_row})
+        for (const bool paged : {false, true})
+            require(!mini::mini_window_programs_kv_proven(form, paged, false), "a quantised KV form declines");
+}
+
 }  // namespace
 
 int main() {
@@ -127,6 +140,7 @@ int main() {
         test_row();
         test_resolution();
         test_receipt();
+        test_window_programs_kv();
     } catch (const std::exception& error) {
         std::cerr << "inkling2-mini-round-fold-lever: " << error.what() << '\n';
         return 1;

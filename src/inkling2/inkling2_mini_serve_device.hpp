@@ -6,6 +6,7 @@
 #include "inkling2_mini_serve_options.hpp"
 #include "inkling2_mini_weight_device.hpp"
 #include "strix/device/gate.hpp"
+#include "strix/profile/admission.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
@@ -75,10 +76,12 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted() ||
         (!kServeHip && !kMiniCudaSp4Bands.empty()), probe.cost_device, opt.checkpoint, "serve", 1U);
     const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows, kMiniBuildBackend, &promotion};
-    const auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
-                                                           serve::request_weight_routing_enabled());
-    const auto& weight_options = weight_selection.options;
+    auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
+                                                     serve::request_weight_routing_enabled());
+    auto& weight_options = weight_selection.options;
     const auto& lowbit_head = weight_selection.instance;
+    if constexpr (kServeHip)
+        weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head);
     const auto integer = opt.integer_projection;
     if (weight_selection.per_request && weight_selection.residency.resident) {
         std::cerr << weight_selection.residency.reason << '\n';
@@ -93,10 +96,12 @@ inline MiniServeCohort make_mini_device_cohort(
     // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
     if (const auto decline = mini_lowbit_row_decline(opt.tier, weight_options, kMiniWeightBackend, extent);
         !decline.empty()) {
+        const auto requested = profile::resolve(kMiniProfile, opt.weight_options.tier);
+        profile::decline_admission(
+            profile::Decline{std::string(kMiniLowBitTurbo), "1", "0", profile::DeclineOrigin::load,
+                             profile::decline_regime("decode", extent.context, extent.lanes), decline},
+            requested.find(kMiniLowBitTurbo), std::cerr);
         std::cerr << "strix-lowbit-pack/v2 declined (" << decline << "); using incumbent weights\n";
-        profile::record_decline({std::string(kMiniLowBitTurbo), "1", "0", profile::DeclineOrigin::load,
-                                 profile::decline_regime("decode", extent.context, extent.lanes), decline},
-                                std::cerr);
     }
     const auto scope = mini_weight_scope(opt.checkpoint, opt.tier, weight_options, extent);
     auto weights = resolve_mini_resident_weight_load(opt.tier, weight_options, scope.view(), extent);

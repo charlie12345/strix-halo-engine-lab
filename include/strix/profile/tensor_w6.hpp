@@ -26,13 +26,14 @@ inline constexpr std::string_view kTensorW6Identity = "tensor-q6p32-a16@1";
 
 struct TensorW6Weights : TensorWeights {
     bool w6_head{}, w6_attention{};
+    bool attention_candidate{};
 };
 
 // The model supplies role names. All consumers use the same tier admission
 // and activation conflict policy before allocating any resident image.
 [[nodiscard]] inline TensorW6Weights apply_tensor_w6(const TensorWeights& baseline, const Resolution& tier,
     std::string_view head,
-    std::string_view attention, std::string_view draft) {
+    std::string_view attention, std::string_view draft, std::string_view attention_schedule = {}) {
     TensorW6Weights weights{baseline};
     weights.w6_head = tensor_w6_selected(tier, head);
     weights.w6_attention = tensor_w6_selected(tier, attention);
@@ -42,6 +43,13 @@ struct TensorW6Weights : TensorWeights {
     if (weights.w6_head) weights.head = w6;
     if (weights.w6_attention) weights.qkvr = weights.wo = w6;
     if (tensor_w6_selected(tier, draft)) weights.drafter = w6;
+    if (const auto* schedule = tier.find(attention_schedule); schedule && schedule->value != "0" &&
+        schedule->value != "off") {
+        if (schedule->value != "1" || (tier.profile != Name::fast && tier.profile != Name::turbo))
+            throw std::invalid_argument(std::string(attention_schedule) + " requires value 1 under FAST or TURBO");
+        weights.attention_candidate = weights.qkvr == lowprec::TensorWeight::e4m3_row || weights.qkvr == w6 ||
+                                      weights.wo == lowprec::TensorWeight::e4m3_row || weights.wo == w6;
+    }
     return weights;
 }
 

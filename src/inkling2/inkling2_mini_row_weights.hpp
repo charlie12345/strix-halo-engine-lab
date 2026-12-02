@@ -65,9 +65,10 @@ public:
             if (const auto status = weight::subslice(tensor->payload, {0U, std::uint64_t{n} * k * sizeof(std::uint16_t)},
                                                      rows); !status)
                 throw std::runtime_error(status.detail);
-            const auto packed = schedule != lowprec::TensorSchedule::incumbent
+            const auto packed = format == lowprec::TensorWeight::w6_group32
                 ? w6_pack.find(full_name, *tensor, n, k) : std::nullopt;
-            auto image = Image::load(format, device, rows, n, k, stream, formats.activation8, schedule, packed);
+            auto image = Image::load(format, device, rows, n, k, stream, formats.activation8, schedule, packed,
+                                     formats.attention_candidate);
             image->include_workspace(scratch, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
@@ -77,6 +78,7 @@ public:
         if (formats.head != lowprec::TensorWeight::bf16)
             head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth, head_rows,
                         formats.w6_head ? w6_decode : incumbent);
+        bool native_fp8_attention = false;
         if (formats.attention()) {
             for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
                 const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -86,10 +88,11 @@ public:
                     const auto format = mini_projection_format(formats, role);
                     if (format == lowprec::TensorWeight::bf16) continue;
                     const auto spec = mini_attention_projection_spec(role);
-                    const auto schedule = !formats.w6_attention ? incumbent :
-                        role == MiniAttentionProjection::output ? w6_attention_output : w6_decode;
+                    const auto schedule = formats.w6_attention && role == MiniAttentionProjection::output
+                        ? w6_attention_output : attention;
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
                                        spec.output_width, spec.input_width, max_rows, schedule);
+                    native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
                 }
             }
         }
@@ -100,6 +103,9 @@ public:
                   << " source_bytes " << source_bytes
                   << " workspace_bytes " << scratch.bytes()
                   << " activation " << (formats.activation8 ? lowprec::kTensorW8A8Identity : "bf16")
+                  << " attention_schedule " << (formats.attention_candidate
+                      ? lowprec::kTensorAttentionIdentity : "incumbent")
+                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16")
                   << '\n';
     }
 

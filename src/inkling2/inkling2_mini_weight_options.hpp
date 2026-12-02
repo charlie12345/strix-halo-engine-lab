@@ -50,7 +50,8 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
          tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
          tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),
          tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip);
-    return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft);
+    return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft,
+                                    kMiniTensorAttentionSchedule);
 }
 
 struct MiniWeightOptions {

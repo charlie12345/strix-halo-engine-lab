@@ -160,9 +160,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 40U,
-            "W4A4, down image, prepared round fold, narrow experts, affine experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows, the dense A4W4 row, the block-scaled MoE decode candidate the tensor W8A8 row and three TURBO W6 rows");
+    require(mini::kMiniProfile.table.size() == 41U, "Inkling profile includes the pending tensor attention schedule");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -1436,6 +1434,24 @@ void test_tensor_formats() {
                 hip.qkvr == TensorWeight::e4m3_row && hip.wo == TensorWeight::e4m3_row,
                 "FAST and TURBO use the backend's TOML formats");
         require(!cuda.activation8 && !hip.activation8, "weight candidates retain A16 without a receipt");
+        require(!cuda.attention_candidate && !hip.attention_candidate, "attention schedule is pending by default");
+
+        auto optimized = inputs(name);
+        optimized.env = [](const char* key) -> const char* {
+            const std::string_view flag(key);
+            if (flag == "STRIX_ROW_WEIGHT_ATTENTION") return "1";
+            if (flag == "STRIX_INK_TENSOR_ATTENTION") return "1";
+            return nullptr;
+        };
+        const auto on = profile::resolve(mini::kMiniProfile, optimized);
+        optimized.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
+        };
+        const auto off = profile::resolve(mini::kMiniProfile, optimized);
+        require(mini::mini_tensor_weights(on, false).attention_candidate &&
+                mini::mini_tensor_weights(on, true).attention_candidate &&
+                !mini::mini_tensor_weights(off, false).attention_candidate &&
+                on.fingerprint() != off.fingerprint(), "separate identity for the pending attention schedule");
 
         for (const std::string_view flag : {"STRIX_INK_TENSOR_HEAD", "STRIX_INK_TENSOR_ATTENTION",
                                            "STRIX_INK_TENSOR_DRAFT"}) {

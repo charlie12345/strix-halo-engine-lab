@@ -331,6 +331,7 @@ inline constexpr std::string_view kMiniWideGroupedMoe = "inkling2-mini-wide-grou
 inline constexpr std::string_view kMiniBlockScaledMoeDecode = "inkling2-mini-block-scaled-moe-decode@1";
 inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@1";
 inline constexpr std::string_view kMiniTensorAttention = "inkling2-mini-tensor-attention@1";
+inline constexpr std::string_view kMiniTensorAttentionSchedule = "inkling2-mini-tensor-attention-schedule@2";
 inline constexpr std::string_view kMiniTensorDraft = "inkling2-mini-tensor-draft@1";
 inline constexpr std::string_view kMiniTensorW8A8 = "inkling2-mini-tensor-w8a8@1";
 inline constexpr std::string_view kMiniW6Head = "inkling2-mini-w6-head@1";
@@ -340,7 +341,7 @@ inline constexpr std::string_view kMiniW6Draft = "inkling2-mini-w6-draft@1";
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
 
-inline constexpr std::array<profile::Lever, 40> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 41> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -504,6 +505,8 @@ inline constexpr std::array<profile::Lever, 40> kMiniLevers{{
                                 kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION", "tensor-attention-e4m3-row@1",
                                 kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniTensorAttentionSchedule, "STRIX_ROW_WEIGHT_ATTENTION",
+                                lowprec::kTensorAttentionIdentity, kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT", "tensor-draft-int8-row@1",
                                 kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,

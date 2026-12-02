@@ -1022,7 +1022,9 @@ bool SessionRuntime::unpin_turn_cache(const std::string& keep) { return impl_->c
 session::Capabilities SessionRuntime::capabilities() const { return impl_->caps; }
 void SessionRuntime::configure_api(ApiConfig& c) const {
     const auto caps = capabilities();
-    c.sampling_policy = "reject"; c.engine_progress = true;
+    if (c.sampling_policy != "sampling-v1" || !caps.temperature || !caps.seed)
+        c.sampling_policy = "reject";
+    c.engine_progress = true;
     c.engine_constraints = caps.constraints; c.engine_thinking_budget = caps.thinking_budget;
     c.engine_logprobs = caps.logprobs; c.engine_logit_transforms = caps.logit_transforms;
     c.engine_sampling_filters = {caps.temperature, caps.top_k, caps.top_p, caps.min_p, caps.seed};

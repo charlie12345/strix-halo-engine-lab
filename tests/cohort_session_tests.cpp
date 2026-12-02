@@ -338,7 +338,15 @@ void exercise_sampling() {
     session.set_fake_clock(1.0);
     auto& runtime = session.runtime();
     sv::ApiConfig api;
+    api.sampling_policy = "sampling-v1";
     session.configure_api(api);
+    check(api.sampling_policy == "sampling-v1", "sampling backend lost the HTTP policy");
+    Backend greedy_backend;
+    sv::GenerationQueue greedy_queue;
+    sv::CohortSession greedy_session(greedy_queue, greedy_backend, config);
+    auto greedy_api = api;
+    greedy_session.configure_api(greedy_api);
+    check(greedy_api.sampling_policy == "reject", "unsupported backend advertised sampling");
     check(api.engine_sampling_filters.temperature && api.engine_sampling_filters.seed &&
           api.engine_sampling_filters.top_k && api.engine_sampling_filters.top_p && api.engine_sampling_filters.min_p,
           "sampling backend did not advertise its executed filters");

@@ -415,6 +415,8 @@ struct CohortDecoder::StepScratch {
     std::vector<std::span<const std::uint32_t>> stops;
     std::vector<std::uint32_t> greedy_keep, resident_usable;
     RowPlanner row_planner;
+    NativeLaneDecoder native_lane;
+    std::unique_ptr<NativeLaneDraftPolicy> native_draft;
     std::vector<std::unique_ptr<MtpSelectionReceipt>> receipts;
 };
 
@@ -517,6 +519,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     }
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n, backend_.supports_decode_overlap());
+    if (config_.make_native_draft_policy) step_scratch_->native_draft = config_.make_native_draft_policy();
 }
 
 void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, std::uint64_t slice_first_chunk) {
@@ -1759,6 +1762,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (speculate && !batch_policy && !plan.decode_lanes.empty())
         spec_rows = std::min(spec_rows, decode_tokens / static_cast<std::uint32_t>(plan.decode_lanes.size()));
     const bool resident_scope = speculate && !batch_policy && live_lanes == 1U && !any_ride;
+    const bool native_scope = live_lanes == 1U && !any_ride &&
+        resolve_decode_route(config_.decode_route, live_lanes) == DecodeRoute::native;
+    const auto native_rows = native_scope ? std::min(decode_tokens, backend_.rows_per_forward()) : 0U;
     for (const auto id : plan.decode_lanes) {
         Lane& l = *lanes_[id];
         l.decoded = true;  // a decode pass (round or speculator step) runs for it in this step
@@ -1770,15 +1776,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         const bool try_resident = resident_scope && (!l.sampler || config_.sampled_drafts) &&
             backend_.resident_draft_available(l.sampler != nullptr);
-        if (speculate && !batch_policy && !l.request.selection && (greedy || try_resident || coupled_window)) {
+        const bool use_native = native_scope && !l.request.selection && native_rows != 0U &&
+            (greedy || (l.sampler && l.sampler->coupled() && backend_.samples_policy_on_device(l.sampler->policy())));
+        if (use_native || (speculate && !batch_policy && !l.request.selection &&
+                           (greedy || try_resident || coupled_window))) {
             const double s0 = now_ms();
             const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
             const std::uint64_t room_pos = backend_.max_positions() - l.position;
             const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
-            const auto room = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>({left, room_pos, lane_spec_rows_, window, spec_rows}));
+            const auto available = use_native ? native_rows : std::min(lane_spec_rows_, spec_rows);
+            const auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
             exec::ResidentDraftVerifyOutput native{};
-            if (try_resident && room > 1U) {
+            if (!use_native && try_resident && room > 1U) {
                 try {
                     native = backend_.resident_draft_step(id, l.pending, l.position, room, l.request.stop, l.sampler.get());
                 } catch (const std::runtime_error& ex) {
@@ -1786,11 +1795,23 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     continue;
                 }
             }
-            if (native.keep != 0U || (!lane_speculation.model_only && (greedy || coupled_window))) {
+            if (use_native || native.keep != 0U || (!lane_speculation.model_only && (greedy || coupled_window))) {
                 spec::StepRecord record{};
                 std::vector<std::uint32_t> legacy_ids;
                 std::span<const std::uint32_t> out;
-                if (native.keep != 0U) {
+                if (use_native) {
+                    if (l.speculator && l.speculator->active()) l.speculator->suspend();
+                    try {
+                        auto* draft_policy = !l.sampler || l.sampled_drafts ? round.native_draft.get() : nullptr;
+                        record = round.native_lane.step(backend_, draft_policy,
+                            {l.order, l.position, id, l.pending, room, l.request.stop, l.sampler.get()});
+                    } catch (const std::runtime_error& ex) {
+                        done.emplace_back(&l, std::string("native lane decode: ") + ex.what());
+                        continue;
+                    }
+                    out = round.native_lane.emitted();
+                    ++l.result.native_steps;
+                } else if (native.keep != 0U) {
                     if (native.status != exec::ResidentDraftVerifyStatus::committed || native.keep > room ||
                         native.proposed >= room || native.proposed >= exec::kResidentDraftVerifyRows ||
                         native.keep > exec::kResidentDraftVerifyRows || native.frontier != l.position + native.keep)
@@ -1813,8 +1834,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 }
                 if (record.emitted == 0U || out.empty() || out.size() > room)
                     throw std::logic_error("cohort decoder: lane speculation produced an invalid window");
-                ++lane_spec_steps_;
-                ++l.spec_steps;
+                if (!use_native) {
+                    ++lane_spec_steps_;
+                    ++l.spec_steps;
+                }
                 rows_ += record.rows;
                 spec_physical += record.rows;
                 if (receipt_on)

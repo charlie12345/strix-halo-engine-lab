@@ -633,7 +633,7 @@ StepRecord BlockSpeculator::settle(const Offer& offer, Block&& block, std::span<
     const auto emitted = greedy.first(keep);
     ++steps_;
     drafter_->observe(block, keep - 1U, verify_ms, emitted, offer.params.context);
-    if (arms_) arms_->end_pass(offer.arm, emitted, block.draft_ms + verify_ms);
+    if (arms_) arms_->end_pass(offer.arm, emitted, block.draft_ms + verify_ms, {}, !block.drafts.empty());
     return record(block, offer.params.context, keep - 1U, verify_ms, greedy, emitted);
 }
 
@@ -721,7 +721,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         // The accepted drafts are equal to the target picks by construction.
         emitted = std::span(greedy_).first(accepted + 1U);
         drafter_->observe(block, accepted, verify_ms, emitted, params.context);
-        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0);
+        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, {}, !block.drafts.empty());
     } else {
         if (launched_rows != 0) throw std::logic_error("block speculator: verify pre-launched for a tree block");
         block.tree_rows(anchor_, tree_);
@@ -736,7 +736,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         emitted = tree_emitted;
         r.sibling_taken = acc.sibling;
         drafter_->observe(block, accepted, verify_ms, emitted, params.context, acc.path);
-        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path);
+        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path, !block.drafts.empty());
     }
     if (wide_copy_) wide_copy_->finish_cycle(emitted, wide ? block.copy : 0, wide ? accepted : 0);
     r = record(block, params.context, accepted, verify_ms, greedy_, emitted, r.sibling_taken);

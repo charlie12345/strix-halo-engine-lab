@@ -1,4 +1,6 @@
 #include "strix/serve/replicated_cohort.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include "strix/pair/lockstep.hpp"
 #include "strix/session/kv.hpp"
@@ -599,11 +601,22 @@ bool ReplicatedCohort::proposal_is_local(std::uint32_t lane, std::uint32_t room)
     return local_.proposal_is_local(lane, room);
 }
 
+bool lead_owns_proposal_round(std::span<const CohortProposal> lanes) noexcept {
+    return std::ranges::all_of(lanes, [](const CohortProposal& lane) {
+        return spec::pair_round::slot_drafter_rank(lane.lane, 2U) == 0U;
+    });
+}
+
+bool local_slot_proposal_rounds_enabled() {
+    return envcfg::flag("STRIX_SERVE_LOCAL_SLOT_PROPOSALS", true, EnvFlagMatch::exact);
+}
+
 void ReplicatedCohort::propose_round(std::span<const CohortProposal> lanes) {
     if (local_.proposal_round_is_local(lanes)) return;
     // a two-rank drafter runs the round's pass on both ranks; a rank 0 drafter is a query like propose; a backend
     // without a round (the default no-op) sends nothing
-    if (options_.collective_reads && !options_.local_proposals && local_.proposes_in_round()) {
+    if (options_.collective_reads && !options_.local_proposals && local_.proposes_in_round() &&
+        !(options_.local_slot_proposal_rounds && lead_owns_proposal_round(lanes))) {
         body_.clear();
         for (const auto& p : lanes) {
             const auto words = proposal_words(p);

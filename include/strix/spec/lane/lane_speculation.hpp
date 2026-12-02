@@ -32,6 +32,7 @@ public:
         return !sampled || (sampler_ && backend_.reads_window_rows());
     }
     void set_first_position(std::uint64_t position) override { first_position_ = position; }
+    void set_stops(std::span<const std::uint32_t> stops) { stops_ = stops; }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override;
     void commit(std::uint32_t k) override;
     // A verified window waits for its commit (never true between two speculator steps).
@@ -43,8 +44,39 @@ private:
     std::uint32_t lane_;
     TokenSampler* sampler_;
     std::uint64_t first_position_ = 0;
+    std::span<const std::uint32_t> stops_;
     std::uint32_t rows_ = 0;  // rows of the open window (0 = none)
     bool device_selected_ = false;
+};
+
+struct NativeLaneRequest {
+    std::uint64_t id;
+    std::uint64_t position;
+    std::uint32_t lane;
+    std::uint32_t anchor;
+    std::uint32_t room;  // target rows including the anchor
+    std::span<const std::uint32_t> stops;
+    TokenSampler* sampler;
+};
+
+class NativeLaneDraftPolicy {
+public:
+    virtual ~NativeLaneDraftPolicy() = default;
+    [[nodiscard]] virtual bool plan(const NativeLaneRequest&) = 0;
+    [[nodiscard]] virtual std::uint32_t choose_rows(const NativeLaneRequest&, std::span<const double> probability) = 0;
+    virtual void observe(const NativeLaneRequest&, const spec::StepRecord&) = 0;
+};
+
+// One native target window with the cohort's pending token and committed frontier. Reuse row storage across rounds.
+class NativeLaneDecoder {
+public:
+    spec::StepRecord step(CohortBackend&, NativeLaneDraftPolicy*, const NativeLaneRequest&);
+    [[nodiscard]] std::span<const std::uint32_t> emitted() const { return std::span(top_).first(kept_); }
+
+private:
+    std::vector<std::uint32_t> rows_, drafts_, top_;
+    std::vector<double> probability_;
+    std::size_t kept_ = 0;
 };
 
 // The speculator of one lane for one request. start() begins (or resumes) speculating, step() runs one verify +

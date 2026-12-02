@@ -774,6 +774,41 @@ void test_probe_drafts() {
     }
 }
 
+void test_reprobe_after_plain_base() {
+    sp::ArmSelectorConfig cfg;
+    cfg.min_arm_passes = cfg.probe_passes;
+    cfg.reprobe_plain_every = 16U;
+    cfg.retire_after = 0U;
+    cfg.probe_loss = 0.0;
+    for (const bool lookup_proposes : {false, true}) {
+        sp::ArmSelector selector(cfg);
+        const auto model = selector.add("model");
+        const auto lookup = selector.add("lookup");
+        selector.set_base(lookup);
+        const std::uint32_t one[] = {7U}, three[] = {7U, 8U, 9U};
+        for (std::uint32_t pass = 0; pass < cfg.min_arm_passes; ++pass) {
+            AS_CHECK(selector.begin_pass() == model, "cold model left after %u samples", pass);
+            selector.end_pass(model, one, 10.0);
+        }
+        AS_CHECK(selector.active() == lookup, "slow model should yield to the base");
+        for (std::uint32_t pass = 0; pass < cfg.reprobe_plain_every; ++pass) {
+            AS_CHECK(selector.begin_pass() == lookup, "premature re-probe after %u base passes", pass);
+            selector.end_pass(lookup, one, 3.0, {}, lookup_proposes);
+        }
+        if (lookup_proposes) {
+            AS_CHECK(selector.begin_pass() == lookup, "the anchor-only exception interrupted the lookup drafter");
+            continue;
+        }
+        for (std::uint32_t pass = 0; pass < cfg.probe_passes; ++pass) {
+            AS_CHECK(selector.begin_pass() == model, "model probe cut before measuring pass %u", pass);
+            if (pass < 2U) selector.end_pass(model, one, 10.0);
+            else selector.end_pass(model, three, 2.0);
+        }
+        AS_CHECK(selector.active() == model && selector.switches() == 1U,
+                 "model did not recover when the completion regime changed");
+    }
+}
+
 int main() {
     test_plain_skip_schedule();
     test_config_refused();
@@ -797,6 +832,7 @@ int main() {
     test_retirement();
     test_retired_follow();
     test_probe_drafts();
+    test_reprobe_after_plain_base();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

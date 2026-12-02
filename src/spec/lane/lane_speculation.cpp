@@ -5,6 +5,7 @@
 #include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 
 namespace strix::serve {
@@ -65,7 +66,7 @@ spec::StepRecord LaneSpeculator::Linear::finish(std::span<const std::uint32_t> g
     const auto accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(block_.drafts, greedy, stops));
     const auto kept = greedy.first(accepted + 1);
     selector_.drafter(arm_).observe(block_, accepted, verify_ms, kept, context_);
-    selector_.end_pass(arm_, kept, selector_.now_ms() - started_ms_);
+    selector_.end_pass(arm_, kept, selector_.now_ms() - started_ms_, {}, !block_.drafts.empty());
     anchor_ = kept.back();
     emitted.assign(kept.begin(), kept.end());
     rows_.clear();
@@ -98,7 +99,7 @@ void CohortLaneTarget::verify(std::span<const std::uint32_t> tokens, std::vector
                 if (backend_.samples_policy_on_device(sampler_->policy()))
                     return backend_.sample_row(lane_, row, *sampler_, position);
                 return sampler_->decide(backend_.read_row_logits(lane_, row), position, nullptr).token;
-            });
+            }, stops_);
         } catch (...) {
             try { backend_.discard_verify(); } catch (...) {}
             rows_ = 0;
@@ -116,6 +117,54 @@ void CohortLaneTarget::commit(std::uint32_t k) {
         device_selected_ = false;
     }
     rows_ = 0;
+}
+
+spec::StepRecord NativeLaneDecoder::step(CohortBackend& backend, NativeLaneDraftPolicy* policy,
+                                         const NativeLaneRequest& request) {
+    if (request.room == 0U) throw std::logic_error("native lane decode needs a target row");
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](auto start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    spec::StepRecord record;
+    kept_ = 0U;
+    rows_.assign(1U, request.anchor);
+    const bool draft = policy && request.room > 1U && policy->plan(request);
+    if (draft) {
+        const auto start = Clock::now();
+        const CohortProposal proposal{request.lane, request.room - 1U, 0U, request.position, request.anchor,
+            request.sampler ? CohortOutput::sampled : CohortOutput::greedy, request.sampler};
+        backend.propose_round(std::span(&proposal, 1U));
+        drafts_.clear();
+        probability_.clear();
+        backend.propose(proposal, drafts_, probability_);
+        if (drafts_.size() > proposal.room || drafts_.size() != probability_.size())
+            throw std::logic_error("native lane decode received an invalid proposal");
+        if (!drafts_.empty()) {
+            const auto rows = policy->choose_rows(request, probability_);
+            if (rows == 0U || rows > drafts_.size() + 1U)
+                throw std::logic_error("native lane window exceeds its offer");
+            rows_.insert(rows_.end(), drafts_.begin(), drafts_.begin() + (rows - 1U));
+        }
+        record.draft_ms = elapsed(start);
+    }
+    CohortLaneTarget target(backend, request.lane, request.sampler);
+    target.set_first_position(request.position + 1U);
+    target.set_stops(request.stops);
+    const auto start = Clock::now();
+    target.verify(rows_, top_);
+    const auto offered = std::span(rows_).subspan(1U);
+    const auto accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(offered, top_, request.stops));
+    target.commit(accepted + 1U);
+    kept_ = accepted + 1U;
+    record.verify_ms = elapsed(start);
+    record.rows = static_cast<std::uint32_t>(rows_.size());
+    record.proposed = record.rows - 1U;
+    record.emitted = accepted + 1U;
+    record.accepted = accepted;
+    record.source = record.proposed != 0U ? spec::Source::model : spec::Source::serial;
+    if (policy) policy->observe(request, record);
+    return record;
 }
 
 void LaneSpeculator::Chain::attach(spec::ChainDrafter* target) {
@@ -227,8 +276,8 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
     // The selector runs on the lane drafters' clock (the engine's tuning; default steady_clock, as the command line's).
     spec::BlockConfig tuned;
     backend_.tune_lane_speculation(tuned);
-    spec::ArmSelectorConfig policy;
-    policy.clock_ms = tuned.clock_ms;
+    auto policy = config_.arm_selector;
+    if (tuned.clock_ms) policy.clock_ms = tuned.clock_ms;
     selector_.emplace(std::move(policy));
     for (const auto& offer : offered) {
         auto& arm = *arms_.emplace_back(std::make_unique<Arm>());
@@ -334,6 +383,7 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
 spec::StepRecord LaneSpeculator::step(std::vector<std::uint32_t>& out, const spec::StepParams& params) {
     if (!active_ || !speculator_) throw std::logic_error("lane speculator: step while not active");
     const std::size_t before = out.size();
+    target_.set_stops(params.stop_tokens);
     const auto record = speculator_->step(out, params);
     seen_ += out.size() - before;  // the drafter committed the emitted ids (the last one is the new anchor)
     return record;

@@ -502,9 +502,13 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         envcfg::flag("STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP", true, EnvFlagMatch::exact);
     config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX",
         config_.device_greedy_prefix || backend_.prefers_device_greedy_prefix());
-    kv_preemption_ = config_.lane_home == nullptr && !backend_.live_decode_weight_routes() &&
-        backend_.supports_kv_recompute() && envcfg::flag("STRIX_SERVE_KV_PREEMPTION", true, EnvFlagMatch::exact);
-    if (!config_.lane_home && !backend_.live_decode_weight_routes() && paged_prefix_enabled() &&
+    const bool live_weights = backend_.live_decode_weight_routes();
+    const bool stable_prompt_kv = backend_.supports_decode_independent_prompt_kv();
+    if (!config_.lane_home && envcfg::flag("STRIX_SERVE_KV_PREEMPTION", true, EnvFlagMatch::exact)) {
+        if (!live_weights && backend_.supports_kv_recompute()) kv_replay_ = KvReplay::full;
+        else if (stable_prompt_kv) kv_replay_ = KvReplay::prompt;
+    }
+    if (!config_.lane_home && (!live_weights || stable_prompt_kv) && paged_prefix_enabled() &&
         backend_.paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows &&
         config_.prompt_slice % attn::kv_grouped_rows::prefix_page_rows == 0U) {
         if (const auto bytes = backend_.paged_prefix_budget(); bytes != 0U)
@@ -708,7 +712,7 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
 }
 
 bool CohortDecoder::preempt_waiter(bool slots_full) {
-    if (!kv_preemption_ || waiting_.empty()) return false;
+    if (kv_replay_ == KvReplay::none || waiting_.empty()) return false;
     const auto& head = waiting_.front();
     const auto free_bytes = config_.memory_budget == 0U ? head.bytes : config_.memory_budget - used_bytes_;
     const auto need = head.bytes > free_bytes ? head.bytes - free_bytes : 0U;
@@ -719,8 +723,11 @@ bool CohortDecoder::preempt_waiter(bool slots_full) {
     std::vector<std::uint32_t> victims;
     for (std::uint32_t slot = 0U; slot < lanes_.size(); ++slot) {
         const auto* lane = lanes_[slot].get();
+        // A decode suffix may span multiple weight images. Only evict a
+        // prompt-only lane if the backend cannot replay the whole suffix.
         if (lane && lane->order > head.order && lane->prompt_start == 0U && lane->prompt_read > 0U &&
-            !lane->sampler && !lane->request.selection && !lane->request.turn && !lane->riding)
+            !lane->sampler && !lane->request.selection && !lane->request.turn && !lane->riding &&
+            (kv_replay_ == KvReplay::full || (lane->position == lane->prompt_read && lane->request.traits.empty())))
             victims.push_back(slot);
     }
     // Older requests can displace younger ones. The same two requests
@@ -1536,7 +1543,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (const auto i : group) {
             Lane& m = *lanes_[static_cast<std::size_t>(i)];
             const std::uint64_t rows = m.prompt_left();
-            if (kv_preemption_) m.prompt_replay.push_back({static_cast<std::size_t>(rows),
+            if (kv_replay_ != KvReplay::none) m.prompt_replay.push_back({static_cast<std::size_t>(rows),
                 {m.request.prompt.size(), m.result.weight_extent, true}});
             prompt_rows += rows;
             prefill_rows_ += rows;
@@ -1597,7 +1604,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // a ~280-row lane prompt priced the first piece of an 8K prompt at ~2 s against a 1000 ms target).
         if (one_pass && prompt_rows != 0U && prompt_rows >= std::max<std::uint64_t>(config_.prompt_slice_decoding, 1U))
             last_row_ms_ = std::max(0.0, prompt_ms - config_.prompt_pass_fixed_ms) / static_cast<double>(prompt_rows);
-        if (kv_preemption_ && !l.riding) l.prompt_replay.push_back({static_cast<std::size_t>(prompt_rows),
+        if (kv_replay_ != KvReplay::none && !l.riding) l.prompt_replay.push_back({static_cast<std::size_t>(prompt_rows),
             {l.request.prompt.size(), l.result.weight_extent, prompt_rows == l.prompt_left()}});
         l.prompt_read += prompt_rows;
         l.position += prompt_rows;
@@ -2449,7 +2456,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const bool advance_greedy = decode_advance_enabled() && !round.lookahead.empty() &&
         riders.empty() && waiting_.empty() && external_queued == 0U && tokens.size() == n &&
-        !backend_.live_decode_weight_routes() &&
+        (!backend_.live_decode_weight_routes() || n > 1U) &&
         std::ranges::none_of(lanes_, [](const auto& lane) { return lane && (lane->prompt_left() || lane->first_due); }) &&
         std::ranges::all_of(run, [&](const Lane* lane) {
             return !lane->sampler && !lane->request.selection && !lane->speculator && !lane->drafter &&

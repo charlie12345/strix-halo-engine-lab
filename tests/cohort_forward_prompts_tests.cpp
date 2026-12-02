@@ -59,6 +59,10 @@ public:
     std::uint32_t max_positions() const override { return 4096; }
     bool prefill_emits_first() const override { return whole_; }
     bool supports_kv_recompute() const override { return true; }
+    bool live_decode_weight_routes() const override { return live_weights; }
+    bool supports_decode_independent_prompt_kv() const override { return live_weights; }
+
+    bool live_weights = false;
 
     ForwardPromptRows forward_prompt_rows() const override { return limits_; }
     PromptPieceRule prompt_piece_rule() const override { return pieces; }
@@ -258,14 +262,15 @@ void chunked_burst(bool whole, bool on) {
     }
 }
 
-void pressure_recomputes_committed_rows(bool whole) {
+void pressure_recomputes_committed_rows(bool whole, bool live_weights = false, bool prompt_victim = false) {
     MixBackend be(3U, 8U, {}, whole);
+    be.live_weights = live_weights;
     CohortConfig cfg;
     cfg.admission = QueueSelection::short_first;
     cfg.context_draft = false;
     cfg.forward_prompts = false;
     cfg.max_draft = 0U;
-    cfg.prompt_slice = 8U;
+    cfg.prompt_slice = prompt_victim ? 1U : 8U;
     cfg.max_num_batched_tokens = 4U;
     cfg.position_bytes = 1U;
     cfg.memory_budget = 26U;
@@ -273,9 +278,9 @@ void pressure_recomputes_committed_rows(bool whole) {
 
     // The older waiter cannot fit while the first request is live, even if it
     // displaces the younger request. The younger lane starts emitting meanwhile.
-    const auto first = request(1U, 2U, 8U, 1U);
-    const auto oldest_waiter = request(2U, 16U, 5U, 2U);
-    const auto younger = request(3U, 2U, 12U, 3U);
+    const auto first = request(1U, 2U, prompt_victim ? 4U : 8U, 1U);
+    const auto oldest_waiter = request(2U, prompt_victim ? 17U : 16U, 5U, 2U);
+    const auto younger = prompt_victim ? request(3U, 12U, 2U, 3U) : request(3U, 2U, 12U, 3U);
     dec.submit(first);
     dec.step();
     dec.submit(oldest_waiter);
@@ -284,13 +289,23 @@ void pressure_recomputes_committed_rows(bool whole) {
 
     const auto finished = dec.take_finished();
     check(finished.size() == 3U, "preemption completes each request once");
-    check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > younger.prompt.size() + 1U,
-          "the oldest waiter displaces a decoding lane and rebuilds its prompt and decode suffix");
     const auto chunked = strix::envcfg::flag("STRIX_SERVE_CHUNKED_KV_RECOMPUTE", true, strix::EnvFlagMatch::exact);
-    if (!chunked) check(be.max_verify_rows == 1U, "recompute OFF uses one target row at a time");
-    else if (unified_token_budget_enabled()) check(be.max_verify_rows == 4U, "recompute fills the shared token budget");
-    else check(be.max_verify_rows > 1U && be.max_verify_rows <= be.rows_per_forward(),
-               "recompute follows the backend capacity with the shared budget OFF");
+    const bool preempt = strix::envcfg::flag("STRIX_SERVE_KV_PREEMPTION", true, strix::EnvFlagMatch::exact);
+    if (!preempt || (live_weights && !prompt_victim)) {
+        check(dec.preemptions() == 0U && dec.recomputed_kv_rows() == 0U,
+              "a decode suffix spanning weight routes cannot be preempted");
+    } else if (prompt_victim) {
+        check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > 0U &&
+              dec.recomputed_kv_rows() < younger.prompt.size() && be.max_verify_rows == 1U,
+              "a lane using live weights can rebuild its partial prompt without replaying decode");
+    } else {
+        check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > younger.prompt.size() + 1U,
+              "the oldest waiter displaces a decoding lane and rebuilds its prompt and decode suffix");
+        if (!chunked) check(be.max_verify_rows == 1U, "recompute OFF uses one target row at a time");
+        else if (unified_token_budget_enabled()) check(be.max_verify_rows == 4U, "recompute fills the shared token budget");
+        else check(be.max_verify_rows > 1U && be.max_verify_rows <= be.rows_per_forward(),
+                   "recompute follows the backend capacity with the shared budget OFF");
+    }
     for (const auto* q : {&first, &oldest_waiter, &younger}) {
         const auto it = std::ranges::find(finished, q->id, &CohortResult::id);
         check(it != finished.end() && it->error.empty() && it->ids == solo(*q),
@@ -771,7 +786,11 @@ int main() {
         for (bool on : {false, true}) chunked_burst(whole, on);
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
-    for (bool whole : {false, true}) pressure_recomputes_committed_rows(whole);
+    for (bool whole : {false, true}) {
+        pressure_recomputes_committed_rows(whole);
+        pressure_recomputes_committed_rows(whole, true);
+        pressure_recomputes_committed_rows(whole, true, true);
+    }
     unified_token_budget();
     separate_prefill_budget(false, false, 4U);
     separate_prefill_budget(true, false, 4U);

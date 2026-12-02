@@ -369,10 +369,16 @@ inline MiniServeCohort make_mini_device_cohort(
                                                 decoder->max_mixed_rows()});
             const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             const auto round_rows = row_plan.round_rows(offered_round);
+            const bool request_weights = weight_selection.per_request && calibrated;
+            // The governed HIP FAST pack changes only decode. Bind its ordinary
+            // BF16 prompt identity when no alternate prompt arithmetic is selected.
+            if (kServeHip && request_weights && decode_only_pack && opt.tier == profile::Name::fast &&
+                opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
+                !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
+                decoder->bind_decode_only_weight_routes();
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
-            const bool request_weights = weight_selection.per_request && calibrated;
             candidate->bind_request_weights(
                 [request_weights, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
                  cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
@@ -434,7 +440,8 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto ready_memory = mini_gpu::memory_info();
     serve::measure_startup("prefix_cache_budget", [&] {
         cohort->set_paged_prefix_budget(serve::resident_prefix_budget(
-            opt.tier == profile::Name::standard, cohort->paged_kv_block_rows(), ready_memory.free, ready_memory.total,
+            opt.tier == profile::Name::standard || cohort->supports_decode_independent_prompt_kv(),
+            cohort->paged_kv_block_rows(), ready_memory.free, ready_memory.total,
             slot_budget.device_limit, slot_budget.kv_limit, slot_bytes, lanes, opt.conversation_cache_bytes));
     });
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context

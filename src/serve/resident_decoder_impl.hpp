@@ -774,8 +774,9 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         const auto replay_capacity = backend_.packed_decode() && rows <= kCohortPassRows
             ? std::min(decode_rows_, kCohortPassRows) : rows;
         const auto pass_slots = slots.subspan(first, rows);
+        const bool incumbent_cohort = !backend_.lowbit_applies(kind, rows, lanes);
         const bool can_advance = !reads_scores && rows == lanes &&
-            backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots);
+            backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots, incumbent_cohort);
         bool head_due = false;
         CohortDecodeReplay replay;
         const auto output = [this, screened, rows, hidden, scores, logits, can_advance] {
@@ -1040,7 +1041,8 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         cohort_lanes_.push_back({slots[row], groups_[row].state->committed(), ids[row]});
     const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
     Forward forward(backend_, workspace());
-    const bool can_advance = !reads_scores && rows == width && reserve_decode_advance(slots);
+    const bool can_advance = !reads_scores && rows == width &&
+        reserve_decode_advance(slots, !backend_.lowbit_chunk());
     const bool capture_output = cohort_policy_.capture_output && rows == width;
     const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
                                                          : exec::CohortEpilogue::scores;

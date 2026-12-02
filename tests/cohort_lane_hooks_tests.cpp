@@ -182,6 +182,14 @@ public:
         return positions >= 916U && positions <= 2141U ? "compact" : "incumbent";
     }
 
+    bool live_decode_weight_routes() const override { return live_weights; }
+    bool supports_decode_independent_prompt_kv() const override { return stable_prompt_kv; }
+    const char* request_weight_route_scoped(std::uint32_t lane, const CohortPrefillScope& scope) override {
+        if (!live_weights) return CohortBackend::request_weight_route_scoped(lane, scope);
+        check(scope.final, "live weight routes are selected at decode");
+        return scope.live_lanes == 1U ? "compact" : "incumbent";
+    }
+
     std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
         if (cache_budget != 0U) return 0U;
         if (track_weight_routes) check(request_extents.size() == ++restores, "route selected before prefix restore");
@@ -248,6 +256,7 @@ public:
     std::uint64_t cache_budget = 0U;
     unsigned prefix_captures = 0U;
     bool reject_prefix_restore = false;
+    bool live_weights = false, stable_prompt_kv = false;
     std::vector<std::uint32_t> restored_lanes;
     bool drafts_on = false, track_weight_routes = false, in_pass = false;
     bool record_advance = false;
@@ -290,10 +299,13 @@ std::map<std::uint64_t, CohortResult> run_all(CohortDecoder& dec) {
     return out;
 }
 
-void test_paged_prefix() {
-    const bool enabled = strix::envcfg::flag("STRIX_SERVE_PAGED_PREFIX", true, strix::EnvFlagMatch::exact);
+void test_paged_prefix(bool live_weights, bool stable_prompt_kv) {
+    const bool enabled = (!live_weights || stable_prompt_kv) &&
+        strix::envcfg::flag("STRIX_SERVE_PAGED_PREFIX", true, strix::EnvFlagMatch::exact);
     HookBackend backend(4, 64);
     backend.cache_budget = 4096U;
+    backend.live_weights = live_weights;
+    backend.stable_prompt_kv = stable_prompt_kv;
     CohortConfig config;
     config.prompt_slice = 16U;
     config.context_draft = false;
@@ -318,6 +330,11 @@ void test_paged_prefix() {
     result = run_all(decoder);
     check(result.at(warm.id).restored == (enabled ? 32U : 0U) && result.at(warm.id).ids == solo(warm),
           "paged warm: longest prefix after producer release and no-store reads");
+    if (live_weights) {
+        const auto* route = result.at(warm.id).weight_route;
+        check(route && std::string_view(route) == "compact",
+              "paged warm: a prefix made in a cohort can feed the singleton decode route");
+    }
     warm.id = 404U;
     warm.reuse = false;
     decoder.submit(warm);
@@ -333,6 +350,8 @@ void test_paged_prefix() {
 
     HookBackend tight(2, 64);
     tight.cache_budget = 352U; // one 16-row entry including its metadata
+    tight.live_weights = live_weights;
+    tight.stable_prompt_kv = stable_prompt_kv;
     CohortDecoder tight_decoder(tight, config);
     auto old = request(406U, 27U, 4U, 4U);
     auto recent = request(407U, 27U, 4U, 5U);
@@ -378,6 +397,35 @@ void test_decode_advance_admission() {
           "decode advance: host sampling still reads its rows");
     check(std::ranges::none_of(backend.advance, [](bool advance) { return advance; }),
           "decode advance: keep host sampling on its normal completion");
+}
+
+void test_decode_advance_live_weights() {
+    HookBackend backend(2, 16);
+    backend.record_advance = true;
+    backend.live_weights = true;
+    CohortConfig config;
+    config.context_draft = false;
+    CohortDecoder decoder(backend, config);
+    const auto short_request = request(98U, 3U, 6U, 4U);
+    const auto long_request = request(99U, 3U, 10U, 5U);
+    decoder.submit(short_request);
+    decoder.submit(long_request);
+    const auto result = run_all(decoder);
+    const bool expect_advance = decode_advance_enabled() && strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE");
+    check(backend.verify_shapes.size() == backend.advance.size(), "live weights: one advance decision per verify");
+    bool advanced = false;
+    for (std::size_t step = 0; step < backend.advance.size(); ++step) {
+        if (!backend.advance[step]) continue;
+        check(backend.verify_shapes[step].size() == 2U, "live weights: only wide incumbent rounds may advance");
+        advanced = true;
+    }
+    check(advanced == expect_advance, "live weights: advance through the stable wide regime");
+    const auto& wide = result.at(short_request.id);
+    const auto& tail = result.at(long_request.id);
+    check(wide.ids == solo(short_request) && tail.ids == solo(long_request), "live weights: IDs through a width change");
+    check(wide.weight_route && std::string_view(wide.weight_route) == "incumbent" &&
+          tail.weight_route && std::string_view(tail.weight_route) == "mixed",
+          "live weights: incumbent cohort snapshots switch to the compact singleton");
 }
 
 void test_device_drafts(bool context) {
@@ -677,12 +725,15 @@ void test_selection_refusal() {
 
 int main() {
     test_decode_advance_admission();
+    test_decode_advance_live_weights();
     test_device_drafts(false);
     test_device_drafts(true);
     test_uniform_verify_windows(64, 5);
     test_uniform_verify_windows(39, 4);
     test_retained_prefix();
-    test_paged_prefix();
+    test_paged_prefix(false, false);
+    test_paged_prefix(true, false);
+    test_paged_prefix(true, true);
     test_request_weight_routes();
     test_grouped_prompts();
     test_selection(false);

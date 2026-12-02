@@ -372,6 +372,16 @@ public:
             layout_.host_kv_elements_per_plane() == 0U && !calibrated_decode_;
     }
 
+    // The calibrated image is used only for the admitted decode regime.
+    // Ordinary prompt pieces and incumbent wide decode can use their own KV paths.
+    void bind_decode_only_weight_routes() noexcept { decode_only_weight_routes_ = true; }
+
+    [[nodiscard]] bool supports_decode_independent_prompt_kv() const {
+        return decode_only_weight_routes_ && !lowbit_timing_ && layout_.kv_form() == kv::Form::bf16 &&
+            layout_.host_kv_elements_per_plane() == 0U &&
+            paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows;
+    }
+
     void release_slot(unsigned slot) {
         // The cohort calls this after retiring any pending window on the slot.
         if (layout_.paged()) slots_.at(slot)->release_pages();
@@ -418,7 +428,8 @@ public:
     [[nodiscard]] std::uint64_t slot_prefix_bytes(unsigned slot, std::uint64_t rows) {
         auto& owner = *slots_.at(slot);
         const auto* state = owner.active_state();
-        if (layout_.kv_form() != kv::Form::bf16 || calibrated_decode_ || lowbit_timing_ ||
+        if (layout_.kv_form() != kv::Form::bf16 || lowbit_timing_ ||
+            (calibrated_decode_ && !supports_decode_independent_prompt_kv()) ||
             !state || state->poisoned() || state->staged() || rows == 0U ||
             rows % attn::kv_grouped_rows::prefix_page_rows != 0U || rows != state->committed())
             return 0U;
@@ -1646,8 +1657,9 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots) {
-        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() || calibrated_decode_ || lowbit_timing_ ||
+    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent_cohort = false) {
+        const bool stable_image = !calibrated_decode_ || (decode_only_weight_routes_ && incumbent_cohort);
+        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() || !stable_image || lowbit_timing_ ||
             !draft_taps_.span().empty() || cohort_tap_rows_ != 0U || speculative_round_draft_) return false;
         async_rows_.clear();
         for (const auto slot : slots) {
@@ -2094,6 +2106,7 @@ private:
     std::function<std::uint32_t(std::uint64_t, std::uint64_t)> sliced_prefill_arithmetic_;
     bool sliced_prefill_group_ = false;  // set_prompt_integer_rows (empty: no integer class)
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
+    bool decode_only_weight_routes_ = false;
     core::ResidentGreedy greedy_;
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;
     ResidentAsyncDecode async_decode_;

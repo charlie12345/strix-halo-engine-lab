@@ -323,6 +323,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
         config.max_draft_by_live = mini_served_draft_by_live(full_round_depth);
         config.max_draft = backend.max_window(0U) - 1U;
     }
+    config.qualified_schedules.emplace();
     return config;
 }
 

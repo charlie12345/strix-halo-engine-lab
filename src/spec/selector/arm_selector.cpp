@@ -219,14 +219,27 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
 
 void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                            std::span<const std::uint32_t> path, bool proposed) {
-    if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: arm index");
-    if (arm != active_ && arm != probing_) throw std::logic_error("ArmSelector: pass of an arm that was not picked");
+    validate_pass(arm);
     for (std::size_t j = 0; j < arms_.size(); ++j) {
         auto& other = arms_[j];
         if (j != arm && other.drafter && !(cfg_.quiesce_retired && other.retired)) other.drafter->follow(emitted, path);
     }
+    record_pass(arm, emitted.size(), pass_ms, proposed);
+}
+
+void ArmSelector::end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms) {
+    validate_pass(arm);
+    record_pass(arm, emitted, pass_ms, true);
+}
+
+void ArmSelector::validate_pass(std::size_t arm) const {
+    if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: arm index");
+    if (arm != active_ && arm != probing_) throw std::logic_error("ArmSelector: pass of an arm that was not picked");
+}
+
+void ArmSelector::record_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed) {
     pass_ms = std::max(pass_ms, 0.0);
-    const auto n = static_cast<double>(emitted.size());
+    const auto n = static_cast<double>(emitted);
     ++pass_;
     run_ms_ += pass_ms;
     auto& x = arms_[arm];
@@ -238,9 +251,9 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     }
     x.last = pass_;
     ++x.stats.passes;
-    x.stats.tokens += emitted.size();
+    x.stats.tokens += emitted;
     x.stats.ms += pass_ms;
-    x.dry = emitted.size() <= 1U ? x.dry + 1U : 0U;
+    x.dry = emitted <= 1U ? x.dry + 1U : 0U;
     if (proposed) x.plain = 0U;
     else if (x.plain < cfg_.reprobe_plain_every) ++x.plain;
     const auto warm_passes = x.stats.passes > cfg_.warmup_passes ? x.stats.passes - cfg_.warmup_passes : 0U;

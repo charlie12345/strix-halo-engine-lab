@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -64,6 +65,17 @@ public:
         return gain >= min_gain ? Choice{best->depth, false, best->ms, gain} : Choice{0U, false, plain, 1.0};
     }
 
+    // A calibration run measures each shape once and reuses the result for
+    // this regime. Live periodic probes are unnecessary for offline receipts.
+    [[nodiscard]] Choice choose_cached(bool probe) {
+        if (settled_) return *settled_;
+        const auto choice = choose(probe, 1.0, std::numeric_limits<std::uint32_t>::max(), false);
+        if (probe && !choice.probe) settled_ = choice;
+        return choice;
+    }
+
+    [[nodiscard]] bool settled() const noexcept { return settled_.has_value(); }
+
     void observe(std::uint32_t depth, double accepted_per_lane, double ms) {
         if (!(ms > 0.0) || !std::isfinite(ms)) return;
         auto& arm = *std::ranges::find(arms_, depth, &Arm::depth);
@@ -86,6 +98,7 @@ private:
     static constexpr std::uint32_t kReprobeRounds = 32U;
     std::vector<Arm> arms_;
     std::uint64_t observations_ = 0U;
+    std::optional<Choice> settled_;
 };
 
 }  // namespace strix::spec

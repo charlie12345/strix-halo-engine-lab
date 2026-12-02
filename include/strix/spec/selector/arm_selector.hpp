@@ -195,6 +195,8 @@ public:
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                   std::span<const std::uint32_t> path = {}, bool proposed = true);
+    // Externally scheduled arms have no drafter to follow the stream.
+    void end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms);
     void end_resident_pass(std::size_t arm, const ResidentArmRegime&, const ResidentArmWindow&,
                            std::span<const std::uint32_t> emitted);
     [[nodiscard]] const ResidentArmWindowStats* resident_window_stats(
@@ -243,6 +245,8 @@ private:
     bool schedule_cold_reprobe(Arm& arm, bool incomplete);
     void back_off(Arm& arm, bool incomplete);
     void set_probing(std::size_t arm);  // probing_ = arm (kNone: no episode), with ArmSelectorConfig::probe_drafts
+    void validate_pass(std::size_t arm) const;
+    void record_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed);
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;

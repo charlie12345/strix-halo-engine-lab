@@ -187,7 +187,7 @@ public:
         }, [&] { window_.clear(); });
     }
     void propose_round(std::span<const CohortProposal> lanes) override {
-        if (measured_decoder) measured_decoder->advance_fake_clock(draft_round_ms);
+        if (measured_decoder) measured_decoder->advance_fake_clock(draft_round_ms + proposal_ms);
         std::vector<std::uint32_t> lane_ids;
         auto& rooms = native_rooms.emplace_back();
         for (const auto& lane : lanes) {
@@ -339,6 +339,7 @@ public:
     double draft_verify_premium = 0.0;
     double draft_round_ms = 0.0;
     bool reject_native_drafts = false;
+    double proposal_ms = 0.0;
     unsigned prefix_calls = 0U;
     CohortDecoder* measured_decoder = nullptr;
     double clock = 0.0;
@@ -814,28 +815,33 @@ CohortConfig batch_config(std::uint32_t rows) {
     return config;
 }
 
-// These fixtures exercise explicit wide speculation above the serving default.
-class ScopedLaneLimit {
+class ScopedEnv {
 public:
-    explicit ScopedLaneLimit(unsigned lanes) {
-        if (const char* value = std::getenv(name)) saved_ = value;
-        const auto limit = std::to_string(lanes);
-        check(set(limit.c_str()) == 0, "set fixture lane limit");
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        if (const char* saved = std::getenv(name_)) saved_ = saved;
+        check(set(value) == 0, "set fixture environment");
     }
-    ~ScopedLaneLimit() { (void)set(saved_ ? saved_->c_str() : nullptr); }
-    ScopedLaneLimit(const ScopedLaneLimit&) = delete;
-    ScopedLaneLimit& operator=(const ScopedLaneLimit&) = delete;
+    ~ScopedEnv() { (void)set(saved_ ? saved_->c_str() : nullptr); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
 
 private:
-    static constexpr const char* name = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
-    static int set(const char* value) {
+    int set(const char* value) const {
 #ifdef _WIN32
-        return _putenv_s(name, value ? value : "");
+        return _putenv_s(name_, value ? value : "");
 #else
-        return value ? setenv(name, value, 1) : unsetenv(name);
+        return value ? setenv(name_, value, 1) : unsetenv(name_);
 #endif
     }
+    const char* name_;
     std::optional<std::string> saved_;
+};
+
+// These fixtures exercise explicit wide speculation above the serving default.
+class ScopedLaneLimit : private ScopedEnv {
+public:
+    explicit ScopedLaneLimit(unsigned lanes)
+        : ScopedEnv("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(lanes).c_str()) {}
 };
 
 void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split = false) {
@@ -1151,6 +1157,90 @@ void test_lane_cost_gate(unsigned width, unsigned physical, unsigned expected_de
               label + ": target keeps all anchors and candidates fit one pass");
 }
 
+void test_qualified_schedule(unsigned width) {
+    const ScopedLaneLimit limit(width);
+    constexpr auto calibrate = "STRIX_SERVE_SCHEDULE_CALIBRATION";
+    auto config = batch_config(4U);
+    config.lane_speculation.max_live = width;
+    config.dynamic_draft_depth = false;
+    config.round_arms.enabled = false;
+    config.qualified_schedules = {{QualifiedCohortSchedule{
+        .lanes = width, .verify_rows = width * 2U, .physical_rows = width * 2U,
+        .ab_gain = 1.10, .ba_gain = width == 32U ? 1.08 : 0.97, .speculate = false, .draft_cap = 0U,
+        .mixed_cost = CycleCost{.fixed_ms = 100.0, .row_ms = 0.01}}}};
+
+    const auto run = [&](bool exact, bool enabled, bool calibration, bool wrong_budget = false) {
+        const ScopedEnv lane("STRIX_SERVE_LANE_SELECT_BY_LIVE", enabled ? "1" : "0");
+        const ScopedEnv depth("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", enabled ? "1" : "0");
+        const ScopedEnv mode(calibrate, calibration ? "1" : "0");
+        SpecBackend engine(width, false, false);
+        engine.native_drafts = true;
+        engine.native_single = width == 1U;
+        engine.physical_rows = engine.mixed_rows = width * 2U + (wrong_budget ? 2U : 0U);
+        auto bound = config;
+        bound.exact_schedule = exact;
+        bound.price_mixed_rows = enabled;
+        CohortDecoder decoder(engine, bound);
+        decoder.set_fake_clock(0.01);
+        engine.measured_decoder = &decoder;
+        for (unsigned i = 0; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 24U));
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == width && !engine.group_rows.empty(), "qualified schedule serves every lane");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(request(result.id, {3U,
+                  static_cast<std::uint32_t>(result.id - 1U), 1U}, 24U)), "qualified schedule commits solo IDs");
+        check(decoder.lane_select_steps(0) == 0 && decoder.lane_select_steps(1) == 0 &&
+              decoder.lane_select_receipt(width).empty(), "qualified and fixed schedules never start a live probe");
+        return std::pair{std::move(engine.group_rows), std::move(engine.retired_contexts)};
+    };
+    const auto fixed = run(false, false, false);
+    check(fixed == run(true, true, true), "EXACT ignores all selector overrides at C" + std::to_string(width));
+    const auto guarded = run(false, true, false);
+    if (width == 32U) {
+        check(!guarded.first.empty() && guarded.first.front() == std::vector<std::uint32_t>(width, 1U) &&
+              guarded.first != fixed.first, "two winning orders admit the measured schedule at C32");
+        check(guarded.second == fixed.second, "a qualified geometry still commits identical context");
+        check(run(false, true, false, true) == run(false, false, false, true), "a changed budget uses the fixed schedule");
+    } else {
+        check(guarded == fixed, "a single-lane or losing receipt keeps fixed passes and state at C" + std::to_string(width));
+    }
+}
+
+void test_cached_depth_and_paid_proposal() {
+    spec::RoundDepth depth(1U, 1U);
+    check(depth.choose_cached(true).depth == 0U, "depth calibration starts with anchors");
+    depth.observe(0U, 0.0, 10.0);
+    check(depth.choose_cached(true).depth == 1U, "depth calibration tries the feasible candidate");
+    depth.observe(1U, 1.0, 25.0);
+    for (unsigned round = 0; round < 80U; ++round) {
+        const auto choice = depth.choose_cached(true);
+        check(choice.depth == 0U && !choice.probe, "settled calibration does not repeat a losing probe");
+        depth.observe(choice.depth, 0.0, 10.0);
+    }
+
+    constexpr unsigned width = 8U;
+    const ScopedLaneLimit limit(width);
+    const ScopedEnv mode("STRIX_SERVE_SCHEDULE_CALIBRATION", "1");
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = width * 2U;
+    engine.proposal_ms = 10000.0;
+    auto config = batch_config(2U);
+    config.qualified_schedules.emplace();
+    config.price_mixed_rows = true;
+    config.dynamic_draft_depth = false;
+    config.round_arms.enabled = false;
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+    for (unsigned i = 0; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 16U));
+    decoder.run();
+    check(!engine.native_rooms.empty() && !engine.group_rows.empty() &&
+          engine.group_rows.front() == std::vector<std::uint32_t>(width, 2U),
+          "verify prices do not charge the already-paid proposal to the drafted arm alone");
+}
+
 void test_ragged_tap_batches() {
     check(mixed_verify_tap_rows(4095U, 4U, 4096U) == 1U &&
               mixed_verify_tap_rows(4096U, 4U, 4096U) == 0U &&
@@ -1251,6 +1341,8 @@ int main() {
     test_lane_cost_gate(32U, 64U, 0U, 1U, 1.0, true);
     test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::measured, true);
     test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::off);
+    for (const auto width : {1U, 8U, 32U, 64U}) test_qualified_schedule(width);
+    test_cached_depth_and_paid_proposal();
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

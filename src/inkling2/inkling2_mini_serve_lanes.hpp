@@ -27,6 +27,8 @@ public:
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
                          bool mixed_dspark, bool mixed_dflash, bool served_block)
         : decoder_(decoder), block_offer_by_slot_(mixed_dflash ? lane_slots : 0U, kNoOffer),
+          price_round_drafts_(serve::cohort_schedule_calibration_enabled(tier == profile::Name::standard) &&
+                              serve::mixed_row_cost_enabled()),
           block_wins_ties_(block_wins_ties), mixed_dspark_(mixed_dspark), mixed_dflash_(mixed_dflash),
           tier_(tier), served_block_(served_block) {
         if (!dspark.empty()) dspark_.emplace(decoder, positions, dspark, mixed_dspark ? lane_slots : 1U);
@@ -316,7 +318,7 @@ private:
     static constexpr auto kNoOffer = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> block_offer_by_slot_;
     std::vector<serve::CohortProposal> sidecar_lanes_;
-    const bool price_round_drafts_ = serve::mixed_row_cost_enabled();
+    const bool price_round_drafts_;
     bool block_wins_ties_;
     bool mixed_dspark_;
     bool mixed_dflash_;

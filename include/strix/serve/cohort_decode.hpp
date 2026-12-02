@@ -16,6 +16,7 @@
 #include "strix/spec/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -683,6 +684,21 @@ enum class MixedVerifyPass { split, single, prefer_single };
 // Automatic native rounds need separate admission from the per-lane drafter.
 enum class LaneCostPolicy { legacy, measured, off, exact, unqualified };
 
+// Whole-workload AB and BA receipts for this loaded model, device and numeric
+// configuration. The reference uses the same fixed schedule as EXACT. Bind only
+// quality-qualified candidates. Widths and limits are the actual decode regime.
+struct QualifiedCohortSchedule {
+    std::uint32_t lanes = 0, verify_rows = 0, physical_rows = 0;
+    std::size_t context_band = 0;
+    double ab_gain = 0.0, ba_gain = 0.0;  // candidate tokens/s divided by fixed tokens/s in each order
+    std::optional<bool> speculate{};
+    std::optional<std::uint32_t> draft_cap{};
+    std::optional<CycleCost> mixed_cost{};  // any measured_verify_ms storage must outlive the decoder
+};
+
+// Startup-only opt-in for collecting new prices and running probe schedules.
+[[nodiscard]] bool cohort_schedule_calibration_enabled(bool exact_schedule);
+
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
         MtpContextDraftConfig c;
@@ -855,8 +871,9 @@ struct CohortConfig {
     // STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH=0/1 overrides the engine's setting.
     bool adaptive_draft_depth = false;
     // EXACT tier (every engine, every backend): the schedule is a function of the requests, never of measured wall
-    // time. The decoder clears lane_speculation.select_by_live, adaptive_draft_depth and price_mixed_rows before
-    // the A/B switches, and disables learned costs and measured round arms even without deterministic_mixed_rounds.
+    // time. The decoder clears lane_speculation.select_by_live, adaptive_draft_depth and price_mixed_rows after
+    // reading the A/B switches, so experimental overrides cannot select them, and disables learned costs and
+    // measured round arms even without deterministic_mixed_rounds.
     // This keeps verify widths repeatable where target arithmetic depends on the physical row count.
     bool exact_schedule = false;
     // Let a mixed greedy verify decide each lane's prefix on the device.
@@ -877,6 +894,9 @@ struct CohortConfig {
     // Draft geometry uses admitted limits, the configured prior and acceptance
     // history, independently of measured round times and timing experiments.
     bool deterministic_mixed_rounds = false;
+    // Opt into receipt-based admission. An empty table uses the fixed schedule
+    // at every width. Nullopt preserves callers that manage calibration themselves.
+    std::optional<std::vector<QualifiedCohortSchedule>> qualified_schedules{};
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.

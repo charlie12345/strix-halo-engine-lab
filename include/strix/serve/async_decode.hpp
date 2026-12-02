@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -50,10 +51,45 @@ public:
         forward();
     }
 
+    // Bind a continuation across a synchronous public forward API for a
+    // submission point on the calling thread and the same explicit stream.
+    void bind_stream(const void* stream, const Forward& forward) {
+        if (stream == nullptr) throw std::invalid_argument("decode overlap: an explicit stream is required");
+        if (stream_binding_) throw std::logic_error("decode overlap: a stream invocation is already active");
+        const StreamBinding binding{stream, *this};
+        struct Reset {
+            ~Reset() { stream_binding_ = nullptr; }
+        } reset;
+        stream_binding_ = &binding;
+        forward();
+    }
+
+    static void prepare_stream(const void* stream) noexcept {
+        if (const auto* binding = stream_binding_; binding && binding->stream == stream)
+            binding->overlap.prepare_next();
+    }
+
 private:
+    struct StreamBinding {
+        const void* stream;
+        DecodeOverlap& overlap;
+    };
+    static inline thread_local const StreamBinding* stream_binding_ = nullptr;
+
     bool advance_greedy_;
     void* context_;
     void (*prepare_)(void*) noexcept;
+};
+
+// Invoke the host continuation after graph replay or eager submission returns.
+template <class Graphs>
+class DecodeOverlapAfterSubmit : public Graphs {
+public:
+    template <class Work>
+    void run(typename Graphs::Programs* programs, std::size_t stage, typename Graphs::Stream stream, Work&& work) {
+        Graphs::run(programs, stage, stream, std::forward<Work>(work));
+        DecodeOverlap::prepare_stream(stream);
+    }
 };
 
 }  // namespace strix::serve

@@ -2,6 +2,7 @@
 
 #include "decode_lane_tile.hpp"
 #include "dense_flash_prefill.hpp"
+#include "hip_paged_int8_read.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
 
@@ -74,22 +75,42 @@ inline constexpr bool supported = [] {
 
 // A and B have the same K-fragment layout in both half-waves. The two
 // independent accumulation chains match the ordinary prepared row kernel.
-template <unsigned Frags, class Load>
-__device__ __forceinline__ tile::Acc score(const std::uint16_t* query, const Load& load) {
+template <unsigned Frags, bool SplitKeys, class Load>
+__device__ __forceinline__ tile::Acc score(const std::uint16_t* query, const Load& load, unsigned lane) {
     constexpr auto operand = tile::Operand::bf16;
     tile::Acc even = tile::acc_zero(), odd = tile::acc_zero();
     const auto key_fragment = [&](unsigned f) {
-        const tile::U4 lo = load(f * 16U, false);
-        const tile::U4 hi = load(f * 16U + 8U, false);
+        tile::U4 lo, hi;
+        if constexpr (SplitKeys) {
+            // Both halves of wave32 need identical K fragments. Each half
+            // decodes eight columns, then shares them across the wave.
+            const auto part = load(f * 16U + (lane / columns) * 8U, false);
+            const int column = static_cast<int>(lane % columns);
+#pragma unroll
+            for (unsigned i = 0U; i < 4U; ++i) {
+                lo[i] = __shfl(part[i], column, 32);
+                hi[i] = __shfl(part[i], column + static_cast<int>(columns), 32);
+            }
+        } else {
+            lo = load(f * 16U, false);
+            hi = load(f * 16U + 8U, false);
+        }
         tile::Frag k;
         __builtin_memcpy(&k, &lo, 16U);
         __builtin_memcpy(reinterpret_cast<char*>(&k) + 16U, &hi, 16U);
         return k;
     };
-#pragma unroll
-    for (unsigned f = 0U; f < Frags; f += 2U) {
+    const auto accumulate = [&](unsigned f) {
         even = tile::mma<operand>(key_fragment(f), tile::frag32(query + f * 16U), even);
         if (f + 1U < Frags) odd = tile::mma<operand>(key_fragment(f + 1U), tile::frag32(query + (f + 1U) * 16U), odd);
+    };
+    if constexpr (SplitKeys) {
+        // Bound the dequantization live range between the two score chains.
+#pragma unroll 1
+        for (unsigned f = 0U; f < Frags; f += 2U) accumulate(f);
+    } else {
+#pragma unroll
+        for (unsigned f = 0U; f < Frags; f += 2U) accumulate(f);
     }
     return even + odd;
 }
@@ -178,15 +199,21 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     for (unsigned t = first_tile; t < last_tile; ++t) {
         const unsigned key_begin = t * columns, key_end = key_begin + columns;
         const bool active = write && t >= tiles.begin && t < tiles.end;
-        const auto tile_score = [&](const auto& load) {
-#pragma unroll
-            for (unsigned step = 0U; step < VF; ++step) {
+        const auto tile_score = [&]<bool SplitKeys = false>(const auto& load) {
+            const auto stage = [&](unsigned step) {
                 const unsigned f = first_value_frag + step;
-                if (f >= F) continue;
+                if (f >= F) return;
                 const unsigned chunk = f * 2U + half;
                 stage_value_piece(value_tile, column, chunk, load(chunk * 8U, true));
+            };
+            if constexpr (SplitKeys) {
+#pragma unroll 1
+                for (unsigned step = 0U; step < VF; ++step) stage(step);
+            } else {
+#pragma unroll
+                for (unsigned step = 0U; step < VF; ++step) stage(step);
             }
-            return wave == 0U ? score<F>(query_tile + column * q_pitch, load) : tile::acc_zero();
+            return wave == 0U ? score<F, SplitKeys>(query_tile + column * q_pitch, load, lane) : tile::acc_zero();
         };
         const auto direct = [&](const std::uint16_t* k, const std::uint16_t* v) {
             return tile_score([&](unsigned d, bool value) {
@@ -209,6 +236,12 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
                                    : args.zero_padding;
                     };
                     return direct(head_row(k), head_row(v));
+                } else if constexpr (requires { requires Policy::kPairedInt8; }) {
+                    const auto key = HipPagedInt8Head::bind(page.layout, k, kv_head);
+                    const auto value = HipPagedInt8Head::bind(page.layout, v, kv_head);
+                    return tile_score.template operator()<true>([&](unsigned d, bool values) {
+                        return (values ? value : key).template load<tile::U4>(d);
+                    });
                 } else {
                     return tile_score([&](unsigned d, bool value) {
                         const auto* src = value ? v : k;

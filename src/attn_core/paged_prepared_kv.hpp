@@ -1,9 +1,9 @@
 #pragma once
 
 #include "attn_core/kv_pack_head.hpp"
+#include "attn_core/paged_kv_policy.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
-#include "strix/env_flags.hpp"
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <cuda/atomic>
@@ -70,11 +70,6 @@ template <kv::Form Form>
 inline constexpr bool can_fuse = Form == kv::Form::int8_token || Form == kv::Form::int4_g16 ||
                                  Form == kv::Form::nvfp4_g16_paged;
 
-inline bool fused_store_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_PAGED_KV_FUSED_STORE", true, EnvFlagMatch::exact);
-    return enabled;
-}
-
 struct Bf16Source {
     const float* data;
     __device__ std::uint16_t operator[](unsigned i) const {
@@ -97,6 +92,40 @@ __device__ __forceinline__ bool failed_append(unsigned* failure) {
     return __shfl_sync(0xffffffffU, status, 0) != 0U;
 #endif
 }
+
+#if defined(__HIPCC__)
+// Wave32, 128 columns: keep the rounded source live across the head maximum
+// and emit four adjacent codes per lane. Use the same FP32 scale and quotient
+// as the generic writer, including halfway cases.
+__device__ __forceinline__ void store_int8_head128(Bf16Source source, std::uint8_t* codes,
+                                                  std::uint8_t* scales, unsigned* failure) {
+    namespace codec = kv_pack::codec;
+    namespace i8 = attn::kv_int8_token;
+    const unsigned lane = threadIdx.x;
+    std::uint16_t bits[4];
+    unsigned maximum = 0U;
+#pragma unroll
+    for (unsigned i = 0U; i < 4U; ++i) {
+        bits[i] = source[4U * lane + i];
+        maximum = max(maximum, codec::magnitude(bits[i]));
+    }
+    maximum = kv_pack::warp_max(maximum);
+    if (!codec::finite(maximum)) {
+        if (lane == 0U) atomicOr(failure, 1U);
+        return;
+    }
+    const float scale = i8::scale(codec::sf::u2f(maximum << 16U));
+    if (lane == 0U) *reinterpret_cast<float*>(scales) = scale;
+    std::uint32_t packet = 0U;
+#pragma unroll
+    for (unsigned i = 0U; i < 4U; ++i) {
+        const float x = codec::sf::u2f(unsigned{bits[i]} << 16U);
+        const auto code = static_cast<std::int8_t>(i8::code(x, scale));
+        packet |= std::uint32_t{static_cast<std::uint8_t>(code)} << (8U * i);
+    }
+    reinterpret_cast<std::uint32_t*>(codes)[lane] = packet;
+}
+#endif
 
 template <kv::Form Form, StorePass Pass, class Lanes>
 __global__ void store_lanes(Append a, Lanes block) {
@@ -133,6 +162,14 @@ __global__ void store_lanes(Append a, Lanes block) {
         }
         const rows::Row<Form> layout{a.heads, a.dim};
         auto* row = block[blockIdx.y].write(a.wrapped ? a.slots : 0U, value, layout.bytes());
+#if defined(__HIPCC__)
+        if constexpr (Form == kv::Form::int8_token && Pass == StorePass::fused) {
+            if (a.dim == 128U) {
+                store_int8_head128(source, layout.codes(row, head), layout.scales(row, head), a.failure);
+                return;
+            }
+        }
+#endif
         kv_pack::pack_head<Form, true>(source, a.dim, layout.codes(row, head), layout.scales(row, head),
                                       layout.outer(row, head), a.failure);
     }
@@ -182,13 +219,23 @@ Error enqueue_quantized(Append a, const Lanes& block, Stream stream, bool fused)
     if constexpr (can_fuse<Form>) {
         if (fused) {
             store_lanes<Form, StorePass::fused><<<grid, 32U, 0U, stream>>>(a, block);
-            return last_error();
+            const auto status = last_error();
+#if defined(__HIPCC__)
+            if constexpr (Form == kv::Form::int8_token)
+                if (status == success) note_hip_int8_store<Int8Store::fused_append>();
+#endif
+            return status;
         }
     }
     store_lanes<Form, StorePass::validate><<<grid, 32U, 0U, stream>>>(a, block);
     if (const auto status = last_error(); status != success) return status;
     store_lanes<Form, StorePass::write><<<grid, 32U, 0U, stream>>>(a, block);
-    return last_error();
+    const auto status = last_error();
+#if defined(__HIPCC__)
+    if constexpr (Form == kv::Form::int8_token)
+        if (status == success) note_hip_int8_store<Int8Store::validate_write>();
+#endif
+    return status;
 }
 
 template <kv::Form Form, class Lanes>

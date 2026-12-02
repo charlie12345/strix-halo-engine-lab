@@ -280,12 +280,14 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
 }
 
 // The shared flash loop still owns the mask, score order, bias and sinks.
-template <class Base, kv::Form F>
+template <class Base, kv::Form F, bool PairedInt8 = false>
 struct PreparedPagedRowPolicy : Base {
+    static_assert(!PairedInt8 || (F == kv::Form::int8_token && Base::Shape::dim % 8U == 0U));
     struct Args : Base::Args {
         attn::kv_grouped_rows::Pages pages;
     };
     static constexpr auto kv_form = F;
+    static constexpr bool kPairedInt8 = PairedInt8;
     static constexpr bool kKvStoreCanSkip = F != kv::Form::bf16;
 
     __host__ __device__ static bool valid(const Args& a) {
@@ -319,7 +321,11 @@ struct PreparedPagedRowPolicy : Base {
         template <bool Contiguous>
         __device__ __forceinline__ U4 piece(unsigned row, unsigned col, bool value) const {
             if (row < begin || row >= end) return U4{};
-            return attn::kv_grouped_rows::read_piece<U4>(layout, row_pointer<Contiguous>(row, value), head, col);
+            const auto* src = row_pointer<Contiguous>(row, value);
+            if constexpr (PairedInt8)
+                return HipPagedInt8Head::bind(layout, src, head).template load<U4>(col);
+            else
+                return attn::kv_grouped_rows::read_piece<U4>(layout, src, head, col);
         }
     };
 
@@ -341,13 +347,20 @@ struct PreparedPagedRowPolicy : Base {
     }
 };
 
+template <class Run>
+hipError_t dispatch_prepared_hip_pages(kv::Form form, const Run& run) {
+    if (form == kv::Form::int8_token && hip_paged_int8_read_enabled())
+        return run.template operator()<kv::Form::int8_token, true>();
+    return attn::kv_grouped_rows::dispatch(form, run, hipErrorNotSupported);
+}
+
 template <class Base, bool ProducersCheckBiasAndSinks = false>
 hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                       const PreparedGqaAttentionRows& rows, const PreparedBf16Cache& cache,
                                       attn::kv_grouped_rows::Pages pages, kv::Form form, unsigned* failure,
                                       hipStream_t stream, std::span<float> workspace, unsigned splits,
                                       const std::uint32_t* device_position = nullptr,
-                                      RelativeBiasProjection projection = {}) {
+                                      RelativeBiasProjection projection = {}, bool kv_written = false) {
     constexpr unsigned dim = Base::Shape::dim;
     const unsigned heads = kv_heads * Base::Shape::group;
     const auto base = bind_prepared_bf16<Base>(kv_heads, window, relative_extent, rows, cache, failure);
@@ -355,17 +368,20 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
         if constexpr (DenseProjectedBias<Base>) return typename Base::Args{base, projection};
         else return base;
     }();
+    if (kv_written && (form != kv::Form::int8_token || rows.count != 1U)) return hipErrorInvalidValue;
     const paged_kv::Append store{pages, rows.keys, rows.values, rows.first_position, rows.count,
                                  kv_heads, dim, cache.slots, cache.wrapped, failure};
     if (!paged_kv::valid(store)) return hipErrorInvalidValue;
-    const auto run = [&]<kv::Form F>() {
-        using Policy = PreparedPagedRowPolicy<Base, F>;
+    const auto run = [&]<kv::Form F, bool PairedInt8 = false>() {
+        using Policy = PreparedPagedRowPolicy<Base, F, PairedInt8>;
         const typename Policy::Args args{attention, pages};
         const auto enqueue = [&] {
             if (!device_position) {
                 if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), splits)) return hipErrorInvalidValue;
-                const auto status = paged_kv::enqueue<F>(store, stream);
-                if (status != hipSuccess) return status;
+                if (!kv_written) {
+                    const auto status = paged_kv::enqueue<F>(store, stream);
+                    if (status != hipSuccess) return status;
+                }
                 return launch_prepared_bf16<Policy>(args, stream, workspace, splits);
             }
             if constexpr (!DenseProjectedBias<Base>) {
@@ -373,8 +389,10 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
                 const unsigned max_splits = small_row_key_splits(bound - 1U, 1U, window);
                 if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), max_splits))
                     return hipErrorInvalidValue;
-                const auto status = paged_kv::enqueue<F>(store, stream, device_position);
-                if (status != hipSuccess) return status;
+                if (!kv_written) {
+                    const auto status = paged_kv::enqueue<F>(store, stream, device_position);
+                    if (status != hipSuccess) return status;
+                }
                 using Step = PreparedBf16StepPolicy<Policy>;
                 return launch<Step, true>({args, device_position}, heads, stream, workspace.data(), max_splits);
             } else {
@@ -383,6 +401,7 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
         };
         const auto result = enqueue();
         if (result != hipSuccess) return result;
+        if constexpr (F == kv::Form::int8_token) note_hip_paged_int8_read<false, PairedInt8>();
         if constexpr (!ProducersCheckBiasAndSinks) {
             return enqueue_validate_prepared_finite(rows, heads, kv_heads, dim, relative_extent, failure, stream);
         }
@@ -392,7 +411,7 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
         if (form != kv::Form::bf16) return hipErrorNotSupported;
         return run.template operator()<kv::Form::bf16>();
     } else {
-        return attn::kv_grouped_rows::dispatch(form, run, hipErrorNotSupported);
+        return dispatch_prepared_hip_pages(form, run);
     }
 }
 
@@ -540,6 +559,14 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
                              0, stream, base, lanes, workspace, lane_ws);
     }
     const auto status = hipGetLastError();
+    if constexpr (DensePagedPieces<Policy> && requires { Policy::kPairedInt8; }) {
+        if constexpr (Policy::kv_form == kv::Form::int8_token) {
+            if (status == hipSuccess) {
+                if (packed) note_hip_paged_int8_read<true, Policy::kPairedInt8>();
+                else note_hip_paged_int8_read<false, Policy::kPairedInt8>();
+            }
+        }
+    }
     if (status != hipSuccess || splits <= 1U) return status;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Lanes>), dim3(count, base.kv_heads * Shape::group),
                          dim3(Shape::dim / 4U), 0, stream, base, lanes, static_cast<const float*>(workspace), lane_ws);
@@ -633,8 +660,8 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
     for (const auto& lane : lanes) max_splits = std::max(max_splits, lane_key_splits(lane.position, window));
     const auto step = max_splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : grouped::lane_block_width;
     if (step == 0U) return hipErrorInvalidValue;
-    return grouped::dispatch(form, [&]<kv::Form F>() {
-        using Policy = PreparedPagedRowPolicy<Base, F>;
+    return dispatch_prepared_hip_pages(form, [&]<kv::Form F, bool PairedInt8 = false>() {
+        using Policy = PreparedPagedRowPolicy<Base, F, PairedInt8>;
         const auto count = static_cast<unsigned>(lanes.size());
         for (const auto& lane : lanes) {
             auto geometry = base;
@@ -642,11 +669,31 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             geometry.first_position = lane.position;
             if (!Policy::valid({geometry, lane.pages})) return hipErrorInvalidValue;
         }
+        const auto enqueue_store = [&]<class Lanes>(const Lanes& block) {
+            return paged_kv::enqueue_lanes<F>(store, block, stream);
+        };
+        // All lanes own their append positions before this call. The Split-KV
+        // workspace limits attention batches, but the writer needs no workspace.
+        const bool visit_store = F == kv::Form::int8_token && step < count && paged_kv::fused_store_enabled();
+        if (visit_store) {
+            for (unsigned first = 0U; first < count;) {
+                const unsigned width = std::min(count - first, grouped::lane_block_width);
+                metadata.first_row = first;
+                metadata.count = width;
+                const auto status = metadata.lanes ? enqueue_store(metadata) :
+                    enqueue_store(grouped::lane_block(lanes, first, width));
+                if (status != hipSuccess) return status;
+                first += width;
+            }
+            paged_kv::note_hip_int8_visit_store();
+        }
         const auto launch = [&]<class Lanes>(const Lanes& block, unsigned splits) {
             using Table = PreparedPagedLaneTable<Lanes>;
             const Table table{block};
-            auto status = paged_kv::enqueue_lanes<F>(store, block, stream);
-            if (status != hipSuccess) return status;
+            if (!visit_store) {
+                const auto status = enqueue_store(block);
+                if (status != hipSuccess) return status;
+            }
             auto* ws = splits > 1U ? workspace.data() : nullptr;
             return launch_prepared_lane_attention<Policy>(base, table, block.count, splits, stream, ws, lane_ws);
         };
@@ -665,7 +712,7 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             return enqueue_validate_prepared_finite(image, heads, kv_heads, dim, relative_extent, failure, stream);
         }
         return hipSuccess;
-    }, hipErrorNotSupported);
+    });
 }
 
 // Replay dispatch covers the largest visible key span. Eager callers with
@@ -689,6 +736,28 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
     const auto lane_ws = lane_workspace_floats(heads, dim);
     const unsigned per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
     if (per_launch == 0U) return hipErrorInvalidValue;
+    constexpr bool paged = std::is_same_v<Lanes, PreparedPagedStepLanes>;
+    const auto enqueue_paged = [&](unsigned begin, unsigned count) {
+        if constexpr (paged) {
+            const paged_kv::Append store{{}, image.keys, image.values, 0U, count, kv_heads, dim,
+                                         lanes.cache_slots, lanes.wrapped, failure};
+            return paged_kv::enqueue_lanes<Policy::kv_form>(store,
+                attn::PagedStepLanes{lanes.view, lanes.table, lanes.geometry, begin, count}, stream);
+        } else {
+            return hipErrorNotSupported;
+        }
+    };
+    bool visit_store = false;
+    if constexpr (paged) {
+        if constexpr (Policy::kv_form == kv::Form::int8_token) {
+            visit_store = per_launch < image.count && image.count <= 65535U && paged_kv::fused_store_enabled();
+            if (visit_store) {
+                const auto status = enqueue_paged(0U, image.count);
+                if (status != hipSuccess) return status;
+                paged_kv::note_hip_int8_visit_store();
+            }
+        }
+    }
     for (unsigned begin = 0; begin < image.count; begin += per_launch) {
         const unsigned count = std::min(per_launch, image.count - begin);
         lanes.first_lane = begin;
@@ -698,12 +767,8 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
             {image.relative_logits ? image.relative_logits + row * heads * relative_extent : nullptr, heads, relative_extent},
             {image.sinks ? image.sinks + row * heads : nullptr, heads}};
         auto status = [&] {
-            if constexpr (std::is_same_v<Lanes, PreparedPagedStepLanes>) {
-                const paged_kv::Append store{{}, image.keys, image.values, 0U, count, kv_heads, dim,
-                                             lanes.cache_slots, lanes.wrapped, failure};
-                return paged_kv::enqueue_lanes<Policy::kv_form>(store,
-                    attn::PagedStepLanes{lanes.view, lanes.table, lanes.geometry, begin, count},
-                    stream);
+            if constexpr (paged) {
+                return visit_store ? hipSuccess : enqueue_paged(begin, count);
             } else {
                 constexpr unsigned kBlock = 128U;
                 cache_rows::store_lanes_kernel<kBlock><<<dim3(count, 2U), dim3(kBlock), 0, stream>>>(
@@ -724,10 +789,10 @@ hipError_t append_prepared_paged_step_lanes(unsigned kv_heads, unsigned window, 
                                            const PreparedGqaAttentionRows& image, PreparedPagedStepLanes lanes,
                                            kv::Form form, const std::uint16_t* zero_padding, unsigned* failure,
                                            hipStream_t stream, std::span<float> workspace, unsigned eager_splits = 0U) {
-    return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
-        return append_prepared_bf16_step_lanes<PreparedPagedRowPolicy<Base, F>>(
+    return dispatch_prepared_hip_pages(form, [&]<kv::Form F, bool PairedInt8 = false>() {
+        return append_prepared_bf16_step_lanes<PreparedPagedRowPolicy<Base, F, PairedInt8>>(
             kv_heads, window, relative_extent, image, lanes, zero_padding, failure, stream, workspace, eager_splits);
-    }, hipErrorNotSupported);
+    });
 }
 
 // append_prepared_bf16 for a projected-bias policy: prefill rows with one split (no key-split workspace, no

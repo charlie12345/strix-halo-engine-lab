@@ -1,6 +1,8 @@
 #pragma once
 
+#include "attn_core/paged_kv_policy.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
 #include "strix/serve/resident_append_kind.hpp"
@@ -26,6 +28,7 @@ struct PreparedKvDestination {
 struct PreparedKvWrite {
     PreparedKvDestination destination{};
     bool written{};
+    attn::kv_grouped_rows::Pages paged_int8{};
 };
 
 template <class VisitCache>
@@ -33,8 +36,14 @@ template <class VisitCache>
     const VisitCache& cache, serve::ResidentAppendKind kind, unsigned rows, unsigned position,
     unsigned* failure, bool indirect = false) {
     static const bool enabled = envcfg::flag("STRIX_SERVE_SHORT_CONV_KV_WRITE", true, EnvFlagMatch::exact);
-    if (!enabled || kind == serve::ResidentAppendKind::prefill || rows != 1U || indirect ||
-        cache.pages || cache.host_keys || cache.form != kv::Form::bf16) return {};
+    if (!enabled || kind == serve::ResidentAppendKind::prefill || rows != 1U || indirect || cache.host_keys) return {};
+#if defined(__HIPCC__)
+    if (cache.form == kv::Form::int8_token && cache.pages && failure && cache.slots != 0U &&
+        (cache.wrapped || position < cache.slots) && paged_kv::fused_store_enabled()) {
+        return {{nullptr, nullptr, cache.slots, cache.wrapped, failure}, false, cache.pages};
+    }
+#endif
+    if (cache.pages || cache.form != kv::Form::bf16) return {};
     const PreparedKvDestination destination{cache.keys, cache.values, cache.slots, cache.wrapped, failure};
     if (!destination.admits(position)) return {};
     return {destination};

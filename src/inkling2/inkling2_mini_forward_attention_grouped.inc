@@ -137,7 +137,7 @@
                 const auto window_splits = key_splits(window);
                 if (group.state.kv.pages)
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
-                        failure, stream_, workspace(window_splits), window_splits, device_position);
+                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
                     workspace(window_splits), window_splits, device_position, kv_write.written);
             };

@@ -574,7 +574,17 @@ typename Backend::Status enqueue_prepared_gqa(
             bool image = true;
             if constexpr (requires { { backend.relative_bias_in_attention(rows) } -> std::convertible_to<bool>; })
                 image = !backend.relative_bias_in_attention(rows);
-            const auto status = backend.decode_glue(bind_glue(image, backend.value_rms_epsilon()));
+            auto glue = bind_glue(image, backend.value_rms_epsilon());
+            if constexpr (Shape::kHeadWidth == 128U &&
+                          requires(attn::kv_grouped_rows::Pages pages) { backend.decode_glue(glue, pages); }) {
+                if (kv_write && kv_write->paged_int8) {
+                    glue.kv = kv_write->destination;
+                    const auto status = backend.decode_glue(glue, kv_write->paged_int8);
+                    kv_write->written = status == Backend::success;
+                    return status;
+                }
+            }
+            const auto status = backend.decode_glue(glue);
             if (write_kv && status == Backend::success) kv_write->written = true;
             return status;
         }

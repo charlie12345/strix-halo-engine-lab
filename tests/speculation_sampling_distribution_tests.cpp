@@ -160,6 +160,12 @@ void check_resident_default_policy() {
            "a served resident block has the tape and preserves the incumbent path on decline");
     expect(spec::resident_block_pass_requested(nullptr, false, named) == (forced || named),
            "a named greedy block is independent of the sampled tier");
+    const char* width_raw = envcfg::lookup_unrecorded("STRIX_SERVE_BLOCK_VERIFY_ADAPTIVE_WIDTH");
+    const std::string_view width_mode = width_raw ? width_raw : "";
+    expect(spec::served_block_adaptive_width_enabled() == (width_mode != "0"),
+           "cohort adaptive depth is available by default");
+    expect(spec::served_block_adaptive_width_enabled(false) == (width_mode == "1"),
+           "single resident lane needs explicit adaptive width opt-in");
     expect(!spec::resident_block_pass_requested(&sampler, false),
            "resident sampled verification requires an admitted target tier");
     expect(spec::resident_block_pass_requested(&sampler, true) ==

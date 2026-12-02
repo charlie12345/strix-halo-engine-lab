@@ -15,6 +15,10 @@
 // Cache stores of all R rows precede the rows' reads: legal because every ring is sized for the verify rows
 // (rows::cache_rows -> layer_caches max_rows; rows::check_rewind replays it).
 
+#include "core/engram_window_read.inc"
+#include "attn_core/group_key_window.inc"
+#include "attn_core/group_key_window_hip.inc"
+
 struct PinnedRows {  // pinned host buffer owned by the verify rows (freed after the stream: ~Forward syncs first)
     void* p = nullptr;
     PinnedRows() = default;
@@ -60,6 +64,10 @@ struct VerifyRows {
     strix::HipGreedyRowsReply* device_replies = nullptr;
     strix::HipGreedyRowsReply* replies = nullptr;  // host-mapped coherent, [max]
     std::uint8_t* engram_host = nullptr;        // [max] x the step's Engram staging (one slot per ordinal)
+    PinnedRows engram_window_pin;
+    std::uint8_t* engram_window_host = nullptr;  // [ordinal][max][heads x dim]
+    std::uint32_t* group_positions = nullptr;
+    float* group_output = nullptr;
     std::uint8_t* erows = nullptr;              // [max][heads x dim] the window's Engram rows (batched form)
     float *e = nullptr, *kvout = nullptr, *ik = nullptr;  // [max] Engram prepared rows / kv rows (5 x hidden) / indexer key rows
     std::vector<float> logits_host;
@@ -118,6 +126,19 @@ void allocate_verify() {
     }
     vr.engram_row_bytes = std::max<std::size_t>(1U, c.engram_layers.size()) * c.engram_heads() * c.engram_dim;
     vr.engram_host = static_cast<std::uint8_t*>(vr.engram_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
+    if (verify_window && vr.max > 1U && !c.engram_layers.empty() &&
+        strix::envcfg::flag("STRIX_ENGRAM_WINDOW_READ", false))
+        vr.engram_window_host = static_cast<std::uint8_t*>(vr.engram_window_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
+    if (verify_window && vr.max > kIdxRatio && strix::envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false)) {
+        std::vector<std::uint32_t> starts(context / kIdxRatio);
+        for (std::size_t g = 0; g < starts.size(); ++g) starts[g] = static_cast<std::uint32_t>(g * kIdxRatio);
+        if (!starts.empty()) {
+            vr.group_positions = alloc<std::uint32_t>(starts.size());
+            vr.group_output = alloc<float>(((R + kIdxRatio - 1U) / kIdxRatio) * kIdxDim);
+            check(hipMemcpy(vr.group_positions, starts.data(), starts.size() * sizeof(starts.front()), hipMemcpyHostToDevice),
+                  "verify index group positions");
+        }
+    }
     if (last == c.layers) {
         vr.logits = alloc<float>(R * c.vocab);
         vr.greedy_bytes = strix::hip_greedy_rows_scratch_bytes(std::min(vr.max, strix::hip_greedy_rows_max), c.vocab);
@@ -278,21 +299,34 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
         return;
     }
     const std::uint32_t eheads = c.engram_heads();
-    const std::size_t slot = std::size_t{eheads} * c.engram_dim, bytes = std::size_t{eheads} * c.engram_dim;
-    for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
-        for (std::uint32_t r = row0; r < row0 + nr; ++r) {
-            auto& row_ids = engram_row_ids;
-            auto& req = engram_row_requests;
-            row_ids.resize(eheads);
-            engram_hash->at(tokens, p0 + (r - row0), ordinal, row_ids);
-            req.clear();
-            for (const auto id : row_ids) req.push_back({0U, id});
-            if (row_ids.size() * c.engram_dim > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
-            const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * slot, row_ids.size() * c.engram_dim);
-            engram_reader->read(req, host);
-            check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
-        }
-    });
+    const std::size_t bytes = std::size_t{eheads} * c.engram_dim;
+    auto& row_ids = engram_row_ids;
+    row_ids.resize(eheads);
+    const auto request_row = [&](std::uint32_t position, auto& requests) {
+        engram_hash->at(tokens, position, ordinal, row_ids);
+        for (const auto id : row_ids) requests.push_back({0U, id});
+    };
+    if (vr.engram_window_host != nullptr) {
+        const std::span<std::uint8_t> host(vr.engram_window_host + std::size_t{ordinal} * vr.max * bytes,
+                                           std::size_t{R} * bytes);
+        read_engram_window(*engram_reader, engram_row_requests, std::size_t{R} * eheads, host, [&](auto& requests) {
+            for_groups(R, [&](std::uint32_t, std::uint32_t nr, std::uint32_t p0) {
+                for (std::uint32_t r = 0; r < nr; ++r) request_row(p0 + r, requests);
+            });
+        });
+        check(hipMemcpyAsync(vr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify window upload");
+    } else {
+        for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
+            for (std::uint32_t r = row0; r < row0 + nr; ++r) {
+                auto& req = engram_row_requests;
+                req.clear();
+                request_row(p0 + (r - row0), req);
+                const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * bytes, bytes);
+                engram_reader->read(req, host);
+                check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
+            }
+        });
+    }
     strix::engram::RowPrepView pv;
     pv.form = strix::engram::RowPrepForm::head_rms_bf16;
     pv.fmt = strix::engram::RowFormat{96U, strix::engram::RowScale::none};
@@ -316,6 +350,28 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
     iv.eps = c.engram_norm_eps;
     strix::engram::hip::enqueue_inject<strix::engram::InjectForm::normalized_bf16>(iv, s);
     check(hipGetLastError(), "engram verify rows launch");
+}
+
+void index_groups_vrows(std::uint32_t l, GroupKeyWindow groups) {
+    constexpr std::uint64_t q8_square = std::uint64_t{kIdxDim} * (kIdxDim / 32U) * 34U;
+    constexpr std::uint64_t bf16_square = std::uint64_t{kIdxDim} * kIdxDim * sizeof(std::uint16_t);
+    const auto* ape = tensor_of(l, "indexer_compressor_ape.weight", 0U, std::uint64_t{kIdxRatio} * kIdxDim * sizeof(float)).f();
+    const auto* nw = tensor_of(l, "indexer_compressor_norm.weight", 0U, std::uint64_t{kIdxDim} * sizeof(float)).f();
+    const auto enqueue = [&](auto weights) {
+        const PoolViewOf<decltype(weights)> view{tkeys[l], tk_rows[l].ring, iota + groups.first, weights, vr.group_output};
+        check(publish_group_keys<strix::hip::arch::LaunchRequirement::Rdna3Layout>(
+                  view, groups.count, vr.group_positions + groups.first, kIdxDim / 2U, kIdxDim / 4U,
+                  cos_idx, sin_idx, gkeys[l], flag, s), "verify index groups publish");
+    };
+    if (t(blk(l, "indexer_compressor_value.weight")).type == kTypeBf16) {
+        const auto& wv = tensor_of(l, "indexer_compressor_value.weight", kTypeBf16, bf16_square);
+        const auto& wg = tensor_of(l, "indexer_compressor_gate.weight", kTypeBf16, bf16_square);
+        enqueue(Bf16Ape{reinterpret_cast<const std::uint16_t*>(wv.p), reinterpret_cast<const std::uint16_t*>(wg.p), ape, nw, c.rms_eps});
+    } else {
+        const auto& wv = tensor_of(l, "indexer_compressor_value.weight", strix::hip_ggml::type_q8_0, q8_square);
+        const auto& wg = tensor_of(l, "indexer_compressor_gate.weight", strix::hip_ggml::type_q8_0, q8_square);
+        enqueue(Q8Ape{wv.p, wg.p, ape, nw, c.rms_eps});
+    }
 }
 
 // The cache side of attention_vrows: rows vr.p0 .. vr.p0 + R - 1 of layer l's latent (kv_a -> kv norm -> rope -> store) and,
@@ -349,6 +405,13 @@ void cache_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> latent[l] (+ t
             for_groups(R, [&](std::uint32_t row0, std::uint32_t n, std::uint32_t p0) {
                 check(dcr::store_rows({vr.ik + std::size_t{row0} * kIdxDim, kIdxDim, iota + p0, 0U, n, tk_rows[l], tkeys[l], flag}, s),
                       "token key verify rows store");
+                if (vr.group_positions != nullptr) {
+                    const auto closed = group_key_window(p0, n, kIdxRatio, tk_rows[l].ring);
+                    if (closed.count > 1U) {
+                        index_groups_vrows(l, closed);
+                        return;
+                    }
+                }
                 for (std::uint32_t r = 0; r < n; ++r) {
                     if (!rows::closes_group(p0 + r, kIdxRatio)) continue;
                     const RowBind bind(*this, row0 + r);

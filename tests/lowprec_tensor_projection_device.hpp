@@ -225,7 +225,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         gpu::copy(output.data(), y.data(), bytes, gpu::device_to_host, stream);
         gpu::synchronize(stream);
         if (!std::equal(wide_other.begin(), wide_other.end(), output.begin(), same_bits) ||
-            !std::equal(single.begin(), single.end(), output.begin(), same_bits))
+            !std::equal(wide_reference.begin(), wide_reference.begin() + n, output.begin(), same_bits))
             throw std::runtime_error("tiled W6 wide group changed projection bits");
     }
 #endif

@@ -338,7 +338,7 @@ struct NormalizePair {
     NormalizeArgs operands[2];
 };
 
-static __global__ void normalize_pair(NormalizeArgs first, NormalizeArgs second) {
+[[maybe_unused]] static __global__ void normalize_pair(NormalizeArgs first, NormalizeArgs second) {
     __shared__ float scratch[kThreads];
     normalize_rows(blockIdx.y == 0U ? first : second, scratch);
 }

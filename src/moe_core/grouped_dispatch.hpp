@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <type_traits>
 #include <cstdint>
 #include <limits>
@@ -434,6 +435,7 @@ struct DevicePlan {
     grouped_w4a4::Tile gate_up_tile{}, down_tile{};
     bool native_mxfp8 = false;
     bool block_scaled_decode = false;
+    unsigned descriptor_rows = 0U;  // zero: backend default
 };
 
 // Load-time admission of the W4A4 operand class for one layer's experts (stage copies need 16-byte code rows and 8-byte scale
@@ -510,6 +512,20 @@ struct BlockScaledDecodeBinding {
     unsigned nvfp4_layers = 0U, mxfp8_layers = 0U;
 };
 
+// Pick a row panel from the mean routed rows per expert. The device CSR
+// splits each expert's actual count into panels of this height, so dispatch
+// needs one row slice per descriptor regardless of how hot an expert is.
+// A narrow reservation can lift the panel height without reallocating.
+constexpr unsigned block_scaled_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
+                                                unsigned capacity, unsigned incumbent) {
+    if (rows == 0U || top_k == 0U || experts == 0U) return incumbent;
+    const auto mean = 1U + (std::uint64_t{rows} * top_k - 1U) / experts;
+    unsigned panel = grouped_w4a4::decode_tile_rows(static_cast<unsigned>(std::min<std::uint64_t>(rows, mean)));
+    while (panel < incumbent && device_grouped::tile_bound(rows, top_k, experts, panel) > capacity)
+        panel *= 2U;
+    return std::min(panel, incumbent);
+}
+
 // Bind the resident banks once. The binder provides the stored format and
 // matrices for each physical layer, including any load-time pack substitution.
 template <class Config, class Banks, class Format>
@@ -560,12 +576,13 @@ enum class LogitExtent { exact, at_least };
 template<class Config, class Backend>
 inline bool prepare_resident(unsigned layer, unsigned rows, RouteBuffers route,
                              std::span<const ExpertWeights> matrices, device_grouped::CsrTables csr,
-                             device_grouped::Output out, Workspace workspace, device_grouped::Args& args) {
+                             device_grouped::Output out, Workspace workspace, device_grouped::Args& args,
+                             unsigned descriptor_rows = Backend::rows_per_tile) {
     if (layer >= Config::layers || rows == 0U || rows > std::min(Config::max_rows, 65535U) ||
         matrices.size() != Config::experts) return false;
     const device_grouped::Args candidate{
         route.ids.data(), route.weights.data(), route.status.data(), rows, Config::top_k, Config::experts,
-        Backend::rows_per_tile, matrices.data(), csr, out,
+        descriptor_rows, matrices.data(), csr, out,
         {workspace.bf16.data(), workspace.fp32.data(), Config::hidden, Config::intermediate},
     };
     if (!device_grouped::fits(candidate)) return false;
@@ -604,7 +621,8 @@ inline bool preflight_visit(
 
     constexpr unsigned gate_width = 2U * Config::intermediate;
     const auto tiles = static_cast<unsigned>(plan.gate_up.size());
-    const unsigned max_tile_rows = std::min(plan.rows, Backend::rows_per_tile);
+    const unsigned descriptor_rows = plan.descriptor_rows ? plan.descriptor_rows : Backend::rows_per_tile;
+    const unsigned max_tile_rows = std::min(plan.rows, descriptor_rows);
     grouped_microscaled::Args gate_up{plan.gate_up.data(), tiles, Config::hidden, gate_width,
                                      plan.tile_count, plan.failure, max_tile_rows};
     grouped_microscaled::Args down{plan.down.data(), tiles, Config::intermediate, Config::hidden,
@@ -722,12 +740,29 @@ inline typename Backend::Status enqueue_visit(
                                                 plan.rows, Config::hidden, hidden_image, plan.failure, gate_up_terms},
                                             stream, rule);
             if (status != Backend::success) return status;
-            status = Backend::launch_w4a4({gate_up, workspace.bf16.data(), hidden_image, plan.assignment_rows.data(),
-                                           gate_up_terms, plan.gate_up_tile, {}, plan.block_scaled_decode}, stream);
+            grouped_w4a4::Args gate_args{gate_up, workspace.bf16.data(), hidden_image, plan.assignment_rows.data(),
+                                        gate_up_terms, plan.gate_up_tile, {}, plan.block_scaled_decode};
+            if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
+                if (Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
+                    plan.block_scaled_decode && plan.activations == grouped_w4a4::Activations::nvfp4 &&
+                    plan.gate_up_tile.outputs == grouped_w4a4::kTileOutputs &&
+                    (plan.gate_up_tile.stages == 0U ||
+                     plan.gate_up_tile.stages == grouped_w4a4::decode_tile_stages(plan.gate_up_tile.rows)) &&
+                    expert_activation::fits_form(expert_activation::Form::softcapped_swiglu,
+                                                 Config::Activation::gate_cap, Config::Activation::up_cap)) {
+                    gate_args.tiles.gate_cap = Config::Activation::gate_cap;
+                    gate_args.tiles.up_cap = Config::Activation::up_cap;
+                    gate_args.tiles.rebase_to = workspace.bf16.data();
+                    gate_args.store_bf16_activation = true;
+                }
+            }
+            status = Backend::launch_w4a4(gate_args, stream);
             if (status != Backend::success) return status;
-            status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
-                                                Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
-            if (status != Backend::success) return status;
+            if (!gate_args.store_bf16_activation) {
+                status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
+                                                    Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
+                if (status != Backend::success) return status;
+            }
             if (!grouped_w4a4::w4a4_down(plan.activations)) {
                 status = project<Config, Backend>(plan.physical_layer, down, stream);
                 if (status != Backend::success) return status;
@@ -845,6 +880,7 @@ inline typename Backend::Status enqueue(
 #if defined(__HIPCC__) || defined(__CUDACC__)
 template<class Caps>
 struct SoftcappedSwigluBf16 {
+    static constexpr auto form = expert_activation::Form::softcapped_swiglu;
     static constexpr float gate_cap = Caps::gate;
     static constexpr float up_cap = Caps::up;
     static constexpr auto launch = [](const expert_activation::Args& args, auto stream) {
@@ -884,8 +920,18 @@ inline typename Backend::Status enqueue_resident(
     if ((form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, matrices)) ||
         (activations == grouped_w4a4::Activations::mxfp8 && !admit_mxfp8<Config>(layer, matrices)))
         return Backend::invalid_value;  // before routing or planning is queued
+    unsigned descriptor_rows = Backend::rows_per_tile;
+    if constexpr (requires { &Backend::launch_w4a4; }) {
+        if (block_scaled_decode) {
+            if (grouped_w4a4::adaptive_decode_rows_enabled())
+                descriptor_rows = block_scaled_descriptor_rows(rows, Config::top_k, Config::experts,
+                                                               out.tile_capacity, descriptor_rows);
+            out.tile_capacity = std::min(out.tile_capacity,
+                device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
+        }
+    }
     device_grouped::Args args{};
-    if (!prepare_resident<Config, Backend>(layer, rows, route, matrices, csr, out, workspace, args)) {
+    if (!prepare_resident<Config, Backend>(layer, rows, route, matrices, csr, out, workspace, args, descriptor_rows)) {
         return Backend::invalid_value;
     }
     const auto logit_elements = std::size_t{rows} * Config::experts;
@@ -901,9 +947,24 @@ inline typename Backend::Status enqueue_resident(
                           {args.out.down, tiles}, args.out.tile_count, args.out.failure, decode, activations, schedule, iu4, form};
     plan.native_mxfp8 = native_mxfp8;
     plan.block_scaled_decode = block_scaled_decode;
+    plan.descriptor_rows = descriptor_rows;
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
 
+    if constexpr (requires { &Backend::launch_w4a4; }) {
+        if (block_scaled_decode) {
+            static const bool trace = ::strix::env_flag_default_off("STRIX_CUDA_MOE_BLOCK_SCALED_TRACE");
+            if (trace) {
+                const unsigned cta_rows = grouped_w4a4::adaptive_decode_rows_enabled()
+                    ? grouped_w4a4::decode_tile_rows(visit.gate_up.max_tile_rows) : grouped_w4a4::kTileRows;
+                std::fprintf(stderr, "strix-moe-block-scaled-plan layer=%u rows=%u assignments=%zu mean=%u "
+                             "descriptor_rows=%u descriptor_bound=%u tile_rows=%u gate_n=%u gate_k=%u down_n=%u down_k=%u "
+                             "operands=%s\n", layer, rows, assignments, visit.gate_up.mean_tile_rows, descriptor_rows,
+                             tiles, cta_rows, visit.gate_up.outputs, visit.gate_up.inputs, visit.down.outputs,
+                             visit.down.inputs, grouped_w4a4::identity(activations));
+            }
+        }
+    }
     auto status = select(logits, bias, route, rows, stream);
     if (status != Backend::success) return status;
     status = Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);

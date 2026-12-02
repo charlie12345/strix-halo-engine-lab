@@ -159,7 +159,7 @@ struct Expert {
 
 void check_tiles(gw::Args args, float* output, const std::vector<float>& incumbent, std::vector<float>& result) {
     const auto bytes = incumbent.size() * sizeof(float);
-    for (unsigned rows : {16U, 64U, 128U}) {
+    for (unsigned rows : {16U, 32U, 64U, 128U}) {
         for (unsigned outputs : {64U, 128U}) {
             for (unsigned stages : {2U, 3U, 4U}) {
                 args.tile = {rows, outputs, stages};
@@ -349,6 +349,28 @@ void correctness(std::mt19937& rng) {
             CK(strix::cuda::core::grouped_w4a4::launch(targs, nullptr));
             CK(cudaMemcpy(again.data(), dout, out_bytes, cudaMemcpyDeviceToHost));
             check(std::memcmp(got.data(), again.data(), out_bytes) == 0, "token image + row index bitwise the per-assignment image");
+            // Paired gate/up must use the same BF16 roundings and token scale as the unfused path.
+            namespace act = strix::moe_core::expert_activation;
+            constexpr float gate_cap = 5.0F, up_cap = 7.0F;
+            constexpr unsigned inner = kOut / 2U;
+            const std::size_t values = std::size_t{assignments} * inner;
+            const auto bytes = values * sizeof(std::uint16_t);
+            std::vector<std::uint16_t> reference(values), candidate(values);
+            auto* activated = upload(reference);
+            CK(act::launch({dout, activated, assignments, inner, kOut, inner, nullptr}, gate_cap, up_cap, nullptr));
+            CK(cudaMemcpy(reference.data(), activated, bytes, cudaMemcpyDeviceToHost));
+            targs.tiles.gate_cap = gate_cap;
+            targs.tiles.up_cap = up_cap;
+            targs.tiles.rebase_to = activated;
+            targs.store_bf16_activation = true;
+            for (const unsigned block_rows : {16U, 32U, 64U, 128U}) {
+                targs.tile.rows = block_rows;
+                CK(cudaMemset(activated, 0xff, bytes));
+                CK(strix::cuda::core::grouped_w4a4::launch(targs, nullptr));
+                CK(cudaMemcpy(candidate.data(), activated, bytes, cudaMemcpyDeviceToHost));
+                check(reference == candidate, "fused NVFP4 gate-up matches the separate BF16 activation");
+            }
+            CK(cudaFree(activated));
             CK(cudaFree(dtoken));
         }
         double worst = 0.0;
@@ -642,8 +664,10 @@ void bench() {
 // Bench of an Inkling-class prefill chunk in the plan the dispatcher builds today: 2,048 tokens x top-8 = 16,384 assignments
 // over 128 experts with uneven loads (log-normal weights, fixed seed), each expert cut into tiles of <= 128 rows (the tall
 // plan); BF16 grouped tile (EXACT incumbent at max_tile_rows 128) vs the W4A4 tile on the same tiles. Useful MACs only.
-void ragged_bench() {
-    constexpr unsigned kExperts = 128U, kAssign = 16384U, kTokens = 2048U, kOut = 2304U, kTileCap = 128U;
+void ragged_bench(unsigned kTokens = 2048U) {
+    constexpr unsigned kExperts = 128U, kTopK = 8U, kOut = 2304U, kTileCap = 128U;
+    const unsigned kAssign = kTokens * kTopK;
+    const bool decode = kTokens <= 512U;
     std::mt19937 rng(20261124U);
     std::normal_distribution<double> nd(0.0, 0.6);
     std::vector<double> w(kExperts);
@@ -710,7 +734,7 @@ void ragged_bench() {
         const auto sweep = [&](gw::Args args, float quant_ms) {
             namespace layout = strix::cuda::core::grouped_w4a4::sm120;
             const auto histogram = view::row_histogram(count);
-            for (unsigned rows : {16U, 64U, 128U}) {
+            for (unsigned rows : {16U, 32U, 64U, 128U}) {
                 for (unsigned outputs : {64U, 128U}) {
                     for (unsigned stages : {2U, 3U, 4U}) {
                         const auto smem = layout::tile_smem_bytes(outputs, rows, stages, args.terms);
@@ -726,7 +750,48 @@ void ragged_bench() {
                 }
             }
         };
-        sweep(wargs, t_quant);
+        if (decode) {
+            const unsigned mean = (kAssign + kExperts - 1U) / kExperts;
+            const unsigned panel = gw::decode_tile_rows(mean);
+            std::vector<view::TileRows> panels;
+            for (const auto& tile : tiles) {
+                for (unsigned row = 0; row < tile.rows; row += panel) {
+                    auto slice = tile;
+                    slice.input += std::size_t{row} * tile.input_row;
+                    slice.output += std::size_t{row} * tile.output_row;
+                    slice.rows = std::min(tile.rows - row, panel);
+                    panels.push_back(slice);
+                }
+            }
+            auto selected = wargs;
+            auto* descriptors = upload(panels);
+            selected.tiles.tiles = descriptors;
+            selected.tiles.count = static_cast<unsigned>(panels.size());
+            selected.tiles.max_tile_rows = panel;
+            selected.tile.rows = panel;
+            selected.adaptive_decode_rows = true;
+            namespace act = strix::moe_core::expert_activation;
+            const bool gate = pj.order == packed::RowOrder::interleaved_halves;
+            constexpr float gate_cap = 5.0F, up_cap = 7.0F;
+            const act::Args separate{out, bf, kAssign, kOut / 2U, kOut, kOut / 2U, nullptr};
+            if (gate) {
+                selected.tiles.gate_cap = gate_cap;
+                selected.tiles.up_cap = up_cap;
+                selected.tiles.rebase_to = bf;
+                selected.store_bf16_activation = true;
+            }
+            const float legacy = median_ms([&] {
+                CK(strix::cuda::core::grouped_w4a4::launch(wargs, nullptr));
+                if (gate) CK(act::launch(separate, gate_cap, up_cap, nullptr));
+            });
+            const float candidate = median_ms([&] { CK(strix::cuda::core::grouped_w4a4::launch(selected, nullptr)); });
+            std::printf("RAGGED decode %s tokens=%u assignments=%u experts=%u max=%u M=%u N=%u K=%u "
+                        "descriptors=%zu->%zu BF16=%.4f ms legacy=%.4f ms adaptive=%.4f ms\n",
+                        pj.name, kTokens, kAssign, kExperts - empty, max_count, panel, kOut, K, tiles.size(), panels.size(),
+                        static_cast<double>(t_bf16), static_cast<double>(legacy), static_cast<double>(candidate));
+            CK(cudaFree(descriptors));
+        }
+        if (!decode) sweep(wargs, t_quant);
         std::vector<float> h(std::size_t{kAssign} * kOut);
         CK(cudaMemcpy(h.data(), out, h.size() * 4U, cudaMemcpyDeviceToHost));
         const double macs = double(kAssign) * kOut * K;
@@ -734,7 +799,7 @@ void ragged_bench() {
                     "w4a4 digest %016llx\n",
                     pj.name, K, kAssign, tiles.size(), t_bf16, 2.0 * macs / t_bf16 / 1e9, t_quant, t_w4a4, 2.0 * macs / t_w4a4 / 1e9,
                     static_cast<unsigned long long>(fnv1a64(h.data(), h.size() * 4U)));
-        {  // token image arm (the gate/up input of the dispatch): quantise the kTokens token rows once, the projection reads
+        if (!decode) {  // token image arm (the gate/up input of the dispatch): quantise the kTokens token rows once, the projection reads
            // image row index[first + r]; digest equal to the per-assignment image line above.
             const auto timage = gw::make_image(image_bytes, kTokens, K);  // kTokens < kAssign rows: fits the image bytes
             gw::Args targs = wargs;
@@ -749,7 +814,7 @@ void ragged_bench() {
             std::printf("RAGGED %s token-image K %u tokens %u: quant %.3f ms  w4a4 %.3f ms (%.0f TFLOPS)  w4a4 digest %016llx\n", pj.name,
                         K, kTokens, t_tq, t_tw, 2.0 * macs / t_tw / 1e9, static_cast<unsigned long long>(fnv1a64(h.data(), h.size() * 4U)));
         }
-        {  // two-term arms (one K sweep): r2@1 nearest@1 terms per assignment (the down input) and per token + row index (the
+        if (!decode) {  // two-term arms (one K sweep): r2@1 nearest@1 terms per assignment (the down input) and per token + row index (the
            // gate/up input; digest equal to the per-assignment line), and the mse@1 terms' quantiser for comparison.
             std::uint8_t* image2_bytes = nullptr;
             CK(cudaMalloc(&image2_bytes, gw::image_layout(kAssign, K, 2U).bytes));
@@ -927,7 +992,7 @@ void mxfp8_smoke(unsigned rows) {
     CK(cudaMemcpy(result.data(), results, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
     std::vector<std::uint8_t> alternate_image(bytes);
     std::vector<float> alternate_result(result.size());
-    for (unsigned block_rows : {16U, 64U}) {
+    for (unsigned block_rows : {16U, 32U, 64U}) {
         auto alternate_fused = fused;
         auto alternate_down = project_down;
         alternate_fused.tile.rows = alternate_down.tile.rows = block_rows;
@@ -1000,6 +1065,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--mxfp8") == 0) {
         mxfp8_smoke(17U);
         mxfp8_smoke(73U);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--decode-bench") == 0) {
+        for (const unsigned rows : {1U, 8U, 32U, 64U, 256U, 512U}) ragged_bench(rows);
         return failures == 0 ? 0 : 1;
     }
     std::mt19937 rng(20261122U);

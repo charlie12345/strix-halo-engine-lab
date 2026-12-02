@@ -86,6 +86,14 @@ void admission() {
     check(gw::fits(args), "max_tile_rows of a 128-row plan admitted");
     args.tiles.max_tile_rows = 129;
     check(!gw::fits(args), "max_tile_rows above the plan tile refused");
+    args.tiles.max_tile_rows = 64U;
+    args.store_bf16_activation = true;
+    args.tiles.gate_cap = args.tiles.up_cap = 5.0F;
+    check(!gw::fits(args), "fused gate-up requires a BF16 destination");
+    args.tiles.rebase_to = input;
+    check(gw::fits(args), "fused gate-up accepts the shared activation plane");
+    args.tile.stages = 2U;
+    check(!gw::fits(args), "fused gate-up refuses a stage count it does not implement");
 }
 
 struct DecodeBanks {
@@ -125,6 +133,26 @@ void decode_binding() {
     const auto unavailable = dispatch::bind_block_scaled_decode<DecodeBanks>({}, 64U, aligned_bank, format);
     check(unavailable.workspace_bytes == 0U && unavailable.operands == std::array{A::bf16, A::bf16, A::bf16},
           "an unavailable device leaves the incumbent projection selected");
+}
+
+void decode_descriptor_geometry() {
+    using strix::moe_core::device_grouped::tile_bound;
+    using strix::moe_core::grouped_dispatch::block_scaled_descriptor_rows;
+    constexpr unsigned top_k = 8U, experts = 128U, incumbent = 128U;
+    constexpr unsigned capacity = tile_bound(4096U, top_k, experts, incumbent);
+    for (const unsigned rows : {1U, 8U, 32U, 64U, 256U})
+        check(block_scaled_descriptor_rows(rows, top_k, experts, capacity, incumbent) == 16U,
+              "sparse decode or verify fits a short descriptor");
+    check(block_scaled_descriptor_rows(512U, top_k, experts, capacity, incumbent) == 32U,
+          "512-row verify uses one 32-row slice for each descriptor");
+    check(block_scaled_descriptor_rows(1024U, top_k, experts, capacity, incumbent) == 64U,
+          "denser routing uses a larger panel");
+    for (const unsigned rows : {32U, 64U, 256U, 512U}) {
+        const unsigned tight = tile_bound(rows, top_k, experts, incumbent);
+        const auto panel = block_scaled_descriptor_rows(rows, top_k, experts, tight, incumbent);
+        check(panel <= incumbent && tile_bound(rows, top_k, experts, panel) <= tight,
+              "skewed routing fits the reserved descriptors without allocations");
+    }
 }
 
 struct Case {
@@ -494,6 +522,7 @@ int main() {
     mxfp8_layout_round_trip();
     admission();
     decode_binding();
+    decode_descriptor_geometry();
     using strix::moe_core::grouped_mxfp8::activation_exponent;
     check(activation_exponent(0.0F) == -126 && activation_exponent(448.0F) == 0 &&
           activation_exponent(449.0F) == 1 && activation_exponent(224.0F) == -1, "MXFP8 activation scale boundaries");
@@ -513,15 +542,17 @@ int main() {
     for (const auto& c : cases) simulate(c, rng);
     for (unsigned rows : {1U, 8U, 9U, 16U})
         simulate<16U>({128U, 256U, rows, 5U, packed::RowOrder::interleaved_halves}, rng);
+    simulate<32U>({128U, 128U, 29U, 5U, packed::RowOrder::interleaved_halves}, rng);
     simulate<64U>({128U, 128U, 64U, 5U, packed::RowOrder::interleaved_halves}, rng);
     check(gw::decode_tile_rows(0U) == 128U && gw::decode_tile_rows(1U) == 16U &&
-          gw::decode_tile_rows(16U) == 16U && gw::decode_tile_rows(17U) == 64U &&
+          gw::decode_tile_rows(16U) == 16U && gw::decode_tile_rows(17U) == 32U &&
+          gw::decode_tile_rows(32U) == 32U && gw::decode_tile_rows(33U) == 64U &&
           gw::decode_tile_rows(64U) == 64U && gw::decode_tile_rows(65U) == 128U,
           "decode tile geometry and unknown bound");
     if (failures != 0) {
         std::printf("grouped_w4a4_host_test: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("grouped_w4a4_host_test: PASS (admission + fragment simulation, %zu cases)\n", std::size(cases) + 5U);
+    std::printf("grouped_w4a4_host_test: PASS (admission + fragment simulation, %zu cases)\n", std::size(cases) + 6U);
     return 0;
 }

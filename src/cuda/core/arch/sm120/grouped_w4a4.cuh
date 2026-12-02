@@ -156,6 +156,35 @@ __device__ __forceinline__ void store_mxfp8_activation(const contract::Args& a, 
     }
 }
 
+// The paired gate and up channels are in the same warp. Preserve the two
+// pre-activation BF16 roundings and write only the compact activation row.
+template <unsigned Outputs, unsigned Rows, unsigned Fragments>
+__device__ __forceinline__ void store_nvfp4_activation(const contract::Args& a, const float (&acc)[4][Fragments][4],
+                                                       std::size_t first, unsigned rows, unsigned live,
+                                                       unsigned first_output, unsigned warp, unsigned lane, float outer) {
+    namespace act = ::strix::moe_core::expert_activation::detail;
+    const ::strix::moe::SoftcappedSwiglu<act::DeviceMath> activation{a.tiles.gate_cap, a.tiles.up_cap};
+    const unsigned first_col = (first_output + warp_outputs<Outputs>(warp)) / 2U;
+    const unsigned width = a.tiles.outputs / 2U;
+#pragma unroll
+    for (unsigned nt = 0U; nt < Fragments; ++nt) {
+        if (nt >= live) continue;
+#pragma unroll
+        for (unsigned z = 0U; z < 4U; ++z) {
+            const unsigned row = acc_row<Outputs, Rows>(warp, nt, lane, z);
+            if (row >= rows) continue;
+            const auto assignment = first + row;
+            const auto image_row = a.row_index ? a.row_index[assignment] : assignment;
+            const auto scale = __fmul_rn(outer, a.input.row_scale[image_row]);
+            auto* dst = a.tiles.rebase_to + assignment * width + first_col + lane / 4U + 8U * (z >> 1U);
+#pragma unroll
+            for (unsigned mt = 0U; mt < 2U; ++mt)
+                dst[16U * mt] = act::activate_bf16(activation, __fmul_rn(acc[mt][nt][z], scale),
+                                                  __fmul_rn(acc[mt + 2U][nt][z], scale));
+        }
+    }
+}
+
 // Grid (outputs / 128, row slices, tile count); dynamic shared memory smem_bytes(Terms). Slice y takes tile rows 128 y .. 128 y +
 // 127 (one slice for every plan tile of <= 128 rows). Stage s (128 inputs) of weight row o: codes + 64 s, scales + 8 s of physical
 // row o; activation row r < slice rows, term t: image row first + r at codes + t K / 2 + 64 s, scales + t K / 16 + 8 s; rows in
@@ -170,7 +199,7 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
     ::strix::cuda_core::resident_tail::enter_if(overlap);
     static_assert(Terms == 1U || Terms == 2U, "one or two terms");
     static_assert(!MxFp8 || Terms == 1U);
-    static_assert(!Activate || MxFp8);
+    static_assert(!Activate || (Terms == 1U && Outputs == kOutputs));
     constexpr auto kInputsPerStage = MxFp8 ? contract::kMxStageInputs : kStageInputs;
     constexpr auto kScaleGroup = MxFp8 ? contract::kMxGroup : contract::kGroup;
     using Layout = TileLayout<Outputs, Rows>;
@@ -333,7 +362,11 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
     ::strix::cuda::core::ptx::cp_async_wait<0>();
 
     if constexpr (Activate) {
-        store_mxfp8_activation<Outputs, Rows>(a, acc, first, rows, live, first_output, warp, lane);
+        if constexpr (MxFp8)
+            store_mxfp8_activation<Outputs, Rows>(a, acc, first, rows, live, first_output, warp, lane);
+        else
+            store_nvfp4_activation<Outputs, Rows>(a, acc, first, rows, live, first_output, warp, lane,
+                                                  tile.weights.outer_scale);
         return;
     }
     const float outer = tile.weights.outer_scale;

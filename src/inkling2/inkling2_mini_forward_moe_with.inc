@@ -18,14 +18,22 @@
         };
         auto* combine = take(assignments);
         auto* tile_count = take(1U);
+        const auto layer = visit.physical_layer;
+#if defined(__HIPCC__)
+        constexpr bool block_scaled_decode = false;
+#else
+        using A = moe_core::grouped_w4a4::Activations;
+        const auto decode_operands = chunk_kind_ != MiniAppendKind::prefill && moe_decode_image_
+            ? moe_decode_operands_[layer] : A::bf16;
+        const bool block_scaled_decode = decode_operands != A::bf16;
+#endif
         auto values = route_floats_.span();
         auto logits = values.first(std::size_t{rows} * kExperts);
         auto route_weights = values.subspan(std::size_t{max_rows_} * kExperts, assignments);
         route::Output planned{
             values.last(assignments).data(), combine, descriptors_.data(), descriptors_.data() + tiles_,
-            tile_count, flags_.data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, count,
+            tile_count, flags_.data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, block_scaled_decode ? tiles_ : count,
         };
-        const auto layer = visit.physical_layer;
         const auto router = weights_.bf16(mini_layer_parameter(layer, "mlp.gate.weight"));
         const auto bias = weights_.f32(mini_layer_parameter(layer, "mlp.gate.bias"));
 #if defined(__HIPCC__)
@@ -37,16 +45,11 @@
             rows, input, logits, stream_, big_context_.get(), enqueue_mini_cuda_router_logits));
 #endif
 #if defined(__HIPCC__)
-        constexpr bool block_scaled_decode = false;
         const bool iu4 = chunk_iu4_ && iu4_images_[layer].gate_up.codes != nullptr;
         const MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), moe_activation_.span(),
                                          iu4 ? moe_nvfp4_->span() : std::span<std::uint8_t>{},
                                          moe_nan_seen_ ? moe_nan_seen_->data() : nullptr};
 #else
-        using A = moe_core::grouped_w4a4::Activations;
-        const auto decode_operands = chunk_kind_ != MiniAppendKind::prefill && moe_decode_image_
-            ? moe_decode_operands_[layer] : A::bf16;
-        const bool block_scaled_decode = decode_operands != A::bf16;
         const auto prefill = chunk_w4a4_ ? moe_w4a4_class(layer) : A::bf16;
         const auto activations = block_scaled_decode ? decode_operands
             : prefill == A::mxfp8 && rows <= 1U ? A::bf16 : prefill;

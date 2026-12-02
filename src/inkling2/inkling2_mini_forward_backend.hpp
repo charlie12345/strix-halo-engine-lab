@@ -561,9 +561,10 @@ public:
             throw std::invalid_argument("block-scaled decode found no eligible expert banks");
         moe_decode_image_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(binding.workspace_bytes);
         moe_decode_operands_ = binding.operands;
-        std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu\n",
+        programs_.reset_step_graph();
+        std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
                      lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
-                     binding.workspace_bytes);
+                     binding.workspace_bytes, tiles_);
 #endif
     }
 

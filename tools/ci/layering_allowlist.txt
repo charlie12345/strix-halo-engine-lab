@@ -389,7 +389,6 @@ raw-getenv src/minimax/attn/msa_fused_tests.hip 12
 raw-getenv src/minimax/dspark/markov_cand.hip 2
 raw-getenv src/minimax/engine/draft_lin.hip 1
 raw-getenv src/minimax/engine/engine.hip 30
-raw-getenv src/minimax/engine/mm_defaults.cpp 2
 raw-getenv src/minimax/model_description.cpp 1
 raw-getenv src/minimax/model_graph.cpp 2
 raw-getenv src/minimax/moe/mmx_moe.hip 17

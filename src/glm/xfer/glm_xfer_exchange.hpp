@@ -11,10 +11,12 @@
 // bracket in the wire window) need the boundary hook proposed in design notes section 2; this class is the seam-compatible form.
 #include "glm_xfer.hpp"
 #include "strix/glm/engine.hpp"
+#include "strix/serve/pair_forward_exchange.hpp"
 
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace strix::glm::xfer {
 
@@ -78,7 +80,38 @@ public:
     void argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) override;
     bool prepare_run_ahead(hipStream_t s);
     void enqueue_argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s);
-    void retire_argmax();
+    void retire_forward();
+    struct VerifyFrame {
+        std::byte* local;
+        ProducerTarget publish;
+    };
+    [[nodiscard]] VerifyFrame verify_frame(hipStream_t stream);
+    [[nodiscard]] const std::byte* exchange_verify(std::size_t bytes, hipStream_t stream);
+    [[nodiscard]] unsigned reduction_messages(unsigned rows) const { return chunks(rows).count(); }
+    using ForwardReplay = Exchanger::Replay;
+    [[nodiscard]] std::optional<unsigned> forward_replay_phase(hipStream_t s);
+    template <class Work>
+    void record_forward(ForwardReplay& replay, std::size_t messages, Work&& work) {
+        struct Restore {
+            XferExchange& exchange;
+            std::uint64_t layer;
+            ~Restore() {
+                exchange.layer_ = layer;
+                exchange.produced_ = nullptr;
+                exchange.split_cols_ = 0;
+            }
+        } restore{*this, layer_};
+        xf_->record_replay(replay, messages, work);
+    }
+    [[nodiscard]] bool prepare_forward(const ForwardReplay& replay, std::size_t messages) {
+        return xf_->prepare_replay(replay, messages);
+    }
+    void submit_forward(const ForwardReplay& replay, unsigned reductions) {
+        xf_->submit_replay(replay, step_);
+        layer_ += reductions;
+    }
+    [[noreturn]] void fail_forward() { xf_->fail_replay(); }
+
     void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) override;
     void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
                      std::span<const unsigned> ends, hipStream_t s) override;
@@ -120,7 +153,11 @@ public:
     // Exchange row fold (xport/row_fold.hpp; STRIX_GLMX_FOLD=rows gives the module its fold slots): process-wide
     // switch for in-process A/B runs. Same bits either way.
     static void set_fold_enabled(bool on) { fold_enabled_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] static bool fold_enabled() { return fold_enabled_.load(std::memory_order_relaxed); }
 private:
+    [[nodiscard]] ::strix::serve::PairForwardChunks chunks(unsigned rows) const { return {rows, frame_rows_}; }
+    void boundary_chunk(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
+                        unsigned rows, unsigned flag_stride, hipStream_t stream, const Tag& tag);
     void boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
                        unsigned rows, unsigned flag_stride, hipStream_t s);
     Exchanger& ensure(hipStream_t s);
@@ -128,12 +165,13 @@ private:
     dist::Transport* transport_ = nullptr;
     std::uint32_t rank_ = 0;
     unsigned max_rows_ = 0;
+    unsigned frame_rows_ = 0;
     std::size_t attention_bytes_ = 0;
     std::unique_ptr<Exchanger> xf_;
     std::uint64_t step_ = 0, layer_ = 0;
     unsigned split_cols_ = 0;  // head columns of the split slot handed out by producer_slot_split() for the next boundary
     const float* produced_ = nullptr;  // the TX slot handed out by producer_slot() for the next boundary
-    float* bracket_ = nullptr;  // [max_rows][4][4096], allocated on first boundary()
+    float* bracket_ = nullptr;  // [frame_rows][4][4096], allocated on first boundary()
     bool kwait_ = true, use_bracket_ = false;
     static inline std::atomic<bool> fold_enabled_{true};
 };

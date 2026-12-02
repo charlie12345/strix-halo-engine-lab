@@ -15,7 +15,7 @@ namespace strix::exec {
 // Preserve the family's context class and arithmetic identity. Rows is the
 // physical T bucket. Families with width-sensitive leaves can use exact T.
 [[nodiscard]] constexpr ProgramKey verify_program_key(ProgramKey family, std::uint32_t rows) {
-    if (rows == 0U || rows > kStepMaxRows) throw std::invalid_argument("invalid verify program width");
+    if (rows == 0U || rows > kStepMaskRows) throw std::invalid_argument("invalid verify program width");
     family.phase = Phase::verify;
     family.rows = rows;
     return family;

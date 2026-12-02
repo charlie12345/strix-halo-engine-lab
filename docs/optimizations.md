@@ -6629,7 +6629,7 @@ weights for verification and ordinary decode.
 
 **Shared home:** the grouped SP4 projections ([below](#shared-sp4t-grouped-projections)) and the SP4 head consumer
 ([above](#inkling2-sp4t-head)); policy `weights.attention_head.sp4t@1` in `include/strix/weight/levers.hpp`. Inkling binds
-it in `src/inkling2/inkling2_mini_weight_options.hpp` (qualifiable policy), `src/inkling2/inkling2_mini_resident_backend.hpp`
+it in `src/inkling2/inkling2_mini_weight_options.hpp` (qualifiable policy), `src/inkling2/inkling2_mini_forward_backend.hpp`
 (a dual image verifies on its low-bit copies, `kMiniMaxVerifyRows <= kMiniLowBitStepBand`) and
 `apps/inkling2_mini_gpu_main.hpp` (a decode-only arm no longer declines speculation; the TURBO row still does).
 
@@ -6678,7 +6678,7 @@ relative and sink projections stay BF16.
 
 - **Exactness evidence:** bit-changing (lossy weights). Policies without a gate role are unchanged (host tests of the
   resolver, receipts and profile tables).
-- **Calibration note:** moments are captured without the BF16 operand image (`src/inkling2/inkling2_mini_resident_backend.hpp`):
+- **Calibration note:** moments are captured without the BF16 operand image (`src/inkling2/inkling2_mini_forward_backend.hpp`):
   the fused output gate stores the gated rows only as that image, so a long-prompt capture read an unwritten buffer.
 - **Measured gain:** CLI B=1, one request, 255 tokens, gfx1151, tokens/s EXACT / `sp4t-attn` / `sp4t-attn-gate`: plain
   (context 660) 29.66 / 35.12 / 37.95 (-2.1 ms per token); DFlash code 64.79 / 52.78 / 72.37 (tokens per pass 5.67 /

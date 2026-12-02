@@ -5,6 +5,7 @@
 #include "attn_core/relative_bias.hpp"
 #include "core/row_transforms.hpp"
 #include "common.cuh"
+#include "resident_tail.cuh"
 #include "ptx.cuh"
 #include "strix/cuda_core/attention_score_reduce.hpp"
 
@@ -114,7 +115,8 @@ struct PositionJob : Job {
 // shares a K/V chunk among the heads of one group. The transposed butterfly
 // preserves the order of each dot, and no chunk normalizes independently.
 template <int GT, bool Dim256, class Work>
-__global__ void __launch_bounds__(256, 2) score_splits(Work job) {
+__global__ void __launch_bounds__(256, 2) score_splits(Work job, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
     using namespace legacy::score_reduce;
     constexpr int P = score_positions(GT);
     using Map = ScoreMap<GT, P>;
@@ -210,7 +212,8 @@ __global__ void __launch_bounds__(256, 2) score_splits(Work job) {
 }
 
 template <unsigned Dim, class Work>
-__global__ void __launch_bounds__(256) value_splits(Work job) {
+__global__ void __launch_bounds__(256) value_splits(Work job, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
     __shared__ float maxima[kMaxGroup], warp_sum[kMaxGroup][kWarps];
     __shared__ float weights[kSplitKeys][kMaxGroup];
     const auto& spec = job.plan.spec;
@@ -261,7 +264,8 @@ __global__ void __launch_bounds__(256) value_splits(Work job) {
 }
 
 template <class Work>
-__global__ void __launch_bounds__(256) merge_splits(Work job) {
+__global__ void __launch_bounds__(256) merge_splits(Work job, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
     const auto& spec = job.plan.spec;
     const unsigned first = [&] {
         if constexpr (std::is_same_v<Work, Job>) return job.first();
@@ -282,22 +286,20 @@ __global__ void __launch_bounds__(256) merge_splits(Work job) {
 }
 
 template <bool Dim256, class Work>
-void launch_scores(Work job, dim3 grid, cudaStream_t stream) {
-    if (job.plan.group <= 4) score_splits<4, Dim256><<<grid, kSplitKeys, 0, stream>>>(job);
-    else if (job.plan.group <= 6) score_splits<6, Dim256><<<grid, kSplitKeys, 0, stream>>>(job);
-    else score_splits<8, Dim256><<<grid, kSplitKeys, 0, stream>>>(job);
+cudaError_t launch_scores(Work job, dim3 grid, cudaStream_t stream) {
+    const auto kernel = job.plan.group <= 4 ? score_splits<4, Dim256, Work>
+        : (job.plan.group <= 6 ? score_splits<6, Dim256, Work> : score_splits<8, Dim256, Work>);
+    return ::strix::cuda_core::resident_tail::launch_step(kernel, grid, kSplitKeys, 0, stream, job);
 }
 
 template <unsigned Dim, class Work>
 cudaError_t launch_global(Work job, unsigned splits, cudaStream_t stream) {
     const auto& spec = job.plan.spec;
     const dim3 grid(splits, spec.kv_heads, spec.rows);
-    launch_scores<Dim == 256>(job, grid, stream);
-    if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    value_splits<Dim><<<grid, kSplitKeys, 0, stream>>>(job);
-    if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    merge_splits<<<dim3(spec.heads, spec.rows), kSplitKeys, 0, stream>>>(job);
-    return cudaGetLastError();
+    if (const auto status = launch_scores<Dim == 256>(job, grid, stream); status != cudaSuccess) return status;
+    if (const auto status = ::strix::cuda_core::resident_tail::launch_step(value_splits<Dim, Work>, grid, kSplitKeys, 0, stream, job);
+        status != cudaSuccess) return status;
+    return ::strix::cuda_core::resident_tail::launch_step(merge_splits<Work>, dim3(spec.heads, spec.rows), kSplitKeys, 0, stream, job);
 }
 
 // Prepared BF16 fallback for dimensions and views outside the native flash ABI.
@@ -333,7 +335,8 @@ __device__ __forceinline__ unsigned pack2(float lo, float hi) {
 }
 
 template <unsigned Dim>
-__global__ void __launch_bounds__(128) online_flash(Job job) {
+__global__ void __launch_bounds__(128) online_flash(Job job, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
     using Tile = FlashTile<Dim>;
     extern __shared__ __align__(16) unsigned char smem[];
     const auto& spec = job.plan.spec;
@@ -480,8 +483,7 @@ cudaError_t launch(Job job, cudaStream_t stream) {
                 if (auto status = cudaFuncSetAttribute(online_flash<Dim>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, bytes); status != cudaSuccess) return status;
             }
-            online_flash<Dim><<<dim3(spec.heads, spec.rows), 128, bytes, stream>>>(job);
-            return cudaGetLastError();
+            return ::strix::cuda_core::resident_tail::launch_step(online_flash<Dim>, dim3(spec.heads, spec.rows), 128, bytes, stream, job);
         }
     }
     const unsigned splits = job.in.device_position ? job.plan.splits :

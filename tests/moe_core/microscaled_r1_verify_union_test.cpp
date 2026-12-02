@@ -1,4 +1,4 @@
-#include "moe_core/microscaled_r1.hpp"
+#include "moe_core/microscaled_grouped_decode.hpp"
 #include "route_replay.hpp"
 #include "verify_union_reference.hpp"
 
@@ -38,6 +38,26 @@ void require(bool ok, const char* message) {
     if (ok) return;
     std::fprintf(stderr, "%s\n", message);
     std::exit(1);
+}
+
+void grouped_tile_capacity() {
+    namespace grouped = strix::moe_core::grouped_decode;
+    static_assert(grouped::slices(0U, 0U) == 0U);
+    static_assert(grouped::slices(32U, 0U) == 1U);
+    static_assert(grouped::slices(17U, 16U) == 2U);
+    static_assert(grouped::tile_capacity(0U, kTopK, kExperts) == 0U);
+    static_assert(grouped::tile_capacity(512U, kTopK, kExperts) == 383U);
+    std::mt19937 rng(9143U);
+    for (unsigned rows : {8U, 16U, 32U, 64U, 512U}) {
+        for (unsigned occupied : {1U, 3U, 17U, kExperts}) {
+            std::vector<unsigned> counts(kExperts);
+            for (unsigned assignment = 0; assignment < rows * kTopK; ++assignment)
+                ++counts[rng() % occupied];
+            unsigned tiles = 0U;
+            for (unsigned count : counts) tiles += grouped::slices(count, grouped::kTileAssignments);
+            require(tiles <= grouped::tile_capacity(rows, kTopK, kExperts), "grouped plan capacity");
+        }
+    }
 }
 
 void serial_activation_scratch() {
@@ -282,6 +302,7 @@ void panel_expectation() {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    grouped_tile_capacity();
     serial_activation_scratch();
     std::vector<strix::test::RouteSample> recorded;
     if (argc == 3 && std::strcmp(argv[1], "--routes") == 0) {

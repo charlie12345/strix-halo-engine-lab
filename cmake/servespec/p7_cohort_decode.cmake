@@ -1,6 +1,13 @@
 # Shared multi-request decoder (join / leave at step boundaries, plan_rows + StepPlanner, context drafts) and its
 # host test over a fake engine (each request's ids == its solo run).
 strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/spec/lane/lane_speculation.cpp)
+if(TARGET strix_core)
+    add_library(strix_cohort_passes STATIC "${CMAKE_SOURCE_DIR}/src/serve/cohort_passes.cpp")
+    target_include_directories(strix_cohort_passes PUBLIC "${CMAKE_SOURCE_DIR}/include")
+    target_compile_features(strix_cohort_passes PUBLIC cxx_std_20)
+    strix_target_warnings(strix_cohort_passes)
+    target_link_libraries(strix_core PUBLIC strix_cohort_passes)
+endif()
 if(TARGET strix_session_runtime)
     add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp
         src/serve/cohort_session_cli.cpp)
@@ -26,7 +33,8 @@ strix_servespec_host_test(NAME strix-cohort-allocation-tests
     LIBS strix_serve)
 # Cohort pass plan (balanced passes of at most a backend row cap): coverage, order, cap and no one-row pass.
 strix_servespec_host_test(NAME strix-cohort-passes-tests
-    SOURCES tests/cohort_passes_tests.cpp)
+    SOURCES tests/cohort_passes_tests.cpp
+    LIBS strix_cohort_passes)
 strix_servespec_host_test(NAME strix-fixed-kv-cohort-tests
     SOURCES tests/fixed_kv_cohort_tests.cpp
     LIBS strix_serve)

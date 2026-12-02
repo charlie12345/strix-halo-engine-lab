@@ -198,6 +198,30 @@ void starvation_tests() {
     }
 }
 
+void longest_prompt_tests() {
+    StepPlanner planner;
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 7U;
+    limits.prompt_order = PromptOrder::longest;
+    limits.short_first_rows = 0U;  // the short-class threshold has no effect on explicit LPT
+    std::vector<StepLane> lanes{
+        {0U, false, 0U, 0U}, {1U, true, 10U, 1U, 0U, 3U},
+        {2U, true, 40U, 2U, 0U, 3U}, {3U, true, 40U, 3U, 0U, 3U},
+        {4U, true, 80U, 4U, 0U, 3U}};
+    auto plan = planner.plan(lanes, limits);
+    check(plan.decode_lanes == std::vector<std::uint32_t>{0U}, "LPT keeps the decode row");
+    check(plan.prompt.size() == 2U && plan.prompt[0].lane == 4U && plan.prompt[1].lane == 2U &&
+          plan.prompt[0].rows == 3U && plan.prompt[1].rows == 3U, "LPT orders all grants with arrival ties");
+    check(plan.overtaken.size() == 2U, "LPT counts each omitted older prompt once");
+    lanes[1].overtakes = kMaxQueueOvertakes;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2U && plan.prompt[0].lane == 1U && plan.prompt[1].lane == 4U,
+          "LPT first serves the aged lane");
+    lanes[1].eligible = false;
+    check(planner.plan(lanes, limits).prompt.empty(), "LPT leaves the decode row when the aged lane is blocked");
+}
+
 // ---- Policy 3: row fill of one forward (decode rows first, prompt rows in the rows left) ----------------------
 struct FillSequence {
     std::uint32_t position;
@@ -275,6 +299,41 @@ void co_forward_equivalence_tests() {
     const auto plan = planner.plan(lanes, limits);
     check(plan.decode_lanes.size() == 1 && plan.prompt.size() == 1 && plan.prompt[0].lane == 1 && plan.prompt[0].rows == 7,
           "co-forward: no unit fills the forward");
+}
+
+void adaptive_mixed_prefill_tests() {
+    StepPlanner planner;
+    const std::array<StepLane, 3> lanes{{{0, false}, {1, true, 200, 1, 0, 3}, {2, true, 200, 2}}};
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 64U;
+    limits.prompt_row_budget = 32U;
+    limits.adaptive_prefill = true;
+    auto plan = planner.plan(lanes, limits);
+    check(plan.decode_lanes.size() == 1 && plan.prompt.size() == 2 &&
+          plan.prompt[0].lane == 1 && plan.prompt[0].rows == 3 && plan.prompt[1].rows == 29,
+          "adaptive: light decode preserves the cap and the oldest lane's certified limit");
+
+    limits.decode_rows = 48U;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2 && plan.prompt[0].rows == 3 && plan.prompt[1].rows == 1,
+          "adaptive: purchased verify rows reduce the prompt add-on");
+    limits.decode_rows = 63U;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 1 && plan.prompt.front().rows == 1,
+          "adaptive: round up to one row under heavy verify pressure");
+    limits.decode_rows = 64U;
+    check(planner.plan(lanes, limits).prompt.empty(), "adaptive: full decode budget leaves no prompt rows");
+
+    limits.decode_rows = 0U;
+    plan = planner.plan(std::span(lanes).subspan(1), limits);
+    check(plan.prompt.size() == 2 && plan.prompt[1].rows == 29,
+          "adaptive: prefill-only uses the full prompt budget");
+    limits.decode_rows = 48U;
+    limits.adaptive_prefill = false;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2 && plan.prompt[1].rows == 13,
+          "adaptive off: all remaining rows remain available");
 }
 
 // ---- Bounded prompt slices ----------------------------------------------------------------------------------
@@ -421,7 +480,8 @@ void debt_tests() {
 
 int main() {
     time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); co_forward_equivalence_tests();
-    decode_gap_tests(); gap_simulation_tests(); debt_tests();
+    longest_prompt_tests();
+    adaptive_mixed_prefill_tests(); decode_gap_tests(); gap_simulation_tests(); debt_tests();
     std::cout << "step planner failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

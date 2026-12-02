@@ -10,14 +10,15 @@ struct MiniControllerDenseLaunch {
     core::Bf16Operand operand;
 };
 
-// The CUDA controller dense dispatch (MiniResidentBackend::dense with a declared operand class).
+// The CUDA controller dense dispatch (MiniForwardBackend::dense with a declared operand class).
 inline MiniControllerDenseLaunch enqueue_controller_dense(const MiniControllerCertificate& certificate, const float* input,
                                                          unsigned width, unsigned rows,
                                                          std::span<const core::Bf16RowProjection> projections,
                                                          cudaStream_t stream, cuda_core::BigCtx* context,
-                                                         core::Bf16Operand declared, bool wide_short_rows = false) {
+                                                         core::Bf16Operand declared,
+                                                         serve::ResidentDenseRows route = serve::ResidentDenseRows::automatic) {
     const auto operand = certificate.route(declared);
     return {cuda_core::enqueue_bf16_dense_rows(input, width, rows, projections, stream, cuda_core::DenseArith::mma3,
-                                              context, nullptr, operand, nullptr, wide_short_rows), operand};
+                                              context, nullptr, operand, nullptr, route), operand};
 }
 }  // namespace strix::inkling2

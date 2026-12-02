@@ -110,7 +110,7 @@ inline void causal_short_convolution(
 
     if (!history.empty() && !input.empty()) {
         const auto carried = std::min(history.size(), input.size());
-        std::ranges::move(history.subspan(carried), history.begin());
+        if (carried < history.size()) std::ranges::move(history.subspan(carried), history.begin());
         std::ranges::copy(input.last(carried), history.last(carried).begin());
     }
 }

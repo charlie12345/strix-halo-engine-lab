@@ -1,8 +1,9 @@
 #pragma once
 
 #include "core/linear_microscaled_reference.hpp"
+#include "inkling2/inkling2_mini_moe.hpp"
 #include "inkling2/inkling2_mini_moe_dispatch.hpp"
-#include "moe_core/microscaled_r1.hpp"
+#include "moe_core/microscaled_grouped_decode.hpp"
 #include "strix/moe/combine.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
@@ -351,10 +352,66 @@ bool run_r1_rows(typename Device::Stream stream) {
     constexpr float sentinel = -171.0F;
     failure.data[1] = 1U;
     std::ranges::fill(output.span(), sentinel);
-    Device::require(r1::launch<format, top_k>(args, stream, rows));
+    Device::require(r1::launch_rows<format, top_k>(args, stream, rows, rows, false, wide));
     Device::sync(stream);
     for (unsigned i = 0; i < rows * kHiddenWidth; ++i)
         if ((output.data[i] == sentinel) != (i / kHiddenWidth == 1U)) return false;
+    return true;
+}
+
+// Compare packed arithmetic, including a split expert, short expert tails, a
+// replayed duplicate, an invalid id, and a failed row in a healthy batch.
+template <class Device, bool Nvfp4>
+bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
+    namespace r1 = strix::moe_core::microscaled_r1;
+    constexpr unsigned top_k = model::kExpertsPerToken, experts = model::kExperts;
+    constexpr auto format = Nvfp4 ? packed::MatrixFormat::nvfp4 : packed::MatrixFormat::mxfp8;
+    const unsigned assignments = rows * top_k;
+    Matrices<Device, Nvfp4> positive(false), negative(true);
+    Managed<Device, model::MiniMoeExpert> matrices(experts);
+    Managed<Device, unsigned> ids(assignments), status(rows);
+    Managed<Device, float> weights(assignments), input(std::size_t{rows} * kHiddenWidth),
+        output(input.size), reference(input.size);
+    Managed<Device, std::uint16_t> activation(std::size_t{assignments} * kExpertWidth),
+        reference_activation(activation.size);
+
+    for (unsigned e = 0; e < experts; ++e) matrices.data[e] = e % 3U ? negative.view() : positive.view();
+    for (unsigned r = 0; r < rows; ++r) {
+        ids.data[r * top_k] = 0U;
+        for (unsigned slot = 1U; slot < top_k; ++slot) {
+            ids.data[r * top_k + slot] = 1U + (r * 13U + slot * 17U) % (experts - 1U);
+        }
+    }
+    for (unsigned a = 0; a < assignments; ++a) weights.data[a] = static_cast<float>(a % 17U + 1U) / 29.0F;
+    for (std::size_t i = 0; i < input.size; ++i)
+        input.data[i] = static_cast<float>(static_cast<int>((i * 37U + i / kHiddenWidth) % 23U) - 11) / 8.0F;
+
+    std::ranges::fill(status.span(), 0U);
+    status.data[1] = 1U;
+    ids.data[2U * top_k + 1U] = ids.data[2U * top_k];
+    ids.data[3U * top_k + 1U] = experts;
+    std::ranges::fill(output.span(), -171.0F);
+    std::ranges::fill(reference.span(), -171.0F);
+    std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
+    std::ranges::fill(reference_activation.span(), std::uint16_t{0xDEAD});
+
+    r1::Args args{matrices.data, ids.data, weights.data, status.data, input.data, reference_activation.data, reference.data,
+                  experts, kHiddenWidth, kExpertWidth, model::kMlpGateSoftcap, model::kMlpUpSoftcap};
+    for (unsigned r = 0; r < rows; ++r) {
+        auto row = r1::rows_chunk<top_k>(args, r);
+        row.activation += std::size_t{r} * top_k * kExpertWidth;
+        Device::require(r1::launch<format, top_k>(row, stream));
+    }
+    args.activation = activation.data;
+    args.output = output.data;
+    Device::require(r1::launch_grouped_decode<format, top_k>(args, rows, activation.size, stream));
+    Device::sync(stream);
+    if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
+        std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
+        std::cerr << "Packed grouped decode differs at width " << rows << ", NVFP4 " << Nvfp4 << '\n';
+        return false;
+    }
+
     return true;
 }
 
@@ -512,20 +569,32 @@ bool run_r1_dot(typename Device::Stream stream, unsigned width) {
 }
 
 template <class Device>
-int verify() {
+bool verify_dispatch(typename Device::Stream stream) {
+    return run<Device, true>(stream) && run<Device, false>(stream) && run_resident<Device>(stream);
+}
+
+template <class Device>
+bool verify_r1(typename Device::Stream stream) {
     using packed::MatrixFormat;
     namespace r1 = strix::moe_core::microscaled_r1::detail;
+    return run_r1<Device, true>(stream) && run_r1<Device, false>(stream) &&
+           run_r1_rows<Device, true>(stream) && run_r1_rows<Device, false>(stream) &&
+           run_r1_rows<Device, true, 8U>(stream) && run_r1_rows<Device, false, 8U>(stream) &&
+           run_r1_rows<Device, false, 32U>(stream) &&
+           run_r1_grouped<Device, true>(stream, 8U) && run_r1_grouped<Device, false>(stream, 8U) &&
+           run_r1_grouped<Device, true>(stream, 17U) && run_r1_grouped<Device, false>(stream, 17U) &&
+           run_r1_grouped<Device, true>(stream, 64U) && run_r1_grouped<Device, false>(stream, 64U) &&
+           run_r1_dot<Device, MatrixFormat::nvfp4, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
+           run_r1_dot<Device, MatrixFormat::mxfp8, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
+           run_r1_dot<Device, MatrixFormat::nvfp4, std::uint16_t, r1::kDownColumns, 1U>(stream, kExpertWidth) &&
+           run_r1_dot<Device, MatrixFormat::mxfp8, std::uint16_t, r1::kDownColumns, 1U>(stream, kExpertWidth) &&
+           run_r1_dot<Device, MatrixFormat::nvfp4, float, r1::kGateColumns, 2U>(stream, 48U);
+}
+
+template <class Device>
+int verify() {
     const auto stream = Device::create_stream();
-    const bool passed = run<Device, true>(stream) && run<Device, false>(stream) &&
-                        run_resident<Device>(stream) && run_r1<Device, true>(stream) && run_r1<Device, false>(stream) &&
-                        run_r1_rows<Device, true>(stream) && run_r1_rows<Device, false>(stream) &&
-                        run_r1_rows<Device, true, 8U>(stream) && run_r1_rows<Device, false, 8U>(stream) &&
-                        run_r1_rows<Device, false, 32U>(stream) &&
-                        run_r1_dot<Device, MatrixFormat::nvfp4, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
-                        run_r1_dot<Device, MatrixFormat::mxfp8, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
-                        run_r1_dot<Device, MatrixFormat::nvfp4, std::uint16_t, r1::kDownColumns, 1U>(stream, kExpertWidth) &&
-                        run_r1_dot<Device, MatrixFormat::mxfp8, std::uint16_t, r1::kDownColumns, 1U>(stream, kExpertWidth) &&
-                        run_r1_dot<Device, MatrixFormat::nvfp4, float, r1::kGateColumns, 2U>(stream, 48U);
+    const bool passed = verify_dispatch<Device>(stream) && verify_r1<Device>(stream);
     Device::destroy_stream(stream);
     return passed ? 0 : 1;
 }

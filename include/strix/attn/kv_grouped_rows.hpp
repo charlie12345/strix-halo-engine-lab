@@ -1,16 +1,21 @@
 #pragma once
 
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/nvfp4_group_codec.hpp"
 #include "strix/session/kv_row_codec.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <span>
 
+// The row decode runs inside the attention tile loaders: FI keeps it inline
+// (gfx1151 otherwise outlines read_piece, and a device call pins VGPRs).
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_KV_GROUPED_HD __host__ __device__
+#define STRIX_KV_GROUPED_FI __host__ __device__ __forceinline__
 #else
 #define STRIX_KV_GROUPED_HD
+#define STRIX_KV_GROUPED_FI inline
 #endif
 
 namespace strix::attn::kv_grouped_rows {
@@ -41,6 +46,11 @@ struct Fp8 {
 // A block contains row-major K and V for each visit. Each visit uses its own
 // offsets into the block, while visits of equal ring geometry share the table.
 inline constexpr unsigned page_rows = 128U;
+inline constexpr unsigned prefix_page_rows = 16U;
+STRIX_KV_GROUPED_HD constexpr unsigned page_rows_for(kv::Form form) {
+    return form == kv::Form::nvfp4_g16_paged ? kv::nvfp4_page_rows : page_rows;
+}
+static_assert(kv::nvfp4_page_rows == prefix_page_rows, "compact NVFP4 pages use the prefix page width");
 
 STRIX_KV_GROUPED_HD constexpr unsigned physical_slot(unsigned position, unsigned ring) {
     if (ring == 0U) return position;
@@ -48,27 +58,48 @@ STRIX_KV_GROUPED_HD constexpr unsigned physical_slot(unsigned position, unsigned
     return position % ring;
 }
 
+// A validated prefix of the device block table with affine addresses. A
+// discontinuous suffix (or a step without metadata) still uses the directory.
+struct PageRun {
+    std::uintptr_t base{};
+    unsigned stride{};
+    unsigned blocks{};
+};
+
 struct Pages {
     const std::uintptr_t* blocks{};
     std::size_t key_offset{};
     std::size_t value_offset{};
+    PageRun affine{};
+    unsigned block_rows = page_rows;
 
     STRIX_KV_GROUPED_HD constexpr explicit operator bool() const { return blocks != nullptr; }
+    STRIX_KV_GROUPED_HD unsigned row_index(unsigned slot) const { return slot & (block_rows - 1U); }
     STRIX_KV_GROUPED_HD std::uint8_t* block(unsigned slot) const {
-        return reinterpret_cast<std::uint8_t*>(blocks[slot / page_rows]);
+        const unsigned page = block_rows == prefix_page_rows ? slot / prefix_page_rows : slot / page_rows;
+        const auto address = page < affine.blocks ? affine.base + std::uintptr_t{page} * affine.stride : blocks[page];
+        return reinterpret_cast<std::uint8_t*>(address);
     }
     STRIX_KV_GROUPED_HD std::uint8_t* row_in_block(std::uint8_t* page, unsigned row, bool value,
                                                   std::size_t stride) const {
         return page + (value ? value_offset : key_offset) + row * stride;
     }
     STRIX_KV_GROUPED_HD std::uint8_t* row(unsigned slot, bool value, std::size_t stride) const {
-        return row_in_block(block(slot), slot % page_rows, value, stride);
+        return row_in_block(block(slot), row_index(slot), value, stride);
     }
 };
 
 struct Lane {
     Pages pages;
     unsigned position;
+    unsigned write_row{};
+    std::uintptr_t write_page{};
+
+    STRIX_KV_GROUPED_HD std::uint8_t* write(unsigned ring, bool value, std::size_t stride) const {
+        if (write_page)
+            return pages.row_in_block(reinterpret_cast<std::uint8_t*>(write_page), write_row, value, stride);
+        return pages.row(physical_slot(position, ring), value, stride);
+    }
 };
 
 inline constexpr unsigned lane_block_width = 64U;
@@ -78,6 +109,20 @@ struct LaneBlock {
     unsigned count;
 
     STRIX_KV_GROUPED_HD const Lane& operator[](unsigned index) const { return lanes[index]; }
+};
+
+// One visit's plane offsets bound to the step's device-resident lane table.
+struct DeviceLaneBlock {
+    const Lane* lanes;
+    std::size_t key_offset, value_offset;
+    unsigned first_row, count;
+
+    STRIX_KV_GROUPED_HD Lane operator[](unsigned index) const {
+        auto lane = lanes[first_row + index];
+        lane.pages.key_offset = key_offset;
+        lane.pages.value_offset = value_offset;
+        return lane;
+    }
 };
 
 inline LaneBlock lane_block(std::span<const Lane> lanes, unsigned first, unsigned limit = lane_block_width) {
@@ -106,7 +151,8 @@ inline bool valid_lanes(std::span<const Lane> lanes, unsigned slots, bool wrappe
             const auto& lane = lanes[end];
             if (lane.position != std::uint64_t{position} + end - first || lane.position == UINT32_MAX ||
                 (!wrapped && lane.position >= slots) ||
-                lane.pages.key_offset != cache.key_offset || lane.pages.value_offset != cache.value_offset)
+                lane.pages.key_offset != cache.key_offset || lane.pages.value_offset != cache.value_offset ||
+                lane.pages.block_rows != cache.block_rows)
                 return false;
             ++end;
         }
@@ -121,7 +167,7 @@ inline bool valid_lanes(std::span<const Lane> lanes, unsigned slots, bool wrappe
 inline constexpr bool supported(kv::Form form) {
     using enum kv::Form;
     return form == bf16 || form == e4m3_e8m0_g32 || form == int8_token ||
-           form == int4_g16 || form == nvfp4_g16_row;
+           form == int4_g16 || form == nvfp4_g16_row || form == nvfp4_g16_paged;
 }
 
 template <class Run, class Status>
@@ -132,6 +178,7 @@ Status dispatch(kv::Form form, Run run, Status unsupported) {
         case kv::Form::int8_token: return run.template operator()<kv::Form::int8_token>();
         case kv::Form::int4_g16: return run.template operator()<kv::Form::int4_g16>();
         case kv::Form::nvfp4_g16_row: return run.template operator()<kv::Form::nvfp4_g16_row>();
+        case kv::Form::nvfp4_g16_paged: return run.template operator()<kv::Form::nvfp4_g16_paged>();
         default: return unsupported;
     }
 }
@@ -139,12 +186,13 @@ Status dispatch(kv::Form form, Run run, Status unsupported) {
 inline constexpr std::size_t stride(kv::Form form, unsigned width, unsigned head_dim) {
     if (!supported(form) || head_dim == 0U || width == 0U || width % head_dim != 0U) return 0U;
     const auto bytes = kv::bytes_per_token(form, {width / head_dim, head_dim}) / 2U;
-    return static_cast<std::size_t>((bytes + 15U) & ~std::uint64_t{15U});
+    return static_cast<std::size_t>(form == kv::Form::nvfp4_g16_paged ? bytes : (bytes + 15U) & ~std::uint64_t{15U});
 }
 
 template <kv::Form Form>
 struct Row {
     static constexpr auto form = Form;
+    static constexpr auto block_rows = page_rows_for(Form);
     // Keep the existing FP8 layout: all heads' codes followed by E8M0.
     unsigned heads;
     unsigned dim;
@@ -154,7 +202,8 @@ struct Row {
 
     STRIX_KV_GROUPED_HD constexpr std::size_t codes_per_head() const {
         if constexpr (Form == kv::Form::bf16) return std::size_t{dim} * 2U;
-        if constexpr (Form == kv::Form::nvfp4_g16_row || Form == kv::Form::int4_g16) return dim / 2U;
+        if constexpr (Form == kv::Form::nvfp4_g16_row || Form == kv::Form::nvfp4_g16_paged ||
+                      Form == kv::Form::int4_g16) return dim / 2U;
         return dim;
     }
     STRIX_KV_GROUPED_HD constexpr std::size_t scales_per_head() const {
@@ -171,6 +220,7 @@ struct Row {
     }
     STRIX_KV_GROUPED_HD constexpr std::size_t bytes() const {
         const auto n = Form == kv::Form::nvfp4_g16_row ? outer_offset() + heads * sizeof(float) : scales_end();
+        if constexpr (Form == kv::Form::nvfp4_g16_paged) return n;
         return (n + 15U) & ~std::size_t{15U};
     }
     STRIX_KV_GROUPED_HD constexpr auto* codes(auto* row, unsigned head) const {
@@ -184,7 +234,7 @@ struct Row {
             return reinterpret_cast<float*>(row + outer_offset()) + head;
         return nullptr;
     }
-    STRIX_KV_GROUPED_HD Bits read(const std::uint8_t* row, unsigned head, unsigned col) const {
+    STRIX_KV_GROUPED_FI Bits read(const std::uint8_t* row, unsigned head, unsigned col) const {
         namespace sf = weight::scalar_float;
         const auto* const code = codes(row, head);
         const auto* const scale = scales(row, head);
@@ -201,6 +251,8 @@ struct Row {
                 using I4 = cache_shadow::Int4G16;
                 return sf::bf16_encode(I4::decode(I4::widen(nibble),
                     cache_shadow::f16_decode(reinterpret_cast<const Bits*>(scale)[col / group])));
+            } else if constexpr (Form == kv::Form::nvfp4_g16_paged) {
+                return sf::bf16_encode(sf::e2m1(static_cast<std::uint8_t>(nibble)) * sf::e4m3(scale[col / group]));
             } else {
                 const auto outer_scale = reinterpret_cast<const float*>(row + outer_offset())[head];
                 // Multiply the code by the block scale first. Combined scales
@@ -209,19 +261,67 @@ struct Row {
             }
         }
     }
+    // Eight values from an 8-column boundary of a head whose dimension is a
+    // multiple of 8. They share one scale group in every compressed form, so
+    // the codes load as one aligned word and the scale and outer load and
+    // decode once. Each value is the product read() forms, in its order.
+    STRIX_KV_GROUPED_FI void read8(const std::uint8_t* row, unsigned head, unsigned col, Bits (&out)[8]) const {
+        namespace sf = weight::scalar_float;
+        const auto* const code = codes(row, head);
+        const auto* const scale = scales(row, head);
+        if constexpr (Form == kv::Form::bf16) {
+            for (unsigned i = 0; i < 8U; ++i) out[i] = reinterpret_cast<const Bits*>(code)[col + i];
+        } else if constexpr (Form == kv::Form::e4m3_e8m0_g32 || Form == kv::Form::int8_token) {
+            const auto word = *reinterpret_cast<const std::uint64_t*>(code + col);
+            const auto byte = [&](unsigned i) { return static_cast<std::uint8_t>(word >> (8U * i)); };
+            if constexpr (Form == kv::Form::e4m3_e8m0_g32) {
+                const float s = sf::e8m0(scale[col / group]);
+                for (unsigned i = 0; i < 8U; ++i) out[i] = sf::bf16_encode(sf::e4m3(byte(i)) * s);
+            } else {
+                const float s = *reinterpret_cast<const float*>(scale);
+                for (unsigned i = 0; i < 8U; ++i)
+                    out[i] = sf::bf16_encode(static_cast<float>(static_cast<std::int8_t>(byte(i))) * s);
+            }
+        } else {
+            const auto word = *reinterpret_cast<const std::uint32_t*>(code + col / 2U);
+            const auto nibble = [&](unsigned i) { return static_cast<unsigned>(word >> (4U * i)) & 15U; };
+            if constexpr (Form == kv::Form::int4_g16) {
+                using I4 = cache_shadow::Int4G16;
+                const auto s = cache_shadow::f16_decode(reinterpret_cast<const Bits*>(scale)[col / group]);
+                for (unsigned i = 0; i < 8U; ++i) out[i] = sf::bf16_encode(I4::decode(I4::widen(nibble(i)), s));
+            } else if constexpr (Form == kv::Form::nvfp4_g16_paged) {
+                const float block = nvfp4_group::unpack_scales(scale[col / group]).low;
+                for (unsigned i = 0; i < 4U; ++i) {
+                    const auto decoded = nvfp4_group::decode_bf16_pair(
+                        static_cast<std::uint8_t>(word >> (8U * i)), block);
+                    out[2U * i] = static_cast<Bits>(decoded);
+                    out[2U * i + 1U] = static_cast<Bits>(decoded >> 16U);
+                }
+            } else {
+                const float block = sf::e4m3(scale[col / group]);
+                const float outer_scale = reinterpret_cast<const float*>(row + outer_offset())[head];
+                for (unsigned i = 0; i < 8U; ++i)
+                    out[i] = sf::bf16_encode((sf::e2m1(static_cast<std::uint8_t>(nibble(i))) * block) * outer_scale);
+            }
+        }
+    }
 };
 
 // Decode one 16-byte BF16 load cooperatively with the consumer's existing
-// tile shape. CUDA and HIP supply their shared-memory vector types.
+// tile shape. CUDA and HIP supply their shared-memory vector types. Pieces on
+// an 8-column boundary take the one-word path (read8), others read per value.
 template <class Vector, kv::Form F>
-STRIX_KV_GROUPED_HD Vector read_piece(Row<F> layout, const std::uint8_t* row, unsigned head, unsigned col) {
+STRIX_KV_GROUPED_FI Vector read_piece(Row<F> layout, const std::uint8_t* row, unsigned head, unsigned col) {
     if constexpr (F == kv::Form::bf16) {
         return *reinterpret_cast<const Vector*>(layout.codes(row, head) + 2U * col);
     } else {
-        const auto pair = [&](unsigned i) {
-            return std::uint32_t{layout.read(row, head, col + i)} |
-                   std::uint32_t{layout.read(row, head, col + i + 1U)} << 16U;
-        };
+        typename Row<F>::Bits values[8]{};
+        if (col % 8U == 0U && layout.dim % 8U == 0U) {
+            layout.read8(row, head, col, values);
+        } else {
+            for (unsigned i = 0; i < 8U; ++i) values[i] = layout.read(row, head, col + i);
+        }
+        const auto pair = [&](unsigned i) { return std::uint32_t{values[i]} | std::uint32_t{values[i + 1U]} << 16U; };
         return Vector{pair(0U), pair(2U), pair(4U), pair(6U)};
     }
 }
@@ -229,3 +329,4 @@ STRIX_KV_GROUPED_HD Vector read_piece(Row<F> layout, const std::uint8_t* row, un
 }  // namespace strix::attn::kv_grouped_rows
 
 #undef STRIX_KV_GROUPED_HD
+#undef STRIX_KV_GROUPED_FI

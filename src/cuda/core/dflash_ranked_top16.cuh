@@ -1,5 +1,6 @@
 #pragma once
 
+#include "resident_tail.cuh"
 #include "spec/dflash/dflash_rows.hpp"
 
 #include <cub/block/block_radix_sort.cuh>
@@ -25,7 +26,7 @@ inline constexpr unsigned tile_capacity = threads * items_per_thread;
 
 namespace detail {
 
-template <unsigned Items>
+template <unsigned Items, bool Resident>
 __global__ void ranked_chunks(TopChunks a, unsigned items) {
     using Sort = ::cub::BlockRadixSort<std::uint64_t, threads, Items>;
     __shared__ typename Sort::TempStorage scratch;
@@ -34,6 +35,7 @@ __global__ void ranked_chunks(TopChunks a, unsigned items) {
     const unsigned begin = blockIdx.x * items;
     std::uint64_t key[items_per_thread]{};
     bool bad = false;
+    if constexpr (Resident) ::strix::cuda_core::resident_tail::enter();
 
 #pragma unroll
     for (unsigned j = 0; j < items_per_thread; ++j) {
@@ -52,7 +54,7 @@ __global__ void ranked_chunks(TopChunks a, unsigned items) {
     for (unsigned j = 0; j < items_per_thread; ++j) {
         const unsigned position = threadIdx.x * items_per_thread + j;
         if (position >= keep) break;
-        a.values[base + position] = rows::rank_value(key[j]);
+        a.values[base + position] = rows::rank_value(key[j], logits);
         a.ids[base + position] = rows::rank_id(key[j]);
     }
 }
@@ -61,7 +63,12 @@ __global__ void ranked_chunks(TopChunks a, unsigned items) {
 
 inline cudaError_t enqueue(unsigned count, const TopChunks& args, cudaStream_t stream) {
     if (!admits(count, args) || !args.logits || !args.values || !args.ids || !args.failure) return cudaErrorInvalidValue;
-    detail::ranked_chunks<items_per_thread><<<dim3(rows::kTopChunks, count), threads, 0, stream>>>(args, chunk_items(args.vocab));
+    const dim3 grid(rows::kTopChunks, count), block(threads);
+    const unsigned items = chunk_items(args.vocab);
+    if (serve::resident_tail_overlap_enabled())
+        return ::strix::cuda_core::resident_tail::launch(detail::ranked_chunks<items_per_thread, true>,
+            grid, block, stream, args, items);
+    detail::ranked_chunks<items_per_thread, false><<<grid, block, 0, stream>>>(args, items);
     return cudaGetLastError();
 }
 

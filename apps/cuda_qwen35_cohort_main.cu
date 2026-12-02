@@ -175,6 +175,7 @@ int main(int argc, char** argv) {
         const std::uint32_t max_conc = *std::max_element(conc.begin(), conc.end());
         if (n_req == 0) n_req = max_conc;
         if (n_req < max_conc) throw std::invalid_argument("--requests below the largest --conc");
+        if (max_conc > q::cuda_cohort_slot_limit()) throw std::invalid_argument("--conc exceeds the target capacity");
 
         std::vector<sv::CohortRequest> reqs;
         if (!prompts_file.empty()) {
@@ -207,10 +208,10 @@ int main(int argc, char** argv) {
         else if (!synth.empty()) E = q::CudaEngine::synthetic(q::Config{}, synth == "q8_0" ? q::PackFormat::q8_0 : q::PackFormat::bf16, opt, 0x5eedULL);
         else throw std::invalid_argument("--model or --synthetic");
         q::CudaCohortSlots slots(*E);
-        auto be = q::cuda_cohort_backend(slots, n_req);
+        auto be = q::cuda_cohort_backend(slots, max_conc);
         const double load_s = std::chrono::duration<double>(Clock::now() - t_load).count();
         std::printf("cohort load %.1f s identity %s lanes %u max_pos %u workload %s requests %u max_tokens %u\n", load_s,
-                    E->identity().c_str(), n_req, opt.max_positions, prompts_file.empty() ? workload.c_str() : "file", n_req, max_tokens);
+                    E->identity().c_str(), be.lanes(), opt.max_positions, prompts_file.empty() ? workload.c_str() : "file", n_req, max_tokens);
         if (sampled) std::printf("sampling=sampling-v1 temperature=%g top_k=%u top_p=%g min_p=%g seed=%llu\n",
                                  static_cast<double>(sampling.temperature), sampling.top_k,
                                  static_cast<double>(sampling.top_p), static_cast<double>(sampling.min_p),

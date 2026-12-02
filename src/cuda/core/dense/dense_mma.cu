@@ -380,7 +380,7 @@ __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGro
 template <WeightFormat F>
 cudaError_t grouped_by_nt(const MmaGroupArgs& args, std::uint32_t row_count, cudaStream_t stream,
                           std::uint64_t target_blocks = 0U) {
-    const auto shape = rows::row_grid(row_count, args.tiles.total(), 8U, kMaxRows, target_blocks);
+    const auto shape = rows::row_grid(row_count, args.tiles.total(), 8U, kMaxShortRows, target_blocks);
     const auto geometry = device::decode_geometry::dense_mma(args.tiles.total(), shape.row_blocks);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
     if (shape.row_blocks > 1U) {
@@ -549,7 +549,7 @@ cudaError_t dense_sp4t_mma1_rows(const core::Sp4Mma1Rows& group, cudaStream_t st
 }
 
 bool dense_mma_supported(const MmaCall& c) {
-    return dense_mma_supported_up_to(c, kMaxRows);
+    return dense_mma_supported_up_to(c, kMaxShortRows);
 }
 
 cudaError_t dense_mma_launch(const MmaCall& c, cudaStream_t s) {
@@ -641,7 +641,7 @@ cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, 
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                      std::uint32_t rows, bool round_bf16, cudaStream_t stream) {
     MmaCall call{};
-    if (rows <= kMaxRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows) ||
+    if (rows <= kMaxShortRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows) ||
         !dense_mma_supported_up_to(call, kMaxDecodeRows))
         return cudaErrorInvalidValue;
     return round_bf16 ? launch_mma<true, true>(call, stream) : launch_mma<false, true>(call, stream);
@@ -685,13 +685,13 @@ cudaError_t dense_bf16_mma3_step(const float* input, unsigned in,
 
 cudaError_t controller_block_down(const core::controller_block::Args& args, cudaStream_t stream) {
     if (!controller_block_admits(args)) return cudaErrorInvalidValue;
-    const auto geometry = controller_down_geometry();
+    const auto geometry = controller_down_geometry(args.rows);
     return launch_pdl(controller_down_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
 }
 
 cudaError_t controller_block_gate(const core::controller_block::Args& args, cudaStream_t stream) {
     if (!controller_block_admits(args)) return cudaErrorInvalidValue;
-    const auto geometry = controller_gate_geometry(args.width);
+    const auto geometry = controller_gate_geometry(args.width, args.rows);
     return launch_pdl(controller_gate_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
 }
 

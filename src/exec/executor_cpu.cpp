@@ -51,7 +51,7 @@ bool advances(const ProgramKey& key) {
 StepBlock stage_input(const Program& program, const CpuStepIn& input, const StepStopTable& stops,
                       std::uint32_t steps) {
     const auto width = program.key.rows;
-    if (width == 0 || width > kStepMaxRows || program.descriptor.rows != width || input.rows.size() > width ||
+    if (width == 0 || width > kStepMaskRows || program.descriptor.rows != width || input.rows.size() > width ||
         input.stops.size() > kStepMaxStops || steps == 0 || steps > max_steps ||
         (advances(program.key) && !std::has_single_bit(width)) ||
         (steps > 1 && (!advances(program.key) || program.key.sampled || input.feed == 0)))
@@ -112,7 +112,7 @@ struct CpuExecutor::Impl {
     struct Completed {
         std::uint64_t serial = 0;
         std::size_t count = 0;
-        std::array<RowOut, kStepMaxRows * max_steps> rows{};
+        std::array<RowOut, kStepMaskRows * max_steps> rows{};
     };
 
     explicit Impl(std::span<std::byte> arena) : workspace(arena) {}
@@ -160,7 +160,7 @@ struct CpuExecutor::Impl {
     std::span<std::byte> workspace;
     StepBlock block{};
     StepStopTable stops{};
-    std::array<RowOut, kStepMaxRows> result{};
+    std::array<RowOut, kStepMaskRows> result{};
     std::uint32_t committed = 0;
     std::array<Completed, 8> completed{};
     std::uint64_t serial = 0;

@@ -35,6 +35,17 @@ __device__ __forceinline__ void cp_async4_zfill(std::uint32_t dst, const void* s
 __device__ __forceinline__ void cp_async8_zfill(std::uint32_t dst, const void* src, bool valid) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(dst), "l"(src), "r"(valid ? 8 : 0));
 }
+__device__ __forceinline__ std::uint64_t cp_async_streaming_policy() {
+    std::uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+}
+
+__device__ __forceinline__ void cp_async16_streaming(std::uint32_t dst, const void* src, std::uint64_t policy) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, 16, %2;\n"
+                 :: "r"(dst), "l"(src), "l"(policy));
+}
+
 __device__ __forceinline__ void cp_async4(std::uint32_t dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(src));
 }

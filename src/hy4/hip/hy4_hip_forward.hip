@@ -6,7 +6,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <hip/hip_runtime.h>
-#include "strix/exec/keyed_width_graphs.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -27,6 +27,7 @@
 #include "core/q8_0_transpose.hpp"
 #include "engram/hip/inject_kernel.hpp"
 #include "engram/hip/row_kernel.hpp"
+#include "moe_core/compact_route_plan.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_tap_hip.hpp"
 #include "ops/a8/a8_quant_device.hpp"

@@ -1,5 +1,7 @@
 #include "strix/cuda/token_sampling_device.hpp"
 
+#include "resident_tail.cuh"
+
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -88,5 +90,8 @@ void read_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary
 #define STRIX_SAMPLE_HOST_FREE cudaFreeHost
 #define STRIX_SAMPLE_LAUNCH(kernel, grid, block, shared, stream, ...) \
     kernel<<<grid, block, shared, stream>>>(__VA_ARGS__)
+
+#define STRIX_SAMPLE_TAIL_LAUNCH(kernel, grid, block, stream, ...) \
+    check(cuda_core::resident_tail::launch(kernel, grid, block, stream, __VA_ARGS__), #kernel)
 
 #include "../../core/token_sampling_device_body.inl"

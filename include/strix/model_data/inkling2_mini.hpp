@@ -174,7 +174,7 @@ inline constexpr std::string_view qkvr = "e4m3-row";
 inline constexpr std::string_view wo = "e4m3-row";
 } // namespace cuda
 namespace hip {
-inline constexpr std::string_view drafter = "w6-group32";
+inline constexpr std::string_view drafter = "int8-row";
 inline constexpr std::string_view head = "w6-group32";
 inline constexpr std::string_view qkvr = "w8-group32";
 inline constexpr std::string_view wo = "w6-group32";

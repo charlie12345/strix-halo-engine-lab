@@ -57,7 +57,6 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/attn_flash.cu
     ${_cc_root}/src/cuda/core/attn_flash_decode_split.cu  # FAST decode key split of the prepared D128 flash
     ${_cc_root}/src/cuda/core/attn_flash8.cu
-    ${_cc_root}/src/cuda/core/attn_decode_nvfp4.cu
     ${_cc_root}/src/cuda/core/recur_parity.cu
     ${_cc_root}/src/cuda/core/recur_chunk.cu  # FAST chunked GDN prefill (gdn-chunk16-f32-v1)
     ${_cc_root}/src/cuda/core/attn_decode.cu  # decode_position_split (attn_core/position_split.hpp) and the decode kernels
@@ -80,7 +79,12 @@ endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/StrixDevice.cmake)
 # qwen35 CUDA engine (reusable library: forward_rows / commit / MTP) + the decode CLI.
-add_library(strix_qwen35_cuda STATIC ${_cc_root}/src/qwen35/cuda/engine.cu ${_cc_root}/src/gguf_reader.cpp
+add_library(strix_qwen35_cuda STATIC
+    ${_cc_root}/src/qwen35/cuda/engine.cu
+    ${_cc_root}/src/qwen35/cuda/engine_decode.cu
+    ${_cc_root}/src/qwen35/cuda/engine_prefill.cu
+    ${_cc_root}/src/qwen35/cuda/engine_verify.cu
+    ${_cc_root}/src/gguf_reader.cpp
     ${_cc_root}/src/qwen35/config.cpp ${_cc_root}/src/qwen35/family.cpp ${_cc_root}/src/model_family_registry.cpp)
 target_link_libraries(strix_qwen35_cuda PUBLIC strix_cuda_core_kernels)
 target_include_directories(strix_qwen35_cuda PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
@@ -98,10 +102,12 @@ endif()
 
 # Shared multi-request decoder (serve/cohort_decode) bound to the qwen35 slots: N requests per forward, ids == solo.
 add_executable(strix-cuda-qwen35-cohort ${_cc_root}/apps/cuda_qwen35_cohort_main.cu ${_cc_root}/src/serve/cohort_decode.cpp
+    ${_cc_root}/src/serve/cohort_passes.cpp
     ${_cc_root}/src/spec/lane/lane_speculation.cpp ${_cc_root}/src/serve/row_budget.cpp ${_cc_root}/src/serve/step_planner.cpp
+    ${_cc_root}/src/serve/conversation_keep.cpp ${_cc_root}/src/serve/prefix_directory.cpp
     ${_cc_root}/src/token_sampling.cpp ${_cc_root}/src/spec/verify/speculation_rng.cpp
     ${_cc_root}/src/spec/verify/mtp_selection_transaction.cpp)  # shared window selection (sampled/constrained lanes)
-target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec)  # strix_spec: lane speculation
+target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec)
 if(MSVC)
     target_compile_options(strix-cuda-qwen35-cohort PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
@@ -256,21 +262,32 @@ endif()
 target_compile_options(cuda_core_bf16_plane_report_test PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
 
 if(TARGET strix_inkling2_mini_checkpoint)
+    add_library(strix_inkling2_mini_forward_cuda STATIC
+        ${_cc_root}/src/inkling2/inkling2_mini_forward_attention_cuda.cu
+        ${_cc_root}/src/inkling2/inkling2_mini_forward_decode_cuda.cu
+        ${_cc_root}/src/inkling2/inkling2_mini_forward_prefill_cuda.cu)
+    target_include_directories(strix_inkling2_mini_forward_cuda PRIVATE ${_cc_root}/src)
+    target_link_libraries(strix_inkling2_mini_forward_cuda PRIVATE
+        strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core)
+
     add_executable(strix-inkling2-mini-cuda ${_cc_root}/apps/inkling2_mini_cuda.cu)
     target_include_directories(strix-inkling2-mini-cuda PRIVATE ${_cc_root}/src)
     target_link_libraries(strix-inkling2-mini-cuda PRIVATE strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve
-        strix_spec_dflash strix_draft_runner)
-    target_compile_options(strix-inkling2-mini-cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
-    target_compile_options(strix-inkling2-mini-cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
-    if(MSVC)
-        target_compile_options(strix-inkling2-mini-cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
-    endif()
+        strix_spec_dflash strix_draft_runner strix_inkling2_mini_forward_cuda)
+    foreach(t strix-inkling2-mini-cuda strix_inkling2_mini_forward_cuda)
+        target_compile_options(${t} PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+        if(MSVC)
+            target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+        endif()
+    endforeach()
 endif()
 
 if(BUILD_TESTING)
     add_executable(cuda_core_prepared_kv_view_test ${_cc_root}/tests/cuda_core/prepared_kv_view_test.cu)
     target_link_libraries(cuda_core_prepared_kv_view_test PRIVATE strix_cuda_core_kernels)
+    target_include_directories(cuda_core_prepared_kv_view_test PRIVATE ${_cc_root}/src)
     target_compile_options(cuda_core_prepared_kv_view_test PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
     add_test(NAME cuda_core_prepared_kv_view_test COMMAND cuda_core_prepared_kv_view_test)
     set_tests_properties(cuda_core_prepared_kv_view_test PROPERTIES LABELS "gpu;cuda;attention;exactness")
@@ -347,7 +364,8 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 if(BUILD_TESTING)
-    add_executable(strix-cuda-inkling2-mini-dense-test ${_cc_root}/tests/inkling2/mini_dense_cuda.cu)
+    add_executable(strix-cuda-inkling2-mini-dense-test ${_cc_root}/tests/inkling2/mini_dense_cuda.cu
+        ${_cc_root}/src/weight/types.cpp)
     target_link_libraries(strix-cuda-inkling2-mini-dense-test PRIVATE strix_cuda_core_kernels)
     add_executable(strix-cuda-inkling2-mini-controller-operand-test ${_cc_root}/tests/inkling2/mini_controller_operand_cuda.cu)
     target_link_libraries(strix-cuda-inkling2-mini-controller-operand-test PRIVATE strix_cuda_core_kernels)
@@ -372,15 +390,14 @@ if(BUILD_TESTING)
         list(APPEND _cc_mini_tests strix-cuda-inkling2-mini-dspark-test)
     endif()
     if(TARGET strix_core)
-        add_executable(strix-cuda-inkling2-mini-moe-test ${_cc_root}/tests/inkling2/mini_moe_cuda.cu)
+        # Match the configured CUDA images, as for the other Inkling fixtures.
+        add_executable(strix-cuda-inkling2-mini-moe-test
+            ${_cc_root}/tests/inkling2/mini_moe_cuda.cu
+            ${_cc_root}/tests/inkling2/mini_moe_cuda_r1.cu)
         target_link_libraries(strix-cuda-inkling2-mini-moe-test PRIVATE strix_core strix_cuda_core_kernels)
         # Same C4702 exemption as the root CXX flags: inlined constant format branches are unreachable in the host pass.
         if(MSVC)
             target_compile_options(strix-cuda-inkling2-mini-moe-test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/wd4702>)
-        endif()
-        # Use the requested architecture for a Windows SM120a build, including this fixture.
-        if(NOT MSVC OR NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^120a(-real)?$")
-            set_target_properties(strix-cuda-inkling2-mini-moe-test PROPERTIES CUDA_ARCHITECTURES "80;89;120")
         endif()
         list(APPEND _cc_mini_tests strix-cuda-inkling2-mini-moe-test)
     endif()
@@ -390,15 +407,13 @@ if(BUILD_TESTING)
         target_link_libraries(${_cc_mini_verify_target} PRIVATE
             strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core)
         # Serving cohort lanes vs each lane alone: bitwise logits, appended K/V rows, histories + build digests.
-        add_executable(strix-cuda-inkling2-mini-cohort-lanes-test ${_cc_root}/tests/inkling2/mini_cohort_lanes_cuda.cu
-            ${_cc_root}/src/serve/cohort_decode.cpp ${_cc_root}/src/serve/step_planner.cpp)
+        add_executable(strix-cuda-inkling2-mini-cohort-lanes-test ${_cc_root}/tests/inkling2/mini_cohort_lanes_cuda.cu)
         target_link_libraries(strix-cuda-inkling2-mini-cohort-lanes-test PRIVATE
             strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec)
         list(APPEND _cc_mini_verify_target strix-cuda-inkling2-mini-cohort-lanes-test)
         # Grouped prompt prefill (serve::FixedKvCohort::prefill_group) vs each member's solo prefill, bitwise; needs the
         # model checkpoint.
-        add_executable(strix-cuda-inkling2-mini-prompt-group-test ${_cc_root}/tests/inkling2/mini_prompt_group_cuda.cu
-            ${_cc_root}/src/serve/cohort_decode.cpp ${_cc_root}/src/serve/step_planner.cpp)
+        add_executable(strix-cuda-inkling2-mini-prompt-group-test ${_cc_root}/tests/inkling2/mini_prompt_group_cuda.cu)
         target_link_libraries(strix-cuda-inkling2-mini-prompt-group-test PRIVATE
             strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec)
         list(APPEND _cc_mini_verify_target strix-cuda-inkling2-mini-prompt-group-test)
@@ -419,7 +434,10 @@ if(BUILD_TESTING)
         # staged model (generated in the test: no model file): one plane finite, three planes refused or without scan scratch.
         add_executable(strix-cuda-inkling2-mini-operand-class-test ${_cc_root}/tests/inkling2/mini_operand_class_cuda.cu)
         target_link_libraries(strix-cuda-inkling2-mini-operand-class-test PRIVATE
-            strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core)
+            strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_inkling2_mini_forward_cuda)
+        foreach(t IN LISTS _cc_mini_verify_target)
+            target_link_libraries(${t} PRIVATE strix_inkling2_mini_forward_cuda)
+        endforeach()
         list(APPEND _cc_mini_tests strix-cuda-inkling2-mini-operand-class-test)
         # Block candidate tap (no model file): forced rows at the session end through append_tap, a compiled and
         # executed recipe, and the complete multi-tap BF16 store against a serial reference with canaries.

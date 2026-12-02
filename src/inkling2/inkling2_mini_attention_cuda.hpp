@@ -53,7 +53,7 @@ using MiniCudaAttentionRows = attn_core::PreparedGqaAttentionRows;
 inline cudaError_t enqueue_mini_cuda_attention(
     LayerVisit visit, const MiniCudaAttentionRows& rows, MiniVisitKvCache cache,
     cudaStream_t stream, cuda_core::FlashPipe pipe = cuda_core::FlashPipe::pad2, unsigned* failure = nullptr,
-    const std::uint32_t* device_position = nullptr) {
+    const std::uint32_t* device_position = nullptr, bool kv_written = false) {
     if (!valid_mini_visit(visit) || rows.first_position >= kMaxContext ||
         rows.count > kMaxContext - rows.first_position || !rows.keys || !rows.values ||
         !rows.relative_logits || !rows.sinks) return cudaErrorInvalidValue;
@@ -65,9 +65,8 @@ inline cudaError_t enqueue_mini_cuda_attention(
         ? cuda_core::PreparedKvTail{cache.host_keys, cache.host_values, cache.device_slots}
         : cuda_core::PreparedKvTail{};
     if (cache.pages) {
-        if (device_position) return cudaErrorInvalidValue;
         return cuda_core::append_attention_prepared_paged(dims, logits, rows.queries, rows.keys, rows.values,
-            cache.pages, cache.form, rows.first_position, rows.count, rows.output, stream, failure);
+            cache.pages, cache.form, rows.first_position, rows.count, rows.output, stream, failure, device_position);
     }
     if (cache.form == attn::kv_grouped_rows::Fp8::form) {
         if (device_position) return cudaErrorInvalidValue;
@@ -83,7 +82,7 @@ inline cudaError_t enqueue_mini_cuda_attention(
     return cuda_core::append_attention_prepared_bf16(
         dims, logits, rows.queries, rows.keys, rows.values, reinterpret_cast<__nv_bfloat16*>(cache.keys),
         reinterpret_cast<__nv_bfloat16*>(cache.values), rows.first_position, rows.count, rows.output,
-        stream, pipe, failure, device_position);
+        stream, pipe, failure, device_position, kv_written);
 }
 
 // The prompt route of enqueue_mini_cuda_attention with the relative bias projected inside the flash
@@ -199,14 +198,29 @@ inline cudaError_t enqueue_mini_cuda_attention_lanes(
 
 inline cudaError_t enqueue_mini_cuda_paged_lanes(
     LayerVisit visit, const MiniCudaAttentionRows& rows, const MiniVisitKvCache& cache,
-    std::span<const attn::kv_grouped_rows::Lane> lanes, cudaStream_t stream, unsigned* failure) {
+    std::span<const attn::kv_grouped_rows::Lane> lanes, cudaStream_t stream, unsigned* failure,
+    attn::kv_grouped_rows::DeviceLaneBlock metadata = {}, std::span<float> split_records = {}) {
     if (!valid_mini_visit(visit) || lanes.size() != rows.count) return cudaErrorInvalidValue;
     const unsigned window = is_full_attention(visit.physical_layer) ? 0U : MiniPreparedGqaShape::kSlidingWindow;
     const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, MiniPreparedGqaShape::kScoreScale, cache.slots};
     const cuda_core::PreparedBf16Flash shape{nullptr, nullptr, kRelativeExtent, window, cache.wrapped};
     const cuda_core::PreparedBf16LaneImages images{rows.queries, rows.keys, rows.values, rows.relative_logits,
                                                   rows.sinks, rows.output};
-    return cuda_core::append_attention_prepared_paged_lanes(dims, shape, images, lanes, cache.form, stream, failure);
+    return cuda_core::append_attention_prepared_paged_lanes(dims, shape, images, lanes, cache.form, stream, failure,
+                                                           metadata, split_records);
+}
+
+inline cudaError_t enqueue_mini_cuda_paged_step_lanes(
+    LayerVisit visit, const MiniCudaAttentionRows& rows, const MiniVisitKvCache& cache,
+    const attn::PagedStepLanes& lanes, cudaStream_t stream, unsigned* failure) {
+    if (!valid_mini_visit(visit) || rows.count != lanes.count || !rows.relative_logits || !rows.sinks)
+        return cudaErrorInvalidValue;
+    const unsigned window = is_full_attention(visit.physical_layer) ? 0U : MiniPreparedGqaShape::kSlidingWindow;
+    const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, MiniPreparedGqaShape::kScoreScale, cache.slots};
+    const cuda_core::PreparedBf16Flash shape{nullptr, nullptr, kRelativeExtent, window, cache.wrapped};
+    const cuda_core::PreparedBf16LaneImages images{rows.queries, rows.keys, rows.values, rows.relative_logits,
+                                                  rows.sinks, rows.output};
+    return cuda_core::append_attention_prepared_paged_step_lanes(dims, shape, images, lanes, cache.form, stream, failure);
 }
 
 // The lanes of a replayed multi-request decode step (shared strix/cuda_core/attention_step_lanes.hpp):

@@ -4,12 +4,14 @@
 // EXACT schedule change: a program replays the eager lane stages with the same bits per lane, so it is on by
 // default wherever an engine binds it; the switches only choose the schedule.
 //   STRIX_COHORT_GRAPHS=0            every multi-request step runs eagerly (the incumbent launch sequence)
-//   STRIX_COHORT_WIDTHS=exact        one program per request count (default; no padded rows)
-//   STRIX_COHORT_WIDTHS=classes      padded width classes, up to 512 for table-backed decode
+//   STRIX_COHORT_WIDTHS=auto         reuse narrow classes, replay wide steps at their live widths
+//   STRIX_COHORT_WIDTHS=exact        one program per request count
+//   STRIX_COHORT_WIDTHS=classes      replay padded classes where they fit
 //   STRIX_COHORT_GRAPH_OUTPUT=1      capture the output of unpadded programs where the binding supports it
 
 #include "strix/env_flags.hpp"
 #include "strix/exec/step_lanes.hpp"
+#include "strix/serve/forward_graphs.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -35,33 +37,69 @@ struct CohortDecodeCapacity {
     return envcfg::number<std::uint32_t>("STRIX_CUDA_COHORT_ROWS", 0U, 1U, kCohortTableMaxRows);
 }
 
+// Physical rows of one CUDA cohort decode forward without the override. Packed rows keep their one-row bits at any
+// width, so the whole admitted cohort runs as ONE forward (a 64-lane cohort split into two 32-row passes re-reads every
+// weight and replays two graphs: RTX PRO Inkling C64 decode step 153-161 -> 107-109 ms, ids equal). A non-packed
+// decode keeps the step width.
+[[nodiscard]] constexpr std::uint32_t cuda_cohort_default_rows(bool packed_decode) noexcept {
+    return packed_decode ? kCohortTableMaxRows : kStepMaskRows;
+}
+
+enum class CohortWidthMode : std::uint8_t { exact, classes, automatic };
+
 struct CohortProgramPolicy {
     bool enabled = true;
-    CohortWidths widths = CohortWidths::exact;
+    CohortWidthMode widths = CohortWidthMode::exact;
     bool capture_output = false;
 
-    [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
-        return enabled ? cohort_program_width(lanes, capacity, widths) : 0U;
+    // HIP also offers automatic cohort replay when explicit step replay is off.
+    [[nodiscard]] bool capture_enabled(bool step_replay, bool auto_hip_replay) const {
+        return enabled && (step_replay || (auto_hip_replay && serve::forward_graphs_enabled()));
     }
 
-    [[nodiscard]] std::uint32_t decode_width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
+    [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
+        return decode_width(lanes, std::min(capacity, kStepMaskRows));
+    }
+
+    [[nodiscard]] static constexpr std::uint32_t class_width(std::uint32_t rows, std::uint32_t capacity) noexcept {
+        if (const auto width = serve::forward_graph_width(rows, capacity, true); width != 0U) return width;
+        // A non-class capacity can still replay an unpadded cohort at its live width.
+        return serve::forward_graph_width(rows, capacity, false);
+    }
+
+    // Narrow programs reuse a class as the live count changes. A partial wide table
+    // can waste up to 31 rows in the 64-row class during fill or drain, so use its live width.
+    [[nodiscard]] constexpr std::uint32_t limit_padding(std::uint32_t rows, std::uint32_t width) const noexcept {
+        const bool wide_padding = width > kStepMaskRows && width > rows;
+        return widths == CohortWidthMode::automatic && wide_padding ? rows : width;
+    }
+
+    [[nodiscard]] constexpr std::uint32_t decode_width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
         if (!enabled) return 0U;
-        if (lanes <= kStepMaxRows || capacity <= kStepMaxRows) return width(lanes, capacity);
-        return cohort_table_width(lanes, capacity, widths);
+        if (widths == CohortWidthMode::exact) return serve::forward_graph_width(lanes, capacity, false);
+        return limit_padding(lanes, class_width(lanes, capacity));
     }
 };
 
-[[nodiscard]] inline std::string_view cohort_widths_name(CohortWidths widths) noexcept {
-    return widths == CohortWidths::exact ? "exact" : "classes";
+[[nodiscard]] inline std::string_view cohort_widths_name(CohortWidthMode widths) noexcept {
+    switch (widths) {
+    case CohortWidthMode::exact: return "exact";
+    case CohortWidthMode::classes: return "classes";
+    case CohortWidthMode::automatic: return "auto";
+    }
+    return {};
 }
 
 // Read once by the owner at construction (server-level setting; a change needs a restart).
-[[nodiscard]] inline CohortProgramPolicy resolve_cohort_programs() {
+[[nodiscard]] inline CohortProgramPolicy resolve_cohort_programs(bool padding_admitted = false) {
     CohortProgramPolicy policy;
     policy.enabled = envcfg::flag("STRIX_COHORT_GRAPHS", true);
-    policy.widths = envcfg::choice("STRIX_COHORT_WIDTHS", {"exact", "classes"}, 0) == 1 ? CohortWidths::classes
-                                                                                       : CohortWidths::exact;
     policy.capture_output = envcfg::flag("STRIX_COHORT_GRAPH_OUTPUT", false);
+    const bool auto_admitted = padding_admitted && !policy.capture_output && serve::forward_graphs_enabled();
+    const auto default_widths = auto_admitted ? CohortWidthMode::automatic : CohortWidthMode::exact;
+    policy.widths = static_cast<CohortWidthMode>(
+        envcfg::choice("STRIX_COHORT_WIDTHS", {"exact", "classes", "auto"}, static_cast<int>(default_widths)));
+    if (!auto_admitted && policy.widths == CohortWidthMode::automatic) policy.widths = CohortWidthMode::exact;
     return policy;
 }
 

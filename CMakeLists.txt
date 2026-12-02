@@ -14,6 +14,7 @@ if(NOT strix_multi_config AND "${CMAKE_BUILD_TYPE}" STREQUAL "")
 endif()
 
 project(strix_engine_lab VERSION 0.1.0 LANGUAGES CXX)
+include(cmake/StrixCompilerLauncher.cmake)
 include(cmake/StrixHostFp.cmake)
 cmake_language(DEFER CALL strix_host_reference_fp)
 include(cmake/StrixWeight.cmake)
@@ -1298,6 +1299,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-step-lanes-tests)
     add_test(NAME strix-step-lanes-tests COMMAND strix-step-lanes-tests)
     set_tests_properties(strix-step-lanes-tests PROPERTIES LABELS "cpu;serve")
+
+    add_executable(strix-cohort-graph-policy-tests tests/cohort_graph_policy_tests.cpp)
+    target_include_directories(strix-cohort-graph-policy-tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_features(strix-cohort-graph-policy-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-cohort-graph-policy-tests)
+    add_test(NAME strix-cohort-graph-policy-tests COMMAND "${CMAKE_COMMAND}"
+        "-DSTRIX_COHORT_GRAPH_TEST=$<TARGET_FILE:strix-cohort-graph-policy-tests>"
+        -P "${CMAKE_SOURCE_DIR}/tests/cohort_graph_policy_cases.cmake")
+    set_tests_properties(strix-cohort-graph-policy-tests PROPERTIES LABELS "cpu;serve")
     # Shared KV shadow contract (strix/attn/cache_shadow.hpp: F16 / int8-g16 shadow of an FP32 master, tag check) vs the
     # scalar form of the engine mirror writers and reader conversions it replaces.
     add_executable(strix-cache-shadow-tests tests/cache_shadow_tests.cpp)
@@ -2172,6 +2182,13 @@ if(WIN32)
 endif()
 strix_target_warnings(strix_serve)
 
+option(STRIX_SERVE_HOST_PCH "Precompile standard C++ headers for strix_serve" OFF)
+if(STRIX_SERVE_HOST_PCH)
+    target_precompile_headers(strix_serve PRIVATE
+        <algorithm> <array> <chrono> <cstdint> <memory> <optional> <span>
+        <string> <string_view> <unordered_map> <utility> <vector>)
+endif()
+
 if(BUILD_TESTING AND TARGET strix_inkling2_mini_checkpoint)
     add_executable(inkling2-mini-tokenizer-test tests/inkling2/mini_tokenizer_test.cpp)
     target_include_directories(inkling2-mini-tokenizer-test PRIVATE src)
@@ -2244,7 +2261,7 @@ endif()
 
 if(BUILD_TESTING OR STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE OR STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
     add_library(strix_q4k_a8_contract STATIC src/moe_q4k_a8_contract.cpp src/moe_a8_down_contract.cpp)
-    target_include_directories(strix_q4k_a8_contract PUBLIC include)
+    target_include_directories(strix_q4k_a8_contract PUBLIC include PRIVATE src)
     target_compile_features(strix_q4k_a8_contract PUBLIC cxx_std_20)
     strix_target_warnings(strix_q4k_a8_contract)
     if(MSVC)
@@ -2582,6 +2599,11 @@ if(BUILD_TESTING)
         target_compile_options(strix-spec-dflash-rows-tests PRIVATE -fno-fast-math -ffp-contract=off)
     endif()
     add_test(NAME strix-spec-dflash-rows-tests COMMAND strix-spec-dflash-rows-tests)
+    add_executable(strix-speculative-frontier-tests tests/speculative_frontier_tests.cpp)
+    target_include_directories(strix-speculative-frontier-tests PRIVATE include)
+    target_compile_features(strix-speculative-frontier-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-speculative-frontier-tests)
+    add_test(NAME strix-speculative-frontier-tests COMMAND strix-speculative-frontier-tests)
     add_executable(strix-spec-block-parallel-tests tests/spec_block_parallel_tests.cpp)
     target_include_directories(strix-spec-block-parallel-tests PRIVATE src)
     add_executable(strix-block-candidate-tests tests/block_candidate_tests.cpp)
@@ -5211,7 +5233,7 @@ int main() { return 0; }"
         target_compile_definitions(strix_q4k_a8_hip_probe PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
         target_link_libraries(strix_q4k_a8_hip_probe PUBLIC strix_q4k_a8_contract "${STRIX_HIP_RUNTIME_LIBRARY}")
         foreach(target strix_q4k_a8_hip_probe)
-            target_include_directories(${target} PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
+            target_include_directories(${target} PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
             set_target_properties(${target} PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
             target_compile_options(${target} PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
             strix_target_warnings(${target})
@@ -5322,19 +5344,19 @@ int main() { return 0; }"
         src/hip_moe_route_launcher.hip
         src/hip_moe_experts_launcher.hip
         src/hip_ple_launcher.hip
-        src/qwen35/hip/mtp/hip_mtp_resources.hip
+        src/spec/mtp/hip/hip_mtp_resources.hip
         src/core/cycle_pack.hip
-        src/qwen35/hip/mtp/hip_mtp_runtime.hip
+        src/spec/mtp/hip/hip_mtp_runtime.hip
         src/core/mtp/hip_mtp_draft_head.hip
         src/core/mtp/hip_mtp_fast_draft.hip
-        src/qwen35/hip/mtp/hip_mtp_target_window.hip
-        src/qwen35/hip/mtp/hip_mtp_target_checkpoint.hip
-        src/qwen35/hip/mtp/hip_mtp_window_verifier.hip
-        src/qwen35/hip/mtp/hip_mtp_target_hidden.hip
-        src/qwen35/hip/mtp/hip_mtp_greedy_runtime.hip
-        src/qwen35/hip/mtp/hip_mtp_asset_loader.hip
+        src/spec/mtp/hip/hip_mtp_target_window.hip
+        src/spec/mtp/hip/hip_mtp_target_checkpoint.hip
+        src/spec/mtp/hip/hip_mtp_window_verifier.hip
+        src/spec/mtp/hip/hip_mtp_target_hidden.hip
+        src/spec/mtp/hip/hip_mtp_greedy_runtime.hip
+        src/qwen35/mtp/hip_mtp_asset_loader.hip
         src/core/mtp/hip_mtp_input_fusion.hip
-        src/qwen35/hip/mtp/hip_mtp_forward_replay.hip
+        src/spec/mtp/hip/hip_mtp_forward_replay.hip
         src/hip_embedding_launcher.hip
         src/hip_gdn_launcher.hip
         src/hip_known_prefix_window.hip
@@ -5382,6 +5404,18 @@ int main() { return 0; }"
     )
     target_include_directories(strix_hip_runtime SYSTEM PUBLIC "${STRIX_HIP_INCLUDE_DIR}")
     target_include_directories(strix_hip_runtime PRIVATE src)
+    # Build time only: src/hip_hyper_mix_launcher.hip compiles as two TUs. The second one is a build-tree copy
+    # with STRIX_HYPER_MIX_PREFILL_TU (the wide prefill rows; see the head of that file), same target and flags.
+    set(strix_hyper_mix_prefill_tu "${CMAKE_CURRENT_BINARY_DIR}/tu_parts/hip_hyper_mix_prefill.hip")
+    add_custom_command(
+        OUTPUT "${strix_hyper_mix_prefill_tu}"
+        COMMAND "${CMAKE_COMMAND}" "-DIN=${CMAKE_CURRENT_SOURCE_DIR}/src/hip_hyper_mix_launcher.hip"
+                "-DOUT=${strix_hyper_mix_prefill_tu}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixTuPart.cmake"
+        DEPENDS src/hip_hyper_mix_launcher.hip cmake/StrixTuPart.cmake
+        VERBATIM
+    )
+    target_sources(strix_hip_runtime PRIVATE "${strix_hyper_mix_prefill_tu}")
+    set_source_files_properties("${strix_hyper_mix_prefill_tu}" PROPERTIES COMPILE_DEFINITIONS STRIX_HYPER_MIX_PREFILL_TU=1)
     if(STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS)
         target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS=1)
     endif()
@@ -5521,12 +5555,18 @@ int main() { return 0; }"
     target_include_directories(strix_tp_xport PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     if(STRIX_FAMILY_QWEN35_HIP)
         # HipEngine (window engine: forward_rows + commit(k)) over the shared HIP cores; both apps bind it.
-        add_library(strix_qwen35_hip_engine STATIC src/qwen35/hip/engine.hip src/qwen35/config.cpp src/qwen35/family.cpp)
+        add_library(strix_qwen35_hip_engine STATIC
+            src/qwen35/hip/engine.hip src/qwen35/hip/engine_decode.hip
+            src/qwen35/hip/engine_prefill.hip src/qwen35/hip/engine_verify.hip
+            src/qwen35/config.cpp src/qwen35/family.cpp)
         set_target_properties(strix_qwen35_hip_engine PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # Floating-point options of the EXACT HIP translation units (no contraction). The engine and the frozen v0 of the
         # decode attention tests use this one variable, so a test compares against the bits the engine build computes.
         set(STRIX_HIP_EXACT_FP_OPTIONS "-ffp-contract=off")
         set_source_files_properties(src/qwen35/hip/engine.hip PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
+        set_source_files_properties(
+            src/qwen35/hip/engine_decode.hip src/qwen35/hip/engine_prefill.hip src/qwen35/hip/engine_verify.hip
+            PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
         target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling)
         target_include_directories(strix_qwen35_hip_engine PRIVATE src)  # attn_core headers include "attn_core/..."
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
@@ -7260,7 +7300,7 @@ endif()
 if(STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_ds41_hip STATIC src/hip_ds41_formats.hip src/hip_ds41_routes_fast.hip src/hip_ds41_expert_tp.hip)
     target_link_libraries(strix_ds41_hip PUBLIC strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
-    target_include_directories(strix_ds41_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
+    target_include_directories(strix_ds41_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
     if(BUILD_TESTING)
         add_executable(strix-hip-ds41-formats-tests tests/hip_ds41_formats_tests.hip)
         target_link_libraries(strix-hip-ds41-formats-tests PRIVATE strix_ds41_hip strix_dist strix_core)
@@ -7417,7 +7457,10 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_link_libraries(strix_ds41_xport PUBLIC strix_dist)
     target_include_directories(strix_ds41_xport PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     list(APPEND strix_ds41_hip_targets strix_ds41_xport)
-    add_library(strix_ds41_batch_forward STATIC src/hip_deepseek41_batch_forward.hip)
+    add_library(strix_ds41_batch_forward STATIC
+        src/hip_deepseek41_batch_forward.hip
+        src/deepseek41/serve/batch_forward_load.hip
+        src/deepseek41/serve/batch_forward_verify.hip)
     target_link_libraries(strix_ds41_batch_forward PUBLIC strix_hip_logprob strix_hip_token_sampling PRIVATE strix_core)
     target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline)
     target_include_directories(strix_ds41_batch_forward PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
@@ -8419,7 +8462,9 @@ if(STRIX_FAMILY_MINIMAX)
                 set_target_properties(strix-hip-mm-pfx-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mm-pfx-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG})
             endif()
-            add_library(strix_minimax_engine STATIC src/minimax/engine/engine.hip src/minimax/engine/draft_lin.hip src/minimax/engine/mm_pack.cpp
+            add_library(strix_minimax_engine STATIC src/minimax/engine/engine.hip src/minimax/engine/engine_decode.hip
+                src/minimax/engine/engine_prefill.hip src/minimax/engine/engine_verify.hip
+                src/minimax/engine/draft_lin.hip src/minimax/engine/mm_pack.cpp
                 src/minimax/attn/msa_fused.hip src/minimax/attn/index_proj.hip src/minimax/xfer/minimax_xfer.hip)
             target_link_libraries(strix_minimax_engine PUBLIC strix_state_cache strix_xport strix_minimax_assets strix_minimax_defaults strix_minimax_msa_hip strix_minimax_moe_opt_hip strix_minimax_pfx strix_dist strix_deploy strix_engine_deploy "${strix_minimax_trellis_lib}")
             target_link_libraries(strix_minimax_engine PRIVATE strix_core)
@@ -8718,7 +8763,10 @@ if(STRIX_FAMILY_GLM5)
             if(NOT strix_glm5_trellis_src)
                 message(STATUS "GLM5: strix-trellis tree without src/trellis_device.hpp; skipping strix-glm5-gate-d-digest, strix-glm5-decode-q")
             endif()
-            add_library(strix_glm5_engine STATIC src/glm/engine/engine.hip src/glm/engine/glm_fast_attn.hip src/glm/engine/glm_fast_moe.hip
+            add_library(strix_glm5_engine STATIC
+                src/glm/engine/engine.hip src/glm/engine/engine_decode.hip
+                src/glm/engine/engine_prefill.hip src/glm/engine/engine_verify.hip
+                src/glm/engine/glm_fast_attn.hip src/glm/engine/glm_fast_moe.hip
                 src/glm/engine/glm_kvshard.hip
                 src/glm/engine/glm_pack.cpp src/glm/engine/glm_mem.cpp
                 src/glm/xfer/glm_xfer.hip src/glm/xfer/glm_xfer_exchange.hip src/glm/xfer/glm_post_exchange.hip

@@ -76,6 +76,7 @@
 // rows() is __host__ __device__. Launch: launch<P>(args, heads, stream, workspace, splits) - grid (row blocks, heads / Group, splits), longest
 // blocks first; workspace_floats(rows, heads, D, splits) FP32 when splits > 1.
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 
 #include <cstdint>
 #include <type_traits>
@@ -83,6 +84,7 @@
 #include "cohort_decode_tiles.hpp"
 #include "dense_flash_budget.hpp"
 #include "dense_flash_keysplit.hpp"
+#include "dense_flash_wave.hpp"
 #include "flash_core.hpp"
 #include "relative_bias.hpp"
 #include "strix/attn/cache_rows.hpp"
@@ -374,12 +376,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 *reinterpret_cast<U4*>(&ks[key * KP + 8U * c]) = kreg[i];
                 [[maybe_unused]] const unsigned d = idx >> 1, h = idx & 1U;
                 if constexpr (VRows) {  // V[key][8 vc + e] -> the V^T row d = 8 vc + e, column key (same slot32 rows)
-                    const unsigned vk = idx % 16U, vc = idx / 16U, vh = vk / 8U, vo = vk % 8U;
-#pragma unroll
-                    for (unsigned e = 0; e < 4U; ++e) {
-                        vs[8U * ::strix::core::lds_rows::slot32(8U * vc + 2U * e, vh) + vo] = static_cast<std::uint16_t>(vreg[i][e] & 0xffffU);
-                        vs[8U * ::strix::core::lds_rows::slot32(8U * vc + 2U * e + 1U, vh) + vo] = static_cast<std::uint16_t>(vreg[i][e] >> 16U);
-                    }
+                    stage_value_piece(vs, idx % 16U, idx / 16U, vreg[i]);
                 } else {
                     *reinterpret_cast<U4*>(&vs[8U * ::strix::core::lds_rows::slot32(d, h)]) = vreg[i];
                 }
@@ -533,14 +530,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             }
             s += s1;
             if constexpr (kLaneScores) {
-                // Keys 8 hw .. 8 hw + 7 of query rr: this lane's even (hw 0) or odd (hw 1) keys of that half, the
-                // others from lane ^ 16. Same sum as the one-slice LDS path (0 + partial).
-#pragma unroll
-                for (unsigned j = 0; j < 4U; ++j) {
-                    const float other = __shfl_xor(hw == 0U ? s[4U + j] : s[j], 16, 32);
-                    sc[2U * j] = 0.0F + (hw == 0U ? s[j] : other);
-                    sc[2U * j + 1U] = 0.0F + (hw == 0U ? other : s[4U + j]);
-                }
+                lane_score_order(s, hw, sc);
             } else {
                 float* pw = part + wave * 16U * SP;
 #pragma unroll
@@ -592,25 +582,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 for (unsigned i = 0; i < 8; ++i) own[i] = present ? __builtin_amdgcn_exp2f(sc[i] - m) : 0.0F;
                 float sum = 0.0F;
                 if constexpr (kLaneScores) {
-                    // Each lane rounds only its own 8 probabilities and the half-wave pair swaps the rounded operands
-                    // as packed 16-bit pairs: the same 16 operands in the same order as rounding all 16 floats.
-                    std::uint16_t ours[8];
-                    std::uint32_t theirs[4];
-#pragma unroll
-                    for (unsigned i = 0; i < 8; ++i) ours[i] = tile::to_operand<O>(own[i]);
-#pragma unroll
-                    for (unsigned k = 0; k < 4; ++k)
-                        theirs[k] = static_cast<std::uint32_t>(__shfl_xor(
-                            static_cast<int>(std::uint32_t{ours[2U * k]} | (std::uint32_t{ours[2U * k + 1U]} << 16U)),
-                            16, 32));
-#pragma unroll
-                    for (unsigned j = 0; j < 16; ++j) {
-                        const unsigned i = j % 8U;
-                        const std::uint16_t p = j / 8U == hw
-                            ? ours[i] : static_cast<std::uint16_t>(theirs[i / 2U] >> (16U * (i % 2U)));
-                        sum += tile::operand_value<O>(p);
-                        pa[j] = p;
-                    }
+                    pa = lane_probability_fragment<O>(own, hw, sum);
                 } else {
 #pragma unroll
                     for (unsigned j = 0; j < 16; ++j) {

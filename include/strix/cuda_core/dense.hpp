@@ -19,7 +19,8 @@ enum class DenseArith : std::uint8_t { fp32, mma3, mma2, mma1 };
 void set_dense_arith(DenseArith a);  // takes effect for launches / graph captures made afterwards
 DenseArith dense_arith();
 
-// y[r][o] = sum_k W[o][k] * x[r][k] (+ residual[r][o]) for r < rows (1..16). x is FP32 [rows][in], y FP32 [rows][out].
+// y[r][o] = sum_k W[o][k] * x[r][k] (+ residual[r][o]) for r < rows. x is FP32 [rows][in], y FP32 [rows][out].
+// BF16, F32 and Q8_0 admit 1..kMaxRows; calls above kMaxShortRows use successive short-row launches.
 // FIXED ORDER (identical for every row count and launch shape): one warp per output o. bf16/f32: lane l owns chunks
 // c = l + 32 i of 8 consecutive elements (i ascending) and adds the rounded products in ascending element order into one
 // FP32 accumulator; q8_0: lane l owns blocks b = l + 32 i; per block s = sequential sum_j (float(q_j) * x_j), then
@@ -93,7 +94,7 @@ cudaError_t embedding_rows(const DenseWeight& table, const std::uint32_t* ids, f
 // out[r] = first maximum of the finite logits of row r (lowest index wins ties; 0xffffffff when the row has no finite
 // logit): the shared head pick (strix/head_argmax.hpp). workspace: kArgmaxWorkspaceBytes of device memory, sized for the
 // runner-up trait (argmax2_rows, Pick2 partials) so one workspace serves both.
-constexpr std::size_t kArgmaxWorkspaceBytes = strix::head_argmax::workspace2_bytes(kMaxRows);
+constexpr std::size_t kArgmaxWorkspaceBytes = strix::head_argmax::workspace2_bytes(kMaxShortRows);
 cudaError_t argmax_rows(const float* logits, std::uint32_t vocab, std::uint32_t rows, std::uint32_t* out, void* workspace,
                         cudaStream_t stream);
 // Runner-up trait of the same shared head pick (Pick2): out[r] = the argmax_rows id (same comparisons in the same order),

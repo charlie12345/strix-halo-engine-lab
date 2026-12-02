@@ -15,6 +15,8 @@
 // Variants (same bits, scheduling only): score_kernel (rg1: one row per CTA, query in LDS), score_rg_kernel<RG = 2>
 // (two rows per CTA, pass 0 shares the first slot's key loads), score_rk_kernel<1 | 2> (register-blocked: lane owns two
 // groups, query from uniform loads). The engine's launcher picks by its measured selector.
+#include "strix/attn/group_score_plan.hpp"
+
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -22,7 +24,7 @@
 
 namespace strix::attn_core::group_scan {
 
-constexpr unsigned kThreads = 64;
+using ::strix::attn::group_scan::kThreads;
 
 // Elements 4 i4 .. 4 i4 + 3 of one group key row, as float.
 template <class Key> __device__ __forceinline__ float4 load4(const Key* row, unsigned i4) {
@@ -283,6 +285,28 @@ __global__ __launch_bounds__(kThreads) void score_rk_kernel(typename V::Rows d, 
         if (g0 + u < V::rows(d))
             for (unsigned e = l; e < 256; e += kThreads)
                 if (lh[u][e]) atomicAdd(&hist0[(g0 + u) * 256 + e], lh[u][e]);
+}
+
+template <class V>
+void enqueue_score(::strix::attn::group_scan::ScoreLaunch launch, unsigned rows, typename V::Rows d,
+                   const float* query, const float* weight, std::uint32_t* keys, unsigned key_stride,
+                   std::uint32_t* histogram, hipStream_t stream) {
+    const auto [route, tiles] = launch;
+    if (tiles == 0U) return;
+    switch (route) {
+    case 1U:
+        score_kernel<V><<<dim3(tiles, rows), kThreads, 0, stream>>>(d, query, weight, keys, key_stride, histogram);
+        break;
+    case 3U:
+        score_rk_kernel<V, 2><<<dim3(tiles, (rows + 1U) / 2U), kThreads, 0, stream>>>(d, query, weight, keys, key_stride, histogram);
+        break;
+    case 5U:
+        score_rk_kernel<V, 1><<<dim3(tiles, rows), kThreads, 0, stream>>>(d, query, weight, keys, key_stride, histogram);
+        break;
+    default:  // RG 4 shares RG 2's kernel to stay within the LDS budget.
+        score_rg_kernel<V, 2><<<dim3(tiles, (rows + 1U) / 2U), kThreads, 0, stream>>>(d, query, weight, keys, key_stride, histogram);
+        break;
+    }
 }
 
 }  // namespace strix::attn_core::group_scan

@@ -20,7 +20,7 @@ void check(bool condition, const char* message) {
 struct Shape {
     static constexpr unsigned kMaxContext = 64, kHiddenWidth = 32, kQueryWidth = 32, kHeadWidth = 16, kKvWidth = 16,
                               kQueryHeads = 2, kKvHeads = 1, kConvTaps = 3, kRelativeWidth = 16;
-    static constexpr float kQkClip = 1, kRelativeClip = 1, kFullConvDivisor = 1, kLocalConvDivisor = 1;
+    static constexpr float kAttentionEpsilon = 1.0e-6F, kQkClip = 1, kRelativeClip = 1, kFullConvDivisor = 1, kLocalConvDivisor = 1;
     static unsigned projection_width(ac::PreparedGqaProjection role) {
         return role == ac::PreparedGqaProjection::sink ? 2U : 16U;
     }
@@ -90,15 +90,19 @@ void run(bool full, Variant variant, bool projected_bias = false) {
     const std::uint32_t position = 7U;
     const std::uint32_t* device_position = variant == Variant::position ? &position : nullptr;
     const ac::PreparedGqaGroup group{5U, rows, b.a[21], b.a[22], b.work.key_tape, nullptr};
+    ac::PreparedKvWrite write{{b.w, b.w + 4U, 8U, true, &failure}};
     check(ac::enqueue_prepared_gqa<Shape>(probe, full, 5U, rows, b.in, b.weights, b.work, b.out, &failure,
-              device_position, std::span<const ac::PreparedGqaGroup>(&group, 1U)), "enqueue failed");
+              device_position, std::span<const ac::PreparedGqaGroup>(&group, 1U), nullptr, &write), "enqueue failed");
     if (variant != Variant::glue && variant != Variant::position) {
+        check(!write.written, "fallback owns the cache store");
         check(probe.glue.empty(), "the glue is grouped only for a one-row folding visit that admits it");
         check(probe.stage_launches > 1U, "the stage-by-stage sequence runs");
         return;
     }
     check(probe.glue.size() == 1U, "one grouped call");
     const auto& g = probe.glue[0];
+    check(write.written && g.kv.keys == b.w && g.kv.values == b.w + 4U &&
+          g.kv.slots == 8U && g.kv.wrapped && g.kv.failure == &failure, "fused cache destination");
     check(g.full == full && g.position == 5U && g.relative_image == !projected_bias, "visit flags");
     check(g.device_position == device_position, "the stream-ordered decode position is carried to the glue");
     check(g.query == b.out.query && g.key == b.out.key && g.value == b.out.value && g.sinks == b.out.sinks &&
@@ -110,6 +114,34 @@ void run(bool full, Variant variant, bool projected_bias = false) {
     check(g.key_history == b.a[21] && g.value_history == b.a[22] && g.failure == &failure && g.query_gain == b.w &&
           g.relative_gain == b.w && g.relative_bias == b.w, "history, weights, failure word");
     check(probe.stage_launches == 0U, "the stages are not launched separately");
+}
+
+struct KvProbe : Probe {
+    mutable unsigned writes{};
+    bool permit_write{true};
+
+    bool decode_kv_write(const ac::PreparedGqaGlueArgs& args) const {
+        check(args.kv.admits(args.position), "standalone consumer receives writable KV");
+        ++writes;
+        return permit_write;
+    }
+};
+
+void standalone_kv() {
+    Buffers b;
+    KvProbe probe;
+    probe.admit_glue = false;
+    probe.fold_on = false;
+    ac::PreparedKvWrite store{{b.w, b.w + 4U, 16U, false, nullptr}};
+    const auto enqueue = [&] {
+        return ac::enqueue_prepared_gqa<Shape>(probe, false, 5U, 1U, b.in, b.weights, b.work, b.out,
+                                              nullptr, nullptr, {}, nullptr, &store);
+    };
+    check(enqueue() && probe.writes == 1U && probe.stage_launches == 4U && store.written,
+          "standalone fused KV skips only key and value work");
+    probe.permit_write = false;
+    check(!enqueue() && probe.writes == 2U && probe.stage_launches == 4U && !store.written,
+          "failed producer does not publish KV ownership");
 }
 
 // The stage-by-stage launches of the folded one-row visit equal the plan's incumbent count.
@@ -147,6 +179,7 @@ void plan_covers_every_block_once() {
 int main() {
     try {
         plan_covers_every_block_once();
+        standalone_kv();
         for (const bool projected : {false, true}) incumbent_count(projected);
         for (const bool full : {false, true}) {
             run(full, Variant::glue);

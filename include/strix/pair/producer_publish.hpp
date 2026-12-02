@@ -18,6 +18,7 @@ struct ProducerPublish {
     std::uint64_t* flag = nullptr;  // device pointer of the TX flag; nullptr = the producer does not publish
     unsigned* counter = nullptr;    // device scratch, zero between messages (reset by the last workgroup)
     std::uint64_t sequence = 0;     // value to publish
+    const std::uint64_t* sequence_base = nullptr;  // device address of the replay epoch base
     [[nodiscard]] constexpr bool on() const { return flag != nullptr; }
 };
 

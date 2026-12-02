@@ -6,6 +6,7 @@
 #include "spec/draft/compact_picker_device.hpp"
 #include "spec/dspark/device/resident_context.hpp"
 #include "spec/lane/resident_block_replies.hpp"
+#include "serve/speculative_round.hpp"
 #include "strix/head_argmax.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/spec/block/block_parallel.hpp"
@@ -54,7 +55,7 @@ class Resident final : public spec::ChainDrafter {
 public:
     Resident(Target target, unsigned positions, const std::string& path, unsigned lane_slots = 1U)
         : target_(std::move(target)), stream_(target_.stream()), weights_(path, stream_), context_(positions, weights_),
-          batch_lanes_(spec::block_batch_capacity(lane_slots, target_.max_rows(), D::block)),
+          lane_slots_(lane_slots), batch_lanes_(spec::block_batch_capacity(lane_slots, target_.max_rows(), D::block)),
           row_window_(target_.row_window()), forward_binding_(*this), controller_(D::policy(), forward_binding_), hidden_(block_rows() * kHiddenWidth),
           normalized_(hidden_.span().size()),
           branch_(hidden_.span().size()), query_(block_rows() * kQueryWidth), attended_(query_.span().size()),
@@ -129,23 +130,57 @@ public:
         return {picks_.data(), failure_.data(), storage.batch};
     }
 
+    bool reserve_round_inputs(std::span<serve::CohortProposal> lanes) {
+        if (failed_ || resident_inputs_declined_ || lanes.empty() || lanes.size() > lane_slots_ ||
+            std::ranges::any_of(lanes, [&](const auto& lane) { return lane.lane >= lane_slots_; })) return false;
+        try {
+            if (!resident_takes_) resident_takes_.emplace(lane_slots_);
+            prepare_round_jobs(lanes);
+        } catch (const std::runtime_error&) {
+            resident_inputs_declined_ = true;
+            return false;
+        }
+        if (round_jobs_.size() != lanes.size()) return false;
+        const auto takes = resident_takes_->host();
+        std::ranges::fill(takes, RoundDraftTake{});
+        for (std::uint32_t i = 0; i < lanes.size(); ++i) {
+            const auto& job = round_jobs_[i];
+            const auto sequence = target_.cohort_tap_sequence(job.slot);
+            takes[job.slot] = {{sequence, job.position, job.anchor, job.count, true}, i};
+            lanes[i].room = job.count;
+        }
+        return true;
+    }
+
+    void enqueue_resident_round() {
+        resident_draft_transaction([&] {
+            round_replies_.start_device(round_jobs_.size(), max_drafts, lane_slots_);
+            for_each_block_batch(std::span<const LaneJob>(round_jobs_), batch_lanes_,
+                [&](auto batch, std::size_t first) { draft_lane_pass(batch, first, false); });
+        }, [&] {
+            failed_ = true;
+            try { device::native::synchronize(stream_); } catch (...) {}
+        });
+    }
+
+    [[nodiscard]] serve::ResidentRoundInputs resident_round_inputs() const {
+        // These picks were submitted at the committed frontier of this round.
+        return {resident_takes_->device(), nullptr, round_replies_.device_rows().data(), max_drafts, kOutputVocabulary};
+    }
+
+    void finish_resident_round_inputs(std::span<const ::strix::session::SlotRows> windows,
+                                      std::span<const std::uint32_t> usable, bool consumed) noexcept {
+        if (!consumed) return;
+        for (std::size_t i = 0; i < windows.size(); ++i)
+            if (usable[i] < windows[i].rows) failed_ = true;
+    }
+
     void draft_slots(std::span<const serve::CohortProposal> lanes,
                      std::vector<RoundOffer>& proposals, bool confidence) {
-        round_jobs_.clear();
-        const auto context_rows = target_.cohort_draft_tap_rows();
-        for (const auto& lane : lanes) {
-            const auto count = std::min(lane.room, spec::max_drafts(controller_.policy(), 0U));
-            if (count == 0U || lane.output != serve::CohortOutput::greedy || lane.pending >= kVocabulary ||
-                lane.position > std::min(context_rows, kMaxContext - D::block)) continue;
-            const auto position = static_cast<unsigned>(lane.position);
-            const auto taps = target_.cohort_committed_taps(lane.lane, position);
-            if (taps.empty()) continue;
-            auto& context = lane_context(lane.lane, context_rows);
-            round_jobs_.push_back({lane.lane, lane.pending, position, count, &context, taps});
-            if (proposals.size() <= lane.lane) proposals.resize(std::size_t{lane.lane} + 1U);
-        }
-
+        prepare_round_jobs(lanes);
         if (round_jobs_.empty()) return;
+        for (const auto& job : round_jobs_)
+            if (proposals.size() <= job.slot) proposals.resize(std::size_t{job.slot} + 1U);
         const auto jobs = std::span<const LaneJob>(round_jobs_);
         const auto forward = [&](auto batch, std::size_t first) { draft_lane_pass(batch, first, confidence); };
         const auto publish = [&](std::size_t i, const LaneJob& job) {
@@ -194,6 +229,21 @@ public:
     }
 
 private:
+    void prepare_round_jobs(std::span<const serve::CohortProposal> lanes) {
+        round_jobs_.clear();
+        const auto context_rows = target_.cohort_draft_tap_rows();
+        for (const auto& lane : lanes) {
+            const auto count = std::min(lane.room, spec::max_drafts(controller_.policy(), 0U));
+            if (count == 0U || lane.output != serve::CohortOutput::greedy || lane.pending >= kVocabulary ||
+                lane.position > std::min(context_rows, kMaxContext - D::block)) continue;
+            const auto position = static_cast<unsigned>(lane.position);
+            const auto taps = target_.cohort_committed_taps(lane.lane, position);
+            if (taps.empty()) continue;
+            auto& context = lane_context(lane.lane, context_rows);
+            round_jobs_.push_back({lane.lane, lane.pending, position, count, &context, taps});
+        }
+    }
+
     // Context is caught up lazily from the target, including lookup-only and
     // serial rounds. This callback runs after the target commits.
     class ForwardBinding final : public spec::BlockForward {
@@ -447,8 +497,10 @@ private:
     Weights weights_;
     std::unique_ptr<spec::CompactDraftPicker> compact_picker_;
     Context context_;
-    unsigned batch_lanes_;
+    unsigned lane_slots_, batch_lanes_;
     std::vector<LaneJob> round_jobs_;
+    std::optional<serve::SpeculativeRoundHostBuffer<RoundDraftTake>> resident_takes_;
+    bool resident_inputs_declined_ = false;
     std::vector<typename Context::TapLane> tap_lanes_;
     spec::ResidentBlockReplies round_replies_;
     std::vector<std::unique_ptr<Context>> slot_contexts_;

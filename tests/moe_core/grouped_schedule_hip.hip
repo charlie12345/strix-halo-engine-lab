@@ -1,10 +1,9 @@
 // No-model fixture of the schedule (placement) trait of the HIP grouped microscaled BF16 tile at the Inkling 2 Mini expert
 // shapes (gate_up 2304 x 2304 interleaved halves, down 2304 x 1152; 128 experts, top 8), NVFP4 and MXFP8, at decode
 // and prefill row counts. Every schedule runs one WMMA chain per output over the K16 units in ascending order, so every
-// arm must store the same bits. Checks per route draw (rows 1, 2, 8, 16, 48, 128, 512; expert tiles split at 256 rows):
-// the plain gate-up, the activated gate-up (paired epilogue) and the down projection of every arm byte-equal to the tall
-// arm, every output finite (outputs are seeded with a NaN sentinel first); tiles above 32 rows run the narrow CTA over
-// row slices. The automatic arm gets the dispatch's bounds (max tile rows, mean rows = ceil(assignments / experts)).
+// arm must store the same bits. Deterministic skew covers both sides of the M16/M32 and panel boundaries. Compare the
+// plain gate-up, activated gate-up and down projection byte for byte with the tall arm. Outputs start at a NaN sentinel
+// to catch skipped rows. The automatic arm receives the dispatch's max and mean expert row bounds.
 // With --bench: ms per visit (activated gate-up + down, the served form) per arm at rows 1 .. 2048, skewed routes, arms
 // interleaved twice (A B C .. A B C ..), and GB/s over the distinct expert bytes. Exit 1 on a failed check.
 #include <hip/hip_runtime.h>
@@ -90,7 +89,7 @@ struct Routes {
 };
 
 // Skewed (Zipf 0.9 over a shuffled expert order) top-8 draws without replacement per row.
-Routes draw(unsigned rows, std::mt19937& rng) {
+Routes draw(unsigned rows, std::mt19937& rng, bool pin_expert = false) {
     std::vector<double> p(kExperts, 1.0);
     std::vector<unsigned> perm(kExperts);
     std::iota(perm.begin(), perm.end(), 0U);
@@ -102,7 +101,7 @@ Routes draw(unsigned rows, std::mt19937& rng) {
         auto w = p;
         for (unsigned k = 0; k < kTopK; ++k) {
             std::discrete_distribution<unsigned> d(w.begin(), w.end());
-            const unsigned e = d(rng);
+            const unsigned e = pin_expert && k == 0U ? perm.front() : d(rng);
             w[e] = 0.0;
             r.ids.push_back(e);
             seen[e] = 1;
@@ -287,8 +286,8 @@ template <Format F>
 bool check(const Experts& Fm, const Device& d, std::mt19937& rng) {
     const char* name = F == Format::nvfp4 ? "nvfp4" : "mxfp8";
     bool ok = true;
-    for (unsigned rows : {1U, 2U, 8U, 16U, 48U, 128U, 512U}) {
-        const auto r = draw(rows, rng);
+    for (unsigned rows : {1U, 2U, 8U, 16U, 17U, 32U, 33U, 48U, 64U, 128U, 512U}) {
+        const auto r = draw(rows, rng, true);
         const auto p = plan_of(Fm, r, rows, d);
         upload_plan(p, d);
         const std::size_t A = std::size_t{rows} * kTopK;

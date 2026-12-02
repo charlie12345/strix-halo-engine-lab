@@ -77,39 +77,58 @@ struct LogitsDecoder : GreedyDecoder {
 
 struct CoForwardDecoder : LogitsDecoder {
     unsigned calls = 0;
-    bool fail = false;
+    bool fail = false, decode_first = false;
+    std::vector<std::uint32_t> order, kept;
+    std::size_t staged = 0;
 
     std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool) {
         last_slots = {lane};
         return tokens.back();
     }
     [[nodiscard]] strix::serve::ForwardPromptRows co_forward_limits() const {
-        return {.rows = 8U, .prompt_rows = 64U, .co_forward_rows = 8U, .members = 3U, .decode_windows = false};
+        return {.rows = 8U, .prompt_rows = 64U, .co_forward_rows = 8U, .members = 3U, .decode_windows = false,
+                .unified_verify_rows = 6U, .unified_window_rows = 3U, .decode_first = decode_first};
     }
     [[nodiscard]] bool co_forward_prompt_eligible(const strix::serve::CohortPrefillScope&) const { return true; }
-    void forward_slots_with_prompts(std::span<const strix::serve::CohortPrompt> prompts,
-                                    std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
-                                    std::span<std::uint32_t> prompt_top, std::span<std::uint32_t> top) {
+    void forward_slots_with_prompts(std::span<const strix::serve::CohortForwardMember> members,
+                                    std::span<std::uint32_t> top, std::size_t staged_members) {
         ++calls;
         if (fail) throw std::runtime_error("injected resident error");
+        staged = staged_members;
         last_slots.clear();
+        order.clear();
         std::size_t scored = 0;
-        for (const auto& member : prompts) {
-            if (!member.final) continue;
-            last_slots.push_back(member.lane);
-            prompt_top[scored++] = member.tokens.back();
+        for (const auto& member : members) {
+            order.push_back(member.lane);
+            for (const auto id : member.tokens.last(member.scores)) {
+                last_slots.push_back(member.lane);
+                top[scored++] = id;
+            }
         }
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            last_slots.push_back(groups[i].lane);
-            top[i] = tokens[i];
-        }
+    }
+    [[nodiscard]] std::uint32_t max_mixed_rows() const { return 6U; }
+    [[nodiscard]] std::uint32_t max_slot_window() const { return 3U; }
+    [[nodiscard]] bool samples_windows_in_round() const { return true; }
+    void sample_slot_windows(std::span<strix::serve::CohortSampleWindow> requests, bool mixed) {
+        check(mixed, "co-forward sampling uses the compact mixed score image");
+        for (auto& sample : requests) sample.result = {1U, {last_slots.at(sample.lane)}};
+    }
+    void stage_slot_rows(std::span<const strix::session::SlotRows>, std::span<const std::uint32_t>,
+                         std::span<std::uint32_t>) {
+        throw std::logic_error("unexpected separate verify pass");
+    }
+    void commit_slot_rows(std::span<const strix::session::SlotRows> lanes, std::span<const std::uint32_t>,
+                          std::span<const std::uint32_t> keep) {
+        check(lanes.size() == staged, "co-forward commit only includes decode windows");
+        kept.assign(keep.begin(), keep.end());
+        staged = 0;
     }
 };
 
 void test_co_forward() {
     auto decoder = std::make_unique<CoForwardDecoder>();
     auto& engine = *decoder;
-    FixedKvCohort<CoForwardDecoder> cohort(std::move(decoder), 64U, 3U, 3U);
+    FixedKvCohort<CoForwardDecoder> cohort(std::move(decoder), 64U, 3U, 3U, {}, 6U);  // a round holds two ragged verify windows
     const std::uint32_t chunk[] = {7U, 8U, 9U}, pending[] = {10U};
     const strix::serve::CohortPrompt prompts[] = {{2U, chunk, true, 0U, false}, {0U, chunk, true}};
     const CohortGroup groups[] = {{1U, 1U}};
@@ -132,6 +151,32 @@ void test_co_forward() {
     cohort.verify_with_prompts(prompts, {}, {}, {});
     check(cohort.prefill_top(0U) == 9U && throws([&] { cohort.commit({}); }),
           "a prompt-only forward exposes its scores without opening a decode window");
+
+    engine.decode_first = true;
+    const std::uint32_t window[] = {11U, 12U, 19U, 20U, 21U};
+    const CohortGroup draft[] = {{1U, 2U, true}, {2U, 3U, true}};
+    std::uint32_t verify_top[5] = {};
+    cohort.verify_with_prompts(std::span(prompts).last(1U), draft, window, verify_top);
+    check(engine.order == std::vector<std::uint32_t>({1U, 2U, 0U}) && engine.staged == 2U &&
+          std::ranges::equal(verify_top, window) && cohort.verify_work().physical_rows == 8U,
+          "verify rows precede the prompt chunk in one resident pass");
+    check(cohort.read_final_logits(0U)[0] == 5.0F && cohort.read_final_logits(1U)[0] == 1.0F &&
+          cohort.read_final_logits(2U)[0] == 4.0F, "decode-first offsets preserve terminal prompt and verify logits");
+    strix::serve::CohortSampleWindow samples[] = {
+        {2U, nullptr, 5U, std::span(window).last(2U), {}, {}},
+        {1U, nullptr, 5U, std::span(window).subspan(1U, 1U), {}, {}}};
+    cohort.sample_windows(samples);
+    check(samples[0].result.keep == 1U && samples[0].result.last.token == 2U &&
+          samples[1].result.keep == 1U && samples[1].result.last.token == 1U,
+          "co-forward sampled windows map ragged offsets independent of request order");
+    const std::uint32_t keep[] = {1U, 2U};
+    cohort.commit(keep);
+    check(engine.kept == std::vector<std::uint32_t>({1U, 2U}) && engine.staged == 0U,
+          "co-forward commits partial verify windows independently of its prompt");
+    cohort.verify_with_prompts(std::span(prompts).last(1U), draft, window, verify_top);
+    cohort.discard_verify();
+    check(engine.kept == std::vector<std::uint32_t>({0U, 0U}) && engine.staged == 0U,
+          "discard rolls back only the staged verify windows");
 }
 
 void test_geometry() {
@@ -1221,6 +1266,44 @@ void test_mixed_scores() {
     check(throws([&] { (void)cohort.read_final_logits(2U); }), "mixed scores: commit withdraws scores");
 }
 
+struct RetainedScoreDecoder : MixedScoreDecoder {
+    [[nodiscard]] std::uint32_t max_mixed_rows() const { return 4U; }
+    [[nodiscard]] std::uint32_t max_mixed_round_rows() const { return 12U; }
+    [[nodiscard]] std::uint32_t max_mixed_score_rows() const { return 12U; }
+    [[nodiscard]] bool mixed_window_sampling_enabled() const { return true; }
+    [[nodiscard]] bool samples_windows_in_round() const { return true; }
+    std::uint32_t sample_slot_window_row(std::uint32_t, std::uint32_t, strix::TokenSampler&, std::uint64_t) {
+        throw std::logic_error("unexpected single-window sampling");
+    }
+    void sample_slot_windows(std::span<strix::serve::CohortSampleWindow> requests, bool mixed) {
+        check(mixed, "retained scores: score buffer comes from the mixed round");
+        for (auto& sample : requests) sample.result = {1U, {scores.at(sample.lane)}};
+    }
+};
+
+void test_retained_scores() {
+    auto decoder = std::make_unique<RetainedScoreDecoder>();
+    FixedKvCohort<RetainedScoreDecoder> cohort(std::move(decoder), 64U, 4U, 4U, {}, 12U);
+    check(cohort.max_batch_verify_rows() == 4U && cohort.max_scored_verify_rows() == 12U,
+          "the score image can hold more rows than one physical pass");
+    for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+        const std::uint32_t prompt[] = {31U + lane, 32U, 33U};
+        cohort.prefill(lane, prompt, true);
+    }
+    const CohortGroup groups[] = {{3U, 3U, true}, {2U, 1U, true}, {1U, 2U, false}, {0U, 1U, true}};
+    const std::uint32_t tokens[] = {30U, 35U, 34U, 41U, 31U, 32U, 53U};
+    std::uint32_t top[7] = {};
+    cohort.verify(groups, tokens, top);
+    using strix::serve::CohortSampleWindow;
+    CohortSampleWindow samples[] = {{0U, nullptr, 1U, {}, {}, {}}, {3U, nullptr, 1U, std::span(tokens).subspan(1U, 2U), {}, {}},
+                                    {2U, nullptr, 1U, {}, {}, {}}};
+    cohort.sample_windows(samples);
+    check(samples[0].result.last.token == top[6] && samples[1].result.last.token == top[0] &&
+          samples[2].result.last.token == top[3], "retained scores: windows map to packed offsets in any sample order");
+    const std::uint32_t kept[] = {1U, 1U, 2U, 1U};
+    cohort.commit(kept);
+}
+
 MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft,
                    std::vector<std::uint32_t> by_live, bool priced = false) {
     using strix::serve::CohortConfig;
@@ -1640,6 +1723,7 @@ int main() {
     test_mixed_switches_default_off();
     test_mixed_pass();
     test_mixed_scores();
+    test_retained_scores();
     if (failures != 0) {
         std::fprintf(stderr, "fixed-kv-cohort: %d failures\n", failures);
         return EXIT_FAILURE;

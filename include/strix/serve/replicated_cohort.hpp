@@ -52,6 +52,9 @@ struct ReplicaOptions {
     std::function<void()> on_keepalive;
     // Sample on both ranks while drafting entirely on the lead.
     bool local_proposals = false;
+    // The verify call already gathered its score rows on rank 0.
+    // Prompt sampling can still be collective.
+    bool window_scores_on_lead = false;
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.
@@ -97,18 +100,29 @@ public:
     // call carrying every entry's lane, position, policy and options (rank 1 rebuilds equal samplers), else a rank 0
     // query.
     [[nodiscard]] bool samples_in_round() const override;
+    [[nodiscard]] bool samples_windows_in_round() const override;
+    [[nodiscard]] bool samples_rejection_windows() const override;
+    void sample_windows(std::span<CohortSampleWindow>) override;
     void sample_round(std::span<CohortSample> lanes) override;
     // Window rows (sampled drafts) follow read_final_logits / sample_final: reads_window_rows is a rank 0 query;
     // with collective_reads read_row_logits and sample_row are calls (rank 1 makes the same read or decision and
     // discards it), else rank 0 queries.
     [[nodiscard]] bool reads_window_rows() const override;
     [[nodiscard]] bool reads_mixed_window_rows() const override;
+    [[nodiscard]] std::uint32_t max_scored_verify_rows() const override;
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override;
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override;
     void commit(std::span<const std::uint32_t> accept) override;
+    [[nodiscard]] bool selected_commit_pending() const override { return local_.selected_commit_pending(); }
+    [[nodiscard]] bool aborts_verify_lanes() const override {
+        return selected_commit_pending() && local_.aborts_verify_lanes();
+    }
+    void commit_selected(std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal) override;
     void discard_verify() override;
     void release(std::uint32_t lane) override;
+    [[nodiscard]] bool supports_kv_recompute() const override { return local_.supports_kv_recompute(); }
+
     // Optional hooks. Device drafts and the group capacity / route class are rank 0 queries (drafts reach rank 1 as
     // verify rows; a pair engine reports the capacity both ranks agreed, serve::agree_prefill_group); with
     // collective_reads propose is a call instead. prefill_emits_first, prefill_top and max_window are rank 0 queries

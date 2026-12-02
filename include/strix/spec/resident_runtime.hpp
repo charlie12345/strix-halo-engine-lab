@@ -154,10 +154,15 @@ decltype(auto) settle_resident_draft(Verify verify, Commit commit, Rollback roll
     return resident_draft_transaction([&]() -> decltype(auto) { return commit(verify()); }, std::move(rollback));
 }
 
+template <class Submit, class Complete>
+void run_resident_draft_chain_steps(Submit submit, Complete complete) {
+    while (submit() && complete()) {}
+}
+
 template <class Chain>
 void run_resident_draft_chain(Chain& chain) {
     if (!chain.drafting()) return;
-    while (chain.draft_launch_step() && chain.draft_after_step()) {}
+    run_resident_draft_chain_steps([&] { return chain.draft_launch_step(); }, [&] { return chain.draft_after_step(); });
     chain.draft_end();
 }
 

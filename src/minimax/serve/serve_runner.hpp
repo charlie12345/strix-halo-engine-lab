@@ -44,10 +44,13 @@ struct Runner {
         f.rows = rows; f.total = rows;
     }
     std::uint64_t local_id = 0, control_round = 0;
-    std::uint32_t last_next = 0, contexts = 0;
+    std::uint32_t last_next = 0;
+    std::uint64_t contexts = 0;
     std::size_t sampling_vocab = 0;
     void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices = {},
                         std::span<std::uint32_t> out = {});
+    void sample_cohort_outputs(std::size_t rows, const sv::SamplingRowMask& mask,
+                               std::span<const sv::PairSamplingRow> choices, std::span<std::uint32_t> out);
     // STRIX_MM_SERVE_DSPARK_STAGE=0 (or STRIX_MM_BASELINE=1 when unset) appends every cycle's rows at once (previous form).
     const bool stage = std::getenv("STRIX_MM_SERVE_DSPARK_STAGE") != nullptr ? env_num("STRIX_MM_SERVE_DSPARK_STAGE", 1) != 0
                                                                      : env_num("STRIX_MM_BASELINE", 0) != 1;
@@ -96,7 +99,7 @@ struct Runner {
         for(std::size_t i=0;i<c.rows;++i)handles[i]={c.row[i].slot,c.dpos[i],c.parent_task_id};
         (void)input(std::span(c.row,c.rows),std::span(handles.data(),c.rows),true);
     }
-    void retire_contexts(std::uint32_t mask) {
+    void retire_contexts(std::uint64_t mask) {
         contexts &= ~mask;
         if (dd != nullptr) for (std::uint32_t s = 0; s < eng.slots(); ++s)
             if ((mask >> s) & 1U) dd->drop_staged(s);
@@ -116,7 +119,7 @@ struct Runner {
                 throw strix::session::UnsupportedOperation("MiniMax state plain quiescent profile required");
             state_endpoint->begin(slot,generation,prompt);
         }
-        contexts = (contexts & ~(1U << slot)) | (context ? 1U << slot : 0U);
+        contexts = (contexts & ~(std::uint64_t{1} << slot)) | (context ? std::uint64_t{1} << slot : 0U);
         if (dd != nullptr) dd->drop_staged(slot);  // a new sequence: the previous one's staged rows are never read
         mm::Engine::PrefillTapSink sink;
         if (dd != nullptr && context)
@@ -137,7 +140,7 @@ struct Runner {
                 auto& f = resident_frontiers.at(m.slot);
                 f.rows = 0; f.generation = generation0 + i; f.total = m.tokens.size();
             }
-            contexts &= ~(1U << m.slot);
+            contexts &= ~(std::uint64_t{1} << m.slot);
             if (dd != nullptr) dd->drop_staged(m.slot);  // a new sequence: the previous one's staged rows are never read
         }
         auto next = eng.prefill_slots(members);
@@ -253,7 +256,7 @@ struct Runner {
     // the window's contiguous tap rows, before the next call overwrites them). The rows are staged and appended in one
     // batch by the slot's next block pass or after 32 rows (measurement: with the gate mostly shut every 1-row append
     // cost ~3 ms per cycle; batching changes only the drafter context's bits, the emitted tokens are target-greedy).
-    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
         if (state_endpoint) {
             if (dd || append || eng.prefill_open())
                 throw strix::session::UnsupportedOperation("MiniMax state plain quiescent rows required");

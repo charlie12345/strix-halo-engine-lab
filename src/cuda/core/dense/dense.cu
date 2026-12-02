@@ -1,11 +1,11 @@
-// Dense rows 1..16: BF16 / Q8_0 / F32 weights, FP32 accumulation in the fixed order documented in dense.hpp.
+// Dense rows: BF16 / Q8_0 / F32 weights, FP32 accumulation in the fixed order documented in dense.hpp.
 #include "strix/device/decode_geometry.hpp"
 #include "../head_argmax.cuh"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/cuda_core/nvfp4.hpp"
 #include "strix/env_flags.hpp"
 
-#include "../common.cuh"
+#include "../resident_tail.cuh"
 #include "../step_rows.cuh"
 #include "dense_mma.hpp"
 #include "row_dot.cuh"
@@ -13,6 +13,7 @@
 #include "rows_bf16_epilogue.cuh"
 #include "rows_f32_input_major.cuh"
 
+#include <algorithm>
 #include <cmath>
 
 namespace strix::cuda_core {
@@ -78,9 +79,10 @@ __device__ __forceinline__ void dot_q8(const unsigned char* wrow, const float* x
 
 template <WeightFormat F, int R, int ORO>
 __device__ __forceinline__ void dot_any(const void* w, std::uint32_t o, const float* x, std::uint32_t in, std::uint32_t rows,
-                                        int lane, float (&acc)[ORO][R]) {
+                                        int lane, float (&acc)[ORO][R], bool stream_weights) {
     if constexpr (F == WeightFormat::bf16) {
-        dot_bf16<R, ORO>(static_cast<const std::uint16_t*>(w) + static_cast<std::size_t>(o) * in, in, x, in, rows, lane, acc);
+        dot_bf16<R, ORO>(static_cast<const std::uint16_t*>(w) + static_cast<std::size_t>(o) * in,
+                        in, x, in, rows, lane, acc, stream_weights);
     } else {
         static_assert(ORO == 1, "only bf16 has multi-row warps");
         float(&a1)[R] = acc[0];
@@ -101,6 +103,7 @@ struct MultiArgs {
     std::uint32_t out[kMaxMulti];
     std::uint32_t row_end[kMaxMulti];  // cumulative rows
     int n;
+    bool stream_weights;
 };
 
 
@@ -177,7 +180,7 @@ template <Bf16Fp32Store Store>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32)
     dense_bf16_fp32_r1_mapped(const std::uint16_t* weights, const float* x, float* ystore, const std::uint32_t* ids,
                               const std::uint32_t* count_ptr, std::uint32_t capacity, std::uint32_t head_rows,
-                              std::uint32_t in, float cap, MappedLaneStrides lanes) {
+                              std::uint32_t in, float cap, MappedLaneStrides lanes, bool overlap) {
     constexpr auto F = WeightFormat::bf16;
     constexpr int R = 1, ORO = 1;
     constexpr bool FUSED = false, RowGrid = false;
@@ -188,14 +191,14 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
     ystore += static_cast<std::size_t>(blockIdx.y) * lanes.y;
     ids += static_cast<std::size_t>(blockIdx.y) * lanes.ids;
     count_ptr += static_cast<std::size_t>(blockIdx.y) * lanes.count;
-    pdl_trigger();
-    pdl_wait();
+    resident_tail::enter_if(overlap);
     const std::uint32_t count = *count_ptr;
     const bool all = count > capacity;
     const std::uint32_t limit = all ? head_rows : count;
     MultiArgs ma{};
     ma.n = 1;
     ma.w[0] = weights;
+    ma.stream_weights = overlap;
     ma.y[0] = ystore;
     ma.out[0] = limit;
     for (auto& end : ma.row_end) end = limit;
@@ -217,8 +220,9 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 }
 
 template <WeightFormat F, int R, bool FUSED, int ORO, bool RowGrid = false>
-cudaError_t launch(const MultiArgs& ma, const void* w1, const float* x, const float* resid, std::uint32_t in, std::uint32_t rows,
+cudaError_t launch(MultiArgs ma, const void* w1, const float* x, const float* resid, std::uint32_t in, std::uint32_t rows,
                    cudaStream_t s) {
+    ma.stream_weights = F == WeightFormat::bf16 && serve::resident_tail_overlap_enabled();
     const std::uint32_t total = ma.row_end[kMaxMulti - 1];
     const device::LaunchGeometry geometry = device::decode_geometry::dense_fma(total, RowGrid ? (rows - 1) / R + 1 : 1U);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
@@ -257,7 +261,7 @@ cudaError_t by_rows(const MultiArgs& ma, std::uint32_t oro, const void* w1, cons
 }
 
 bool valid(const DenseWeight& w, std::uint32_t rows) {
-    if (w.data == nullptr || rows == 0 || rows > kMaxRows || w.out == 0) return false;
+    if (w.data == nullptr || rows == 0 || rows > kMaxShortRows || w.out == 0) return false;
     return w.format == WeightFormat::q8_0 ? (w.in % 32 == 0) : (w.in % 8 == 0);
 }
 
@@ -288,6 +292,7 @@ cudaError_t dispatch(MultiArgs ma, const DenseWeight& a, const void* w1, const f
         case WeightFormat::bf16: return by_rows<WeightFormat::bf16, FUSED>(ma, oro, w1, x, resid, a.in, rows, s);
         case WeightFormat::q8_0: return by_rows<WeightFormat::q8_0, FUSED>(ma, 1, w1, x, resid, a.in, rows, s);
         case WeightFormat::f32: return by_rows<WeightFormat::f32, FUSED>(ma, 1, w1, x, resid, a.in, rows, s);
+        case WeightFormat::nvfp4: break;  // handled by nvfp4_dense_rows before dispatch
     }
     return cudaErrorInvalidValue;
 }
@@ -335,6 +340,7 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
     if (!weights || !input || !output || out == 0 || in == 0 || in % 8U != 0)
         return cudaErrorInvalidValue;
     MultiArgs args{};
+    args.stream_weights = serve::resident_tail_overlap_enabled();
     args.n = 1;
     args.w[0] = weights;
     args.y[0] = output;
@@ -364,6 +370,7 @@ cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const flo
         rows == 0U || rows > 65535U * tile || !(cap > 0.0F) || !std::isfinite(cap))
         return cudaErrorInvalidValue;
     MultiArgs args{};
+    args.stream_weights = serve::resident_tail_overlap_enabled();
     args.n = 1;
     args.w[0] = weights;
     args.y[0] = output;
@@ -401,14 +408,14 @@ cudaError_t dense_bf16_fp32_r1_mapped_epilogue(const std::uint16_t* weights, con
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
     switch (store) {
     case Bf16Fp32Store::round:
-        dense_bf16_fp32_r1_mapped<Bf16Fp32Store::round><<<grid, block, 0, stream>>>(weights, input, output, ids, count,
-                                                                                    capacity, rows, in, 0.0F, lanes);
-        return cudaGetLastError();
+        return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::round>,
+            grid, block, 0, stream, weights, input, output, ids, count,
+            capacity, rows, in, 0.0F, lanes);
     case Bf16Fp32Store::softcap:
         if (!(cap > 0.0F) || !std::isfinite(cap)) return cudaErrorInvalidValue;
-        dense_bf16_fp32_r1_mapped<Bf16Fp32Store::softcap><<<grid, block, 0, stream>>>(weights, input, output, ids, count,
-                                                                                      capacity, rows, in, cap, lanes);
-        return cudaGetLastError();
+        return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::softcap>,
+            grid, block, 0, stream, weights, input, output, ids, count,
+            capacity, rows, in, cap, lanes);
     }
     return cudaErrorInvalidValue;
 }
@@ -423,6 +430,18 @@ cudaError_t dense_rows_multi(const DenseWeight* ws, float* const* ys, int n, con
             jobs[j] = Nvfp4Job{ws[j], ys[j], residual};
         }
         return nvfp4_dense_rows_multi(jobs, static_cast<std::uint32_t>(n), x, rows, stream);
+    }
+    if (rows > kMaxShortRows) {
+        if (rows > kMaxRows || !x || !ys || std::any_of(ys, ys + n, [](const float* y) { return !y; }))
+            return cudaErrorInvalidValue;
+        // The public row limit is wider than a short-row kernel. Keep each span on the existing arithmetic.
+        return core::for_each_dense_chunk<kMaxShortRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                float* outputs[kMaxMulti];
+                for (int j = 0; j < n; ++j) outputs[j] = ys[j] + std::size_t{first} * ws[j].out;
+                const auto* add = residual ? residual + std::size_t{first} * ws[0].out : nullptr;
+                return dense_rows_multi(ws, outputs, n, x + std::size_t{first} * ws[0].in, count, add, stream, arithmetic);
+            });
     }
     MultiArgs ma{};
     ma.n = n;
@@ -472,6 +491,7 @@ cudaError_t dense_bf16_fp32_step(const float* input, unsigned in,
     std::span<const core::Bf16RowProjection> projections, const exec::StepBlock* descriptor,
     unsigned width, dim3 grid, cudaStream_t stream) {
     MultiArgs args{};
+    args.stream_weights = serve::resident_tail_overlap_enabled();
     unsigned total = 0;
     for (std::size_t i = 0; i < projections.size(); ++i) {
         const auto& p = projections[i];
@@ -484,15 +504,22 @@ cudaError_t dense_bf16_fp32_step(const float* input, unsigned in,
     for (std::size_t i = projections.size(); i < kMaxMulti; ++i) args.row_end[i] = total;
     return cuda::core::dispatch_step_rows(width, [&]<unsigned Width> {
         if (grid.y != Width / ::strix::core::dense_step_row_tile(Width)) return cudaErrorInvalidValue;
-        dense_step_kernel<Width><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-            args, input, in, cuda::core::StepRows<Width>{descriptor});
-        return cudaGetLastError();
+        return resident_tail::launch(dense_step_kernel<Width>, grid, dim3(kWarpsPerBlock * 32), stream,
+                                     args, input, in, cuda::core::StepRows<Width>{descriptor});
     });
 }
 
 cudaError_t dense_gate_up_silu_rows(const DenseWeight& gate, const DenseWeight& up, const float* x, float* y,
                                     std::uint32_t rows, cudaStream_t stream, DenseArith arithmetic) {
     if (gate.format == WeightFormat::nvfp4) return nvfp4_gate_up_silu_rows(gate, up, x, y, rows, stream);
+    if (rows > kMaxShortRows) {
+        if (rows > kMaxRows || !x || !y) return cudaErrorInvalidValue;
+        return core::for_each_dense_chunk<kMaxShortRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                return dense_gate_up_silu_rows(gate, up, x + std::size_t{first} * gate.in,
+                    y + std::size_t{first} * gate.out, count, stream, arithmetic);
+            });
+    }
     if (!valid(gate, rows) || !valid(up, rows) || gate.format != up.format || gate.in != up.in || gate.out != up.out)
         return cudaErrorInvalidValue;
     MultiArgs ma{};
@@ -521,6 +548,13 @@ cudaError_t embedding_rows(const DenseWeight& table, const std::uint32_t* ids, f
 cudaError_t argmax_rows(const float* logits, std::uint32_t vocab, std::uint32_t rows, std::uint32_t* out, void* workspace,
                         cudaStream_t stream) {
     if (workspace == nullptr || rows == 0 || rows > kMaxRows) return cudaErrorInvalidValue;
+    if (rows > kMaxShortRows) {
+        if (!logits || !out) return cudaErrorInvalidValue;
+        return core::for_each_dense_chunk<kMaxShortRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                return argmax_rows(logits + std::size_t{first} * vocab, vocab, count, out + first, workspace, stream);
+            });
+    }
     namespace hp = strix::cuda::core::head_argmax;  // the shared head pick (strix/head_argmax.hpp)
     hp::View v;
     v.logits = logits;
@@ -532,7 +566,7 @@ cudaError_t argmax_rows(const float* logits, std::uint32_t vocab, std::uint32_t 
 
 cudaError_t argmax2_rows(const float* logits, std::uint32_t vocab, std::uint32_t rows, std::uint32_t* out, std::uint32_t* out2,
                          void* workspace, cudaStream_t stream, float* gap) {
-    if (workspace == nullptr || out2 == nullptr || rows == 0 || rows > kMaxRows) return cudaErrorInvalidValue;
+    if (workspace == nullptr || out2 == nullptr || rows == 0 || rows > kMaxShortRows) return cudaErrorInvalidValue;
     namespace hp = strix::cuda::core::head_argmax;  // runner-up trait of the same shared head pick
     hp::View v;
     v.logits = logits;
@@ -545,7 +579,7 @@ cudaError_t argmax2_rows(const float* logits, std::uint32_t vocab, std::uint32_t
 cudaError_t dense_fp32_rows_grid(const DenseWeight& w, const float* x, float* y, std::uint32_t rows,
                                 cudaStream_t stream) {
     if (w.format != WeightFormat::bf16 && w.format != WeightFormat::f32) return cudaErrorInvalidValue;
-    if (rows <= kMaxRows) return dense_rows(w, x, y, rows, nullptr, stream, DenseArith::fp32);
+    if (rows <= kMaxShortRows) return dense_rows(w, x, y, rows, nullptr, stream, DenseArith::fp32);
     if (rows > kFp32GridMaxRows || !valid(w, 1) || w.in == 0 || !x || !y) return cudaErrorInvalidValue;
     MultiArgs ma{};
     ma.n = 1;

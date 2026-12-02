@@ -86,6 +86,9 @@ cudaError_t dense_big_gemm(const DenseWeight& w, const BigAct& a, float* y, cons
 cudaError_t dense_big_bf16_compact(const DenseWeight& w, const BigAct& a, float* y,
                                   BigEpi epi, cudaStream_t stream, BigCtx* ctx);
 // Grows the module's scratch (planes, expanded weights) once, outside any measured region. max_in / max_out_in as elements.
+// Stage the K tables of the BF16 tall split before a forward graph can capture it.
+cudaError_t dense_big_prepare_bf16(std::span<const unsigned> input_widths, BigCtx& ctx);
+
 cudaError_t dense_big_reserve(std::uint32_t max_rows, std::uint32_t max_in, std::uint64_t max_weight_elems, int max_terms,
                               BigCtx* ctx = nullptr);
 // Release the scratch.

@@ -3,6 +3,7 @@
 #include "attn_core/prompt_fp8_projection.hpp"
 #include "core/bf16_lm_head.hpp"
 #include "cuda/core/dense/bf16_prefill_projection.cuh"
+#include "cuda/core/prepared_kv_write.hpp"
 #include "inkling2_mini_attention_prepare_device.hpp"
 #include "inkling2_mini_attention_operands.hpp"
 #include "inkling2_mini_dense_cuda.hpp"
@@ -33,7 +34,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
     core::Bf16Operand operand = core::Bf16Operand::fp32;
     int* planes_report = nullptr;  // receives the planes each linear() dispatch selected (qualification only)
     const MiniE4m3Prefill* e4m3 = nullptr;
-    bool wide_short_rows = false;
+    serve::ResidentDenseRows dense_rows = serve::ResidentDenseRows::automatic;
     const device::Profile* rows_profile = nullptr;
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
@@ -49,12 +50,17 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
             return core::for_each_bf16_projection_group<cuda_core::kMaxBf16RowProjections>(projections, success,
             [&](std::span<const MiniAttentionLinear> group) {
                 return enqueue_mini_cuda_dense_rows(input, width, rows, group, stream, arithmetic, big_context, operand,
-                                                  planes_report, wide_short_rows, rows_profile);
+                                                  planes_report, dense_rows, rows_profile);
             });
         };
         if (operand != core::Bf16Operand::bf16_exact || arithmetic != cuda_core::DenseArith::mma3)
             return exact(views);
         return cuda_core::enqueue_bf16_prefill_projection(e4m3, input, width, rows, views, stream, exact);
+    }
+
+    Status decode_kv_write(const attn_core::PreparedGqaGlueArgs& glue) const {
+        return cuda_core::enqueue_prepared_kv_convolution(
+            cuda_core::bind_prepared_kv_convolution<MiniPreparedGqaShape>(glue), stream);
     }
 
     Status rms_values(float* value, unsigned rows) const {
@@ -74,10 +80,10 @@ struct MiniPreparedCudaProjectedBackend : MiniPreparedCudaBackend {
 inline MiniPreparedCudaBackend mini_attention_backend(cudaStream_t stream, cuda_core::BigCtx* big_context,
                                                       const MiniAttentionCertificate& certificate,
                                                       int* planes_report = nullptr, const MiniE4m3Prefill* e4m3 = nullptr,
-                                                      bool wide_short_rows = false,
+                                                      serve::ResidentDenseRows dense_rows = serve::ResidentDenseRows::automatic,
                                                       const device::Profile* rows_profile = nullptr) {
     return {{stream}, cuda_core::DenseArith::mma3, big_context, certificate.route(core::Bf16Operand::bf16_exact),
-            planes_report, e4m3, wide_short_rows, rows_profile};
+            planes_report, e4m3, dense_rows, rows_profile};
 }
 
 // The shared preparation issues all linear calls before the first round,
@@ -108,7 +114,7 @@ struct MiniPreparedCudaProjectionBatch : MiniPreparedCudaBackend {
             });
     }
 
-    Status round(float* row, std::size_t elements, unsigned* failure = nullptr) const {
+    Status finish_projections() const {
         if (group_count != 0) {
             const auto status = cuda_core::enqueue_bf16_dense_row_groups(
                 std::span(groups).first(group_count), row_count, profile, stream, !split_scratch.empty(), split_scratch);
@@ -116,7 +122,7 @@ struct MiniPreparedCudaProjectionBatch : MiniPreparedCudaBackend {
             group_count = 0;
             projection_count = 0;
         }
-        return MiniPreparedCudaBackend::round(row, elements, failure);
+        return success;
     }
 };
 

@@ -1,5 +1,6 @@
 // Included by the HIP and CUDA sampling translation units.
 #include "strix/token_sampling_timing.hpp"
+#include "strix/serve/resident_tail.hpp"
 #include "strix/session/draft_verify_runner.hpp"
 
 #include <algorithm>
@@ -9,13 +10,14 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strix {
 namespace {
 
 // Rows are split into kBlocks workgroups of kThreads threads; thread t of block b owns the contiguous index
 // range [(b * kThreads + t) * per, +per), so every scan below runs in token id order.
-constexpr unsigned kThreads = 256, kBlocks = 32, kMaxRows = 8, kCand = device_top_p_candidates, kSmallThreads = 1024;
+constexpr unsigned kThreads = 256, kBlocks = 32, kMaxRows = 16, kCand = device_top_p_candidates, kSmallThreads = 1024;
 // Top-k up to kTopkOnePass: each workgroup keeps its own top-k, one workgroup merges the kBlocks lists.
 constexpr unsigned kTopkOnePass = kCand / kBlocks;
 constexpr std::uint32_t kNone = 0xffffffffU;
@@ -35,6 +37,7 @@ struct RowArgs {
     double* q_out = nullptr;                 // draft rows: the distribution per index, 0 outside it
     std::uint32_t* token_out = nullptr;      // draft rows: device copy of the sampled token
     std::uint32_t draft = kNone, q_count = 0;
+    bool point_draft = false;
     double u_plain = 0.0, u_accept = 0.0, u_residual = 0.0;
 };
 struct Rows {
@@ -78,8 +81,52 @@ struct Scratch {
 };
 struct Result { std::uint32_t token, flags; };
 
+__device__ __forceinline__ void enter_sample_tail(bool early) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (early) cuda_core::resident_tail::enter();
+#else
+    (void)early;
+#endif
+}
+
+struct SampleWindow {
+    unsigned offset = 0, rows = 0, stops = 0;
+    bool coupled = false;
+    std::uint32_t drafts[kMaxRows - 1U]{};
+    std::uint32_t stop[spec::sampled_window_max_stops]{};
+};
+struct SampleWindows { SampleWindow windows[kMaxRows]; };
+
+__global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* results,
+                                             spec::SampledWindowResult* output) {
+    const auto& window = batch.windows[blockIdx.x];
+    spec::SampledWindowResult selected{};
+    for (unsigned row = 0; row < window.rows; ++row) {
+        const auto result = results[window.offset + row];
+        if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft | flag_done)) != flag_done) break;
+        bool stop = false;
+        for (unsigned i = 0; i < window.stops; ++i) stop |= window.stop[i] == result.token;
+        const bool has_draft = row + 1U < window.rows;
+        const bool accepted = has_draft && (window.coupled ? window.drafts[row] == result.token
+                                                          : (result.flags & flag_accepted) != 0U);
+        if (accepted && !stop) continue;
+        selected.keep = row + 1U;
+        selected.last = {result.token, !window.coupled && has_draft,
+                         !window.coupled && accepted, (result.flags & flag_residual) != 0U};
+        break;
+    }
+    output[blockIdx.x] = selected;
+}
+
 __global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* rows, std::uint32_t* valid,
-    std::uint32_t vocabulary, SampledAcceptance acceptance) {
+    std::uint32_t vocabulary, SampledAcceptance acceptance, RowState* reset_state, Result* reset_results) {
+    enter_sample_tail(reset_state != nullptr);
+    // Each lane owns its clear. Only lane zero initializes and fills RowArgs.
+    if (reset_state && threadIdx.x < args.width) {
+        reset_state[threadIdx.x] = {};
+        reset_results[threadIdx.x] = {};
+    }
+    if (threadIdx.x != 0U) return;
     const auto& input = *args.input;
     const auto& metadata = *args.metadata;
     *valid = 0U;
@@ -119,20 +166,30 @@ __global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* ro
     *valid = count;
 }
 
-__global__ void finish_resident_sample_kernel(ResidentSampleRows args, const Result* results,
-    const std::uint32_t* valid, SampledAcceptance acceptance) {
-    session::ResidentVerifyPick picks[kMaxRows]{};
-    for (std::uint32_t i = 0; i < *valid; ++i) {
+struct ResidentSamplePicks {
+    const session::ResidentVerifyMetadata* metadata;
+    const Result* results;
+    const RowState* state;
+    std::uint32_t count;
+    SampledAcceptance acceptance;
+
+    __host__ __device__ session::ResidentVerifyPick operator()(std::uint32_t i) const noexcept {
+        if (i >= count || (state && (state[i].flags & flag_nonfinite) != 0U)) return {};
         const auto result = results[i];
         if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft)) != 0U ||
-            (result.flags & flag_done) == 0U) break;
-        const bool has_draft = i + 1U < *valid;
+            (result.flags & flag_done) == 0U) return {};
+        const bool has_draft = i + 1U < count;
         const bool accepted = has_draft && (acceptance == SampledAcceptance::coupled ?
-            result.token == args.metadata->step.row[i + 1U].token : (result.flags & flag_accepted) != 0U);
-        picks[i] = {result.token, accepted, false};
-        if (!accepted || exec::resident_draft_verify_stops(*args.input, result.token)) break;
+            result.token == metadata->step.row[i + 1U].token : (result.flags & flag_accepted) != 0U);
+        return {result.token, accepted, false};
     }
-    *args.output = session::decide_resident_verify(*args.input, *args.metadata, picks);
+};
+
+__global__ void finish_resident_sample_kernel(ResidentSampleRows args, const Result* results,
+    const std::uint32_t* valid, SampledAcceptance acceptance, const RowState* state) {
+    enter_sample_tail(state != nullptr);
+    session::decide_resident_verify_into(*args.input, *args.metadata, *args.output,
+        ResidentSamplePicks{args.metadata, results, state, *valid, acceptance});
 }
 
 __device__ __forceinline__ std::uint32_t order_key(float x) {
@@ -206,9 +263,10 @@ __device__ std::uint32_t block_exclusive(std::uint32_t value, std::uint32_t* lds
 template <class RowSet>
 __global__ __launch_bounds__(kThreads) void sample_max_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
-    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
+    if constexpr (std::is_same_v<RowSet, ResidentRows>) enter_sample_tail(true);
+    const RowArgs& a = rows[row];
     float m = -INFINITY;
     bool bad = false;
     for (auto i = begin; i < end; ++i) { const float v = logit_at(a, i); bad = bad || !isfinite(v); m = fmaxf(m, v); }
@@ -320,6 +378,7 @@ __device__ __forceinline__ bool selected(const Select& sel, std::uint32_t key, s
     return equal_rank++ < sel.remaining;
 }
 __device__ double q_probability(const RowArgs& a, std::uint32_t token) {
+    if (a.point_draft) return static_cast<double>(a.draft == token);
     std::uint32_t lo = 0, hi = a.q_count;
     while (lo < hi) { const auto mid = (lo + hi) / 2U; if (a.q_tokens[mid] < token) lo = mid + 1U; else hi = mid; }
     return lo < a.q_count && a.q_tokens[lo] == token ? a.q_probs[lo] : 0.0;
@@ -498,13 +557,14 @@ __global__ __launch_bounds__(kSmallThreads) void sample_small_decide_kernel(RowS
 template <class RowSet>
 __global__ __launch_bounds__(kThreads) void topk_block_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
-    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     __shared__ std::uint32_t hist[256];
     __shared__ std::uint32_t prefix, mask, remaining, all;
     __shared__ std::uint32_t lds[kThreads];
     if (threadIdx.x == 0U) { prefix = 0U; mask = 0U; remaining = policy.top_k; all = 0U; }
+    if constexpr (std::is_same_v<RowSet, ResidentRows>) enter_sample_tail(true);
+    const RowArgs& a = rows[row];
     bool bad = false;
     for (unsigned shift = 24U, round = 0U; round < 4U; ++round, shift -= 8U) {
         hist[threadIdx.x] = 0U;
@@ -1067,12 +1127,11 @@ __global__ void sample_nonfinite_kernel(Scratch s, Result* results, unsigned row
 
 void require(bool ok, const char* message) { if (!ok) throw std::invalid_argument(message); }
 
-struct ResultView { Result* host; Result* device; };
-
+template <class T = Result>
 class PinnedResults {
 public:
     explicit PinnedResults(unsigned count) {
-        check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&host_), sizeof(Result) * count, host_alloc_flags),
+        check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&host_), sizeof(T) * count, host_alloc_flags),
             "device token sampler results");
         try {
             device_ = mapped_device_pointer(host_);
@@ -1085,12 +1144,13 @@ public:
     PinnedResults(const PinnedResults&) = delete;
     PinnedResults& operator=(const PinnedResults&) = delete;
 
-    ResultView view(unsigned offset = 0U) const { return {host_ + offset, device_ + offset}; }
-    Result operator[](unsigned index) const { return host_[index]; }
+    struct View { T* host; T* device; };
+    View view(unsigned offset = 0U) const { return {host_ + offset, device_ + offset}; }
+    T operator[](unsigned index) const { return host_[index]; }
 
 private:
-    Result* host_ = nullptr;
-    Result* device_ = nullptr;
+    T* host_ = nullptr;
+    T* device_ = nullptr;
 };
 
 // Byte offsets of the scratch for `rows` rows of at most `c` entries (also the size a caller accounts).
@@ -1101,12 +1161,12 @@ struct ScratchLayout {
     ScratchLayout(std::uint32_t c, std::uint32_t rows) {
         require(c > 0U && rows > 0U && rows <= kMaxRows, "device token sampler geometry is invalid");
         const auto take = [&](std::uint64_t size) { const auto out = bytes; bytes = (bytes + size + 255U) / 256U * 256U; return out; };
-        max = take(sizeof(float) * kMaxRows * kBlocks); count = take(4ULL * kMaxRows * kBlocks);
-        eq = take(4ULL * 2U * kMaxRows * kBlocks); hist = take(4ULL * kMaxRows * kBlocks * 256U);
-        weights = take(8ULL * rows * c); sum = take(8ULL * kMaxRows * kBlocks); residual = take(8ULL * kMaxRows * kBlocks);
-        candidates = take(sizeof(Candidate) * kMaxRows * kCand); state = take(sizeof(RowState) * kMaxRows);
-        rvals = take(8ULL * rows * c); qhist = take(16ULL * kMaxRows * kBlocks * 256U);
-        qtie = take(16ULL * kMaxRows * kBlocks);
+        max = take(sizeof(float) * rows * kBlocks); count = take(4ULL * rows * kBlocks);
+        eq = take(4ULL * 2U * rows * kBlocks); hist = take(4ULL * rows * kBlocks * 256U);
+        weights = take(8ULL * rows * c); sum = take(8ULL * rows * kBlocks); residual = take(8ULL * rows * kBlocks);
+        candidates = take(sizeof(Candidate) * rows * kCand); state = take(sizeof(RowState) * rows);
+        rvals = take(8ULL * rows * c); qhist = take(16ULL * rows * kBlocks * 256U);
+        qtie = take(16ULL * rows * kBlocks);
         take_resident_rows(rows, take);
     }
     std::uint64_t resident_rows = 0, resident_results = 0, resident_valid = 0;
@@ -1151,7 +1211,7 @@ struct Engine {
     Engine& operator=(const Engine&) = delete;
     // Enqueues every kernel for `count` rows of `vocab` entries; `results` (pinned host) is filled when the stream
     // reaches the end of the sequence.
-    void enqueue(const Rows& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy, ResultView output,
+    void enqueue(const Rows& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy, PinnedResults<>::View output,
         Stream stream) {
         require(count > 0U && count <= max_rows && vocab > 0U && vocab <= capacity, "device token sampling geometry is invalid");
         for (unsigned i = 0; i < count; ++i) output.host[i] = {0U, 0U};
@@ -1165,21 +1225,29 @@ struct Engine {
     // by value or by addressing storage written by the preceding device node.
     template <class RowSet>
     void enqueue_rows(const RowSet& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy,
-                      Result* results, bool drafts, Stream stream) {
+                      Result* results, bool drafts, Stream stream, bool fused_resident = false) {
         Policy p;
         p.vocab = vocab; p.top_k = policy.top_k; p.top_p_active = policy.top_p < 1.0F ? 1U : 0U; p.rows = count;
         p.temperature = policy.temperature; p.top_p = policy.top_p;
         // sampling-v1 step 2: the cutoff of z.
         p.cutoff = -40.0;
         if (policy.min_p > 0.0F) p.cutoff = std::max(p.cutoff, std::log(static_cast<double>(policy.min_p)));
-        check(STRIX_SAMPLE_RT(MemsetAsync)(scratch.state, 0, sizeof(RowState) * kMaxRows, stream), "device sampler state reset");
+        if (!fused_resident)
+            check(STRIX_SAMPLE_RT(MemsetAsync)(scratch.state, 0, sizeof(RowState) * count, stream),
+                  "device sampler state reset");
         const dim3 grid(kBlocks, count);
         if (p.top_k > 0U && p.top_k <= kTopkOnePass) {
             // Small top-k: one pass over the logits and one merging workgroup per row.
-            STRIX_SAMPLE_LAUNCH(topk_block_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            if constexpr (std::is_same_v<RowSet, ResidentRows>)
+                STRIX_SAMPLE_TAIL_LAUNCH(topk_block_kernel<RowSet>, grid, dim3(kThreads), stream, r, p, scratch);
+            else
+                STRIX_SAMPLE_LAUNCH(topk_block_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(topk_merge_kernel<RowSet>, dim3(count), dim3(kSmallThreads), 0, stream, r, p, scratch, results);
         } else {
-            STRIX_SAMPLE_LAUNCH(sample_max_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            if constexpr (std::is_same_v<RowSet, ResidentRows>)
+                STRIX_SAMPLE_TAIL_LAUNCH(sample_max_kernel<RowSet>, grid, dim3(kThreads), stream, r, p, scratch);
+            else
+                STRIX_SAMPLE_LAUNCH(sample_max_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(sample_count_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(sample_after_count_kernel, dim3(count), dim3(1), 0, stream, p, scratch);
             if (p.top_k) {
@@ -1221,7 +1289,8 @@ struct Engine {
                 }
             }
         }
-        STRIX_SAMPLE_LAUNCH(sample_nonfinite_kernel, dim3(1), dim3(kMaxRows), 0, stream, scratch, results, count);
+        if (!fused_resident)
+            STRIX_SAMPLE_LAUNCH(sample_nonfinite_kernel, dim3(1), dim3(count), 0, stream, scratch, results, count);
         check(STRIX_SAMPLE_RT(GetLastError)(), "device token sampling launch");
     }
 };
@@ -1231,9 +1300,11 @@ struct Engine {
 struct STRIX_SAMPLE_TARGET::Impl {
     std::uint32_t vocab, max_rows;
     Engine engine;
-    PinnedResults results;                    // one slot per row of a decide call (device_sample_max_rows)
+    PinnedResults<> results;                  // one slot per row of a decide call (device_sample_max_rows)
+    std::unique_ptr<PinnedResults<spec::SampledWindowResult>> window_results;
     struct QBuffer { std::uint32_t* tokens = nullptr; double* probs = nullptr; std::uint32_t capacity = 0; };
-    QBuffer q[device_sample_max_rows];        // pinned host, read by the kernels; indexed like `results`
+    // Pinned host distributions remain live until the whole batch completes.
+    std::vector<QBuffer> q = std::vector<QBuffer>(device_sample_max_rows);
     std::uint64_t fallbacks = 0;
     std::vector<float> host_logits;
     Event start = nullptr, stop = nullptr;
@@ -1302,19 +1373,22 @@ void STRIX_SAMPLE_TARGET::enqueue_resident(const TokenSamplingPolicy& policy, Sa
     auto& engine = impl_->engine;
     const auto width = args.width;
     require(args.input && args.metadata && args.logits && args.output && width > 0U &&
-            width <= engine.max_rows && args.stride >= engine.capacity &&
+            width <= exec::kResidentDraftVerifyRows && width <= engine.max_rows && args.stride >= engine.capacity &&
             args.stride <= (std::numeric_limits<std::size_t>::max() - engine.capacity) / width,
             "invalid resident sampling binding");
     const auto native = static_cast<Stream>(stream);
-    check(STRIX_SAMPLE_RT(MemsetAsync)(engine.resident_results, 0, sizeof(Result) * width, native),
-          "reset resident sampler results");
-    STRIX_SAMPLE_LAUNCH(resident_sample_rows_kernel, dim3(1), dim3(1), 0, native, args, engine.resident_rows,
-                        engine.resident_valid, engine.capacity, acceptance);
+    const bool fused = serve::resident_tail_overlap_enabled();
+    auto* const state = fused ? engine.scratch.state : nullptr;
+    if (!fused)
+        check(STRIX_SAMPLE_RT(MemsetAsync)(engine.resident_results, 0, sizeof(Result) * width, native),
+              "reset resident sampler results");
+    STRIX_SAMPLE_TAIL_LAUNCH(resident_sample_rows_kernel, dim3(1), dim3(fused ? width : 1U), native, args,
+        engine.resident_rows, engine.resident_valid, engine.capacity, acceptance, state,
+        fused ? engine.resident_results : nullptr);
     engine.enqueue_rows(ResidentRows{engine.resident_rows}, width, engine.capacity, policy, engine.resident_results,
-                        args.proposals && acceptance == SampledAcceptance::rejection, native);
-    STRIX_SAMPLE_LAUNCH(finish_resident_sample_kernel, dim3(1), dim3(1), 0, native, args, engine.resident_results,
-                        engine.resident_valid, acceptance);
-    check(STRIX_SAMPLE_RT(GetLastError)(), "resident token sampling launch");
+                        args.proposals && acceptance == SampledAcceptance::rejection, native, fused);
+    STRIX_SAMPLE_TAIL_LAUNCH(finish_resident_sample_kernel, dim3(1), dim3(1), native, args, engine.resident_results,
+                            engine.resident_valid, acceptance, state);
 }
 
 TokenDraft STRIX_SAMPLE_HOST_DRAFT(const TokenDraft& draft, void* stream) {
@@ -1407,10 +1481,96 @@ std::vector<TokenDecision> STRIX_SAMPLE_TARGET::decide(std::span<const DeviceSam
     return out;
 }
 
+void STRIX_SAMPLE_TARGET::decide_windows(std::span<const DeviceSampleWindow> windows,
+    std::span<spec::SampledWindowResult> results, void* stream) {
+    static_assert(spec::sampled_window_max_rows <= kMaxRows);
+    require(windows.size() == results.size() && windows.size() <= spec::sampled_window_batch_max_rows,
+            "device sampled windows result geometry is invalid");
+    if (windows.empty()) return;
+    auto& i = *impl_;
+    std::vector<DeviceSampleGroup> groups;
+    groups.reserve(windows.size());
+    for (const auto& w : windows) {
+        require(w.stop.size() <= spec::sampled_window_max_stops && w.scores.sampler &&
+                !w.scores.sampler->rng_digest(), "invalid device sample window policy");
+        groups.push_back(w.scores);
+    }
+    const auto plan = plan_device_sample_enqueues(groups, i.max_rows, spec::sampled_window_batch_max_rows);
+    if (i.q.size() < plan.rows) i.q.resize(plan.rows);
+    struct Work {
+        Rows rows{};
+        SampleWindows args{};
+        bool reject = false;
+    };
+    std::vector<Work> work(plan.enqueues.size());
+    for (std::size_t e = 0; e < plan.enqueues.size(); ++e) {
+        const auto& pe = plan.enqueues[e];
+        auto& pending = work[e];
+        unsigned offset = 0;
+        for (unsigned g = 0; g < pe.groups; ++g) {
+            const auto& input = windows[plan.order[pe.first + g]];
+            const auto& sampler = *input.scores.sampler;
+            auto& args = pending.args.windows[g];
+            args.offset = offset;
+            args.rows = static_cast<unsigned>(input.scores.rows.size());
+            args.coupled = sampler.coupled();
+            args.stops = static_cast<unsigned>(input.stop.size());
+            std::ranges::copy(input.stop, args.stop);
+            for (unsigned r = 0; r < args.rows; ++r, ++offset) {
+                const auto& row = input.scores.rows[r];
+                auto& a = pending.rows.row[offset];
+                const bool has_draft = r + 1U < args.rows;
+                require(row.logits.address && row.logits.bytes >= 4ULL * i.vocab && has_draft == (row.draft != nullptr),
+                        "invalid device sample window row");
+                a.logits = reinterpret_cast<const float*>(row.logits.address);
+                const auto u = sampler.uniforms(row.position, has_draft);
+                a.u_plain = u.plain;
+                a.u_accept = u.accept;
+                a.u_residual = u.residual;
+                if (!has_draft) continue;
+                const auto& draft = *row.draft;
+                require(draft.token < i.vocab && draft.position == row.position, "invalid device sample window draft");
+                args.drafts[r] = draft.token;
+                if (args.coupled) continue;
+                pending.reject = true;
+                if (!draft.device.probabilities && draft.distribution.tokens().empty()) {
+                    a.draft = draft.token;
+                    a.point_draft = true;
+                } else {
+                    i.set_draft(pe.offset + offset, draft, a);
+                }
+            }
+        }
+    }
+    if (!i.window_results)
+        i.window_results = std::make_unique<PinnedResults<spec::SampledWindowResult>>(spec::sampled_window_batch_max_rows);
+    const auto native = static_cast<Stream>(stream);
+    try {
+        for (std::size_t e = 0; e < plan.enqueues.size(); ++e) {
+            const auto& pe = plan.enqueues[e];
+            const auto& pending = work[e];
+            const auto& policy = groups[plan.order[pe.first]].sampler->policy();
+            auto* choices = i.engine.resident_results;
+            check(STRIX_SAMPLE_RT(MemsetAsync)(choices, 0, sizeof(Result) * pe.rows, native),
+                  "reset sampled window rows");
+            i.engine.enqueue_rows(pending.rows, pe.rows, i.vocab, policy, choices, pending.reject, native);
+            STRIX_SAMPLE_LAUNCH(finish_sample_windows_kernel, dim3(pe.groups), dim3(1), 0, native,
+                                pending.args, choices, i.window_results->view(pe.first).device);
+            check(STRIX_SAMPLE_RT(GetLastError)(), "sampled window prefix launch");
+        }
+        check(STRIX_SAMPLE_RT(StreamSynchronize)(native), "sampled window completion");
+    } catch (...) {
+        // Scratch and any mapped proposal distributions remain live until submitted work finishes.
+        (void)STRIX_SAMPLE_RT(StreamSynchronize)(native);
+        throw;
+    }
+    for (unsigned g = 0; g < plan.order.size(); ++g) results[plan.order[g]] = (*i.window_results)[g];
+}
+
 struct STRIX_SAMPLE_DRAFT::Impl {
     std::uint32_t capacity, max_steps, rows = 0, uploaded = 0;
     Engine engine;
-    PinnedResults results;              // one per step
+    PinnedResults<> results;            // one per step
     std::uint32_t* order = nullptr;     // device: index (token id order) -> head entry
     std::uint32_t* sorted_ids = nullptr; // device: index -> token id, ascending
     double* q = nullptr;                // device: [max_steps][capacity]
@@ -1588,35 +1748,46 @@ TokenDraft STRIX_SAMPLE_TEST_DRAFT(std::span<const float> logits, std::span<cons
 namespace strix {
 namespace {
 
-__global__ void prepare_resident_verify_kernel(ResidentVerify args) {
+struct ResidentProposalTokens {
+    const ResidentTokenDraft* rows;
+
+    __host__ __device__ std::uint32_t operator()(std::uint32_t i) const noexcept { return rows[i].token; }
+};
+
+__global__ void prepare_resident_verify_kernel(ResidentVerify args, bool early) {
+    enter_sample_tail(early);
     auto& metadata = *args.metadata;
     const auto& input = *args.input;
-    metadata = {};
-    if (!args.draft_failure || *args.draft_failure == 0U) {
-        const auto* batch = args.sampled_proposals;
-        if (!batch) {
-            (void)session::prepare_resident_verify(input, args.width, args.draft_block, args.greedy_proposals,
-                                                   args.greedy_count, args.rows, metadata);
-        } else if (exec::same_resident_pass(input.lease, batch->lease) && batch->count < exec::kResidentDraftVerifyRows) {
-            std::uint32_t tokens[exec::kResidentDraftVerifyRows - 1U]{};
-            for (std::uint32_t row = 0; row < batch->count; ++row) tokens[row] = batch->rows[row].token;
-            (void)session::prepare_resident_verify(input, args.width, args.draft_block, tokens, batch->count,
-                                                   args.rows, metadata);
-        }
+    const auto* batch = args.sampled_proposals;
+    if ((args.draft_failure && *args.draft_failure != 0U) ||
+        (batch && !exec::same_resident_pass(input.lease, batch->lease))) {
+        session::clear_resident_verify(metadata);
+    } else if (!batch) {
+        (void)session::prepare_resident_verify(input, args.width, args.draft_block, args.greedy_proposals,
+                                               args.greedy_count, args.rows, metadata);
+    } else {
+        (void)session::prepare_resident_verify_from(input, args.width, args.draft_block, batch->count, args.rows,
+                                                   metadata, ResidentProposalTokens{batch->rows});
     }
     if (args.target_step) *args.target_step = metadata.step;
 }
 
-__global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInput* input,
-    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output) {
-    session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
-    if (exec::same_resident_pass(input->lease, metadata->lease)) {
-        for (std::uint32_t i = 0U; i < exec::kResidentDraftVerifyRows && exec::step_row_valid(metadata->step, i); ++i) {
-            const bool has_draft = exec::step_row_valid(metadata->step, i + 1U);
-            picks[i] = {tokens[i], has_draft && tokens[i] == metadata->step.row[i + 1U].token, false};
-        }
+struct ResidentGreedyPicks {
+    const exec::StepBlock* step;
+    const std::uint32_t* tokens;
+
+    __host__ __device__ session::ResidentVerifyPick operator()(std::uint32_t i) const noexcept {
+        const auto token = tokens[i];
+        const bool has_draft = exec::step_row_valid(*step, i + 1U);
+        return {token, has_draft && token == step->row[i + 1U].token, false};
     }
-    *output = session::decide_resident_verify(*input, *metadata, picks);
+};
+
+__global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInput* input,
+    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output,
+    bool early) {
+    enter_sample_tail(early);
+    session::decide_resident_verify_into(*input, *metadata, *output, ResidentGreedyPicks{&metadata->step, tokens});
 }
 
 } // namespace
@@ -1624,8 +1795,8 @@ __global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInp
 void STRIX_PREPARE_RESIDENT_VERIFY(const ResidentVerify& args, void* stream) {
     if (!args.input || !args.metadata || (args.sampled_proposals && args.greedy_proposals))
         throw std::invalid_argument("invalid resident verify binding");
-    STRIX_SAMPLE_LAUNCH(prepare_resident_verify_kernel, dim3(1), dim3(1), 0, static_cast<Stream>(stream), args);
-    check(STRIX_SAMPLE_RT(GetLastError)(), "prepare resident verify");
+    STRIX_SAMPLE_TAIL_LAUNCH(prepare_resident_verify_kernel, dim3(1), dim3(1), static_cast<Stream>(stream), args,
+                            serve::resident_tail_overlap_enabled());
 }
 
 void STRIX_DECIDE_RESIDENT_GREEDY(const exec::ResidentDraftVerifyInput* input,
@@ -1633,9 +1804,8 @@ void STRIX_DECIDE_RESIDENT_GREEDY(const exec::ResidentDraftVerifyInput* input,
     exec::ResidentDraftVerifyOutput* output, void* stream) {
     if (!input || !metadata || !target_tokens || !output)
         throw std::invalid_argument("invalid resident greedy verify binding");
-    STRIX_SAMPLE_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), 0, static_cast<Stream>(stream),
-                        input, metadata, target_tokens, output);
-    check(STRIX_SAMPLE_RT(GetLastError)(), "decide resident greedy verify");
+    STRIX_SAMPLE_TAIL_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), static_cast<Stream>(stream),
+                            input, metadata, target_tokens, output, serve::resident_tail_overlap_enabled());
 }
 
 } // namespace strix

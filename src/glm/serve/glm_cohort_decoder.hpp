@@ -30,8 +30,12 @@
 // the same rule as sp::accept_greedy. A non-finite row the plain run would process (inside the kept rows) fails the
 // request, as plain greedy does.
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
+#include "strix/serve/pair_sampled_windows.hpp"
+#include "strix/serve/round_mtp.hpp"
+#include "strix/serve/speculative_lookahead.hpp"
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 
@@ -62,13 +66,7 @@ struct SpecStageOut {
     std::vector<std::uint32_t> id, flag;
 };
 
-// One committed window's accepted target rows and its next-token inputs.
-struct SpecKeep {
-    std::uint32_t slot, row0;
-    std::uint64_t pos;
-    std::uint32_t keep;
-    std::vector<std::uint32_t> catch_up;
-};
+using ::strix::serve::SpecKeep;
 
 struct CohortDecoderConfig {
     std::uint32_t slots = 0;          // engine slots (the cohort's lanes)
@@ -80,28 +78,40 @@ struct CohortDecoderConfig {
     bool sparse_drafts = false;       // allow ragged draft rows after every lane has its anchor
     bool eager_drafts = true;         // keep + drafts inside the stage call (one message per drafted step)
     ::strix::serve::PairLaneSpec lane_spec = ::strix::serve::PairLaneSpec::legacy;
+    std::uint32_t step_rows = kMaxRows;  // physical target capacity agreed by the pair
+    std::uint32_t mtp_rows = kMaxRows;   // native packed drafter workspace
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
+    bool sampled_windows = false;
+    bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
+    bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
 };
 
 // Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
 // all anchors fill the forward, or the policy requires one draft per lane and that would exceed the budget.
-[[nodiscard]] inline std::uint32_t draft_depth(std::uint32_t kmax, std::uint32_t live, bool sparse = false) {
-    const auto spare = ::strix::serve::cohort_draft_rows(live, kMaxRows, !sparse);
+[[nodiscard]] inline std::uint32_t draft_depth(std::uint32_t kmax, std::uint32_t live, bool sparse = false,
+                                               std::uint32_t rows = kMaxRows) {
+    const auto spare = ::strix::serve::cohort_draft_rows(live, rows, !sparse);
     return spare == 0U ? 0U : std::min(kmax, (spare + live - 1U) / live);
 }
 
 template <class Ops>
 class GlmCohortDecoder {
+    static constexpr bool kOpsScores = ::strix::serve::ScoredRoundOps<Ops>;
+
 public:
     GlmCohortDecoder(Ops& ops, CohortDecoderConfig config) : ops_(ops), cfg_(config) {
-        const auto slots = wide() ? ::strix::serve::kPairLaneSpecSlots : kMaxRows;
+        const auto slots = wide() ? ::strix::serve::kPairLaneSpecSlots : cfg_.step_rows;
+        if (cfg_.step_rows == 0U || cfg_.step_rows > exec::kCohortTableMaxRows || cfg_.mtp_rows == 0U)
+            throw std::invalid_argument("GLM cohort decoder: invalid target row capacity");
         if (cfg_.slots == 0U || cfg_.slots > slots || cfg_.capacity == 0U)
             throw std::invalid_argument("GLM cohort decoder: invalid slots or capacity");
         if (wide() && (!cfg_.eager_drafts || (drafts_on() && !cfg_.batch_mtp)))
             throw std::invalid_argument("GLM cohort decoder: split verify needs immediate catch-up and packed MTP drafts");
-        if (cfg_.kmax + 1U > kMaxRows) throw std::invalid_argument("GLM cohort decoder: kmax + 1 exceeds the step rows");
+        if (cfg_.kmax >= std::min(cfg_.step_rows, cfg_.mtp_rows)) throw std::invalid_argument("GLM cohort decoder: kmax + 1 exceeds the step rows");
         if (cfg_.kmax != 0U && !cfg_.mtp) throw std::invalid_argument("GLM cohort decoder: drafts need the MTP drafter");
         pos_.assign(cfg_.slots, 0U);
+        if (cfg_.sampled_windows && (!kOpsScores || !cfg_.mtp))
+            throw std::invalid_argument("GLM cohort decoder: sampled windows need a scored MTP backend");
     }
 
     void allocate_slots(std::uint32_t lanes) {
@@ -139,6 +149,7 @@ public:
             pos_[slot] += n;
             at += n;
         }
+        scored_round_.note_prefill(slot, next);
         return next;
     }
 
@@ -215,8 +226,8 @@ public:
                       std::span<std::uint32_t> top) {
         ::strix::serve::check_slot_decode(kWho, window, tokens.size(), top.size(), {cfg_.slots, 1U, max_mixed_round_rows()});
         work_ = {};
-        for (std::size_t first = 0; first < window.size(); first += kMaxRows) {
-            const auto count = std::min<std::size_t>(kMaxRows, window.size() - first);
+        for (std::size_t first = 0; first < window.size(); first += cfg_.step_rows) {
+            const auto count = std::min<std::size_t>(cfg_.step_rows, window.size() - first);
             decode_pass(std::span(window).subspan(first, count), tokens.subspan(first, count), top.subspan(first, count));
             count_pass(count);
         }
@@ -228,7 +239,7 @@ public:
         order_by_slot(window);
         rows_.clear();
         for (const auto k : order_) rows_.push_back(row(window[k], tokens[k], 0U));
-        if (wide() ? drafts_on() : draft_depth(cfg_.kmax, static_cast<std::uint32_t>(window.size()), cfg_.sparse_drafts) != 0U) {
+        if (wide() ? drafts_on() : draft_depth(cfg_.kmax, static_cast<std::uint32_t>(window.size()), cfg_.sparse_drafts, cfg_.step_rows) != 0U) {
             // G2 with no drafts: one-row windows keep every lane's drafter chain seeded (catch-up at each kept row)
             const auto v = ops_.spec_stage(std::span<const WireRow>(rows_));
             check_rows(v, rows_.size());
@@ -257,18 +268,50 @@ public:
         }
     }
 
+    [[nodiscard]] bool mixed_slot_scores_supported() const noexcept requires(kOpsScores) {
+        return cfg_.sampled_windows;
+    }
+    [[nodiscard]] bool mixed_window_sampling_enabled() const noexcept requires(kOpsScores) {
+        return cfg_.sampled_windows;
+    }
+    [[nodiscard]] std::uint32_t max_mixed_score_rows() const requires(kOpsScores) { return max_mixed_round_rows(); }
+    [[nodiscard]] bool samples_on_device() const noexcept requires(kOpsScores) { return cfg_.sampled_windows; }
+    [[nodiscard]] bool samples_windows_in_round() const requires(kOpsScores) {
+        return cfg_.sampled_windows && ops_.cohort_device_sampling();
+    }
+    [[nodiscard]] bool samples_rejection_windows() const noexcept requires(kOpsScores) {
+        return cfg_.sampled_windows;
+    }
+    [[nodiscard]] std::uint32_t logit_width() const requires(kOpsScores) { return ops_.cohort_vocabulary(); }
+
+    [[nodiscard]] std::span<const float> slot_window_logits(std::uint32_t slot, std::uint32_t row) requires(kOpsScores) {
+        return scored_round_.score_row(ops_, slot, row);
+    }
+    std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t row, TokenSampler& sampler,
+                                         std::uint64_t position) requires(kOpsScores) {
+        return sampler.decide(scored_round_.score_row(ops_, slot, row), position, nullptr).token;
+    }
+    std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) requires(kOpsScores) {
+        return scored_round_.sample_row(ops_, row, sampler, position, pos_);
+    }
+    void sample_slot_windows(std::span<::strix::serve::CohortSampleWindow> windows, bool mixed) requires(kOpsScores) {
+        if (!mixed) throw std::logic_error("GLM cohort decoder: no staged score image");
+        scored_round_.sample(ops_, windows);
+    }
+
     // ---- verify windows (the mixed pass)
     [[nodiscard]] std::uint32_t max_slot_window() const { return drafts_on() ? cfg_.kmax + 1U : 1U; }
-    [[nodiscard]] std::uint32_t max_mixed_rows() const { return kMaxRows; }
+    [[nodiscard]] std::uint32_t max_mixed_rows() const { return cfg_.step_rows; }
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const {
-        return ::strix::serve::pair_round_rows(cfg_.lane_spec, cfg_.slots, kMaxRows);
+        return ::strix::serve::pair_round_rows(cfg_.lane_spec, cfg_.slots, cfg_.step_rows);
     }
     [[nodiscard]] ::strix::serve::CohortVerifyWork mixed_slot_work() const { return work_; }
     [[nodiscard]] ::strix::serve::CohortVerifyWork decode_slot_work() const { return work_; }
 
     void stage_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
-        if (staged_ || round_staged_) throw std::logic_error("GLM cohort decoder: a staged pass is still open");
+        if (staged_ || round_staged_ || scored_round_.pending())
+            throw std::logic_error("GLM cohort decoder: a staged pass is still open");
         work_ = {};
         if (!wide()) {
             stage_pass(lanes, tokens, top);
@@ -278,7 +321,7 @@ public:
                                           {cfg_.slots, max_slot_window(), max_mixed_round_rows()});
         round_keep_.resize(lanes.size());
         round_flag_.resize(tokens.size());
-        ::strix::serve::for_each_slot_pass(lanes, kMaxRows, [&](std::size_t first, std::size_t count,
+        ::strix::serve::for_each_slot_pass(lanes, cfg_.step_rows, [&](std::size_t first, std::size_t count,
                                                                std::size_t offset, std::size_t rows) {
             const auto pass = lanes.subspan(first, count);
             try {
@@ -297,14 +340,52 @@ public:
             staged_ = false;
             count_pass(rows);
         });
+        if (wide_lookahead_) {
+            std::array<std::uint32_t, ::strix::serve::kPairLaneSpecSlots> rooms{};
+            for (std::size_t i = 0U; i < lanes.size(); ++i) {
+                if (round_keep_[i] == 0U) continue;
+                const auto slot = lanes[i].slot;
+                rooms[slot] = ::strix::serve::round_mtp_room(pos_[slot], cfg_.capacity, lanes[i].rows, cfg_.kmax);
+            }
+            extend_drafts(rooms);
+        }
         round_staged_ = true;
     }
 
+    void stage_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                         std::span<std::uint32_t> top, std::span<const ::strix::serve::CohortGroup> groups)
+        requires(kOpsScores) {
+        if (!std::ranges::any_of(groups, &::strix::serve::CohortGroup::reads_scores)) {
+            stage_slot_rows(lanes, tokens, top);
+            return;
+        }
+        if (!cfg_.sampled_windows || staged_ || round_staged_ || scored_round_.pending())
+            throw std::logic_error("GLM cohort decoder: cannot open a scored verify round");
+        work_ = scored_round_.stage(ops_, lanes, tokens.size(), top.size(), groups,
+            {cfg_.slots, max_slot_window(), max_mixed_round_rows()}, cfg_.wide_scores ? cfg_.step_rows : std::min(kMaxRows, cfg_.step_rows),
+            [this] { settle_keeps(); work_ = {}; },
+            [&](std::span<const SlotRows> pass, std::size_t offset, std::size_t rows) {
+                stage_pass(pass, tokens.subspan(offset, rows), top.subspan(offset, rows), false);
+                staged_ = false;
+                return ::strix::serve::ScoredPassRows{staged_row0_, staged_out_.flag};
+            });
+    }
+
+    [[nodiscard]] bool selected_commit_pending() const noexcept requires(kOpsScores) {
+        return scored_round_.pending();
+    }
+
+    void commit_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                          std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal)
+        requires(kOpsScores) {
+        kept_ = scored_round_.commit(lanes, tokens, keep, terminal, pos_);
+    }
+
     void stage_pass(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
-                         std::span<std::uint32_t> top) {
+                    std::span<std::uint32_t> top, bool eager = true) {
         if (staged_) throw std::logic_error("GLM cohort decoder: a staged pass is still open");
         ::strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(),
-                                           {cfg_.slots, max_slot_window(), kMaxRows});
+                                           {cfg_.slots, max_slot_window(), cfg_.step_rows});
         settle_keeps();
         lane_offset_.assign(lanes.size(), 0U);
         std::size_t at = 0;
@@ -329,7 +410,7 @@ public:
             for (std::uint32_t j = 0; j < lanes[i].rows; ++j)
                 top[lane_offset_[i] + j] = staged_out_.id[staged_row0_[i] + j];
         staged_ = true;
-        if (!cfg_.eager_drafts) return;
+        if (!eager || !cfg_.eager_drafts) return;
         // Both ranks: keep each window's greedy rows now (commit + catch-up, slot order), then draft the next step.
         eager_keep_.assign(lanes.size(), 0U);
         pass_slots_.clear();
@@ -355,6 +436,10 @@ public:
 
     void commit_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep) {
+        if (scored_round_.pending()) {
+            scored_round_.discard(keep);
+            return;
+        }
         if (wide()) {
             if (!round_staged_) throw std::logic_error("GLM cohort decoder: commit without a staged round");
             round_staged_ = false;
@@ -447,6 +532,8 @@ public:
         for (std::size_t j = 0; j < n; ++j) probability.push_back(j < st.conf.size() ? double(st.conf[j]) : 0.0);
     }
 
+    [[nodiscard]] bool supports_kv_recompute() const { return true; }
+
     // The next prompt resets the slot (Engine::reset): a released lane's unsettled keep is dropped (its commit and
     // catch-up would only feed state the reset discards).
     void release_slot(std::uint32_t slot) {
@@ -462,7 +549,7 @@ private:
     // Both ranks after a drafted decode or verify pass: extend the chain of every lane of the pass to the next step's
     // depth for that many live lanes (a larger ask of the decoder drafts the rest by propose, with a message).
     void predraft() {
-        const std::uint32_t want = draft_depth(cfg_.kmax, static_cast<std::uint32_t>(pass_slots_.size()), cfg_.sparse_drafts);
+        const std::uint32_t want = draft_depth(cfg_.kmax, static_cast<std::uint32_t>(pass_slots_.size()), cfg_.sparse_drafts, cfg_.step_rows);
         if (!drafts_on() || want == 0U) return;
         if (cfg_.batch_mtp) {
             std::array<std::uint32_t, ::strix::serve::kPairLaneSpecSlots> rooms{};
@@ -484,19 +571,13 @@ private:
     // hidden row. Mirrors the round proposals when eager drafting can prepare
     // them inside verify's replicated call.
     void extend_drafts(std::span<const std::uint32_t> rooms) {
-        std::array<std::uint32_t, ::strix::serve::kPairLaneSpecSlots> slots{};
-        for (;;) {
-            std::size_t count = 0;
-            for (std::uint32_t slot = 0; slot < cfg_.slots; ++slot)
-                if (rooms[slot] != 0U && usable(slot) && ops_.spec_state(slot).drafts.size() < rooms[slot])
-                    slots[count++] = slot;
-            if (count == 0U) return;
-            for (std::size_t first = 0; first < count; first += kMaxRows) {
-                const auto n = std::min<std::size_t>(kMaxRows, count - first);
-                if (n == 1U) (void)ops_.spec_draft(slots[first]);
-                else ops_.spec_draft_batch(std::span(slots).subspan(first, n));
-            }
-        }
+        ::strix::serve::extend_round_mtp<::strix::serve::kPairLaneSpecSlots>(rooms.first(cfg_.slots), cfg_.mtp_rows,
+            [this](std::uint32_t slot, std::uint32_t room) {
+                return usable(slot) && ops_.spec_state(slot).drafts.size() < room;
+            }, [this](std::span<const std::uint32_t> slots) {
+                if (slots.size() == 1U) (void)ops_.spec_draft(slots.front());
+                else ops_.spec_draft_batch(slots);
+            });
     }
 
     void keep_now(std::uint32_t slot, std::uint32_t row0, std::uint64_t pos, std::uint32_t keep,
@@ -505,11 +586,12 @@ private:
         else kept_.push_back({slot, row0, pos, keep, {catch_up.begin(), catch_up.end()}});
     }
     void settle_keeps() {
-        if (kept_.empty()) return;
-        if (cfg_.batch_mtp) ops_.spec_keep_batch(kept_);
-        else for (const auto& k : kept_) ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up);
+        ::strix::serve::for_each_keep_pass(std::span<const SpecKeep>(kept_), cfg_.batch_mtp, cfg_.step_rows, cfg_.mtp_rows,
+            [this](const SpecKeep& k) { ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up); },
+            [this](std::span<const SpecKeep> pass) { ops_.spec_keep_batch(pass); });
         kept_.clear();
     }
+
     [[nodiscard]] bool wide() const noexcept { return cfg_.lane_spec != ::strix::serve::PairLaneSpec::legacy; }
     void count_pass(std::size_t rows) {
         if (!wide()) return;
@@ -563,6 +645,8 @@ private:
 
     Ops& ops_;
     CohortDecoderConfig cfg_;
+    const bool wide_lookahead_ = cfg_.lane_spec == ::strix::serve::PairLaneSpec::speculate &&
+        cfg_.batch_mtp && cfg_.draft_lookahead;
     std::vector<std::uint64_t> pos_;  // per slot: the next position (rows committed)
     std::uint64_t prompt_rows_ = 0;
     std::vector<std::size_t> order_, lane_order_;
@@ -572,6 +656,7 @@ private:
     bool staged_ = false;
     bool round_staged_ = false;
     std::vector<std::uint32_t> round_flag_, round_keep_;
+    ::strix::serve::ScoredRound scored_round_;
     ::strix::serve::CohortVerifyWork work_{};
     std::vector<SpecKeep> kept_;  // committed windows the next engine call settles (commit order)
 };
@@ -586,6 +671,7 @@ private:
 [[nodiscard]] inline ::strix::serve::CohortConfig glm_cohort_scheduling(const CohortDecoderConfig& c) {
     ::strix::serve::CohortConfig config;
     config.context_draft = false;
+    config.group_sampled_prompts = !c.sampled_windows;
     config.max_draft = c.kmax;
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
@@ -595,7 +681,7 @@ private:
     if (c.lane_spec != ::strix::serve::PairLaneSpec::legacy) {
         config.burst_admission = true;
         if (c.lane_spec == ::strix::serve::PairLaneSpec::speculate) {
-            ::strix::serve::configure_pair_lane_spec(config, c.slots, kMaxRows, kMaxRows, 0.0, config.prior.row_ms);
+            ::strix::serve::configure_pair_lane_spec(config, c.slots, c.step_rows, c.mtp_rows, 0.0, config.prior.row_ms);
             if (c.lane_spec_regime) ::strix::serve::apply_lane_spec_regime(config);
         }
         return config;
@@ -604,8 +690,9 @@ private:
     // with optional ragged windows when only a subset of lanes can draft. Every extra proposed draft is
     // one MTP forward on both ranks before the row plan runs; the lead drafts lazily (draft_round only for a row its
     // cost model buys), so a deeper chain than the forward can verify is pure cost (C4: 12 drafts for 4 spare rows).
-    config.max_draft_by_live.resize(kMaxRows);
-    for (std::uint32_t live = 1; live <= kMaxRows; ++live) config.max_draft_by_live[live - 1U] = draft_depth(c.kmax, live, c.sparse_drafts);
+    config.max_draft_by_live.resize(c.slots);
+    for (std::uint32_t live = 1; live <= c.slots; ++live)
+        config.max_draft_by_live[live - 1U] = draft_depth(c.kmax, live, c.sparse_drafts, c.step_rows);
     return config;
 }
 
@@ -617,9 +704,9 @@ template <class Ops>
     const auto lanes = config.slots;
     const auto context = static_cast<std::uint32_t>(std::min<std::uint64_t>(config.capacity, ~std::uint32_t{0}));
     return std::make_unique<FixedKvCohort<Decoder>>(
-        std::move(decoder), context, kMaxRows, lanes,
+        std::move(decoder), context, config.step_rows, lanes,
         [](Decoder& d, const ::strix::serve::CohortPrefillScope& scope, bool) { d.set_prompt_rows(scope.prompt_rows); },
-        ::strix::serve::pair_round_rows(config.lane_spec, lanes, kMaxRows));
+        ::strix::serve::pair_round_rows(config.lane_spec, lanes, config.step_rows));
 }
 
 }  // namespace strix::glm::serve

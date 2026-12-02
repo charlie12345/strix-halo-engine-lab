@@ -7,6 +7,8 @@
 #include "glm/attn/glm_dsa_policy.hpp"
 #include "attn_core/group_score_scan.hpp"
 #include "strix/attn/group_pool.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "glm/kernels/glm_tree.hpp"
 
 #include <algorithm>
@@ -772,7 +774,6 @@ __global__ __launch_bounds__(128) void dsa_pool_kernel(DsaRows d, dev::IndexerDe
 // ---------------------------------------------------------------- indexer scores (R11) + top-byte histogram
 // Host: for pool p: acc = +0; for h ascending: dot = chain_i fmaf(qI[h][i], K[i]); acc = fmaf(w_h, relu(dot * c), acc).
 // One lane per pool; the 32 head chains run side by side (each i-ascending), qI / w_h from LDS.
-constexpr unsigned kScoreThreads = strix::attn_core::group_scan::kThreads;
 // The exact scan is the shared family (src/attn_core/group_score_scan.hpp) over GLM's slots: fp32 pooled keys, 32 heads,
 // 128^-1/2 inside the relu (InsideRelu), head weights x 32^-1/2.
 struct GlmScan {
@@ -1197,12 +1198,15 @@ void f16_table(float* out, hipStream_t s) {
     f16_table_kernel<<<256, 256, 0, s>>>(out);
     ok(hipGetLastError(), "glm fast f16_table");
 }
-void set_dense_schedule(DenseSchedule d) { g_dense_schedule.store(d == DenseSchedule::kLane ? 1 : 0); }
-void set_scores_schedule(DenseSchedule d) { g_scores_schedule.store(d == DenseSchedule::kLane ? 1 : 0); }
-void set_scores_auto() { g_scores_schedule.store(2); }
+
+void set_dense_schedule(DenseSchedule d) {
+    ::strix::serve::set_launch_knob(g_dense_schedule, d == DenseSchedule::kLane ? 1 : 0);
+}
+void set_scores_schedule(DenseSchedule d) { ::strix::serve::set_launch_knob(g_scores_schedule, d == DenseSchedule::kLane ? 1 : 0); }
+void set_scores_auto() { ::strix::serve::set_launch_knob(g_scores_schedule, 2); }
 void set_dense_tile(unsigned outputs) {
     if (outputs != 8 && outputs != 16) throw std::invalid_argument("set_dense_tile: 8 or 16");
-    g_dense_tile.store(outputs);
+    ::strix::serve::set_launch_knob(g_dense_tile, outputs);
 }
 
 void dense_f16(const DenseJob* jobs, unsigned njobs, unsigned rows, hipStream_t s) {
@@ -1429,7 +1433,7 @@ void kda_state_copy_floor(float* S, unsigned heads, unsigned rows, hipStream_t s
 }
 void set_kda_lanes(unsigned q) {
     if (!kda_lanes_valid(q)) throw std::invalid_argument("glm attn: KDA lanes per column must be 2, 4 or 8 (+16: interleaved, +32: 2-barrier trees, +64: column split), or 128: column quad (2c), 194: shared prep (2sp), 196: shared prep (4sp), 200: column-quad split shared prep (cqs)");
-    g_kda_lanes.store(q);
+    ::strix::serve::set_launch_knob(g_kda_lanes, q);
 }
 
 std::atomic<unsigned> g_indexer_score_rows{0};
@@ -1437,7 +1441,7 @@ unsigned indexer_score_rows() {
     unsigned v = g_indexer_score_rows.load(std::memory_order_relaxed);
     if (v == 0) {
         const char* e = std::getenv("STRIX_GLM_IDX_RG");
-        unsigned want = 6;  // auto (see indexer_score)
+        unsigned want = ::strix::attn::group_scan::kAuto;
         if (e != nullptr) {
             const std::string es(e);
             if (es == "2") want = 2;
@@ -1453,7 +1457,7 @@ unsigned indexer_score_rows() {
 }
 void set_indexer_score_rows(unsigned rg) {
     if (rg < 1 || rg > 6) throw std::invalid_argument("set_indexer_score_rows: 1..5, or 6 = auto");
-    g_indexer_score_rows.store(rg);
+    ::strix::serve::set_launch_knob(g_indexer_score_rows, rg);
 }
 
 void dsa_store(const DsaRows& d, const float* latent, const float* key, const float* gate, const dev::IndexerDev& w,
@@ -1464,26 +1468,20 @@ void dsa_store(const DsaRows& d, const float* latent, const float* key, const fl
     dsa_pool_kernel<<<d.rows, 128, 0, s>>>(d, w, flag, flag_stride);
     ok(hipGetLastError(), "glm fast dsa_store");
 }
+IndexerScoreLaunch indexer_score_launch(unsigned rows, unsigned p_bound, bool same_slot) {
+    if (p_bound == 0U) return {};
+    namespace cfg = ::strix::model_data::glm_5_3_flash::attention::select;
+    constexpr ::strix::attn::group_scan::ScorePolicy policy{
+        cfg::score_rk1_max_pools, cfg::score_rk2_min_pools, cfg::score_rk2_max_rows};
+    return ::strix::attn::group_scan::plan_score(policy, indexer_score_rows(), rows, p_bound, same_slot);
+}
+
 void indexer_score(const DsaRows& d, const float* qI, const float* wraw, std::uint32_t* keys, unsigned key_stride,
                    std::uint32_t* hist0, unsigned p_bound, hipStream_t s, bool same_slot) {
     check_rows(d.rows);
-    if (p_bound == 0) return;
-    const unsigned tiles = (p_bound + kScoreThreads - 1) / kScoreThreads;
-    unsigned rg = indexer_score_rows();
-    // Auto (6, default; attention measurement node 1 00:54, gate 17/17 bitwise; same-slot rows = a spec verify window, which the
-    // caller states): us rg1 / rk1 (5) / rk2 (3): 8K (2,048 pools) R2 16.8 / 15.5 / 24.0, R4 26.3 / 16.0 / 23.9,
-    // R8 49.3 / 22.9 / 33.6; 32K (8,192 pools) R2 62.6 / 93.5 / 49.4, R4 91.7 / 168.9 / 81.3, R8 163.9 / 307.9 / 182.6;
-    // R1 and separate slots: rg1. Between 2,048 and 8,192 pools unmeasured -> rg1. Same bits either way.
-    if (rg == 6) rg = (same_slot && d.rows >= 2) ? (p_bound <= 2048U ? 5U : (p_bound >= 8192U && d.rows <= 4 ? 3U : 1U)) : 1U;
-    const unsigned rk_tiles = (p_bound + 2 * kScoreThreads - 1) / (2 * kScoreThreads);
-    if (rg == 3)
-        gscan::score_rk_kernel<GlmScan, 2><<<dim3(rk_tiles, (d.rows + 1) / 2), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
-    else if (rg == 5)
-        gscan::score_rk_kernel<GlmScan, 1><<<dim3(rk_tiles, d.rows), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
-    else if (rg == 1)
-        gscan::score_kernel<GlmScan><<<dim3(tiles, d.rows), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
-    else  // RG=4 requests use RG=2 to stay within the LDS budget.
-        gscan::score_rg_kernel<GlmScan, 2><<<dim3(tiles, (d.rows + 1) / 2), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
+    if (p_bound == 0U) return;
+    gscan::enqueue_score<GlmScan>(indexer_score_launch(d.rows, p_bound, same_slot),
+                                  d.rows, d, qI, wraw, keys, key_stride, hist0, s);
     ok(hipGetLastError(), "glm fast indexer_score");
 }
 void indexer_select(const DsaRows& d, const std::uint32_t* keys, unsigned key_stride, const std::uint32_t* hist0,
@@ -1499,6 +1497,10 @@ void mla_absorb(const float* q, const std::uint16_t* kv_b, unsigned heads, float
     by_rows<AbsorbGo>(rows, q, kv_b, heads, qt, mkey, s);
     ok(hipGetLastError(), "glm fast mla_absorb");
 }
+bool mla_scores_staged(unsigned max_tokens, unsigned rows) {
+    return scores_staged(max_tokens, rows);
+}
+
 template <class Policy, class... Context>
 void mla_scores_policy(const DsaRows& d, const std::uint32_t* tokens, const std::uint32_t* n, const float* qt, unsigned heads,
                        float* sc, std::uint32_t* mkey, hipStream_t s, unsigned max_tokens, Context... context) {
@@ -1525,7 +1527,7 @@ void mla_softmax(const std::uint32_t* n, const float* sc, const std::uint32_t* m
 }
 void set_mla_pv_variant(unsigned v) {
     if (v > 2) throw std::invalid_argument("set_mla_pv_variant: 0, 1 or 2");
-    g_mla_pv_variant.store(static_cast<int>(v));
+    ::strix::serve::set_launch_knob(g_mla_pv_variant, static_cast<int>(v));
 }
 template <class Policy, class... Context>
 void mla_pv_policy(const DsaRows& d, const std::uint32_t* tokens, const std::uint32_t* n, const float* p, unsigned heads,

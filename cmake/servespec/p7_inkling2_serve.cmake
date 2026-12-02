@@ -61,7 +61,8 @@ if(TARGET strix_cohort_session AND TARGET strix_inkling2_mini_checkpoint)
     elseif(_inkling_backend STREQUAL "cuda" AND TARGET strix-inkling2-mini-cuda)
         add_library(strix_inkling2_mini_serve_device STATIC src/inkling2/inkling2_mini_serve_cuda.cu)
         target_link_libraries(strix_inkling2_mini_serve_device PRIVATE strix_inkling2_mini_service
-            strix_inkling2_mini_checkpoint strix_cuda_core_kernels strix_core strix_device strix_spec_dflash strix_draft_runner)
+            strix_inkling2_mini_checkpoint strix_cuda_core_kernels strix_core strix_device strix_spec_dflash strix_draft_runner
+            strix_cuda_token_sampling strix_inkling2_mini_forward_cuda)
         get_target_property(_inkling_cuda_options strix-inkling2-mini-cuda COMPILE_OPTIONS)
         target_compile_options(strix_inkling2_mini_serve_device PRIVATE ${_inkling_cuda_options})
     elseif(NOT _inkling_backend STREQUAL "auto")

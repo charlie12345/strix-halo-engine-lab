@@ -7,6 +7,7 @@
 #include "moe_core/grouped_iu4a4_plan.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
+#include "strix/lowprec/grouped_decode.hpp"
 #include "strix/profile/moe_prefill.hpp"
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
@@ -26,6 +27,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <type_traits>
 #include <cstdint>
@@ -431,6 +433,7 @@ struct DevicePlan {
     // Per-projection scheduling from compatible measured W4A4 regimes.
     grouped_w4a4::Tile gate_up_tile{}, down_tile{};
     bool native_mxfp8 = false;
+    bool block_scaled_decode = false;
 };
 
 // Load-time admission of the W4A4 operand class for one layer's experts (stage copies need 16-byte code rows and 8-byte scale
@@ -498,6 +501,39 @@ inline bool admit_mxfp8(unsigned layer, std::span<const ExpertWeights> matrices)
             !grouped_w4a4::fits_mxfp8_matrix(m.down, Config::intermediate, Config::hidden))
             return false;
     return true;
+}
+
+template <unsigned Layers>
+struct BlockScaledDecodeBinding {
+    std::array<grouped_w4a4::Activations, Layers> operands{};
+    std::size_t workspace_bytes = 0U;
+    unsigned nvfp4_layers = 0U, mxfp8_layers = 0U;
+};
+
+// Bind the resident banks once. The binder provides the stored format and
+// matrices for each physical layer, including any load-time pack substitution.
+template <class Config, class Banks, class Format>
+[[nodiscard]] inline BlockScaledDecodeBinding<Config::layers> bind_block_scaled_decode(
+    lowprec::BlockScaledDecodeCapability caps, unsigned rows, Banks bank, Format stored_format) {
+    using A = grouped_w4a4::Activations;
+    using MatrixFormat = weight::microscaled::MatrixFormat;
+    BlockScaledDecodeBinding<Config::layers> result;
+    for (unsigned layer = 0; layer < Config::layers; ++layer) {
+        const auto format = Config::format(layer);
+        if (!caps.admits(format) || format != stored_format(layer)) continue;
+        const auto matrices = bank(layer);
+        if (format == MatrixFormat::mxfp8 && admit_mxfp8<Config>(layer, matrices)) {
+            result.operands[layer] = A::mxfp8;
+            ++result.mxfp8_layers;
+        } else if (format == MatrixFormat::nvfp4 && admit_w4a4<Config>(layer, matrices)) {
+            result.operands[layer] = A::nvfp4;
+            ++result.nvfp4_layers;
+        }
+    }
+    if (result.nvfp4_layers != 0U) result.workspace_bytes = workspace_requirement<Config>(rows, A::nvfp4).nvfp4;
+    if (result.mxfp8_layers != 0U)
+        result.workspace_bytes = std::max(result.workspace_bytes, workspace_requirement<Config>(rows, A::mxfp8).nvfp4);
+    return result;
 }
 
 // Load-time admission of the small form (grouped_microscaled::Form::small_f16) for one layer's experts: both banks
@@ -589,7 +625,9 @@ inline bool preflight_visit(
     visit = {need, assignments, gate_up, down};
     if (plan.activations == grouped_w4a4::Activations::mxfp8) {
         if constexpr (requires { Backend::quantize_mxfp8; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
-            if (plan.rows < 2U || plan.rows > 65535U ||
+            // Decode also binds this image for a single row. The prefill
+            // profile retains its existing two-row admission.
+            if ((!plan.block_scaled_decode && plan.rows < 2U) || plan.rows > 65535U ||
                 Config::format(plan.physical_layer) != weight::microscaled::MatrixFormat::mxfp8 ||
                 !nvfp4_image_fits<Config>(workspace.nvfp4, plan.rows, plan.activations))
                 return false;
@@ -601,6 +639,7 @@ inline bool preflight_visit(
             gate_up.up_cap = Config::Activation::up_cap;
             visit.mx_gate_up = {gate_up, workspace.bf16.data(), tokens, plan.assignment_rows.data(), 1U, {}, activated};
             visit.mx_down = {down, workspace.bf16.data(), activated};
+            visit.mx_gate_up.adaptive_decode_rows = visit.mx_down.adaptive_decode_rows = plan.block_scaled_decode;
             return grouped_w4a4::fits_mxfp8(visit.mx_gate_up) && grouped_w4a4::fits_mxfp8(visit.mx_down);
         } else {
             return false;
@@ -684,7 +723,7 @@ inline typename Backend::Status enqueue_visit(
                                             stream, rule);
             if (status != Backend::success) return status;
             status = Backend::launch_w4a4({gate_up, workspace.bf16.data(), hidden_image, plan.assignment_rows.data(),
-                                           gate_up_terms, plan.gate_up_tile}, stream);
+                                           gate_up_terms, plan.gate_up_tile, {}, plan.block_scaled_decode}, stream);
             if (status != Backend::success) return status;
             status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
                                                 Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
@@ -703,7 +742,8 @@ inline typename Backend::Status enqueue_visit(
                                                 Config::intermediate, nullptr, assignments, Config::intermediate,
                                                 inner_image, plan.failure, down_terms}, stream, rule);
             if (status != Backend::success) return status;
-            status = Backend::launch_w4a4({down, workspace.bf16.data(), inner_image, nullptr, down_terms, plan.down_tile}, stream);
+            status = Backend::launch_w4a4({down, workspace.bf16.data(), inner_image, nullptr, down_terms, plan.down_tile, {},
+                                          plan.block_scaled_decode}, stream);
             if (status != Backend::success) return status;
             return Config::Combine::launch(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
@@ -839,7 +879,7 @@ inline typename Backend::Status enqueue_resident(
     grouped_microscaled::Schedule schedule = grouped_microscaled::Schedule::automatic,
     grouped_iu4a4::Selection iu4 = {},
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false,
-    ProjectionOverride projection_override = nullptr) {
+    ProjectionOverride projection_override = nullptr, bool block_scaled_decode = false) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
     if ((form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, matrices)) ||
         (activations == grouped_w4a4::Activations::mxfp8 && !admit_mxfp8<Config>(layer, matrices)))
@@ -860,6 +900,7 @@ inline typename Backend::Status enqueue_resident(
                           {args.out.assignment_weights, assignments}, {args.out.gate_up, tiles},
                           {args.out.down, tiles}, args.out.tile_count, args.out.failure, decode, activations, schedule, iu4, form};
     plan.native_mxfp8 = native_mxfp8;
+    plan.block_scaled_decode = block_scaled_decode;
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
 

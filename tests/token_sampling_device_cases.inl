@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -93,6 +94,64 @@ void check_boundary_identity(bool require_host_parity) {
     require(differences == 0, std::to_string(differences) + " boundary token decisions differ");
     std::cout << "signed-zero and large-row CDF identity witnesses: PASS\n";
 }
+void check_sampled_window_batch() {
+    constexpr std::uint32_t lanes = 64U, width = 8U, vocabulary = 16U;
+    constexpr auto count = lanes * width;
+    constexpr std::uint32_t stop = 5U;
+    float* raw = nullptr;
+    require(STRIX_TEST_RT(Malloc)(reinterpret_cast<void**>(&raw), sizeof(float) * count * vocabulary) ==
+            STRIX_TEST_RT(Success), "window scores allocation");
+    const auto release = [](float* ptr) { (void)STRIX_TEST_RT(Free)(ptr); };
+    std::unique_ptr<float, decltype(release)> scores(raw, release);
+    std::vector<float> logits(count * vocabulary, -100.0F);
+    std::array<DeviceSampleRow, count> rows{};
+    std::array<TokenDraft, count> drafts{};
+    std::array<DeviceSampleWindow, lanes> windows{};
+    std::array<spec::SampledWindowResult, lanes> results{};
+    std::vector<TokenSampler> samplers;
+    samplers.reserve(lanes);
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        const TokenSamplingPolicy policy{(lane & 2U) ? 0.6F : 1.0F, 0U, 1.0F, 0.0F, lane + 77U};
+        TokenSamplerOptions options;
+        options.acceptance = (lane & 1U) ? SampledAcceptance::rejection : SampledAcceptance::coupled;
+        samplers.emplace_back(policy, options);
+        const auto start = lane * width;
+        for (std::uint32_t row = 0; row < width; ++row) {
+            const auto idx = start + row;
+            const auto selected = row + 2U;
+            logits[idx * vocabulary + selected] = 0.0F;
+            if (lane % 4U == 2U && row == 6U) logits[idx * vocabulary] = NAN;  // unreachable after stop
+            const std::uint64_t position = 17U + lane + row;
+            rows[idx] = {{{}, reinterpret_cast<std::uintptr_t>(scores.get() + idx * vocabulary),
+                          sizeof(float) * vocabulary, 0U}, position};
+            if (row + 1U == width) continue;
+            const auto offered = lane % 4U == 1U && row == 2U ? 0U : selected;
+            drafts[idx] = {position, offered, {}, {}};
+            if (lane % 4U == 3U) {
+                const std::array tokens{offered, 0U};
+                constexpr std::array probabilities{0.25, 0.75};
+                drafts[idx].distribution = make_token_distribution_from_probabilities(tokens, probabilities);
+            }
+            rows[idx].draft = &drafts[idx];
+        }
+        windows[lane] = {{&samplers.back(), std::span(rows).subspan(start, width)},
+                         lane % 4U == 2U ? std::span(&stop, 1U) : std::span<const std::uint32_t>{}};
+    }
+    require(STRIX_TEST_RT(Memcpy)(scores.get(), logits.data(), sizeof(float) * logits.size(),
+            STRIX_TEST_RT(MemcpyHostToDevice)) == STRIX_TEST_RT(Success), "window scores upload");
+    STRIX_TEST_TARGET device(vocabulary, 16U);
+    device.decide_windows(windows, results, nullptr);
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        const auto& result = results[lane];
+        const auto keep = lane % 4U == 1U ? 3U : lane % 4U == 2U ? 4U : width;
+        const auto& sample = result.last;
+        require(result.keep == keep && sample.token == keep + 1U &&
+                sample.drafted == (lane % 4U == 1U) && !sample.accepted &&
+                sample.residual == (lane % 4U == 1U), "batched sampled prefix/result at lane " + std::to_string(lane));
+    }
+    std::cout << "varied transforms and acceptance across 512 sampled rows: PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -101,6 +160,8 @@ int main(int argc, char** argv) try {
         check_boundary_identity(mode == "--boundary-parity");
         return 0;
     }
+    check_sampled_window_batch();
+    if (mode == "--sampled-windows-only") return 0;
     // The second top-p finish can reset a zero-mass residual to an ordinary
     // draw. That draw needs the final quantile/finish pair, even for p == q.
     // The test API accepts an explicit endpoint to force the rejection branch.
@@ -204,16 +265,16 @@ int main(int argc, char** argv) try {
     require(max_relative < 1e-12, "device draft probabilities differ from the host by " + std::to_string(max_relative));
     // Equal logits force the large-row radix quantiles to resolve ties by token ID.
     {
-        constexpr std::uint32_t vocab = 8192, half = vocab / 2;
+        constexpr std::uint32_t vocab = 8192, midpoint = vocab / 2;
         const std::vector<float> flat(vocab, 0.0F);
         const TokenSamplingPolicy policy{1.0F, 0U, 0.75F, 0.0F, 0U};
         const auto target = make_token_distribution(flat, {}, policy);
         require(target.tokens().size() == 6144U && target.tokens().size() > device_top_p_candidates,
             "large-row fixture did not retain the expected top-p prefix");
-        std::vector<std::uint32_t> ids(half);
-        std::iota(ids.begin(), ids.end(), half);
-        const auto q = make_token_distribution(std::span(flat).first(half), ids, policies[0]);
-        const TokenDraft overlap{0U, half, q, {}};
+        std::vector<std::uint32_t> ids(midpoint);
+        std::iota(ids.begin(), ids.end(), midpoint);
+        const auto q = make_token_distribution(std::span(flat).first(midpoint), ids, policies[0]);
+        const TokenDraft overlap{0U, midpoint, q, {}};
         const TokenDraft outside{0U, vocab - 1U, q, {}};
         for (const TokenDraft* draft : {static_cast<const TokenDraft*>(nullptr), &overlap, &outside}) {
             constexpr double plain = 0.321, accept = 0.123, residual_u = 0.543;

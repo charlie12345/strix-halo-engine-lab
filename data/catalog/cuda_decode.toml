@@ -83,6 +83,22 @@ mode = "r1"
 cost = "unpriced_single_launch"
 
 [[instance]]
+id = "cuda_decode_kv_convolution"
+backend = "cuda"
+arch = "sm120"
+op = "store"
+form = "prepared.kv.convolution.bf16"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "cuda-sm120-prepared-kv-convolution-bf16-v1"
+source = "src/cuda/core/prepared_kv_write.cuh"
+launcher = "strix::cuda_core::enqueue_prepared_kv_convolution"
+mode = "r1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
 id = "cuda_decode_append_kv"
 backend = "cuda"
 arch = "sm120"

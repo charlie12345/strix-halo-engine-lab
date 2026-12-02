@@ -65,8 +65,9 @@ struct RowPageGroup {
     unsigned slots{};
     std::size_t directory_offset{};
     std::uint64_t block_bytes{};
+    unsigned block_rows = attn::kv_grouped_rows::page_rows;
     constexpr unsigned blocks() const {
-        return 1U + (slots - 1U) / attn::kv_grouped_rows::page_rows;
+        return 1U + (slots - 1U) / block_rows;
     }
 };
 
@@ -121,6 +122,10 @@ constexpr VisitCacheLayout<Streams> make_visit_cache_layout(
     return {{width, ring}, ring == 0U ? context : ring, history_widths, window, 0, {}, history_rows};
 }
 
+// Compact rings are for bindings whose dense readers address by modulo.
+// The window and the entire newly appended chunk must coexist for rollback.
+enum class VisitRingCapacity { power_of_two, dense_append };
+
 // Traits declares Visit, schedule(), index(Visit), valid(Visit) and
 // layout(Visit, context, max_chunk). Each scheduled visit has its own slice.
 template <class Traits>
@@ -131,7 +136,9 @@ public:
     using Layout = decltype(Traits::layout(Visit{}, 0U, 0U));
 
     constexpr VisitCachePlan(unsigned context, unsigned max_chunk, kv::Form form = kv::Form::bf16,
-                             unsigned host_tail_rows = 0U, unsigned paged_head_dim = 0U)
+                             unsigned host_tail_rows = 0U, unsigned paged_head_dim = 0U,
+                             VisitRingCapacity ring_capacity = VisitRingCapacity::power_of_two,
+                             unsigned block_rows = attn::kv_grouped_rows::page_rows)
         : context_(context), max_chunk_(max_chunk), form_(form) {
         if (context == 0U || max_chunk == 0U || max_chunk > context)
             throw std::invalid_argument("invalid session cache context or chunk size");
@@ -139,21 +146,31 @@ public:
                                      paged_head_dim % attn::kv_grouped_rows::Fp8::group != 0U)
                                  : (form != kv::Form::bf16 && form != attn::kv_grouped_rows::Fp8::form))
             throw std::invalid_argument("unsupported resident visit cache form or placement");
+        if (block_rows != attn::kv_grouped_rows::page_rows &&
+            block_rows != attn::kv_grouped_rows::prefix_page_rows)
+            throw std::invalid_argument("unsupported resident KV page width");
         for (const auto visit : visits()) {
             auto layout = Traits::layout(visit, context_, max_chunk_);
+            const auto dense_ring = std::uint64_t{layout.window} + max_chunk_;
+            if (ring_capacity == VisitRingCapacity::dense_append && layout.window != 0U && dense_ring < context_) {
+                layout.kv.ring = static_cast<unsigned>(dense_ring);
+                layout.kv_rows = layout.kv.ring;
+            }
             if (form == attn::kv_grouped_rows::Fp8::form &&
                 layout.kv.width % attn::kv_grouped_rows::Fp8::group != 0U)
                 throw std::invalid_argument("FP8 KV width must be a multiple of the group size");
             layout.kv_form = form;
             layout.head_dim = paged_head_dim;
             if (paged_head_dim != 0U) {
-                if (layout.kv.width == 0U || layout.kv.width % paged_head_dim != 0U)
+                if (layout.kv_row_words() == 0U)
                     throw std::invalid_argument("invalid paged KV head geometry");
                 unsigned group = 0U;
                 while (group < page_groups_ && pages_[group].slots != layout.kv_rows) ++group;
                 auto& page = pages_[group];
                 if (group == page_groups_) {
                     page.slots = layout.kv_rows;
+                    page.block_rows = form == kv::Form::nvfp4_g16_paged ? attn::kv_grouped_rows::page_rows_for(form)
+                                                                        : block_rows;
                     page.directory_offset = page_entries_;
                     page_entries_ += page.blocks();
                     ++page_groups_;
@@ -161,7 +178,7 @@ public:
                 layout.page_group = group;
                 layout.page_key_offset = page.block_bytes;
                 page.block_bytes = add_cache_bytes(page.block_bytes, checked_cache_bytes(
-                    attn::kv_grouped_rows::page_rows, layout.kv_row_words() * 2U * sizeof(std::uint16_t)));
+                    page.block_rows, layout.kv_row_words() * 2U * sizeof(std::uint16_t)));
             }
             layout.placement = plan_kv_host_tail(layout.kv_rows, host_tail_rows, layout.window != 0U);
             layout.kv_offset = kv_elements_;
@@ -252,7 +269,7 @@ struct KvRowPlanes {
     const std::uintptr_t* page_table{};
     const std::uintptr_t* host_page_table{};
     void* page_owner{};
-    void (*ensure_pages)(void*, unsigned){};
+    void (*ensure_pages)(void*, unsigned, unsigned){};
 };
 
 struct VisitKvRows {
@@ -276,11 +293,11 @@ VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPl
         const auto& layout = plan.visit(visit);
         const auto group = plan.page_groups()[layout.page_group];
         const auto key = static_cast<std::size_t>(layout.page_key_offset);
-        const auto value = key + attn::kv_grouped_rows::page_rows * layout.kv_row_words() * sizeof(std::uint16_t);
+        const auto value = key + group.block_rows * layout.kv_row_words() * sizeof(std::uint16_t);
         return {nullptr, nullptr, layout.kv_rows, layout.kv.ring != 0U, layout.kv_form,
                 nullptr, nullptr, layout.kv_rows,
-                {planes.page_table + group.directory_offset, key, value},
-                {planes.host_page_table + group.directory_offset, key, value}};
+                {planes.page_table + group.directory_offset, key, value, {}, group.block_rows},
+                {planes.host_page_table + group.directory_offset, key, value, {}, group.block_rows}};
     }
     const auto host_words = plan.host_kv_elements_per_plane();
     if (planes.keys.size() < plan.kv_elements_per_plane() ||
@@ -300,7 +317,7 @@ VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPl
 template <class Region>
 void visit_page_regions(attn::kv_grouped_rows::Pages pages, unsigned start, std::uint64_t rows,
                          bool value, std::size_t stride, Region region) {
-    constexpr auto block = attn::kv_grouped_rows::page_rows;
+    const auto block = pages.block_rows;
     while (rows != 0U) {
         const auto count = std::min<std::uint64_t>(rows, block - start % block);
         region(std::span(reinterpret_cast<std::byte*>(pages.row(start, value, stride)),
@@ -468,10 +485,15 @@ public:
     // checkpoints are taken first, then the tape choice is made per lane by append's rule (the chunk fits the lane's
     // bound tape and saved no ring row); the work sees each lane's tape through visit(). A failure before the work
     // wrote only scratch (nothing published, no lane changed); a failed work, finish or validation retires every lane
-    // of the batch, as append_batch does. No program capture: the work runs eagerly.
-    template <class Backend, class Work, class Validate>
-    static void stage_batch(Backend& backend, std::span<const StagedGroup> groups, Work work, Validate validate) {
+    // of the batch, as append_batch does. Optional certain lanes share the work
+    // and publish their complete chunks while the verify lanes stay staged.
+    // A caller can supply the successful completion boundary when independent
+    // epilogue work can overlap readback. Failed work still drains the backend.
+    template <class Backend, class Work, class Validate, class Complete = std::nullptr_t>
+    static void stage_batch(Backend& backend, std::span<const StagedGroup> groups, Work work, Validate validate,
+                            std::span<const AppendGroup> certain = {}, Complete complete = nullptr) {
         if (groups.empty()) throw std::invalid_argument("empty resident staged batch");
+        if (!certain.empty()) require_batch(certain);
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const auto& group = groups[i];
             if (!group.state || std::ranges::any_of(groups.first(i), [&](const auto& prior) {
@@ -481,13 +503,14 @@ public:
             group.state->require_append(group.chunk);
             if (group.history_checkpoint.size() < group.state->history_.size())
                 throw std::invalid_argument("incomplete resident history checkpoint workspace");
+            if (std::ranges::any_of(certain, [&](const AppendGroup& item) { return item.state == group.state; }))
+                throw std::invalid_argument("resident lane is both certain and staged");
         }
         for (const auto& group : groups) {
             if (spans_overlap(group.history_checkpoint, group.kv_checkpoint))
                 throw std::invalid_argument("staged batch lane shares its checkpoint workspaces");
-            for (const auto& other : groups) {
-                // A lane's rollback images may not alias any lane's resident state, nor another lane's images.
-                const auto& o = *other.state;
+            // A lane's rollback images may not alias any lane's resident state, nor another lane's images.
+            const auto check_state = [&](const RowAppendState& o) {
                 if (spans_overlap(group.history_checkpoint, o.history_) || spans_overlap(group.kv_checkpoint, o.history_) ||
                     spans_overlap(group.history_checkpoint, o.tape_) || spans_overlap(group.kv_checkpoint, o.tape_) ||
                     spans_overlap(group.history_checkpoint, o.kv_.keys) || spans_overlap(group.kv_checkpoint, o.kv_.keys) ||
@@ -495,6 +518,10 @@ public:
                     spans_overlap(group.history_checkpoint, o.kv_.host_keys) || spans_overlap(group.kv_checkpoint, o.kv_.host_keys) ||
                     spans_overlap(group.history_checkpoint, o.kv_.host_values) || spans_overlap(group.kv_checkpoint, o.kv_.host_values))
                     throw std::invalid_argument("staged batch checkpoint overlaps a lane's resident state");
+            };
+            for (const auto& item : certain) check_state(*item.state);
+            for (const auto& other : groups) {
+                check_state(*other.state);
                 if (&other != &group &&
                     (spans_overlap(group.history_checkpoint, other.history_checkpoint) ||
                      spans_overlap(group.kv_checkpoint, other.kv_checkpoint) ||
@@ -503,6 +530,7 @@ public:
             }
         }
         for (const auto& group : groups) group.state->ensure_pages(group.chunk);
+        for (const auto& item : certain) item.state->ensure_pages(item.chunk);
         struct Taken {
             std::span<const float> history;
             KvBackups kv;
@@ -533,7 +561,8 @@ public:
                 groups[i].state->taping_ = taken[i].tape ? groups[i].chunk.rows : 0U;
             work();
             for (const auto& group : groups) group.state->taping_ = 0U;
-            backend.finish();
+            if constexpr (std::is_same_v<Complete, std::nullptr_t>) backend.finish();
+            else complete();
             completed = true;
             validate();
         } catch (...) {
@@ -541,6 +570,7 @@ public:
                 group.state->taping_ = 0U;
                 group.state->poison();
             }
+            for (const auto& item : certain) item.state->poison();
             if (!completed) {
                 try { backend.finish(); } catch (...) {}
             }
@@ -549,6 +579,7 @@ public:
         for (std::size_t i = 0; i < groups.size(); ++i)
             groups[i].state->pending_.emplace(
                 Pending{groups[i].chunk.rows, taken[i].history, taken[i].kv, false, taken[i].tape});
+        for (const auto& item : certain) item.state->committed_ += item.chunk.rows;
     }
 
     RowAppendState(Plan plan, KvRowPlanes kv, std::span<float> history)
@@ -571,11 +602,26 @@ public:
     const Plan& plan() const { return plan_; }
     unsigned committed() const { return committed_; }
 
+    // Borrow the matching host and device directories after ensure_pages().
+    std::pair<const std::uintptr_t*, std::span<const std::uintptr_t>> paged_attention_table(std::size_t group) const {
+        const auto groups = plan_.page_groups();
+        if (!kv_.page_table || !kv_.host_page_table || group >= groups.size()) return {};
+        const auto geometry = groups[group];
+        const auto offset = geometry.directory_offset;
+        return {kv_.page_table + offset, {kv_.host_page_table + offset, geometry.blocks()}};
+    }
+
     // The caller has restored the mutable planes of this physical slot.
     // Append-only rows before the new frontier are already resident.
     void rewind_checkpoint(unsigned rows) {
         if (poisoned_ || staged() || rows > committed_)
             throw std::logic_error("invalid resident checkpoint frontier");
+        committed_ = rows;
+    }
+    // A cross-lane checkpoint supplies the prefix planes of a fresh state.
+    void adopt_checkpoint(unsigned rows) {
+        if (poisoned_ || staged() || committed_ != 0U || !plan_.admits_sequence(0U, rows))
+            throw std::logic_error("invalid shared resident checkpoint frontier");
         committed_ = rows;
     }
     bool staged() const { return pending_.has_value(); }
@@ -795,6 +841,18 @@ public:
         for (const auto visit : Plan::visits())
             if (overwrites_committed_row(plan_.visit(visit), chunk)) return false;
         return true;
+    }
+
+    // A completed device preview owns an in-stream history checkpoint at
+    // this frontier. No committed KV row was replaced. Adopt it only after
+    // the caller checked the reply and lease.
+    void adopt_resident_tape(KvAppendChunk chunk, std::span<const float> checkpoint) {
+        require_append(chunk);
+        if (!admits_resident_tape(chunk, checkpoint, {}) || spans_overlap(history_, checkpoint) ||
+            spans_overlap(kv_.keys, checkpoint) || spans_overlap(kv_.values, checkpoint) ||
+            spans_overlap(kv_.host_keys, checkpoint) || spans_overlap(kv_.host_values, checkpoint))
+            throw std::invalid_argument("invalid resident preview checkpoint");
+        pending_.emplace(Pending{chunk.rows, checkpoint.first(history_.size()), {}, false, true});
     }
 
     // Describe the ordered device rebuild of the convolution histories.
@@ -1032,7 +1090,7 @@ private:
     }
 
     void ensure_pages(KvAppendChunk chunk) const {
-        if (kv_.ensure_pages) kv_.ensure_pages(kv_.page_owner, chunk.first_position + chunk.rows);
+        if (kv_.ensure_pages) kv_.ensure_pages(kv_.page_owner, chunk.first_position, chunk.rows);
     }
 
     KvBackups make_kv_backups(KvAppendChunk chunk, std::span<std::uint16_t> scratch) const {
@@ -1071,56 +1129,147 @@ private:
     bool poisoned_ = false;
 };
 
-// A slot owns a stable device table and commits backing memory in append-sized
-// batches. The upload callback copies a range to the table and completes that
-// copy before returning. Only the logical frontier exposes rows to attention.
+// Allocation batches keep a contiguous device run on cold prefill. Each
+// logical page has its own owner, so a fork or a ring wrap detaches only the
+// physical pages it will write. A table upload takes a snapshot of its host
+// range before returning and orders publication before the first device
+// consumer; clones are ordered on the same stream.
 template <class Plan, template <class> class Buffer>
 class ResidentRowPages {
+    using Allocation = Buffer<std::uint8_t>;
+    struct Page {
+        std::shared_ptr<Allocation> allocation;
+        std::size_t offset;
+        [[nodiscard]] std::uint8_t* data() const { return allocation->span().data() + offset; }
+    };
+    using Pages = KvPages<Page>;
+
 public:
     using Upload = std::function<void(std::span<const std::uintptr_t>, std::span<std::uintptr_t>)>;
+    using Copy = std::function<void(std::span<const std::uint8_t>, std::span<std::uint8_t>)>;
+    using Snapshot = std::vector<typename Pages::Snapshot>;
 
-    ResidentRowPages(const Plan& plan, Upload upload)
-        : plan_(plan), upload_(std::move(upload)), directory_(plan.page_entries()),
-          host_(plan.page_entries()), groups_(plan.page_groups().size()) {
+    ResidentRowPages(const Plan& plan, Upload upload, Copy copy)
+        : plan_(plan), upload_(std::move(upload)), copy_(std::move(copy)), directory_(plan.page_entries()),
+          host_(plan.page_entries()) {
         if (!upload_) throw std::invalid_argument("missing resident KV table upload");
+        groups_.reserve(plan.page_groups().size());
+        for (const auto& geometry : plan.page_groups()) {
+            const auto bytes = cache_buffer_elements<std::uint8_t>(geometry.block_bytes);
+            groups_.emplace_back([this, bytes](const Page& source) {
+                if (!copy_) throw std::logic_error("missing resident KV page clone");
+                auto storage = std::make_shared<Allocation>(bytes);
+                copy_({source.data(), bytes}, storage->span());
+                return std::make_unique<Page>(Page{std::move(storage), 0U});
+            });
+        }
     }
+
+    ResidentRowPages(const ResidentRowPages&) = delete;
+    ResidentRowPages& operator=(const ResidentRowPages&) = delete;
 
     void reset() {
         for (auto& group : groups_) {
-            group.allocations.clear();
-            group.mapped = 0U;
+            // The previous generation's entries stay dirty: the first publication of the new slot clears them on
+            // the device too, so a replayed graph never sees a released page address.
+            const std::size_t used = group.pages.size();
+            group.pages.clear();
+            group.dirty = used != 0U ? std::size_t{0} : no_dirty;
+            group.dirty_end = used;
+            group.shared = false;
         }
-        mapped_through_page_ = 0U;
+        std::ranges::fill(host_, 0U);
+        mapped_through_ = 0U;
+        has_shared_pages_ = false;
         // Every used entry is republished before any read of the new slot.
     }
 
-    void ensure(unsigned end) {
-        if (end == 0U) return;
-        constexpr auto page_rows = attn::kv_grouped_rows::page_rows;
-        const unsigned needed = 1U + (end - 1U) / page_rows;
-        if (needed <= mapped_through_page_) return;
-        const auto layout = plan_.page_groups();
-        for (std::size_t i = 0; i < layout.size(); ++i) {
-            const auto group = layout[i];
-            auto& state = groups_[i];
-            const unsigned last = std::min(needed, group.blocks());
-            if (last <= state.mapped) continue;
-            const auto bytes = cache_buffer_elements<std::uint8_t>(
-                checked_cache_bytes(last - state.mapped, group.block_bytes));
-            auto allocation = std::make_unique<Buffer<std::uint8_t>>(bytes);
-            auto* const base = allocation->span().data();
-            const auto count = last - state.mapped;
-            const auto offset = group.directory_offset + state.mapped;
-            const auto table = std::span(host_).subspan(offset, count);
-            for (unsigned j = 0; j < count; ++j)
-                table[j] = reinterpret_cast<std::uintptr_t>(base + j * group.block_bytes);
-            // Retain the allocation if an upload reports a device error after
-            // submission. The next attempt publishes a new valid range.
-            state.allocations.push_back(std::move(allocation));
-            upload_(table, directory_.span().subspan(offset, count));
-            state.mapped = last;
+    void ensure(unsigned first, unsigned rows) {
+        const auto geometries = plan_.page_groups();
+        if (geometries.empty() || rows == 0U) return;
+        const unsigned needed = 1U + (first + rows - 1U) / geometries.front().block_rows;
+        if (!has_shared_pages_ && needed <= mapped_through_) return;
+        for (std::size_t i = 0; i < geometries.size(); ++i) {
+            const auto& geometry = geometries[i];
+            auto& group = groups_[i];
+            const unsigned last = blocks_through(geometry, first + rows);
+            const auto old_count = group.pages.size();
+            if (last > old_count) {
+                const auto bytes = cache_buffer_elements<std::uint8_t>(
+                    checked_cache_bytes(last - old_count, geometry.block_bytes));
+                auto allocation = std::make_shared<Allocation>(bytes);
+                for (std::size_t page = old_count; page < last; ++page) {
+                    const auto offset = static_cast<std::size_t>((page - old_count) * geometry.block_bytes);
+                    group.pages.emplace(Page{allocation, offset});
+                    bind(group, geometry, page);
+                }
+            }
+            if (group.shared && old_count != 0U) {
+                const unsigned slot = first % geometry.slots;
+                const unsigned before_wrap = std::min(rows, geometry.slots - slot);
+                detach(group, geometry, old_count, slot, before_wrap);
+                detach(group, geometry, old_count, 0U, std::min(rows - before_wrap, slot));
+            }
+            publish(group, geometry);
         }
-        mapped_through_page_ = needed;
+        mapped_through_ = std::max(mapped_through_, needed);
+    }
+
+    [[nodiscard]] std::uint64_t retained_bytes(unsigned rows) const {
+        if (!copy_ || rows == 0U) return 0U;
+        std::uint64_t bytes = 0U;
+        const auto geometries = plan_.page_groups();
+        for (std::size_t i = 0; i < geometries.size(); ++i) {
+            const auto count = blocks_through(geometries[i], rows);
+            const auto& pages = groups_[i].pages;
+            if (count > pages.size()) return 0U;
+            const Allocation* prior = nullptr;
+            for (std::size_t page = 0; page < count; ++page) {
+                const auto* allocation = pages.read(page).allocation.get();
+                // Allocation batches can outlive the particular pages pinned by an entry.
+                // Repeated runs after a detach may be charged twice; this is a conservative bound.
+                if (allocation != prior)
+                    bytes = add_cache_bytes(bytes, allocation->span().size_bytes());
+                prior = allocation;
+                bytes = add_cache_bytes(bytes, sizeof(Page) + sizeof(std::shared_ptr<Page>));
+            }
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] Snapshot capture(unsigned rows) {
+        Snapshot saved;
+        const auto geometries = plan_.page_groups();
+        saved.reserve(geometries.size());
+        for (std::size_t i = 0; i < geometries.size(); ++i) {
+            auto& group = groups_[i];
+            saved.push_back(group.pages.capture(blocks_through(geometries[i], rows)));
+            group.shared = true;
+            has_shared_pages_ = true;
+        }
+        return saved;
+    }
+
+    void restore(const Snapshot& saved, unsigned rows) {
+        const auto geometries = plan_.page_groups();
+        if (!copy_ || saved.size() != groups_.size())
+            throw std::logic_error("incompatible resident KV directory");
+        for (std::size_t i = 0; i < geometries.size(); ++i) {
+            if (saved[i].size() != blocks_through(geometries[i], rows) || groups_[i].pages.size() != 0U)
+                throw std::logic_error("incompatible resident KV frontier");
+        }
+        for (std::size_t i = 0; i < geometries.size(); ++i) {
+            auto& group = groups_[i];
+            group.pages.restore(saved[i]);
+            group.shared = true;
+            has_shared_pages_ = true;
+            for (std::size_t page = 0; page < group.pages.size(); ++page) bind(group, geometries[i], page);
+        }
+        upload_(host_, directory_.span());
+        for (auto& group : groups_) {
+            group.dirty = no_dirty;
+            group.dirty_end = 0U;
+        }
     }
 
     KvRowPlanes planes() {
@@ -1128,21 +1277,60 @@ public:
         out.page_table = directory_.span().data();
         out.host_page_table = host_.data();
         out.page_owner = this;
-        out.ensure_pages = [](void* owner, unsigned end) { static_cast<ResidentRowPages*>(owner)->ensure(end); };
+        out.ensure_pages = [](void* owner, unsigned first, unsigned rows) {
+            static_cast<ResidentRowPages*>(owner)->ensure(first, rows);
+        };
         return out;
     }
 
 private:
+    static constexpr auto no_dirty = std::numeric_limits<std::size_t>::max();
     struct Group {
-        unsigned mapped{};
-        std::vector<std::unique_ptr<Buffer<std::uint8_t>>> allocations;
+        explicit Group(typename Pages::Clone clone) : pages(std::move(clone)) {}
+        Pages pages;
+        std::size_t dirty = no_dirty, dirty_end = 0U;
+        bool shared = false;
     };
+
+    static unsigned blocks_through(const RowPageGroup& geometry, unsigned end) {
+        return end == 0U ? 0U : 1U + (std::min(end, geometry.slots) - 1U) / geometry.block_rows;
+    }
+
+    void bind(Group& group, const RowPageGroup& geometry, std::size_t page) {
+        auto& current = host_[geometry.directory_offset + page];
+        const auto address = reinterpret_cast<std::uintptr_t>(group.pages.read(page).data());
+        if (address == current) return;
+        current = address;
+        group.dirty = std::min(group.dirty, page);
+        group.dirty_end = std::max(group.dirty_end, page + 1U);
+    }
+
+    void publish(Group& group, const RowPageGroup& geometry) {
+        if (group.dirty == no_dirty) return;
+        const auto offset = geometry.directory_offset + group.dirty;
+        const auto count = group.dirty_end - group.dirty;
+        upload_(std::span(host_).subspan(offset, count), directory_.span().subspan(offset, count));
+        group.dirty = no_dirty;
+        group.dirty_end = 0U;
+    }
+
+    void detach(Group& group, const RowPageGroup& geometry, std::size_t old_count, unsigned slot, unsigned rows) {
+        if (rows == 0U) return;
+        const auto limit = std::min(old_count, std::size_t{1U + (slot + rows - 1U) / geometry.block_rows});
+        for (std::size_t page = slot / geometry.block_rows; page < limit; ++page) {
+            group.pages.write(page, [](const Page&) {});
+            bind(group, geometry, page);
+        }
+    }
+
     const Plan& plan_;
     Upload upload_;
+    Copy copy_;
     Buffer<std::uintptr_t> directory_;
     std::vector<std::uintptr_t> host_;
     std::vector<Group> groups_;
-    unsigned mapped_through_page_ = 0U;
+    unsigned mapped_through_ = 0U;
+    bool has_shared_pages_ = false;
 };
 
 // Storage binding for a resident lane. Buffer<T> allocates a typed span. Reset
@@ -1161,14 +1349,16 @@ template <class Plan, template <class> class Buffer, template <class> class Host
 class ResidentRowSlot {
 public:
     using PageUpload = typename ResidentRowPages<Plan, Buffer>::Upload;
+    using PageCopy = typename ResidentRowPages<Plan, Buffer>::Copy;
+    using PageSnapshot = typename ResidentRowPages<Plan, Buffer>::Snapshot;
 
-    explicit ResidentRowSlot(const Plan& plan, PageUpload upload = {})
+    explicit ResidentRowSlot(const Plan& plan, PageUpload upload = {}, PageCopy copy = {})
         : plan_(plan), keys_(plan.paged() ? 0U : cache_buffer_elements<std::uint16_t>(plan.kv_elements_per_plane())),
           values_(keys_.span().size()),
           host_keys_(cache_buffer_elements<std::uint16_t>(plan.host_kv_elements_per_plane())),
           host_values_(host_keys_.span().size()),
           histories_(cache_buffer_elements<float>(plan.convolution_elements())) {
-        if (plan_.paged()) pages_.emplace(plan_, std::move(upload));
+        if (plan_.paged()) pages_.emplace(plan_, std::move(upload), std::move(copy));
     }
 
     void release_pages() {
@@ -1185,6 +1375,14 @@ public:
         state_.emplace(plan_, planes(), histories_.span());
         if (tape_rows_ != 0U) state_->bind_convolution_tape(tape_, tape_rows_);
     }
+
+    [[nodiscard]] std::uint64_t retained_page_bytes(unsigned rows) const {
+        return pages_ ? pages_->retained_bytes(rows) : 0U;
+    }
+
+    [[nodiscard]] PageSnapshot capture_pages(unsigned rows) { return pages_.value().capture(rows); }
+
+    void restore_pages(const PageSnapshot& saved, unsigned rows) { pages_.value().restore(saved, rows); }
 
     // The slot keeps the convolution tape across resets (RowAppendState::bind_convolution_tape). It may be
     // bound before the first reset: the size check then uses the plan, and reset hands the tape to the state.

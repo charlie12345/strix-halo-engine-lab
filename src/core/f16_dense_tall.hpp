@@ -30,6 +30,7 @@
 #include "strix/env_flags.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 #include "../hip/weight/arch/gfx1151_sources.hpp"
 #include "f16_hilo_math.hpp"
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <utility>
 
 namespace strix::serve {
 namespace {
@@ -138,9 +139,31 @@ std::uint64_t PrefixDirectory::announce(const PrefixKey& key, std::span<const st
     entry.tokens.assign(tokens.begin(), tokens.end());
     chain_of(key, tokens, entry.chain);
     entry.lane = lane;
+    return insert(std::move(entry));
+}
+
+std::uint64_t PrefixDirectory::seal(const PrefixKey& key, std::span<const std::uint32_t> tokens) {
+    if (tokens.size() < min_tokens_ || tokens.size() % block_tokens_ != 0U) return 0U;
+    Entry entry;
+    entry.key = key;
+    entry.tokens.assign(tokens.begin(), tokens.end());
+    entry.state = PrefixState::sealed;
+    auto frontier = seed(key);
+    for (std::size_t offset = 0U; offset < tokens.size(); offset += block_tokens_)
+        frontier = hash_(frontier, tokens.subspan(offset, block_tokens_));
+    entry.chain.push_back(frontier);
+    return insert(std::move(entry));
+}
+
+std::uint64_t PrefixDirectory::insert(Entry entry) {
     const std::uint64_t id = next_++;
-    for (const std::uint64_t value : entry.chain) index_.emplace(value, id);
-    entries_.emplace(id, std::move(entry));
+    const auto stored = entries_.emplace(id, std::move(entry)).first;
+    try {
+        for (const std::uint64_t value : stored->second.chain) index_.emplace(value, id);
+    } catch (...) {
+        withdraw(id);
+        throw;
+    }
     return id;
 }
 

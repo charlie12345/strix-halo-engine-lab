@@ -1,9 +1,12 @@
 #pragma once
 
 #include "core/resident_greedy.hpp"
+#include "serve/speculative_graph.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/resident_runtime.hpp"
+#include "strix/serve/async_decode.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
@@ -21,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace strix::spec {
@@ -121,6 +125,21 @@ struct CheckVerifyFlags {
     }
 };
 
+// A stopped or rejected round can still have a captured successor already
+// submitted. Put those throwaway writes after the entire current window.
+struct BoundPreviewInput {
+    SpeculativeFrontier* next;
+    unsigned width;
+
+    __device__ void operator()(std::size_t) const {
+        if (next->active) return;
+        auto& verify = next->verify;
+        verify.frontier += width;
+        verify.tap_frontier = verify.frontier;
+        verify.remaining = width;
+    }
+};
+
 struct HistoryStream {
     float* destination;
     const float* checkpoint;
@@ -161,6 +180,11 @@ public:
 
     using Output = exec::ResidentDraftVerifyOutput;
 
+    struct LookaheadInput {
+        ResidentBlockProposals proposals;
+        bool warm;
+    };
+
     ResidentBlockPass(device::native::Stream stream, unsigned vocabulary, std::size_t stride, unsigned width,
                       bool sampled, bool graph)
         : stream_(stream), stride_(stride), vocabulary_(vocabulary), graph_enabled_(graph),
@@ -171,7 +195,55 @@ public:
           choice_ids_(sampled ? std::size_t{width - 1U} * resident_draft_max_support : 0U),
           choice_probabilities_(choice_ids_.span().size()) {}
 
-    [[nodiscard]] bool captures_io() const noexcept { return graph_io_; }
+    ~ResidentBlockPass() {
+        discard_preview_reply();
+        if (lookahead_ && lookahead_->copy) lookahead_->copy->drain();
+        if (tail_pending_) {
+            try { device::native::synchronize(stream_); } catch (...) {}
+        }
+    }
+
+    [[nodiscard]] bool enable_lookahead() {
+        if (!graph_enabled_ || lookahead_unavailable_ || !serve::forward_graphs_enabled() ||
+            !serve::speculative_graph_lookahead_enabled()) return false;
+        if (!lookahead_) {
+            try {
+                auto candidate = std::make_unique<Lookahead>();
+                candidate->ready.reserve();
+                if (serve::decode_advance_enabled()) {
+                    try {
+                        candidate->copy = std::make_unique<serve::SpeculativeReplyCopy>();
+                    } catch (const std::exception&) {
+                        // The original in-stream reply remains usable.
+                    }
+                }
+                lookahead_ = std::move(candidate);
+            } catch (const std::exception&) {
+                lookahead_unavailable_ = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void set_lookahead_active(bool active) noexcept { reply_ahead_ = active; }
+    [[nodiscard]] bool captures_io() const noexcept { return graph_io_ || reply_ahead_; }
+    [[nodiscard]] bool preview_pending() const noexcept { return preview_ && preview_->pending; }
+
+    [[nodiscard]] const Output& consume_preview() {
+        if (!preview_pending()) throw std::logic_error("resident verify preview has no reply");
+        preview_->copy.wait();
+        preview_->pending = false;
+        tail_pending_ = false;
+        return *preview_->host.data;
+    }
+
+    void discard_preview_reply() noexcept {
+        if (preview_pending()) {
+            preview_->copy.drain();
+            preview_->pending = false;
+        }
+    }
     [[nodiscard]] exec::StepBlock* target_step() const { return &metadata_.data()->step; }
     [[nodiscard]] std::span<float> logits() const { return scores_.span(); }
 
@@ -190,15 +262,15 @@ public:
 
     template <class Propose, class Forward>
     void submit(const Input& input, unsigned width, unsigned draft_block, const void* drafter, std::uint64_t binding,
-                const TokenSampler* sampler, std::span<const unsigned> flags, Propose&& propose, Forward&& forward) {
+                const TokenSampler* sampler, std::span<const unsigned> flags, Propose&& propose, Forward&& forward,
+                const LookaheadInput* lookahead = nullptr, bool preview_admitted = false) {
         if (width < 2U || width > exec::kResidentDraftVerifyRows || width > scores_.span().size() / stride_ || !history_ ||
             ((sampler != nullptr) != (sampler_ != nullptr)))
             throw std::invalid_argument("invalid resident block pass binding");
-        const auto work = [&](const Input* device_input) {
-            const auto* verify = &device_input->verify;
-            const ResidentBlockProposalStorage storage{choice_ids_.span(), choice_probabilities_.span(),
-                                                       sampled_batch_.data()};
-            const auto proposal = propose(device_input, storage);
+        discard_preview_reply();
+        const ResidentBlockProposalStorage storage{choice_ids_.span(), choice_probabilities_.span(), sampled_batch_.data()};
+        const auto decide = [&](const exec::ResidentDraftVerifyInput* verify, const ResidentBlockProposals& proposal,
+                                Output* result) {
             resident_block_detail::prepare_verify({
                 .input = verify, .greedy_proposals = sampler ? nullptr : proposal.ids,
                 .sampled_proposals = proposal.batch, .draft_failure = proposal.failure,
@@ -208,37 +280,81 @@ public:
             forward();
             if (sampler) {
                 sampler_->enqueue_resident(sampler->policy(), sampler->options().acceptance,
-                    {verify, metadata_.data(), proposal.batch, scores_.data(), stride_, width, output_.data()}, stream_);
+                    {verify, metadata_.data(), proposal.batch, scores_.data(), stride_, width, result}, stream_);
             } else {
                 enqueue_greedy(width);
-                resident_block_detail::decide_greedy(verify, metadata_.data(), greedy_tokens(), output_.data(), stream_);
+                resident_block_detail::decide_greedy(verify, metadata_.data(), greedy_tokens(), result, stream_);
             }
-            device::native::check(core::pointwise::elements(1U,
-                resident_block_detail::CheckVerifyFlags{flags.data(), flags.size(), output_.data()}, stream_),
+            device::native::check(core::pointwise::resident_elements(1U,
+                resident_block_detail::CheckVerifyFlags{flags.data(), flags.size(), result}, stream_),
                 "check resident target flags");
             if (history_stride_ != 0U)
-                device::native::check(core::pointwise::elements(history_stride_ * host_history_.size(),
-                    resident_block_detail::RebuildHistory{history_->data(), output_.data(), history_stride_, width},
+                device::native::check(core::pointwise::resident_elements(history_stride_ * host_history_.size(),
+                    resident_block_detail::RebuildHistory{history_->data(), result, history_stride_, width},
                     stream_), "rebuild resident verify history");
-            if (graph_io_) copy_reply();
         };
-        auto& slot = graphs_[width - 1U];
-        if (graph_enabled_) {
-            const auto policy = sampler ? sampler->policy() : TokenSamplingPolicy{};
-            const auto mode = sampler ? sampler->options().acceptance : SampledAcceptance::coupled;
-            const auto argmax = sampler ? sampler->options().argmax_draft_below : 0.0F;
-            if (slot.drafter != drafter || slot.binding != binding || !same_token_transform(slot.policy, policy) || slot.mode != mode || slot.argmax != argmax) {
-                slot.graph.reset();
-                slot.drafter = drafter;
-                slot.binding = binding;
-                slot.policy = policy;
-                slot.mode = mode;
-                slot.argmax = argmax;
+        if (lookahead) {
+            const LookaheadBinding ahead_key{drafter, binding, draft_block, flags.data(), flags.size(),
+                sampler ? sampler->policy() : TokenSamplingPolicy{},
+                sampler ? sampler->options().acceptance : SampledAcceptance::coupled,
+                sampler ? sampler->options().argmax_draft_below : 0.0F};
+            auto& chain = *lookahead_;
+            auto& slot = chain.graphs[width - 1U];
+            const bool warm = lookahead->warm && slot.matches(ahead_key);
+            auto* next = chain.frontier.data();
+            auto proposal = lookahead->proposals;
+            proposal.batch = storage.batch;
+            auto* next_graph = preview_admitted && !sampler && chain.copy
+                ? prepare_preview(width, ahead_key, [&] { decide(&next->verify, proposal, preview_->device.data()); })
+                : nullptr;
+            if (!warm) {
+                if (tail_pending_) device::native::synchronize(stream_);
+                slot.bind(ahead_key);
+                *chain.seed.data = {input.verify, input.context, true};
+                device::native::copy(next, chain.seed.data, sizeof(*next), device::native::host_to_device, stream_);
+                propose(&next->verify, &next->context, storage);
             }
-            const auto upload = graph_io_ ? device::native::StepDescriptorUpload::captured
-                                          : device::native::StepDescriptorUpload::ahead;
-            if (slot.graph.try_launch_bound(stream_, width, input, [&] { work(slot.graph.capture_descriptor()); }, upload))
-                return;
+            auto work = [&] {
+                decide(&next->verify, proposal, output_.data());
+                serve::advance_speculative_frontier({&next->verify, &next->context, output_.data(), next,
+                                                     width, draft_block}, stream_);
+                if (!chain.copy) copy_reply(stream_, output_.data());
+                chain.ready.record(stream_, slot.graph.capturing());
+                propose(&next->verify, &next->context, storage);
+            };
+            tail_pending_ = true;
+            if (!slot.graph.try_launch_resident(stream_, width, work)) {
+                work();
+                ++eager_passes_;
+                eager_rows_ += width;
+            }
+            if (chain.copy)
+                chain.copy->submit(chain.ready, [&](auto stream) { copy_reply(stream, output_.data()); });
+            if (next_graph) {
+                device::native::check(core::pointwise::elements(1U,
+                    resident_block_detail::BoundPreviewInput{next, width}, stream_), "bound speculative replay input");
+                preview_->pending = true;
+                next_graph->launch(stream_);
+                preview_->ready.record(stream_, false);
+                preview_->copy.submit(preview_->ready, [&](auto transfer) {
+                    device::native::copy(preview_->host.data, preview_->device.data(), sizeof(Output),
+                                         device::native::device_to_host, transfer);
+                });
+            }
+            chain.reused_drafts += static_cast<std::uint64_t>(warm);
+            return;
+        }
+
+        const auto work = [&](const Input* device_input) {
+            decide(&device_input->verify, propose(&device_input->verify, &device_input->context, storage), output_.data());
+            if (graph_io_) copy_reply(stream_, output_.data());
+        };
+        if (graph_enabled_) {
+            const GraphBinding key{drafter, binding, width, draft_block, flags.data(), flags.size(),
+                sampler ? sampler->policy() : TokenSamplingPolicy{},
+                sampler ? sampler->options().acceptance : SampledAcceptance::coupled,
+                sampler ? sampler->options().argmax_draft_below : 0.0F};
+            if (graphs_.try_launch(stream_, key, input, width, work)) return;
         }
         *eager_staging_.data = input;
         device::native::copy(eager_input_.data(), eager_staging_.data, sizeof(input),
@@ -249,32 +365,42 @@ public:
     }
 
     void enqueue_reply() {
-        if (!graph_io_) copy_reply();
+        if (!reply_ahead_ && !graph_io_) copy_reply(stream_, output_.data());
     }
-    void wait() { completion_.wait(stream_); }
+    void wait() {
+        if (reply_ahead_) {
+            if (lookahead_->copy) lookahead_->copy->wait();
+            else lookahead_->ready.wait();
+        } else {
+            completion_.wait(stream_);
+            tail_pending_ = false;
+        }
+    }
     [[nodiscard]] const Output& reply() const { return *reply_.data; }
     [[nodiscard]] std::uint64_t eager_passes() const { return eager_passes_; }
     [[nodiscard]] std::uint64_t eager_rows() const { return eager_rows_; }
     [[nodiscard]] std::uint64_t graph_launches() const { return graph_submissions().launches; }
     [[nodiscard]] exec::StepGraphSubmissions graph_submissions() const {
-        exec::StepGraphSubmissions total{};
-        for (const auto& slot : graphs_) {
-            const auto& work = slot.graph.submissions();
-            total.launches += work.launches;
-            total.rows += work.rows;
-            total.nodes += work.nodes;
+        auto total = graphs_.submissions();
+        if (lookahead_) {
+            const auto ahead = graph_submissions(lookahead_->graphs);
+            total.launches += ahead.launches;
+            total.rows += ahead.rows;
+            total.nodes += ahead.nodes;
         }
         return total;
     }
     [[nodiscard]] unsigned graph_captures() const {
-        unsigned captures = 0U;
-        for (const auto& slot : graphs_) captures += slot.graph.instantiations();
-        return captures;
+        return graphs_.instantiations() + (lookahead_ ? graph_captures(lookahead_->graphs) : 0U);
     }
+    [[nodiscard]] std::uint64_t lookahead_launches() const {
+        return lookahead_ ? graph_submissions(lookahead_->graphs).launches : 0U;
+    }
+    [[nodiscard]] std::uint64_t lookahead_reused_drafts() const { return lookahead_ ? lookahead_->reused_drafts : 0U; }
 
 private:
-    void copy_reply() {
-        device::native::copy(reply_.data, output_.data(), sizeof(Output), device::native::device_to_host, stream_);
+    void copy_reply(device::native::Stream stream, const Output* source) {
+        device::native::copy(reply_.data, source, sizeof(Output), device::native::device_to_host, stream);
     }
 
     void enqueue_greedy(unsigned width) {
@@ -294,14 +420,122 @@ private:
 #endif
     }
 
+    struct GraphBinding {
+        const void* drafter;
+        std::uint64_t binding;
+        unsigned width;
+        unsigned draft_block;
+        const unsigned* flags;
+        std::size_t flag_count;
+        TokenSamplingPolicy policy;
+        SampledAcceptance mode;
+        float argmax;
+
+        bool operator==(const GraphBinding& other) const {
+            return drafter == other.drafter && binding == other.binding &&
+                width == other.width && draft_block == other.draft_block &&
+                flags == other.flags && flag_count == other.flag_count &&
+                same_token_transform(policy, other.policy) && mode == other.mode && argmax == other.argmax;
+        }
+    };
+
+    // The lookahead chain replays a resident round without a descriptor upload: its own slots.
+    struct LookaheadBinding {
+        const void* drafter;
+        std::uint64_t identity;
+        unsigned draft_block;
+        const unsigned* flags;
+        std::size_t flag_count;
+        TokenSamplingPolicy policy;
+        SampledAcceptance mode;
+        float argmax;
+
+        bool operator==(const LookaheadBinding& other) const {
+            return drafter == other.drafter && identity == other.identity && draft_block == other.draft_block &&
+                   flags == other.flags && flag_count == other.flag_count && same_token_transform(policy, other.policy) &&
+                   mode == other.mode && argmax == other.argmax;
+        }
+    };
+
     struct GraphSlot {
         device::native::BasicStepGraph<Input> graph;
-        const void* drafter = nullptr;
-        std::uint64_t binding = 0U;
-        TokenSamplingPolicy policy{};
-        SampledAcceptance mode = SampledAcceptance::coupled;
-        float argmax = 0.0F;
+        std::optional<LookaheadBinding> key;
+
+        [[nodiscard]] bool matches(const LookaheadBinding& binding) const { return key && *key == binding; }
+        void bind(const LookaheadBinding& binding) {
+            if (matches(binding)) return;
+            graph.reset();
+            key = binding;
+        }
     };
+    using GraphSlots = std::array<GraphSlot, exec::kResidentDraftVerifyRows>;
+
+    static exec::StepGraphSubmissions graph_submissions(const GraphSlots& slots) {
+        exec::StepGraphSubmissions total{};
+        for (const auto& slot : slots) {
+            const auto& work = slot.graph.submissions();
+            total.launches += work.launches;
+            total.rows += work.rows;
+            total.nodes += work.nodes;
+        }
+        return total;
+    }
+    static unsigned graph_captures(const GraphSlots& slots) {
+        unsigned captures = 0U;
+        for (const auto& slot : slots) captures += slot.graph.instantiations();
+        return captures;
+    }
+
+    struct Lookahead {
+        device::native::Buffer<SpeculativeFrontier> frontier{1U};
+        resident_block_detail::Pinned<SpeculativeFrontier> seed;
+        serve::SpeculativeReplyFence ready;
+        std::unique_ptr<serve::SpeculativeReplyCopy> copy;
+        GraphSlots graphs;
+        std::uint64_t reused_drafts = 0U;
+    };
+
+    struct Preview {
+        struct Slot {
+            serve::ForwardGraph graph;
+            std::optional<LookaheadBinding> binding;
+        };
+
+        Preview() { ready.reserve(); }
+        device::native::Buffer<Output> device{1U};
+        resident_block_detail::Pinned<Output> host;
+        serve::SpeculativeReplyFence ready;
+        serve::SpeculativeReplyCopy copy;
+        std::array<Slot, exec::kResidentDraftVerifyRows> graphs;
+        bool pending = false;
+    };
+
+    template <class Work>
+    serve::ForwardGraph* prepare_preview(unsigned width, const LookaheadBinding& binding, Work work) {
+        if (preview_unavailable_) return nullptr;
+        if (!preview_) {
+            try {
+                preview_ = std::make_unique<Preview>();
+            } catch (const std::exception&) {
+                preview_unavailable_ = true;
+                return nullptr;
+            }
+        }
+        auto& slot = preview_->graphs[width - 1U];
+        if (slot.binding != binding) {
+            slot.binding = binding;
+            bool capturing = false;
+            if (!slot.graph.record(stream_, capturing, work)) {
+#if defined(__HIPCC__)
+                (void)hipGetLastError();
+#else
+                (void)cudaGetLastError();
+#endif
+                return nullptr;
+            }
+        }
+        return slot.graph.installed() ? &slot.graph : nullptr;
+    }
 
     device::native::Stream stream_;
     std::size_t stride_;
@@ -326,7 +560,13 @@ private:
     std::unique_ptr<device::native::Buffer<HistoryStream>> history_;
     std::vector<HistoryStream> host_history_;
     std::size_t history_stride_ = 0U;
-    std::array<GraphSlot, exec::kResidentDraftVerifyRows> graphs_{};
+    serve::DescriptorForwardGraphs<Input, GraphBinding, exec::kResidentDraftVerifyRows> graphs_;
+    std::unique_ptr<Lookahead> lookahead_;
+    std::unique_ptr<Preview> preview_;
+    bool preview_unavailable_ = false;
+    bool lookahead_unavailable_ = false;
+    bool reply_ahead_ = false;
+    bool tail_pending_ = false;
     std::uint64_t eager_passes_ = 0U;
     std::uint64_t eager_rows_ = 0U;
 };
@@ -335,6 +575,12 @@ private:
 // request leases select the pass before any GPU work is submitted.
 class ResidentBlockOwner {
 public:
+    void discard_lookahead() noexcept {
+        prefetched_ = {};
+        for (auto& pass : passes_)
+            if (pass) pass->discard_preview_reply();
+    }
+
     template <class Target, class Draft>
     [[nodiscard]] exec::ResidentDraftVerifyOutput step(Target& target, Draft& draft,
         unsigned anchor, unsigned first, unsigned room, std::span<const unsigned> stops, TokenSampler* sampler) {
@@ -342,8 +588,20 @@ public:
         const auto block = draft.resident_block();
         const auto capacity = std::bit_floor(std::min({block, target.max_verify_rows(), exec::kResidentDraftVerifyRows}));
         const auto width = std::bit_floor(std::min(capacity, room));
+        constexpr bool supports_preview = requires(Target& target_binding) {
+            target_binding.admits_resident_preview(first, width);
+            target_binding.resident_preview_pending();
+            target_binding.mark_resident_preview();
+            target_binding.adopt_resident_preview(first, width);
+            target_binding.discard_resident_preview();
+        };
+        const auto previous = std::exchange(prefetched_, Prefetched{});
         if (stops.size() > exec::kStepMaxStops || first >= context || block > context - first ||
-            !target.admits_resident_draft_width(first, width)) return {};
+            !target.admits_resident_draft_width(first, width)) {
+            if constexpr (supports_preview) target.discard_resident_preview();
+            discard_lookahead();
+            return {};
+        }
         const auto mode = sampler ? 1U : 0U;
         auto& pass = passes_[mode];
         if (!pass)
@@ -358,24 +616,73 @@ public:
             .stop_count = static_cast<unsigned>(stops.size()),
         };
         std::ranges::copy(stops, input.stops.ids);
+        constexpr bool can_lookahead = requires(Draft& d) {
+            d.resident_proposal_view();
+            d.supports_captured_context();
+            d.publish_resident_lookahead(0U, 0U);
+        };
+        std::optional<ResidentBlockPass::LookaheadInput> ahead;
+        if constexpr (can_lookahead) {
+            if (draft.supports_captured_context() && pass->enable_lookahead()) {
+                const bool warm = previous.drafter == &draft && previous.pass == &*pass &&
+                    matches_speculative_frontier(previous.frontier, input, width);
+                ahead.emplace(ResidentBlockPass::LookaheadInput{draft.resident_proposal_view(), warm});
+            }
+        }
+        bool use_preview = false;
+        bool submit_preview = false;
+        if constexpr (supports_preview) {
+            use_preview = ahead && ahead->warm && !sampler &&
+                target.resident_preview_pending() && pass->preview_pending();
+            if (!use_preview) {
+                target.discard_resident_preview();
+                for (auto& previous_pass : passes_)
+                    if (previous_pass) previous_pass->discard_preview_reply();
+                submit_preview = ahead && !sampler && target.admits_resident_preview(first, width);
+            }
+        }
+        pass->set_lookahead_active(ahead.has_value());
         session::ResidentVerifyTransaction transaction(input);
+        exec::DraftGraphInput taps{};
         const auto verify = [&]() -> const exec::ResidentDraftVerifyOutput& {
-            const auto taps = draft.stage_resident_context(input, width - 1U, sampler, pass->captures_io());
+            if constexpr (supports_preview) {
+                if (use_preview) {
+                    transaction.submit();
+                    const auto& reply = pass->consume_preview();
+                    if (!transaction.observe(reply)) throw std::runtime_error("invalid advanced resident verify reply");
+                    target.adopt_resident_preview(first, width);
+                    return reply;
+                }
+            }
+            taps = ahead && ahead->warm ? previous.frontier.context
+                                      : draft.stage_resident_context(input, width - 1U, sampler, pass->captures_io());
             const auto submit = [&](const auto& forward) {
                 pass->submit({input, taps}, width, block, &draft, target.resident_draft_identity(), sampler,
                     target.resident_verify_flags(),
-                    [&](const ResidentBlockPass::Input* device_input, ResidentBlockProposalStorage storage) {
-                        return draft.enqueue_block_proposals(&device_input->verify, &device_input->context,
-                                                             width - 1U, sampler, storage);
-                    }, forward);
+                    [&](const exec::ResidentDraftVerifyInput* verify_input, const exec::DraftGraphInput* draft_context,
+                        ResidentBlockProposalStorage storage) {
+                        return draft.enqueue_block_proposals(verify_input, draft_context, width - 1U, sampler, storage);
+                    }, forward, ahead ? &*ahead : nullptr, submit_preview);
+                if constexpr (supports_preview) {
+                    if (pass->preview_pending()) target.mark_resident_preview();
+                }
             };
             target.stage_resident_draft(*pass, submit, first, width, transaction);
-            draft.publish_resident_context(taps);
+            if (!ahead || !ahead->warm) draft.publish_resident_context(taps);
             return pass->reply();
         };
         const auto commit = [&](const exec::ResidentDraftVerifyOutput& reply) {
             const auto& committed = transaction.commit(reply.keep, reply.stop,
                 [&](unsigned keep) { target.publish_resident_draft(keep); });
+            if constexpr (can_lookahead) {
+                if (ahead && !use_preview) {
+                    const auto next = next_speculative_frontier(input, taps, reply, width, block);
+                    if (next.active) {
+                        draft.publish_resident_lookahead(first, next.verify.frontier);
+                        prefetched_ = {next, &draft, &*pass};
+                    }
+                }
+            }
             if (sampler) count_decisions(*sampler, committed);
             auto& counters = committed_[mode];
             counters.proposed += committed.proposed;
@@ -400,11 +707,13 @@ public:
             const auto& counters = committed_[mode];
             std::fprintf(stderr, "strix-resident-pass-stats/v1 source=%s captures=%u graph_launches=%llu eager_passes=%llu "
                 "mode=%s graph_io=%d graph_nodes=%llu graph_rows=%llu eager_rows=%llu "
-                "proposed=%llu accepted=%llu emitted=%llu\n",
+                "proposed=%llu accepted=%llu emitted=%llu lookahead_launches=%llu lookahead_reused_drafts=%llu\n",
                 source, pass.graph_captures(), static_cast<unsigned long long>(graph.launches),
                 static_cast<unsigned long long>(pass.eager_passes()), mode == 0U ? "greedy" : "sampled", pass.captures_io(),
                 static_cast<unsigned long long>(graph.nodes), static_cast<unsigned long long>(graph.rows),
-                static_cast<unsigned long long>(pass.eager_rows()), counters.proposed, counters.accepted, counters.emitted);
+                static_cast<unsigned long long>(pass.eager_rows()), counters.proposed, counters.accepted, counters.emitted,
+                static_cast<unsigned long long>(pass.lookahead_launches()),
+                static_cast<unsigned long long>(pass.lookahead_reused_drafts()));
         }
     }
 
@@ -423,9 +732,15 @@ private:
     struct Counters {
         unsigned long long proposed{}, accepted{}, emitted{};
     };
+    struct Prefetched {
+        SpeculativeFrontier frontier{};
+        const void* drafter = nullptr;
+        const ResidentBlockPass* pass = nullptr;
+    };
     std::array<std::optional<ResidentBlockPass>, 2> passes_;
     std::array<Counters, 2> committed_{};
     const ResidentBlockPass* last_pass_ = nullptr;
+    Prefetched prefetched_;
     std::uint64_t pass_id_ = 0U;
 };
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
+#include "inkling2/inkling2_mini_resident_model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,7 +36,7 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
         tokens[i] = 1000U + static_cast<unsigned>((i * 173U + i / 13U) % 20000U);
     const auto ids = std::span(tokens);
     MiniResidentDecoder decoder(checkpoint, static_cast<unsigned>(ids.size()), prefill_chunk,
-                                 packed, MiniResidentBackend::resolve_step_graphs(), storage, max_width,
+                                 packed, MiniForwardBackend::resolve_step_graphs(), storage, max_width,
                                  false, 1U, 0U, false, false, false, {}, 0U, wide);
     if (decoder.max_verify_rows() != max_width) throw std::logic_error("verify width was declined");
     const bool folded = round_fold && decoder.set_prepared_round_fold(true);

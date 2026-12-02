@@ -10,6 +10,7 @@
 #include "strix/attn/cache_rows.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
+#include "strix/spec/round_frontier.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <cmath>
@@ -48,11 +49,41 @@ struct WidenGraphTaps {
     float* output;
     unsigned width;
     unsigned* failure;
+    [[nodiscard]] static STRIX_DFLASH_HD float value(const exec::DraftGraphInput& input, unsigned width,
+                                                      std::size_t i) {
+        return i / width < input.tap_rows
+            ? row_ops::decode_bf16(input.taps[std::size_t{input.tap_begin} * width + i]) : 0.0F;
+    }
+
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
         if (i == 0U && input->clear_failure) *failure = 0U;
-        const auto row = i / width;
-        output[i] = row < input->tap_rows
-            ? row_ops::decode_bf16(input->taps[std::size_t{input->tap_begin} * width + i]) : 0.0F;
+        output[i] = value(*input, width, i);
+    }
+};
+
+struct WidenRoundTaps {
+    const RoundDraftNext* next;
+    float* output;
+    unsigned rows, width;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{rows} * width;
+        const auto lane = i / stride;
+        output[i] = WidenGraphTaps::value(next[lane].context, width, i % stride);
+    }
+};
+
+struct GroupedConvBlocks {
+    GroupedConv<std::uint16_t, true> block;
+    unsigned rows, delta_width;
+
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{rows} * block.width;
+        const auto offset = i / stride;
+        auto body = block;
+        body.input += offset * stride;
+        body.delta += offset * rows * delta_width;
+        body.output += offset * stride;
+        body(i % stride);
     }
 };
 
@@ -120,9 +151,10 @@ STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
     return ~static_cast<std::uint32_t>(key);
 }
 
-STRIX_DFLASH_HD inline float rank_value(std::uint64_t key) {
+STRIX_DFLASH_HD inline float rank_value(std::uint64_t key, const float* logits) {
     if (key == 0U) return negative_infinity();
     const auto ordered = static_cast<std::uint32_t>(key >> 32U);
+    if (ordered == 0x80000000U) return logits[rank_id(key)];  // signed zero is a rank tie, but payload bits stay intact
     return weight::scalar_float::u2f((ordered & 0x80000000U) != 0U ? ordered ^ 0x80000000U : ~ordered);
 }
 
@@ -210,6 +242,76 @@ struct EmbedBlock {
     }
 };
 
+// Parameters are in physical pass order. The RNG key belongs to the
+// request, so moving a request between slots or passes preserves its draws.
+struct LaneInput {
+    std::uint32_t anchor, position, count;
+    double temperature = 0.0;
+    std::uint64_t rng_key = 0U;
+    bool argmax = false;
+};
+
+struct TapSlice {
+    const std::uint16_t* taps;
+    std::uint16_t* keys;
+    std::uint16_t* values;
+    unsigned offset, position;
+};
+
+struct TapBlock {
+    static constexpr unsigned capacity = 16U;
+    TapSlice slices[capacity];
+    unsigned count, rows;
+
+    [[nodiscard]] STRIX_DFLASH_HD const TapSlice& at(unsigned packed_row) const {
+        unsigned first = 0U, last = count;
+        while (last - first > 1U) {
+            const unsigned mid = first + (last - first) / 2U;
+            if (slices[mid].offset <= packed_row) first = mid;
+            else last = mid;
+        }
+        return slices[first];
+    }
+};
+
+struct WidenTapBlock {
+    TapBlock block;
+    unsigned width;
+    float* output;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = static_cast<unsigned>(i / width) + block.slices[0].offset;
+        const auto& slice = block.at(row);
+        const auto col = i % width;
+        output[std::size_t{row} * width + col] = decode_bf16(slice.taps[std::size_t{row - slice.offset} * width + col]);
+    }
+};
+
+struct EmbedBlocks {
+    EmbedBlock block;
+    const LaneInput* lanes;
+    unsigned rows;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{rows} * block.width;
+        const auto lane = i / stride;
+        auto body = block;
+        body.anchor = lanes[lane].anchor;
+        body.output += lane * stride;
+        body(i % stride);
+    }
+};
+
+// Skip each block's anchor and keep the proposal rows contiguous for the LM head.
+struct PackHeadRows {
+    const float* blocks;
+    float* output;
+    unsigned block, depth, width;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = i / width;
+        const auto source = row / depth * block + row % depth + 1U;
+        output[i] = blocks[source * width + i % width];
+    }
+};
+
 struct AddRound {
     float* x;
     const float* branch;
@@ -260,6 +362,24 @@ struct EdgeScores {
     }
 };
 
+struct BatchEdgeScores {
+    EdgeScores edge;
+    const LaneInput* lanes;
+    unsigned depth;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{depth} * edge.K * edge.K;
+        const auto lane = i / stride;
+        const auto first_row = lane * depth;
+        auto body = edge;
+        body.unary += first_row * body.K;
+        body.cand += first_row * body.K;
+        body.hidden += first_row * body.rank;
+        body.scores += lane * stride;
+        body.anchor = lanes[lane].anchor;
+        body(i % stride);
+    }
+};
+
 // Greedy path over the edge scores (one thread): the argmax per step from the chosen predecessor (ties: lower index).
 // Without a selector (K = 1 candidates per row) it is the per-row argmax.
 struct GreedyPath {
@@ -278,6 +398,54 @@ struct GreedyPath {
             prev = best;
             picks[j] = cand[std::size_t{j} * K + best];
             if (confidence) confidence[j] = ::strix::spec::pick_confidence::candidate_confidence(row, K, best);
+        }
+    }
+};
+
+// One thread walks one independent selector path. Coupled target verification
+// only needs the selected IDs and their confidence for row budgeting.
+template <bool Sampled>
+struct BatchPaths {
+    const float* scores;
+    const std::uint32_t* candidates;
+    const LaneInput* lanes;
+    unsigned depth, K, vocabulary;
+    std::uint32_t* picks;
+    float* confidence;
+    unsigned* failure;
+
+    STRIX_DFLASH_HD void operator()(std::size_t lane) const {
+        const auto first = lane * depth;
+        const auto* edges = scores + first * K * K;
+        const auto* ids = candidates + first * K;
+        auto* selected = picks + first;
+        auto* claims = confidence + first;
+        const auto input = lanes[lane];
+        if (!Sampled || input.temperature == 0.0 || K == 1U) {
+            GreedyPath{edges, ids, depth, K, selected, claims}(0U);
+            return;
+        }
+        unsigned previous = 0U;
+        std::uint32_t tokens[kMaxTopK];
+        double probabilities[kMaxTopK];
+        for (unsigned row = 0; row < input.count; ++row) {
+            const auto offset = std::size_t{row} * K;
+            const auto position = std::uint64_t{input.position} + row + 1U;
+            const auto draw = speculation_rng_detail::uniform(input.rng_key, position, SpeculationRandomDrawClass::serial_target);
+            ResidentTokenDraft draft{};
+            previous = sample_compact_draft_row(edges + (offset + previous) * K, ids + offset, K, vocabulary,
+                input.temperature, input.argmax, draw, position, tokens, probabilities, draft);
+            if (previous == K) {
+                reject(failure);
+                return;
+            }
+            selected[row] = draft.token;
+            for (unsigned col = 0; col < K; ++col)
+                if (tokens[col] == draft.token) claims[row] = static_cast<float>(probabilities[col]);
+        }
+        for (unsigned row = input.count; row < depth; ++row) {
+            selected[row] = 0U;
+            claims[row] = 0.0F;
         }
     }
 };

@@ -41,13 +41,13 @@ static_assert(sizeof(StepRow) % sizeof(std::uint32_t) == 0 && (step_valid & stat
 }
 
 // Width classes of captured cohort programs. A request set of R lanes runs in the smallest class >= R;
-// classes are data so a model or device may narrow them (ascending powers of two <= kStepMaxRows).
+// classes are data so a model or device may narrow them (ascending powers of two <= kStepMaskRows).
 inline constexpr std::array<std::uint32_t, 5> kCohortWidthClasses{2U, 4U, 8U, 16U, 32U};
 
 [[nodiscard]] constexpr bool valid_width_classes(std::span<const std::uint32_t> classes) noexcept {
     std::uint32_t previous = 0;
     for (const auto width : classes) {
-        if (width == 0U || width > kStepMaxRows || (width & (width - 1U)) != 0U || width <= previous) return false;
+        if (width == 0U || width > kStepMaskRows || (width & (width - 1U)) != 0U || width <= previous) return false;
         previous = width;
     }
     return true;
@@ -66,14 +66,14 @@ inline constexpr std::array<std::uint32_t, 5> kCohortWidthClasses{2U, 4U, 8U, 16
 }
 
 // How a request count maps to a program width. exact: one program per request count (no padded rows: no
-// expert, head or attention row work is spent on padding; at most kStepMaxRows captures). classes:
+// expert, head or attention row work is spent on padding; at most kStepMaskRows captures). classes:
 // kCohortWidthClasses with padded rows (fewer programs; padded rows cost row work).
 enum class CohortWidths : std::uint8_t { exact, classes };
 
 // 0 = run the step without a program. A lone lane always runs at width 1.
 [[nodiscard]] constexpr std::uint32_t cohort_program_width(std::uint32_t lanes, std::uint32_t capacity,
                                                            CohortWidths widths) noexcept {
-    if (lanes == 0U || lanes > capacity || lanes > kStepMaxRows) return 0U;
+    if (lanes == 0U || lanes > capacity || lanes > kStepMaskRows) return 0U;
     if (lanes == 1U || widths == CohortWidths::exact) return lanes;
     return cohort_width_class(lanes, capacity);
 }
@@ -101,7 +101,7 @@ struct CohortLane {
             if (lanes[j].slot == lane.slot) throw std::invalid_argument("two cohort step lanes share a slot");
         }
         block.row[i] = {lane.token, lane.position, lane.slot, kStepNoParent, 0U, step_valid | step_sample, 0U, 0U};
-        block.h.valid_mask |= std::uint32_t{1} << i;
+        block.h.valid_mask |= step_mask_bit(i);
     }
     for (std::size_t i = lanes.size(); i < width; ++i) {
         block.row[i] = block.row[0];
@@ -156,7 +156,7 @@ inline void validate_cohort_windows(std::span<const CohortWindow> windows, std::
             const auto parent = i == 0U ? kStepNoParent : static_cast<std::uint32_t>(row - 1U);
             const auto flags = step_valid | step_sample | (window.tape ? step_tape : 0U);
             block.row[row] = {tokens[row], window.position + i, window.slot, parent, 0U, flags, 0U, 0U};
-            block.h.valid_mask |= std::uint32_t{1} << row;
+            block.h.valid_mask |= step_mask_bit(row);
         }
     }
     for (std::size_t i = row; i < width; ++i) {
@@ -167,9 +167,10 @@ inline void validate_cohort_windows(std::span<const CohortWindow> windows, std::
     return block;
 }
 
-// The table descriptor has its own layout version. It leaves StepBlock and its 32-row mask intact.
+// The table descriptor carries a lease generation and window index per row.
 inline constexpr std::uint32_t kCohortTableVersion = 1U;
-inline constexpr std::array<std::uint32_t, 11> kCohortTableWidths{1U, 2U, 4U, 8U, 16U, 32U, 64U, 96U, 128U, 256U, 512U};
+inline constexpr std::array<std::uint32_t, 12> kCohortTableWidths{
+    1U, 2U, 4U, 8U, 16U, 32U, 64U, 96U, 128U, 256U, 512U, kCohortTableMaxRows};
 
 enum class CohortStepClass : std::uint8_t { decode, verify, mixed };
 enum class CohortEpilogue : std::uint8_t { picks, scores, sampled };

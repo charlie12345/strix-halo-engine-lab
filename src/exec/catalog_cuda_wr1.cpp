@@ -2,6 +2,7 @@
 #include "catalog_cuda_wr1.hpp"
 #include "core/dense_row_plan.hpp"
 #include "strix/core/rows.hpp"
+#include "strix/serve/resident_tail.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -74,7 +75,9 @@ KernelBinding Bindings::leaf(Leaf which, Grid grid, const Args& args) const {
     result.grid = grid;
     result.predicted.launches = 1;
     result.pdl = pdl_contract(which);
-    if (!early_launch_) result.pdl.opt_out = PdlOptOut::legacy_schedule;
+    const bool greedy_tail = which == Leaf::greedy_partial || which == Leaf::greedy_final;
+    if (!early_launch_ || (greedy_tail && !serve::resident_tail_overlap_enabled()))
+        result.pdl.opt_out = PdlOptOut::legacy_schedule;
     const LaunchArgs<Args> launch{descriptor_, args};
     const auto bytes = std::as_bytes(std::span(&launch, 1));
     result.args.assign(bytes.begin(), bytes.end());

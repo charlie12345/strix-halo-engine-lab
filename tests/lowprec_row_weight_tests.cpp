@@ -128,12 +128,31 @@ void tensor_projection_capabilities() {
     constexpr auto cuda = lp::capabilities(lp::Device::sm_120);
     constexpr auto halo = lp::capabilities(lp::Device::gfx1151);
     const auto* int8 = lp::tensor_projection_capability(int8_row, cuda, 2304);
+    const auto* hip_int8 = lp::tensor_projection_capability(int8_row, halo, 2304);
     const auto* w6 = lp::tensor_projection_capability(w6_group32, halo, 2304);
-    require(int8 && int8->split_k && int8->pdl && int8->group == 0U &&
-            w6 && w6->split_k && !w6->pdl && w6->group == 32U, "native projection contract");
+    require(int8 && int8->split_k && int8->pdl && int8->k_alignment == 0U &&
+            w6 && w6->split_k && !w6->pdl && w6->k_alignment == 32U, "native projection contract");
+    require(hip_int8 && hip_int8->split_k && !hip_int8->pdl &&
+            !lp::tensor_projection_capability(int8_row, halo, 2305), "HIP row INT8 WMMA uses aligned K");
     require(!lp::tensor_projection_capability(e4m3_row, halo, 2304) &&
             !lp::tensor_projection_capability(w8_group32, halo, 2305) &&
             !lp::tensor_projection_capability(bf16, cuda, 2304), "formats, device and group layout are checked");
+    constexpr auto small = lp::TensorActivation::bf16;
+    constexpr auto i8 = lp::TensorActivation::int8_row;
+    constexpr auto f8 = lp::TensorActivation::e4m3_row;
+    require(lp::tensor_w8a8_activation(int8_row, cuda, 2304U) == i8 &&
+            lp::tensor_w8a8_activation(e4m3_row, cuda, 2305U) == f8 &&
+            lp::tensor_w8a8_activation(int8_row, halo, 2304U) == i8 &&
+            lp::tensor_w8a8_activation(e4m3_row, halo, 2304U) == small &&
+            lp::tensor_w8a8_activation(w8_group32, halo, 2304U) == small &&
+            lp::tensor_w8a8_activation(int8_row, halo, 2305U) == small, "W8A8 capability and tails");
+    require(lp::tensor_w8a8_activation(int8_row, cuda, lp::kTensorInt8DotMaxK) == i8 &&
+            lp::tensor_w8a8_activation(int8_row, cuda, lp::kTensorInt8DotMaxK + 1U) == small,
+            "W8A8 signed accumulator bound");
+    require(lp::tensor_projection_activation(f8, 16U) == small &&
+            lp::tensor_projection_activation(f8, 17U) == f8 &&
+            lp::tensor_projection_activation(i8, 64U) == i8 &&
+            lp::tensor_projection_activation(small, 64U) == small, "W8A8 threshold and OFF");
     require(lp::tensor_projection_splits(200058, 2304, 188, 32) == 1U &&
             lp::tensor_projection_splits(2304, 2304, 188, 32) == 8U &&
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");

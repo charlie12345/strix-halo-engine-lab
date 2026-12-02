@@ -1,3 +1,3 @@
 #pragma once
 
-#include "strix/qwen35/mtp/hip_mtp_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_runtime.hpp"

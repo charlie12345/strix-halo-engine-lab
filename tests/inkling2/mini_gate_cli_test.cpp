@@ -69,11 +69,14 @@ struct Decoder {
 
     unsigned decode(unsigned token, std::span<float> logits) {
         tokens.push_back(token);
+        if (logits.empty()) return 99U;
         require(logits.size() == 2U, "expected one vocabulary row");
         logits[0] = static_cast<float>(token);
         logits[1] = static_cast<float>(tokens.size());
         return 99U;
     }
+
+    [[nodiscard]] std::size_t committed() const { return tokens.size(); }
 
     void prefill_gate_rows(std::span<const unsigned> ids, std::span<float> logits) {
         require(tokens.empty(), "stale state across windows");
@@ -132,6 +135,34 @@ void test_native_w4a4_admission() {
     set_lever("0");
     require(parse(gate, "hip").moe_w4a4 == A::bf16, "HIP gate with W4A4 off must still parse");
     require(parse(generation, "hip").moe_w4a4 == A::bf16, "HIP generation with W4A4 off must still parse");
+}
+
+void test_tensor_projection_profiles() {
+    using strix::lowprec::TensorWeight;
+    using strix::profile::Name;
+    const auto select = [](Name tier, bool hip, const char* value) {
+        strix::profile::Inputs inputs;
+        inputs.profile = tier;
+        inputs.env = [value](const char* name) {
+            // W8A8 (activation rows) is its own explicit lever; this test pins the weight-only TOML formats.
+            const std::string_view flag(name);
+            return flag.starts_with("STRIX_INK_TENSOR_") && flag != "STRIX_INK_TENSOR_W8A8" ? value : nullptr;
+        };
+        return strix::inkling2::mini_tensor_weights(inputs, hip, hip ? "gfx1151" : "sm_120", {4096U, 64U});
+    };
+    for (const bool hip : {false, true}) {
+        for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+            const auto baseline = select(tier, hip, nullptr);
+            require(!baseline.target() && baseline.drafter == TensorWeight::bf16, "ungated tensor format became default");
+        }
+        for (const auto tier : {Name::fast, Name::turbo}) {
+            const auto selected = select(tier, hip, "1");
+            require(selected.head == (hip ? TensorWeight::w6_group32 : TensorWeight::int8_row) &&
+                    selected.qkvr == (hip ? TensorWeight::w8_group32 : TensorWeight::e4m3_row) &&
+                    selected.wo == (hip ? TensorWeight::w6_group32 : TensorWeight::e4m3_row) &&
+                    selected.drafter == TensorWeight::int8_row, "wrong backend-specific tensor format");
+        }
+    }
 }
 
 void test_cuda_route_options() {
@@ -499,6 +530,13 @@ void test_options() {
     const auto gate = parse({"--gate-manifest", "windows.tsv", "--gate-out", "out", "--gate-arm", "REF",
                              "--gate-rows", "2", "--gate-mode", "decode"});
     require(gate.gate_mode == session::HeadGateMode::decode && gate.gate_rows == 2U, "gate options differ");
+    const auto draft_gate = parse({"--gate-manifest", "windows.tsv", "--gate-out", "out", "--gate-arm", "REF",
+                                   "--gate-rows", "2", "--gate-mode", "decode", "--dflash", "draft"});
+    require(draft_gate.gate_mode == session::HeadGateMode::decode, "decode gate admits DFlash");
+    expect_invalid([] {
+        (void)parse({"--gate-manifest", "windows.tsv", "--gate-out", "out", "--gate-arm", "REF",
+                     "--gate-rows", "2", "--gate-mode", "prefill", "--dflash", "draft"});
+    });
     require(parse({"--gate-manifest", "windows.tsv", "--gate-out", "out", "--gate-arm", "NULL",
                    "--gate-rows", "2", "--gate-mode", "decode", "--gate-order-null"}).gate_order_null,
             "expected evaluation-order null arm");
@@ -572,6 +610,27 @@ void test_windows(const fs::path& directory) {
     run(0, HeadGateMode::prefill);
     require(decoder.resets == 3U && decoder.prefixes == 2U && decoder.tokens == windows[0].ids &&
             logits == std::array{4.0F, 4.0F, 4.0F, 4.0F}, "prefill must consume the full prompt");
+
+    struct Draft {
+        const Decoder& target;
+        unsigned restarts = 0U;
+        void restart_sequence() {
+            require(target.tokens.empty(), "reset target before draft");
+            ++restarts;
+        }
+        void gate_logits(unsigned anchor, std::size_t position, std::span<float> scores) const {
+            require(position == target.tokens.size() && scores.size() == 2U, "invalid draft gate frontier");
+            scores[0] = static_cast<float>(anchor);
+            scores[1] = static_cast<float>(position);
+        }
+    } draft{decoder};
+    session::run_draft_gate_window(decoder, draft, windows[0].ids, 2U, 2U, logits);
+    require(decoder.tokens == windows[0].ids && logits == std::array{3.0F, 2.0F, 4.0F, 3.0F},
+            "draft anchor must see the frontier before the target commits it");
+    session::run_draft_gate_window(decoder, draft, windows[1].ids, 2U, 2U, logits);
+    require(draft.restarts == 2U && decoder.tokens == windows[1].ids &&
+            logits == std::array{6.0F, 1.0F, 7.0F, 2.0F}, "draft gate must restart each window");
+    expect_invalid([&] { session::run_draft_gate_window(decoder, draft, windows[1].ids, 3U, 2U, logits); });
 }
 
 }  // namespace
@@ -624,6 +683,7 @@ int main() {
         test_projected_bias_lever();
         test_screened_head_lever();
         test_native_w4a4_admission();
+        test_tensor_projection_profiles();
         test_cuda_route_options();
         test_strixpack_entry_points();
 #endif

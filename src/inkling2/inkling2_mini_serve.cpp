@@ -150,9 +150,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
-    if (out.wide_grouped_moe && (resolved.backend != "cuda" || out.grouped_decode_flag || out.route_prune ||
+    out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
+    if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed CUDA decode without route or MoE overrides");
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs
@@ -285,18 +286,24 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
     const bool windows = opt.speculation && backend.max_window(0U) > 1U;
+    const bool native_drafts = backend.device_drafts();
     const bool mixed_rounds = windows && device.cohort_verify_matches_decode &&
                               backend.max_round_verify_rows() > backend.lanes() &&
-                              serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
+                              mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt), native_drafts);
+    const bool native_block_round = mixed_rounds && native_drafts &&
+                                    mini_serve_named_block_rounds(opt, backend.lanes());
     const auto spec_lanes = mixed_rounds
         ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), mixed_rounds);
     config.lane_speculation.batch_verify = mixed_rounds;
-    config.lane_speculation.single_verify_pass =
-        envcfg::flag("STRIX_SERVE_MIXED_SINGLE_PASS", opt.weight_options.tier.backend == "hip");
+    config.lane_speculation.single_verify_pass = serve::mixed_single_pass_enabled(
+        opt.weight_options.tier.backend == "hip" &&
+            !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots), native_block_round);
+    config.resident_drafts_with_lookup = native_block_round;
+    config.batch_coupled_drafts_only = native_block_round;
     if (mixed_rounds) {
-        config.context_draft = backend.device_drafts();
+        config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
         config.max_draft_by_live = mini_served_draft_by_live(mixed_rounds);
         config.max_draft = backend.max_window(0U) - 1U;
@@ -312,7 +319,7 @@ public:
           queue_depth_(opt.queue_depth), queue_(queue_depth_ ? queue_depth_ : std::max(64U, device_.backend->lanes())),
           cohort_(queue_, *device_.backend, [&] {
               auto config = scheduling(opt, device_);
-              if (opt.conversation_cache_bytes != 0U) {
+              if (serve::ConversationLaneCache::uses_lane_checkpoint(*device_.backend, opt.conversation_cache_bytes)) {
                   conversation_.emplace(*device_.backend, opt.conversation_cache_bytes, config.prompt_slice);
                   config.lane_home = &*conversation_;
               }
@@ -360,12 +367,14 @@ private:
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      co_forward = device_.backend->forward_prompt_rows().co_forward_rows,
                                      weights = device_.weights, conversation_bytes = opt.conversation_cache_bytes,
-                                     kv = serve::parse_json(opt.kv.json()), paged = opt.kv_paged,
+                                     kv = serve::parse_json(opt.kv.json()), page_rows = device_.backend->paged_kv_block_rows(),
+                                     prefix_bytes = serve::paged_prefix_enabled() ? device_.backend->paged_prefix_budget() : 0U,
                                      speculation = std::string(mini_served_speculation_name(opt))](serve::Json& value) {
             cohort(value);
             value.set("profile", serve::Json(mini_profile_name(tier)));
             value.set("kv", kv);
-            value.set("kv_layout", serve::Json(paged ? "paged128" : "linear"));
+            value.set("kv_layout", serve::Json(serve::resident_kv_layout(page_rows)));
+            if (page_rows != 0U) value.set("paged_prefix_bytes", serve::Json(prefix_bytes));
             value.set("co_forward_tokens", serve::Json(static_cast<std::uint64_t>(co_forward)));
             if (conversation_bytes != 0U) value.set("conversation_cache_bytes", serve::Json(conversation_bytes));
             // The served route lever, only when requested (absent: the held-back route): what was requested, what this
@@ -453,7 +462,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
             out << opt.kv.receipt() << '\n';
-            out << "kv_layout=" << (opt.kv_paged ? "paged128" : "linear") << '\n';
+            out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';
             if (opt.kv_host_tail_rows != 0U)
                 out << "kv_placement=device+mapped-host host_tail_rows=" << opt.kv_host_tail_rows << '\n';
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows
@@ -468,11 +477,10 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             // Without a device the plan is exact unless a full row (gate + gain) of this backend could select for this
             // instance's extent there (the same extent make_mini_device_cohort resolves with).
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
-            const auto offered = mini_serve_lane_rows(opt);
             const auto capacity = backend == weight::Backend::cuda
                 ? mini_cuda_cohort_capacity(opt, mini_served_packed_decode(
                     false, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag))
-                : exec::CohortDecodeCapacity{offered, offered};
+                : mini_hip_cohort_capacity(opt);
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
                     << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");

@@ -27,9 +27,11 @@
 // and k unit), one unit ahead.
 // Limits (callers check supported()): in % 128 == 0, in <= iu4a4_rot::kMaxInputs, n % 16 == 0; quantise: x_stride % 4 == 0.
 // The GEMM copies codes, steps and u in 16 B pieces: Act / Weights buffers start 16 B aligned (as hipMalloc returns).
+#include "iu4a4_dense_types.hpp"
 #include "f16_dense_tall.hpp"
 #include "iu4a4_rot.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -55,12 +57,6 @@ __host__ __device__ inline std::size_t step_index(unsigned b, unsigned n, unsign
     return ((std::size_t(b) * (outputs / 16U) + n / 16U) * 2U + (n % 2U)) * 8U + (n % 16U) / 2U;
 }
 
-struct Act {  // codes [in/16][mp/16][16][8] bytes (pack_byte(k, m, mp)); u [in/128][mp]; base [mp]
-    std::uint8_t* codes;
-    std::uint32_t* u;
-    float* base;
-    unsigned rows, in;
-};
 struct Weights {
     const std::uint8_t* codes;  // rotated pack, tile layout [in/16][n/16][16][8]
     const float* step;          // step_index order

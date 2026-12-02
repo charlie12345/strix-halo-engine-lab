@@ -8,6 +8,9 @@
 #include <cstdint>
 #if defined(STRIX_CUDA_CHECK_PDL_IMAGE)
 #include "../arch/capability.hpp"
+
+#include <array>
+#include <unordered_map>
 #endif
 
 namespace strix::cuda_core {
@@ -78,14 +81,31 @@ private:
     bool previous_;
 };
 
+#if defined(STRIX_CUDA_CHECK_PDL_IMAGE)
+inline bool pdl_image_supported(const void* kernel) {
+    // CUDA runtime images for one host stub can differ across devices.
+    // Submission threads retain their own cache and never contend on a launch.
+    static thread_local std::array<std::unordered_map<const void*, bool>, 64> images;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 ||
+        static_cast<std::size_t>(device) >= images.size()) return false;
+    auto& kernels = images[static_cast<std::size_t>(device)];
+    if (const auto found = kernels.find(kernel); found != kernels.end()) return found->second;
+
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) return false;
+    // A newer device can JIT an older virtual image without a dependency wait.
+    const bool supported = attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+    kernels.emplace(kernel, supported);
+    return supported;
+}
+#endif
+
 template <class Kernel>
 bool pdl_enabled_for(Kernel kernel) {
     if (explicit_graph_edges || !pdl_enabled()) return false;
 #if defined(STRIX_CUDA_CHECK_PDL_IMAGE)
-    if (!cuda::arch::has_pdl()) return false;
-    // A newer device can JIT an older virtual image that has no PDL wait.
-    cudaFuncAttributes attr{};
-    return cudaFuncGetAttributes(&attr, kernel) == cudaSuccess && attr.ptxVersion >= 90;
+    return pdl_image_supported(reinterpret_cast<const void*>(kernel));
 #else
     (void)kernel;
     return true;
@@ -93,8 +113,8 @@ bool pdl_enabled_for(Kernel kernel) {
 }
 
 template <class... KArgs, class... Args>
-cudaError_t launch_pdl_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, std::size_t smem, cudaStream_t stream,
-                            Args... args) {
+cudaError_t launch_pdl_smem_if(bool requested, void (*kernel)(KArgs...), dim3 grid, dim3 block, std::size_t smem,
+                              cudaStream_t stream, Args... args) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -104,8 +124,14 @@ cudaError_t launch_pdl_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, std
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = at;
-    cfg.numAttrs = pdl_enabled_for(kernel) ? 1 : 0;
+    cfg.numAttrs = requested && pdl_enabled_for(kernel) ? 1 : 0;
     return cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
+}
+
+template <class... KArgs, class... Args>
+cudaError_t launch_pdl_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, std::size_t smem, cudaStream_t stream,
+                            Args... args) {
+    return launch_pdl_smem_if(true, kernel, grid, block, smem, stream, args...);
 }
 
 // launch_pdl with a thread block cluster of `cluster_x` blocks along x (compute capability 9.0+; gridDim.x must be a

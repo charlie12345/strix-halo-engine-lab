@@ -1,8 +1,9 @@
-// Window entries of the CUDA Qwen main session, compiled verbatim from src/qwen35/cuda/engine.cu (prepare.py -> window*.inc)
+// Window entries of the CUDA Qwen main session, extracted from the decode and verify units (prepare.py -> window*.inc)
 // against the mock runtime. Invariant: forward and forward_fed run the same input prologue, so with decode_attn8 the e4m3
 // shadow mirrors the committed prefix (after a big prefill, which advances committed alone, and after reset) before any
 // window reads it, outside graph capture and before the window's input kernel; run_rows refuses an entry that skipped it.
 #include "strix/qwen35/cuda_engine.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "../../src/core/dense_linear.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -124,11 +125,27 @@ struct Impl {
     bool tree_mode = false, last_tree = false;
     std::uint32_t committed = 0, last_rows = 0, d8_end = 0;
     bool graphs_on = true;
-    struct Graph {
-        cc::UniqueHandle<cudaGraphExec_t, cudaGraphExecDestroy> exec;
-        std::uint64_t nodes = 0;
-    };
-    std::unordered_map<std::uint32_t, Graph> graphs;
+    // serve::ForwardGraphs<std::uint32_t, 32> as the window uses it: capture once per key (B..E), then launch (L).
+    struct RowGraphs : std::unordered_map<std::uint32_t, std::uint64_t> {
+        template <class Enqueue> bool try_launch(std::uint32_t key, cudaStream_t stream, Enqueue&& enqueue) {
+            if (find(key) == end()) {
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+                enqueue();
+                cudaGraph_t graph = nullptr;
+                cudaStreamEndCapture(stream, &graph);
+                std::size_t count = 0;
+                cudaGraphGetNodes(graph, nullptr, &count);
+                emplace(key, count);
+            }
+            cudaGraphLaunch(&exec_token, stream);
+            return true;
+        }
+        template <class Match> std::uint64_t nodes(Match&& match) const {
+            for (const auto& [key, count] : *this)
+                if (match(key)) return count;
+            return 0U;
+        }
+    } graphs;
     std::uint64_t last_nodes = 0;
     struct Pf { std::vector<cc::KvShadowE4m3> sh; } pf;
     std::vector<cc::KvShadowNvfp4> q4;
@@ -161,12 +178,13 @@ static void clear() { calls.clear(); shadow_writes.clear(); }
 static void check_linear_descriptor() {
     std::array<std::uint32_t, si::kRows> ids{};
     for (std::uint32_t i = 0; i < ids.size(); ++i) ids[i] = i + 17U;
-    for (std::uint32_t rows = 1; rows <= ids.size(); ++rows) {
+    // A linear verify window is one 32-bit valid mask wide (exec::kStepMaskRows), below the descriptor capacity.
+    for (std::uint32_t rows = 1; rows <= exec::kStepMaskRows; ++rows) {
         const std::uint32_t pos = UINT32_MAX - rows + 1U;
         for (const auto* tokens : {static_cast<const std::uint32_t*>(ids.data()), static_cast<const std::uint32_t*>(nullptr)}) {
             exec::StepBlock expected{};
             expected.h.rows = std::bit_ceil(rows);
-            expected.h.valid_mask = 0xffffffffU >> (si::kRows - rows);
+            expected.h.valid_mask = 0xffffffffU >> (exec::kStepMaskRows - rows);
             for (std::uint32_t i = 0; i < rows; ++i)
                 expected.row[i] = {tokens ? tokens[i] : 0U, pos + i, 0U, i ? i - 1U : exec::kStepNoParent,
                                    expected.h.valid_mask >> (rows - i - 1U), exec::step_valid, 0U, 0U};
@@ -227,7 +245,7 @@ static void run() {
             e->prefill_big(64);
         }
         clear();
-        a.forward(ids, 4, q::LogitRows::all);
+        a.forward(ids, 4, q::LogitRows::all, nullptr);
         const std::string calls_a = calls;
         const auto writes_a = shadow_writes;
         clear();
@@ -256,7 +274,7 @@ static void run() {
         e.prefill_big(50);
         e.forward_fed(ids, 1, host_slot, ids + 1, 3, q::LogitRows::all);
         e.commit_rows(4);
-        e.forward(ids, 4, q::LogitRows::last);
+        e.forward(ids, 4, q::LogitRows::last, nullptr);
         check(calls == "FBTELIBTEL" && shadow_writes.empty() && e.pf.sh.empty() && e.d8_end == 0, "default path untouched");
     }
     {  // token-tree window: same prologue, the tree input kernel instead of the linear one, its own graph key
@@ -270,7 +288,7 @@ static void run() {
         e.opt.max_positions = 512;
         e.prefill_big(20);
         clear();
-        e.forward(ids, 4, q::LogitRows::all);
+        e.forward(ids, 4, q::LogitRows::all, nullptr);
         e.commit_rows(0);
         e.forward(ids, 4, q::LogitRows::all, &tw);
         check(calls == "IBTELRBTEL" && e.graphs.size() == 2 && e.tree_mode && e.last_tree, "tree window: own input kernel and graph");

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <string_view>
 #include <stdexcept>
 
@@ -15,11 +16,39 @@ namespace strix::lowprec {
 enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
 
+enum class TensorActivation : std::uint8_t { bf16, int8_row, e4m3_row };
+inline constexpr std::string_view kTensorW8A8Identity = "tensor-row-w8a8@1";
+inline constexpr unsigned kTensorW8A16MaxRows = 16U;
+
+// A single full-K INT32 dot also has to fit with the full signed byte range
+// of an already staged image, irrespective of how its codes were produced.
+inline constexpr unsigned kTensorInt8DotMaxK =
+    static_cast<unsigned>(std::numeric_limits<std::int32_t>::max()) / (128U * 128U);
+
+[[nodiscard]] constexpr TensorActivation tensor_w8a8_activation(
+    TensorWeight weight, DeviceCaps device, unsigned k) noexcept {
+    const bool cuda = device.family == InstructionFamily::nv_blackwell;
+    const bool hip = device.device == Device::rdna3 || device.device == Device::rdna35;
+    if (k == 0U) return TensorActivation::bf16;
+    if (weight == TensorWeight::int8_row && k <= kTensorInt8DotMaxK &&
+        ((cuda && device.supports(MatrixClass::int8)) ||
+         (hip && k % 32U == 0U && device.supports(MatrixClass::iu8))))
+        return TensorActivation::int8_row;
+    if (weight == TensorWeight::e4m3_row && cuda && device.supports(MatrixClass::fp8_e4m3))
+        return TensorActivation::e4m3_row;
+    return TensorActivation::bf16;
+}
+
+[[nodiscard]] constexpr TensorActivation tensor_projection_activation(
+    TensorActivation wide, unsigned rows) noexcept {
+    return rows > kTensorW8A16MaxRows ? wide : TensorActivation::bf16;
+}
+
 struct TensorProjectionCapability {
     std::string_view identity;
     TensorWeight weight;
     InstructionFamily family;
-    unsigned group;
+    unsigned k_alignment;
     bool split_k;
     bool pdl;
 };
@@ -27,6 +56,7 @@ struct TensorProjectionCapability {
 inline constexpr std::array kTensorProjectionCapabilities{
     TensorProjectionCapability{"int8-row-bf16-mma@1", TensorWeight::int8_row, InstructionFamily::nv_blackwell, 0, true, true},
     TensorProjectionCapability{"e4m3-row-bf16-mma@1", TensorWeight::e4m3_row, InstructionFamily::nv_blackwell, 0, true, true},
+    TensorProjectionCapability{"int8-row-bf16-wmma@1", TensorWeight::int8_row, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"q6p32-bf16-wmma@1", TensorWeight::w6_group32, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"q8-0-bf16-wmma@1", TensorWeight::w8_group32, InstructionFamily::rdna_wmma, 32, true, false},
 };
@@ -35,7 +65,7 @@ inline constexpr std::array kTensorProjectionCapabilities{
     TensorWeight weight, DeviceCaps device, unsigned k) noexcept {
     for (const auto& entry : kTensorProjectionCapabilities)
         if (entry.weight == weight && entry.family == device.family && device.supports(MatrixClass::bf16) &&
-            k != 0U && (entry.group == 0U || k % entry.group == 0U))
+            k != 0U && (entry.k_alignment == 0U || k % entry.k_alignment == 0U))
             return &entry;
     return nullptr;
 }
@@ -52,6 +82,14 @@ inline constexpr std::array kTensorProjectionCapabilities{
 // The split geometry is a versioned part of the arithmetic. Keep K
 // partitions independent of live M so a row can move between verify widths.
 inline constexpr unsigned kTensorProjectionMaxRows = 64U;
+
+// W8A8 needs only one byte and a row scale for the activation, without
+// the large output-sized split-K plane. Keep a wide physical pass intact.
+inline constexpr unsigned kTensorW8A8MaxRows = 512U;
+
+[[nodiscard]] constexpr unsigned tensor_projection_chunk_rows(TensorActivation activation) noexcept {
+    return activation == TensorActivation::bf16 ? kTensorProjectionMaxRows : kTensorW8A8MaxRows;
+}
 [[nodiscard]] constexpr unsigned tensor_projection_splits(
     unsigned n, unsigned k, unsigned units, unsigned output_tile) noexcept {
     if (output_tile == 0U || n == 0U || k < 1024U || units == 0U) return 1U;

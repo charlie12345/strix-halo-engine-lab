@@ -3,7 +3,7 @@
 #include "strix/cuda_core/norms.hpp"
 #include "../../../core/pointwise.hpp"
 
-#include "../common.cuh"
+#include "../resident_tail.cuh"
 #include "../step_rows.cuh"
 #include "row_math.cuh"
 #include "../dense/a8_helpers.cuh"
@@ -45,13 +45,14 @@ template <unsigned Width, int NREG>
 __global__ void __launch_bounds__(256)
     rms_bf16_step_kernel(const After<const float> x, GroupedView xv, const std::uint16_t* gain,
                          const After<float> y, float eps, cuda::core::StepRows<Width> binding) {
-    if (!binding.valid(blockIdx.y)) return;
     constexpr auto M = Mode::rms_bf16;
     const GroupedView yv = xv;
     [[maybe_unused]] const GroupedView zv{};
     [[maybe_unused]] const After<const float> z{};
     [[maybe_unused]] constexpr float scale = 1.0F;
+#define STRIX_NORM_STEP_ROWS
 #include "norm_body.inc"
+#undef STRIX_NORM_STEP_ROWS
 }
 
 bool same_shape(const GroupedView& a, const GroupedView& b) { return a.rows == b.rows && a.groups == b.groups && a.n == b.n; }
@@ -122,18 +123,18 @@ cudaError_t rmsnorm_bf16_step(const float* input, const std::uint16_t* gain, flo
     const GroupedView view{grid.y, grid.x, width};
     return cuda::core::dispatch_step_rows(grid.y, [&]<unsigned Width> {
         const auto launch = [&]<int NREG> {
-            rms_bf16_step_kernel<Width, NREG><<<grid, device::decode_geometry::row_threads, 0, stream>>>(
+            return resident_tail::launch(rms_bf16_step_kernel<Width, NREG>, grid,
+                dim3(device::decode_geometry::row_threads), stream,
                 input, view, gain, output, epsilon, cuda::core::StepRows<Width>{descriptor});
         };
         const auto nreg = (width + 255U) / 256U;
-        if (nreg <= 1) launch.template operator()<1>();
-        else if (nreg <= 2) launch.template operator()<2>();
-        else if (nreg <= 4) launch.template operator()<4>();
-        else if (nreg <= 8) launch.template operator()<8>();
-        else if (nreg <= 16) launch.template operator()<16>();
-        else if (nreg <= 24) launch.template operator()<24>();
-        else launch.template operator()<32>();
-        return cudaGetLastError();
+        if (nreg <= 1) return launch.template operator()<1>();
+        if (nreg <= 2) return launch.template operator()<2>();
+        if (nreg <= 4) return launch.template operator()<4>();
+        if (nreg <= 8) return launch.template operator()<8>();
+        if (nreg <= 16) return launch.template operator()<16>();
+        if (nreg <= 24) return launch.template operator()<24>();
+        return launch.template operator()<32>();
     });
 }
 

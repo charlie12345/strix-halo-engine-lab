@@ -15,6 +15,7 @@
 //   context, a second admission retires the first.
 // - Context: a request runs to the private lead's context end (capacity - prompt ids, finish "context").
 // - Admission hooks: named sessions, oversize prompts and unagreed sampling are refused; prepare sets context_tokens.
+#include "strix/serve/proposal_depth.hpp"
 #include "minimax/serve/minimax_cohort.hpp"
 
 #include <algorithm>
@@ -126,7 +127,7 @@ struct FakeEngine {
         taps = on;
         trace.push_back(std::string("T ") + (on ? "1" : "0"));
     }
-    void retire(std::uint32_t mask) { trace.push_back("X " + std::to_string(mask)); }
+    void retire(std::uint64_t mask) { trace.push_back("X " + std::to_string(mask)); }
     // The drafter's block from the anchor at pos: the greedy chain, wrong where (position % 6) == 5. A two-rank call.
     void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
                std::vector<double>& probability) {
@@ -243,8 +244,9 @@ struct FakeEngine {
         last = {{slot, p}};
         return greedy_at(cache[slot], p);
     }
-    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
-        if (rows.empty() || rows.size() > 8U) throw std::logic_error("fake engine: a step holds 1 .. 8 rows");
+    std::uint32_t target_rows = mc::kStepRows;
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
+        if (rows.empty() || rows.size() > target_rows) throw std::logic_error("fake engine: a step exceeds its target workspace");
         if (append != 0U && (!has_drafter || !taps)) throw std::logic_error("fake engine: context appends without taps");
         std::string call = append != 0U ? "S/" + std::to_string(append) : "S";
         for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -418,8 +420,13 @@ void wide_pair_drafts() {
         run_pair(on, reqs, on_options, true);
         const auto band = "MiniMax lane speculation C" + std::to_string(n);
         check(on.follower_error.empty() && on.rank0.trace == on.rank1.trace, band + ": matching rank calls");
-        check(on.rank0.largest_draft_batch == n && on.rank1.largest_draft_batch == n,
-              band + ": all lanes propose in one scheduler round");
+        // Fixed depth: every lane proposes in one round. Priced depth (STRIX_SERVE_DYNAMIC_DRAFT_DEPTH, default on)
+        // may decline lanes at high load, so it only bounds the batch.
+        const bool fixed_depth = !sv::dynamic_draft_depth_enabled();
+        check(on.rank0.largest_draft_batch == on.rank1.largest_draft_batch &&
+              (fixed_depth ? on.rank0.largest_draft_batch == n
+                           : on.rank0.largest_draft_batch >= 1U && on.rank0.largest_draft_batch <= n),
+              band + ": all lanes propose in one scheduler round (fixed depth)");
         check(on.rank0.device_kept > 0U && std::ranges::all_of(on.rank0.step_rows, [](auto rows) { return rows <= mc::kStepRows; }),
               band + ": device drafts accepted using physical target row bounds");
         auto off_options = opts(capacity, false);
@@ -436,6 +443,65 @@ void wide_pair_drafts() {
                   off.results[r.id - 1U].error.empty() && off.results[r.id - 1U].ids == ids,
                   band + ": lane " + std::to_string(r.id) + " ids == solo in both arms");
         }
+    }
+}
+
+void wide_score_rows() {
+    constexpr std::size_t rows = 64U;
+    strix::TokenSampler sampler(strix::TokenSamplingPolicy{.temperature = 1.0F, .top_k = 1U});
+    sv::CohortSample samples[] = {{.lane = 63U, .sampler = &sampler, .position = 17U},
+                                  {.lane = 0U, .sampler = &sampler, .position = 11U}};
+    std::vector<std::size_t> visited;
+    const std::array<float, 2> logits{0.0F, 1.0F};
+    sv::sample_cohort_pair_rows(std::span<sv::CohortSample>(samples), rows, [&](const auto& mask, auto choices, auto out) {
+        sv::sample_pair_rows(mask, true, 0U, logits.size(), choices, out,
+            [&](std::size_t row) { visited.push_back(row); return std::span<const float>(logits); },
+            [](auto, auto) {});
+    });
+    check(visited == std::vector<std::size_t>{0U, 63U}, "wide pair sampling reads only selected rows in order");
+    check(samples[0].token == 1U && samples[1].token == 1U, "wide pair sampling publishes both selected rows");
+}
+
+void wide_target() {
+    constexpr std::uint32_t slots = 64U, width = 8U, rows = slots * width;
+    std::vector<strix::session::SlotRows> windows;
+    for (std::uint32_t slot = 0; slot < slots; ++slot) windows.push_back({slot, width});
+    for (const auto cap : {mc::kStepRows, rows}) {
+        FakeEngine native(0, false, nullptr, 128U, slots);
+        native.target_rows = cap;
+        auto options = opts(native.cap, false);
+        options.lane_spec = sv::PairLaneSpec::speculate;
+        options.step_rows = cap;
+        mc::Decoder decoder(native, options);
+        decoder.allocate_slots(slots);
+        std::vector<std::uint32_t> tokens(rows), pick(rows), expected;
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            const std::uint32_t prompt[] = {slot % 16U};
+            (void)decoder.prefill_slot_first(slot, prompt, true);
+            auto cache = native.cache.at(slot);
+            for (std::uint32_t row = 0; row < width; ++row) {
+                const auto token = (slot + row) % 16U;
+                tokens[slot * width + row] = token;
+                cache[1U + row] = token;
+                expected.push_back(greedy_at(cache, 1U + row));
+            }
+        }
+        // Split arm uses the legacy 2x-slots logical round budget. Cover the
+        // same windows in successive deterministic rounds.
+        for (std::uint32_t first = 0; first < slots;) {
+            const auto count = std::min(slots - first, decoder.max_mixed_round_rows() / width);
+            const auto batch = std::span(windows).subspan(first, count);
+            const auto input = std::span(tokens).subspan(first * width, count * width);
+            const auto output = std::span(pick).subspan(first * width, count * width);
+            decoder.stage_slot_rows(batch, input, output);
+            const std::vector<std::uint32_t> keep(count, width);
+            decoder.commit_slot_rows(batch, input, keep);
+            first += count;
+        }
+        check(native.step_rows.size() == rows / cap &&
+                  std::ranges::all_of(native.step_rows, [=](auto n) { return n == cap; }),
+              "MiniMax C64x8 uses one target forward with 512 reserved rows");
+        check(pick == expected, "MiniMax wide and split picks equal solo");
     }
 }
 
@@ -960,6 +1026,8 @@ void default_route_by_slots() {
 }  // namespace
 
 int main() {
+    wide_target();
+    wide_score_rows();
     default_route_by_slots();
     decoder_contract();
     pair_grouped();

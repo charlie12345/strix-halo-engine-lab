@@ -95,4 +95,24 @@ void run_head_gate_window(Decoder& decoder, std::span<const unsigned> ids, HeadG
         (void)decoder.decode(ids[split + row], logits.subspan(row * vocabulary, vocabulary));
 }
 
+// A draft anchor is the next input at the committed target frontier.
+// Score its first proposal before the target commits that teacher token.
+// The next-token labels and dump layout are the same as for the head gate.
+template <class Decoder, class Draft>
+void run_draft_gate_window(Decoder& decoder, Draft& draft, std::span<const unsigned> ids, unsigned rows,
+                           unsigned vocabulary, std::span<float> logits) {
+    if (rows < 2U || vocabulary == 0U || ids.size() <= rows ||
+        logits.size() % vocabulary != 0U || logits.size() / vocabulary != rows)
+        throw std::invalid_argument("invalid draft gate window shape");
+    decoder.reset_gate_session();
+    draft.restart_sequence();
+    const auto split = ids.size() - rows;
+    (void)decoder.prefill(ids.first(split), {});
+    for (std::size_t row = 0U; row < rows; ++row) {
+        const auto anchor = ids[split + row];
+        draft.gate_logits(anchor, decoder.committed(), logits.subspan(row * vocabulary, vocabulary));
+        (void)decoder.decode(anchor, {});
+    }
+}
+
 }  // namespace strix::session

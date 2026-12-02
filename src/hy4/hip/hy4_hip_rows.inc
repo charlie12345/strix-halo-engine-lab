@@ -74,12 +74,12 @@ struct VrowsGraphKey {
     bool operator==(const VrowsGraphKey&) const = default;
 };
 
-using VrowsGraphs = strix::exec::KeyedWidthGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
+using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
 // One FFN stage per local layer and one output stage, using the same verify arena.
 std::optional<VrowsGraphs> vrows_graphs;
 
 void allocate_verify() {
-    if (strix::envcfg::flag("STRIX_HY4_WIDTH_GRAPHS", false))
+    if (strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
         vrows_graphs.emplace(std::size_t{last - first} + 1U);
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};
@@ -101,7 +101,9 @@ void allocate_verify() {
         vr.usums = alloc<std::uint8_t>(R * (L / 32U) * 4U); vr.upout = alloc<std::uint8_t>(R * K * 2U * I * 4U);
         vr.udcodes = alloc<std::uint8_t>(R * K * I); vr.uddeltas = alloc<std::uint8_t>(R * K * (I / 32U) * 4U);
         vr.udsums = alloc<std::uint8_t>(R * K * (I / 32U) * 4U);
-        vr.uplan = alloc<std::uint8_t>(strix::moe::expert_union::plan_bytes);
+        const auto plan_bytes = strix::moe_core::grouped_decode::selected()
+            ? a8::compact_union_plan_bytes(vr.max, c.top_k, c.experts) : 0U;
+        vr.uplan = alloc<std::uint8_t>(std::max<std::size_t>(plan_bytes, strix::moe::expert_union::plan_bytes));
     }
     vr.routed = alloc<float>(R * h); vr.shared = alloc<float>(R * h);
     vr.dpos = alloc<std::uint32_t>(4U * R);
@@ -482,8 +484,7 @@ void expert_row(std::uint32_t l, const float* z_r, const std::uint32_t* ids_r, f
 // for every r (tests/hip_moe_a8_union_tests.hip); 5 launches per layer instead of 5 x R.
 void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* row_ids = nullptr, std::uint32_t kslots = 0U,
                        float* raw_out = nullptr, const float* input = nullptr) {
-    // A TP share passes its own ids. Wider whole-model forwards use consecutive
-    // tiles of the same shared expert union kernel.
+    // A TP share passes its own ids. The compact plan covers the entire forward.
     const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
     const auto& wu = t(blk(l, "ffn_up_exps.weight"));
     const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -494,7 +495,10 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     const std::uint32_t* const sid = row_ids != nullptr ? row_ids : vr.ids;
     float* const raw = raw_out != nullptr ? raw_out : vr.rawdots;
     const std::uint64_t K = nk, I = c.expert_ff, L = c.latent, n = R;
-    const a8::DeviceBytes plan = dev(vr.uplan, strix::moe::expert_union::plan_bytes);
+    const bool compact = strix::moe_core::grouped_decode::selected();
+    const auto layout = compact ? a8::UnionPlanLayout::compact : a8::UnionPlanLayout::row_mask;
+    const auto plan = dev(vr.uplan, compact ? a8::compact_union_plan_bytes(R, nk, c.experts)
+                                          : strix::moe::expert_union::plan_bytes);
     a8::Request rq;
     rq.enabled = true;
     rq.approved_numerical_identity = a8::numerical_identity_for_gate_type(wg.type);
@@ -504,7 +508,7 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     rq.up_type = wu.type;
     a8::Bindings b{dev(input ? input : vr.z, n * L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, n * K * 4U), dev(vr.ucodes, n * L),
                    dev(vr.udeltas, n * (L / 32U) * 4U), dev(vr.usums, n * (L / 32U) * 4U), dev(ps, 4U), dev(vr.upout, n * K * 2U * I * 4U)};
-    a8::enqueue_probe_union(rq, b, plan, s);
+    a8::enqueue_probe_union(rq, b, plan, s, layout);
     a8::DownRequest dq;
     dq.enabled = true;
     dq.approved_numerical_identity = a8::down_numerical_identity(wd.type);
@@ -514,8 +518,8 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     a8::DownBindings db{dev(vr.upout, n * K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, n * K * 4U), dev(vr.udcodes, n * K * I),
                         dev(vr.uddeltas, n * K * (I / 32U) * 4U), dev(vr.udsums, n * K * (I / 32U) * 4U),
                         dev(raw, n * K * L * 4U), dev(ds, 4U), {0U, 0U}};
-    a8::enqueue_down_activation_quantize_union(dq, db, R, plan, s);
-    a8::enqueue_down_rawdots_union(dq, db, R, plan, s);
+    a8::enqueue_down_activation_quantize_union(dq, db, R, plan, s, layout);
+    a8::enqueue_down_rawdots_union(dq, db, R, plan, s, layout);
 }
 
 // Both weights address rows of the same input and keep the Linear BF16
@@ -571,7 +575,7 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
                               vr.rawdots + r * K * L);
         else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
-            constexpr auto width = strix::moe::expert_union::max_rows;
+            const auto width = strix::moe_core::grouped_decode::selected() ? R : strix::moe::expert_union::max_rows;
             for (std::uint32_t base = 0; base < R; base += width) {
                 const auto at = std::size_t{base};
                 expert_rows_union(l, std::min(width, R - base), vr.ids + at * K, c.top_k,
@@ -756,8 +760,14 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         if (wg.type == kTypeBf16)  // the next-token block (drafter under TP): each row's 8 BF16 slots, the step's form
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), wdt, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
-        else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down)
-            expert_rows_union(l, R, tp.tids, Ks, mine);
+        else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
+            const auto width = strix::moe_core::grouped_decode::selected() ? R : strix::moe::expert_union::max_rows;
+            for (std::uint32_t base = 0; base < R; base += width) {
+                const auto at = std::size_t{base};
+                expert_rows_union(l, std::min(width, R - base), tp.tids + at * Ks, Ks,
+                                  mine + at * Ks * L, vr.z + at * L);
+            }
+        }
         else
             for (std::uint32_t r = 0; r < R; ++r) expert_row(l, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
         glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
@@ -793,7 +803,8 @@ void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_na
 
 template <class Work>
 void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
-    if (!programs || !vrows_graphs->try_launch(*programs, stage_index, s, work)) work();
+    if (!programs) work();
+    else vrows_graphs->run(programs, stage_index, s, work);
 }
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the

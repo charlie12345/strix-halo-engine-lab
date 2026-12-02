@@ -22,7 +22,7 @@
 #include "strix/moe/combine.hpp"
 #include <hip/hip_runtime.h>
 #else
-#include "cuda/core/common.cuh"
+#include "cuda/core/resident_tail.cuh"
 #include "strix/exec/descriptor.hpp"
 #include <cuda_runtime.h>
 #endif
@@ -376,15 +376,22 @@ cudaError_t enqueue_route_wave(const float* logits, const float* bias, std::uint
     if (rows == 0U) return cudaSuccess;
     if (!logits || !bias || !ids || !w || !status || rows > 0x7fffffffU) return cudaErrorInvalidValue;
     const auto shape = checked_route_launch(rows);
-    route_wave_policy_entry<Policy, Math, Traits, Pdl><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(logits, bias, ids, w, status,
-                                                                                      rows);
-    return cudaGetLastError();
+    const auto kernel = route_wave_policy_entry<Policy, Math, Traits, Pdl>;
+    const auto grid = shape.template grid<dim3>(), block = shape.template block<dim3>();
+    if constexpr (!Pdl) {
+        return cuda_core::resident_tail::launch_variants(kernel, route_wave_policy_entry<Policy, Math, Traits, true>,
+            grid, block, shape.shared_bytes, stream, logits, bias, ids, w, status, rows);
+    } else {
+        kernel<<<grid, block, shape.shared_bytes, stream>>>(logits, bias, ids, w, status, rows);
+        return cudaGetLastError();
+    }
 }
 
 template <unsigned Rows, class Policy, class Math, class Traits>
 __global__ __launch_bounds__(kCheckedRouteRowsPerBlock * 32U) void route_wave_step_entry(
     const float* logits, const float* bias, std::uint32_t* ids, float* w, unsigned* status,
-    const exec::StepBlock* step) {
+    const exec::StepBlock* step, bool overlap) {
+    cuda_core::resident_tail::enter_if(overlap);
     static_assert(Traits::checked_status);
     route_wave_body<Policy::value, Math, Traits, BlockRows, true>(logits, bias, ids, w, status, Rows, BlockRows{}, step);
 }
@@ -395,9 +402,9 @@ cudaError_t enqueue_route_wave_step(const float* logits, const float* bias, std:
     static_assert(moe::validate(Policy::value) == nullptr, "route_wave_kernel: invalid policy");
     if (!step || !logits || !bias || !ids || !w || !status) return cudaErrorInvalidValue;
     constexpr auto shape = checked_route_launch(Rows);
-    route_wave_step_entry<Rows, Policy, Math, Traits><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(
+    return cuda_core::resident_tail::launch_step(route_wave_step_entry<Rows, Policy, Math, Traits>,
+        shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream,
         logits, bias, ids, w, status, step);
-    return cudaGetLastError();
 }
 #endif
 

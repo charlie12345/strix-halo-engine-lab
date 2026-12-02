@@ -1,7 +1,12 @@
 #pragma once
 
+#include "strix/serve/cohort_pass_limits.hpp"
+#include "strix/serve/slot_windows.hpp"
+
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -19,6 +24,63 @@
 //
 // Pure host arithmetic: no device types. The backend supplies the cap; the engine runs one append per pass.
 namespace strix::serve {
+
+// Retained rows are already ordered by their hidden-image offsets. Otherwise
+// partition whole accepted windows by replay width, in their commit order.
+template <class Keep, class Single, class Run>
+void for_each_keep_pass(std::span<const Keep> keeps, bool batch, std::uint32_t target_rows,
+                        std::uint32_t replay_rows, Single&& one, Run&& run) {
+    while (!keeps.empty()) {
+        auto pass = keeps;
+        if (const auto pass_end = keeps.front().retained_pass_end; pass_end != 0U) {
+            const auto end = std::ranges::find_if(keeps, [pass_end](const auto& k) { return k.row0 >= pass_end; });
+            pass = keeps.first(static_cast<std::size_t>(end - keeps.begin()));
+            if (pass.empty()) throw std::logic_error("kept rows start outside the retained pass");
+        }
+        if (!batch && pass.front().retained_pass_end == 0U) {
+            for (const auto& keep : pass) one(keep);
+        } else if (!batch || target_rows <= replay_rows) {
+            run(pass);
+        } else {
+            std::vector<session::SlotRows> windows;
+            windows.reserve(pass.size());
+            for (const auto& keep : pass) windows.push_back({keep.slot, keep.keep});
+            for_each_slot_pass(windows, replay_rows, [&](std::size_t first, std::size_t count, std::size_t, std::size_t) {
+                run(pass.subspan(first, count));
+            });
+        }
+        keeps = keeps.subspan(pass.size());
+    }
+}
+
+// Fixed scratch tiles retain their original row order and keep the short final tile.
+template <class Run>
+void for_each_row_tile(unsigned rows, unsigned tile_rows, Run&& run) {
+    if (tile_rows == 0U) throw std::invalid_argument("row tile capacity must be positive");
+    for (unsigned first = 0; first < rows;) {
+        const auto count = std::min(tile_rows, rows - first);
+        run(first, count);
+        first += count;
+    }
+}
+
+// Wide verify keeps each speculative window intact. The binding supplies the
+// window descriptor type and its flags for the shared row partition.
+template <class Spec, class Run>
+void for_each_row_tile(unsigned rows, unsigned tile_rows, const Spec* spec, Run&& run) {
+    if (rows <= tile_rows) {
+        run(0U, rows, spec);
+    } else if (spec) {
+        for (unsigned i = 0; i < spec->nseg; ++i) {
+            const auto& segment = spec->seg[i];
+            const Spec window{segment.slot, segment.n_rep, segment.cur, spec->row_flag + segment.row0,
+                              spec->replay_flag};
+            run(segment.row0, segment.n, &window);
+        }
+    } else {
+        for_each_row_tile(rows, tile_rows, [&](unsigned first, unsigned count) { run(first, count, spec); });
+    }
+}
 
 struct CohortPasses {
     unsigned count = 0U;
@@ -60,54 +122,14 @@ struct CohortRowOrder {
 
 // Order the real prefixes before the padding for a kernel with one active
 // prefix. Preserve the (member, row) destination for every physical row.
-[[nodiscard]] inline CohortRowOrder plan_cohort_row_order(std::span<const CohortRowPrefix> windows) {
-    CohortRowOrder out;
-    std::size_t physical = 0;
-    for (const auto& w : windows) {
-        if (w.active == 0U || w.active > w.physical)
-            throw std::invalid_argument("cohort active rows must fit their window");
-        physical += w.physical;
-    }
-    out.rows.reserve(physical);
-    for (std::size_t member = 0; member < windows.size(); ++member)
-        for (std::size_t row = 0; row < windows[member].active; ++row)
-            out.rows.push_back({member, row});
-    out.active = out.rows.size();
-    for (std::size_t member = 0; member < windows.size(); ++member)
-        for (std::size_t row = windows[member].active; row < windows[member].physical; ++row)
-            out.rows.push_back({member, row});
-    return out;
-}
+[[nodiscard]] CohortRowOrder plan_cohort_row_order(std::span<const CohortRowPrefix> windows);
 
-[[nodiscard]] inline std::vector<CohortChunkPass> plan_cohort_chunk_passes(
+[[nodiscard]] std::vector<CohortChunkPass> plan_cohort_chunk_passes(
     std::span<const std::size_t> chunk_sizes, std::span<const std::size_t> chunks_per_pass,
-    std::size_t member_count) {
-    if (chunk_sizes.empty() || member_count == 0U)
-        throw std::invalid_argument("cohort passes need chunks and members");
-    const std::size_t whole = chunk_sizes.size();
-    if (chunks_per_pass.empty()) chunks_per_pass = std::span(&whole, 1U);
-    std::vector<CohortChunkPass> out;
-    out.reserve(chunks_per_pass.size());
-    std::size_t chunk = 0, member = 0;
-    for (const auto count : chunks_per_pass) {
-        if (count == 0U || count > chunk_sizes.size() - chunk)
-            throw std::invalid_argument("cohort pass exceeds its chunks");
-        const auto first_member = member;
-        for (const auto size : chunk_sizes.subspan(chunk, count)) {
-            if (size == 0U || size > member_count - member)
-                throw std::invalid_argument("cohort chunk exceeds its members");
-            member += size;
-        }
-        out.push_back({chunk, count, first_member, member - first_member});
-        chunk += count;
-    }
-    if (chunk != chunk_sizes.size() || member != member_count)
-        throw std::invalid_argument("cohort passes must cover all chunks and members");
-    return out;
-}
+    std::size_t member_count);
 
 // One cohort decode step through its passes, the transaction every pass-splitting engine runs: the input ids are copied
-// into `snapshot` before the first pass (ids and top may overlap), `run_pass(first, rows, pass_ids, pass_picks)` writes
+// into `snapshot` for split passes (ids and top may overlap), `run_pass(first, rows, pass_ids, pass_picks)` writes
 // each pass's picks into `picks`, and `top` receives the picks only after the last pass finished. A pass that throws
 // calls `retire()` (the engine retires every lane of the cohort, as one batched forward would) and rethrows with `top`
 // untouched.
@@ -115,15 +137,21 @@ template <class RunPass, class Retire>
 void run_cohort_passes(std::span<const unsigned> ids, std::span<unsigned> top, unsigned cap,
                        std::vector<unsigned>& snapshot, std::vector<unsigned>& picks, RunPass&& run_pass,
                        Retire&& retire) {
-    snapshot.assign(ids.begin(), ids.end());
-    picks.assign(ids.size(), 0U);
+    if (ids.size() > top.size() || ids.size() > std::numeric_limits<unsigned>::max())
+        throw std::invalid_argument("cohort pass input and output sizes differ or exceed capacity");
     const auto passes = plan_cohort_passes(static_cast<unsigned>(ids.size()), cap);
+    picks.assign(ids.size(), 0U);
+    if (passes.count > 1U) snapshot.assign(ids.begin(), ids.end());
     try {
-        for (unsigned pass = 0; pass < passes.count; ++pass) {
-            const auto first = passes.first(pass);
-            const auto rows = passes.rows(pass);
-            run_pass(first, rows, std::span<const unsigned>(snapshot).subspan(first, rows),
-                     std::span<unsigned>(picks).subspan(first, rows));
+        if (passes.count == 1U) {
+            run_pass(0U, passes.base, ids, std::span<unsigned>(picks));
+        } else {
+            for (unsigned pass = 0; pass < passes.count; ++pass) {
+                const auto first = passes.first(pass);
+                const auto rows = passes.rows(pass);
+                run_pass(first, rows, std::span<const unsigned>(snapshot).subspan(first, rows),
+                         std::span<unsigned>(picks).subspan(first, rows));
+            }
         }
     } catch (...) {
         retire();

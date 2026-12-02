@@ -1,8 +1,7 @@
 #pragma once
 
-#include "inkling2_mini_resident_decoder.hpp"
-#include "inkling2_mini_resident_dflash.hpp"
-#include "inkling2_mini_resident_dspark.hpp"
+#include "inkling2_mini_resident_model.hpp"
+#include "inkling2_mini_draft_model.hpp"
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_verify_cost.hpp"
 #include "spec/verify/resident_block_pass.hpp"
@@ -21,26 +20,38 @@ namespace strix::inkling2 {
 
 // The single-lane selector uses the slot-0 resident drafters. The
 // multi-lane round reads the committed tap plane and sequence of each slot.
-class MiniServeLaneBinding final : public serve::FixedKvLaneBinding {
+class MiniServeLaneBinding final : public serve::FixedKvLaneBinding, private serve::SpeculativeRoundDraft {
 public:
     // dspark / dflash: the resolved sidecar file / block drafter directory (empty: not bound; at least one is set).
     MiniServeLaneBinding(MiniResidentDecoder& decoder, unsigned positions, const std::string& dspark,
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
                          bool mixed_dspark, bool mixed_dflash)
-        : decoder_(decoder), block_wins_ties_(block_wins_ties), mixed_dspark_(mixed_dspark), mixed_dflash_(mixed_dflash),
+        : decoder_(decoder), block_offer_by_slot_(mixed_dflash ? lane_slots : 0U, kNoOffer),
+          block_wins_ties_(block_wins_ties), mixed_dspark_(mixed_dspark), mixed_dflash_(mixed_dflash),
           tier_(tier) {
         if (!dspark.empty()) dspark_.emplace(decoder, positions, dspark, mixed_dspark ? lane_slots : 1U);
         if (!dflash.empty())
             dflash_.emplace(MiniDFlashTarget{decoder}, dflash, tier, spec::dflash::BlockSplitQualification{},
                             mixed_dflash ? lane_slots : 1U);
         if (!dspark_ && !dflash_) throw std::invalid_argument("served lane binding: no drafter");
+        const bool block_round = mixed_dflash_ && dflash_ && dflash_->batches_lane_drafts();
+        if ((block_round && !mixed_dspark_) ||
+            (serve::resident_round_inputs_enabled() && (block_round || (mixed_dspark_ && dspark_))))
+            decoder_.bind_speculative_round(this);
     }
 
-    ~MiniServeLaneBinding() override { resident_owner_.report(dflash_ && !dflash_->failed() ? "dflash" : "dspark"); }
+    ~MiniServeLaneBinding() override {
+        decoder_.bind_speculative_round(nullptr);
+        if (dflash_ && dflash_->round_reused_drafts() != 0U)
+            std::fprintf(stderr, "Inkling speculative round reused_drafts=%llu\n",
+                         static_cast<unsigned long long>(dflash_->round_reused_drafts()));
+        resident_owner_.report(dflash_ && !dflash_->failed() ? "dflash" : "dspark");
+    }
 
     // Every healthy model drafter is offered alongside the lookup arm.
     [[nodiscard]] std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {
+        resident_owner_.discard_lookahead();
         if (!restart(lane, position)) return {};
         auto* sidecar = dspark_ && !dspark_->failed() ? &*dspark_ : nullptr;
         auto* block = dflash_ && !dflash_->failed() ? &*dflash_ : nullptr;
@@ -51,6 +62,7 @@ public:
     // One drafter (the command line's chain_drafter: the block drafter when bound, else the sidecar).
     [[nodiscard]] spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                     std::uint64_t position) override {
+        resident_owner_.discard_lookahead();
         if (!restart(lane, position)) return nullptr;
         if (dflash_ && !dflash_->failed()) {
             dflash_->start(anchor, static_cast<std::uint32_t>(position));
@@ -92,40 +104,74 @@ public:
                ((mixed_dflash_ && dflash_ && !block_declined_) || (mixed_dspark_ && dspark_ && !dspark_->failed()));
     }
 
+    bool reserve_resident_round(std::span<serve::CohortProposal> lanes) override {
+        resident_sidecar_ = false;
+        if (block_reply_pending_) return false;
+        const bool sampled = std::ranges::any_of(lanes, [](const auto& lane) { return lane.sampler != nullptr; });
+        if (mixed_dflash_ && dflash_ && !block_declined_ && reserve_block_inputs(lanes, sampled)) return true;
+        if (sampled) return false;
+        resident_sidecar_ = mixed_dspark_ && dspark_ && dspark_->reserve_round_inputs(lanes);
+        return resident_sidecar_;
+    }
+
+private:
+    bool reserve_block_inputs(std::span<serve::CohortProposal> lanes, bool sampled) {
+        block_lanes_.clear();
+        const MiniDFlashTarget target{decoder_};
+        for (const auto& lane : lanes) {
+            if (!decoder_.cohort_draft_ready(lane.lane, lane.position) ||
+                (lane.output != serve::CohortOutput::greedy && (!lane.sampler || !dflash_->samples_lane_draft(*lane.sampler))))
+                return false;
+            const auto position = static_cast<unsigned>(lane.position);
+            block_lanes_.push_back({lane.lane, position, lane.pending, std::min(lane.room, dflash_->max_drafts()),
+                                    target.lane_sequence(lane.lane), target.lane_taps(lane.lane, position), lane.sampler});
+        }
+        if (sampled ? !dflash_->reserve_sampled_round_inputs(block_lanes_) : !dflash_->reserve_round_inputs(block_lanes_))
+            return false;
+        for (std::size_t i = 0; i < lanes.size(); ++i) lanes[i].room = block_lanes_[i].count;
+        return true;
+    }
+
+public:
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
+        resident_sidecar_ = false;
+        resident_owner_.discard_lookahead();
+        finish_block_round();
         for (auto& offer : sidecar_proposals_) {
             offer.ids.clear();
             offer.probability.clear();
         }
-        for (auto& offer : block_proposals_) {
-            offer.ids.clear();
-            offer.probability.clear();
-        }
+        std::ranges::fill(block_offer_by_slot_, kNoOffer);
         if (!round_drafts()) return;
 
         if (mixed_dflash_ && dflash_ && !block_declined_) {
             block_lanes_.clear();
             const MiniDFlashTarget target{decoder_};
             for (const auto& lane : lanes) {
-                if (lane.output != serve::CohortOutput::greedy || lane.room == 0U ||
+                if ((lane.output != serve::CohortOutput::greedy && !decoder_.samples_windows_in_round()) ||
+                    lane.room == 0U ||
                     !decoder_.cohort_draft_ready(lane.lane, lane.position)) continue;
                 const auto position = static_cast<unsigned>(lane.position);
+                const auto* sampler = lane.sampler && dflash_->samples_lane_draft(*lane.sampler) ? lane.sampler : nullptr;
                 block_lanes_.push_back({lane.lane, position, lane.pending, std::min(lane.room, dflash_->max_drafts()),
-                    target.lane_sequence(lane.lane), target.lane_taps(lane.lane, position)});
+                    target.lane_sequence(lane.lane), target.lane_taps(lane.lane, position), sampler});
             }
             block_proposals_.resize(block_lanes_.size());
             try {
-                dflash_->draft_lanes(block_lanes_, block_proposals_);
-                if (!reported_block_round_ && block_lanes_.size() > 1U) {
-                    reported_block_round_ = true;
-                    std::fprintf(stderr, "Inkling %s mixed DFlash2 lanes=%zu block_batch=%u\n",
-                                 kMiniBuildBackend.data(), block_lanes_.size(), dflash_->batch_lanes());
+                const bool sidecar = mixed_dspark_ && dspark_ && !dspark_->failed();
+                if (!sidecar && !block_lanes_.empty() && dflash_->batches_lane_drafts()) {
+                    if (dflash_->reuse_round_drafts(block_lanes_, block_proposals_)) {
+                        publish_block_offers();
+                        return;
+                    }
+                    (void)dflash_->enqueue_lane_drafts(block_lanes_);
+                    block_reply_pending_ = true;
+                    return;
                 }
+                dflash_->draft_lanes(block_lanes_, block_proposals_);
+                publish_block_offers();
             } catch (const std::runtime_error& error) {
-                block_declined_ = true;
-                block_lanes_.clear();
-                block_proposals_.clear();
-                std::fprintf(stderr, "Inkling mixed DFlash2 stopped: %s\n", error.what());
+                decline_block_round(error);
             }
         }
 
@@ -154,6 +200,7 @@ public:
 
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& ids,
                  std::vector<double>& probability) override {
+        finish_block_round();
         ids.clear();
         probability.clear();
         if (const auto* offer = block_offer(lane)) {
@@ -168,10 +215,77 @@ public:
     }
 
 private:
-    [[nodiscard]] const MiniResidentDFlash::LaneOffer* block_offer(unsigned lane) const {
+    std::uint64_t prepare(std::span<const ::strix::session::SlotRows> windows,
+                          std::span<const std::uint32_t> ids, bool resident) override {
+        if (resident && resident_sidecar_) {
+            dspark_->enqueue_resident_round();
+            return std::uint64_t{1} << 63U;  // DSpark binds no next-draft graph tail.
+        }
+        if (!dflash_ || block_declined_ || block_reply_pending_ || (!resident && mixed_dspark_)) return 0U;
+        return dflash_->prepare_round_lookahead(windows, ids, decoder_.cohort_draft_tap_rows(), resident);
+    }
+
+    [[nodiscard]] serve::ResidentRoundInputs resident_inputs() const override {
+        return resident_sidecar_ ? dspark_->resident_round_inputs() : dflash_->resident_round_inputs();
+    }
+    [[nodiscard]] serve::ResidentRoundInputs enqueue_sampled_inputs() override {
+        return dflash_->enqueue_sampled_round_inputs();
+    }
+    void finish_sampled_inputs(std::span<const ::strix::session::SlotRows> windows,
+                               std::span<const std::uint32_t> usable) noexcept override {
+        dflash_->finish_sampled_round_inputs(windows, usable);
+    }
+
+    void enqueue(const core::CohortGreedyPrefix& prefix, const core::ResidentGreedy& greedy, bool resident) override {
+        if (!resident || !resident_sidecar_) dflash_->enqueue_round_lookahead(prefix, greedy, resident);
+    }
+    void enqueue_draft(bool capturing, bool resident) override {
+        if (!resident || !resident_sidecar_) dflash_->enqueue_round_drafts(capturing, resident);
+    }
+    void submitted(bool resident) noexcept override {
+        if (!resident || !resident_sidecar_) dflash_->round_drafts_submitted(resident);
+    }
+    void finish_resident_inputs(std::span<const ::strix::session::SlotRows> windows,
+                                std::span<const std::uint32_t> usable, bool consumed) override {
+        if (resident_sidecar_) dspark_->finish_resident_round_inputs(windows, usable, consumed);
+        else dflash_->finish_resident_round_inputs(windows, usable);
+        resident_sidecar_ = false;
+    }
+
+    void finish_block_round() {
+        if (!block_reply_pending_) return;
+        block_reply_pending_ = false;
+        try {
+            dflash_->finish_lane_drafts(block_proposals_);
+            publish_block_offers();
+        } catch (const std::runtime_error& error) {
+            decline_block_round(error);
+        }
+    }
+
+    void publish_block_offers() {
         for (std::size_t i = 0; i < block_lanes_.size(); ++i)
-            if (block_lanes_[i].slot == lane && !block_proposals_[i].ids.empty()) return &block_proposals_[i];
-        return nullptr;
+            block_offer_by_slot_.at(block_lanes_[i].slot) = i;
+        if (!reported_block_round_ && block_lanes_.size() > 1U) {
+            reported_block_round_ = true;
+            const auto sampled = std::ranges::count_if(block_lanes_, [](const auto& job) { return job.sampler != nullptr; });
+            std::fprintf(stderr, "Inkling %s mixed DFlash2 lanes=%zu block_batch=%u sampled=%zu\n",
+                         kMiniBuildBackend.data(), block_lanes_.size(), dflash_->batch_lanes(),
+                         static_cast<std::size_t>(sampled));
+        }
+    }
+
+    void decline_block_round(const std::runtime_error& error) {
+        block_declined_ = true;
+        block_lanes_.clear();
+        block_proposals_.clear();
+        std::fprintf(stderr, "Inkling mixed DFlash2 stopped: %s\n", error.what());
+    }
+
+    [[nodiscard]] const MiniResidentDFlash::LaneOffer* block_offer(unsigned lane) const {
+        if (lane >= block_offer_by_slot_.size()) return nullptr;
+        const auto index = block_offer_by_slot_[lane];
+        return index == kNoOffer || block_proposals_[index].ids.empty() ? nullptr : &block_proposals_[index];
     }
 
     static void copy_offer(const spec::LaneDraftOffer& offer, std::uint32_t room, std::vector<std::uint32_t>& ids,
@@ -199,6 +313,8 @@ private:
     std::vector<MiniResidentDSpark::RoundOffer> sidecar_proposals_;
     std::vector<MiniResidentDFlash::LaneOffer> block_proposals_;
     std::vector<MiniResidentDFlash::LaneRequest> block_lanes_;
+    static constexpr auto kNoOffer = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> block_offer_by_slot_;
     std::vector<serve::CohortProposal> sidecar_lanes_;
     const bool price_round_drafts_ = serve::mixed_row_cost_enabled();
     bool block_wins_ties_;
@@ -206,6 +322,8 @@ private:
     bool mixed_dflash_;
     profile::Name tier_;
     spec::ResidentBlockOwner resident_owner_;
+    bool resident_sidecar_ = false;
+    bool block_reply_pending_ = false;
     bool block_declined_ = false;
     bool reported_block_round_ = false;
     bool reported_sidecar_round_ = false;

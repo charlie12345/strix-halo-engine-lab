@@ -54,7 +54,7 @@ struct GenericEngine::Impl {
         : declaration(std::move(model)), vocabulary(declaration.symbols.value[vocab_index]),
           images(std::move(binding.images)), tier(resolution.profile),
           state_rows(std::move(binding.state_rows)) {
-        if (!binding.context || binding.context > kStepMaxRows || !binding.slots ||
+        if (!binding.context || binding.context > kStepMaskRows || !binding.slots ||
             !vocabulary || vocabulary > session::kEmbedIdBit || declaration.stages.select_after ||
             declaration.stages.group || !images || !binding.kernels || !binding.buffers || !binding.plan ||
             !state_rows || (resolution.is_turbo() && !resolution.engine))
@@ -118,10 +118,10 @@ struct GenericEngine::Impl {
     [[nodiscard]] std::uint32_t slots() const { return physical->plan().slots; }
 
     [[nodiscard]] std::vector<session::AdvanceResult> run(std::span<const session::AdvanceItem> items, Mode mode) {
-        if (items.size() > std::min(slots(), kStepMaxRows)) throw std::invalid_argument("generic CPU batch limit");
+        if (items.size() > std::min(slots(), kStepMaskRows)) throw std::invalid_argument("generic CPU batch limit");
         std::vector<session::AdvanceResult> results(items.size());
         std::vector<Work> work(items.size());
-        std::array<std::uint32_t, kStepMaxRows> seen{};
+        std::array<std::uint32_t, kStepMaskRows> seen{};
         std::size_t count = 0;
         for (const auto& item : items) {
             auto& w = work[count];
@@ -183,12 +183,12 @@ struct GenericEngine::Impl {
     }
 
     void run_phase(std::span<Work> work, bool decoding, Mode mode) {
-        std::array<Work*, kStepMaxRows> group{};
+        std::array<Work*, kStepMaskRows> group{};
         std::size_t size = 0, rows = 0;
         for (auto& w : work) {
             auto& out = w.result->output;
             if (w.decode != decoding || out.finish != FinishReason::none || (!decoding && w.input.empty())) continue;
-            if (rows + w.input.size() > kStepMaxRows) {
+            if (rows + w.input.size() > kStepMaskRows) {
                 submit(std::span(group).first(size), static_cast<std::uint32_t>(rows), decoding);
                 size = rows = 0;
             }
@@ -211,7 +211,7 @@ struct GenericEngine::Impl {
         const ProgramKey key{.phase = decoding ? Phase::decode : Phase::prefill,
                              .rows = decoding ? std::bit_ceil(width) : width, .tier = tier};
         const auto& program = compiler->get(key);
-        std::array<StepRow, kStepMaxRows> rows{};
+        std::array<StepRow, kStepMaskRows> rows{};
         std::uint32_t index = 0;
         for (const auto* w : group) {
             const auto first = index;
@@ -235,7 +235,7 @@ struct GenericEngine::Impl {
         auto space = workspace.size();
         const auto arena = std::span(static_cast<std::byte*>(std::align(alignment, bytes, address, space)), bytes);
         CpuExecutor executor(arena);
-        std::array<RowOut, kStepMaxRows> picks{};
+        std::array<RowOut, kStepMaskRows> picks{};
         const auto ticket = executor.submit(program, {std::span(rows).first(width)});
         executor.wait(ticket, std::span(picks).first(key.rows));
 
@@ -315,7 +315,7 @@ session::KvStore& GenericEngine::store() noexcept { return *impl_->kv; }
 
 session::Capabilities GenericEngine::caps() const {
     return {.max_context = impl_->context(), .max_slots = impl_->slots(),
-            .max_batch = std::min(impl_->slots(), kStepMaxRows), .batch_prefill = true,
+            .max_batch = std::min(impl_->slots(), kStepMaskRows), .batch_prefill = true,
             .batch_decode = true, .lane_cancellation = true, .external_append = true,
             .lane_resume = true, .mixed_advance = true, .turn_commit = true};
 }

@@ -54,8 +54,10 @@ struct Graph {
     }
 };
 
+template <std::size_t m = 3U>
 void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
-    constexpr std::size_t m = 3U, n = 11U, k = 35U, a_pitch = k + 3U, b_pitch = k + 1U, out_pitch = n + 6U;
+    constexpr std::size_t n = 11U, k = m > 16U ? 96U : 35U;
+    constexpr std::size_t a_pitch = k + (m > 16U ? 4U : 3U), b_pitch = k + (m > 16U ? 2U : 1U), out_pitch = n + 6U;
     constexpr float untouched = -1234.0F, cap = 7.0F;
     std::array<std::uint16_t, m * a_pitch> activation{};
     std::array<std::uint8_t, n * b_pitch> codes{};
@@ -90,9 +92,10 @@ void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
         {db.data, ds.data, nullptr, nullptr, b_pitch, 0U, 2U * sizeof(float)},
         {dy.data, out_pitch * sizeof(float)}, m, n, k};
 
-    const auto launch = [&](std::size_t splits, bool pdl, lp::RowWeightEpilogue epilogue, bool captured) {
+    const auto launch = [&](std::size_t splits, bool pdl, lp::RowWeightEpilogue epilogue, bool captured, bool reuse = false) {
         gpu::RowWeightLaunch binding;
-        check(gpu::prepare_row_weight(contract, lp::row_weight_plan(m, n, k, splits), pdl, binding));
+        check(gpu::prepare_row_weight(contract, lp::row_weight_plan(m, n, k, splits), pdl, binding, reuse ? 1U : 0U));
+        if (reuse) require(binding.reuse_producer != nullptr, "bind the paired warp producer");
         const auto identity = gpu::row_weight_execution_identity(binding, epilogue);
         const lp::Resolution<lp::GemmQContract> resolution{{contract, identity, lp::row_weight_matrix(contract),
             lp::Tier::fast, true, false, true}, lp::Body::native};
@@ -125,8 +128,13 @@ void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
     const auto b = launch(3U, false, lp::RowWeightEpilogue::raw, false);
     const auto c = launch(3U, true, lp::RowWeightEpilogue::raw, false);
     const auto soft = launch(3U, false, lp::RowWeightEpilogue::bf16_softcap, false);
-    const auto replay = exercise_graph ? launch(3U, true, lp::RowWeightEpilogue::raw, true) : c;
+    const auto replay = exercise_graph ? launch(3U, true, lp::RowWeightEpilogue::raw, true, m > 16U) : c;
     require(b == c && c == replay, "split reduction PDL and capture parity");
+    if constexpr (m > 16U) {
+        require(a == launch(1U, false, lp::RowWeightEpilogue::raw, false, true), "paired warp parity");
+        require(b == launch(3U, false, lp::RowWeightEpilogue::raw, false, true), "paired warp split-K parity");
+        require(soft == launch(3U, false, lp::RowWeightEpilogue::bf16_softcap, false, true), "paired warp epilogue parity");
+    }
     const lp::Resolution<lp::GemmQContract> fallback{{contract, "mixed-test", lp::row_weight_matrix(contract),
         lp::Tier::fast, false, true, false, 0U, "bf16-widen-test", true}, lp::Body::dequant_bf16};
     dy.put(initial);
@@ -172,12 +180,16 @@ int main() try {
         const Graph fixture;
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true);
         std::cout << "TENSOR_PROJECTION CUDA PASS\n";
     }
     exercise(lp::Format::bf16, lp::int8_row_weight, true);
     exercise(lp::Format::bf16, lp::e4m3_row_weight, false);
     exercise(lp::Format::fp16, lp::int8_row_weight, false);
     exercise(lp::Format::fp16, lp::e4m3_row_weight, false);
+    exercise<33U>(lp::Format::bf16, lp::int8_row_weight, true);
+    exercise<33U>(lp::Format::bf16, lp::e4m3_row_weight, false);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

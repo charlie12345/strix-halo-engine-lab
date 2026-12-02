@@ -32,6 +32,10 @@ public:
     // same transform share one kernel sequence (plan_device_sample_enqueues) and the call waits once; the tokens
     // equal one decide call per group.
     [[nodiscard]] std::vector<TokenDecision> decide(std::span<const DeviceSampleGroup> groups,void* stream);
+    // One completion for the whole call. A window with a device error asks its caller
+    // to retry on its existing path; errors in unreachable rows are ignored.
+    void decide_windows(std::span<const DeviceSampleWindow> windows,
+                        std::span<spec::SampledWindowResult> results, void* stream);
     // Enqueue a linear decision over resident logits and q. The result stays
     // on device. The policy, width and mode are fixed for a capture; request
     // RNG and lease are read at replay. The caller holds the checkpoint.

@@ -296,12 +296,12 @@ void test_radix_order() {
             case 2: score[i] = -static_cast<float>(i % 20U) * 0.042F; break;
             default: score[i] = i < 7U ? static_cast<float>(i) : std::numeric_limits<float>::infinity(); break;
             }
-            if (std::isfinite(score[i])) reference.offer(score[i] == 0.0F ? 0.0F : score[i], i, k);
+            if (std::isfinite(score[i])) reference.offer(score[i], i, k);
             keys[i] = rank_key(score[i], i);
         }
         std::partial_sort(keys.begin(), keys.begin() + k, keys.end(), std::greater<>{});
         for (unsigned i = 0; i < k; ++i) {
-            const float value = rank_value(keys[i]);
+            const float value = rank_value(keys[i], score.data());
             expect(reference.id[i] == rank_id(keys[i]), "radix key preserves exact order and lower-ID ties");
             expect(std::memcmp(&value, &reference.value[i], sizeof(value)) == 0, "radix key preserves FP32 or canonical padding");
         }
@@ -338,6 +338,56 @@ void test_conv() {
         // Row 0 reads only itself (no row before the anchor row).
         expect(out[0] == (decode_bf16(base[std::size_t{side} * taps * width]) +
                           delta[side * taps * groups]) * in[0], "row 0 sees tap 0 only");
+    }
+}
+
+void test_batched_conv() {
+    constexpr unsigned blocks = 3U, rows = 4U, width = 12U, taps = 3U, group = 4U;
+    constexpr unsigned delta_width = 2U * taps * width / group;
+    constexpr std::size_t stride = rows * width;
+    std::array<float, blocks * stride> input{}, expected{}, result{};
+    std::array<float, blocks * rows * delta_width> delta{};
+    std::array<std::uint16_t, 2U * taps * width> base{};
+    std::mt19937 rng(26U);
+    std::uniform_real_distribution<float> sample(-4.0F, 4.0F);
+    for (auto& value : input) value = sample(rng);
+    for (auto& value : delta) value = sample(rng);
+    for (auto& value : base) value = to_bf16(sample(rng));
+
+    for (unsigned side = 0U; side < 2U; ++side) {
+        for (unsigned block = 0U; block < blocks; ++block)
+            run(stride, GroupedConv<std::uint16_t, true>{input.data() + block * stride,
+                base.data(), delta.data() + block * rows * delta_width, expected.data() + block * stride,
+                width, taps, group, side});
+        run(result.size(), GroupedConvBlocks{{input.data(), base.data(), delta.data(), result.data(),
+            width, taps, group, side}, rows, delta_width});
+        expect(std::memcmp(result.data(), expected.data(), sizeof(result)) == 0,
+               "batched convolution preserves bits and restarts its tap history in each block");
+    }
+}
+
+void test_widen_round_taps() {
+    constexpr unsigned rows = 4U, width = 3U;
+    std::array<std::uint16_t, 8U * width> tap_data{};
+    for (std::size_t i = 0; i < tap_data.size(); ++i) tap_data[i] = to_bf16(static_cast<float>(i) - 13.0F);
+    using strix::spec::RoundDraftNext;
+    const std::array<RoundDraftNext, 3U> next{{
+        {{tap_data.data(), 3U, 4U, 7U, 5U}, {}},
+        {{nullptr, 700U, 0U, 700U, 9U}, {}},
+        {{tap_data.data(), 2U, 1U, 3U, 6U}, {}},
+    }};
+    constexpr std::size_t stride = rows * width;
+    std::array<float, next.size() * stride> result{};
+    result.fill(-17.0F);
+    run(result.size(), WidenRoundTaps{next.data(), result.data(), rows, width});
+    for (std::size_t lane = 0; lane < next.size(); ++lane) {
+        const auto& context = next[lane].context;
+        for (std::size_t i = 0; i < stride; ++i) {
+            const auto expected = i / width < context.tap_rows
+                ? decode_bf16(tap_data[context.tap_begin * width + i]) : 0.0F;
+            expect(std::bit_cast<std::uint32_t>(result[lane * stride + i]) == std::bit_cast<std::uint32_t>(expected),
+                   "batched tap widening uses each lane's live rows and zeros the pad");
+        }
     }
 }
 
@@ -420,6 +470,117 @@ void test_selector() {
            "a vacant top-k entry is rejected before indexing a codebook");
 }
 
+void test_batched_proposals() {
+    constexpr unsigned lanes = 64U, depth = 7U, block = depth + 1U;
+    constexpr unsigned K = 4U, width = 8U, rank = 8U, vocab = 251U;
+    constexpr unsigned heads = lanes * depth;
+    std::vector<LaneInput> input(lanes);
+    std::vector<std::uint16_t> embedding(vocab * width), codebook(vocab * rank);
+    std::vector<float> unary(heads * K), hidden(heads * rank);
+    std::vector<std::uint32_t> candidates(heads * K);
+    for (unsigned i = 0; i < embedding.size(); ++i) embedding[i] = to_bf16(static_cast<float>(i));
+    for (unsigned i = 0; i < codebook.size(); ++i) codebook[i] = to_bf16(static_cast<float>(i % 31U) / 32.0F);
+    for (unsigned i = 0; i < unary.size(); ++i) {
+        unary[i] = static_cast<float>(i % 7U) / 4.0F;
+        candidates[i] = i % vocab;
+    }
+    for (unsigned i = 0; i < hidden.size(); ++i) hidden[i] = static_cast<float>(i % 9U) / 8.0F;
+    for (unsigned i = 0; i < lanes; ++i) {
+        input[i] = {i * 3U, i * 769U + 1U, i % depth + 1U, i % 3U == 0U ? 0.0 : 0.6,
+                    strix::speculation_rng_detail::identity_key({17U + i, 1U, 2U}), i % 5U == 0U};
+    }
+
+    std::vector<float> packed(lanes * block * width), baseline(packed.size()), head(heads * width);
+    run(packed.size(), EmbedBlocks{{embedding.data(), 0U, vocab - 1U, width, packed.data()}, input.data(), block});
+    for (unsigned i = 0; i < lanes; ++i)
+        run(block * width, EmbedBlock{embedding.data(), input[i].anchor, vocab - 1U, width,
+                                     baseline.data() + i * block * width});
+    expect(packed == baseline, "batch embedding is identical to individual blocks");
+    // Two disjoint launch ranges cover the packed prefix. The second range
+    // starts in the middle of the work image, with larger source positions.
+    std::fill(packed.begin(), packed.end(), -1.0F);
+    const TapBlock first_taps{{{embedding.data(), nullptr, nullptr, 0U, 3U},
+                          {embedding.data() + 6U * width, nullptr, nullptr, 2U, 29U}}, 2U, 5U};
+    const TapBlock second_taps{{{embedding.data() + 20U * width, nullptr, nullptr, 5U, 1031U}}, 1U, 1U};
+    run(first_taps.rows * width, WidenTapBlock{first_taps, width, packed.data()});
+    run(second_taps.rows * width, WidenTapBlock{second_taps, width, packed.data()});
+    const std::array<unsigned, 6U> source_rows{0U, 1U, 6U, 7U, 8U, 20U};
+    for (unsigned row = 0U; row < source_rows.size(); ++row)
+        for (unsigned col = 0U; col < width; ++col)
+            expect(packed[row * width + col] == decode_bf16(embedding[source_rows[row] * width + col]),
+                   "tap packing respects ragged source ranges and destination offsets");
+    expect(packed[source_rows.size() * width] == -1.0F, "tap packing leaves the tail untouched");
+    std::iota(packed.begin(), packed.end(), 0.0F);
+    run(head.size(), PackHeadRows{packed.data(), head.data(), block, depth, width});
+    for (unsigned i = 0; i < lanes; ++i)
+        expect(std::equal(head.data() + i * depth * width, head.data() + (i + 1U) * depth * width,
+                          packed.data() + (i * block + 1U) * width), "head rows skip each block anchor");
+
+    unsigned failure = 0U;
+    std::vector<float> scores(heads * K * K), scores_ref(scores.size());
+    run(scores.size(), BatchEdgeScores{{unary.data(), candidates.data(), hidden.data(), codebook.data(),
+        codebook.data(), 0U, vocab, K, rank, 20.0F, false, scores.data(), &failure}, input.data(), depth});
+    for (unsigned i = 0; i < lanes; ++i) {
+        const auto first = i * depth;
+        run(depth * K * K, EdgeScores{unary.data() + first * K, candidates.data() + first * K,
+            hidden.data() + first * rank, codebook.data(), codebook.data(), input[i].anchor, vocab, K, rank,
+            20.0F, false, scores_ref.data() + first * K * K, &failure});
+    }
+    expect(failure == 0U && scores == scores_ref, "batch edge scores retain anchor, predecessor and arithmetic");
+
+    std::array<std::uint32_t, heads> greedy{}, picked{};
+    std::array<float, heads> greedy_claim{}, claims{};
+    const BatchPaths<false> ordered{scores.data(), candidates.data(), input.data(), depth, K, vocab,
+                                   greedy.data(), greedy_claim.data(), &failure};
+    run(lanes, ordered);
+    const BatchPaths<true> sampled{scores.data(), candidates.data(), input.data(), depth, K, vocab,
+                                  picked.data(), claims.data(), &failure};
+    for (unsigned i = lanes; i-- > 0U;) sampled(i);
+    for (unsigned i = 0; i < lanes; ++i) {
+        const auto first = i * depth;
+        std::array<std::uint32_t, depth> ids{};
+        std::array<float, depth> expected_claim{};
+        const auto* edges = scores.data() + first * K * K;
+        const auto* cols = candidates.data() + first * K;
+        GreedyPath{edges, cols, depth, K, ids.data(), expected_claim.data()}(0U);
+        expect(std::equal(ids.begin(), ids.end(), greedy.data() + first) &&
+               std::equal(expected_claim.begin(), expected_claim.end(), greedy_claim.data() + first),
+               "greedy batch preserves proposal IDs and confidence bytes");
+        const auto& lane = input[i];
+        if (lane.temperature == 0.0) {
+            expect(std::equal(ids.begin(), ids.end(), picked.data() + first), "sampled batch preserves greedy neighbors");
+            continue;
+        }
+        strix::exec::ResidentDraftVerifyInput resident{};
+        resident.lease.generation = 1U;
+        resident.frontier = lane.position;
+        resident.rng_key = lane.rng_key;
+        resident.context = lane.position + block;
+        resident.remaining = block;
+        strix::ResidentTokenDraftBatch sample{};
+        std::array<std::uint32_t, depth * K> support{};
+        std::array<double, depth * K> probability{};
+        SamplePath{edges, cols, lane.count, K, vocab, lane.temperature, true, lane.argmax, &resident, ids.data(),
+                   support.data(), probability.data(), &sample, &failure}(0U);
+        expect(failure == 0U && sample.count == lane.count &&
+               std::equal(ids.begin(), ids.begin() + lane.count, picked.data() + first),
+               "batch draw matches the resident sampler at the same seed and position");
+        for (unsigned row = 0U; row < lane.count; ++row) {
+            const auto draft = sample.rows[row];
+            const auto* end = draft.distribution.tokens + K;
+            const auto* found = std::find(draft.distribution.tokens, end, draft.token);
+            expect(found != end && claims[first + row] == static_cast<float>(draft.distribution.probabilities[found - draft.distribution.tokens]),
+                   "sampled draft publishes the probability of its chosen token");
+        }
+        for (unsigned row = lane.count; row < depth; ++row)
+            expect(picked[first + row] == 0U && claims[first + row] == 0.0F, "sampled lane leaves a zero-padded tail");
+    }
+
+    input[1].temperature = std::numeric_limits<double>::quiet_NaN();
+    sampled(1U);
+    expect(failure != 0U, "invalid draft sampling parameters flag the reply");
+}
+
 }  // namespace
 
 int main() {
@@ -429,7 +590,10 @@ int main() {
     test_top_k();
     test_radix_order();
     test_conv();
+    test_batched_conv();
+    test_widen_round_taps();
     test_selector();
+    test_batched_proposals();
     if (failures) {
         std::fprintf(stderr, "spec_dflash_rows_tests: %d failures\n", failures);
         return 1;

@@ -3,7 +3,9 @@ from pathlib import Path
 import re
 
 root = Path(__file__).resolve().parents[2]
-hip = (root / "src/qwen35/hip/engine.hip").read_text()
+hip_root = root / "src/qwen35/hip"
+hip = "\n".join((hip_root / f"engine{suffix}").read_text()
+                for suffix in (".hip", "_impl.hpp", "_decode.hip", "_prefill.hip", "_verify.hip"))
 assert "g_wide" not in hip
 # All HIP MTP routes must bind the extracted core kernels, including the host-fed path.
 for retired in ("embed_kernel", "concat2_kernel"):
@@ -18,13 +20,16 @@ for line in impl.splitlines():
     if "linear(" in line or "glu(" in line:
         assert line.rstrip().endswith(", stream, wide, iu4);")  # every dense call carries both engine-owned scratches
 
-cuda = (root / "src/qwen35/cuda/engine.cu").read_text()
-assert cuda.index("pf.sl.clear();") < cuda.index("allocations.clear();")
+cuda_root = root / "src/qwen35/cuda"
+cuda = (cuda_root / "engine.cu").read_text()
+state = (cuda_root / "engine_impl.cuh").read_text()
+assert state.index("pf.sl.clear();") < state.index("allocations.clear();")
 for name in ("CudaEngine::from_gguf(", "CudaEngine::synthetic("):
     factory = cuda[cuda.index(name):]
     assert factory.index("opt.prefill_slots < 1 || opt.prefill_slots > 2") < factory.index("P.opt = opt;")
-assert "prefill effective slots:" in cuda and "prefill-admission:" in cuda
-assert "dense_big_fast8_supported()" in cuda
+prefill = (cuda_root / "engine_prefill.cu").read_text()
+assert "prefill effective slots:" in prefill and "prefill-admission:" in cuda
+assert "dense_big_fast8_supported()" in prefill
 big = (root / "src/cuda/core/dense/dense_big.cu").read_text()
 assert "get_table(S, mode," in big
 assert '#include "../lowprec/bound_fp8.cuh"' in big
@@ -55,11 +60,12 @@ for marker, guard in (("cudaError_t dense_big_split(", "f8"), ("cudaError_t dens
     assert function.index(f"if ({guard} && !dense_big_fast8_supported())") < function.index("Scratch& S")
 print("engine ownership, dispatch wiring, slot bounds and FAST8 guards: PASS")
 # Every main-session window entry runs the shared input prologue (bounds + decode_attn8 shadow catch-up) before run_rows.
-calls = [m.start() for m in re.finditer(r"\brun_rows\(rows, want\)", cuda)]
+windows = (cuda_root / "engine_decode.cu").read_text() + (cuda_root / "engine_verify.cu").read_text()
+calls = [m.start() for m in re.finditer(r"\brun_rows\(rows, want\)", windows)]
 assert len(calls) >= 2, "expected forward and forward_fed to reach run_rows"
 for call in calls:
-    header = max(cuda.rfind("\n    RowsOut ", 0, call), cuda.rfind("\n    void ", 0, call))
-    entry = cuda[header:call]
+    header = windows.rfind("\nRowsOut CudaEngine::Impl::", 0, call)
+    entry = windows[header:call]
     assert "window_prologue(rows);" in entry, "a run_rows entry skips window_prologue: " + entry[:80].strip()
-assert cuda.count("decode8_catch_up();") == 1, "the decode_attn8 catch-up belongs to window_prologue only"
+assert windows.count("decode8_catch_up();") == 1, "the decode_attn8 catch-up belongs to window_prologue only"
 print("window entries share the input prologue: PASS")

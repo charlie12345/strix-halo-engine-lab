@@ -6,6 +6,10 @@
 namespace strix::pair {
 
 #if defined(__HIP__)
+__device__ __forceinline__ std::uint64_t device_sequence(std::uint64_t sequence, const std::uint64_t* base) {
+    return base ? sequence + *base : sequence;
+}
+
 // Called by every thread of each workgroup that stores the partial, after its last store and in workgroup-uniform
 // control flow. `done` = the units of the partial this workgroup completed (workgroup-uniform), `total` = the units
 // of the whole partial. The workgroup that completes the count publishes.
@@ -17,7 +21,7 @@ __device__ __forceinline__ void producer_publish(const ProducerPublish& t, unsig
         if (old + done == total) {
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
             __hip_atomic_store(t.counter, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(t.flag, t.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(t.flag, device_sequence(t.sequence, t.sequence_base), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
 }

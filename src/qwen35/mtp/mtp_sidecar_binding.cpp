@@ -1,4 +1,4 @@
-#include "strix/qwen35/mtp/mtp_sidecar_binding.hpp"
+#include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include <algorithm>
 #include <array>
 #include <limits>

@@ -12,8 +12,10 @@ void enqueue_down_activation_quantize(const DownRequest&,const DownBindings&,hip
 void enqueue_down_rawdots(const DownRequest&,const DownBindings&,hipStream_t);
 // Union rows form (validate_down_union): R <= 8 rows, K-quant down (Q4_K / Q6_K); plan = the one enqueue_probe_union wrote.
 // Bitwise those of R enqueue_down_activation_quantize / enqueue_down_rawdots calls; each distinct expert read once.
-void enqueue_down_activation_quantize_union(const DownRequest&,const DownBindings&,std::uint32_t rows,DeviceBytes plan,hipStream_t);
-void enqueue_down_rawdots_union(const DownRequest&,const DownBindings&,std::uint32_t rows,DeviceBytes plan,hipStream_t);
+void enqueue_down_activation_quantize_union(const DownRequest&,const DownBindings&,std::uint32_t rows,DeviceBytes plan,hipStream_t,
+                                            UnionPlanLayout layout = UnionPlanLayout::row_mask);
+void enqueue_down_rawdots_union(const DownRequest&,const DownBindings&,std::uint32_t rows,DeviceBytes plan,hipStream_t,
+                                            UnionPlanLayout layout = UnionPlanLayout::row_mask);
 // Same rawdots, plus the ordered expert-slot merge, finite test, commit and first-error publication inside the
 // same launch (strix/moe_slot_merge.hpp): bitwise the incumbent separate serial tail, so the caller enqueues no
 // tail. tickets: moe_slot_merge::ticket_words(hidden) words, zero on entry (the caller's prologue clears them);

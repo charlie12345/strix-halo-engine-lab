@@ -27,6 +27,10 @@ public:
     // same transform share one kernel sequence (plan_device_sample_enqueues) and the call waits once; the tokens
     // equal one decide call per group.
     [[nodiscard]] std::vector<TokenDecision> decide(std::span<const DeviceSampleGroup> groups,void* stream);
+    // One completion for the whole call. A window with a device error asks its caller
+    // to retry on its existing path; errors in unreachable rows are ignored.
+    void decide_windows(std::span<const DeviceSampleWindow> windows,
+                        std::span<spec::SampledWindowResult> results, void* stream);
     void enqueue_resident(const TokenSamplingPolicy&, SampledAcceptance, const ResidentSampleRows&, void* stream);
     [[nodiscard]] std::uint64_t host_fallbacks() const noexcept;
     struct Impl; // also used by the testing functions

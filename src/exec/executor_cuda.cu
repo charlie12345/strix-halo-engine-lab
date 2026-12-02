@@ -27,7 +27,7 @@ using cuda_detail::node_kind;
 
 constexpr std::uint32_t max_steps = 8;
 constexpr std::size_t max_tickets = 8;
-constexpr auto max_rows = kStepMaxRows;
+constexpr auto max_rows = kStepMaskRows;
 static_assert(max_rows == session::step_replay_max_rows);
 
 struct Staging {
@@ -252,10 +252,13 @@ const StepReplayBlock& stage_input(Staging& staging, const Program& program, con
     return block;
 }
 
+std::size_t descriptor_bytes(const StepReplayBlock&) noexcept { return sizeof(StepReplayBlock); }
+std::size_t descriptor_bytes(const StepBlock& block) noexcept { return step_block_bytes(block.h.rows); }
+
 const StepBlock& stage_input(Staging& staging, const Program& program, const StepBlock& input, std::uint32_t steps) {
     validate_dimensions(program, steps);
     cuda_detail::validate_x3_input(program, input, steps);
-    staging.x3_input = input;
+    std::memcpy(&staging.x3_input, &input, descriptor_bytes(input));
     return staging.x3_input;
 }
 
@@ -373,7 +376,7 @@ struct CudaExecutor::Impl {
                 native::check(cudaEventRecord(slot.resident_ready, resident), "record resident work before CUDA program");
                 native::check(cudaStreamWaitEvent(queue, slot.resident_ready, 0), "wait for resident work");
             }
-            native::copy(descriptor, &staged, sizeof(staged), native::host_to_device, queue);
+            native::copy(descriptor, &staged, descriptor_bytes(staged), native::host_to_device, queue);
             for (std::uint32_t step = 0; step < steps; ++step) {
                 if (graph) graph->graph.launch_program(queue);
                 else for (std::size_t i = 0; i < program.launches.size(); ++i)
@@ -431,7 +434,7 @@ struct CudaExecutor::Impl {
         CudaStepProfile result{std::vector<float>(count), 0};
         const auto queue = stream->get();
         try {
-            native::copy(descriptor, &staged, sizeof(staged), native::host_to_device, queue);
+            native::copy(descriptor, &staged, descriptor_bytes(staged), native::host_to_device, queue);
             native::check(cudaEventRecord(events.front().get(), queue), "record program timing start");
             for (std::size_t i = 0; i < count; ++i) {
                 launch_bound(program, i, node_kind(binding, i), queue);
@@ -639,7 +642,7 @@ void run_resident_fixture() {
         executor.submit_resident(program, binding, stream, [&] {
             native::check(cudaEventSynchronize(uploaded.get()), "wait for resident fixture staging reuse");
             *staging = block;
-            native::copy(descriptor.data(), staging, sizeof(block), native::host_to_device, stream);
+            native::copy(descriptor.data(), staging, descriptor_bytes(block), native::host_to_device, stream);
             native::check(cudaEventRecord(uploaded.get(), stream), "fence resident fixture upload");
             scatter<<<1, 1, 0, stream>>>(descriptor.data(), input.data());
             native::check(cudaGetLastError(), "enqueue resident fixture scatter");

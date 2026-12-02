@@ -263,10 +263,10 @@ void mixed_order_and_padding() {
 }
 
 void full_descriptor_prefill() {
-    Fixture f(ex::kStepMaxRows);
+    Fixture f(ex::kStepMaskRows);
     auto& e = *f.engine;
     auto full = e.store().acquire(), other = e.store().acquire();
-    const std::array<std::uint32_t, ex::kStepMaxRows> prompt{};
+    const std::array<std::uint32_t, ex::kStepMaskRows> prompt{};
     const std::array short_prompt{7U};
     const ss::PrefillItem group[] = {{prompt, full}, {short_prompt, other}};
     e.prefill_batch(group);

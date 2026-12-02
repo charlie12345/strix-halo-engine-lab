@@ -38,5 +38,10 @@ void read_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary
 #define STRIX_SAMPLE_HOST_ALLOC hipHostMalloc
 #define STRIX_SAMPLE_HOST_FREE hipHostFree
 #define STRIX_SAMPLE_LAUNCH hipLaunchKernelGGL
+#define STRIX_SAMPLE_TAIL_LAUNCH(kernel, grid, block, stream, ...) \
+    do { \
+        STRIX_SAMPLE_LAUNCH(kernel, grid, block, 0, stream, __VA_ARGS__); \
+        check(hipGetLastError(), #kernel); \
+    } while (false)
 
 #include "core/token_sampling_device_body.inl"

@@ -57,20 +57,31 @@ struct ResidentVerifyMetadata {
     std::uint32_t verify_key_limits[exec::kResidentDraftVerifyRows]{};
 };
 
-[[nodiscard]] STRIX_LINEAR_VERIFY_HD constexpr bool prepare_resident_verify(
+STRIX_LINEAR_VERIFY_HD constexpr void clear_resident_verify(ResidentVerifyMetadata& out) noexcept {
+    // Clear the destination in place. Copying a value-initialized descriptor can
+    // stage its unaligned header in private memory on device.
+    out.lease = {};
+    out.step.h = {};
+    for (auto& row : out.step.row) row = {};
+    out.tap_first = out.tap_end = 0U;
+    out.draft_key_first = out.draft_key_end = out.verify_key_first = 0U;
+    for (auto& limit : out.verify_key_limits) limit = 0U;
+}
+
+template <class ProposalAt>
+[[nodiscard]] STRIX_LINEAR_VERIFY_HD constexpr bool prepare_resident_verify_from(
     const exec::ResidentDraftVerifyInput& input, std::uint32_t width, std::uint32_t draft_block,
-    const std::uint32_t* proposals, std::uint32_t count, LinearVerifyRows convention,
-    ResidentVerifyMetadata& out) noexcept {
-    out = {};
+    std::uint32_t count, LinearVerifyRows convention, ResidentVerifyMetadata& out, ProposalAt proposal_at) noexcept {
+    clear_resident_verify(out);
     const auto room = exec::resident_draft_verify_room(input);
     if ((width != 1U && width != 2U && width != 4U && width != 8U) ||
-        count >= width || count >= room || (count != 0U && !proposals) ||
+        count >= width || count >= room ||
         draft_block == 0U || draft_block > input.context - input.frontier ||
         (count != 0U && count >= draft_block) ||
         (convention != LinearVerifyRows::exclusive_pending && convention != LinearVerifyRows::inclusive_valid))
         return false;
     for (std::uint32_t i = 0; i < count; ++i)
-        if (proposals[i] == exec::kStepNoParent) return false;
+        if (proposal_at(i) == exec::kStepNoParent) return false;
 
     const LinearVerifyWindow window{width, input.frontier, input.lease.slot,
                                     static_cast<std::uint32_t>(input.lease.pass), convention};
@@ -86,10 +97,22 @@ struct ResidentVerifyMetadata {
     out.step.h.step = window.step;
     out.step.h.valid_mask = (std::uint32_t{1} << (count + 1U)) - 1U;
     for (std::uint32_t i = 0; i <= count; ++i) {
-        out.step.row[i] = linear_verify_row(window, i, i == 0U ? input.anchor : proposals[i - 1U]);
+        out.step.row[i] = linear_verify_row(window, i, i == 0U ? input.anchor : proposal_at(i - 1U));
         out.verify_key_limits[i] = verify_limit + i - out.verify_key_first;
     }
     return true;
+}
+
+[[nodiscard]] STRIX_LINEAR_VERIFY_HD constexpr bool prepare_resident_verify(
+    const exec::ResidentDraftVerifyInput& input, std::uint32_t width, std::uint32_t draft_block,
+    const std::uint32_t* proposals, std::uint32_t count, LinearVerifyRows convention,
+    ResidentVerifyMetadata& out) noexcept {
+    if (count != 0U && !proposals) {
+        clear_resident_verify(out);
+        return false;
+    }
+    return prepare_resident_verify_from(input, width, draft_block, count, convention, out,
+                                        [proposals](std::uint32_t row) { return proposals[row]; });
 }
 
 // One linear verify descriptor: ids.size() valid rows, then masked padding up to the program width.
@@ -98,7 +121,7 @@ struct ResidentVerifyMetadata {
 [[nodiscard]] constexpr exec::StepBlock linear_verify_step(const LinearVerifyWindow& window,
                                                            std::span<const std::uint32_t> ids) {
     const auto valid = ids.size();
-    if (valid == 0U || valid > window.width || window.width > exec::kStepMaxRows ||
+    if (valid == 0U || valid > window.width || window.width > exec::kStepMaskRows ||
         window.first_position > std::numeric_limits<std::uint32_t>::max() - (valid - 1U))
         throw std::invalid_argument("linear verify window exceeds its width or position room");
     exec::StepBlock step{};

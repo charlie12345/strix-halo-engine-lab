@@ -81,7 +81,7 @@ void launch_ple_conv_rollback(const std::uint16_t* before, const float* keys, st
     std::uint16_t* conv_state, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------------------------
-// MTP predictor cache rows over the prompt (HIP: HipMtpRuntime::prime_hidden_rows, src/hip_mtp_runtime.hip:584-613, with
+// MTP predictor cache rows over the prompt (HIP: HipMtpRuntime::prime_hidden_rows, src/spec/mtp/hip/hip_mtp_runtime.hip, with
 // the production draft chain: cache_row_front = launch_hip_mtp_input_fusion_draft + draft attention HC mix, then
 // launch_hip_mtp_cache_rows with fast_cache = false). For every pair (h_i, t_{i+1}) at source position p_i = position0 + i:
 //   1 embedding_kernel<bf16, q8_0>            target token_embd row of t_{i+1} -> BF16 [2560]

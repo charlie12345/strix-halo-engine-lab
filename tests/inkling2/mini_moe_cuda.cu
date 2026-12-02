@@ -1,38 +1,20 @@
-#include "inkling2/inkling2_mini_moe_cuda.hpp"
+#include "mini_moe_cuda.hpp"
+
+#include "inkling2/inkling2_mini_moe_cuda_exact.hpp"
 #include "mini_moe_device_fixture.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <memory>
 #include <random>
 
 namespace {
 
-struct Cuda {
-    using MoeBackend = strix::inkling2::MiniCudaMoeBackend;
-    using Stream = cudaStream_t;
-    static constexpr auto enqueue_resident = strix::inkling2::enqueue_mini_cuda_resident_moe;
+namespace fixture = strix::tests::mini_moe;
+using fixture::Cuda;
 
-    static void require(cudaError_t status) {
-        if (status == cudaSuccess) return;
-        std::cerr << cudaGetErrorString(status) << '\n';
-        std::exit(1);
-    }
-    static void* allocate(std::size_t bytes) {
-        void* memory = nullptr;
-        require(cudaMallocManaged(&memory, bytes));
-        return memory;
-    }
-    static Stream create_stream() {
-        Stream stream{};
-        require(cudaStreamCreate(&stream));
-        return stream;
-    }
-    static void sync(Stream stream) { require(cudaStreamSynchronize(stream)); }
-    static void destroy_stream(Stream stream) { require(cudaStreamDestroy(stream)); }
-    static void release(void* memory) { require(cudaFree(memory)); }
+struct CudaDispatch : Cuda {
+    static constexpr auto enqueue_resident = strix::inkling2::enqueue_mini_cuda_resident_moe;
 };
 
 template <class T>
@@ -75,7 +57,6 @@ bool check_router_bits(unsigned rows) {
 
 namespace mma = strix::cuda::core::mma::microscaled;
 namespace geometry = strix::cuda::core::native_mma;
-namespace fixture = strix::tests::mini_moe;
 namespace packed = strix::weight::microscaled;
 namespace view = strix::moe_core::grouped_microscaled;
 
@@ -170,9 +151,15 @@ bool tile_forms(Cuda::Stream stream) {
 
 int main() {
     if (!check_router_bits(33U) || !check_router_bits(2048U)) return 1;
-    if (const int status = fixture::verify<Cuda>(); status != 0) return status;
+    const auto verify_stream = Cuda::create_stream();
+    const bool verified = fixture::verify_dispatch<CudaDispatch>(verify_stream) &&
+                          fixture::check_cuda_r1(verify_stream);
+    Cuda::destroy_stream(verify_stream);
+    if (!verified) return 1;
+
     const auto stream = Cuda::create_stream();
-    const bool passed = tile_forms<packed::MatrixFormat::nvfp4>(stream) && tile_forms<packed::MatrixFormat::mxfp8>(stream);
+    const bool passed = tile_forms<packed::MatrixFormat::nvfp4>(stream) &&
+                        tile_forms<packed::MatrixFormat::mxfp8>(stream);
     Cuda::destroy_stream(stream);
     if (!passed) return 1;
     std::cout << "microscaled tile forms bitwise: PASS rows=1,16,17,64,200 nvfp4+mxfp8 (reference and shift decode; staged and tall)\n";

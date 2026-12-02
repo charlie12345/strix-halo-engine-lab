@@ -38,7 +38,7 @@ constexpr bool layout_words() {
 }
 
 static_assert(layout_words());
-static_assert(std::string_view{exec::kStepLayoutId} == "strix.exec.step.v1");
+static_assert(std::string_view{exec::kStepLayoutId} == "strix.exec.step.v2");
 static_assert(std::bit_cast<std::array<std::uint32_t, 4>>(exec::RowOut{9, 1.0F, -0.0F, exec::RowStatus::stop}) ==
               std::array<std::uint32_t, 4>{9, 0x3f800000U, 0x80000000U, 2});
 

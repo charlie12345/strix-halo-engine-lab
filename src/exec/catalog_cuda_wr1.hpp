@@ -32,14 +32,16 @@ using Thunks = std::array<std::array<LaunchFn, static_cast<unsigned>(Leaf::count
 // its dense and RMS leaves. The dense rows bodies (rows_body.inc, rows_mma_body.inc) and the RMS step
 // body (After<> operands, norm_body.inc) issue the grid dependency wait before they read any operand a
 // predecessor writes and before any global store; before it they read only kernel parameters, the step
-// descriptor uploaded before the graph and constant weights. Such a leaf takes a programmatic edge from
-// a preceding kernel. Every other leaf keeps a completion edge. A thunk table must honour this contract.
+// descriptor uploaded before the graph and constant weights. The greedy leaves also wait before reading
+// the descriptor and logits or partial picks. A thunk table must honor this contract.
 [[nodiscard]] constexpr PdlLeaf pdl_contract(Leaf which) noexcept {
     switch (which) {
     case Leaf::dense_fp32:
     case Leaf::dense_mma3:
     case Leaf::dense_mma3_round:
-    case Leaf::rms: return {PdlWait::before_step_io, PdlOptOut::none};
+    case Leaf::rms:
+    case Leaf::greedy_partial:
+    case Leaf::greedy_final: return {PdlWait::before_step_io, PdlOptOut::none};
     default: return {PdlWait::undeclared, PdlOptOut::legacy_schedule};
     }
 }

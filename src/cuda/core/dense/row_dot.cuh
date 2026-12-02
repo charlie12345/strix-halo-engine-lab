@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common.cuh"
+#include "core/streaming_weight_load.hpp"
 #include "strix/cuda_core/dense.hpp"
 
 namespace strix::cuda_core::row_dot {
@@ -18,14 +19,15 @@ __device__ __forceinline__ float mac(float acc, float w, float x) {
 // per-(output, row) arithmetic and order as ORO = 1).
 template <int R, int ORO>
 __device__ __forceinline__ void dot_bf16(const std::uint16_t* wrow, std::size_t row_stride, const float* x, std::uint32_t in,
-                                         std::uint32_t rows, int lane, float (&acc)[ORO][R]) {
+                                         std::uint32_t rows, int lane, float (&acc)[ORO][R], bool stream_weights = false) {
     const std::uint32_t nch = in >> 3;
 #pragma unroll 2
     for (std::uint32_t c = lane; c < nch; c += 32) {
         float w[ORO][8];
 #pragma unroll
         for (int oi = 0; oi < ORO; ++oi) {
-            const uint4 u = __ldg(reinterpret_cast<const uint4*>(wrow + oi * row_stride) + c);
+            const auto* packed = reinterpret_cast<const uint4*>(wrow + oi * row_stride) + c;
+            const uint4 u = stream_weights ? core::streaming_weight_load(packed, true) : __ldg(packed);
             w[oi][0] = bf16_lo(u.x); w[oi][1] = bf16_hi(u.x); w[oi][2] = bf16_lo(u.y); w[oi][3] = bf16_hi(u.y);
             w[oi][4] = bf16_lo(u.z); w[oi][5] = bf16_hi(u.z); w[oi][6] = bf16_lo(u.w); w[oi][7] = bf16_hi(u.w);
         }

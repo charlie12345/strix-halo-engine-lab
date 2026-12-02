@@ -296,6 +296,9 @@ exec::KernelBinding bind_physical_fixture(const A& a) {
             if constexpr (std::is_same_v<A, AppendKvBf16>) return {"prepared-bf16-kv-step", grid(a.kv_heads, a.width)};
             if constexpr (std::is_same_v<A, PreparedFlashBf16>) return {"prepared-flash-pad2-d128", grid(a.heads, 256U, 1, 1, 35840U)};
             if constexpr (std::is_same_v<A, AppendKvHostBf16>) return {"prepared-bf16-kv-host-r1", grid(a.args.kv_heads, a.args.width)};
+            // STRIX_SERVE_SHORT_CONV_KV_WRITE: the fused convolution + KV store leaf (the registered trace pins it OFF).
+            if constexpr (std::is_same_v<A, strix::cuda_core::PreparedKvConvolution>)
+                return {"prepared-kv-convolution-bf16", grid((a.heads + 1U) / 2U, 256U)};
             if constexpr (std::is_same_v<A, PreparedFlashHostBf16>)
                 return {"prepared-flash-pad2-d128-host-r1", grid(a.args.heads, 256U, 1, 1, 35840U)};
             if constexpr (std::is_same_v<A, PreparedFlashSplitBf16>)

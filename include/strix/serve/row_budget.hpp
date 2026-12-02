@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -16,6 +17,75 @@
 namespace strix::serve {
 
 inline constexpr std::uint32_t kCohortServingSlots = 64U;
+inline constexpr std::uint32_t kWideCohortServingSlots = 256U;
+
+[[nodiscard]] bool wide_cohort_enabled();
+[[nodiscard]] bool wide_cohort_admits(std::uint32_t slots, bool enabled);
+
+struct CohortStepLimits {
+    std::uint32_t tokens = 0;
+    std::uint32_t sequences = 0;
+
+    [[nodiscard]] constexpr std::uint32_t rows(std::uint32_t capacity) const noexcept {
+        return tokens == 0U ? capacity : std::min(capacity, tokens);
+    }
+
+    [[nodiscard]] constexpr std::uint32_t slots(std::uint32_t capacity) const noexcept {
+        return rows(sequences == 0U ? capacity : std::min(capacity, sequences));
+    }
+};
+
+// Use the same startup limits for workspace reservation and request admission.
+[[nodiscard]] CohortStepLimits resolve_cohort_step_limits(bool enabled, CohortStepLimits defaults = {});
+
+struct CohortRowGeometry {
+    std::uint32_t decode_rows;
+    std::uint32_t short_verify_rows;
+    std::uint32_t native_verify_rows;
+    std::uint32_t split_decode_rows;  // 0 when a backend uses its plain decode width
+    std::uint32_t slots;
+    bool packed;
+    bool wide_rows;
+    bool wide_cohort_enabled;
+};
+
+struct CohortRowPlan {
+    std::uint32_t decode_pass;
+    std::uint32_t verify_pass;
+    std::uint32_t mixed_capacity;
+    std::uint32_t round_limit;
+    bool extend_mixed_to_chunk;
+    bool wide_cohort;
+
+    [[nodiscard]] std::uint32_t mixed_rows(std::uint32_t chunk, std::uint32_t speculative_lanes,
+                                           std::uint32_t window) const noexcept;
+    [[nodiscard]] std::uint32_t round_rows(std::uint32_t offered) const noexcept {
+        return std::min(offered, round_limit);
+    }
+};
+
+// Keep the logical token limit separate from the backend's physical decode
+// and verify widths. The short bodies remain available on a split round.
+[[nodiscard]] CohortRowPlan plan_cohort_rows(CohortRowGeometry geometry, CohortStepLimits step,
+    bool reserve_wide_verify, const char* legacy_verify_override = nullptr);
+
+// A lane can contribute at most one window to a target pass. Saturate at
+// the physical limit before multiplying, even for an unchecked caller offer.
+[[nodiscard]] constexpr std::uint32_t cohort_verify_rows(
+    std::uint32_t lanes, std::uint32_t window, std::uint32_t limit) noexcept {
+    if (lanes == 0U || window == 0U) return 0U;
+    return lanes > limit / window ? limit : lanes * window;
+}
+
+// Limit the requested window by the native workspace and the shared token budget.
+// A native path may need to reserve its short workspace even for a smaller logical budget.
+[[nodiscard]] constexpr std::uint32_t cohort_target_rows(CohortStepLimits step, std::uint32_t native_rows,
+    std::uint32_t short_rows, std::uint32_t lanes, std::uint32_t window) noexcept {
+    const auto wanted = cohort_verify_rows(lanes, window, step.rows(native_rows));
+    return std::min(native_rows, std::max(short_rows, wanted));
+}
+
+[[nodiscard]] CohortStepLimits cohort_startup_step_limits();
 
 // Every active lane gets an anchor. Some schedulers also require enough
 // remaining rows to give every lane a draft before enabling speculation.
@@ -48,6 +118,14 @@ inline constexpr std::uint32_t kCohortServingSlots = 64U;
     std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
     bool first_slot_charged = true);
 
+struct ResidentSlotFootprint {
+    std::uint64_t bytes = 0;          // full per-slot promise, including lazy backing and scratch
+    std::uint64_t first_resident = 0; // bytes of that promise already charged to the observed free pool
+};
+
+[[nodiscard]] std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total,
+    std::uint64_t device_limit, std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows);
+
 // resident_kv_slots beside an optional resident plane (`plane_bytes`, already allocated when `free` was read) that only
 // speeds a path whose result is the same without it (e.g. an EXACT screened greedy head plane): the plane stays only
 // when it costs no slot. Releasing it would return its bytes to `free` (never past `total`); when that admits more
@@ -60,6 +138,58 @@ struct PlaneKvSlots {
 [[nodiscard]] PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total,
     std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
     std::uint64_t plane_bytes, bool first_slot_charged = true);
+[[nodiscard]] PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total,
+    std::uint64_t device_limit, std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows,
+    std::uint64_t plane_bytes);
+
+struct ResidentKvBudget {
+    std::uint64_t device_limit;
+    std::uint64_t kv_limit;
+    std::uint32_t slots;
+
+    [[nodiscard]] PlaneKvSlots plan(std::uint64_t free, std::uint64_t total, ResidentSlotFootprint footprint,
+                                    std::uint64_t plane) const {
+        return resident_kv_slots_with_plane(free, total, device_limit, kv_limit, footprint, slots, plane);
+    }
+
+    // Upper bound used before allocating a larger prompt chunk. Replace only
+    // the already charged part of the incumbent slot before recounting.
+    [[nodiscard]] std::uint32_t replacement_slots(std::uint64_t free, std::uint64_t total,
+        std::uint64_t incumbent_resident, ResidentSlotFootprint candidate, std::uint64_t plane) const;
+
+    [[nodiscard]] bool retry_without_windows(std::uint32_t admitted, bool explicit_slots, bool preserve_taps) const {
+        return explicit_slots && admitted < slots && !preserve_taps;
+    }
+};
+
+template <class Decoder, class Memory, class ReadMemory>
+std::uint32_t admit_resident_kv_slots(Decoder& decoder, Memory& memory, ReadMemory read_memory,
+                                      ResidentKvBudget budget, ResidentSlotFootprint footprint) {
+    const auto plane = decoder.screen_device_bytes();
+    const auto result = budget.plan(memory.free, memory.total, footprint, plane);
+    if (plane != 0U && !result.keep_plane) {
+        decoder.release_screen();
+        if (decoder.screen_device_bytes() == 0U) memory = read_memory();
+    }
+    return result.slots;
+}
+
+template <class Plan, class Bind>
+std::uint32_t admit_resident_tap_rows(std::uint32_t preferred, std::uint32_t fallback, bool preserve_capacity,
+                                       Plan plan, Bind bind) {
+    if (preferred == 0U) return 0U;
+    const auto incumbent = plan();
+    const auto fits = [&](std::uint32_t rows) {
+        bind(rows);
+        const auto candidate = plan();
+        return preserve_capacity ? incumbent.slots == candidate.slots && incumbent.keep_plane == candidate.keep_plane
+                                 : candidate.slots != 0U;
+    };
+    if (fits(preferred)) return preferred;
+    if (preserve_capacity && fallback < preferred && fits(fallback)) return fallback;
+    bind(0U);
+    return 0U;
+}
 
 // Cycle time model: fixed_ms + row_ms * rows + lane_ms * running lanes + draft_row_ms * drafted rows,
 // plus draft_fixed_ms when any extra row is bought. A lane with r rows drafts r - 1 of them.

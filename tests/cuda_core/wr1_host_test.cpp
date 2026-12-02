@@ -1,5 +1,6 @@
 #include "exec/catalog_cuda_wr1.hpp"
 #include "exec/cuda_decode_lowering.hpp"
+#include "strix/serve/resident_tail.hpp"
 
 #include <array>
 #include <cstdio>
@@ -86,7 +87,10 @@ void test() {
         unsigned programmatic = 0;
         for (std::size_t i = 1; i < lowered.binding.nodes.size(); ++i) {
             const auto& entry = lowered.program.launches[i].entry;
-            const bool waits = entry.starts_with("cuda-wr1-dense-") || entry.starts_with("cuda-wr1-rms-bf16-");
+            // The greedy tail also waits before step I/O while the resident tail overlap is on (default).
+            const bool greedy = entry.starts_with("cuda-wr1-greedy-partial-") || entry.starts_with("cuda-wr1-greedy-final-");
+            const bool waits = entry.starts_with("cuda-wr1-dense-") || entry.starts_with("cuda-wr1-rms-bf16-") ||
+                               (greedy && strix::serve::resident_tail_overlap_enabled());
             const auto& after = lowered.binding.nodes[i].after;
             check(after.size() == 1 && after.front().predecessor == i - 1, "WR1 leaves are not one chain");
             check(after.front().kind == (waits ? CudaEdgeKind::programmatic : CudaEdgeKind::completion),
@@ -114,13 +118,14 @@ void test() {
         const auto which = static_cast<wr1::Leaf>(id);
         const auto contract = wr1::pdl_contract(which);
         const bool waits = which == wr1::Leaf::dense_fp32 || which == wr1::Leaf::dense_mma3 ||
-                           which == wr1::Leaf::dense_mma3_round || which == wr1::Leaf::rms;
+                           which == wr1::Leaf::dense_mma3_round || which == wr1::Leaf::rms ||
+                           which == wr1::Leaf::greedy_partial || which == wr1::Leaf::greedy_final;
         check(waits ? contract.wait == PdlWait::before_step_io && contract.opt_out == PdlOptOut::none
                     : contract.wait == PdlWait::undeclared && contract.opt_out == PdlOptOut::legacy_schedule,
               "WR1 leaf PDL contract");
         waited += waits ? 1U : 0U;
     }
-    check(waited == 4, "WR1 waited leaf count");
+    check(waited == 6, "WR1 waited leaf count");
     {
         wr1::Bindings bindings(&descriptor, 4, thunks, true);
         const decode::RmsBf16 args{input.data(), weights.data(), output.data(), 1U, 32U, 0.001F};

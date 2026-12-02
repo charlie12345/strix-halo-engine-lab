@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strix::inkling2 {
@@ -35,6 +36,7 @@ struct MiniResidentAttentionGroup {
     MiniResidentVisitState state;
     // For a staged paged visit, state.kv holds the slab plane bases.
     const lowprec::KvQRowSelection* kv_pages = nullptr;
+    unsigned paged_first_row{};
 };
 
 enum class MiniConvolutionStream : unsigned { key, value, attention, moe };
@@ -181,14 +183,15 @@ public:
                 taps = taps.subspan(offset, length);
             }
         }
-        session_->append(backend_, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
+        auto& runtime = append_runtime(backend_);
+        session_->append(runtime, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
             if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) prepare();
             // A captured chunk (the one-row step, a verify window program) stores the DSpark taps at its device position
-            // (MiniResidentBackend::store_draft_tap): it takes the tap plane from position 0, not the capture's row.
+            // (MiniForwardBackend::store_draft_tap): it takes the tap plane from position 0, not the capture's row.
             bool capturing = false;
-            if constexpr (requires { backend_.capture_position(); }) capturing = backend_.capture_position() != nullptr;
-            else if constexpr (requires { backend_.capture_descriptor(); })
-                capturing = backend_.capture_descriptor() != nullptr;
+            if constexpr (requires { runtime.capture_position(); }) capturing = runtime.capture_position() != nullptr;
+            else if constexpr (requires { runtime.capture_descriptor(); })
+                capturing = runtime.capture_descriptor() != nullptr;
             ChunkForward<false> forward(*this, chunk, image_elements, capturing ? plane : taps);
             forward.run(embeddings, output, visit_first_, visit_last_);
             if constexpr (!std::is_same_v<Finalize, std::nullptr_t>) finalize(chunk, MiniConstRows(output));
@@ -199,7 +202,7 @@ public:
 
     // Packed independent lanes reuse the exact same model stage walk and
     // row-wise projections. Only the stateful operator bindings split by lane.
-    template <class Start, class Finalize, class Validate, class Submit = std::nullptr_t>
+    template <bool IndependentHead = false, class Start, class Finalize, class Validate, class Submit = std::nullptr_t>
     void append_batch(std::span<const MiniResidentAppendGroup> groups, unsigned rows,
                       MiniConstRows embeddings, MiniMutableRows output, Start start,
                       Finalize finalize, Validate validate, Submit submit = nullptr) {
@@ -214,11 +217,21 @@ public:
             remaining -= group.chunk.rows;
         }
         if (remaining) throw std::invalid_argument("incomplete Mini batch rows");
-        MiniResidentSessionState::append_batch(groups, [&] { backend_.finish(); }, [&] {
+        [[maybe_unused]] bool head_due = false;
+        MiniResidentSessionState::append_batch(groups, [&] {
+            if constexpr (IndependentHead) {
+                if (std::exchange(head_due, false)) {
+                    append_runtime(backend_).finish_after([&] { finalize(MiniConstRows(output)); });
+                    return;
+                }
+            }
+            append_runtime(backend_).finish();
+        }, [&] {
             const auto work = [&] { run_batch(groups, rows, embeddings, output, start); };
             if constexpr (std::is_same_v<Submit, std::nullptr_t>) work();
             else submit(work);
-            finalize(MiniConstRows(output));
+            if constexpr (IndependentHead) head_due = true;
+            else finalize(MiniConstRows(output));
         }, validate);
     }
 
@@ -239,6 +252,11 @@ public:
     }
 
 private:
+    [[nodiscard]] static auto& append_runtime(Backend& backend) {
+        if constexpr (requires { backend.programs(); }) return backend.programs();
+        else return backend;
+    }
+
     template <bool Batched>
     class ChunkForward {
     public:
@@ -268,6 +286,18 @@ private:
         // rows in the arena for the seam and no head rows are produced.
         void run(MiniConstRows embeddings, MiniMutableRows output, unsigned first = 0U,
                  unsigned last = kLogicalVisits) {
+            struct ClearPagedAttention {
+                Backend& backend;
+                ~ClearPagedAttention() {
+                    if constexpr (requires { backend.clear_paged_attention(); }) backend.clear_paged_attention();
+                }
+            } clear_paged_attention{backend_};
+            if constexpr (Batched) {
+                if constexpr (requires { backend_.prepare_paged_attention(groups_); })
+                    backend_.prepare_paged_attention(groups_);
+            } else if constexpr (requires { backend_.prepare_paged_attention(*session_, chunk_); }) {
+                backend_.prepare_paged_attention(*session_, chunk_);
+            }
             if (first == 0U) {
                 backend_.copy(embeddings, hidden_);
             } else {
@@ -310,9 +340,17 @@ private:
             const auto previous = visit.pass == 0U ? std::span<const MiniConstRows>{} : std::span<const MiniConstRows>(bank);
             if constexpr (Batched) {
                 visit_groups_.clear();
-                for (const auto& group : groups_) visit_groups_.push_back({group.chunk, group.state->visit(visit)});
+                for (const auto& group : groups_) {
+                    auto state = group.state->visit(visit);
+                    unsigned row = 0U;
+                    if constexpr (requires { backend_.bind_paged_attention(visit, *group.state, 0U, state.kv); })
+                        row = backend_.bind_paged_attention(visit, *group.state, visit_groups_.size(), state.kv);
+                    visit_groups_.push_back({group.chunk, state, nullptr, row});
+                }
             } else {
                 visit_state_ = session_->visit(visit);
+                if constexpr (requires { backend_.bind_paged_attention(visit, *session_, 0U, visit_state_.kv); })
+                    backend_.bind_paged_attention(visit, *session_, 0U, visit_state_.kv);
             }
 
             if (physical != 0U) {
@@ -413,7 +451,7 @@ private:
                 if (taps_.empty()) return;
                 const auto output = taps_.subspan(tap * kHiddenWidth);
                 if constexpr (requires { backend_.store_draft_tap(source, output, workspace_.bounded_taps); }) {
-                    if (workspace_.bounded_taps && backend_.capture_position() == nullptr)
+                    if (workspace_.bounded_taps && append_runtime(backend_).capture_position() == nullptr)
                         source = source.first(std::min(source.size(), taps_.size() / MiniDSparkTapPlan::width * kHiddenWidth));
                     backend_.store_draft_tap(source, output, workspace_.bounded_taps);
                 } else {
@@ -434,7 +472,7 @@ private:
                 // Cohort lane mode: one launch over every lane, histories (and the tapes of staged windows of a mixed
                 // step) resolved on the device.
                 if constexpr (requires { backend_.convolve_lanes(visit, stream, input, visit_groups_, output); }) {
-                    if (backend_.cohort_lanes_active()) {
+                    if (append_runtime(backend_).cohort_lanes_active()) {
                         backend_.convolve_lanes(visit, stream, input, visit_groups_, output);
                         return;
                     }

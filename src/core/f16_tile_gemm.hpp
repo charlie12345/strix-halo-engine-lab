@@ -36,6 +36,7 @@
 //   Projections sharing A can pair 64-column panels in a CTA. Partial panels mask loads and stores.
 //   K must be a multiple of 32. Resident validation requires 16-byte aligned A and weight bases. Outputs are tight FP32.
 #if defined(__HIPCC__)
+#include "strix/hip/legacy_launch.hpp"
 #include "attn_core/wmma_types.hpp"
 #include "core/dense_row_plan.hpp"
 #include "core/round_store.hpp"

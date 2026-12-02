@@ -6,6 +6,7 @@
 #include "inkling2_mini_dense_hip.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "serve/resident_dense_rows.hpp"
 
 #include <iostream>
 #include "core/iu4a4_projections.hpp"
@@ -37,16 +38,19 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     // heights (tight rows, whose epilogue has only the incumbent store) keep the separate round.
     static constexpr bool kFoldRounds = true;
     bool fold = false;
+    bool wide_decode = false;
+    serve::ResidentDensePolicy dense_policy{};
     bool fold_rounds() const { return fold; }
-    static bool store_round(unsigned rows) { return rows > core::gemv_rows::max_rows; }
+    bool store_round(unsigned rows) const { return !wide_decode && rows > core::gemv_rows::max_rows; }
+    bool exact_wide(unsigned rows) const { return wide_decode && rows > core::gemv_rows::max_rows; }
 
     // Decode heights: one launch for up to dense_linear::kTightGroupMax projections of one input (q, relative, sink,
     // gate, and k / v where they share it). Each block runs its projection's own tight-row body, so the stored values
     // are the bits of the narrower groups; fewer launches per visit. STRIX_INKLING_HIP_TIGHT_GROUP=0 keeps the
     // fma_rows::kGroupMax groups.
-    static bool use_wide_tight_group(unsigned rows) {
+    bool use_wide_tight_group(unsigned rows) const {
         static const bool enabled = strix::envcfg::flag("STRIX_INKLING_HIP_TIGHT_GROUP", true);
-        return enabled && rows <= core::gemv_rows::max_rows;
+        return enabled && (rows <= core::gemv_rows::max_rows || exact_wide(rows));
     }
 
     // The decode glue of a one-row visit as one grouped launch (attn_core::PreparedGqaGroupedGlue; same bits as the
@@ -82,23 +86,15 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
-        if (use_wide_tight_group(rows)) {
-            return core::fma_rows::bf16_rows_input_aligned(input) &&
-                core::for_each_bf16_projection_group<core::dense_linear::kTightGroupMax>(views, true, [&](auto group) {
-                    return core::fma_rows::bf16_rows_path(width, rows, group, kVocabulary) !=
-                        core::fma_rows::Bf16RowsPath::refused;
-                });
-        }
-        return mini_hip_dense_rows_admitted(input, width, rows, views);
+        return dense_rows(rows).admits(input, width, rows, views);
     }
 
     Status linear(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views) const {
-        const auto launch = [&](std::span<const MiniAttentionLinear> group) {
-            return enqueue_mini_hip_dense_rows(input, width, rows, group, stream);
-        };
-        if (use_wide_tight_group(rows))
-            return core::for_each_bf16_projection_group<core::dense_linear::kTightGroupMax>(views, success, launch);
-        return core::for_each_bf16_projection_group<core::fma_rows::kGroupMax>(views, success, launch);
+        return dense_rows(rows).enqueue(input, width, rows, views, stream);
+    }
+
+    [[nodiscard]] serve::ResidentHipDenseRows dense_rows(unsigned rows) const {
+        return {dense_policy, kVocabulary, exact_wide(rows), use_wide_tight_group(rows)};
     }
 
     // Default on: EXACT plain decode ids equal in 3/3 ABAB pairs and +0.7 % (32.27 -> 32.50 tok/s, 1,093 -> 1,037
@@ -128,7 +124,7 @@ struct MiniPreparedHipImageBackend : MiniPreparedHipBackend {
     std::span<std::uint16_t> operand_image;
 
     Status linear(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views) const {
-        if (use_wide_tight_group(rows)) return MiniPreparedHipBackend::linear(input, width, rows, views);
+        if (use_wide_tight_group(rows) || exact_wide(rows)) return MiniPreparedHipBackend::linear(input, width, rows, views);
         static const bool compact = strix::envcfg::flag(
             "STRIX_INKLING2_HIP_ATTN_PREP_COMPACT", false, strix::EnvFlagMatch::exact);
         if (compact && rows > core::gemv_rows::max_rows) {
@@ -153,6 +149,7 @@ struct MiniPreparedHipImageBackend : MiniPreparedHipBackend {
     core::fma_rows::Bf16ImageCallPlan output_image_plan(unsigned width, unsigned rows,
                                                         std::span<const MiniAttentionLinear> views, const float* input,
                                                         const float* logits) const {
+        if (exact_wide(rows)) return core::fma_rows::Bf16ImageCallPlan::refused();
         const float* sources[2] = {input, logits};
         return core::fma_rows::plan_bf16_rows_from_image(width, rows, views, kVocabulary, operand_image, sources);
     }

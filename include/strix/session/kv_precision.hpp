@@ -195,7 +195,11 @@ struct Resolution {
         return tier == profile::Name::standard ? "exact" : profile::name(tier);
     }
     // Cache-key / rank-agreement field.
-    [[nodiscard]] std::string identity() const { return "kv=" + std::string(word()); }
+    [[nodiscard]] std::string identity() const {
+        std::string out = "kv=" + std::string(word());
+        if (form == kv::name(kv::Form::nvfp4_g16_paged)) out += "@" + form;
+        return out;
+    }
     // One receipt line: "kv=fp8 native=bf16 source=turbo-default form=kv-e4m3-tok-v1 tier=turbo[ note=...]".
     [[nodiscard]] std::string receipt() const {
         std::string out = identity() + " native=" + std::string(kv_precision::word(native)) + " source=" +

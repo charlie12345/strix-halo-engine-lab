@@ -1,7 +1,12 @@
 // Shared grouped norm schedule.
     __shared__ float red[8];
+#ifdef STRIX_NORM_STEP_ROWS
+    const PdlWaited waited = resident_tail::enter();
+    if (!binding.valid(blockIdx.y)) return;
+#else
     pdl_trigger();
     const PdlWaited waited = pdl_wait();
+#endif
     const std::uint32_t r = blockIdx.y, g = blockIdx.x, n = xv.n;
     const float* xp = x(waited) + static_cast<std::size_t>(r) * xv.rs() + static_cast<std::size_t>(g) * xv.gs();
     float* yp = y(waited) + static_cast<std::size_t>(r) * yv.rs() + static_cast<std::size_t>(g) * yv.gs();

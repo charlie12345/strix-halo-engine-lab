@@ -1,4 +1,6 @@
 #include "strix/moe_q4k_a8_contract.hpp"
+#include "moe_core/grouped_decode_plan.hpp"
+#include "strix/exec/cohort_limits.hpp"
 #include "strix/moe/expert_union.hpp"
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error "Q4K A8G32 requires nonfinite checks and strict floating-point semantics"
@@ -370,27 +372,33 @@ void validate(const Request& request, const Bindings& b) {
                     "Q4K A8 mutable views and separate gate/up must not overlap");
     }
 }
-void validate_union(const Request& request, const Bindings& b, DeviceBytes plan) {
+std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept {
+    if (rows == 0U || rows > exec::kCohortTableMaxRows || top_k == 0U || top_k > c1_max_top_k ||
+        experts == 0U || experts > max_experts) return 0U;
+    return moe_core::grouped_decode::compact_tile_bytes(rows, top_k, experts);
+}
+
+void validate_union(const Request& request, const Bindings& b, DeviceBytes plan, UnionPlanLayout layout) {
     namespace eu = strix::moe::expert_union;
     const auto s = request.shape;
-    check(eu::admits(s.logical_rows, s.top_k) && request.gate_type == 12U && s.hidden <= c1_max_rows,
-        "Q4K A8 union rows admit R <= 8, K <= 16, Q4_K gate/up and hidden <= 1536 only");
+    const auto bytes = layout == UnionPlanLayout::compact
+        ? compact_union_plan_bytes(s.logical_rows, s.top_k, s.experts)
+        : eu::admits(s.logical_rows, s.top_k) ? eu::plan_bytes : 0U;
+    check(bytes != 0U && request.gate_type == 12U && s.hidden <= c1_max_rows,
+        "Q4K A8 union rows admit a bounded plan, Q4_K gate/up and hidden <= 1536 only");
     const std::uint64_t rows = s.logical_rows;
     const std::array<DeviceBytes, 6> per_row{b.input, b.routes, b.codes, b.deltas, b.sums, b.output};
-    for (const auto& v : per_row) check(v.bytes % rows == 0U, "Q4K A8 union per-row views must hold R equal extents");
-    const auto slice = [rows](DeviceBytes v, std::uint64_t r) {
-        const std::uint64_t each = v.bytes / rows;
-        return DeviceBytes{v.address + static_cast<std::uintptr_t>(each * r), each};
-    };
+    for (const auto& v : per_row) {
+        check(v.bytes % rows == 0U && v.bytes <= std::numeric_limits<std::uintptr_t>::max() - v.address &&
+              (rows == 1U || v.bytes / rows % 16U == 0U), "Q4K A8 union per-row view extents or alignment invalid");
+    }
     Request one = request;
     one.shape.logical_rows = 1U;
-    for (std::uint64_t r = 0; r < rows; ++r) {
-        Bindings row = b;
-        row.input = slice(b.input, r); row.routes = slice(b.routes, r); row.codes = slice(b.codes, r);
-        row.deltas = slice(b.deltas, r); row.sums = slice(b.sums, r); row.output = slice(b.output, r);
-        validate(one, row);
-    }
-    check(plan.address != 0 && plan.address % 16U == 0 && plan.bytes == eu::plan_bytes &&
+    Bindings row = b;
+    for (auto* view : {&row.input, &row.routes, &row.codes, &row.deltas, &row.sums, &row.output})
+        view->bytes /= rows;
+    validate(one, row);
+    check(plan.address != 0 && plan.address % 16U == 0 && plan.bytes == bytes &&
         plan.bytes <= std::numeric_limits<std::uintptr_t>::max() - plan.address, "Q4K A8 union plan view invalid");
     // Whole extents: every pair with a mutable member (codes, deltas, sums, status, output, plan) is disjoint, as validate().
     const std::array<DeviceBytes, 10> views{b.input, b.gate, b.up, b.routes, b.codes, b.deltas, b.sums, b.status, b.output, plan};

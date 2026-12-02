@@ -317,7 +317,7 @@ def qwen_arms(env, log_delta=""):
 
 
 def parse_batch_cycles(log):
-    """'batch cycle ...' lines (src/qwen35/hip/mtp/hip_mtp_greedy_runtime.hip; the witness suffix is
+    """'batch cycle ...' lines (src/spec/mtp/hip/hip_mtp_greedy_runtime.hip; the witness suffix is
     include/strix/spec/mtp/mtp_shared_execution_witness.hpp mtp_shared_execution_log) -> one dict per cycle: integers, and
     draft_declines / verify_declines as {reason: count} ('none' -> {})."""
     out = []

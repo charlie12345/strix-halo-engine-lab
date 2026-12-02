@@ -1,4 +1,6 @@
 #pragma once
+#include "strix/pair/producer_publish.hpp"
+
 #include <chrono>
 #include <cstdint>
 
@@ -35,6 +37,7 @@ struct RxView {
     // budget 0 (or abort nullptr) = unbounded: the form of every view built without them.
     std::uint64_t* abort = nullptr;
     std::uint64_t budget = 0;
+    const std::uint64_t* sequence_base = nullptr;
 };
 
 // What a producer kernel needs to publish its own message (Publish::producer): see glm_xfer_device.hpp.
@@ -47,10 +50,6 @@ constexpr std::uint64_t wait_budget_ticks(std::chrono::milliseconds timeout, std
     return ms > ~std::uint64_t{0} / 2U / khz ? ~std::uint64_t{0} : 2U * ms * khz;
 }
 
-struct ProducerTarget {
-    std::uint64_t* flag = nullptr;    // device pointer of the TX flag
-    unsigned* counter = nullptr;      // device scratch, reset by the last block
-    std::uint64_t sequence = 0;       // value to publish
-};
+using ProducerTarget = pair::ProducerPublish;
 
 } // namespace strix::xport

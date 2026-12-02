@@ -41,6 +41,7 @@ namespace strix::inkling2 {
 
 struct MiniTensorWeights {
     lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
+    bool activation8{};
 
     [[nodiscard]] bool attention() const noexcept {
         return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
@@ -68,6 +69,14 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
     }
     if (selected(kMiniTensorDraft))
         out.drafter = tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter);
+    out.activation8 = selected(kMiniTensorW8A8);
+    if (out.activation8 && !out.target())
+        throw std::invalid_argument("STRIX_INK_TENSOR_W8A8 requires a tensor head or attention image");
+    if (out.activation8 && hip) {
+        const auto row_int8 = lowprec::TensorWeight::int8_row;
+        if (out.head != lowprec::TensorWeight::bf16) out.head = row_int8;
+        if (out.attention()) out.qkvr = out.wo = row_int8;
+    }
     return out;
 }
 
@@ -763,6 +772,13 @@ inline unsigned mini_dense_a4w4(const profile::Resolution& tier) {
     return roles;
 }
 
+// Backend of this translation unit's device build, for the entry points compiled once per backend.
+#if defined(__HIPCC__)
+inline constexpr std::string_view kMiniBuildBackend = "hip";
+#else
+inline constexpr std::string_view kMiniBuildBackend = "cuda";
+#endif
+
 // The one place a resident decoder takes its resolved profile levers; the serial CLI, the gate and the server all call
 // it, so a lever cannot reach one entry point and not the others. Returns what the backend admitted (a lever the target
 // does not run is declined, not silently reported as on).
@@ -770,8 +786,10 @@ template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a4::Activations moe_w4a4,
                                          bool combine_image, bool prepared_round_fold, bool attn_projected_bias,
                                          bool screened_head, unsigned verify_rows, bool route_prune,
-                                         unsigned dense_a4w4 = 0U, bool fp8_attention = false) {
+                                         unsigned dense_a4w4 = 0U, bool fp8_attention = false,
+                                         bool block_scaled_moe_decode = false) {
     decoder.set_route_prune(route_prune);
+    if (block_scaled_moe_decode) decoder.enable_block_scaled_moe_decode();
     decoder.set_moe_w4a4(moe_w4a4);
     decoder.set_prompt_fp8_attention(fp8_attention);
     decoder.set_attention_projected_bias(attn_projected_bias);
@@ -793,7 +811,8 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolu
     return configure_mini_decoder(decoder, mini_moe_w4a4_class(tier), mini_combine_image(tier),
                                   mini_prepared_round_fold(tier), mini_attn_projected_bias(tier),
                                   mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier),
-                                  mini_dense_a4w4(tier), mini_prompt_fp8_attention(tier));
+                                  mini_dense_a4w4(tier), mini_prompt_fp8_attention(tier),
+                                  mini_block_scaled_moe_decode(tier, kMiniBuildBackend));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only
@@ -822,12 +841,6 @@ inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(const profile::Re
     return admit_mini_moe_w4a4(mini_moe_w4a4_class(tier), backend);
 }
 
-// Backend of this translation unit's device build, for the entry points compiled once per backend.
-#if defined(__HIPCC__)
-inline constexpr std::string_view kMiniBuildBackend = "hip";
-#else
-inline constexpr std::string_view kMiniBuildBackend = "cuda";
-#endif
 // The charged re-probe episodes this backend's build runs: the model TOML's [drafter.policy.probe_loss] row for it
 // (spec::resolve_probe_loss), the fixed interval where the TOML has none. mini_probe_loss: the same row for a backend
 // chosen at run time (the server, compiled once for both backends).

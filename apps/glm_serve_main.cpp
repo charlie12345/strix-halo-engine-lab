@@ -37,7 +37,7 @@
 //   Batched self-speculation (G2, with MTP on): every decoding slot's window (anchor + adaptive drafts) in ONE multi-slot
 //   verify of <= 8 rows when more than one request decodes; STRIX_GLM_SERVE_G2=0 = batched plain steps (the OFF switch).
 //   Needs an attention seam with multi-slot verify (Engine::verify_multi_supported; off otherwise, said at startup).
-//   --cohort: shared greedy cohort. STRIX_GLM_SERVE_G2_BATCH_CATCHUP=1 packs its MTP catch-up and proposals per
+//   --cohort: shared multi-request cohort. STRIX_GLM_SERVE_G2_BATCH_CATCHUP=1 packs its MTP catch-up and proposals per
 //   depth, and STRIX_SERVE_PREFILL_GROUP=auto enables compatible prompt groups. Both qualify separately for defaults.
 // RTX prefill import (route off unless --rtx-prefill is set on rank 0):
 //   every rank: --import-listen IPV4:PORT (this rank's receiver, the address the RTX producer connects to)
@@ -71,10 +71,14 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "glm_route_levers.hpp"
 #include "strix/glm/engine.hpp"
+#include "strix/serve/pair_forward_graph.hpp"
+#include "strix/serve/cohort_pair_hello.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/device_sampled_windows.hpp"
+#include "strix/serve/pair_sampled_windows_hip.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/glm_chat.hpp"
 #include "strix/serve/prefill_interleave.hpp"
@@ -299,12 +303,12 @@ struct EngineOps {
     }
     std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows) {
         plain_call();
-        ge::Row r[gs::kMaxRows];
+        std::vector<ge::Row> r(rows.size());
         for (std::size_t i = 0; i < rows.size(); ++i) {
             r[i] = ge::Row{rows[i].slot, rows[i].token, rows[i].pos};
             spec.at(rows[i].slot) = {};  // its drafter seed no longer follows the slot's frontier
         }
-        return eng.step(std::span<const ge::Row>(r, rows.size()));
+        return eng.step(r);
     }
     void sample_outputs(gs::Channel& ch, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
                         std::span<std::uint32_t> out) {
@@ -322,6 +326,51 @@ struct EngineOps {
                 ch.exchange_sampling_logits(send, receive, chunk++);
             });
     }
+    gs::Channel* cohort_channel = nullptr;
+    sv::HipPairSampleScores cohort_scores{};
+    [[nodiscard]] std::uint32_t cohort_vocabulary() const {
+        return static_cast<std::uint32_t>(std::min<std::size_t>(sampling_vocab, cohort_scores.pitch()));
+    }
+    [[nodiscard]] bool cohort_device_sampling() const { return cohort_scores.samples_on_device(); }
+    void begin_cohort_scores(std::size_t verify_rows, std::size_t score_rows) {
+        cohort_scores.begin(verify_rows, score_rows);
+    }
+    void save_cohort_pass(std::uint32_t offset, std::uint32_t rows, std::span<const sv::ScoreRowCopy> copies) {
+        cohort_scores.retain(eng.execution_stream(), eng.last_hidden(), eng.last_logits(), offset, rows, copies);
+    }
+    void finish_cohort_scores() { cohort_scores.finish(eng.execution_stream()); }
+    [[nodiscard]] std::span<const float> cohort_score_row(std::uint32_t row) {
+        return cohort_scores.row(row, cohort_vocabulary(), eng.execution_stream());
+    }
+    void sample_cohort_windows(std::span<sv::CohortSampleWindow> windows) {
+        cohort_scores.sample(windows, cohort_vocabulary(), eng.execution_stream());
+    }
+
+    std::uint32_t sample_cohort_first(std::uint32_t slot, std::uint32_t greedy, strix::TokenSampler& sampler,
+                                      std::uint64_t position) {
+        auto& ch = *cohort_channel;
+        const bool lead = ch.rank() == 0U;
+        std::uint64_t chunk = 0;
+        const auto result = sv::decide_pair_window(lead, ch.paired() ? eng.vocab_slice() : 0U, cohort_vocabulary(),
+            lead ? &sampler : nullptr, position, {}, 1U,
+            [&](std::uint32_t row) { return sample_row(row); },
+            [&](std::span<const float> send, std::span<float> receive) { ch.exchange_sampling_logits(send, receive, chunk++); },
+            [&](std::span<const std::uint32_t> send, std::span<std::uint32_t> receive) {
+                ch.exchange_sampling_words(send, receive, chunk++);
+            });
+        const auto token = result.tokens.at(0);
+        if (token != greedy) {
+            // The prompt bootstrap put the greedy continuation in the last
+            // MTP input. Replace that pair before proposing from this slot.
+            auto c = control.next(2);
+            const auto draft = eng.mtp(slot, eng.last_hidden(), {&token, 1U}, position - 1U, c);
+            control.consume(c);
+            const sp::Seed corrected{token, draft.id.at(0), draft.confidence, eng.mtp_hidden(), draft.flagged, position};
+            seed_slot_spec(slot, corrected);
+        }
+        return token;
+    }
+
     [[nodiscard]] const gs::SlotSpec& spec_state(std::uint32_t slot) const { return spec.at(slot); }
     void seed_slot_spec(std::uint32_t slot, const sp::Seed& s) {
         gs::SlotSpec& st = spec.at(slot);
@@ -371,7 +420,7 @@ struct EngineOps {
     } packed_mtp_stats{};
 
     std::vector<ge::Engine::MtpOut> packed_mtp(std::span<const ge::Engine::MtpWindow> windows, unsigned kind) {
-        std::array<ge::Exchange::MergeCtl, gs::kMaxRows> controls{};
+        std::array<ge::Exchange::MergeCtl, ge::Engine::kMtpRows> controls{};
         auto active = std::span(controls).first(windows.size());
         for (auto& c : active) c = control.next(kind);
         auto out = eng.mtp_batch(windows, active);
@@ -392,7 +441,7 @@ struct EngineOps {
 
     void spec_draft_batch(std::span<const std::uint32_t> slots) {
         plain_call();
-        std::array<ge::Engine::MtpWindow, gs::kMaxRows> windows{};
+        std::array<ge::Engine::MtpWindow, ge::Engine::kMtpRows> windows{};
         for (std::size_t i = 0; i < slots.size(); ++i) windows.at(i) = draft_window(slots[i]);
         const auto out = packed_mtp(std::span(windows).first(slots.size()), 3);
         for (std::size_t i = 0; i < slots.size(); ++i) (void)finish_draft(slots[i], out[i]);
@@ -457,11 +506,12 @@ struct EngineOps {
     // The window of `slot` staged at verify row `row0` (position p) keeps `kept` rows: Engine::commit, then the drafter
     // catch-up over the kept rows (`cu`: the accepted drafts, then the target's pick after them; empty = none, the
     // request stops), which seeds the slot's next chain at p + kept.
-    void spec_keep(std::uint32_t slot, std::uint32_t row0, std::uint64_t p, std::uint32_t kept, std::span<const std::uint32_t> cu) {
+    void spec_keep(std::uint32_t slot, std::uint32_t row0, std::uint64_t p, std::uint32_t kept,
+                   std::span<const std::uint32_t> cu, bool retained = false) {
         plain_call();
         keep_target(slot, kept, p, !cu.empty());
         if (cu.empty()) return;
-        const auto w = catchup_window(slot, row0, p, cu);
+        const auto w = catchup_window(slot, row0, p, cu, retained);
         auto c = control.next(2);
         const auto m = eng.mtp(w.slot, w.hidden, w.tokens, w.pos, c);
         control.consume(c);
@@ -477,23 +527,24 @@ struct EngineOps {
     }
 
     ge::Engine::MtpWindow catchup_window(std::uint32_t slot, std::uint32_t row0, std::uint64_t pos,
-                                         std::span<const std::uint32_t> tokens) {
-        return {slot, eng.last_hidden() + std::size_t{row0} * 4096, tokens, pos};
+                                         std::span<const std::uint32_t> tokens, bool retained = false) {
+        const auto* hidden = retained ? cohort_scores.hidden(row0) : eng.last_hidden() + std::size_t{row0} * 4096U;
+        return {slot, hidden, tokens, pos};
     }
 
     void spec_keep_batch(std::span<const gs::SpecKeep> keeps) {
         const auto live = std::ranges::count_if(keeps, [](const auto& k) { return !k.catch_up.empty(); });
         if (!batch_mtp_catchup || live < 2) {
-            for (const auto& k : keeps) spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up);
+            for (const auto& k : keeps) spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up, k.retained_pass_end != 0U);
             return;
         }
         plain_call();
-        std::array<ge::Engine::MtpWindow, gs::kMaxRows> windows{};
+        std::array<ge::Engine::MtpWindow, ge::Engine::kMtpRows> windows{};
         std::size_t count = 0;
         for (const auto& k : keeps) {
             keep_target(k.slot, k.keep, k.pos, !k.catch_up.empty());
             if (k.catch_up.empty()) continue;
-            windows.at(count++) = catchup_window(k.slot, k.row0, k.pos, k.catch_up);
+            windows.at(count++) = catchup_window(k.slot, k.row0, k.pos, k.catch_up, k.retained_pass_end != 0U);
         }
         const auto result = packed_mtp(std::span(windows).first(count), 2);
         for (std::size_t i = 0; i < count; ++i) catchup_seed(windows[i], result[i]);
@@ -1184,8 +1235,8 @@ int main(int argc, char** argv) {
         std::uint32_t max_tokens = 4096;
         bool serial = false, print_config = false, short_first = true;
         // --cohort (or STRIX_GLM_SERVE_COHORT=1, both ranks): serve through the shared multi-request decoder
-        // (glm_cohort_decoder.hpp) instead of the lead's own scheduler. Text greedy requests; no import, vision,
-        // prefix cache, sampling or self-test on this route yet (the lead serves them).
+        // (glm_cohort_decoder.hpp) instead of the lead's own scheduler. Text requests, with sampling on G2 MTP.
+        // Import, vision, prefix cache and self-test use the lead route.
         bool cohort_route = false;
         int short_first_flag = -1;  // --short-first on|off (-1: unset); overrides STRIX_GLM_SERVE_SHORT_FIRST
         // RTX prefill route: every rank receives its hand-off on --import-listen; rank 0 asks the RTX producer
@@ -1337,6 +1388,7 @@ int main(int argc, char** argv) {
         if (wide_cohort) cohort_route = true;
         const bool batch_mtp_catchup = lane_spec == sv::PairLaneSpec::speculate ||
             strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_BATCH_CATCHUP");
+        const bool wide_targets = wide_cohort && sv::wide_cohort_rows_enabled();
         const auto slot_limit = wide_cohort ? sv::kPairLaneSpecSlots : gs::kMaxRows;
         if (opt.slots == 0 || opt.slots > slot_limit)
             throw std::invalid_argument("--slots must be 1.." + std::to_string(slot_limit));
@@ -1393,6 +1445,8 @@ int main(int argc, char** argv) {
         opt.auto_rows = rd::max_rows_auto(eff);
         // As the CLI: the exchange starts at the fallback and grows once the 8192-row candidate is admitted on both ranks.
         opt.exchange_rows = opt.auto_rows ? rd::kFallbackMaxRows : opt.max_rows;
+        opt.step_rows = sv::pair_step_rows(wide_targets, gs::kMaxRows, opt.slots,
+            lane_spec == sv::PairLaneSpec::speculate ? eff.kmax + 1U : 1U, opt.exchange_rows, sv::cohort_startup_step_limits());
         // Prefill units (rd::resolve, serving-only): the decode row window is reserved at load, before admission.
         opt.prefill_units = mtp_on && eff.prefill == "gemv" && eff.prefill_units.value == "1";
         const std::string& id = eff.identity.value;
@@ -1431,7 +1485,9 @@ int main(int argc, char** argv) {
                 (prefill_chunk_mtp ? 4U : 0U) | (!import_listen.empty() ? 8U : 0U) |
                 (import_dsa_once ? 16U : 0U) | (import_index_tail ? 32U : 0U) | (cohort_route ? 64U : 0U) |
                 (batch_mtp_catchup ? 128U : 0U) | (sparse_g2 ? 256U : 0U) |
-                (static_cast<std::uint64_t>(lane_spec) << 9U) | (std::uint64_t{mtp_cycles} << 32U);
+                (static_cast<std::uint64_t>(lane_spec) << 9U) |
+                (sv::pair_forward_graph_enabled() ? (1ULL << 16U) : 0U) |
+                (std::uint64_t{mtp_cycles} << 32U);
             turbo_prefill_device = rd::agree_glm_pair(*transport, opt, eff, true, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, 0U, serving_contract, turbo_prefill_device);
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
@@ -1526,7 +1582,7 @@ int main(int argc, char** argv) {
         hello.capacity = opt.capacity;
         hello.slots = opt.slots;
         hello.max_rows = opt.max_rows;
-        hello.step_rows = gs::kMaxRows;
+        hello.step_rows = eng.max_step_rows();
         hello.world = opt.world;
         hello.mtp = mtp_on ? 1U : 0U;
         hello.mtp_kmax = eff.kmax;
@@ -1541,6 +1597,10 @@ int main(int argc, char** argv) {
         // Bit 3 identifies the packed MTP result frame. Older peers
         // advertising batched catch-up alone must fail the startup hello.
         hello.g2 = g2_on ? (1U | (batch_mtp_catchup ? (2U | 8U) : 0U) | (sparse_g2 ? 4U : 0U)) : 0U;
+        const bool cohort_draft_lookahead = cohort_route && g2_on && lane_spec == sv::PairLaneSpec::speculate &&
+            batch_mtp_catchup && sv::speculative_graph_lookahead_enabled();
+        if (cohort_draft_lookahead) hello.g2 |= 16U;  // both ranks must enter the same follow-up collectives
+
         if (g2_on && (sparse_g2 || batch_mtp_catchup))
             std::printf("glm g2: sparse=%u batched-catch-up=%u\n", sparse_g2 ? 1U : 0U, batch_mtp_catchup ? 1U : 0U);
         if (!vision_file.empty()) {
@@ -1706,19 +1766,33 @@ int main(int argc, char** argv) {
             cc.lane_spec_regime = !lane_spec_explicit;
             cc.sparse_drafts = sparse_g2;
             cc.batch_mtp = batch_mtp_catchup;
+            cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
+            cc.sampled_windows = ch.hello(hello, sampling_vote && cc.mtp && eff.sampled_mtp.on(),
+                                          &ops.turbo_prefill_pair);
+            ops.cohort_channel = &ch;
+            if (cc.sampled_windows) {
+                ops.cohort_scores.bind(comm.get(), eng.vocab_slice(), 4096U,
+                    sv::device_sampled_windows_candidate(tier) && strix::device_token_sampling_enabled({}));
+                ops.sampling_vocab = ops.cohort_scores.pitch();
+            }
+            cc.step_rows = eng.max_step_rows();
+            cc.mtp_rows = ge::Engine::kMtpRows;
             auto local = gs::make_glm_cohort(ops, cc);
-            (void)ch.hello(hello, false, &ops.turbo_prefill_pair);
             sv::ReplicaOptions replica;
             // commit is rank-local bookkeeping: its engine work (kept rows + drafter catch-up) is settled by the next
             // engine call, which both ranks make (rank 1 applies the commit record carried by that call's frame)
             replica.local_ops = true;
             replica.collective_reads = true;  // propose runs drafter forwards on both ranks
+            replica.window_scores_on_lead = cc.sampled_windows;
             const bool gpu_direct = comm && comm->device_exchange();
             if (gpu_direct) replica.on_keepalive = [&ops] { ops.quiesce_idle(); };
             std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s\n",
                         opt.rank, cc.slots, cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0,
                         g2_on && cc.batch_mtp ? "on" : "off");
+            if (cc.sampled_windows)
+                std::printf("rank %u: GLM cohort sampling-v1 %s (%s)\n", opt.rank, eff.sampled_mtp.name(),
+                            ops.cohort_device_sampling() ? "device candidate" : "host");
             if (wide_cohort)
                 std::printf("rank %u: GLM lane-spec=%s round-rows=%u verify-pass-rows=%u\n", opt.rank,
                             sv::pair_lane_spec_name(lane_spec), local->rows_per_round(), local->rows_per_forward());
@@ -1736,10 +1810,13 @@ int main(int argc, char** argv) {
                 served = pair.get();
             }
             const auto tokenizer = sv::BpeTokenizer::load_hf_json(opt.model_dir + "/tokenizer.json");
+            ops.sampling_vocab = tokenizer->vocab_size();
             sv::GenerationQueue queue(64);
             sv::CohortSessionHooks hooks;
-            hooks.validate = [](const sv::GenerationJob& job) {
-                if (job.sampling.temperature > 0.0) throw std::invalid_argument("the GLM cohort route serves greedy requests");
+            hooks.prepare = [enabled = cc.sampled_windows, sampler_options](const sv::GenerationJob& job, sv::CohortRequest& req) {
+                if (job.sampling.temperature == 0.0) return;
+                if (!enabled) throw std::invalid_argument("temperature requires a GLM cohort with sampled G2 MTP");
+                req.sampler_options = sampler_options;
             };
             if (pair) {
                 hooks.idle = [&pair, &ops, gpu_direct] {
@@ -1768,7 +1845,7 @@ int main(int argc, char** argv) {
             config.default_max_tokens = max_tokens;
             config.http_slots = opt.slots;
             config.default_thinking = true;  // the GLM generation prompt ends inside <think>
-            config.sampling_policy = "reject";
+            config.sampling_policy = cc.sampled_windows ? "sampling-v1" : "reject";
             config.chat_renderer = [](const sv::ChatTemplateInput& in) { return sv::render_glm_chat(in); };
             config.output_parser = [](const std::string& t, bool thinking, const sv::Json& tools) {
                 return sv::parse_glm_output(t, thinking, tools);
@@ -1777,7 +1854,8 @@ int main(int argc, char** argv) {
             config.stop_tokens.assign(sv::glm_stop_tokens.begin(), sv::glm_stop_tokens.end());
             config.engine_description = "GLM-5.3-Flash TP2 (" + std::to_string(opt.world) + " ranks), " +
                                         std::to_string(opt.slots) + " slots, shared multi-request decoder" +
-                                        (cc.kmax != 0U ? ", MTP drafts in the batch" : "") + ", greedy, exact per request";
+                                        (cc.kmax != 0U ? ", MTP drafts in the batch" : "") +
+                                        (cc.sampled_windows ? ", sampling-v1" : ", greedy, exact per request");
             if (!api_key_file.empty()) {
                 auto key = file_text(api_key_file);
                 while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ')) key.pop_back();
@@ -1789,7 +1867,7 @@ int main(int argc, char** argv) {
                 if (existing) existing(out);
                 prefill_capabilities(out);
             };
-            sv::ApiService api(config, tokenizer, queue, opt.capacity, false);
+            sv::ApiService api(config, tokenizer, queue, opt.capacity, cc.sampled_windows);
             sv::HttpServerConfig hc;
             hc.bind_address = host;
             hc.port = static_cast<std::uint16_t>(port);

@@ -324,16 +324,23 @@ static __device__ __forceinline__ void down4_cta(Args a, _Float16* xs, WideV4* r
         }
     }
     if (!Traits::last_arrival(a.dn_counter(cg), si.count + 1)) return;
-    // R16 for the group's 256 outputs: pairs of (row, k-th expert ascending), from the same ids rule as slot_info.
+    // R16 for the group's 256 outputs, with pairs in ascending expert order.
     const unsigned R = a.rows, n = R * Traits::kTopE;
     if (threadIdx.x < n) {
-        const unsigned r = threadIdx.x / Traits::kTopE, e = ids[threadIdx.x];
-        unsigned below = 0, before = 0;
-        for (unsigned j = 0; j < n; ++j) {
-            below += ids[j] < e ? 1U : 0U;
-            before += (ids[j] == e && j / Traits::kTopE < r) ? 1U : 0U;
+        unsigned& pair = pairs[threadIdx.x];
+        bool planned = false;
+        if constexpr (requires { Traits::planned_pair(a, 0U, pair); }) {
+            planned = Traits::planned_pair(a, threadIdx.x, pair);
         }
-        pairs[threadIdx.x] = R + below + before;
+        if (!planned) {
+            const unsigned r = threadIdx.x / Traits::kTopE, e = ids[threadIdx.x];
+            unsigned below = 0, before = 0;
+            for (unsigned j = 0; j < n; ++j) {
+                below += ids[j] < e ? 1U : 0U;
+                before += (ids[j] == e && j / Traits::kTopE < r) ? 1U : 0U;
+            }
+            pair = R + below + before;
+        }
     }
     __syncthreads();
     for (unsigned r = wave; r < R; r += 4) {

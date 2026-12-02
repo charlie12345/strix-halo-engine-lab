@@ -699,6 +699,17 @@ bool dense_big_supported(const DenseWeight& w) {
     return false;
 }
 
+cudaError_t dense_big_prepare_bf16(std::span<const unsigned> input_widths, BigCtx& ctx) {
+    if (const auto status = bind_device(ctx); status != cudaSuccess) return status;
+    for (const auto width : input_widths) {
+        if (width == 0U || width % 32U != 0U) return cudaErrorInvalidValue;
+        if (!get_table(ctx, kChain, 0U, width, 1) ||
+            (g_bkb2 && width % 128U == 0U && !get_table(ctx, kChain, 0U, width, 2)))
+            return cudaErrorMemoryAllocation;
+    }
+    return cudaSuccess;
+}
+
 cudaError_t dense_big_reserve(std::uint32_t max_rows, std::uint32_t max_in, std::uint64_t max_weight_elems, int max_terms, BigCtx* ctx) {
     Scratch& S = ctx ? *ctx : scratch();
     if (auto e = bind_device(S); e != cudaSuccess) return e;
@@ -1017,7 +1028,7 @@ struct NarrowRows {
 cudaError_t narrow_rows_create(std::span<const NarrowWeight> weights, std::uint32_t max_rows,
                               cudaStream_t stream, NarrowRows** out) {
     using core::dense::Activation;
-    if (!out || weights.empty() || max_rows == 0 || max_rows > kMaxRows) return cudaErrorInvalidValue;
+    if (!out || weights.empty() || max_rows == 0 || max_rows > kMaxShortRows) return cudaErrorInvalidValue;
     std::unique_ptr<NarrowRows> plan(new NarrowRows{.fp4 = {}, .fp8 = {}, .max_rows = max_rows, .stream = stream});
     for (const auto& job : weights) {
         const auto& w = job.weight;

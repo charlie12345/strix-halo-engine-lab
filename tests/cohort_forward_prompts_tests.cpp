@@ -4,6 +4,7 @@
 // last row: prefill_emits_first); every forward stays within rows_per_forward and the backend's prompt limits; while a
 // lane decodes, a short prompt takes no pass of its own (its rows ride in decode forwards, after every decoding lane's
 // certain row); a prompt above the limit keeps the prompt passes for all its rows; a riding prompt rides to its end.
+#include "strix/env_flags.hpp"
 #include "strix/recur/slot_commit.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
@@ -57,7 +58,10 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t max_positions() const override { return 4096; }
     bool prefill_emits_first() const override { return whole_; }
+    bool supports_kv_recompute() const override { return true; }
+
     ForwardPromptRows forward_prompt_rows() const override { return limits_; }
+    PromptPieceRule prompt_piece_rule() const override { return pieces; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         append(lane, tokens, first);
@@ -70,6 +74,7 @@ public:
         check(window_.empty(), "verify with an open window");
         run_groups(groups, tokens, top);
         check(tokens.size() <= rows_, "verify within rows_per_forward");
+        for (const auto& group : groups) max_verify_rows = std::max(max_verify_rows, group.rows);
         ++forwards;
     }
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
@@ -88,14 +93,34 @@ public:
         check(prompt <= limits_.rows, "prompt rows within the forward limit");
         const auto cap = limits_.co_forward_rows != 0U ? limits_.co_forward_rows : rows_;
         check(prompt + tokens.size() <= cap, "mixed forward within its physical row limit");
+        check(limits_.members == 0U || prompts.size() + groups.size() <= limits_.members,
+              "mixed forward within its member limit");
         check(limits_.decode_windows || groups.size() == tokens.size(), "certain-row-only mixed pass");
+        if (limits_.unified_verify_rows != 0U && tokens.size() > groups.size()) {
+            const auto finals = static_cast<std::size_t>(std::ranges::count_if(prompts, &CohortPrompt::final));
+            check(tokens.size() + finals <= limits_.unified_verify_rows, "mixed forward within its compact score limit");
+        }
         if (reject_forward) throw std::runtime_error("injected co-forward failure");
+        last_mixed_verify_rows = tokens.size();
+        last_mixed_decode_lanes = groups.size();
         max_members = std::max(max_members, prompts.size());
         max_mixed_rows = std::max(max_mixed_rows, prompt + tokens.size());
         run_groups(groups, tokens, top);
         ++forwards;
         ++mixed_forwards;
         mixed_with_groups += groups.empty() ? 0U : 1U;
+    }
+    bool device_drafts() const override { return offer_drafts; }
+    void propose(const CohortProposal& offer, std::vector<std::uint32_t>& ids, std::vector<double>& probability) override {
+        auto ctx = ctx_.at(offer.lane);
+        ctx.push_back(offer.pending);
+        for (std::uint32_t i = 0; i < offer.room; ++i) {
+            auto id = next_id(ctx);
+            if (i == 1U && offer.position % 2U != 0U) id = (id + 1U) % kVocab;
+            ids.push_back(id);
+            probability.push_back(0.99);
+            ctx.push_back(id);
+        }
     }
     bool supports_final_logits() const override { return true; }
     std::span<const float> read_final_logits(std::uint32_t lane) override {
@@ -115,8 +140,11 @@ public:
     }
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
-    bool reject_forward = false;
+    bool reject_forward = false, offer_drafts = false;
+    PromptPieceRule pieces{};
+    std::size_t last_mixed_verify_rows = 0, last_mixed_decode_lanes = 0;
     std::size_t max_members = 0, max_mixed_rows = 0;
+    std::uint32_t max_verify_rows = 0;
     std::uint64_t forwards = 0, mixed_forwards = 0, mixed_with_groups = 0, prompt_passes = 0, prompt_pass_rows = 0,
                   riding_rows = 0;
 
@@ -228,6 +256,229 @@ void chunked_burst(bool whole, bool on) {
     } else {
         check(be.mixed_forwards == 0U && be.prompt_pass_rows > passes_before, "off switch preserves separate service");
     }
+}
+
+void pressure_recomputes_committed_rows(bool whole) {
+    MixBackend be(3U, 8U, {}, whole);
+    CohortConfig cfg;
+    cfg.admission = QueueSelection::short_first;
+    cfg.context_draft = false;
+    cfg.forward_prompts = false;
+    cfg.max_draft = 0U;
+    cfg.prompt_slice = 8U;
+    cfg.max_num_batched_tokens = 4U;
+    cfg.position_bytes = 1U;
+    cfg.memory_budget = 26U;
+    CohortDecoder dec(be, cfg);
+
+    // The older waiter cannot fit while the first request is live, even if it
+    // displaces the younger request. The younger lane starts emitting meanwhile.
+    const auto first = request(1U, 2U, 8U, 1U);
+    const auto oldest_waiter = request(2U, 16U, 5U, 2U);
+    const auto younger = request(3U, 2U, 12U, 3U);
+    dec.submit(first);
+    dec.step();
+    dec.submit(oldest_waiter);
+    dec.submit(younger);
+    dec.run();
+
+    const auto finished = dec.take_finished();
+    check(finished.size() == 3U, "preemption completes each request once");
+    check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > younger.prompt.size() + 1U,
+          "the oldest waiter displaces a decoding lane and rebuilds its prompt and decode suffix");
+    const auto chunked = strix::envcfg::flag("STRIX_SERVE_CHUNKED_KV_RECOMPUTE", true, strix::EnvFlagMatch::exact);
+    if (!chunked) check(be.max_verify_rows == 1U, "recompute OFF uses one target row at a time");
+    else if (unified_token_budget_enabled()) check(be.max_verify_rows == 4U, "recompute fills the shared token budget");
+    else check(be.max_verify_rows > 1U && be.max_verify_rows <= be.rows_per_forward(),
+               "recompute follows the backend capacity with the shared budget OFF");
+    for (const auto* q : {&first, &oldest_waiter, &younger}) {
+        const auto it = std::ranges::find(finished, q->id, &CohortResult::id);
+        check(it != finished.end() && it->error.empty() && it->ids == solo(*q),
+              "KV recompute preserves the complete output");
+    }
+}
+
+// Saturation must cut prompts after buying the configured verification windows.
+// The reserved prompt row still advances while a long-lived decoder keeps drafting.
+void unified_token_budget() {
+    const auto anchor = request(1U, 5U, 60U, 1U);
+    const auto prompt = request(2U, 48U, 5U, 2U);
+    const auto third = request(3U, 30U, 5U, 3U);
+    const auto queued = request(4U, 18U, 4U, 4U);
+    for (const bool unified : {false, true}) {
+        MixBackend be(4U, 10U, {10U, 10U, 0U, 4096U, 10U, 4U, true}, true);
+        be.offer_drafts = true;
+        CohortConfig cfg;
+        cfg.unified_token_budget = unified;
+        cfg.max_num_batched_tokens = 6U;
+        cfg.max_num_seqs = 3U;
+        cfg.max_draft = 4U;
+        cfg.verify_first_device_draft = true;
+        cfg.context_draft = false;
+        cfg.prior = {10.0, 0.1, 0.1, 0.0};
+        CohortDecoder dec(be, cfg);
+        dec.submit(anchor);
+        dec.step();
+        for (const auto* q : {&prompt, &third, &queued}) dec.submit(*q);
+        dec.step();
+        check(dec.live() == (unified ? 3U : 4U), "sequence cap applies only in the unified scheduler");
+        check(unified ? be.last_mixed_verify_rows > 1U : be.last_mixed_verify_rows == 1U,
+              "unified grants verification before filling the prompt tail");
+        check(be.riding_rows != 0U, "prompt progress survives speculative demand");
+        check(be.prompt_passes == 1U, "arriving prompts share the decoding forward");
+        dec.run();
+        check(be.max_mixed_rows <= (unified ? 6U : 10U), "mixed target tokens stay within the configured budget");
+        if (unified)
+            check(be.prompt_passes == 1U, "a partially read mixed prompt keeps its route at width one");
+        const auto results = dec.take_finished();
+        check(results.size() == 4U, "all requests finish under the sequence cap");
+        for (const auto& result : results) {
+            for (const auto* q : {&anchor, &prompt, &third, &queued}) {
+                if (q->id == result.id)
+                    check(result.error.empty() && result.ids == solo(*q), "unified windows preserve the solo IDs");
+            }
+        }
+    }
+}
+
+void separate_prefill_budget(bool unified, bool cuttable, unsigned prompt_size) {
+    constexpr std::uint32_t budget = 6U;
+    MixBackend be(3U, 12U, {}, true);
+    be.offer_drafts = true;
+    if (cuttable) be.pieces = {2U, 1U};
+    CohortConfig cfg;
+    cfg.forward_prompts = false;
+    cfg.unified_token_budget = unified;
+    cfg.max_num_batched_tokens = budget;
+    cfg.prompt_slice = 64U;
+    cfg.prompt_share = 0.0;
+    cfg.max_draft = 5U;
+    cfg.verify_first_device_draft = true;
+    cfg.context_draft = false;
+    cfg.prior = {10.0, 0.1, 0.1, 0.0};
+    const auto anchor = request(1U, 2U, 50U, 1U);
+    const auto prompt = request(2U, prompt_size, 8U, 5U);
+    CohortDecoder dec(be, cfg);
+    dec.submit(anchor);
+    dec.step();
+    dec.submit(prompt);
+    const auto prompt_before = dec.prefill_rows();
+    dec.step();
+    const auto prefill = dec.prefill_rows() - prompt_before;
+    const auto verify = dec.physical_rows();
+    if (!unified) {
+        check(prefill + verify > budget, "OFF preserves independent prefill and verify budgets");
+    } else if (cuttable) {
+        check(prefill == 4U && verify != 0U && prefill + verify <= budget,
+              "separate prefill cuts only at a certified position and shares the token budget");
+    } else if (prompt_size == budget) {
+        check(prefill == budget && verify == 0U, "a full indivisible prefill takes the step by itself");
+        dec.submit(request(3U, budget, 3U, 4U));
+        dec.step();
+        check(dec.prefill_rows() == prompt_before + prefill && dec.physical_rows() != 0U,
+              "the decoder runs before another separate prefill");
+    } else {
+        check(prefill == prompt_size && verify != 0U && prefill + verify <= budget,
+              "a separate prefill is charged before buying draft rows");
+    }
+    dec.run();
+    for (const auto& result : dec.take_finished()) {
+        const auto* expected = result.id == anchor.id ? &anchor : result.id == prompt.id ? &prompt : nullptr;
+        if (expected) check(result.error.empty() && result.ids == solo(*expected), "separate prefill preserves IDs");
+    }
+}
+
+void wide_unified_token_budget(std::uint32_t sequences, std::uint32_t budget, bool adaptive) {
+    MixBackend be(sequences, budget, {budget, budget, 0U, 4096U, budget, sequences, true,
+                                     budget, 8U, true}, true);
+    be.offer_drafts = true;
+    CohortConfig cfg;
+    cfg.max_num_batched_tokens = budget;
+    cfg.max_num_seqs = sequences;
+    cfg.adaptive_prefill = adaptive;
+    cfg.max_draft = 7U;
+    cfg.verify_first_device_draft = true;
+    cfg.context_draft = false;
+    cfg.prior = {10.0, 0.1, 0.1, 0.0};
+    CohortDecoder dec(be, cfg);
+    std::vector<CohortRequest> requests;
+    for (std::uint32_t lane = 0; lane + 1U < sequences; ++lane) {
+        requests.push_back(request(lane, 1U, 30U, lane));
+        dec.submit(requests.back());
+    }
+    dec.step();
+    requests.push_back(request(sequences - 1U, budget + 18U, 4U, 11U));
+    dec.submit(requests.back());
+    dec.step();
+    check(be.last_mixed_decode_lanes == sequences - 1U && be.last_mixed_verify_rows >= 2U * (sequences - 1U),
+          "wide round issues every decoding lane and its first draft beside prefill");
+    const auto spare = be.last_mixed_verify_rows < budget ? budget - be.last_mixed_verify_rows : 0U;
+    const bool pace = adaptive && strix::env_flag_default_on("STRIX_SERVE_ADAPTIVE_PREFILL");
+    const auto grant = pace ? (spare * spare + budget - 1U) / budget : spare;
+    check(grant != 0U && be.max_mixed_rows == be.last_mixed_verify_rows + grant,
+          "wide round grants the planned adaptive or full prompt tail without overshoot");
+    dec.run();
+    const auto results = dec.take_finished();
+    check(results.size() == sequences, "all wide slots drain");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(requests.at(result.id)), "wide mixed IDs equal solo");
+}
+
+void partial_mixed_admission() {
+    MixBackend be(4U, 8U, {8U, 2U, 0U, 16U, 8U, 2U, true}, true);
+    CohortConfig cfg;
+    cfg.prompt_slice = 4U;
+    cfg.prompt_share = 0.0;
+    CohortDecoder dec(be, cfg);
+    const auto anchor = request(1U, 2U, 60U, 1U);
+    const auto separate = request(2U, 24U, 1U, 2U);
+    const auto first = request(3U, 13U, 1U, 3U);
+    const auto second = request(4U, 13U, 1U, 4U);
+    dec.submit(anchor);
+    dec.step();
+    for (const auto* q : {&separate, &first, &second}) dec.submit(*q);
+    dec.step();
+    check(be.riding_rows == 2U && be.last_mixed_decode_lanes == 1U,
+          "an oversized prompt and extra slots do not block the compatible prompt");
+    dec.run();
+    check(be.riding_rows == first.prompt.size() + second.prompt.size() &&
+          be.prompt_pass_rows == anchor.prompt.size() + separate.prompt.size(),
+          "a partial prompt continues on its original route while the older separate prompt advances");
+    const auto results = dec.take_finished();
+    check(results.size() == 4U, "the restricted mixed forward drains every lane");
+    for (const auto& result : results)
+        for (const auto* q : {&anchor, &separate, &first, &second})
+            if (q->id == result.id)
+                check(result.error.empty() && result.ids == solo(*q), "split eligibility preserves the solo IDs");
+}
+
+void mixed_terminal_score_budget() {
+    MixBackend be(4U, 12U, {12U, 12U, 0U, 4096U, 12U, 4U, true, 4U, 8U, true}, true);
+    be.offer_drafts = true;
+    CohortConfig cfg;
+    cfg.adaptive_prefill = false;
+    cfg.max_draft = 4U;
+    cfg.verify_first_device_draft = true;
+    cfg.context_draft = false;
+    cfg.prior = {10.0, 0.1, 0.1, 0.0};
+    CohortDecoder dec(be, cfg);
+    const auto anchor = request(1U, 5U, 60U, 1U);
+    const auto head = request(2U, 2U, 2U, 2U);
+    const auto tail = request(3U, 18U, 3U, 3U);
+    const auto single = request(4U, 1U, 4U, 4U);
+    dec.submit(anchor);
+    dec.step();
+    for (const auto* q : {&head, &tail, &single}) dec.submit(*q);
+    dec.step();
+    check(be.last_mixed_verify_rows > 1U && be.riding_rows != 0U,
+          "nonterminal prompt chunks leave compact scores available for drafts");
+    dec.run();
+    const auto results = dec.take_finished();
+    check(results.size() == 4U, "terminal rows make progress under sustained draft demand");
+    for (const auto& result : results)
+        for (const auto* q : {&anchor, &head, &tail, &single})
+            if (q->id == result.id)
+                check(result.error.empty() && result.ids == solo(*q), "compact score caps preserve the solo IDs");
 }
 
 void chunked_sampled_identity() {
@@ -520,6 +771,19 @@ int main() {
         for (bool on : {false, true}) chunked_burst(whole, on);
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
+    for (bool whole : {false, true}) pressure_recomputes_committed_rows(whole);
+    unified_token_budget();
+    separate_prefill_budget(false, false, 4U);
+    separate_prefill_budget(true, false, 4U);
+    separate_prefill_budget(true, false, 6U);
+    separate_prefill_budget(true, true, 12U);
+    partial_mixed_admission();
+    mixed_terminal_score_budget();
+    wide_unified_token_budget(64U, 512U, false);
+    wide_unified_token_budget(64U, 512U, true);
+    wide_unified_token_budget(128U, 1024U, false);
+    wide_unified_token_budget(256U, 1024U, false);
+    wide_unified_token_budget(256U, 1024U, true);
     packed_binding();
     packed_recurrent_rollback();
     reuse_kv_block();

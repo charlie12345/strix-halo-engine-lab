@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prepared_bf16_attention.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/attn/kv_page_rows.hpp"
 #include "strix/lowprec/contract.hpp"
 
@@ -111,6 +112,21 @@ void launch_prepared_bf16_cohort(const PreparedBf16CohortArgs& args, CohortDecod
                          dim3(P::Shape::threads), 0, stream, args, plan, ws);
 }
 
+struct PreparedBf16CohortLaneTable {
+    lowprec::KvQRowSelection pages;
+
+    __device__ bool continues_window(unsigned) const { return true; }
+
+    template <class Policy>
+    __device__ typename Policy::Args bind(const PreparedBf16Args& args, unsigned row) const {
+        auto lane = prepared_bf16_lane_args(args, {nullptr, nullptr, args.first_position + row,
+            args.cache_slots, args.wrapped ? 1U : 0U}, row, args.kv_heads * Policy::Shape::group, Policy::Shape::dim);
+        lane.keys = args.keys;
+        lane.values = args.values;
+        return {lane, pages, 0U, 0U, 0U};
+    }
+};
+
 // An eager decode/verify window on one sequence. The append is ordered before
 // flash and the visible union must fit the ring or the pinned page directory.
 template <class Policy, bool ProducersCheckBiasAndSinks = false, bool Paged = false>
@@ -145,13 +161,26 @@ hipError_t append_prepared_bf16_cohort(unsigned kv_heads, unsigned window, unsig
         if (status != hipSuccess) return status;
     }
 
-    const PreparedBf16CohortArgs cohort{args, pages.selection, row_ws, 0U, 0U};
-    if (image.count <= 2U)
-        launch_prepared_bf16_cohort<Policy, Paged, 2U>(cohort, plan, stream, workspace.data());
-    else if (image.count <= 4U)
-        launch_prepared_bf16_cohort<Policy, Paged, 4U>(cohort, plan, stream, workspace.data());
-    else
-        launch_prepared_bf16_cohort<Policy, Paged, kMaxCohortDecodeRows>(cohort, plan, stream, workspace.data());
+    using PackedPolicy = PreparedBf16CohortPolicy<Policy, 1U, Paged>;
+    const bool packed = packed_decode::supported<PackedPolicy> && packed_hip_decode_attention_enabled();
+    if constexpr (packed_decode::supported<PackedPolicy>) {
+        if (packed) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                (packed_decode::flash<PackedPolicy, PreparedBf16Args, PreparedBf16CohortLaneTable>),
+                dim3(image.count, kv_heads, lane_key_splits(image.first_position + image.count - 1U, window)),
+                dim3(packed_decode::threads<PackedPolicy>), 0, stream, args, PreparedBf16CohortLaneTable{pages.selection},
+                image.count, workspace.data(), row_ws);
+        }
+    }
+    if (!packed) {
+        const PreparedBf16CohortArgs cohort{args, pages.selection, row_ws, 0U, 0U};
+        if (image.count <= 2U)
+            launch_prepared_bf16_cohort<Policy, Paged, 2U>(cohort, plan, stream, workspace.data());
+        else if (image.count <= 4U)
+            launch_prepared_bf16_cohort<Policy, Paged, 4U>(cohort, plan, stream, workspace.data());
+        else
+            launch_prepared_bf16_cohort<Policy, Paged, kMaxCohortDecodeRows>(cohort, plan, stream, workspace.data());
+    }
     if (const auto status = hipGetLastError(); status != hipSuccess) return status;
 
     if (split) {

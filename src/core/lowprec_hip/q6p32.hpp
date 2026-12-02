@@ -24,9 +24,9 @@ namespace gpu = strix::device::native;
 namespace tile = strix::core::f16_tile_gemm;
 namespace policy = strix::lowprec::w6;
 
-[[nodiscard]] inline bool available() {
+[[nodiscard]] inline bool available(TensorWeight format = TensorWeight::w6_group32) {
     const auto& device = hip::arch::detail::current_device_caps();
-    return q6p::kernels_enabled() &&
+    return (format == TensorWeight::int8_row || q6p::kernels_enabled()) &&
         policy::supports_wmma(capabilities(device_for_gfx(device.arch)), device.rdna3_refusal.empty());
 }
 
@@ -153,14 +153,15 @@ struct Projection {
 
 namespace detail {
 
-template <bool Group8>
+template <TensorWeight Format>
 struct Operand {
     static constexpr bool kNvfp4 = false;
+    static constexpr bool kGroup6 = Format == TensorWeight::w6_group32;
     const std::uint8_t* bytes;
     unsigned width, first;
 
     struct Tile16 {
-        std::uint32_t low[Group8 ? 4 : 2], high;
+        std::uint32_t low[kGroup6 ? 2 : 4], high;
         std::uint16_t scale;
     };
 
@@ -170,7 +171,10 @@ struct Operand {
         const unsigned block = k / 32U;
         const unsigned half = (k / 16U) % 2U;
         Tile16 fragment{};
-        if constexpr (Group8) {
+        if constexpr (Format == TensorWeight::int8_row) {
+            const auto* row = bytes + std::size_t{column} * width;
+            __builtin_memcpy(fragment.low, row + k, sizeof(fragment.low));
+        } else if constexpr (Format == TensorWeight::w8_group32) {
             const auto* group = bytes + (std::size_t{column} * (width / 32U) + block) * 34U;
             __builtin_memcpy(&fragment.scale, group, sizeof(fragment.scale));
             __builtin_memcpy(fragment.low, group + 2U + 16U * half, sizeof(fragment.low));
@@ -187,11 +191,12 @@ struct Operand {
 
     __device__ __forceinline__ void decode_bf16(const Tile16& fragment, std::uint32_t (&out)[8]) const {
         namespace bf16 = strix::attn_core::tile;
-        const float d = static_cast<float>(__builtin_bit_cast(_Float16, fragment.scale));
+        const float d = Format == TensorWeight::int8_row ? 1.0F :
+            static_cast<float>(__builtin_bit_cast(_Float16, fragment.scale));
 #pragma unroll
         for (unsigned i = 0U; i < 8U; ++i) {
             float lo, hi;
-            if constexpr (Group8) {
+            if constexpr (!kGroup6) {
                 const auto pair = fragment.low[i / 2U] >> (16U * (i % 2U));
                 lo = static_cast<float>(static_cast<std::int8_t>(pair & 0xffU));
                 hi = static_cast<float>(static_cast<std::int8_t>((pair >> 8U) & 0xffU));
@@ -211,6 +216,7 @@ struct PackedProjection {
     unsigned pitch;
     TensorEpilogue epilogue;
     float softcap;
+    const float* row_scales{};
 };
 
 __device__ __forceinline__ float finish(PackedProjection projection, float value) {
@@ -221,12 +227,14 @@ __device__ __forceinline__ float finish(PackedProjection projection, float value
     return value;
 }
 
+template <bool RowScaled>
 struct Store {
     PackedProjection projection;
 
     __device__ __forceinline__ void put(unsigned, unsigned row, unsigned column, float value) const {
-        if (column < projection.outputs)
-            projection.output[std::size_t{row} * projection.pitch + column] = finish(projection, value);
+        if (column >= projection.outputs) return;
+        if constexpr (RowScaled) value = __fmul_rn(value, projection.row_scales[column]);
+        projection.output[std::size_t{row} * projection.pitch + column] = finish(projection, value);
     }
 };
 
@@ -234,7 +242,7 @@ struct Group {
     PackedProjection projections[3];
 };
 
-template <class Schedule, bool Group8, bool Split>
+template <class Schedule, TensorWeight Format, bool Split>
 __global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const std::uint16_t* a16, unsigned rows,
                                                           unsigned splits, float* partials) {
     auto projection = group.projections[Split ? 0U : blockIdx.z];
@@ -257,10 +265,12 @@ __global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const st
     shape.N = projection.outputs;
     __shared__ typename Schedule::Storage stage;
     const tile::PackedTileOrigin origin{blockIdx.y * Schedule::kRows, column};
-    tile::core<tile::Layout::NK, Store, true, Operand<Group8>, tile::UnpairedColumns, tile::DirectRows, Schedule, true>(
-        shape, stage, Store{projection}, Operand<Group8>{projection.bytes, projection.width, first}, {}, {}, origin);
+    using Epilogue = Store<Format == TensorWeight::int8_row && !Split>;
+    tile::core<tile::Layout::NK, Epilogue, true, Operand<Format>, tile::UnpairedColumns, tile::DirectRows, Schedule, true>(
+        shape, stage, Epilogue{projection}, Operand<Format>{projection.bytes, projection.width, first}, {}, {}, origin);
 }
 
+template <TensorWeight Format>
 struct Reduce {
     PackedProjection projection;
     const float* partials;
@@ -272,31 +282,32 @@ struct Reduce {
             sum = __fadd_rn(sum, partials[std::size_t{split} * cells + cell]);
         const auto row = cell / projection.outputs;
         const auto column = cell % projection.outputs;
+        if constexpr (Format == TensorWeight::int8_row) sum = __fmul_rn(sum, projection.row_scales[column]);
         projection.output[row * projection.pitch + column] = finish(projection, sum);
     }
 };
 
-template <class Schedule, bool Group8, bool Split>
+template <class Schedule, TensorWeight Format, bool Split>
 hipError_t launch(Group group, const std::uint16_t* activations, unsigned rows, unsigned columns, unsigned count,
                   hipStream_t stream, unsigned splits, float* partials) {
     const dim3 grid(1U + (columns - 1U) / tile::kBN, 1U + (rows - 1U) / Schedule::kRows, Split ? splits : count);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm<Schedule, Group8, Split>), grid, dim3(Schedule::kThreads), 0U, stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm<Schedule, Format, Split>), grid, dim3(Schedule::kThreads), 0U, stream,
                          group, activations, rows, splits, partials);
     return hipGetLastError();
 }
 
-template <bool Group8, bool Split>
+template <TensorWeight Format, bool Split>
 hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows, unsigned width,
                     unsigned columns, unsigned count, hipStream_t stream, unsigned splits = 1U,
                     float* partials = nullptr) {
     const unsigned partition = width / splits;
     if (rows <= 16U && partition % 64U == 0U)
-        return launch<tile::TileSchedule<1U, 1U, 64U>, Group8, Split>(
+        return launch<tile::TileSchedule<1U, 1U, 64U>, Format, Split>(
             group, activations, rows, columns, count, stream, splits, partials);
     if (rows <= 32U)
-        return launch<tile::TileSchedule<2U, 1U>, Group8, Split>(
+        return launch<tile::TileSchedule<2U, 1U>, Format, Split>(
             group, activations, rows, columns, count, stream, splits, partials);
-    return launch<tile::TileSchedule<2U, 2U>, Group8, Split>(
+    return launch<tile::TileSchedule<2U, 2U>, Format, Split>(
         group, activations, rows, columns, count, stream, splits, partials);
 }
 
@@ -326,28 +337,35 @@ hipError_t dispatch(Group group, const std::uint16_t* activations, unsigned rows
     const auto status = core::pointwise::elements(std::size_t{rows} * width,
         core::row_transforms::StoreBf16Slice{input, activations.data(), width, width}, stream);
     if (status != hipSuccess) return status;
-    return detail::dispatch<false, false>(group, activations.data(), rows, width, columns, count, stream);
+    return detail::dispatch<TensorWeight::w6_group32, false>(group, activations.data(), rows, width, columns, count, stream);
 }
 
 // One projection with optional split-K and an explicit destination row pitch.
 [[nodiscard]] inline hipError_t project_packed(detail::PackedProjection projection,
-    const std::uint16_t* activations, unsigned rows, unsigned splits, bool group8,
+    const std::uint16_t* activations, unsigned rows, unsigned splits, TensorWeight format,
     std::span<float> partials, hipStream_t stream) {
     const auto plan = row_weight_plan(rows, projection.outputs, projection.width, splits);
     if (!plan || !projection.bytes || !projection.output || projection.pitch < projection.outputs || !activations ||
         !policy::rows_admitted(rows) || projection.width % splits != 0U || projection.width / splits % 32U != 0U ||
+        (format == TensorWeight::int8_row && !projection.row_scales) ||
         partials.size_bytes() < plan.scratch_bytes) return hipErrorInvalidValue;
     const detail::Group group{{projection}};
-    const auto launch = [&]<bool Group8, bool Split>() {
-        return detail::dispatch<Group8, Split>(group, activations, rows, projection.width,
+    const auto launch = [&]<TensorWeight Format>() {
+        if (splits == 1U)
+            return detail::dispatch<Format, false>(group, activations, rows, projection.width,
+                projection.outputs, 1U, stream);
+        const auto result = detail::dispatch<Format, true>(group, activations, rows, projection.width,
             projection.outputs, 1U, stream, splits, partials.data());
+        if (result != hipSuccess) return result;
+        return core::pointwise::elements(std::size_t{rows} * projection.outputs,
+            detail::Reduce<Format>{projection, partials.data(), std::size_t{rows} * projection.outputs, splits}, stream);
     };
-    if (splits == 1U)
-        return group8 ? launch.template operator()<true, false>() : launch.template operator()<false, false>();
-    const auto result = group8 ? launch.template operator()<true, true>() : launch.template operator()<false, true>();
-    if (result != hipSuccess) return result;
-    return core::pointwise::elements(std::size_t{rows} * projection.outputs,
-        detail::Reduce{projection, partials.data(), std::size_t{rows} * projection.outputs, splits}, stream);
+    switch (format) {
+        case TensorWeight::w6_group32: return launch.template operator()<TensorWeight::w6_group32>();
+        case TensorWeight::w8_group32: return launch.template operator()<TensorWeight::w8_group32>();
+        case TensorWeight::int8_row: return launch.template operator()<TensorWeight::int8_row>();
+        default: return hipErrorInvalidValue;
+    }
 }
 
 }  // namespace strix::lowprec::hip_backend::w6

@@ -3398,8 +3398,11 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         for (const auto& r : running) samplers.at(r->seq.slot) = r->sampler.get();
         const auto sampled_rows = serve::sampling_row_mask(plan.rows, plan.emits, samplers);
         std::uint32_t sampled_slots = 0;
-        for (std::size_t row = 0; row < plan.rows.size(); ++row)
-            if ((sampled_rows & serve::sampling_row_bit(row)) != 0U) sampled_slots |= std::uint32_t{1} << plan.rows[row].slot;
+        for (std::size_t row = 0; row < plan.rows.size(); ++row) {
+            const auto slot = plan.rows[row].slot;
+            if (sampled_rows.test(row) && slot < std::numeric_limits<std::uint32_t>::digits)
+                sampled_slots |= std::uint32_t{1} << slot;
+        }
         const auto run_work = run_on ? serve::run_step_work(plan.owner, [&](std::uint32_t i) { return seqs[i]->reading_prompt(); })
                                     : serve::RunStepWork{};
         const auto t_planned = Clock::now();
@@ -3408,7 +3411,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         c.command = static_cast<std::uint32_t>(Command::step);
         c.rows = static_cast<std::uint32_t>(plan.rows.size());
         c.pend = spec ? spec->lookup_window_slots() : 0U;  // step: the slots whose window came from prompt lookup
-        c.pflags = sampled_rows;
+        c.pflags = serve::sampling_row_wire_mask(sampled_rows);
         c.resets = pending_resets;
         c.snaps = pending_snaps;
         pending_snaps = 0;
@@ -3433,7 +3436,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         const auto t0 = Clock::now();
         prof.control += std::chrono::duration<double>(t0 - t_planned).count();
         if (stage && !pre) stage->submit(plan.rows);
-        const auto& tokens = stage ? stage->step(plan.rows) : fwd.step(plan.rows, sampled_rows, samplers);
+        const auto& tokens = stage ? stage->step(plan.rows) : fwd.step(plan.rows, c.pflags, samplers);
         step_tokens.add(tokens);
         step_profile.add(fwd.last_stats());
         dog.progress();
@@ -3486,7 +3489,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
                 if (seen.at(slot)++ >= kept[slot]) continue;
                 kept_rows.push_back(plan.rows[r]);
                 kept_tokens.push_back(tokens[r]);
-                if ((sampled_rows & serve::sampling_row_bit(r)) != 0U) {
+                if (sampled_rows.test(r)) {
                     const bool drafted = r + 1U < plan.rows.size() && plan.rows[r + 1U].slot == slot;
                     samplers[slot]->count(strix::TokenDecision{tokens[r], drafted, drafted && plan.rows[r + 1U].token == tokens[r]});
                 }
@@ -3508,7 +3511,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         if (!spec) {
             strix::deepseek41::apply_step(seqs, plan, tokens);
             for (std::size_t row = 0; row < plan.rows.size(); ++row)
-                if ((sampled_rows & serve::sampling_row_bit(row)) != 0U)
+                if (sampled_rows.test(row))
                     samplers[plan.rows[row].slot]->count(strix::TokenDecision{tokens[row]});
         }
         prof.step += std::chrono::duration<double>(last_round - t0).count();

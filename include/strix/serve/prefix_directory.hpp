@@ -66,6 +66,10 @@ public:
     // Entry numbers are never reused.
     std::uint64_t announce(const PrefixKey& key, std::span<const std::uint32_t> tokens, std::uint32_t lane);
 
+    // Registers an already committed, complete block prefix. Only the exact
+    // frontier's hash needs an index node because it cannot match mid-entry.
+    std::uint64_t seal(const PrefixKey& key, std::span<const std::uint32_t> tokens);
+
     // The state is sealed at exactly frontier_tokens. A frontier of zero, below min_tokens, beyond the
     // announced tokens, or different from an earlier seal withdraws the entry instead.
     void publish(std::uint64_t entry, std::uint64_t frontier_tokens);
@@ -101,7 +105,7 @@ private:
     struct Entry {
         PrefixKey key;
         std::vector<std::uint32_t> tokens;
-        std::vector<std::uint64_t> chain; // chain[d] covers d full blocks; chain[0] is the identity seed
+        std::vector<std::uint64_t> chain; // indexed chain values, only the frontier for a direct seal
         std::uint32_t lane = 0;
         std::uint32_t leases = 0;
         PrefixState state = PrefixState::inflight;
@@ -110,6 +114,7 @@ private:
     std::uint64_t seed(const PrefixKey& key) const noexcept;
     void chain_of(const PrefixKey& key, std::span<const std::uint32_t> tokens,
                   std::vector<std::uint64_t>& chain) const;
+    std::uint64_t insert(Entry entry);
     void unindex(std::uint64_t id, const Entry& entry, std::size_t from_depth) noexcept;
 
     std::uint32_t block_tokens_;

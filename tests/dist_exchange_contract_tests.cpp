@@ -497,7 +497,7 @@ void segmented_merge() {
         for (std::size_t i = 0; i < local.size(); ++i) local[i] += peer[i];
         ctl += peer_ctl;
     };
-    strix::pair::exchange_segmented_merge<8>(std::span<int>(rows), std::span<int>(controls), ends, loopback, merge);
+    strix::pair::exchange_segmented_merge(std::span<int>(rows), std::span<int>(controls), ends, loopback, merge);
     expect(exchanges == 1 && merges == 2, "segmented merge uses one exchange for all slices");
     expect(rows == std::array{4, 6, 10} && controls == std::array{14, 22}, "segmented merge output ordering");
 
@@ -524,6 +524,16 @@ void segmented_merge() {
             loopback(tx, rx);
         },
         [](std::span<int>, int&, std::span<const int>, int) {});
+
+    std::array<int, 9> wide{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const unsigned wide_end = 9;
+    strix::pair::exchange_segmented_merge(
+        std::span<int>(wide), std::span<int>(&scalar_control, 1), {&wide_end, 1}, loopback,
+        [](std::span<int> local, int& ctl, std::span<const int> peer, int peer_ctl) {
+            std::ranges::copy(peer, local.begin());
+            ctl += peer_ctl;
+        });
+    expect(wide.back() == 9 && scalar_control == 38, "runtime segmented merge accepts frames above eight rows");
 }
 } // namespace
 

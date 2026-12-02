@@ -41,14 +41,23 @@ bool wait_host_flag(const std::uint64_t* flags, std::size_t index, std::uint64_t
                             stop, [] { _mm_pause(); });
 }
 constexpr std::size_t kAbortWord = 24;  // u64 index: sticky device wait abort (RxView::abort), 0 = none
+constexpr std::size_t kReplayBase = 32;  // u64 index in mapped flags, on its own coherent line
+constexpr std::size_t kDeviceReplayBase = 1;  // second word in the device-only gate allocation
 constexpr std::size_t kHeadCounter = 8;  // unsigned index in counter_dev_ (64 bytes): the head producer's own counter
 
-__global__ void publish_kernel(std::uint64_t* flag, std::uint64_t sequence) {
+__global__ void publish_kernel(ProducerTarget target) {
     if (threadIdx.x == 0) {
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-        __hip_atomic_store(flag, sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(target.flag, pair::device_sequence(target.sequence, target.sequence_base),
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
+
+__global__ void load_replay_base(std::uint64_t* device_base, const std::uint64_t* mapped_base) {
+    *device_base = __hip_atomic_load(mapped_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__global__ void wait_replay_payload(RxView view) { wait_view(view); }
 
 constexpr unsigned kCopyThreads = 256;
 __global__ __launch_bounds__(kCopyThreads) void copy_publish_kernel(std::byte* dst, const std::byte* src, std::size_t bytes,
@@ -371,23 +380,94 @@ template<class Traits>
 std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_host_ + ((sequence - 1) % options_.depth) * stride_; }
 
 template<class Traits>
+void Channel<Traits>::begin_replay(Replay& replay, std::size_t messages) {
+    if (!supports_replay() || recording_ || prepared_ || !tickets_.empty() || next_ != received_ ||
+        head_next_ != 0 || fold_next_ != RowFold::none || messages == 0 || messages >= kQueue || next_ >= kTerminalRx - messages)
+        throw std::logic_error("xport: channel cannot record a round at this boundary");
+    replay.jobs.clear();
+    replay.jobs.reserve(messages);
+    replay.received = 0;
+    replay.owner = this;
+    replay.phase = replay_phase();
+    // The following graph nodes need only a device-memory load for their
+    // sequence. Acquire the host's epoch once at the start of the graph.
+    hipLaunchKernelGGL(load_replay_base, dim3(1), dim3(1), 0, options_.stream,
+                       gate_dev_ + kDeviceReplayBase, flags_dev_ + kReplayBase);
+    hip_check(hipGetLastError(), "load replay epoch");
+    recording_ = &replay;
+}
+
+template<class Traits>
+void Channel<Traits>::end_replay() noexcept {
+    recording_ = nullptr;
+    head_next_ = 0;
+    fold_next_ = RowFold::none;
+}
+
+template<class Traits>
+bool Channel<Traits>::prepare_replay(const Replay& replay, std::size_t messages) {
+    check();
+    if (recording_ || prepared_ || next_ != received_ || head_next_ != 0 || fold_next_ != RowFold::none ||
+        replay.owner != this || replay.phase != replay_phase() || replay.jobs.size() != messages ||
+        replay.received != messages || messages == 0 || next_ >= kTerminalRx - messages)
+        return false;
+    const auto queue = run_ahead_jobs_.empty() ? kQueue : run_ahead_jobs_.size();
+    const auto outstanding = jobs_posted_ - done_.load(std::memory_order_acquire);
+    // Leave room for the eventual CRC seal.
+    if (messages >= queue || outstanding >= queue - messages) return false;
+    __atomic_store_n(&flags_host_[kReplayBase], next_, __ATOMIC_RELEASE);
+    prepared_ = &replay;
+    return true;
+}
+
+template<class Traits>
+void Channel<Traits>::submit_replay(const Replay& replay, std::uint64_t step) {
+    if (prepared_ != &replay) fail("xport: submitting an unprepared paired graph", pair::FailureReason::worker);
+    prepared_ = nullptr;
+    for (auto job : replay.jobs) {
+        job.sequence = ++next_;
+        job.tag.step = step;
+        job_at(jobs_posted_++) = job;
+        if (!folded_.empty()) folded_[(next_ - 1) % options_.depth] = job.fold != RowFold::none ? 1 : 0;
+    }
+    received_ = next_;
+    const auto bytes = replay.jobs.back().bytes;
+    // A replay ends at a result boundary. Publish its optional CRC seal
+    // with its payload jobs, using the slot reserved in prepare_replay().
+    if (options_.crc && options_.crc_deferred && bytes > kInlineCrcMax)
+        job_at(jobs_posted_++) = Job{next_, 0, Tag{Kind::control, 0xFFFFFFFFU, 0}, true};
+    tail_deferred_ = false;
+    last_local_ = tx_dev_ + (tx_slot(next_) - tx_host_);
+    last_folded_ = replay.jobs.back().fold != RowFold::none ? fx_dev_ + ((next_ - 1) % options_.depth) * fx_stride_ : nullptr;
+    publish_jobs();
+}
+
+template<class Traits>
+void Channel<Traits>::fail_replay() {
+    prepared_ = nullptr;
+    fail("xport: paired graph launch failed", pair::FailureReason::worker);
+}
+
+template<class Traits>
 void* Channel<Traits>::tx() {
     require_run_ahead_slot();
-    const std::uint64_t s = next_ + 1;
-    if (s > received_ + options_.depth) throw std::logic_error("glmxfer: tx() of a sequence whose slot is still in use (recv() of s - depth missing)");
-    tx_taken_ = s;
+    const std::uint64_t s = sent() + 1;
+    if (s - last_received() > options_.depth) throw std::logic_error("glmxfer: tx() of a sequence whose slot is still in use (recv() of s - depth missing)");
+    if (!recording_) tx_taken_ = s;
     return tx_dev_ + (tx_slot(s) - tx_host_);
 }
 
 template<class Traits>
-ProducerTarget Channel<Traits>::producer_target() {
-    return ProducerTarget{flags_dev_ + kTxFlag, counter_dev_, next_ + 1};
+ProducerTarget Channel<Traits>::target(std::size_t flag, unsigned* counter) const noexcept {
+    if (recording_) return {flags_dev_ + flag, counter, recording_->jobs.size() + 1, gate_dev_ + kDeviceReplayBase};
+    return {flags_dev_ + flag, counter, next_ + 1};
 }
 
 template<class Traits>
-ProducerTarget Channel<Traits>::head_target() {
-    return ProducerTarget{flags_dev_ + kHeadFlag, counter_dev_ + kHeadCounter, next_ + 1};
-}
+ProducerTarget Channel<Traits>::producer_target() { return target(kTxFlag, counter_dev_); }
+
+template<class Traits>
+ProducerTarget Channel<Traits>::head_target() { return target(kHeadFlag, counter_dev_ + kHeadCounter); }
 
 template<class Traits>
 void Channel<Traits>::split_head(std::size_t head, Publish how) {
@@ -395,12 +475,12 @@ void Channel<Traits>::split_head(std::size_t head, Publish how) {
     require_run_ahead_slot();
     if (head == 0 || head >= options_.capacity) throw std::invalid_argument("glmxfer: split head outside 1..capacity-1");
     if (head_next_ != 0) throw std::logic_error("glmxfer: split_head() twice for one message");
-    const std::uint64_t s = next_ + 1;
-    if (how == Publish::kernel) {
-        hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(32), 0, options_.stream, flags_dev_ + kHeadFlag, s);
+    const auto publication = head_target();
+    if (how == Publish::kernel || (recording_ && how == Publish::write_value)) {
+        hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(32), 0, options_.stream, publication);
         hip_check(hipGetLastError(), "head publish kernel");
     } else if (how == Publish::write_value) {
-        hip_check(hipStreamWriteValue64(options_.stream, flags_dev_ + kHeadFlag, s, 0), "head publish write");
+        hip_check(hipStreamWriteValue64(options_.stream, publication.flag, publication.sequence, 0), "head publish write");
     }
     head_next_ = head;
 }
@@ -410,8 +490,10 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
     check();
     require_run_ahead_slot();
     if (bytes == 0 || bytes > options_.capacity) throw std::invalid_argument("glmxfer: message size outside 1..capacity");
-    const std::uint64_t s = next_ + 1;
-    if (s > received_ + options_.depth) throw std::logic_error("glmxfer: send() of a sequence whose slot is still in use");
+    const std::uint64_t s = sent() + 1;
+    if (s - last_received() > options_.depth) throw std::logic_error("glmxfer: send() of a sequence whose slot is still in use");
+    if (recording_ && recording_->jobs.size() + 1 >= kQueue)
+        throw std::logic_error("xport: recorded round exceeds the progress queue");
     // Validate the pending split / fold before anything is published: a rejected send changes no sequence or flag
     // (and drops the pending request, so the next send starts clean).
     if (head_next_ != 0 && head_next_ >= bytes) {
@@ -424,14 +506,13 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
         fold_next_ = RowFold::none;
         throw std::invalid_argument("glmxfer: fold of a message outside the fold capacity");
     }
-    if (how == Publish::kernel) {
-        hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(32), 0, options_.stream, flags_dev_ + kTxFlag, s);
+    const auto publication = producer_target();
+    if (how == Publish::kernel || (recording_ && how == Publish::write_value)) {
+        hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(32), 0, options_.stream, publication);
         hip_check(hipGetLastError(), "publish kernel");
     } else if (how == Publish::write_value) {
-        hip_check(hipStreamWriteValue64(options_.stream, flags_dev_ + kTxFlag, s, 0), "publish write");
+        hip_check(hipStreamWriteValue64(options_.stream, publication.flag, publication.sequence, 0), "publish write");
     }
-    next_ = s;
-    tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
     Job job{s, bytes, tag, false};
     if (head_next_ != 0) {
         job.head = head_next_;
@@ -441,13 +522,19 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
         job.fold = fold_next_;
         fold_next_ = RowFold::none;
     }
+    if (recording_) {
+        recording_->jobs.push_back(job);
+        return;
+    }
+    next_ = s;
+    tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
     if (!folded_.empty()) folded_[(s - 1) % options_.depth] = job.fold != RowFold::none ? 1 : 0;
     post(job);
 }
 
 template<class Traits>
 void Channel<Traits>::require_run_ahead_slot() {
-    if (!run_ahead_jobs_.empty() &&
+    if (!recording_ && !run_ahead_jobs_.empty() &&
         !dist::run_ahead_slot_available(jobs_posted_, done_.load(std::memory_order_acquire), run_ahead_jobs_.size()))
         fail("xport: decode exceeded its reserved run-ahead job count", pair::FailureReason::worker);
 }
@@ -466,6 +553,11 @@ void Channel<Traits>::post(const Job& job) {
     }
     job_at(jobs_posted_) = job;
     ++jobs_posted_;
+    publish_jobs();
+}
+
+template<class Traits>
+void Channel<Traits>::publish_jobs() {
     posted_.store(jobs_posted_, std::memory_order_seq_cst);
     if (!run_ahead_jobs_.empty()) {
         run_ahead_wake_.signal();
@@ -488,6 +580,7 @@ void Channel<Traits>::send_copy(const void* local, std::size_t bytes, const Tag&
 template<class Traits>
 void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag,
                                     HostOrdering ordering) {
+    if (recording_) throw std::logic_error("xport: host control inside a recorded round");
     check();
     require_run_ahead_slot();
     if (!local || !remote || bytes == 0 || bytes > options_.capacity)
@@ -549,6 +642,12 @@ void argmax_exchange(Channel<Traits>& x, const float* logits, unsigned rows, uns
 
 template<class Traits>
 const void* Channel<Traits>::recv() {
+    if (recording_) {
+        const auto view = recv_view();
+        hipLaunchKernelGGL(wait_replay_payload, dim3(1), dim3(32), 0, options_.stream, view);
+        hip_check(hipGetLastError(), "graph receive wait");
+        return view.payload;
+    }
     const std::uint64_t s = received_ + 1;
     if (s > next_) throw std::logic_error("glmxfer: recv() without a matching send()");
     hip_check(hipStreamWaitValue64(options_.stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}),
@@ -561,18 +660,34 @@ const void* Channel<Traits>::recv() {
 
 template<class Traits>
 RxView Channel<Traits>::recv_view() {
-    const std::uint64_t s = received_ + 1;
-    if (s > next_) throw std::logic_error("glmxfer: recv_view() without a matching send()");
+    const std::uint64_t s = last_received() + 1;
+    if (s > sent()) throw std::logic_error("glmxfer: recv_view() without a matching send()");
     check();
     if (wait_budget_ == 0) fail("glmxfer: no device wait budget", pair::FailureReason::deadline);
+    const auto* payload = rx_dev_ + (rx_slot(s) - rx_host_);
+    if (recording_) return {payload, flags_dev_ + kRxFlag, ++recording_->received, gate_dev_,
+                            flags_dev_ + kAbortWord, wait_budget_, gate_dev_ + kDeviceReplayBase};
     received_ = s;
     last_local_ = tx_dev_ + (tx_slot(s) - tx_host_);
     last_folded_ = !folded_.empty() && folded_[(s - 1) % options_.depth] != 0 ? fx_dev_ + ((s - 1) % options_.depth) * fx_stride_ : nullptr;
-    return RxView{rx_dev_ + (rx_slot(s) - rx_host_), flags_dev_ + kRxFlag, s, gate_dev_, flags_dev_ + kAbortWord, wait_budget_};
+    return RxView{payload, flags_dev_ + kRxFlag, s, gate_dev_, flags_dev_ + kAbortWord, wait_budget_};
+}
+
+template<class Traits>
+const void* Channel<Traits>::last_local() const noexcept {
+    return recording_ && recording_->received != 0 ? tx_dev_ + (tx_slot(last_received()) - tx_host_) : last_local_;
+}
+
+template<class Traits>
+const void* Channel<Traits>::last_folded() const noexcept {
+    if (!recording_) return last_folded_;
+    if (recording_->received == 0 || recording_->jobs[recording_->received - 1].fold == RowFold::none) return nullptr;
+    return fx_dev_ + ((last_received() - 1) % options_.depth) * fx_stride_;
 }
 
 template<class Traits>
 void Channel<Traits>::drain() {
+    if (recording_) throw std::logic_error("xport: drain inside a recorded round");
     if (tail_deferred_) {  // the last payload's CRC has not travelled yet: one host-only seal message (both ranks)
         tail_deferred_ = false;
         post(Job{next_, 0, Tag{Kind::control, 0xFFFFFFFFU, 0}, true});

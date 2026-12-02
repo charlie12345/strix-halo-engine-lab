@@ -1,4 +1,5 @@
 // Host-only tests for the shared row budget planner.
+#include "strix/env_flags.hpp"
 #include "strix/serve/row_budget.hpp"
 
 #include <algorithm>
@@ -420,10 +421,92 @@ void plane_slot_tests() {
     check(capped.slots == 2 && capped.keep_plane, "plane: an explicit KV cap the plane does not lower keeps it");
     const auto rows = resident_kv_slots_with_plane(300, 1000, 0, 0, 100, 3, 50);  // 3 rows either way
     check(rows.slots == 3 && rows.keep_plane, "plane: a row cap the plane does not lower keeps it");
-    // A plane larger than the used bytes never frees more than they hold.
+    // Returning a plane cannot return the separately resident slot.
     const auto oversized = resident_kv_slots_with_plane(900, 1000, 0, 0, 10, 1000, 5000);
-    check(oversized.slots == resident_kv_slots(900, 1000, 0, 0, 10, 1000) && oversized.keep_plane,
-          "plane: released bytes are capped by the used bytes");
+    check(oversized.slots == resident_kv_slots(990, 1000, 0, 0, 10, 1000) && !oversized.keep_plane,
+          "plane: retain the separately resident slot bytes");
+}
+
+void secondary_target_capacity_tests() {
+    check(cohort_target_rows({}, 1024U, 32U, 64U, 8U) == 512U, "C64 reserves all verify rows");
+    check(cohort_target_rows({128U, 64U}, 1024U, 32U, 64U, 8U) == 128U, "token cap bounds the workspace");
+    check(cohort_target_rows({4U, 0U}, 1024U, 32U, 64U, 8U) == 32U, "short native allocation floor");
+    check(cohort_target_rows({}, 8U, 32U, UINT32_MAX, UINT32_MAX) == 8U, "native capacity wins without overflow");
+}
+
+void wide_reservation_tests() {
+    constexpr CohortStepLimits capped{192U, 256U};
+    static_assert(capped.rows(1024U) == 192U && capped.slots(256U) == 192U);
+    static_assert(CohortStepLimits{}.slots(256U) == 256U);
+    static_assert(cohort_verify_rows(256U, 8U, 1024U) == 1024U);
+    static_assert(cohort_verify_rows(128U, 8U, 1024U) == 1024U);
+    static_assert(cohort_verify_rows(UINT32_MAX, UINT32_MAX, 1024U) == 1024U);
+    static_assert(cohort_verify_rows(0U, 8U, 1024U) == 0U);
+    static_assert(cohort_verify_rows(256U, 0U, 1024U) == 0U);
+
+    constexpr std::uint64_t mib = 1U << 20;
+    constexpr std::uint64_t total = 96U * 1024U * mib;
+    constexpr ResidentSlotFootprint slot{240U * mib, 155U * mib};
+    constexpr auto free = 72U * 1024U * mib;
+    check(resident_kv_slots(free, total, 0U, 0U, slot, 256U) == 256U, "wide: full observed capacity");
+    check(resident_kv_slots(free, total, 64U * 1024U * mib, 0U, slot, 256U) == 149U,
+          "wide: declared budget includes the already-resident weights and workspace");
+    check(resident_kv_slots(free, total, 0U, slot.bytes * 128U, slot, 256U) == 128U,
+          "wide: KV commitment caps the promised contexts");
+    check(resident_kv_slots(100U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 99U}, 4U) == 1U &&
+              resident_kv_slots(100U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 100U}, 4U) == 1U,
+          "wide: only the resident portion of the first slot earns credit");
+    check(resident_kv_slots(0U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 99U}, 4U) == 0U &&
+              resident_kv_slots(0U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 100U}, 4U) == 1U,
+          "wide: a partially resident first slot still needs room to grow");
+    check(resident_kv_slots(100U, 1000U, 0U, 0U, ResidentSlotFootprint{100U, 101U}, 4U) == 0U,
+          "wide: invalid credit is rejected");
+}
+
+void resident_cohort_plan_tests() {
+    CohortRowGeometry geometry{64U, 32U, 1024U, 0U, 64U, true, true, true};
+    const bool c64_wide = strix::env_flag_default_on("STRIX_SERVE_C64_WIDE_ROWS");
+    const auto cuda = plan_cohort_rows(geometry, {192U, 64U}, false);
+    check(cuda.decode_pass == 64U && cuda.verify_pass == 32U && cuda.wide_cohort == c64_wide &&
+              cuda.mixed_rows(128U, 64U, 8U) == 128U && cuda.round_rows(384U) == (c64_wide ? 192U : 384U),
+          "resident CUDA C64 without a verify reservation can borrow chunk workspace");
+    const auto c64 = plan_cohort_rows(geometry, {192U, 64U}, true);
+    check(c64.decode_pass == 64U && c64.verify_pass == (c64_wide ? 192U : 32U) &&
+              c64.mixed_rows(128U, 64U, 8U) == (c64_wide ? 192U : 128U),
+          "resident CUDA C64 reserves wide verify within the configured token cap");
+    geometry.split_decode_rows = 16U;
+    const auto hip_c64 = plan_cohort_rows(geometry, {192U, 64U}, true);
+    check(hip_c64.decode_pass == 64U && hip_c64.verify_pass == 64U &&
+              hip_c64.mixed_rows(128U, 64U, 8U) == (c64_wide ? 192U : 128U),
+          "resident HIP C64 reserves mixed rows without changing the backend verify pass");
+    geometry.slots = 63U;
+    check(!plan_cohort_rows(geometry, {}, true).wide_cohort, "C63 retains its narrow reservation");
+    geometry.slots = 65U;
+    check(plan_cohort_rows(geometry, {}, true).wide_cohort, "C65 retains its wide reservation");
+    geometry.slots = 64U;
+    geometry.wide_cohort_enabled = false;
+    check(!plan_cohort_rows(geometry, {}, true).wide_cohort, "the wide cohort master still disables C64");
+
+    geometry.decode_rows = 128U;
+    geometry.slots = 128U;
+    geometry.wide_cohort_enabled = true;
+    const auto wide = plan_cohort_rows(geometry, {192U, 128U}, true);
+    check(wide.wide_cohort && wide.decode_pass == 128U && wide.verify_pass == 128U &&
+              wide.mixed_rows(384U, 128U, 8U) == 192U && wide.round_rows(384U) == 192U,
+          "resident HIP wide mode reserves verify separately and caps the combined round");
+    geometry.wide_rows = false;
+    const auto split = plan_cohort_rows(geometry, {192U, 128U}, true);
+    check(split.decode_pass == 16U && split.verify_pass == 128U &&
+              split.mixed_rows(384U, 128U, 8U) == 32U,
+          "resident HIP split decode and verify retain their independent pass widths");
+
+    const ResidentKvBudget budget{0U, 0U, 5U};
+    check(budget.replacement_slots(300U, 1000U, 100U, {150U, 150U}, 0U) ==
+          budget.plan(250U, 1000U, {150U, 150U}, 0U).slots,
+          "resident recount returns only the replaced slot's incumbent bytes");
+    check(budget.replacement_slots(300U, 1000U, 0U, {150U, 0U}, 50U) ==
+          budget.plan(300U, 1000U, {150U, 0U}, 50U).slots,
+          "resident recount preserves the lazy first slot and screen-plane decision");
 }
 }  // namespace
 
@@ -433,7 +516,7 @@ int main() {
     measured_depth_test();
     large_cohort_confidence_test();
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
-    plane_slot_tests(); drafting_lane_tests();
+    plane_slot_tests(); secondary_target_capacity_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

@@ -1,12 +1,13 @@
 #include "strix/device/runtime.hpp"
 #include "strix/session/draft_verify_runner.hpp"
-#include "../src/core/pointwise.hpp"
+#include "../src/core/row_transforms.hpp"
 #include "../src/spec/verify/resident_block_pass.hpp"
 #include "../src/spec/dflash/dflash_rows.hpp"
 
 #include <array>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -56,7 +57,7 @@ void resident_joint_pass_cases() {
             const exec::ResidentDraftVerifyInput input{.lease = {1U, reject + 1U, 0U},
                 .frontier = 16U + reject, .anchor = 4U, .context = 64U, .remaining = width};
             pass.submit({input, {}}, width, width, &ids, 0U, nullptr, failure.span(),
-                [&](const auto*, spec::ResidentBlockProposalStorage) {
+                [&](const auto*, const auto*, spec::ResidentBlockProposalStorage) {
                     return spec::ResidentBlockProposals{ids.data(), failure.data(), nullptr};
                 }, [&] {
                     gpu::check(core::pointwise::elements(width,
@@ -92,7 +93,6 @@ void resident_verify_cases() {
     namespace rows = spec::dflash::row_ops;
     constexpr std::uint32_t width = 4U;
     constexpr std::uint32_t vocabulary = 6U;
-    constexpr TokenSamplingPolicy policy{0.6F, 4U, 0.9F, 0.0F, 513U};
     const std::array<std::uint32_t, 4> candidates{3U, 2U, 4U, 1U};
     const std::array<float, 8> scores{0.8F, 0.0F, 0.0F, 0.0F, -0.5F, 0.5F, 0.2F, -0.1F};
     const std::array<float, width * vocabulary> logits{
@@ -106,17 +106,18 @@ void resident_verify_cases() {
     Buffer<session::ResidentVerifyMetadata> metadata(1U);
     Buffer<std::uint32_t> picked(2U), q_ids(candidates.size()), device_candidates(candidates.size());
     Buffer<double> q_probs(candidates.size());
-    Buffer<float> edges(scores.size()), device_logits(logits.size());
+    Buffer<float> edges(scores.size()), staged_logits(logits.size()), device_logits(logits.size());
     Buffer<unsigned> error(1U);
     STRIX_TEST_TARGET sampler(vocabulary, width);
     check(STRIX_TEST_RT(Memcpy)(device_candidates.data(), candidates.data(), sizeof(candidates), STRIX_TEST_RT(MemcpyHostToDevice)), "test candidate upload");
     check(STRIX_TEST_RT(Memcpy)(edges.data(), scores.data(), sizeof(scores), STRIX_TEST_RT(MemcpyHostToDevice)), "test edge upload");
-    check(STRIX_TEST_RT(Memcpy)(device_logits.data(), logits.data(), sizeof(logits), STRIX_TEST_RT(MemcpyHostToDevice)), "test logits upload");
+    check(STRIX_TEST_RT(Memcpy)(staged_logits.data(), logits.data(), sizeof(logits), STRIX_TEST_RT(MemcpyHostToDevice)), "test logits upload");
 
     STRIX_TEST_RT(Stream_t) stream{};
     check(STRIX_TEST_RT(StreamCreateWithFlags)(&stream, STRIX_TEST_RT(StreamNonBlocking)), "test verify stream");
     for (const auto mode : {SampledAcceptance::rejection, SampledAcceptance::coupled}) {
         const bool coupled = mode == SampledAcceptance::coupled;
+        const TokenSamplingPolicy policy{0.6F, coupled ? 4U : 0U, 0.9F, 0.0F, 513U};
         const auto enqueue = [&] {
             check(STRIX_TEST_RT(MemsetAsync)(error.data(), 0, sizeof(unsigned), stream), "test failure reset");
             const rows::SamplePath select{edges.data(), device_candidates.data(), 2U, 2U, vocabulary, 0.6,
@@ -124,6 +125,8 @@ void resident_verify_cases() {
             check(core::pointwise::elements(1U, select, stream), "test sample proposal launch");
             STRIX_TEST_PREPARE_RESIDENT({.input = input.data(), .sampled_proposals = proposal.data(),
                 .draft_failure = error.data(), .metadata = metadata.data(), .width = width, .draft_block = width}, stream);
+            check(core::pointwise::resident_elements(logits.size(),
+                core::row_transforms::Copy{staged_logits.data(), device_logits.data()}, stream), "test target logit producer");
             sampler.enqueue_resident(policy, mode, {input.data(), metadata.data(), proposal.data(), device_logits.data(),
                 vocabulary, width, output.data()}, stream);
         };
@@ -165,6 +168,17 @@ void resident_verify_cases() {
                 });
             exec::ResidentDraftVerifyOutput eager{}, captured{};
             check(STRIX_TEST_RT(MemcpyAsync)(input.data(), &value, sizeof(value), STRIX_TEST_RT(MemcpyHostToDevice), stream), "test verify replay input");
+            if (pass == 1U) {
+                const float nonfinite = std::numeric_limits<float>::quiet_NaN();
+                exec::ResidentDraftVerifyOutput rejected{};
+                device::native::copy(staged_logits.data(), &nonfinite, sizeof(float), device::native::host_to_device, stream);
+                check(STRIX_TEST_RT(GraphLaunch)(replay, stream), "test nonfinite replay");
+                device::native::copy(&rejected, output.data(), sizeof(rejected), device::native::device_to_host, stream);
+                device::native::synchronize(stream);
+                if (rejected.status != exec::ResidentDraftVerifyStatus::invalid || rejected.keep != 0U)
+                    throw std::runtime_error("nonfinite resident target row published tokens");
+                device::native::copy(staged_logits.data(), logits.data(), sizeof(float), device::native::host_to_device, stream);
+            }
             enqueue();
             check(STRIX_TEST_RT(MemcpyAsync)(&eager, output.data(), sizeof(eager), STRIX_TEST_RT(MemcpyDeviceToHost), stream), "test eager output");
             check(STRIX_TEST_RT(GraphLaunch)(replay, stream), "test verify replay");

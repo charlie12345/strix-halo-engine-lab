@@ -1,4 +1,4 @@
-#include "strix/device/graph_inspection.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include <hip/hip_runtime.h>
 #include "device.hpp"
 #include "internal.hpp"
@@ -213,19 +213,11 @@ struct DeviceTarget::Impl {
     hipEvent_t start = nullptr, stop = nullptr;
     hipStream_t queue = nullptr;
     struct Graph {
-        hipGraph_t graph = nullptr;
-        hipGraphExec_t executable = nullptr;
+        ::strix::serve::ForwardGraph executable;
         std::size_t traffic = 0;
     };
     std::map<std::pair<unsigned, unsigned>, Graph> graphs;
-    void clear_graphs() {
-        for (auto& [key, g] : graphs) {
-            (void)key;
-            (void)hipGraphExecDestroy(g.executable);
-            (void)hipGraphDestroy(g.graph);
-        }
-        graphs.clear();
-    }
+    void clear_graphs() { graphs.clear(); }
 
     ~Impl() {
         clear_graphs();
@@ -741,7 +733,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     }
     bool capturing = false;
     std::optional<CaptureSlot> capture_slot; // held from the capture's begin to its end
-    Impl::Graph pending;
+    hipGraph_t recording = nullptr;
     b.a8_source[0] = b.a8_source[1] = nullptr;
     try {
         for (auto& [tx, p] : transactions) {
@@ -825,7 +817,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
         if (b.options.graphs && null_row < 0 && cached != b.graphs.end()) {
             counters.target_replays.fetch_add(1);
             b.stats.pass_weight_bytes = cached->second.traffic;
-            hip_checked(hipGraphLaunch(cached->second.executable, b.queue));
+            cached->second.executable.launch(b.queue);
         } else {
             // No new capture while a prefill pass runs on another thread: this pass then runs the same
             // kernels with the same arguments eagerly (bitwise identical) and caches no graph.
@@ -1151,18 +1143,20 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                 });
             }
             if (capturing) {
-                const auto status = hipStreamEndCapture(b.queue, &pending.graph);
+                const auto status = hipStreamEndCapture(b.queue, &recording);
                 capturing = false;
                 capture_slot.reset();
                 hip_checked(status);
-                hip_checked(::strix::device::native::instantiate_segment_graph(&pending.executable, pending.graph, nullptr, nullptr, std::size_t{0}));
+                Impl::Graph pending;
+                hip_checked(pending.executable.install(recording, true));
+                (void)hipGraphDestroy(recording);
+                recording = nullptr;
                 counters.target_captures.fetch_add(1);
                 counters.target_capture_ns.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - capture_begin).count()));
                 pending.traffic = b.stats.pass_weight_bytes;
-                b.graphs.emplace(key, pending);
-                pending = {};
-                hip_checked(hipGraphLaunch(b.graphs.at(key).executable, b.queue));
+                const auto graph = b.graphs.emplace(key, std::move(pending)).first;
+                graph->second.executable.launch(b.queue);
             }
         }
         if (b.options.graph_timing)
@@ -1248,11 +1242,9 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
         }
     } catch (...) {
         if (capturing)
-            (void)hipStreamEndCapture(b.queue, &pending.graph);
-        if (pending.executable)
-            (void)hipGraphExecDestroy(pending.executable);
-        if (pending.graph)
-            (void)hipGraphDestroy(pending.graph);
+            (void)hipStreamEndCapture(b.queue, &recording);
+        if (recording)
+            (void)hipGraphDestroy(recording);
         (void)hipStreamSynchronize(b.queue);
         for (auto& [tx, p] : transactions) {
             (void)p;

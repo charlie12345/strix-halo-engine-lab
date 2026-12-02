@@ -7,7 +7,7 @@
 #include "qwen_effective_config.hpp"
 #include "hip_mtp_decode_bridge.hpp"
 #include "hip_mtp_cohort_backend.hpp"
-#include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/mtp/resident_causal.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/session_api.hpp"
@@ -549,7 +549,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     config.engine_logit_transforms = transforms_on;
     config.engine_routes = {};
     const auto extra = config.capabilities_extra;
-    const bool resident_runtime = drafts && spec::resident_runtime_enabled();
+    const bool resident_runtime = drafts && spec::causal_resident_runtime_enabled();
     config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");

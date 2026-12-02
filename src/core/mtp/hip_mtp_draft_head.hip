@@ -2,7 +2,7 @@
 #include "strix/hip_argmax_core.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
-#include "strix/qwen35/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/q8_0_rule.hpp"
 #include <hip/hip_fp16.h>

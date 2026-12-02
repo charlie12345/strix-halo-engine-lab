@@ -80,24 +80,27 @@ void validate_down(const DownRequest& r,const DownBindings& b) {
                 views[j].address+views[j].bytes<=views[i].address,"A8 down views must be disjoint");
     }
 }
-void validate_down_union(const DownRequest& r,const DownBindings& b,std::uint32_t rows,DeviceBytes plan) {
+void validate_down_union(const DownRequest& r,const DownBindings& b,std::uint32_t rows,DeviceBytes plan,
+                         UnionPlanLayout layout) {
     namespace eu=strix::moe::expert_union;
-    need(eu::admits(rows,r.shape.top_k) && kquant(r.weight_type),
-        "A8 down union rows admit R <= 8, K <= 16 and the K-quant class (Q4_K / Q6_K) only");
+    const auto bytes = layout == UnionPlanLayout::compact
+        ? compact_union_plan_bytes(rows, r.shape.top_k, r.shape.experts)
+        : eu::admits(rows, r.shape.top_k) ? eu::plan_bytes : 0U;
+    need(bytes != 0U && kquant(r.weight_type),
+        "A8 down union rows admit a bounded plan and the K-quant class (Q4_K / Q6_K) only");
     const std::uint64_t n=rows;
     const std::array<DeviceBytes,6> per_row{b.intermediates,b.routes,b.codes,b.deltas,b.sums,b.rawdots};
-    for(const auto& v:per_row) need(v.bytes%n==0U,"A8 down union per-row views must hold R equal extents");
-    const auto slice=[n](DeviceBytes v,std::uint64_t k) {
-        const std::uint64_t each=v.bytes/n;
-        return DeviceBytes{v.address+static_cast<std::uintptr_t>(each*k),each};
-    };
-    for(std::uint64_t k=0;k<n;++k) {
-        DownBindings row=b;
-        row.intermediates=slice(b.intermediates,k);row.routes=slice(b.routes,k);row.codes=slice(b.codes,k);
-        row.deltas=slice(b.deltas,k);row.sums=slice(b.sums,k);row.rawdots=slice(b.rawdots,k);
-        validate_down(r,row);
+    const std::array<unsigned, 6> alignments{16U, 4U, 16U, 16U, 16U, 16U};
+    for (std::size_t i = 0; i < per_row.size(); ++i) {
+        const auto v = per_row[i];
+        need(v.bytes % n == 0U && v.bytes <= std::numeric_limits<std::uintptr_t>::max() - v.address &&
+             (n == 1U || v.bytes / n % alignments[i] == 0U), "A8 down union per-row view extents or alignment invalid");
     }
-    need(plan.address!=0 && plan.address%16U==0 && plan.bytes==eu::plan_bytes &&
+    DownBindings row = b;
+    for (auto* view : {&row.intermediates, &row.routes, &row.codes, &row.deltas, &row.sums, &row.rawdots})
+        view->bytes /= n;
+    validate_down(r, row);
+    need(plan.address!=0 && plan.address%16U==0 && plan.bytes==bytes &&
         plan.bytes<=std::numeric_limits<std::uintptr_t>::max()-plan.address,"A8 down union plan view invalid");
     // Whole extents pairwise disjoint (validate_down's rule), the plan included.
     const std::array<DeviceBytes,10> views{b.intermediates,b.weights,b.routes,b.codes,b.deltas,b.sums,b.rawdots,b.status,

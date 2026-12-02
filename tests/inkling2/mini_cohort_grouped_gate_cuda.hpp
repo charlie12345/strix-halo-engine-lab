@@ -1,6 +1,6 @@
 #pragma once
 
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
+#include "inkling2/inkling2_mini_resident_model.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/gate_order_null.hpp"
 #include "strix/session/head_gate_cli.hpp"

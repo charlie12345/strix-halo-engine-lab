@@ -6,11 +6,15 @@
 //   the same calls in the same order and every request's ids still equal its solo run.
 #include "glm/serve/glm_cohort_decoder.hpp"
 #include "strix/dist/transport.hpp"
+#include "strix/exec/linear_workspace.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/step_planner.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -59,7 +63,7 @@ struct FakeGlm {
     std::uint32_t chunk_rows;
     std::vector<gs::WireRow> staged;
     std::vector<std::string> log;
-    unsigned draft_batches = 0;
+    unsigned draft_batches = 0, target_rows = gs::kMaxRows;
     std::uint64_t accepted_drafts = 0, prefill_calls = 0, last_flags = 0, step_calls = 0, verify_calls = 0;
     bool chunk_ok = true;
 
@@ -103,7 +107,7 @@ struct FakeGlm {
         st.conf.push_back(0.7F);
     }
     std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows) {
-        if (rows.size() > gs::kMaxRows) throw std::logic_error("step exceeds the physical row budget");
+        if (rows.size() > target_rows) throw std::logic_error("step exceeds the physical row budget");
         ++step_calls;
         std::string s = "step";
         std::vector<std::uint32_t> out;
@@ -140,7 +144,7 @@ struct FakeGlm {
         for (const auto slot : slots) (void)spec_draft(slot);
     }
     gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
-        if (rows.size() > gs::kMaxRows) throw std::logic_error("verify exceeds the physical row budget");
+        if (rows.size() > target_rows) throw std::logic_error("verify exceeds the physical row budget");
         ++verify_calls;
         std::string s = "verify";
         gs::SpecStageOut out;
@@ -340,9 +344,210 @@ private:
     int rank_;
 };
 
+constexpr std::size_t kShard = (kVocab + 1U) / 2U;
+
+std::array<float, 2U * kShard> sample_scores(std::uint32_t top) {
+    std::array<float, 2U * kShard> scores{};
+    scores.fill(-10.0F);
+    scores[top] = 2.0F;
+    scores[(top + 9U) % kVocab] = 1.8F;
+    return scores;
+}
+
+struct ScoredEngine : GroupEngine {
+    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead)
+        : GroupEngine(slots, 32U), link(wire), selecting(lead) {}
+
+    QueueTransport& link;
+    bool selecting, device_candidate = true;
+    sv::PairScoreRows gather;
+    std::vector<gs::WireRow> retained;
+    std::vector<std::uint32_t> ids;
+    std::vector<float> shard;
+    std::span<const float> scores;
+    std::uint32_t max_retained = 0, batches = 0, max_batched = 0, reseeded = 0;
+
+    gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
+        auto out = FakeGlm::spec_stage(rows);
+        ids = out.id;
+        return out;
+    }
+    void begin_cohort_scores(std::size_t rows, std::size_t scored) {
+        retained.resize(rows);
+        shard.assign(scored * kShard, 0.0F);
+        max_retained = std::max(max_retained, static_cast<std::uint32_t>(rows));
+    }
+    void save_cohort_pass(std::uint32_t offset, std::uint32_t rows, std::span<const sv::ScoreRowCopy> copies) {
+        std::ranges::copy(std::span(staged).first(rows), retained.begin() + offset);
+        for (const auto& copy : copies) {
+            for (std::uint32_t i = 0; i < copy.rows; ++i) {
+                const auto row = sample_scores(ids.at(copy.source + i));
+                const auto slice = std::span(row).subspan(selecting ? 0U : kShard, kShard);
+                auto dest = std::span(shard).subspan((copy.destination + i) * kShard, kShard);
+                std::ranges::copy(slice, dest.begin());
+            }
+        }
+    }
+    void finish_cohort_scores() {
+        // A frame deliberately ends inside a vocabulary row.
+        scores = gather.gather(shard, kShard, true, selecting, 37U, [&](auto send, auto receive) {
+            link.exchange(std::as_bytes(send), std::as_writable_bytes(receive));
+        });
+    }
+    [[nodiscard]] std::uint32_t cohort_vocabulary() const { return kVocab; }
+    [[nodiscard]] std::span<const float> cohort_score_row(std::uint32_t row) const {
+        return scores.subspan(row * 2U * kShard, kVocab);
+    }
+    [[nodiscard]] bool cohort_device_sampling() const { return device_candidate; }
+    void sample_cohort_windows(std::span<sv::CohortSampleWindow> windows) {
+        if (!selecting) throw std::logic_error("follower must not select from a lead-only score image");
+        ++batches;
+        max_batched = std::max(max_batched, static_cast<std::uint32_t>(windows.size()));
+        for (auto& window : windows) {
+            // Host stand-in for the device's compact prefix reply. No counters belong to the fake selector.
+            for (std::size_t r = 0;; ++r) {
+                const bool proposed = r < window.drafts.size();
+                const auto position = window.position + r;
+                const auto row = cohort_score_row(window.lane + static_cast<std::uint32_t>(r));
+                strix::TokenDraft proposal;
+                if (proposed) {
+                    const double mass = 1.0;
+                    proposal.position = position;
+                    proposal.token = window.drafts[r];
+                    proposal.distribution = strix::make_token_distribution_from_probabilities(
+                        std::span(&proposal.token, 1U), std::span(&mass, 1U));
+                }
+                auto pick = window.sampler->decide_uncounted(row, position, proposed ? &proposal : nullptr);
+                const bool stop = std::ranges::find(window.stop, pick.token) != window.stop.end();
+                if (!proposed || !pick.accepted || stop) {
+                    if (window.sampler->coupled()) pick = strix::TokenDecision{pick.token};
+                    window.result = {static_cast<std::uint32_t>(r + 1U), pick};
+                    break;
+                }
+            }
+        }
+    }
+    std::uint32_t sample_cohort_first(std::uint32_t slot, std::uint32_t greedy, strix::TokenSampler& sampler,
+                                      std::uint64_t position) {
+        const auto row = sample_scores(greedy);
+        const auto logits = std::span(row).subspan(selecting ? 0U : kShard, kShard);
+        const auto result = sv::decide_pair_window(selecting, kShard, kVocab, selecting ? &sampler : nullptr,
+            position, {}, 1U, [&](auto) { return logits; },
+            [&](auto send, auto receive) { link.exchange(std::as_bytes(send), std::as_writable_bytes(receive)); },
+            [&](auto send, auto receive) { link.exchange(std::as_bytes(send), std::as_writable_bytes(receive)); });
+        const auto token = result.tokens.at(0);
+        if (token != greedy) {
+            ++reseeded;
+            seed(slot, token);
+            pending_.at(slot) = token;
+        }
+        note("sample first " + std::to_string(slot) + " " + std::to_string(token));
+        return token;
+    }
+    void spec_keep_batch(std::span<const gs::SpecKeep> keeps) {
+        if (keeps.front().retained_pass_end == 0U) {
+            FakeGlm::spec_keep_batch(keeps);
+            return;
+        }
+        staged.swap(retained);
+        FakeGlm::spec_keep_batch(keeps);
+        staged.swap(retained);
+        for (const auto& keep : keeps)
+            note("sample commit " + std::to_string(keep.slot) + " " + std::to_string(keep.catch_up.back()));
+    }
+};
+
+std::vector<std::uint32_t> solo_sampled(const sv::CohortRequest& request) {
+    strix::TokenSampler sampler(request.sampling, request.sampler_options);
+    auto context = request.prompt;
+    std::vector<std::uint32_t> output;
+    while (output.size() < request.max_tokens) {
+        const auto row = sample_scores(next_id(context));
+        const auto token = sampler.decide(std::span(row).first(kVocab), context.size(), nullptr).token;
+        output.push_back(token);
+        context.push_back(token);
+        if (std::ranges::find(request.stop, token) != request.stop.end()) break;
+    }
+    return output;
+}
+
+void run_sampled_pair(std::uint32_t n, strix::SampledAcceptance acceptance, bool device_candidate = true) {
+    const std::string name = "scored pair n=" + std::to_string(n) +
+        (acceptance == strix::SampledAcceptance::coupled ? " coupled" : " rejection") +
+        (device_candidate ? " device fixture" : " host fallback");
+    std::cerr << name << '\n';
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    ScoredEngine e0(n, t0, true), e1(n, t1, false);
+    e0.device_candidate = e1.device_candidate = device_candidate;
+    auto cc = config(3U, 32U);
+    cc.slots = n;
+    cc.lane_spec = sv::PairLaneSpec::speculate;
+    cc.batch_mtp = true;
+    cc.sparse_drafts = true;
+    cc.sampled_windows = true;
+    auto b0 = gs::make_glm_cohort(e0, cc);
+    auto b1 = gs::make_glm_cohort(e1, cc);
+    sv::ReplicaOptions options;
+    options.collective_reads = true;
+    options.window_scores_on_lead = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*b1, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+
+    auto reqs = requests(n);
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        if (i % 5U == 4U) continue;  // greedy and sampled windows share a physical pass
+        auto& r = reqs[i];
+        r.sampling = {0.6F, 2U, 1.0F, 0.0F, i + 41U};
+        r.sampler_options.acceptance = acceptance;
+        if (!device_candidate && acceptance == strix::SampledAcceptance::coupled)
+            r.sampler_options.force_reject_row = 0U;
+        if (i % 3U == 1U) r.stop = {next_id(r.prompt)};
+    }
+    std::vector<sv::CohortResult> results;
+    try {
+        sv::ReplicatedCohort rep(*b0, t0, options);
+        auto schedule = gs::glm_cohort_scheduling(cc);
+        schedule.max_draft_by_live.assign(n, 2U);
+        sv::CohortDecoder dec(rep, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        results = dec.take_finished();
+        rep.close();
+    } catch (const std::exception& e) {
+        check(false, name + ": rank 0 threw " + e.what());
+        t0.abort("rank 0 failed");
+    }
+    follower.join();
+    check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
+    check(results.size() == reqs.size(), name + ": every request finished");
+    for (const auto& result : results) {
+        const auto& r = reqs.at(static_cast<std::size_t>(result.id - 100U));
+        check(result.error.empty() && !result.ids.empty(), name + ": request succeeded (" + result.error + ")");
+        if (r.sampling.temperature == 0.0F)
+            check(result.ids == solo(r), name + ": greedy ids match the reference");
+        else if (acceptance == strix::SampledAcceptance::coupled)
+            check(result.ids == solo_sampled(r), name + ": seeded sampled ids match serial sampling");
+    }
+    check(e0.log == e1.log && e0.ctx == e1.ctx, name + ": logits and commit inputs replayed on both ranks");
+    check((e0.batches != 0U) == device_candidate && e1.batches == 0U, name + ": only rank 0 submits batched selection");
+    if (n > gs::kMaxRows) {
+        check(e0.max_retained > gs::kMaxRows, name + ": scores retained across physical passes");
+        const bool batch_enabled = strix::envcfg::flag("STRIX_SERVE_BATCH_SAMPLED_WINDOWS", true);
+        check((e0.max_batched > 1U) == (device_candidate && batch_enabled), name + ": A/B flag controls the selector's submission width");
+        check(e0.reseeded > 0U && e0.reseeded == e1.reseeded, name + ": the sampled prompt token reseeds both ranks");
+    }
+}
+
 // Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
 std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true, bool batch = false,
-                       sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy) {
+                       sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy, bool pressure = false) {
     const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush") +
                              (eager ? " eager" : " lazy");
     std::cerr << name << '\n';
@@ -373,16 +578,30 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     });
     std::vector<sv::CohortResult> res;
     auto reqs = requests(n);
-    if (wide) for (auto& req : reqs) req.stop.clear();
+    if (wide || pressure) for (auto& req : reqs) req.stop.clear();
+    if (pressure) {
+        reqs[0].prompt.assign(2U, 1U);
+        reqs[0].max_tokens = 3U;
+        reqs[1].prompt.assign(16U, 2U);
+        reqs[1].max_tokens = 5U;
+        reqs[2].prompt.assign(2U, 3U);
+        reqs[2].max_tokens = 10U;
+    }
     try {
         sv::ReplicatedCohort rep(*b0, t0, options);
         auto schedule = gs::glm_cohort_scheduling(cc);
+        if (pressure) {
+            schedule.admission = sv::QueueSelection::short_first;
+            schedule.memory_budget = 26U;
+            schedule.position_bytes = 1U;
+        }
         if (lane_spec == sv::PairLaneSpec::speculate)
             check(sv::max_draft_for_live(schedule, n) != 0U, name + ": live-width cap permits drafts");
         sv::CohortDecoder dec(rep, std::move(schedule));
         const auto first = wide ? 0U : reqs.size() / 2;
         for (std::size_t i = 0; i < first; ++i) dec.submit(reqs[i]);
-        if (!wide) for (int s = 0; s < 3; ++s) dec.step();
+        if (pressure) dec.step();
+        else if (!wide) for (int i = 0; i < 3; ++i) dec.step();
         for (std::size_t i = first; i < reqs.size(); ++i) dec.submit(reqs[i]);
         if (lane_spec == sv::PairLaneSpec::speculate) {
             bool drafted_at_width = false;
@@ -395,6 +614,9 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
         }
         dec.run();
         res = dec.take_finished();
+        if (pressure)
+            check(dec.preemptions() == 1U && dec.recomputed_kv_rows() > 2U,
+                  name + ": byte pressure replays committed decode rows on both ranks");
         if (wide) check(dec.peak_live() == n, name + ": reached requested live width");
         rep.close();
     } catch (const std::exception& e) {
@@ -525,14 +747,155 @@ void run_pacing() {
     check(!admits_after_one_round(1.0), name + ": (contrast) a share of 1 holds it while 320 ms are owed");
 }
 
+void retained_target_catchup_uses_drafter_capacity() {
+    const std::vector<gs::SpecKeep> keeps{{0U, 0U, 0U, 5U, {}, 40U}, {1U, 5U, 0U, 4U, {}, 40U},
+                                         {2U, 9U, 0U, 3U, {}, 40U}, {3U, 40U, 0U, 1U, {}, 80U}};
+    std::vector<std::uint32_t> passed;
+    sv::for_each_keep_pass(std::span<const gs::SpecKeep>(keeps), true, 64U, 8U,
+        [](const auto&) { throw std::logic_error("unexpected single keep"); },
+        [&](std::span<const gs::SpecKeep> pass) {
+            passed.push_back(static_cast<std::uint32_t>(pass.size()));
+        });
+    check(passed == std::vector<std::uint32_t>{1U, 2U, 1U},
+          "wide retained scores keep their target boundaries and fit the native MTP workspace");
+}
+
+void wide_target() {
+    constexpr std::uint32_t slots = 64U, width = 8U, rows = slots * width;
+    for (const bool lookahead : {false, true}) {
+        for (const auto cap : {gs::kMaxRows, rows}) {
+            FakeGlm native(slots, 0U);
+            native.target_rows = cap;
+            gs::CohortDecoderConfig cfg;
+            cfg.slots = slots;
+            cfg.capacity = 32U;
+            cfg.mtp = true;
+            cfg.kmax = width - 1U;
+            cfg.batch_mtp = true;
+            cfg.draft_lookahead = lookahead;
+            cfg.lane_spec = sv::PairLaneSpec::speculate;
+            cfg.step_rows = cap;
+            gs::GlmCohortDecoder decoder(native, cfg);
+            std::vector<strix::session::SlotRows> windows;
+            std::vector<std::uint32_t> tokens, expected, pick(rows), keep(slots, width);
+            for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                const std::uint32_t prompt[] = {slot % kVocab};
+                auto next = decoder.prefill_slot_first(slot, prompt, true);
+                std::vector<std::uint32_t> ctx{prompt[0]};
+                windows.push_back({slot, width});
+                for (std::uint32_t row = 0; row < width; ++row) {
+                    tokens.push_back(next);
+                    ctx.push_back(next);
+                    next = next_id(ctx);
+                    expected.push_back(next);
+                }
+            }
+            std::vector<sv::CohortProposal> proposals;
+            for (std::uint32_t slot = 0; slot < slots; ++slot) proposals.push_back({slot, width - 1U});
+            for (std::uint32_t first = 0; first < slots;) {
+                const auto count = std::min(slots - first, decoder.max_mixed_round_rows() / width);
+                const auto batch = std::span(windows).subspan(first, count);
+                const auto input = std::span(tokens).subspan(first * width, count * width);
+                const auto output = std::span(pick).subspan(first * width, count * width);
+                decoder.stage_slot_rows(batch, input, output);
+                decoder.commit_slot_rows(batch, input, std::span(keep).first(count));
+                check(decoder.proposal_round_is_local(std::span(proposals).subspan(first, count)) == lookahead,
+                      "GLM lookahead makes the next full-depth offer a local read");
+                const auto work = decoder.mixed_slot_work();
+                check(work.physical_rows == count * width && work.passes == count * width / cap && work.max_pass_rows == cap,
+                      "GLM target stages every window in the admitted physical passes");
+                first += count;
+            }
+            check(native.verify_calls == rows / cap && pick == expected, "GLM C64x8 wide and split picks equal solo");
+            for (const auto& ctx : native.ctx) check(ctx.size() == width + 1U, "GLM wide window commits the slot frontier");
+        }
+    }
+}
+
+static void graph_binding() {
+    struct Row { unsigned slot; std::uint64_t pos; };
+    struct Segment { unsigned slot, n_rep, cur, row0, n; };
+    struct Verify { unsigned slot, n_rep, cur; const Segment* seg; unsigned nseg; };
+    const Row consecutive[] = {{2U, 8U}, {2U, 9U}};
+    const Row shifted[] = {{2U, 32U}, {2U, 33U}};
+    const Row disjoint[] = {{2U, 8U}, {2U, 10U}};
+    sv::SpecLayoutKey<4U> first, second;
+    first.bind(std::span<const Row>(consecutive), static_cast<const Verify*>(nullptr));
+    second.bind(std::span<const Row>(shifted), static_cast<const Verify*>(nullptr));
+    check(first == second, "forward layout admits dynamic absolute positions");
+    second.bind(std::span<const Row>(disjoint), static_cast<const Verify*>(nullptr));
+    check(first != second, "forward layout distinguishes the same-slot sequential kernel");
+    Segment segments[] = {{0U, 1U, 0U, 0U, 1U}, {2U, 1U, 1U, 1U, 1U}};
+    const Verify verify{0U, 0U, 0U, segments, 2U};
+    first.bind(std::span<const Row>(consecutive), &verify);
+    second.bind(std::span<const Row>(consecutive), &verify);
+    check(first == second, "segmented forward layout compares equal for the same replay banks");
+    segments[1].cur = 0U;
+    second.bind(std::span<const Row>(consecutive), &verify);
+    check(first != second, "segmented forward layout includes each replay bank");
+    const auto epoch = sv::launch_epoch();
+    std::atomic<unsigned> knob{0U};
+    sv::set_launch_knob(knob, 3U);
+    check(sv::launch_epoch() == epoch + 1U && knob.load() == 3U, "launch setter publishes a new graph epoch");
+}
+
+static void linear_workspace() {
+    using Workspace = strix::exec::LinearWorkspace;
+    Workspace workspace;
+    int first = 0, second = 0;
+    unsigned prepare_count = 0, release_count = 0;
+    const auto prepare = [&] { ++prepare_count; };
+    const auto release = [&](void*) { ++release_count; };
+    const auto poison = []() -> void* { throw std::runtime_error("allocator failure"); };
+    workspace.grow(32U, Workspace::Replacement::release_first, prepare, [&] { return &first; }, release);
+    workspace.recording(true);
+    workspace.grow(32U, Workspace::Replacement::release_first, prepare, poison, release);
+    bool refused = false;
+    try {
+        workspace.grow(64U, Workspace::Replacement::release_first, prepare, poison, release);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    workspace.recording(false);
+    check(refused && prepare_count == 1U && release_count == 0U && workspace.generation() == 1U,
+          "workspace refuses even to prepare graph-time growth");
+    try {
+        workspace.grow(64U, Workspace::Replacement::allocate_first, prepare, poison, release);
+        check(false, "failed workspace reservation propagates");
+    } catch (const std::runtime_error&) {
+        check(workspace.data() == &first && workspace.bytes() == 32U && workspace.generation() == 1U,
+              "failed reservation retains the original image");
+    }
+    try {
+        workspace.grow(64U, Workspace::Replacement::release_first, prepare, poison, release);
+        check(false, "failed workspace growth propagates");
+    } catch (const std::runtime_error&) {
+        check(workspace.data() == nullptr && workspace.bytes() == 0U && workspace.generation() == 2U,
+              "failed eager growth invalidates the released image");
+    }
+    workspace.grow(64U, Workspace::Replacement::release_first, prepare, [&] { return &second; }, release);
+    check(workspace.data() == &second && workspace.bytes() == 64U && workspace.generation() == 3U && release_count == 1U,
+          "retry publishes the new image and its generation");
+}
+
 int main() {
     try {
+        graph_binding();
+        linear_workspace();
+        wide_target();
+        retained_target_catchup_uses_drafter_capacity();
         run_pacing();
-        for (const auto n : {1U, 2U, 4U, 8U, 16U, 32U}) {
+        run_sampled_pair(1U, strix::SampledAcceptance::coupled);
+        run_sampled_pair(16U, strix::SampledAcceptance::coupled);
+        run_sampled_pair(16U, strix::SampledAcceptance::rejection);
+        run_sampled_pair(16U, strix::SampledAcceptance::coupled, false);
+        run_sampled_pair(16U, strix::SampledAcceptance::rejection, false);
+        for (const auto n : {1U, 2U, 4U, 8U, 16U, 32U, 64U}) {
             (void)run_pair(n, 3U, true, true, true, sv::PairLaneSpec::speculate);
             (void)run_pair(n, 0U, true, true, false, sv::PairLaneSpec::plain);
         }
         (void)run_pair(7U, 3U, true, true, true);
+        (void)run_pair(3U, 0U, true, true, false, sv::PairLaneSpec::legacy, true);
         (void)run_pair(7U, 3U, true, false, true);
         for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
             run_single(n, 3U, 0U);

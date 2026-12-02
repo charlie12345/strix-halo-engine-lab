@@ -18,6 +18,7 @@
 // Limits (callers check with supported()): in % 128 == 0, n % 16 == 0, count <= n, rows * in * 4 < 2^32.
 #include "dense_pair_map.hpp"
 #include "f16_dense_q8a8.hpp"
+#include "strix/hip/legacy_launch.hpp"
 
 namespace strix::core::f16_dense_tall::iu4a16 {
 inline constexpr char kPolicyName[] = "dense-iu4a16-f16-v1";

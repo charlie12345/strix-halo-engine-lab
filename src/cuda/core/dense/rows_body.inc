@@ -53,8 +53,8 @@
     for (int oi = 0; oi < ORO; ++oi)
 #pragma unroll
         for (int r = 0; r < R; ++r) a0[oi][r] = a1[oi][r] = 0.0f;
-    dot_any<F, R, ORO>(wsel, o0, x, in, rows, lane, a0);
-    if constexpr (FUSED) dot_any<F, R, ORO>(w1, o0, x, in, rows, lane, a1);
+    dot_any<F, R, ORO>(wsel, o0, x, in, rows, lane, a0, ma.stream_weights);
+    if constexpr (FUSED) dot_any<F, R, ORO>(w1, o0, x, in, rows, lane, a1, ma.stream_weights);
 #pragma unroll
     for (int oi = 0; oi < ORO; ++oi) {
 #ifdef STRIX_DENSE_MAPPED

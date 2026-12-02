@@ -2,23 +2,60 @@
 
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/conversation_snapshot_cache.hpp"
+#include "strix/serve/paged_prefix.hpp"
 
 #include <algorithm>
 #include <exception>
+#include <iterator>
+#include <list>
+#include <optional>
+#include <unordered_map>
 
 namespace strix::serve {
 
-// A resident checkpoint belongs to one physical lane. The cache owns its
-// mutable image. Append-only planes stay resident on that lane.
+// The incumbent conversation checkpoint borrows append-only planes on one
+// lane. A paged checkpoint instead owns page references across all lanes of
+// the same backend, including after the producer retires.
 class ConversationLaneCache final : public CohortLaneHome {
 public:
-    ConversationLaneCache(CohortBackend& backend, std::uint64_t bytes, std::uint32_t slice)
-        : backend_(backend), cache_(bytes), slice_(slice), tail_(backend.prompt_tail_rows()),
-          held_back_(!backend.prefill_emits_first()) {}
+    enum class Storage { lane, paged };
+
+    ConversationLaneCache(CohortBackend& backend, std::uint64_t bytes, std::uint32_t slice,
+                          Storage storage = Storage::lane)
+        : backend_(backend), cache_(storage == Storage::lane ? bytes : 0U),
+          slice_(slice), tail_(backend.prompt_tail_rows()), held_back_(!backend.prefill_emits_first()) {
+        if (storage == Storage::paged) paged_.emplace(bytes);
+    }
+
+    [[nodiscard]] static bool uses_lane_checkpoint(const CohortBackend& backend, std::uint64_t bytes) {
+        return bytes != 0U && backend.paged_kv_block_rows() == 0U;
+    }
+
+    // Only ordinary nonterminal slices are candidates: both prompts run the
+    // same physical chunk here, even if they can absorb different final tails.
+    [[nodiscard]] std::size_t common_checkpoint(const CohortRequest& request,
+                                                 const CohortRequest& producer) const {
+        if (!request.reuse || !producer.retain || !eligible(request) || !eligible(producer)) return 0U;
+        if (const auto limit = std::min(checkpoint(request), checkpoint(producer)); limit >= slice_) {
+            const auto first = std::span(request.prompt).first(slice_);
+            if (std::ranges::equal(first, std::span(producer.prompt).first(slice_))) return slice_;
+        }
+        return 0U;
+    }
+
+    [[nodiscard]] bool has_paged_prefix(const CohortRequest& request) const {
+        if (!paged_ || !request.reuse || !eligible(request)) return false;
+        try {
+            return paged_->find(lookup_key(request)).entry != 0U;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
 
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane,
                                                      const CohortRequest& request) const noexcept override {
-        if (!request.reuse) return 0U;
+        // Shared pages have the same affinity for every slot.
+        if (paged_ || !request.reuse) return 0U;
         const auto* entry = cache_.find(identity(lane), lookup_key(request));
         return entry ? entry->frontier : 0U;
     }
@@ -29,6 +66,19 @@ public:
     }
 
     std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
+        if (paged_) {
+            if (!request.reuse || !eligible(request)) return 0U;
+            try {
+                const auto hit = paged_->find(lookup_key(request));
+                if (hit.entry && backend_.restore_lane_prefix(lane, hit.tokens, paged_->state(hit.entry))) {
+                    paged_->touch(hit.entry);
+                    return hit.tokens;
+                }
+            } catch (const std::exception&) {
+                // A failed restore falls back to the lane's fresh prefill.
+            }
+            return 0U;
+        }
         if (request.reuse) {
             const auto* entry = cache_.lookup(identity(lane), lookup_key(request));
             if (entry) {
@@ -49,6 +99,24 @@ public:
 
     void prefill_checkpoint(std::uint32_t lane, const CohortRequest& request,
                             std::span<const std::uint32_t> key) noexcept override {
+        if (paged_) {
+            if (request.retain && eligible(request) && !key.empty() &&
+                key.size() <= checkpoint(request) && key.size() % slice_ == 0U) {
+                try {
+                    const auto suffix = std::span(request.prompt).first(key.size() + 1U);
+                    if (paged_->find(suffix).tokens == key.size()) return;
+                    const auto bytes = backend_.lane_prefix_bytes(lane, key.size());
+                    if (bytes == 0U) return;
+                    const auto charge = PagedEntries::charge(bytes, key.size());
+                    if (!paged_->make_room(charge)) return;
+                    if (auto image = backend_.capture_lane_prefix(lane, key.size()))
+                        paged_->insert(key, charge, std::move(image));
+                } catch (const std::exception&) {
+                    // Retention is optional; the committed lane stays usable.
+                }
+            }
+            return;
+        }
         if (!request.retain || key.empty() || key.size() != checkpoint(request)) return;
         const auto lane_id = id(lane);
         if (const auto* entry = cache_.get(lane_id); entry && entry->frontier >= key.size()) return;
@@ -84,6 +152,74 @@ public:
     }
 
 private:
+    class PagedEntries {
+    public:
+        explicit PagedEntries(std::uint64_t budget) : budget_(budget) {}
+
+        [[nodiscard]] static std::uint64_t charge(std::uint64_t bytes, std::size_t tokens) noexcept {
+            // Reserve index and owner metadata as well as payload and exact key.
+            constexpr std::uint64_t per_block = 64U;
+            const auto blocks = tokens / attn::kv_grouped_rows::prefix_page_rows;
+            if (blocks > (UINT64_MAX - bytes) / per_block) return UINT64_MAX;
+            return ConversationKeep::charged_bytes(bytes + blocks * per_block, tokens);
+        }
+
+        [[nodiscard]] PrefixMatch find(std::span<const std::uint32_t> tokens) const {
+            return index_.lookup({}, tokens);
+        }
+        [[nodiscard]] const CohortPrefixImage& state(std::uint64_t id) const {
+            return *entries_.at(id)->image;
+        }
+        void touch(std::uint64_t id) {
+            lru_.splice(lru_.end(), lru_, entries_.at(id));
+        }
+        bool make_room(std::uint64_t charge) {
+            if (charge > budget_) return false;
+            while (bytes_ > budget_ - charge) {
+                const auto& entry = lru_.front();
+                index_.withdraw(entry.id);
+                entries_.erase(entry.id);
+                bytes_ -= entry.charge;
+                lru_.pop_front();
+            }
+            return true;
+        }
+        void insert(std::span<const std::uint32_t> tokens, std::uint64_t charge,
+                    std::unique_ptr<const CohortPrefixImage> image) {
+            const auto id = index_.seal({}, tokens);
+            if (id == 0U) return;
+            try {
+                lru_.push_back({id, charge, std::move(image)});
+                try {
+                    entries_.emplace(id, std::prev(lru_.end()));
+                } catch (...) {
+                    lru_.pop_back();
+                    throw;
+                }
+            } catch (...) {
+                index_.withdraw(id);
+                throw;
+            }
+            bytes_ += charge;
+        }
+
+    private:
+        struct Entry {
+            std::uint64_t id, charge;
+            std::unique_ptr<const CohortPrefixImage> image;
+        };
+
+        std::uint64_t budget_, bytes_ = 0U;
+        PrefixDirectory index_{attn::kv_grouped_rows::prefix_page_rows, attn::kv_grouped_rows::prefix_page_rows};
+        std::list<Entry> lru_;
+        std::unordered_map<std::uint64_t, std::list<Entry>::iterator> entries_;
+    };
+
+    [[nodiscard]] bool eligible(const CohortRequest& request) const noexcept {
+        return slice_ != 0U && slice_ % attn::kv_grouped_rows::prefix_page_rows == 0U &&
+               !request.turn && request.traits.empty();
+    }
+
     static constexpr std::uint64_t id(std::uint32_t lane) { return std::uint64_t{lane} + 1U; }
     static constexpr KeepIdentity identity(std::uint32_t lane) { return {0U, id(lane)}; }
 
@@ -101,6 +237,7 @@ private:
 
     CohortBackend& backend_;
     ConversationSnapshotCache cache_;
+    std::optional<PagedEntries> paged_;
     std::size_t slice_, tail_;
     bool held_back_;
 };

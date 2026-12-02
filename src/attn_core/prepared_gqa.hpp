@@ -444,8 +444,9 @@ typename Backend::Status enqueue_prepared_gqa(
     const PreparedGqaInputs& inputs, const PreparedGqaWeightsWith<Matrix>& weights,
     const PreparedGqaWorkspace& work, const PreparedGqaRows& output, unsigned* failure = nullptr,
     const std::uint32_t* device_position = nullptr, std::span<const PreparedGqaGroup> groups = {},
-    const PreparedGqaStepLanes* step_lanes = nullptr) {
+    const PreparedGqaStepLanes* step_lanes = nullptr, PreparedKvWrite* kv_write = nullptr) {
     using Role = PreparedGqaProjection;
+    if (kv_write) kv_write->written = false;
     const PreparedGqaGroup single{first_position, rows, work.key_history, work.value_history, work.key_tape,
                                   work.value_tape};
     if (groups.empty()) groups = {&single, 1U};
@@ -534,38 +535,58 @@ typename Backend::Status enqueue_prepared_gqa(
         if (auto status = backend.finish_projections(); status != Backend::success) return status;
     }
 
-    // One decode row of one request on a folding backend that groups the glue: the stages below become one launch.
+    const bool solo = rows == 1U && groups.size() == 1U && !step_lanes &&
+                      !groups[0].key_tape && !groups[0].value_tape;
+    const bool write_kv = solo && kv_write && kv_write->destination.admits(groups[0].first_position);
+    [[maybe_unused]] const auto bind_glue = [&](bool image, float rms_epsilon) {
+        PreparedGqaGlueArgs glue{};
+        glue.full = full;
+        glue.relative_image = image;
+        glue.position = groups[0].first_position;
+        glue.device_position = device_position;
+        glue.query = output.query;
+        glue.query_gain = weights.query_gain;
+        glue.raw_keys = work.raw_keys;
+        glue.raw_values = work.raw_values;
+        glue.dynamic_keys = full ? work.dynamic_keys : nullptr;
+        glue.dynamic_values = full ? work.dynamic_values : nullptr;
+        glue.key_convolution = weights.key_convolution;
+        glue.value_convolution = weights.value_convolution;
+        glue.key_history = groups[0].key_history;
+        glue.value_history = groups[0].value_history;
+        glue.key = output.key;
+        glue.value = output.value;
+        glue.relative_features = work.relative_features;
+        glue.relative_gain = weights.relative_gain;
+        glue.relative_bias = relative_bias;
+        glue.relative_logits = output.relative_logits;
+        glue.sinks = output.sinks;
+        glue.failure = failure;
+        glue.value_rms_epsilon = rms_epsilon;
+        if (write_kv) glue.kv = kv_write->destination;
+        return glue;
+    };
+
+    // The full preparation glue owns the cache store when it can write the
+    // slot itself. If this path declines, keep the same per-stage preparation.
     if constexpr (detail::PreparedGqaGroupedGlue<Backend>) {
-        if (rows == 1U && groups.size() == 1U && !step_lanes && !groups[0].key_tape &&
-            !groups[0].value_tape && detail::folds_rounds(backend) && backend.decode_glue_admitted()) {
+        if (solo && detail::folds_rounds(backend) && backend.decode_glue_admitted()) {
             bool image = true;
             if constexpr (requires { { backend.relative_bias_in_attention(rows) } -> std::convertible_to<bool>; })
                 image = !backend.relative_bias_in_attention(rows);
-            PreparedGqaGlueArgs glue{};
-            glue.full = full;
-            glue.relative_image = image;
-            glue.position = groups[0].first_position;
-            glue.device_position = device_position;
-            glue.query = output.query;
-            glue.query_gain = weights.query_gain;
-            glue.raw_keys = work.raw_keys;
-            glue.raw_values = work.raw_values;
-            glue.dynamic_keys = full ? work.dynamic_keys : nullptr;
-            glue.dynamic_values = full ? work.dynamic_values : nullptr;
-            glue.key_convolution = weights.key_convolution;
-            glue.value_convolution = weights.value_convolution;
-            glue.key_history = groups[0].key_history;
-            glue.value_history = groups[0].value_history;
-            glue.key = output.key;
-            glue.value = output.value;
-            glue.relative_features = work.relative_features;
-            glue.relative_gain = weights.relative_gain;
-            glue.relative_bias = relative_bias;
-            glue.relative_logits = output.relative_logits;
-            glue.sinks = output.sinks;
-            glue.failure = failure;
-            glue.value_rms_epsilon = backend.value_rms_epsilon();
-            return backend.decode_glue(glue);
+            const auto status = backend.decode_glue(bind_glue(image, backend.value_rms_epsilon()));
+            if (write_kv && status == Backend::success) kv_write->written = true;
+            return status;
+        }
+    }
+
+    bool kv_prepared = false;
+    if constexpr (requires(const PreparedGqaGlueArgs& glue) { backend.decode_kv_write(glue); }) {
+        if (write_kv) {
+            const auto status = backend.decode_kv_write(bind_glue(false, Shape::kAttentionEpsilon));
+            if (status != Backend::success) return status;
+            kv_prepared = true;
+            kv_write->written = true;
         }
     }
 
@@ -613,29 +634,33 @@ typename Backend::Status enqueue_prepared_gqa(
     std::size_t base = 0;
     for (const auto& group : groups) {
         if (step_lanes) break;
-        const auto kv = base * Shape::kKvWidth;
-        const auto taps = base * Shape::kKvHeads * Shape::kConvTaps;
-        if (auto status = detail::prepared_gqa_kv_convolution<Shape>(backend, full, group.rows, weights.key_convolution,
-                work.raw_keys + kv, full ? work.dynamic_keys + taps : nullptr, group.key_history, output.key + kv,
-                false, group.key_tape);
-            status != Backend::success) return status;
-        if (auto status = detail::prepared_gqa_kv_convolution<Shape>(backend, full, group.rows, weights.value_convolution,
-                work.raw_values + kv, full ? work.dynamic_values + taps : nullptr, group.value_history, output.value + kv,
-                detail::folds_rounds(backend), group.value_tape);
-            status != Backend::success) return status;
+        if (!kv_prepared) {
+            const auto kv = base * Shape::kKvWidth;
+            const auto taps = base * Shape::kKvHeads * Shape::kConvTaps;
+            if (auto status = detail::prepared_gqa_kv_convolution<Shape>(backend, full, group.rows, weights.key_convolution,
+                    work.raw_keys + kv, full ? work.dynamic_keys + taps : nullptr, group.key_history, output.key + kv,
+                    false, group.key_tape);
+                status != Backend::success) return status;
+            if (auto status = detail::prepared_gqa_kv_convolution<Shape>(backend, full, group.rows, weights.value_convolution,
+                    work.raw_values + kv, full ? work.dynamic_values + taps : nullptr, group.value_history, output.value + kv,
+                    detail::folds_rounds(backend), group.value_tape);
+                status != Backend::success) return status;
+        }
 
         if (auto status = clip_query(output.query + base * Shape::kQueryWidth, weights.query_gain,
                 group.rows, Shape::kHeadWidth, Shape::kQkClip, group.first_position);
             status != Backend::success) return status;
         base += group.rows;
     }
-    if (auto status = backend.clip(output.key, nullptr, rows, Shape::kKvHeads, Shape::kHeadWidth,
-            Shape::kQkClip, false, 0); status != Backend::success) return status;
-    if (!detail::folds_rounds(backend)) {  // folded: each value convolution stored it rounded
-        if (auto status = backend.round(output.value, std::size_t{rows} * Shape::kKvWidth); status != Backend::success)
-            return status;
+    if (!kv_prepared) {
+        if (auto status = backend.clip(output.key, nullptr, rows, Shape::kKvHeads, Shape::kHeadWidth,
+                Shape::kQkClip, false, 0); status != Backend::success) return status;
+        if (!detail::folds_rounds(backend)) {  // folded: each value convolution stored it rounded
+            if (auto status = backend.round(output.value, std::size_t{rows} * Shape::kKvWidth); status != Backend::success)
+                return status;
+        }
+        if (auto status = backend.rms_values(output.value, rows); status != Backend::success) return status;
     }
-    if (auto status = backend.rms_values(output.value, rows); status != Backend::success) return status;
     base = 0;
     if (step_lanes) {
         if (auto status = clip_lanes(work.relative_features, weights.relative_gain, Shape::kRelativeWidth,

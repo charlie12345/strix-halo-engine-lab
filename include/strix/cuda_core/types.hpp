@@ -61,8 +61,9 @@ struct GroupedView {
 // Programmatic dependent launch between consecutive kernels (default on); takes effect for graphs captured afterwards.
 void set_programmatic_launch(bool on);
 
-constexpr std::uint32_t kMaxRows = 32;  // short-row operator and verify ABI
-constexpr std::uint32_t kMaxDecodeRows = exec::kCohortTableMaxRows;
+constexpr std::uint32_t kMaxRows = exec::kCohortTableMaxRows;
+constexpr std::uint32_t kMaxDecodeRows = kMaxRows;
+constexpr std::uint32_t kMaxShortRows = 32;  // geometry of the short-row operators
 
 // Per-row indirection for multi-session decode (null members = single-session behaviour). Device arrays [rows]:
 // pos[r] = absolute position of row r (null: *pos0_dev + r); slot[r] = cache slot of row r (null: slot 0); a cache

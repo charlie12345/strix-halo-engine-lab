@@ -47,7 +47,8 @@ struct LaneChunk<SpOperand<Bits>, Outputs> {
 template <class Operand, unsigned Outputs>
     requires kIsSpOperand<Operand>
 __device__ __forceinline__ void load_chunk(const typename Operand::Tile16Address (&rows)[Outputs], unsigned k,
-                                           LaneChunk<Operand, Outputs>& chunk) {
+                                           LaneChunk<Operand, Outputs>& chunk, bool /*stream_weights*/ = false) {
+    // The StrixPack table blocks keep their cached loads (the streamed-load hint binds the microscaled codes only).
     using Trait = typename Operand::Trait;
     const unsigned g = (k / Trait::kColumns) % Trait::kGroupsPerBlock;
     const unsigned block = (k / 128U) * Trait::Storage::bytes;

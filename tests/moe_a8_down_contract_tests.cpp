@@ -1,3 +1,4 @@
+#include "strix/exec/cohort_limits.hpp"
 #include "strix/moe_a8_down_contract.hpp"
 #include "strix/ggml_dequant.hpp"
 #include <algorithm>
@@ -155,6 +156,25 @@ void kquant_tests() {
     rejects([&]{validate_down(invalid,b);});  // Q4_K rows are 864 B, the weight extent above is Q6_K
     auto q4=b;q4.weights.bytes=std::uint64_t{s.experts}*s.hidden*864U;validate_down(invalid,q4);
     q4.weights.address+=2U;rejects([&]{validate_down(invalid,q4);});  // Q4_K needs 16-byte rows
+    {
+        constexpr unsigned rows = 37U;
+        constexpr auto compact = UnionPlanLayout::compact;
+        DownBindings wide = b;
+        wide.intermediates = next(b.intermediates.bytes * rows);
+        wide.routes = next(b.routes.bytes * rows);
+        wide.codes = next(b.codes.bytes * rows);
+        wide.deltas = next(b.deltas.bytes * rows);
+        wide.sums = next(b.sums.bytes * rows);
+        wide.rawdots = next(b.rawdots.bytes * rows);
+        const auto plan = next(compact_union_plan_bytes(rows, s.top_k, s.experts));
+        validate_down_union(request, wide, rows, plan, compact);
+        rejects([&] { validate_down_union(request, wide, rows, plan); });
+        rejects([&] { validate_down_union(request, wide, rows, {plan.address, plan.bytes - 4U}, compact); });
+        rejects([&] { validate_down_union(request, wide, rows, {wide.rawdots.address, plan.bytes}, compact); });
+        expect(compact_union_plan_bytes(0U, s.top_k, s.experts) == 0U &&
+               compact_union_plan_bytes(strix::exec::kCohortTableMaxRows + 1U, s.top_k, s.experts) == 0U &&
+               compact_union_plan_bytes(rows, 17U, s.experts) == 0U, "compact plan bounds");
+    }
     // Clamp trait = model-B oracle semantics (modelb_host_ref.cpp: g = min(g, L), u = clamp(u, -L, L)); NaN propagates.
     const auto c=strix::moe::swiglu_clamp(12.5F,-11.0F,10.0F);expect(c.gate==10.0F && c.up==-10.0F,"clamp gate max / up both sides");
     const auto d=strix::moe::swiglu_clamp(-50.0F,3.0F,10.0F);expect(d.gate==-50.0F && d.up==3.0F,"gate has no lower clamp");

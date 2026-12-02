@@ -3,6 +3,7 @@
 // of 1, 3, 16 and 20 lanes (two launches) at mixed positions (one split .. 16 splits, full cache and sliding ring).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "attn_core/prepared_bf16_blocks.hpp"
 #include "attn_core/prepared_bf16_cohort.hpp"
 
 #include <hip/hip_runtime.h>
@@ -258,20 +259,22 @@ int shared_tiles(unsigned first, unsigned rows, unsigned window, unsigned page_r
     const auto* bias = input(std::size_t(rows) * kHeads * kExtent);
     const auto* sinks = input(std::size_t(rows) * kHeads);
     const auto* zero = put(std::vector<std::uint16_t>(kDim, 0U));
-    auto* flags = put(std::vector<unsigned>(3U, 0U));
+    auto* flags = put(std::vector<unsigned>(4U, 0U));
     auto* out_ref = put(std::vector<float>(out_size));
     auto* out_shared = put(std::vector<float>(out_size));
     auto* out_paged = put(std::vector<float>(out_size));
+    auto* out_step = put(std::vector<float>(out_size));
     const auto ws_size = dense::key_split_workspace_floats(rows, kHeads, kDim);
     const auto ws = std::span<float>(put(std::vector<float>(ws_size)), ws_size);
 
-    std::array<std::uint16_t*, 2> serial{}, cohort{}, slab{};
+    std::array<std::uint16_t*, 2> serial{}, cohort{}, slab{}, step_cache{};
     std::array<std::vector<std::uint16_t>, 2> slab_image;
     for (unsigned plane = 0; plane < 2U; ++plane) {
         std::vector<std::uint16_t> cache(std::size_t(slots) * kWidth);
         for (auto& x : cache) x = to_bf16(u(rng));
         serial[plane] = put(cache);
         cohort[plane] = put(cache);
+        step_cache[plane] = put(cache);
         auto& paged = slab_image[plane];
         paged.resize(selection.physical_rows * kWidth, to_bf16(-3.0F));
         for (unsigned p = lo; p < end; ++p) {
@@ -315,17 +318,34 @@ int shared_tiles(unsigned first, unsigned rows, unsigned window, unsigned page_r
     HIP_OK((dense::append_prepared_bf16_cohort<Policy, true, true>(kKvHeads, window, kExtent, page_image, page_cache,
                flags + 2, nullptr, ws, {slab[0], slab[1], device_selection})));
 
+    std::vector<std::uint32_t> positions(rows);
+    for (unsigned row = 0U; row < rows; ++row) positions[row] = first + row;
+    const auto* slots_on_device = put(std::vector<std::uint32_t>(rows, 0U));
+    const auto* writes = put(std::vector<std::uint32_t>(rows, strix::state::kLaneWrites));
+    const auto* entries = put(std::vector<strix::state::SlotEntry>{
+        {reinterpret_cast<std::uintptr_t>(step_cache[0]), 0U, 0U, slots, 0U},
+        {reinterpret_cast<std::uintptr_t>(step_cache[1]), 0U, 0U, slots, 0U}});
+    const dense::PreparedBf16StepLanes step{{put(positions), slots_on_device, writes, entries, 1U, 1U, rows},
+        {0U, 0U}, {1U, 0U}, slots, wrapped};
+    auto step_image = image;
+    step_image.output = out_step;
+    HIP_OK(dense::append_prepared_bf16_step_lanes<Policy>(kKvHeads, window, kExtent, step_image, step, zero,
+        flags + 3, nullptr, ws, dense::lane_key_splits(end - 1U, window)));
+
     const auto expected = download(out_ref, out_size);
     const auto actual = download(out_shared, out_size);
     const auto actual_pages = download(out_paged, out_size);
-    const auto result_flags = download(flags, 3U);
+    const auto actual_step = download(out_step, out_size);
+    const auto result_flags = download(flags, 4U);
     const std::size_t bytes = out_size * sizeof(float);
     bool same = std::memcmp(expected.data(), actual.data(), bytes) == 0 &&
                 std::memcmp(expected.data(), actual_pages.data(), bytes) == 0 &&
-                result_flags == std::vector<unsigned>(3U, 0U);
+                std::memcmp(expected.data(), actual_step.data(), bytes) == 0 &&
+                result_flags == std::vector<unsigned>(4U, 0U);
     for (unsigned plane = 0; plane < 2U; ++plane) {
         const auto expected_cache = download(serial[plane], std::size_t(slots) * kWidth);
         same &= expected_cache == download(cohort[plane], expected_cache.size());
+        same &= expected_cache == download(step_cache[plane], expected_cache.size());
         auto& expected_slab = slab_image[plane];
         for (unsigned pos = first; pos < end; ++pos)
             for (unsigned head = 0; head < kKvHeads; ++head) {
@@ -382,6 +402,90 @@ int shared_tiles(unsigned first, unsigned rows, unsigned window, unsigned page_r
     return same ? 0 : 1;
 }
 
+template <bool RowWindow>
+struct BlockPolicy : dense::PreparedBf16Policy<kDim, kGroup, false, false, 1U, 16U, true, false, RowWindow> {
+    static constexpr float kScaleLog2 = Policy::kScaleLog2;
+};
+
+template <bool RowWindow>
+int block_cohort(unsigned count, unsigned rows, std::mt19937& rng) {
+    constexpr unsigned window = 64U;
+    const unsigned slots = window + rows;
+    const auto query_width = std::size_t{kHeads} * kDim;
+    const auto size = count * rows * query_width;
+    std::uniform_real_distribution<float> random(-1.0F, 1.0F);
+    std::vector<float> q(size);
+    for (auto& x : q) x = random(rng);
+    auto* queries = upload(q);
+    auto* out_ref = upload(std::vector<float>(size, 0.0F));
+    auto* out_batch = upload(std::vector<float>(size, -1.0F));
+    auto* padding = upload(std::vector<std::uint16_t>(kDim, 0U));
+    auto* flags = upload(std::vector<unsigned>(2U, 0U));
+    std::vector<dense::PreparedBf16Lane> lanes;
+    for (unsigned lane = 0U; lane < count; ++lane) {
+        const auto first = slots - 2U + 7U * lane;
+        std::vector<std::uint16_t> image(std::size_t{slots} * kWidth);
+        for (auto& value : image) value = to_bf16(random(rng));
+        auto* keys = upload(image);
+        for (auto& value : image) value = to_bf16(random(rng));
+        auto* values = upload(image);
+        lanes.push_back({keys, values, first, slots, 1U});
+        const auto offset = lane * rows * query_width;
+        const dense::PreparedBf16Args args{queries + offset, out_ref + offset, keys, values, padding, flags,
+            rows, kKvHeads, first, window, slots, true, {}, {}};
+        HIP_OK(dense::launch_prepared_bf16<BlockPolicy<RowWindow>>(args, nullptr));
+    }
+    const dense::PreparedBf16Args args{queries, out_batch, nullptr, nullptr, padding, flags + 1U,
+        rows, kKvHeads, 0U, window, 0U, true, {}, {}};
+    HIP_OK(dense::launch_prepared_bf16_blocks<BlockPolicy<RowWindow>>(args, lanes, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    const auto reference = download(out_ref, size);
+    const auto batched = download(out_batch, size);
+    const bool match = std::memcmp(reference.data(), batched.data(), size * sizeof(float)) == 0 &&
+                       download(flags, 2U) == std::vector<unsigned>{0U, 0U};
+    for (const auto& lane : lanes) {
+        HIP_OK(hipFree(lane.keys));
+        HIP_OK(hipFree(lane.values));
+    }
+    HIP_OK(hipFree(queries));
+    HIP_OK(hipFree(out_ref));
+    HIP_OK(hipFree(out_batch));
+    HIP_OK(hipFree(padding));
+    HIP_OK(hipFree(flags));
+    std::printf("prepared_bf16_blocks count=%u rows=%u row_window=%u %s\n", count, rows,
+                static_cast<unsigned>(RowWindow), match ? "PASS" : "FAIL");
+    return match ? 0 : 1;
+}
+
+int padded_paged_step() {
+    using Paged = dense::PreparedPagedRowPolicy<Policy, strix::kv::Form::bf16>;
+    constexpr unsigned width = kHeads * kDim, window = 1024U;
+    auto* out = upload(std::vector<float>(width, 1.0F));
+    auto* position_and_slot = upload(std::vector<std::uint32_t>{UINT32_MAX});
+    auto* flags = upload(std::vector<std::uint32_t>(2U, 0U));
+    auto* zero = upload(std::vector<std::uint16_t>(kDim, 0U));
+    const auto size = dense::lane_workspace_floats(kHeads, kDim);
+    auto* ws = upload(std::vector<float>(size, 0.0F));
+    // The disabled lane names no valid slot. Only its output is writable.
+    dense::PreparedPagedStepLanes lanes{};
+    lanes.view = {position_and_slot, position_and_slot, flags, nullptr, 1U, 0U, 1U};
+    lanes.cache_slots = kRing;
+    lanes.wrapped = true;
+    const strix::attn_core::PreparedGqaAttentionRows image{out, out, out, nullptr, nullptr, out, 0U, 1U};
+    HIP_OK(dense::append_prepared_bf16_step_lanes<Paged>(kKvHeads, window, kExtent, image, lanes, zero,
+        flags + 1U, nullptr, std::span<float>(ws, size)));
+    const auto actual = download(out, width);
+    const auto status = download(flags, 2U);
+    const auto expected = std::vector<float>(width, 0.0F);
+    const bool same = std::memcmp(actual.data(), expected.data(), width * sizeof(float)) == 0 && status[1] == 0U;
+    HIP_OK(hipFree(out));
+    HIP_OK(hipFree(position_and_slot));
+    HIP_OK(hipFree(flags));
+    HIP_OK(hipFree(zero));
+    HIP_OK(hipFree(ws));
+    return same ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -406,7 +510,12 @@ int main(int argc, char** argv) {
     std::vector<Lane> ring;
     for (unsigned l = 0; l < 6U; ++l) ring.push_back({100U + 700U * l, 1024U});
     bad += run_cohort(ring, 1024U, rng);
+    bad += block_cohort<false>(1U, 8U, rng);
+    bad += block_cohort<true>(17U, 8U, rng);
+    bad += block_cohort<false>(17U, 33U, rng);
+    bad += block_cohort<true>(17U, 33U, rng);
     bad += shared_linear_cache_bounds();
+    bad += padded_paged_step();
     bad += shared_tiles(15U, 1U, 0U, 16U, rng);
     bad += shared_tiles(126U, 5U, 0U, 16U, rng);
     bad += shared_tiles(2059U, 8U, 0U, 64U, rng);

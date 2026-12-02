@@ -106,12 +106,12 @@ mini::LayerVisit visit_of(bool full) {
 
 // One case's operands, both routes' caches and the image the producer made; `route` runs one of the two enqueues.
 struct Fixture {
-    explicit Fixture(const Case& c)
-        : c(c), visit(visit_of(c.full_attention)), q(std::size_t{c.rows} * kHeads * kDim),
-          k(std::size_t{c.rows} * kKv * kDim), v(k.size()), sinks(std::size_t{c.rows} * kHeads),
-          features(std::size_t{c.rows} * kHeads * kWidth), weights(std::size_t{kWidth} * kExtent),
-          cache(std::size_t{c.slots} * kKv * kDim) {
-        Values values(0xA511E9B3U ^ (c.rows * 131U + c.first * 7U + c.slots));
+    explicit Fixture(const Case& one)
+        : c(one), visit(visit_of(one.full_attention)), q(std::size_t{one.rows} * kHeads * kDim),
+          k(std::size_t{one.rows} * kKv * kDim), v(k.size()), sinks(std::size_t{one.rows} * kHeads),
+          features(std::size_t{one.rows} * kHeads * kWidth), weights(std::size_t{kWidth} * kExtent),
+          cache(std::size_t{one.slots} * kKv * kDim) {
+        Values values(0xA511E9B3U ^ (one.rows * 131U + one.first * 7U + one.slots));
         for (auto& x : q) x = values.next(2.0F);
         for (auto& x : k) x = values.next(2.0F);
         for (auto& x : v) x = values.next(1.0F);
@@ -119,10 +119,10 @@ struct Fixture {
         for (auto& x : features) x = values.next(1.5F);
         for (auto& w : weights) w = values.bf16(2.0F);
         for (auto& x : cache) x = values.bf16(1.0F);
-        const unsigned hit = (c.rows / 2U) * kHeads + 5U;
-        if (c.poison == Poison::nan_feature) features[std::size_t{hit} * kWidth + 3U] = std::nanf("");
+        const unsigned hit = (one.rows / 2U) * kHeads + 5U;
+        if (one.poison == Poison::nan_feature) features[std::size_t{hit} * kWidth + 3U] = std::nanf("");
         // The last distance (kExtent - 1) is masked for every row below it: the infinity sits where no key is live.
-        if (c.poison == Poison::inf_weight_masked) weights[std::size_t{7} * kExtent + kExtent - 1U] = 0x7F80U;
+        if (one.poison == Poison::inf_weight_masked) weights[std::size_t{7} * kExtent + kExtent - 1U] = 0x7F80U;
     }
 
     const Case& c;

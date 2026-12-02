@@ -6,10 +6,11 @@
 // l of the images, and each lane's cache bytes and output bits are those of append_attention_prepared_bf16 on
 // that row alone. The difference is where a lane comes from: its position and its cache addresses are read on
 // the device from the lane columns and the slot directory, so one captured launch set serves every request set
-// of the program width. Padded rows (valid bit clear) store nothing; their flash reads the slot they repeat.
+// of the program width. Padding never writes K/V. Packed flash clears its output without reading the cache.
 // The host admits the geometry (dims, shape, images, plane alignment, width); positions are the step builder's
 // responsibility (exec::make_cohort_step refuses positions at or past the context).
 
+#include "strix/attn/paged_step_lanes.hpp"
 #include "strix/cuda_core/attention.hpp"
 #include "strix/state/lane_view.hpp"
 
@@ -28,11 +29,19 @@ struct PreparedBf16StepLanes {
 [[nodiscard]] bool can_launch_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                        const PreparedBf16LaneImages& images,
                                                        const PreparedBf16StepLanes& lanes, FlashPipe pipe);
-// One cache store (padded rows skipped), one flash grid (heads x width) and, with `failure`, one finite check
-// over the packed rows. EXACT: every valid lane's bits equal the one-row call at its position on its caches.
+// One cache store, one flash grid and an optional finite check over the packed rows. Every valid
+// lane's bits equal the one-row call at its position on its caches.
 cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                       const PreparedBf16LaneImages& images,
                                                       const PreparedBf16StepLanes& lanes, cudaStream_t stream,
                                                       FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr);
+
+// Paged variant over the same step columns. The owner maps the live pages
+// and publishes their tables on this stream before launching the program.
+// Padded rows do not resolve a slot and leave a zero attention output.
+cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                                        const PreparedBf16LaneImages& images,
+                                                        const attn::PagedStepLanes& lanes, kv::Form form,
+                                                        cudaStream_t stream, unsigned* failure);
 
 }  // namespace strix::cuda_core

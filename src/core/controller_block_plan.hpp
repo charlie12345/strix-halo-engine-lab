@@ -9,8 +9,9 @@
 
 namespace strix::core::controller_block {
 
-// Rows of one launch (decode, verify and cohort rows); taller calls keep the tiled launches.
+// Default crossover for callers that allow a different projection reduction on tall rows.
 inline constexpr unsigned kMaxRows = 16U;
+inline constexpr unsigned kMaxGridRows = 65535U;
 inline constexpr unsigned kThreads = 256U;
 // The gate pair's K: one 16-value chunk per lane of a four-lane group (the chunk order of the wave-sum form).
 inline constexpr unsigned kRank = 64U;
@@ -67,9 +68,20 @@ constexpr std::size_t ticket_offset(unsigned rows, unsigned width) noexcept {
     return latent_offset(rows, width) + std::size_t{rows} * kRank;
 }
 
-// Tensor-core form (the down and gate projections ride the MMA column dimension, bits fixed by the incumbent's fragment
-// and warp order): one row per launch pair; taller calls keep the tiled launches.
-constexpr bool preferred_single_row(unsigned rows) noexcept { return rows == 1U; }
+#if defined(__HIPCC__) || defined(__CUDACC__)
+// Views of the shared scratch layout. Each device body applies its row offset.
+struct SplitRows {
+    float* controlled;  // [rows][width] controller values (input of the final norm)
+    float* message;     // [rows][width] readout message (banks form)
+    float* latent;      // [rows][kRank]
+    unsigned* ticket;   // [rows]
+};
+__device__ __forceinline__ SplitRows split_rows(const Args& a) {
+    const std::size_t rows = std::size_t{a.rows} * a.width;
+    float* const latent = a.scratch + 2U * rows;
+    return {a.scratch, a.scratch + rows, latent, reinterpret_cast<unsigned*>(latent + std::size_t{a.rows} * kRank)};
+}
+#endif
 
 namespace detail {
 inline bool overlaps(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) noexcept {
@@ -81,13 +93,13 @@ inline bool overlaps(const void* a, std::size_t a_bytes, const void* b, std::siz
 // Admission: the shape the device body is built for, 16-byte aligned weight rows, output apart from everything the
 // blocks read, except that the raw rows may be the output rows (the final norm stores a row after every block of the row
 // has read it), and a 16-byte aligned scratch of scratch_elements_for apart from every row and weight.
-inline bool admits(const Args& a) noexcept {
+inline bool admits(const Args& a, unsigned row_limit = kMaxRows) noexcept {
     const bool banks = a.bank0 != nullptr && a.bank1 != nullptr;
     const bool given = a.message != nullptr && a.bank0 == nullptr && a.bank1 == nullptr;
     if (!(banks != given) || !a.raw || !a.down || !a.forget || !a.gain || !a.scale || !a.output || (banks && !a.query))
         return false;
-    if (a.rows == 0U || a.rows > kMaxRows || a.rank != kRank || row_regs(a.width) == 0U || !a.round_operands ||
-        !a.round_latent || !(a.operand_epsilon > 0.0F) || !(a.norm_epsilon > 0.0F) ||
+    if (a.rows == 0U || a.rows > row_limit || a.rows > kMaxGridRows || a.rank != kRank || row_regs(a.width) == 0U ||
+        !a.round_operands || !a.round_latent || !(a.operand_epsilon > 0.0F) || !(a.norm_epsilon > 0.0F) ||
         a.operand_epsilon == std::numeric_limits<float>::infinity() ||
         a.norm_epsilon == std::numeric_limits<float>::infinity())
         return false;

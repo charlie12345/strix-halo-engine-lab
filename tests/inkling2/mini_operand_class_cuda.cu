@@ -1,5 +1,5 @@
 #include "mini_dense_cuda_support.hpp"
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
+#include "inkling2/inkling2_mini_resident_model.hpp"
 #include "mini_staged_source.hpp"
 
 #include <algorithm>
@@ -28,7 +28,7 @@ namespace {
 // the real Mini text schema (every tensor name, dtype and extent) generated on the fly as a safetensors-indexed source:
 // BF16 tensors hold small finite values, the rest zeros, plus an optional poisoned coefficient. It goes through
 // MiniTextWeights::bind, MiniResidentWeightPlan::make and upload_mini_resident_weights (the upload the decoder runs,
-// including its attention certification), a MiniResidentBackend is built over the bound weights, and the attention
+// including its attention certification), a MiniForwardBackend is built over the bound weights, and the attention
 // linears run on attention_operand_backend() (the backend the resident attention() prepares with), with the planes
 // observed at the shared dense dispatch. Three loads:
 //   finite      every attention tensor and gain finite          -> certified, ONE plane
@@ -63,7 +63,7 @@ Outcome run(const char* label, mini_staged::Poison poison, bool refuse_scan_scra
     if (const auto status = wei::index_safetensors(source, index); !status) throw std::runtime_error(status.detail);
     MiniTextWeights text;
     if (const auto status = text.bind(std::move(index)); !status) throw std::runtime_error(status.detail);
-    const auto plan = MiniResidentWeightPlan::make(text, wei::kBf16WeightStorage, MiniResidentBackend::resident_row_pitch_rule());
+    const auto plan = MiniResidentWeightPlan::make(text, wei::kBf16WeightStorage, MiniForwardBackend::resident_row_pitch_rule());
     mini_gpu::StreamOwner stream;
     mini_gpu::Buffer<std::uint8_t> storage(plan.bytes());
     Refusing refusing;
@@ -77,7 +77,7 @@ Outcome run(const char* label, mini_staged::Poison poison, bool refuse_scan_scra
     }
     if (refuse_scan_scratch) std::pmr::set_default_resource(previous);
     const MiniResidentWeights& weights = *bound;
-    MiniResidentBackend backend(weights, kRows, stream.get());
+    MiniForwardBackend backend(weights, kRows, stream.get());
 
     std::unique_ptr<cc::BigCtx, decltype(&cc::dense_big_ctx_destroy)> ctx(cc::dense_big_ctx_create(), cc::dense_big_ctx_destroy);
     if (!ctx) throw std::runtime_error("dense context");

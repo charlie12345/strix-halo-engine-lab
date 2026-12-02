@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hip_q8_rows_gemv.hpp"
+#include "strix/hip/legacy_launch.hpp"
 
 namespace strix::q8_rows {
 

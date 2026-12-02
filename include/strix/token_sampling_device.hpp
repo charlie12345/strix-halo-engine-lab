@@ -3,6 +3,7 @@
 #include "strix/execution_memory.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/batched_sampled_window.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -43,6 +44,14 @@ struct DeviceSampleGroup {
     TokenSampler* sampler = nullptr;
     std::span<const DeviceSampleRow> rows;
 };
+// Score groups for prefix selection. Every row except the last has a draft.
+// An empty proposal distribution denotes a deterministic proposal; otherwise
+// callers supply the actual distribution the proposal was sampled from.
+struct DeviceSampleWindow {
+    DeviceSampleGroup scores;
+    std::span<const std::uint32_t> stop;
+};
+
 // Rows of all groups of one decide call (one results slot per row).
 inline constexpr std::uint32_t device_sample_max_rows = 64;
 
@@ -202,6 +211,7 @@ struct DeviceSamplePlan {
     std::vector<DeviceSampleEnqueue> enqueues;
     std::uint32_t rows = 0;
 };
-[[nodiscard]] DeviceSamplePlan plan_device_sample_enqueues(std::span<const DeviceSampleGroup> groups, std::uint32_t max_rows);
+[[nodiscard]] DeviceSamplePlan plan_device_sample_enqueues(std::span<const DeviceSampleGroup> groups,
+    std::uint32_t max_rows, std::uint32_t max_call_rows = device_sample_max_rows);
 
 } // namespace strix

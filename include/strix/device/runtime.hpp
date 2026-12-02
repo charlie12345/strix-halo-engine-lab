@@ -162,7 +162,7 @@ inline Status instantiate_step_graph(STRIX_DEVICE_RT(GraphExec_t)* executable, S
 #endif
 }
 
-enum class StepDescriptorUpload { ahead, captured };
+enum class StepDescriptorUpload { ahead, captured, resident };
 
 template <class Descriptor = session::StepDescriptor>
 class BasicStepGraph {
@@ -181,7 +181,21 @@ public:
     BasicStepGraph& operator=(const BasicStepGraph&) = delete;
 
     [[nodiscard]] const Descriptor* capture_descriptor() const noexcept {
-        return capturing_ ? device_ : nullptr;
+        return capturing_ && upload_ != StepDescriptorUpload::resident ? device_ : nullptr;
+    }
+
+    [[nodiscard]] bool capturing() const noexcept { return capturing_; }
+
+    // An owner of an ahead-upload program may enqueue an update to its live
+    // descriptor, then replay on the same stream without touching pinned input.
+    [[nodiscard]] Descriptor* replay_descriptor() const noexcept {
+        return exec_ && upload_ == StepDescriptorUpload::ahead ? device_ : nullptr;
+    }
+
+    void replay_device_descriptor(Stream stream, unsigned rows) {
+        if (!replay_descriptor()) throw std::logic_error("step graph has no editable replay descriptor");
+        check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "replay device step descriptor");
+        submissions_.submitted(nodes_, rows);
     }
 
     void invalidate() noexcept {
@@ -215,12 +229,21 @@ public:
     // or the destination of a captured host reply.
     template <class Work>
     bool try_launch_bound(Stream stream, unsigned rows, Descriptor input, Work&& work,
-                          StepDescriptorUpload upload = StepDescriptorUpload::ahead) {
+                          StepDescriptorUpload upload = StepDescriptorUpload::ahead,
+                          unsigned row_limit = session::step_replay_max_rows) {
         bind_upload(upload);
-        const auto action = policy_.select_bound(rows);
+        const auto action = policy_.select_bound(rows, row_limit);
         if (action == session::StepReplayAction::eager) return false;
         if (action == session::StepReplayAction::capture) discard_exec();
         return submit(stream, rows, input, action, work);
+    }
+
+    // The producer and consumer share device-owned state. No host descriptor
+    // allocation or copy is needed between replays.
+    template <class Work>
+    bool try_launch_resident(Stream stream, unsigned rows, Work&& work,
+                             unsigned row_limit = session::step_replay_max_rows) {
+        return try_launch_bound(stream, rows, Descriptor{}, work, StepDescriptorUpload::resident, row_limit);
     }
 
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
@@ -266,6 +289,7 @@ private:
     bool submit(Stream stream, unsigned rows, Descriptor input, session::StepReplayAction action, Work& work) {
         return exec::submit_graph(action == session::StepReplayAction::capture,
             [&] { return try_capture(stream, rows, work); }, [&] {
+                if (upload_ == StepDescriptorUpload::resident) return true;
                 *staging_ = input;
                 return upload_ == StepDescriptorUpload::captured ||
                        STRIX_DEVICE_RT(MemcpyAsync)(device_, staging_, sizeof(input), host_to_device, stream) ==
@@ -306,7 +330,7 @@ private:
 
     template <class Work>
     bool try_capture(Stream stream, unsigned rows, Work& work) {
-        if (!allocate_descriptor()) return false;
+        if (upload_ != StepDescriptorUpload::resident && !allocate_descriptor()) return false;
         const auto capture = [&] {
             if (upload_ == StepDescriptorUpload::captured)
                 copy(device_, staging_, sizeof(*device_), host_to_device, stream);
@@ -315,7 +339,8 @@ private:
         const auto graph = record_step_graph(stream, capturing_, capture);
         if (!graph) return false;
         std::size_t count{};
-        const bool instantiated = inspect_raw_step_graph(graph, count) && instantiate(graph, rows);
+        const bool instantiated = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident) &&
+                                  instantiate(graph, rows);
         (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
         if (instantiated) nodes_ = count;
         return instantiated;

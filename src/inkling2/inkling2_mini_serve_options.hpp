@@ -52,6 +52,7 @@ struct MiniServeOptions {
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
     bool wide_grouped_moe = false;
+    bool block_scaled_moe_decode = false;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;
     std::optional<double> prompt_share;
@@ -108,20 +109,6 @@ inline const char* mini_served_speculation_name(const MiniServeOptions& opt) noe
     return opt.speculation ? "auto" : opt.speculation_requested ? "declined" : "off";
 }
 
-// Served KV slots of a resident decoder whose screened-head lever may have built a plane (screen_device_bytes; 0 on HIP,
-// whose own binding keeps its incumbent budget, and without the lever): the plane stays only when it costs no KV slot
-// (serve::resident_kv_slots_with_plane); otherwise the decoder releases it before the cohort commits its slots and its
-// head reports "full kv-slot". Same tokens either way.
-template <class Decoder>
-std::uint32_t mini_serve_kv_slots(Decoder& decoder, std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
-                                  std::uint64_t kv_limit, std::uint32_t rows, bool first_slot_charged = true) {
-    const auto plane = decoder.screen_device_bytes();
-    const auto plan = ::strix::serve::resident_kv_slots_with_plane(free, total, device_limit, kv_limit,
-                                                                  decoder.slot_bytes(), rows, plane, first_slot_charged);
-    if (plane != 0U && !plan.keep_plane) decoder.release_screen();
-    return plan.slots;
-}
-
 inline serve::CohortGeometry mini_serve_geometry(const MiniServeOptions& opt) noexcept {
     const auto offered = opt.lane_rows ? opt.lane_rows : opt.served_cli_route ? kMiniServeLaneRows : opt.prefill_rows;
     return serve::resolve_cohort_geometry(offered, opt.slots, opt.lane_target);
@@ -131,16 +118,43 @@ inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
     return mini_serve_geometry(opt).slot_cap;
 }
 
+inline unsigned mini_serve_slot_offer(const MiniServeOptions& opt) {
+    const auto limits = serve::resolve_cohort_step_limits(serve::unified_token_budget_enabled());
+    return limits.slots(mini_serve_lane_rows(opt));
+}
+
+inline bool mini_serve_wide_dflash(const MiniServeOptions& opt, unsigned slots) {
+    return opt.speculation && !opt.dflash.empty() && serve::wide_cohort_admits(slots, serve::wide_cohort_enabled());
+}
+
+inline bool mini_serve_named_block_rounds(const MiniServeOptions& opt, unsigned slots) {
+    return serve::explicit_block_rounds_requested(opt.speculation && !opt.dflash.empty(), slots);
+}
+
+inline bool mini_serve_mixed_rounds(const MiniServeOptions& opt, unsigned slots, bool native_block_available = true) {
+    return serve::mixed_rounds_enabled(opt.lane_max_live > 1U || mini_serve_wide_dflash(opt, slots) ||
+        (native_block_available && mini_serve_named_block_rounds(opt, slots)));
+}
+
 inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptions& opt, bool packed_decode) {
-    const auto requested = mini_serve_lane_rows(opt);
+    const auto requested = mini_serve_slot_offer(opt);
     const bool split_reservation = packed_decode && opt.slots != 0U;
-    if (const auto rows = exec::cuda_cohort_row_override(); rows != 0U)
-        return exec::cohort_decode_capacity(requested, rows, split_reservation);
-    // An explicit packed reservation (up to the 64 served slots) runs as one pass up to the cohort table's row cap
-    // instead of a 32-row split: RTX PRO 6000 (tk_runner6, FAST, slots 64) C64 aggregate 253.7 -> 301.7 tok/s, ids
-    // identical. Implicit reservations size their slots from the pass, so they keep the 32-row pass.
-    return exec::cohort_decode_capacity(std::min(requested, serve::kCohortServingSlots),
-        split_reservation ? exec::kCohortTableMaxRows : exec::kStepMaxRows, split_reservation);
+    const bool wide = serve::wide_cohort_enabled();
+    const auto max_slots = wide ? serve::kWideCohortServingSlots : serve::kCohortServingSlots;
+    if (const auto rows = exec::cuda_cohort_row_override(); rows != 0U) {
+        const auto cap = wide ? max_slots : 512U;
+        return exec::cohort_decode_capacity(std::min(requested, cap), std::min(rows, cap), split_reservation);
+    }
+    // A packed cohort runs as one forward up to the cohort table's row cap (exec::cuda_cohort_default_rows); a
+    // non-packed decode keeps the 32-row step.
+    return exec::cohort_decode_capacity(std::min(requested, max_slots),
+        exec::cuda_cohort_default_rows(packed_decode), split_reservation);
+}
+
+inline exec::CohortDecodeCapacity mini_hip_cohort_capacity(const MiniServeOptions& opt) {
+    const auto offered = mini_serve_slot_offer(opt);
+    const auto slots = serve::wide_cohort_enabled() ? std::min(offered, serve::kWideCohortServingSlots) : offered;
+    return {slots, slots};
 }
 
 // A mixed verify is admitted only when it matches the decode target. An
@@ -148,7 +162,7 @@ inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptio
 // model's default is still one. Apply the server override before allocation.
 inline std::uint32_t mini_serve_speculation_limit(const MiniServeOptions& opt, bool verify_matches_decode,
                                                   std::uint32_t lanes) {
-    if (!verify_matches_decode || !serve::mixed_rounds_enabled(opt.lane_max_live > 1U)) return 1U;
+    if (!verify_matches_decode || !mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt))) return 1U;
     const auto configured = opt.lane_max_live > 1U ? opt.lane_max_live : lanes;
     return std::min(lanes, serve::lane_speculation_max_live(configured));
 }

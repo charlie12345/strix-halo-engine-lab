@@ -9,6 +9,8 @@
 #include "strix/moe_route_prune.hpp"
 #include "strix/graph/rows_plan.hpp"
 #include "strix/serve/decode_form.hpp"
+#include "strix/serve/resident_append_kind.hpp"
+#include "strix/serve/resident_append_kind.hpp"
 
 #include <cstddef>
 #include <span>
@@ -60,7 +62,7 @@ constexpr bool mini_packed_decode_for_slots(bool hip, unsigned slots) noexcept {
     return hip && slots < kMiniGroupedDecodeMinSlots;
 }
 
-enum class MiniAppendKind { prefill, decode, verify };
+using MiniAppendKind = serve::ResidentAppendKind;
 
 namespace mini_route_prune_data = model_data::inkling2_mini::moe::route_prune;
 inline constexpr auto kMiniRoutePruneFirst = model::narrow<unsigned>(mini_route_prune_data::first_visit);
@@ -221,7 +223,7 @@ constexpr bool mini_w4a4_rows(bool w4a4_bound, MiniAppendKind kind) {
     return w4a4_bound && kind == MiniAppendKind::prefill;
 }
 
-// `grouped_prefill` (the CUDA served held-back route, MiniResidentBackend::keep_prefill_grouped): every prefill row
+// `grouped_prefill` (the CUDA served held-back route, MiniForwardBackend::keep_prefill_grouped): every prefill row
 // keeps the grouped tile, a one-row prefill chunk included, so a served prompt row's bits do not depend on where the
 // admitted chunk or the pieces cut it (RTX q34: a one-row chunk on the packed body after 128 or 2048 rows changed the
 // scores, KV and the next steps; remainders of 16 or more rows on the grouped tile were equal). The command line keeps

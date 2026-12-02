@@ -9,7 +9,7 @@
 #include "strix/hip_launch_context.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_slot_merge.hpp"
-#include "strix/moe/expert_union.hpp"
+#include "moe_core/grouped_decode_plan.hpp"
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error "Q4K A8G32 requires nonfinite checks and strict floating-point semantics"
 #endif
@@ -998,47 +998,8 @@ void enqueue_down_rawdots(const DownRequest& r,const DownBindings& b,hipStream_t
 // calls (tests/hip_moe_a8_union_tests.hip). Only the weight reads (one per distinct expert) and the launches (5 per window
 // instead of 5 per row) change.
 namespace {
-namespace eu=strix::moe::expert_union;
-__device__ __forceinline__ const eu::Entry& union_entry(const unsigned char* plan,unsigned u) {
-    return reinterpret_cast<const eu::Entry*>(plan+sizeof(eu::Header))[u];
-}
-// One CTA of max_assignments threads: validate_routes for every row (an id >= experts, or repeated within one row, sets
-// invalid_route) and the plan of expert_union::build(): entries in first-occurrence order of (row, slot) ascending.
-__global__ __launch_bounds__(eu::max_assignments) void union_plan(const unsigned* routes,unsigned rows,unsigned top_k,
-    unsigned experts,unsigned char* plan,unsigned* status) {
-    __shared__ unsigned expert_of[eu::max_assignments],firsts_before[eu::max_assignments],is_first[eu::max_assignments];
-    __shared__ eu::Entry entries[eu::max_assignments];
-    __shared__ unsigned bad,count;
-    const unsigned t=threadIdx.x,n=rows*top_k;
-    if(t==0U) {bad=0U;count=0U;}
-    entries[t].expert=0U;
-    for(unsigned r=0;r<eu::max_rows;++r) entries[t].slot[r]=eu::no_slot;
-    if(t<n) {const unsigned e=routes[t];expert_of[t]=e;if(e>=experts) atomicOr(&bad,invalid_route);}
-    __syncthreads();
-    unsigned first=t;
-    if(t<n) {
-        const unsigned e=expert_of[t],row_start=t-t%top_k;
-        for(unsigned a=0;a<t;++a) if(expert_of[a]==e) {first=a;break;}
-        if(first>=row_start && first!=t) atomicOr(&bad,invalid_route);
-        is_first[t]=first==t?1U:0U;
-    }
-    __syncthreads();
-    if(t<n) {unsigned c=0U;for(unsigned a=0;a<t;++a) c+=is_first[a];firsts_before[t]=c;}
-    __syncthreads();
-    if(t<n) {
-        const unsigned u=firsts_before[first];
-        if(first==t) entries[u].expert=expert_of[t];
-        entries[u].slot[t/top_k]=static_cast<unsigned char>(t%top_k);
-        if(t==n-1U) count=firsts_before[t]+is_first[t];
-    }
-    __syncthreads();
-    if(t==0U) {
-        auto* header=reinterpret_cast<eu::Header*>(plan);
-        header->count=bad!=0U?0U:count;header->rows=rows;header->top_k=top_k;header->reserved=0U;
-        if(bad!=0U) atomicOr(status,bad);
-    }
-    reinterpret_cast<eu::Entry*>(plan+sizeof(eu::Header))[t]=entries[t];
-}
+namespace grouped = strix::moe_core::grouped_decode;
+
 // quantize, one CTA per row (row r at input + r * hidden values; codes / deltas / sums at the row's C1 extent).
 template<bool Bf16>
 __global__ void quantize_rows(const void* input,unsigned hidden,signed char* codes,float* deltas,int* sums,unsigned* status) {
@@ -1053,22 +1014,21 @@ __global__ void quantize_rows(const void* input,unsigned hidden,signed char* cod
 }
 // project (Q4_K gate / up) of every plan entry: the entry's weight row is staged once, then each row that chose the expert
 // runs project's chain (blocks ascending, acc = acc + q4k_pair_term, xor2 / xor4 tree) on its own codes.
-__global__ __launch_bounds__(256) void project_union(const unsigned char* gate,const unsigned char* up,const unsigned char* plan,
+template<class Plan>
+__global__ __launch_bounds__(256) void project_union(const unsigned char* gate,const unsigned char* up,Plan plan,
     const signed char* codes,const float* deltas,const int* sums,const unsigned* status,
-    float* output,unsigned hidden,unsigned rows) {
+    float* output,unsigned hidden,unsigned rows,unsigned top_k) {
     __shared__ __align__(16) signed char local_codes[c1_max_rows];
     __shared__ __align__(16) float local_deltas[c1_max_rows/32U];
     __shared__ __align__(16) int local_sums[c1_max_rows/32U];
     if(*status!=0) return;
-    const auto& header=*reinterpret_cast<const eu::Header*>(plan);
-    const unsigned u=blockIdx.z;
-    if(u>=header.count) return;
-    const eu::Entry& entry=union_entry(plan,u);
+    const auto tile = grouped::tile(plan, blockIdx.z);
+    if (tile.count == 0U) return;
     const unsigned lane=threadIdx.x&31U,c=lane&7U,p=c/2U,h=c&1U;
     const unsigned row=blockIdx.x*32U+(threadIdx.x/32U)*4U+lane/8U;
     const unsigned which=blockIdx.y,blocks=hidden/256U;
     constexpr unsigned max_blocks=c1_max_rows/256U;
-    const auto* weights=(which==0?gate:up)+(static_cast<unsigned long long>(entry.expert)*rows+row)*blocks*144U;
+    const auto* weights=(which==0?gate:up)+(static_cast<unsigned long long>(tile.expert)*rows+row)*blocks*144U;
     Q4kLane staged[max_blocks];
 #pragma unroll
     for(unsigned i=0;i<max_blocks;++i) {
@@ -1076,10 +1036,10 @@ __global__ __launch_bounds__(256) void project_union(const unsigned char* gate,c
         staged[i].hd=*reinterpret_cast<const uint4*>(packed);
         staged[i].q=*reinterpret_cast<const uint4*>(packed+16U+c*16U);
     }
-    const unsigned long long out_row=2ULL*header.top_k*rows;
-    for(unsigned r=0;r<header.rows;++r) {
-        const unsigned slot=entry.slot[r];
-        if(slot==eu::no_slot) continue;
+    const unsigned long long out_row=2ULL*top_k*rows;
+    for (unsigned job = 0; job < tile.count; ++job) {
+        unsigned r, slot;
+        if (!tile.assignment(job, r, slot)) continue;
         __syncthreads();
         const unsigned long long at=static_cast<unsigned long long>(r)*hidden;
         for(unsigned i=threadIdx.x;i<hidden;i+=256U) local_codes[i]=codes[at+i];
@@ -1108,20 +1068,18 @@ __global__ void down_activation_rows(float* intermediates,const unsigned* routes
 }
 // down_rawdots_kq of every plan entry: weights staged once, then each row that chose the expert runs the staged chain on
 // the codes of its (row, slot).
-template<std::uint32_t T>
-__global__ __launch_bounds__(256) void down_rawdots_kq_union(const unsigned char* weights,const unsigned char* plan,
+template<std::uint32_t T, class Plan>
+__global__ __launch_bounds__(256) void down_rawdots_kq_union(const unsigned char* weights,Plan plan,
     const signed char* codes,const float* deltas,const int* sums,float* rawdots,
-    unsigned* status,unsigned* aggregate,unsigned hidden,unsigned width,unsigned experts) {
+    unsigned* status,unsigned* aggregate,unsigned hidden,unsigned width,unsigned experts,unsigned top_k) {
     static_assert(T==12U || T==14U);
     __shared__ __align__(16) signed char local_codes[c1_max_rows];
     __shared__ __align__(16) float local_deltas[c1_max_rows/32U];
     __shared__ __align__(16) int local_sums[c1_max_rows/32U];
     if(*status!=0) return;
-    const auto& header=*reinterpret_cast<const eu::Header*>(plan);
-    const unsigned u=blockIdx.y;
-    if(u>=header.count) return;
-    const eu::Entry& entry=union_entry(plan,u);
-    const unsigned expert=entry.expert;
+    const auto tile = grouped::tile(plan, blockIdx.y);
+    if (tile.count == 0U) return;
+    const unsigned expert = tile.expert;
     if(expert>=experts) {if(threadIdx.x==0) down_error(status,aggregate,down_invalid_route);return;}
     const unsigned lane=threadIdx.x&31U,c=lane&7U,p=c/2U,h=c&1U;
     const unsigned row=blockIdx.x*32U+(threadIdx.x/32U)*4U+lane/8U,blocks=width/256U;
@@ -1135,10 +1093,10 @@ __global__ __launch_bounds__(256) void down_rawdots_kq_union(const unsigned char
         if constexpr(T==12U) {staged[i].hd=*reinterpret_cast<const uint4*>(packed);staged[i].q=*reinterpret_cast<const uint4*>(packed+16U+c*16U);}
         else staged[i]=q6k_lane_load(packed,p,h);
     }
-    for(unsigned r=0;r<header.rows;++r) {
-        const unsigned slot=entry.slot[r];
-        if(slot==eu::no_slot) continue;
-        const unsigned long long rs=static_cast<unsigned long long>(r)*header.top_k+slot;
+    for (unsigned job = 0; job < tile.count; ++job) {
+        unsigned r, slot;
+        if (!tile.assignment(job, r, slot)) continue;
+        const unsigned long long rs=static_cast<unsigned long long>(r)*top_k+slot;
         __syncthreads();
         for(unsigned i=16U*threadIdx.x;i<width;i+=4096U)
             *reinterpret_cast<int4*>(local_codes+i)=*reinterpret_cast<const int4*>(codes+rs*width+i);
@@ -1165,29 +1123,45 @@ DownBindings union_row0(const DownBindings& b,std::uint32_t rows) {
     return row;
 }
 } // namespace
-void enqueue_probe_union(const Request& request,const Bindings& b,DeviceBytes plan,hipStream_t stream) {
-    validate_union(request,b,plan);
+void enqueue_probe_union(const Request& request,const Bindings& b,DeviceBytes plan,hipStream_t stream,
+                         UnionPlanLayout layout) {
+    validate_union(request,b,plan,layout);
     hip_check(hipPeekAtLastError(),"Q4K A8 union pre-enqueue stale error");
     const unsigned rows=request.shape.logical_rows,top_k=request.shape.top_k,hidden=request.shape.hidden;
     auto* status=reinterpret_cast<unsigned*>(b.status.address);
-    auto* plan_bytes=reinterpret_cast<unsigned char*>(plan.address);
+    auto* plan_words=reinterpret_cast<unsigned*>(plan.address);
+    auto* mask_plan=reinterpret_cast<grouped::row_mask::Plan*>(plan.address);
     auto* codes=reinterpret_cast<signed char*>(b.codes.address);auto* deltas=reinterpret_cast<float*>(b.deltas.address);
     auto* sums=reinterpret_cast<int*>(b.sums.address);
-    STRIX_HIP_LAUNCH(Wave32, union_plan<<<1,eu::max_assignments,0,stream>>>(reinterpret_cast<const unsigned*>(b.routes.address),rows,top_k,
-        request.shape.experts,plan_bytes,status));
+    const auto* ids = reinterpret_cast<const unsigned*>(b.routes.address);
+    const bool compact = layout == UnionPlanLayout::compact;
+    grouped::CompactOutput compact_plan{};
+    if (compact) {
+        const grouped::CompactRoutes routes{ids, nullptr, rows * top_k, top_k, 0U, request.shape.experts};
+        compact_plan = grouped::compact_tile_output(plan_words, rows, top_k, request.shape.experts);
+        STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<max_experts, max_experts, invalid_route>
+            <<<1U, max_experts, 0, stream>>>(routes, compact_plan, status));
+    } else {
+        STRIX_HIP_LAUNCH(Wave32, grouped::row_mask_tiles<invalid_route><<<1U, grouped::row_mask::max_assignments, 0, stream>>>(
+            ids, rows, top_k, request.shape.experts, mask_plan, status));
+    }
     hip_check(hipGetLastError(),"Q4K A8 union plan enqueue");
     const void* input=reinterpret_cast<const void*>(b.input.address);
     if(request.input==InputKind::bf16) STRIX_HIP_LAUNCH(Wave32, quantize_rows<true><<<rows,256,0,stream>>>(input,hidden,codes,deltas,sums,status));
     else STRIX_HIP_LAUNCH(Wave32, quantize_rows<false><<<rows,256,0,stream>>>(input,hidden,codes,deltas,sums,status));
     hip_check(hipGetLastError(),"Q4K A8 union quantizer enqueue");
-    STRIX_HIP_LAUNCH(Wave32, project_union<<<dim3(request.shape.rows/32U,2,rows*top_k),256,0,stream>>>(
-        reinterpret_cast<const unsigned char*>(b.gate.address),reinterpret_cast<const unsigned char*>(b.up.address),
-        plan_bytes,codes,deltas,sums,status,reinterpret_cast<float*>(b.output.address),hidden,request.shape.rows));
+    const auto project = [&](auto view, unsigned tiles) {
+        STRIX_HIP_LAUNCH(Wave32, project_union<decltype(view)><<<dim3(request.shape.rows / 32U, 2U, tiles), 256, 0, stream>>>(
+            reinterpret_cast<const unsigned char*>(b.gate.address), reinterpret_cast<const unsigned char*>(b.up.address),
+            view, codes, deltas, sums, status, reinterpret_cast<float*>(b.output.address), hidden, request.shape.rows, top_k));
+    };
+    if (compact) project(compact_plan, grouped::tile_capacity(rows, top_k, request.shape.experts));
+    else project(static_cast<const grouped::row_mask::Plan*>(mask_plan), rows * top_k);
     hip_check(hipGetLastError(),"Q4K A8 union projection enqueue");
 }
 void enqueue_down_activation_quantize_union(const DownRequest& r,const DownBindings& b,std::uint32_t rows,DeviceBytes plan,
-    hipStream_t stream) {
-    validate_down_union(r,b,rows,plan);
+    hipStream_t stream,UnionPlanLayout layout) {
+    validate_down_union(r,b,rows,plan,layout);
     down_admit(r,union_row0(b,rows),stream);
     const dim3 grid((r.shape.intermediate/32U+7U)/8U,r.shape.top_k,rows);
     const auto go=[&]<bool Clamp>() {
@@ -1201,18 +1175,29 @@ void enqueue_down_activation_quantize_union(const DownRequest& r,const DownBindi
     if(r.swiglu_limit!=moe::kSwigluNoClamp) go.template operator()<true>(); else go.template operator()<false>();
     hip_check(hipGetLastError(),"A8 down union activation/quantization enqueue");
 }
-void enqueue_down_rawdots_union(const DownRequest& r,const DownBindings& b,std::uint32_t rows,DeviceBytes plan,hipStream_t stream) {
-    validate_down_union(r,b,rows,plan);
+void enqueue_down_rawdots_union(const DownRequest& r,const DownBindings& b,std::uint32_t rows,DeviceBytes plan,
+                                hipStream_t stream,UnionPlanLayout layout) {
+    validate_down_union(r,b,rows,plan,layout);
     down_admit(r,union_row0(b,rows),stream);
-    const auto kq=[&]<std::uint32_t T>() {
-        STRIX_HIP_LAUNCH(Wave32, down_rawdots_kq_union<T><<<dim3(r.shape.hidden/32U,rows*r.shape.top_k),256,0,stream>>>(
-            reinterpret_cast<const unsigned char*>(b.weights.address),reinterpret_cast<const unsigned char*>(plan.address),
-            reinterpret_cast<const signed char*>(b.codes.address),reinterpret_cast<const float*>(b.deltas.address),
-            reinterpret_cast<const int*>(b.sums.address),reinterpret_cast<float*>(b.rawdots.address),
-            reinterpret_cast<unsigned*>(b.status.address),reinterpret_cast<unsigned*>(b.aggregate_status.address),
-            r.shape.hidden,r.shape.intermediate,r.shape.experts));
+    const auto top_k = r.shape.top_k;
+    const auto kq = [&](auto view, unsigned tiles) {
+        const auto project = [&]<std::uint32_t T>() {
+            STRIX_HIP_LAUNCH(Wave32, down_rawdots_kq_union<T, decltype(view)><<<dim3(r.shape.hidden / 32U, tiles), 256, 0, stream>>>(
+                reinterpret_cast<const unsigned char*>(b.weights.address), view,
+                reinterpret_cast<const signed char*>(b.codes.address), reinterpret_cast<const float*>(b.deltas.address),
+                reinterpret_cast<const int*>(b.sums.address), reinterpret_cast<float*>(b.rawdots.address),
+                reinterpret_cast<unsigned*>(b.status.address), reinterpret_cast<unsigned*>(b.aggregate_status.address),
+                r.shape.hidden, r.shape.intermediate, r.shape.experts, top_k));
+        };
+        if (r.weight_type == 12U) project.template operator()<12U>();
+        else project.template operator()<14U>();
     };
-    if(r.weight_type==12) kq.template operator()<12U>(); else kq.template operator()<14U>();
+    if (layout == UnionPlanLayout::compact) {
+        kq(grouped::compact_tile_output(reinterpret_cast<unsigned*>(plan.address), rows, top_k, r.shape.experts),
+           grouped::tile_capacity(rows, top_k, r.shape.experts));
+    } else {
+        kq(reinterpret_cast<const grouped::row_mask::Plan*>(plan.address), rows * top_k);
+    }
     hip_check(hipGetLastError(),"A8 down union rawdot enqueue");
 }
 }

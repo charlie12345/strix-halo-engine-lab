@@ -18,8 +18,13 @@ def between(text, start, end):
     return text[begin:text.index(end, begin)]
 
 
-methods = between(engine, "    static constexpr std::size_t kDenseQkvMinRows", "    bool stage_attn(")
-ffn = between(engine, "else if (const mmoe::PrefillDenseJob gu[2]", "mmoe::enqueue_prefill_dense(gu,")
+state_path = engine_path.with_name("engine_impl.hpp")
+decode_path = engine_path.with_name("engine_decode.hip")
+split = state_path.is_file() and '#include "engine_impl.hpp"' in engine
+state = state_path.read_text(encoding="utf-8") if split else engine
+decode = decode_path.read_text(encoding="utf-8") if split else engine
+methods = between(state, "    static constexpr std::size_t kDenseQkvMinRows", "    bool stage_attn(")
+ffn = between(decode, "else if (const mmoe::PrefillDenseJob gu[2]", "mmoe::enqueue_prefill_dense(gu,")
 out.joinpath("dense_mlp.inc").write_text(ffn[5:ffn.rindex("{")] +
                                         "return true;\nreturn false;\n", encoding="utf-8")
 has_startup = "void require_invariant_dense() const" in methods
@@ -27,7 +32,7 @@ if engine_path.resolve() == (root / "src/minimax/engine/engine.hip").resolve():
     # Check that tested methods are wired into startup and both actual projection sites.
     assert has_startup
     assert engine.index("alloc();") < engine.index("require_invariant_dense();") < engine.index("route_levers();")
-    assert "; dense_qkv(n, qkv))" in engine and "; dense_o(n, o1))" in engine
+    assert "; dense_qkv(n, qkv))" in decode and "; dense_o(n, o1))" in decode
 out.joinpath("engine.inc").write_text(methods, encoding="utf-8")
 out.joinpath("startup.inc").write_text(
     "e.require_invariant_dense();" if has_startup else

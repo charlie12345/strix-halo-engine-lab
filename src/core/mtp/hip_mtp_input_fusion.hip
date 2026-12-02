@@ -1,10 +1,10 @@
-#include "strix/qwen35/mtp/hip_mtp_prime_rows.hpp"
+#include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include <type_traits>
 #include "strix/hip_check.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
-#include "strix/qwen35/mtp/hip_mtp_fast_draft.hpp"
-#include "strix/qwen35/mtp/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
 #include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>

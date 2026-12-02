@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/controller_fusion.hpp"
+
 #include "exec/cuda_decode_epilogue.hpp"
 #include "exec/cuda_decode_lowering.hpp"
 #include "exec/cuda_decode_transition.hpp"
@@ -9,6 +11,7 @@
 #include "inkling2_mini_expert_layout.hpp"
 #include "inkling2_mini_moe_dispatch.hpp"
 #include "inkling2_mini_resident_forward.hpp"
+#include "inkling2_mini_resident_route.hpp"
 #include "strix/attention_split_plan.hpp"
 #include "strix/graph/launch_plan.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
@@ -20,7 +23,7 @@
 #include <optional>
 
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-#include "inkling2_mini_resident_decoder.hpp"
+#include "inkling2_mini_resident_model.hpp"
 #include "inkling2_mini_weight_device.hpp"
 #include "strix/cuda/token_sampling_device.hpp"
 #include "strix/cuda_core/attention.hpp"
@@ -207,7 +210,7 @@ public:
     // records taps; none: no tap leaf), and store_draft_tap writes the row the descriptor names on every replay.
     [[nodiscard]] const std::uint32_t* capture_position() const noexcept { return &descriptor_->row[0].position; }
 
-    // DSpark tap row of a drafting decoder: the bytes MiniResidentBackend::store_draft_tap stores (the same
+    // DSpark tap row of a drafting decoder: the bytes MiniForwardBackend::store_draft_tap stores (the same
     // core::row_transforms::StoreBf16SliceAtRow) at the step descriptor's position, one shared catalog leaf.
     void store_draft_tap(MiniConstRows input, std::span<std::uint16_t> output) {
         const std::string stage(recipe_.stage_label());
@@ -322,6 +325,8 @@ public:
         }
         const auto weights = compact ? MiniProjectionWeights{} : mini_device_projection_weights(weights_, visit, lag);
         const auto* position = mode_.key.program.tap ? nullptr : &descriptor_->row[0].position;
+        auto kv_write = attn_core::bind_prepared_kv_write(state.kv, MiniAppendKind::decode, 1U,
+            chunk.first_position, storage_.flags.data() + visit.logical_layer);
         // These scratch images have no readers before their in-place round in prepared GQA.
         // Only full-attention visits consume the last two images, the dynamic taps.
         std::array round_sites{
@@ -335,7 +340,7 @@ public:
         const Attention lowering{*this, std::span(round_sites).first(count)};
         const auto prepare = [&](const auto& backend, const auto& selected) {
             require(attn_core::enqueue_prepared_gqa<Shape>(backend, full, chunk.first_position, 1U,
-                                                           inputs, selected, work, prep, nullptr, position));
+                inputs, selected, work, prep, nullptr, position, {}, nullptr, &kv_write));
         };
         if (compact) {
             prepare(lowering, *compact);
@@ -357,13 +362,13 @@ public:
         // The FAST split binds where this window class engages at all (a window shorter than the crossover never does).
         const bool split = attn_split::crossover_position(flash.window) != attn_split::kNeverEngages;
         if (mode_.key.program.tap) {
-            add_leaf(AppendKvHostBf16{append});
+            if (!kv_write.written) add_leaf(AppendKvHostBf16{append});
             if (split && mode_.attention_split_host)
                 add_leaf(PreparedFlashSplitHostBf16{flash, mode_.attention_split_host, mode_.attention_split_host_bytes});
             else
                 add_leaf(PreparedFlashHostBf16{flash});
         } else {
-            add_leaf(append);
+            if (!kv_write.written) add_leaf(append);
             if (split && mode_.attention_split)
                 add_leaf(PreparedFlashSplitBf16{flash, mode_.attention_split, mode_.attention_split_bytes});
             else
@@ -544,6 +549,7 @@ private:
         auto forms = mode.key.forms;
         // The route-tapped (gate) recipe keeps every incumbent leaf, like the epilogue fusion.
         if (mode.key.program.tap) forms.transition = false;
+        forms.controller &= serve::controller_fusion_enabled();
         return forms;
     }
 
@@ -694,6 +700,10 @@ private:
             lower.add_leaf(exec::cuda_decode::Bf16Round{row, elements});
             return success;
         }
+        bool decode_kv_write(const attn_core::PreparedGqaGlueArgs& glue) const {
+            lower.add_leaf(cuda_core::bind_prepared_kv_convolution<Shape>(glue, false));
+            return success;
+        }
         bool rms_values(float* row, unsigned) const {
             lower.add_leaf(exec::cuda_decode::RmsBf16{row, nullptr, row, kKvHeads, kHeadWidth,
                                                      Shape::kAttentionEpsilon}, true);
@@ -751,8 +761,13 @@ private:
     bool message_batch_ = false;
 };
 
-class MiniResidentDecoder;
 struct MiniLowBitRows;
+// The decoder is an alias of the shared serve::ResidentDecoder; declare it here for builds without the step program.
+struct MiniResidentModel;
+}  // namespace strix::inkling2
+namespace strix::serve { template <class Binding> class ResidentDecoder; }
+namespace strix::inkling2 {
+using MiniResidentDecoder = serve::ResidentDecoder<MiniResidentModel>;
 
 class MiniCudaProgramDecoder {
 public:
@@ -946,7 +961,7 @@ struct MiniCudaProgramDecoder::Impl {
             return true;
         };
         const auto finish = [&] {
-            backend.finish();
+            backend.programs().finish();
             if (ticket.serial != 0U) {
                 if (!executor.poll(ticket, {})) throw std::logic_error("Inkling program stream handoff did not complete");
                 ticket = {};
@@ -1008,7 +1023,7 @@ struct MiniCudaProgramDecoder::Impl {
     mini_gpu::Buffer<unsigned> route_arrivals, route_history;
     moe::RouteTap* gate_tap{};
     bool reported_tap = false;
-    std::unique_ptr<float, detail::MiniPinnedLogitsDeleter> staged_logits;
+    std::unique_ptr<float, serve::resident_detail::PinnedLogitsDeleter> staged_logits;
     // One installed program per graph_id: bit 0 the screened head ([0] the full head, the incumbent key), bit 1 the FAST
     // decode split (steps at or past the crossover).
     std::array<std::optional<std::pair<exec::cuda_decode::DecodeRecipeKey, exec::CudaRecipeProgram>>, 4> programs;

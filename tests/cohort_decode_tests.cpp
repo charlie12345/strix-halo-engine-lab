@@ -4,7 +4,10 @@
 #include "strix/serve/async_decode.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
+#include "strix/spec/round_frontier.hpp"
+#include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +18,7 @@
 #include <limits>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <span>
@@ -161,6 +165,257 @@ public:
     bool fail = false;
 };
 
+class ProposalDepthFixture : public FakeBackend {
+public:
+    ProposalDepthFixture(std::uint32_t lanes, std::uint32_t budget)
+        : FakeBackend(lanes, 3U * lanes, 97U), proposal_budget_(budget) {}
+    std::uint32_t max_batch_verify_rows() const override { return rows_; }
+    bool device_drafts() const override { return true; }
+    bool proposes_in_round() const override { return true; }
+    bool prefill_emits_first() const override { return true; }
+    std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_.at(lane), vocab_); }
+    PrefillGroupCapacity prompt_group_capacity() const override {
+        return {.members = lanes_, .rows = lanes_, .member_rows = 1U, .burst_rows = lanes_};
+    }
+
+    void propose_round(std::span<const CohortProposal> lanes) override {
+        for (const auto& lane : lanes) proposed_rows_ += lane.room;
+    }
+
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        if (proposal_budget_ != 0U)
+            check(proposed_rows_ + groups.size() <= proposal_budget_, "proposed draft rows fit after reserving anchors");
+        proposed_rows_ = 0U;
+        FakeBackend::verify(groups, tokens, top);
+    }
+
+    void propose(const CohortProposal& lane, std::vector<std::uint32_t>& ids,
+                 std::vector<double>& probability) override {
+        auto ctx = ctx_.at(lane.lane);
+        check(ctx.size() == lane.position, "proposal sees the committed prefix");
+        const bool predict = ctx.front() < vocab_;
+        ctx.push_back(lane.pending);
+        ids.clear();
+        probability.assign(lane.room, 1.0);
+        for (std::uint32_t d = 0; d < lane.room; ++d) {
+            const auto target = next_id(ctx, vocab_);
+            const auto id = predict ? target : (target + 1U) % vocab_;
+            ids.push_back(id);
+            ctx.push_back(id);
+        }
+        proposed[predict ? 0U : 1U] += lane.room;
+    }
+
+    std::array<std::uint64_t, 2> proposed{};
+
+private:
+    std::uint32_t proposal_budget_;
+    std::uint32_t proposed_rows_ = 0U;
+};
+
+std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynamic) {
+    const auto budget = 2U * lanes + 4U;
+    const bool unified = unified_token_budget_enabled();
+    ProposalDepthFixture backend(lanes, unified && dynamic_draft_depth_enabled(dynamic) ? budget : 0U);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.burst_admission = true;
+    cfg.prompt_group.max_members = lanes;
+    cfg.dynamic_draft_depth = dynamic;
+    cfg.learn_cost = false;
+    cfg.accept_prior = 0.9;
+    cfg.prior = {32.0, 1.0, 0.0, 0.0};
+    cfg.round_arms.enabled = false;
+    cfg.verify_first_device_draft = lanes == 64U;
+    cfg.max_num_batched_tokens = budget;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> requests;
+    for (std::uint32_t i = 0; i < backend.lanes(); ++i) {
+        const auto first = i < lanes / 2U ? i + 1U : i + 97U;
+        requests.push_back({i, {first}, 128U, {}});
+        decoder.submit(requests.back());
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == requests.size(), "dynamic K completes each request");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U), "dynamic K preserves greedy IDs");
+    check(backend.max_groups == lanes, "dynamic K reached " + std::to_string(lanes) + " decoding lanes");
+    check(backend.max_total <= (unified ? budget : backend.rows_per_round()), "dynamic K stays within the active verify budget");
+    return backend.proposed;
+}
+
+void test_proposal_depth() {
+    for (const auto width : {8U, 64U}) {
+        const auto control = run_proposal_depth(width, false);
+        const auto dynamic = run_proposal_depth(width, true);
+        if (dynamic_draft_depth_enabled(true) && !dynamic_draft_depth_enabled(false))
+            check(dynamic[0] != 0U && dynamic[1] < control[1] / 2U, "dynamic K saves proposals on rejecting requests");
+    }
+
+    // At C64 a short budget goes to accepting lanes. A periodic probe reaches
+    // a rejecting lane even when its estimate would otherwise keep it plain.
+    std::array<double, 7> tried, accepted, rejected{};
+    tried.fill(16.0);
+    accepted.fill(16.0);
+    std::array<ProposalDepthLane, 64> lanes;
+    std::array<std::uint32_t, 64> rooms;
+    rooms.fill(7U);
+    for (std::size_t i = 0; i < lanes.size(); ++i)
+        lanes[i] = {tried, i < 32U ? std::span<const double>(accepted) : std::span<const double>(rejected)};
+    ProposalDepthPlanner planner;
+    planner.plan(rooms, lanes, 64U, 32U, CycleCost{32.0, 1.0}, 0.8, 2.0);
+    check(rooms[0] > rooms[32] && rooms[32] == 1U && rooms[33] == 0U, "content-aware grants and bounded probe at C64");
+    check(std::accumulate(rooms.begin(), rooms.end(), 0U) <= 64U, "C64 proposal budget includes the probe");
+    observe_proposal_depth(tried.front(), rejected.front(), true, true);
+    check(tried.front() == 2.0 && rejected.front() == 1.0, "a successful probe discounts stale rejection history");
+    const std::array<double, 1> cold{};
+    lanes.fill({cold, cold});
+    rooms.fill(7U);
+    planner.plan(rooms, lanes, 64U, 0U, CycleCost{1.0, 100.0}, 0.8, 2.0);
+    check(std::ranges::all_of(rooms, [](auto room) { return room == 1U; }), "cold lanes sample one draft within the budget");
+    check(padded_verify_width(33U, 64U) == 48U && padded_verify_width(49U, 64U) == 64U &&
+          padded_verify_width(96U, 512U) == 96U && padded_verify_width(97U, 512U) == 128U &&
+          padded_verify_width(129U, 512U) == 192U && padded_verify_width(193U, 512U) == 256U &&
+          padded_verify_width(320U, 512U) == 384U && padded_verify_width(385U, 512U) == 512U &&
+          padded_verify_width(513U, 1024U) == 768U && padded_verify_width(769U, 1024U) == 1024U,
+          "mixed verify rounds choose the smallest fitting class from live rows");
+    check(padded_verify_width(0U, 64U) == 0U && padded_verify_width(42U, 32U) == 0U &&
+          padded_verify_width(1025U, 2048U) == 0U, "mixed verify rejects empty or oversized rounds");
+    check(padded_verify_width(42U, 45U) == 42U && padded_verify_width(129U, 160U) == 129U,
+          "mixed verify can replay live rows at a capacity between classes");
+}
+
+class ResidentRoundFixture : public ProposalDepthFixture {
+public:
+    ResidentRoundFixture(std::uint32_t lanes, std::uint32_t budget, bool enabled)
+        : ProposalDepthFixture(lanes, budget), budget_(budget), enabled_(enabled) {}
+
+    bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t stop_ids) override {
+        check(stop_ids <= 1U, "resident scheduler accounts for the stop table");
+        if (!enabled_ || forwards < 2U || forwards % 3U == 0U) return false;
+        for (auto& lane : lanes) {
+            check(lane.room != 0U && lane.position == ctx_.at(lane.lane).size(), "resident offer uses a committed lease");
+            lane.room = resident_proposal_depth(lane.room, 1U + lane.lane % 2U);
+        }
+        ++reserves;
+        reserved_ = true;
+        return true;
+    }
+
+    void propose_round(std::span<const CohortProposal> lanes) override {
+        check(!reserved_, "resident round bypasses batched host proposals");
+        ++foreground_rounds;
+        ProposalDepthFixture::propose_round(lanes);
+    }
+
+    void propose(const CohortProposal& lane, std::vector<std::uint32_t>& ids, std::vector<double>& probability) override {
+        check(!reserved_, "resident round bypasses per-lane host proposal readback");
+        ProposalDepthFixture::propose(lane, ids, probability);
+    }
+
+    void verify_resident_greedy(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
+        check(reserved_, "resident target consumes the active reservation");
+        if (budget_ != 0U) check(tokens.size() <= budget_, "resident target receives at most the configured token budget");
+        reserved_ = false;
+        std::vector<std::uint32_t> device(tokens.begin(), tokens.end());
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            auto ctx = ctx_.at(group.lane);
+            ctx.push_back(tokens[offset]);
+            const bool stale = stale_offers == 0U && group.rows > 1U;
+            usable[i] = stale ? 1U : group.rows;
+            if (stale) ++stale_offers;
+            resident_rows += usable[i] - 1U;
+            for (std::uint32_t row = 1U; row < usable[i]; ++row) {
+                check(tokens[offset + row] == tokens[offset], "only anchors and shape cross the planner boundary");
+                device[offset + row] = next_id(ctx, vocab_);
+                ctx.push_back(device[offset + row]);
+            }
+            offset += group.rows;
+        }
+        verify(groups, device, top);
+        offset = 0U;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            keep[i] = greedy_window_keep(std::span(device).subspan(offset, usable[i]),
+                                         top.subspan(offset, usable[i]), stops[i]);
+            offset += groups[i].rows;
+        }
+    }
+
+    unsigned reserves = 0U, stale_offers = 0U, resident_rows = 0U, foreground_rounds = 0U;
+
+private:
+    std::uint32_t budget_;
+    bool enabled_;
+    bool reserved_ = false;
+};
+
+void test_resident_round_inputs() {
+    const std::array rooms{0U, 3U, 1U};
+    check(resident_round_fits(rooms, 7U) && !resident_round_fits(rooms, 6U) &&
+          !resident_round_fits(rooms, 2U), "resident geometry reserves anchors before proposal rows");
+    namespace spec = strix::spec;
+    const spec::RoundFrontier ready{9U, 32U, 4U, 7U, true}, wanted{9U, 32U, 4U, 3U, true};
+    check(spec::matches_round_draft(ready, wanted, 3U) && !spec::matches_round_draft(ready, wanted, 4U),
+          "resident proposals can shrink without changing the submitted width");
+    check(!spec::matches_round_draft({8U, 32U, 4U, 7U, true}, wanted, 3U) &&
+          !spec::matches_round_draft({9U, 31U, 4U, 7U, true}, wanted, 3U) &&
+          !spec::matches_round_draft({9U, 32U, 5U, 7U, true}, wanted, 3U) &&
+          !spec::matches_round_draft({9U, 32U, 4U, 7U, false}, wanted, 3U),
+          "resident proposals reject changed leases, changed frontiers and unavailable picks");
+
+    const bool unified = unified_token_budget_enabled();
+    struct Mode {
+        std::uint32_t lanes;
+        bool resident, lookup, observe_lookup;
+    };
+    for (const auto mode : {Mode{8U, false, false, false}, Mode{8U, true, false, false},
+                            Mode{8U, true, true, false}, Mode{8U, true, true, true}, Mode{64U, true, true, true}}) {
+        const auto budget = 2U * mode.lanes + 4U;
+        ResidentRoundFixture backend(mode.lanes, unified ? budget : 0U, mode.resident);
+        CohortConfig cfg;
+        cfg.context_draft = mode.lookup;
+        cfg.resident_drafts_with_lookup = mode.observe_lookup;
+        cfg.device_greedy_prefix = true;
+        cfg.burst_admission = true;
+        cfg.prompt_group.max_members = backend.lanes();
+        cfg.dynamic_draft_depth = true;
+        cfg.learn_cost = false;
+        cfg.accept_prior = 0.9;
+        cfg.prior = {32.0, 1.0, 0.0, 0.0};
+        cfg.max_num_batched_tokens = budget;
+        std::vector<CohortRequest> requests;
+        CohortDecoder decoder(backend, cfg);
+        for (std::uint32_t i = 0; i < backend.lanes(); ++i) {
+            requests.push_back({i, {i + 1U}, 40U + i, {}});
+            if (i == 0U) requests.back().stop.push_back(solo(requests.back(), 97U)[7]);
+            decoder.submit(requests.back());
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == requests.size(), "resident greedy fixture completes all requests");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
+                  "resident greedy inputs preserve target IDs, including stopped and unavailable offers");
+        check(backend.max_total <= (unified ? cfg.max_num_batched_tokens : backend.rows_per_round()),
+              "resident windows fit the active verify budget");
+        check(backend.max_groups == mode.lanes, "resident fixture reaches the requested live width");
+        const bool can_observe_lookup = mode.observe_lookup &&
+            strix::envcfg::flag("STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP", true, strix::EnvFlagMatch::exact);
+        if (mode.resident && resident_round_inputs_enabled() && dynamic_draft_depth_enabled() &&
+            (!mode.lookup || can_observe_lookup))
+            check(backend.reserves != 0U && backend.resident_rows != 0U && backend.stale_offers != 0U,
+                  "resident fixture exercises verified and unavailable offers");
+        else check(backend.reserves == 0U, "unbound or disabled resident inputs use foreground proposals");
+        check(backend.foreground_rounds != 0U, "declined resident reservations still run foreground proposals");
+    }
+}
+
 void test_sampled_resident_lane() {
     ResidentLaneFixture backend;
     CohortConfig cfg;
@@ -198,6 +453,203 @@ void test_sampled_resident_lane() {
     results = decoder.take_finished();
     check(results.size() == 1U && !results.front().error.empty() && results.front().ids.empty() && backend.releases == 2U,
           "failed resident window retires only its request");
+}
+
+class SampledWindowFixture final : public FakeBackend {
+public:
+    explicit SampledWindowFixture(bool batch, bool resident = false)
+        : FakeBackend(3U, 24U, 23U), batch_(batch), resident_(resident) {}
+    [[nodiscard]] bool supports_final_logits() const override { return true; }
+    [[nodiscard]] bool reads_window_rows() const override { return true; }
+    [[nodiscard]] bool samples_windows_in_round() const override { return batch_; }
+    [[nodiscard]] bool device_drafts() const override { return true; }
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
+
+    [[nodiscard]] bool supports_resident_sampled() const override { return resident_; }
+    [[nodiscard]] bool proposes_in_round() const override { return resident_; }
+    [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return resident_ ? rows_ : 0U; }
+
+    bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t) override {
+        check(resident_ && !lanes.empty(), "sampled fixture receives a resident grant");
+        offers_.assign(lanes.begin(), lanes.end());
+        return true;
+    }
+
+    void verify_resident_sampled(std::span<const CohortGroup> groups, std::span<std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>>,
+                                std::span<std::uint32_t> usable) override {
+        ++resident_passes;
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto group = groups[i];
+            const auto offer = std::ranges::find(offers_, group.lane, &CohortProposal::lane);
+            usable[i] = 1U;
+            if (group.rows > 1U && group.lane == 2U) {
+                ++unavailable;
+            } else if (group.rows > 1U && offer != offers_.end()) {
+                std::vector<std::uint32_t> ids;
+                std::vector<double> probabilities;
+                propose(*offer, ids, probabilities);
+                const auto count = group.rows - 1U;
+                check(ids.size() >= count, "resident fixture respects the grant");
+                std::ranges::copy(std::span(ids).first(count), tokens.subspan(offset + 1U).begin());
+                usable[i] += count;
+                resident_rows += count;
+            }
+            offset += group.rows;
+        }
+        offers_.clear();
+        verify(groups, tokens, top);
+    }
+
+    std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, strix::TokenSampler& sampler,
+                             std::uint64_t position) override {
+        ++row_reads;
+        return sampler.decide(scores(lane, row), position, nullptr).token;
+    }
+
+    void propose(const CohortProposal& p, std::vector<std::uint32_t>& ids, std::vector<double>& prob) override {
+        auto ctx = ctx_.at(p.lane);
+        ctx.push_back(p.pending);
+        for (std::uint32_t row = 0; row < p.room; ++row) {
+            auto id = next_id(ctx, vocab_);
+            if ((ctx.size() + p.lane) % 4U == 0U) id = (id + 1U) % vocab_;
+            ids.push_back(id);
+            prob.push_back(0.9);
+            ctx.push_back(id);
+        }
+    }
+
+    std::span<const float> read_final_logits(std::uint32_t lane) override {
+        return read_row_logits(lane, 0U);
+    }
+    std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override {
+        ++row_reads;
+        return scores(lane, row);
+    }
+
+    void sample_windows(std::span<CohortSampleWindow> windows) override {
+        max_sample_lanes = std::max(max_sample_lanes, windows.size());
+        for (auto& sample : windows) {
+            if (sample.lane == 2U) continue;  // leave a window on the reference path
+            for (std::uint32_t row = 0; row <= sample.drafts.size(); ++row) {
+                const bool has_draft = row < sample.drafts.size();
+                const auto draft = has_draft ? sample.drafts[row] : 0U;
+                const auto position = sample.position + row;
+                const double mass = 1.0;
+                const strix::TokenDraft point{position, draft,
+                    strix::make_token_distribution_from_probabilities(std::span(&draft, 1U), std::span(&mass, 1U)), {}};
+                const bool reject = !sample.sampler->coupled();
+                const auto decision = sample.sampler->decide_uncounted(scores(sample.lane, row), position,
+                    reject && has_draft ? &point : nullptr);
+                const bool accepted = has_draft && (reject ? decision.accepted : decision.token == draft);
+                const bool stop = std::ranges::find(sample.stop, decision.token) != sample.stop.end();
+                if (accepted && !stop) continue;
+                sample.result = {row + 1U, decision};
+                if (has_draft && !accepted) ++rejections;
+                break;
+            }
+        }
+    }
+
+    std::size_t max_sample_lanes = 0, row_reads = 0, rejections = 0;
+    std::size_t resident_passes = 0, resident_rows = 0, unavailable = 0;
+
+private:
+    std::span<const float> scores(std::uint32_t lane, std::uint32_t row) {
+        const auto w = std::ranges::find_if(window_, [&](const auto& entry) { return entry.first == lane; });
+        if (w == window_.end() || row >= w->second.size()) throw std::logic_error("fixture missing window score row");
+        auto ctx = ctx_.at(lane);
+        ctx.insert(ctx.end(), w->second.begin(), w->second.begin() + row + 1U);
+        logits_.fill(-100.0F);
+        logits_[next_id(ctx, vocab_)] = 0.0F;
+        return logits_;
+    }
+
+    bool batch_;
+    bool resident_;
+    std::vector<CohortProposal> offers_;
+    std::array<float, 23U> logits_{};
+};
+
+void test_batched_sampled_windows() {
+    SampledWindowFixture device(true), reference(false);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.max_draft = 5U;
+    cfg.verify_first_device_draft = true;
+    CohortDecoder on(device, cfg), off(reference, cfg);
+    for (std::uint32_t lane = 0; lane < 3U; ++lane) {
+        CohortRequest request;
+        request.id = 7U + lane;
+        request.prompt = {1U, 2U, 7U, lane + 1U};
+        request.max_tokens = 13U;
+        request.sampling.temperature = 0.6F;
+        request.sampling.seed = 123U + lane;
+        request.sampler_options.acceptance = lane == 1U ? strix::SampledAcceptance::rejection
+                                                        : strix::SampledAcceptance::coupled;
+        if (lane == 1U) {
+            const auto greedy = solo(request, 23U);
+            request.stop = {greedy[4]};
+        }
+        on.submit(request);
+        off.submit(request);
+    }
+    on.run();
+    off.run();
+    auto batched = on.take_finished();
+    auto solo_rows = off.take_finished();
+    std::ranges::sort(batched, {}, &CohortResult::id);
+    std::ranges::sort(solo_rows, {}, &CohortResult::id);
+    check(batched.size() == 3U && batched.size() == solo_rows.size(), "all sampled windows finish");
+    for (std::size_t i = 0; i < std::min(batched.size(), solo_rows.size()); ++i) {
+        const auto& a = batched[i];
+        const auto& b = solo_rows[i];
+        check(a.error.empty() && b.error.empty() && a.ids == b.ids && a.finish == b.finish && a.accepted == b.accepted &&
+              a.drafted == b.drafted && a.sampling_receipt == b.sampling_receipt, "sampled prefix, stop and counters match");
+    }
+    check(device.max_sample_lanes > 1U && device.row_reads > 0U && device.row_reads < reference.row_reads &&
+          device.rejections > 0U, "batch has concurrent windows, a rejection and a reference fallback");
+}
+
+void test_sampled_resident_round() {
+    SampledWindowFixture backend(true, true);
+    CohortConfig cfg;
+    cfg.context_draft = true;
+    cfg.device_greedy_prefix = true;
+    cfg.burst_admission = true;
+    cfg.prompt_group.max_members = backend.lanes();
+    cfg.dynamic_draft_depth = true;
+    cfg.learn_cost = false;
+    cfg.accept_prior = 0.9;
+    cfg.prior = {32.0, 1.0, 0.0, 0.0};
+    cfg.max_num_batched_tokens = 20U;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> jobs;
+    for (std::uint32_t lane = 0U; lane < backend.lanes(); ++lane) {
+        jobs.push_back({lane, {1U, lane + 1U}, 32U, {}});
+        auto& request = jobs.back();
+        request.sampling.temperature = lane == 1U ? 0.0F : 0.6F;
+        request.sampling.seed = 123U + lane;
+        request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+        if (lane == 0U) request.stop = {solo(request, 23U)[7]};
+        decoder.submit(request);
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == jobs.size(), "sampled resident fixture completes all requests");
+    for (const auto& result : results) {
+        check(result.error.empty(), "sampled resident request succeeds: " + result.error);
+        check(result.ids == solo(jobs.at(result.id), 23U),
+              "sampled resident input, stop, and anchor-only fallback preserve target IDs");
+    }
+    if (resident_round_inputs_enabled() && dynamic_draft_depth_enabled() &&
+        strix::device_draft_sampling_enabled(jobs.front().sampling) &&
+        strix::envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))
+        check(backend.resident_passes > 0U && backend.resident_rows > 0U && backend.unavailable > 0U,
+              "fixture stages sampled and greedy resident IDs and exercises an unavailable lane");
+    else
+        check(backend.resident_passes == 0U, "resident sample off switch uses foreground proposals");
 }
 
 std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
@@ -2189,7 +2641,11 @@ void test_decode_overlap() {
 int main() {
     test_decode_overlap();
     test_lane_spec_regime();
+    test_proposal_depth();
+    test_resident_round_inputs();
     test_sampled_resident_lane();
+    test_batched_sampled_windows();
+    test_sampled_resident_round();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
     test_cold_lookup();

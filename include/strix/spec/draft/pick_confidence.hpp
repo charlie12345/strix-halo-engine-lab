@@ -10,10 +10,11 @@
 //   PickConfidence:         element 0 combines the chunks and writes exp(scores[pick] - M) / S, 0 for an invalid pick,
 //                           a non-finite pick score or an empty row.
 // Ranked softmax over a short candidate row (a selector's K options) uses candidate_confidence().
+#include "strix/weight/formats/scalar_float.hpp"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_PICK_HD __host__ __device__
@@ -30,10 +31,7 @@ STRIX_PICK_HD constexpr unsigned chunks(unsigned n, unsigned chunk = kChunk) { r
 STRIX_PICK_HD inline bool finite(float x) { return x == x && x - x == 0.0F; }
 // -inf from its bits: MSVC's INFINITY overflows a double constant, which nvcc rejects (#221-D) under -Werror.
 STRIX_PICK_HD inline float neg_inf() {
-    const std::uint32_t bits = 0xFF800000U;
-    float value;
-    ::memcpy(&value, &bits, sizeof value);
-    return value;
+    return ::strix::weight::scalar_float::u2f(0xFF800000U);
 }
 
 struct PickConfidencePartials {

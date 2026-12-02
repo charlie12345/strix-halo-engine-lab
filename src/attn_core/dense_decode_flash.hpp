@@ -12,6 +12,7 @@
 // callers use it only under their wide-window FAST policy and judge it on end metrics (KL / top-1 vs exact).
 // Home: shared (attn_core): no model names; Dim / Group are template parameters (qwen35 binds Dim 256, Group 6).
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 
 #include <algorithm>
 #include <cstddef>

@@ -1,4 +1,7 @@
 #pragma once
+
+#include "dense_wide_scratch.hpp"
+#include "strix/exec/cohort_limits.hpp"
 // Dense decode projection binding of the shared small-row sweep (gemv_rows_direct.inc) to the shared
 // BF16 / Q8_0 chunk decoders (weight_decode.hpp). out[r][o] = sum_k W[o][k] * x[r][k], rows 1..16.
 // Epilogue kinds: store, or SiLU(gate) * up over two matrices that share every activation read.
@@ -33,11 +36,6 @@ void dense_row_sweeps(unsigned rows, F&& run) {
         }
 }
 
-// Non-owning execution scratch view; its backend context owns the allocations.
-struct DenseWideScratch {
-    std::int8_t* codes = nullptr;
-    float *deltas = nullptr, *g = nullptr, *u = nullptr;
-};
 
 // Host admission for embedding/dense inputs, shared by backend adapters.
 inline std::uint32_t parse_u32(std::string_view text) {
@@ -502,7 +500,7 @@ template <bool RoundBf16>
 inline hipError_t enqueue_bf16_verify_rows_group(const View* weights, float* const* outputs, unsigned count,
                                                 const float* input, unsigned rows, unsigned compute_units,
                                                 hipStream_t stream) {
-    if (count == 0U || count > kTightGroupMax || rows == 0U || rows > core::rows::kWideVerifyRows)
+    if (count == 0U || count > kTightGroupMax || rows == 0U || rows > exec::kCohortTableMaxRows)
         return hipErrorInvalidValue;
     unsigned columns[kTightGroupMax]{};
     for (unsigned p = 0; p < count; ++p) columns[p] = weights[p].outputs;

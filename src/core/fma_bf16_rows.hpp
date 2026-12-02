@@ -623,6 +623,8 @@ class Bf16ImageCallPlan {
 public:
     // Whether admission accepted the call: only then may the producer store the image and the consumer run.
     [[nodiscard]] bool admitted() const noexcept { return admitted_; }
+    // The refusal result, for a caller that declines the image path before admission (never admitted).
+    [[nodiscard]] static Bf16ImageCallPlan refused() noexcept { return {}; }
 
 private:
     friend Bf16ImageCallPlan plan_bf16_rows_from_image(unsigned, unsigned, std::span<const Bf16RowProjection>,

@@ -1,9 +1,11 @@
 #pragma once
 
+#include "strix/lowprec/tensor_projection.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/session/kv_form_matrix.hpp"
+#include "strix/serve/resident_kv_format.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
@@ -25,7 +27,7 @@ namespace strix::inkling2 {
         case fp8: return kv::Form::e4m3_e8m0_g32;
         case int8: return kv::Form::int8_token;
         case int4: return kv::Form::int4_g16;
-        case nvfp4: return kv::Form::nvfp4_g16_row;
+        case nvfp4: return serve::resident_nvfp4_form(resolution);
         default: return kv::Form::bf16;
     }
 }
@@ -48,6 +50,7 @@ namespace strix::inkling2 {
         }
     }
     if (result.precision == kvp::Precision::int4) result.form = kv::name(mini_kv_form(result));
+    serve::resolve_resident_kv_layout(result, pages);
     return result;
 }
 
@@ -322,14 +325,17 @@ inline constexpr std::string_view kMiniDenseA4w4 = "inkling2-mini-dense-a4w4@1";
 inline constexpr unsigned kMiniDenseQuery = 1U, kMiniDenseRelative = 2U, kMiniDenseGate = 4U, kMiniDenseKey = 8U,
                           kMiniDenseValue = 16U, kMiniDenseOutput = 32U, kMiniDenseAll = 63U;
 inline constexpr std::string_view kMiniWideGroupedMoe = "inkling2-mini-wide-grouped-moe@1";
+inline constexpr std::string_view kMiniBlockScaledMoeDecode = "inkling2-mini-block-scaled-moe-decode@1";
 inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@1";
 inline constexpr std::string_view kMiniTensorAttention = "inkling2-mini-tensor-attention@1";
 inline constexpr std::string_view kMiniTensorDraft = "inkling2-mini-tensor-draft@1";
+inline constexpr std::string_view kMiniTensorW8A8 = "inkling2-mini-tensor-w8a8@1";
 
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
 
-constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::string_view env) {
+constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::string_view env,
+                                                        std::string_view identity = "tensor-projection-v1") {
     const auto qualified = [&](profile::Name tier) {
         return std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
             return band.lever == name && band.tier == tier;
@@ -340,11 +346,12 @@ constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::st
             .ready = {false, qualified(profile::Name::fast), false, qualified(profile::Name::turbo)},
             .runnable = {false, true, false, true}, .target = "1", .off = "0",
             .source = "Requires gate v2 and a same-device workload timing per backend",
-            .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "tensor-projection-v1"}}},
+            .omit_builtin_fingerprint = true,
+            .identity = {{{"0", "v1"}, {"1", identity}}},
             .omit_builtin_ladder = true};
 }
 
-inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 36> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -492,7 +499,7 @@ inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
     {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {}, .builtin = "0",
      .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true},
      .target = "1", .off = "0",
-     .source = "SM120 wide served decode with grouped BF16 expert tiles; requires Gate v2 and a workload speed receipt",
+     .source = "CUDA SM120 and HIP RDNA3 wide served decode with grouped BF16 expert tiles; requires Gate v2 and a workload speed receipt",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
@@ -506,12 +513,19 @@ inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
      .omit_builtin_ladder = true},
     mini_tensor_format_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD"),
     mini_tensor_format_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION"),
-    mini_tensor_format_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT"),
+    mini_tensor_format_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT", "tensor-draft-int8-row@1"),
+    mini_tensor_format_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity),
     {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "", .off = "0",
      .source = "HIP affine group-16 expert banks; requires Gate v2 and served performance receipts",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
+    {.name = kMiniBlockScaledMoeDecode, .env = "STRIX_INK_MOE_BLOCK_SCALED_DECODE", .option = "",
+     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
+     .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "SM120 grouped NVFP4 and MXFP8 decode and verify; awaits gate v2 and workload receipts",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
 }};
 
 // The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real
@@ -651,6 +665,16 @@ inline bool mini_wide_grouped_moe(const profile::Resolution& tier) {
     if (!entry || entry->value == "0") return false;
     if (entry->value != "1" || (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=1 requires --profile fast or turbo");
+    return true;
+}
+
+inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {
+    const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
+    if (!entry || entry->value == "0") return false;
+    if (entry->value != "1" || (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo))
+        throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE=1 requires --profile fast or turbo");
+    if (backend == "hip")
+        throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE requires CUDA SM120");
     return true;
 }
 

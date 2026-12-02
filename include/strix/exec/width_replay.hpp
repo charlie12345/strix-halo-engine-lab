@@ -9,7 +9,7 @@ namespace strix::exec {
 
 enum class WidthReplayAction { eager, capture, replay };
 
-// Replay state of the multi-request decode programs, one per program width in [1, kStepMaxRows]
+// Replay state of the multi-request decode programs, one per program width
 // (a width class, or an exact request count). Each width captures once and then replays; a failed capture keeps
 // only that width eager until reset. The owner invalidates every width before it replaces a
 // captured allocation (workspace, slot directory, device step block) or changes a host-side
@@ -66,6 +66,6 @@ private:
     std::array<State, kWidths> states_{};
 };
 
-using WidthReplayPolicy = BasicWidthReplayPolicy<kStepMaxRows>;
+using WidthReplayPolicy = BasicWidthReplayPolicy<kStepMaskRows>;
 
 }  // namespace strix::exec

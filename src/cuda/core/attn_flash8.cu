@@ -16,6 +16,9 @@
 #include <algorithm>
 
 #include "common.cuh"
+#include "attn_split_records.cuh"
+#include "attn_core/kv_pack_head.hpp"
+#include "strix/attn/kv_nvfp4_decode.hpp"
 #include "lowprec/fp8_mma.cuh"
 #include "attn_core/masks.hpp"
 #include "ptx.cuh"
@@ -378,11 +381,8 @@ __global__ void shadow_kernel(AttentionDims d, const __nv_bfloat16* kc, const __
 
 // ---------------------------------------------------------------------------------------------------------------------
 // FAST8 decode / verify (attention_decode8). Positions are device-side (graph capture), rows ascending.
-struct DecodeRows {
-    const std::uint32_t* pos0;  // device scalar: row r sits at *pos0 + r
-    const std::uint32_t* pos;   // optional per-row positions (RowMap::pos); null = *pos0 + r
-};
-__device__ __forceinline__ std::uint32_t row_pos(const DecodeRows& rp, std::uint32_t r) { return rp.pos != nullptr ? rp.pos[r] : *rp.pos0 + r; }
+using DecodeRows = split_kv::Rows;
+using split_kv::row_pos;
 
 __global__ void shadow_rows_kernel(AttentionDims d, const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint8_t* k8, float* ks, std::uint8_t* v8t,
                                    float* vs, std::uint32_t p8, DecodeRows rp, std::uint32_t rows, const std::uint32_t* self) {
@@ -632,28 +632,31 @@ __global__ void __launch_bounds__(256, 1)
     }
 }
 
-// One CTA per (row, q head), thread = dim: out = sum_c 2^(m_c - M) o_c / sum_c 2^(m_c - M) l_c over the row's chunks
-// ascending, then * sigmoid(gate). Depends only on the row's own partials.
-__global__ void __launch_bounds__(256)
-    flash8_combine_kernel(AttentionDims d, DecodeRows rp, std::uint32_t rows, const float* part_o, const float2* part_ml, const float* gate,
-                          GroupedView gv, float* out) {
-    const std::uint32_t r = blockIdx.x / d.heads, head = blockIdx.x % d.heads, G = d.heads / d.kv_heads;
-    const std::uint32_t kvh = head / G, pairs = rows * G, p = r * G + head % G, dim = threadIdx.x;
-    const std::uint32_t nc = row_pos(rp, r) / CH8 + 1;
-    float mx = attn_core::mask::excluded_score;
-    for (std::uint32_t c = 0; c < nc; ++c) mx = fmaxf(mx, part_ml[(static_cast<std::size_t>(c) * d.kv_heads + kvh) * pairs + p].x);
-    float num = 0.0f, den = 0.0f;
-    for (std::uint32_t c = 0; c < nc; ++c) {
-        const std::size_t i = (static_cast<std::size_t>(c) * d.kv_heads + kvh) * pairs + p;
-        const float2 ml = part_ml[i];
-        const float w = exp2f(ml.x - mx);
-        den = __fmaf_rn(w, ml.y, den);
-        num = __fmaf_rn(w, part_o[i * D + dim], num);
+struct Fp8Partials {
+    static constexpr unsigned tile = CH8;
+    const float* values;
+    const float2* statistics;
+    unsigned rows;
+
+    struct Query {
+        const float* values;
+        const float2* statistics;
+        std::size_t base, stride;
+
+        __device__ float2 stats(unsigned split) const { return statistics[base + split * stride]; }
+        __device__ float value(unsigned split, unsigned feature) const {
+            return values[(base + split * stride) * D + feature];
+        }
+    };
+
+    __device__ Query query(unsigned row, unsigned head, unsigned group, unsigned kv_heads) const {
+        const unsigned pairs = rows * group;
+        return {values, statistics, std::size_t{head / group} * pairs + row * group + head % group,
+                std::size_t{kv_heads} * pairs};
     }
-    float v = num / den;
-    if (gate != nullptr) v *= cc_sigmoid(gate[static_cast<std::size_t>(r) * gv.rs() + static_cast<std::size_t>(head) * gv.gs() + dim]);
-    out[(static_cast<std::size_t>(r) * d.heads + head) * D + dim] = v;
-}
+
+    __device__ static float exp(float x) { return exp2f(x); }
+};
 
 }  // namespace
 
@@ -697,7 +700,7 @@ std::size_t attention_decode8_scratch_floats(const AttentionDims& d, std::uint32
 cudaError_t kv_shadow_e4m3_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowE4m3& sh,
                                 const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm) {
     const auto plan = plan_for(d);
-    if (!plan || rows > kMaxRows) return cudaErrorInvalidValue;
+    if (!plan || rows > kMaxShortRows) return cudaErrorInvalidValue;
     if (!detail::kE4m3KvRowMap.supports(rm)) return cudaErrorNotSupported;
     if (rows == 0) return cudaSuccess;
     const std::uint32_t warps = rows * d.kv_heads;
@@ -710,7 +713,7 @@ cudaError_t attention_decode8(const AttentionDims& d, const float* q, const Grou
                               const KvShadowE4m3& sh, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out, float* scratch,
                               cudaStream_t stream, const RowMap& rm) {
     const auto plan = plan_for(d);
-    if (!plan || rows == 0 || rows > kMaxRows || plan->scratch_floats(rows) == 0) return cudaErrorInvalidValue;
+    if (!plan || rows == 0 || rows > kMaxShortRows || plan->scratch_floats(rows) == 0) return cudaErrorInvalidValue;
     if (!detail::kE4m3KvRowMap.supports(rm)) return cudaErrorNotSupported;
     const auto kernel = rm.self ? flash8_decode_kernel<true> : flash8_decode_kernel<false>;
     if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); e != cudaSuccess) return e;
@@ -727,7 +730,335 @@ cudaError_t attention_decode8(const AttentionDims& d, const float* q, const Grou
     const DecodeRows rp{pos0_dev, rm.pos};
     kernel<<<grid, 256, SMEM, stream>>>(d, q, qv, s, rp, rows, part_o, part_ml, neutral_fp8_tail(), rm.self);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
-    flash8_combine_kernel<<<rows * d.heads, D, 0, stream>>>(d, rp, rows, part_o, part_ml, gate, gv, out);
+    split_kv::merge<D><<<rows * d.heads, D, 0, stream>>>(d, rp, Fp8Partials{part_o, part_ml, rows}, gate, gv, out);
+    return cudaGetLastError();
+}
+
+// The head-major packed-cache provider keeps its BF16 sink/recent tile
+// policy. E4M3 and packed 4-bit records use the same ordered merge.
+namespace {
+namespace packed_kv {
+
+namespace kn = strix::attn::kv_nvfp4;
+namespace pack = strix::attn_core::kv_pack;
+constexpr unsigned TILE = kn::tile, WARPS = 8, THREADS = WARPS * 32;
+
+[[nodiscard]] std::optional<kv::PlaneLayout> layout_of(const AttentionDims& d, bool int4) {
+    if (int4) return kn::int4_layout(d.kv_heads, d.head_dim, d.max_positions);
+    return kv::plane_layout(kn::form, {d.kv_heads, d.head_dim}, d.max_positions);
+}
+
+// One warp per (position slot i, kv head, plane): the shared codec body on that head row.
+__global__ void __launch_bounds__(32) shadow_kernel(AttentionDims d, const std::uint16_t* kc, const std::uint16_t* vc, kv::PlaneLayout lay,
+                                                    std::uint8_t* kb, std::uint8_t* vb, unsigned* failure, std::uint32_t pos_begin,
+                                                    DecodeRows rp, bool by_rows, bool int4, bool rne) {
+    const std::uint32_t item = blockIdx.x, plane = item & 1U, h = (item >> 1U) % d.kv_heads, i = (item >> 1U) / d.kv_heads;
+    const std::uint32_t position = by_rows ? row_pos(rp, i) : pos_begin + i;
+    if (position >= d.max_positions) return;
+    const std::size_t row = static_cast<std::size_t>(h) * d.max_positions + position;
+    std::uint8_t* base = plane == 0U ? kb : vb;
+    const std::uint16_t* src = (plane == 0U ? kc : vc) + row * d.head_dim;
+    auto* scales = base + lay.scale_offset + row * lay.row.scales;
+    if (int4) {  // lane l: group l of the head row (Int4G16, the shared encode_group4 body)
+        const unsigned lane = threadIdx.x;
+        if (lane * kn::group >= d.head_dim) return;
+        float x[kn::group];
+#pragma unroll
+        for (unsigned j = 0; j < kn::group; ++j) x[j] = __uint_as_float(static_cast<std::uint32_t>(src[lane * kn::group + j]) << 16U);
+        std::uint16_t scale = 0;
+        const unsigned f = strix::attn::cache_shadow::encode_group4(x, base + row * lay.row.codes + lane * (kn::group / 2U), scale);
+        reinterpret_cast<std::uint16_t*>(scales)[lane] = scale;
+        if (f != 0U) atomicOr(failure, f);
+        return;
+    }
+    auto* outer = reinterpret_cast<float*>(base + lay.outer_offset) + row;
+    if (rne)
+        pack::pack_head<kv::Form::nvfp4_g16_row, true, true>(src, d.head_dim, base + row * lay.row.codes, scales, outer, failure);
+    else
+        pack::pack_head<kv::Form::nvfp4_g16_row, true>(src, d.head_dim, base + row * lay.row.codes, scales, outer, failure);
+}
+
+template <unsigned PER>
+__device__ __forceinline__ void load_bf16(const std::uint16_t* p, float (&x)[PER]) {
+    std::uint32_t w[PER / 2];
+    if constexpr (PER == 8) {
+        const uint4 u = *reinterpret_cast<const uint4*>(p);
+        w[0] = u.x, w[1] = u.y, w[2] = u.z, w[3] = u.w;
+    } else {
+        const uint2 u = *reinterpret_cast<const uint2*>(p);
+        w[0] = u.x, w[1] = u.y;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < PER / 2; ++i) {
+        x[2 * i] = __uint_as_float(w[i] << 16U);
+        x[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000U);
+    }
+}
+
+// The row sidecar providers share their packed nibble load. Int4 uses
+// the half group scale and NVFP4 uses the E4M3 scale with a row power of two.
+template <unsigned Per, bool Int4>
+__device__ __forceinline__ void load_packed4(const std::uint8_t* base, const kv::PlaneLayout& layout,
+                                          std::size_t row, unsigned lane, float (&values)[Per]) {
+    static_assert(Per == 4U || Per == 8U);
+    const auto* codes = base + row * layout.row.codes + lane * (Per / 2U);
+    const auto* scales = base + layout.scale_offset + row * layout.row.scales;
+    constexpr auto features_per_scale = kn::group;
+    const auto group = lane * Per / features_per_scale;
+    const auto word = [&] {
+        if constexpr (Per == 8U) return *reinterpret_cast<const std::uint32_t*>(codes);
+        else return static_cast<unsigned>(*reinterpret_cast<const std::uint16_t*>(codes));
+    }();
+    const float scale = [&] {
+        if constexpr (Int4)
+            return strix::attn::cache_shadow::f16_decode(reinterpret_cast<const std::uint16_t*>(scales)[group]);
+        else
+            return kn::group_multiplier(scales[group], reinterpret_cast<const float*>(base + layout.outer_offset)[row]);
+    }();
+#pragma unroll
+    for (unsigned i = 0; i < Per; ++i) {
+        const unsigned nibble = (word >> (4U * i)) & 15U;
+        if constexpr (Int4) values[i] = kn::int4_value(nibble, scale);
+        else values[i] = kn::value(nibble, scale);
+    }
+}
+
+template <unsigned D, unsigned G, bool I4>
+__global__ void __launch_bounds__(THREADS, 2)
+    split_kernel(AttentionDims d, const float* q, GroupedView qv, const std::uint16_t* kc, const std::uint16_t* vc, kv::PlaneLayout lay,
+                 const std::uint8_t* kb, const std::uint8_t* vb, DecodeRows rp, float* partials, std::uint32_t max_tiles) {
+    constexpr unsigned PER = D / 32U;
+    __shared__ float prob[G * TILE];
+    __shared__ float red[4 * G * D];
+    const std::uint32_t t = blockIdx.x, h = blockIdx.y, r = blockIdx.z;
+    const std::uint32_t last = row_pos(rp, r);
+    const std::uint64_t begin = static_cast<std::uint64_t>(t) * TILE;
+    if (begin > last) return;
+    const std::uint32_t n = static_cast<std::uint32_t>(last + 1U - begin < TILE ? last + 1U - begin : TILE);
+    const bool bf16 = kn::tile_from_bf16(begin, last);
+    const unsigned warp = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
+    const std::size_t row0 = static_cast<std::size_t>(h) * d.max_positions + begin;
+
+    float qf[G][PER];
+#pragma unroll
+    for (unsigned g = 0; g < G; ++g) {
+        const float* qp = q + static_cast<std::size_t>(r) * qv.rs() + static_cast<std::size_t>(h * G + g) * qv.gs() + lane * PER;
+#pragma unroll
+        for (unsigned e = 0; e < PER; ++e) qf[g][e] = qp[e];
+    }
+    for (unsigned k = warp; k < n; k += WARPS) {
+        float x[PER];
+        if (bf16) load_bf16<PER>(kc + (row0 + k) * D + lane * PER, x);
+        else load_packed4<PER, I4>(kb, lay, row0 + k, lane, x);
+        float s[G];
+#pragma unroll
+        for (unsigned g = 0; g < G; ++g) {
+            float a = 0.0f;
+#pragma unroll
+            for (unsigned e = 0; e < PER; ++e) a = __fmaf_rn(qf[g][e], x[e], a);
+#pragma unroll
+            for (unsigned o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffU, a, o);
+            s[g] = a;
+        }
+        if (lane == 0)
+#pragma unroll
+            for (unsigned g = 0; g < G; ++g) prob[g * TILE + k] = s[g] * d.scale;
+    }
+    __syncthreads();
+    float* part = partials + ((static_cast<std::size_t>(r) * d.kv_heads + h) * max_tiles + t) * (2U * G + G * D);
+    if (warp < G) {
+        float* p = prob + warp * TILE;
+        float m = __int_as_float(0xff800000);
+        for (unsigned i = lane; i < n; i += 32U) m = fmaxf(m, p[i]);
+#pragma unroll
+        for (unsigned o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, o));
+        float l = 0.0f;
+        for (unsigned i = lane; i < n; i += 32U) {
+            const float e = cc_expf(p[i] - m);
+            p[i] = e;
+            l += e;
+        }
+#pragma unroll
+        for (unsigned o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffU, l, o);
+        if (lane == 0) part[warp] = m, part[G + warp] = l;
+    }
+    __syncthreads();
+    float acc[G][PER];
+#pragma unroll
+    for (unsigned g = 0; g < G; ++g)
+#pragma unroll
+        for (unsigned e = 0; e < PER; ++e) acc[g][e] = 0.0f;
+    for (unsigned k = warp; k < n; k += WARPS) {
+        float x[PER];
+        if (bf16) load_bf16<PER>(vc + (row0 + k) * D + lane * PER, x);
+        else load_packed4<PER, I4>(vb, lay, row0 + k, lane, x);
+#pragma unroll
+        for (unsigned g = 0; g < G; ++g) {
+            const float p = prob[g * TILE + k];
+#pragma unroll
+            for (unsigned e = 0; e < PER; ++e) acc[g][e] = __fmaf_rn(p, x[e], acc[g][e]);
+        }
+    }
+    constexpr unsigned stride = G * D;
+    if (warp >= 4) {
+        float* dst = red + (warp - 4U) * stride;
+#pragma unroll
+        for (unsigned g = 0; g < G; ++g)
+#pragma unroll
+            for (unsigned e = 0; e < PER; ++e) dst[g * D + lane * PER + e] = acc[g][e];
+    }
+    __syncthreads();
+    if (warp < 4) {
+        const float* src = red + warp * stride;
+#pragma unroll
+        for (unsigned g = 0; g < G; ++g)
+#pragma unroll
+            for (unsigned e = 0; e < PER; ++e) acc[g][e] += src[g * D + lane * PER + e];
+    }
+    __syncthreads();
+    if (warp >= 1 && warp < 4) {
+        float* dst = red + (warp - 1U) * stride;
+#pragma unroll
+        for (unsigned g = 0; g < G; ++g)
+#pragma unroll
+            for (unsigned e = 0; e < PER; ++e) dst[g * D + lane * PER + e] = acc[g][e];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (unsigned w = 0; w < 3; ++w) {
+            const float* src = red + w * stride;
+#pragma unroll
+            for (unsigned g = 0; g < G; ++g)
+#pragma unroll
+                for (unsigned e = 0; e < PER; ++e) acc[g][e] += src[g * D + lane * PER + e];
+        }
+#pragma unroll
+        for (unsigned g = 0; g < G; ++g)
+#pragma unroll
+            for (unsigned e = 0; e < PER; ++e) part[2U * G + g * D + lane * PER + e] = acc[g][e];
+    }
+}
+
+template <unsigned Dim>
+struct Partials {
+    static constexpr unsigned tile = TILE;
+    const float* values;
+    unsigned max_tiles;
+
+    struct Query {
+        const float* values;
+        unsigned head, group, stride;
+
+        __device__ float2 stats(unsigned split) const {
+            const auto* part = values + std::size_t{split} * stride;
+            return {part[head], part[group + head]};
+        }
+        __device__ float value(unsigned split, unsigned feature) const {
+            const auto* part = values + std::size_t{split} * stride;
+            return part[2U * group + head * Dim + feature];
+        }
+    };
+
+    __device__ Query query(unsigned row, unsigned head, unsigned group, unsigned kv_heads) const {
+        const unsigned stride = 2U * group + group * Dim;
+        const auto base = (std::size_t{row} * kv_heads + head / group) * max_tiles * stride;
+        return {values + base, head % group, group, stride};
+    }
+
+    __device__ static float exp(float x) { return cc_expf(x); }
+};
+
+[[nodiscard]] std::uint32_t max_tiles_of(const AttentionDims& d) { return (d.max_positions + TILE - 1U) / TILE; }
+[[nodiscard]] bool geometry_ok(const AttentionDims& d) {
+    const std::uint32_t g = d.kv_heads == 0U ? 0U : d.heads / d.kv_heads;
+    return d.max_positions != 0U && d.kv_heads != 0U && d.heads == g * d.kv_heads && (d.head_dim == 128U || d.head_dim == 256U) &&
+           (g == 2U || g == 4U || g == 6U || g == 8U);
+}
+
+template <unsigned D, unsigned G>
+cudaError_t launch_split(const AttentionDims& d, const float* q, const GroupedView& qv, const std::uint16_t* kc, const std::uint16_t* vc,
+                         const kv::PlaneLayout& lay, const KvShadowNvfp4& sh, const DecodeRows& rp, std::uint32_t rows, float* partials,
+                         cudaStream_t stream) {
+    if (sh.int4)
+        split_kernel<D, G, true><<<dim3(max_tiles_of(d), d.kv_heads, rows), THREADS, 0, stream>>>(d, q, qv, kc, vc, lay, sh.k, sh.v, rp,
+                                                                                                   partials, max_tiles_of(d));
+    else
+        split_kernel<D, G, false><<<dim3(max_tiles_of(d), d.kv_heads, rows), THREADS, 0, stream>>>(d, q, qv, kc, vc, lay, sh.k, sh.v, rp,
+                                                                                                    partials, max_tiles_of(d));
+    return cudaGetLastError();
+}
+
+template <unsigned D>
+cudaError_t launch_for_group(std::uint32_t g, const AttentionDims& d, const float* q, const GroupedView& qv, const std::uint16_t* kc,
+                             const std::uint16_t* vc, const kv::PlaneLayout& lay, const KvShadowNvfp4& sh, const DecodeRows& rp,
+                             std::uint32_t rows, float* partials, cudaStream_t stream) {
+    switch (g) {
+        case 2: return launch_split<D, 2>(d, q, qv, kc, vc, lay, sh, rp, rows, partials, stream);
+        case 4: return launch_split<D, 4>(d, q, qv, kc, vc, lay, sh, rp, rows, partials, stream);
+        case 6: return launch_split<D, 6>(d, q, qv, kc, vc, lay, sh, rp, rows, partials, stream);
+        case 8: return launch_split<D, 8>(d, q, qv, kc, vc, lay, sh, rp, rows, partials, stream);
+        default: return cudaErrorNotSupported;
+    }
+}
+
+}  // namespace packed_kv
+}  // namespace
+
+std::size_t kv_shadow_nvfp4_plane_bytes(const AttentionDims& d, bool int4) {
+    const auto lay = packed_kv::geometry_ok(d) ? packed_kv::layout_of(d, int4) : std::nullopt;
+    return lay ? lay->bytes : 0U;
+}
+
+cudaError_t kv_shadow_nvfp4(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                            std::uint32_t pos_begin, std::uint32_t count, cudaStream_t stream) {
+    if (count == 0) return cudaSuccess;
+    const auto lay = packed_kv::geometry_ok(d) ? packed_kv::layout_of(d, sh.int4) : std::nullopt;
+    if (!lay || sh.k == nullptr || sh.v == nullptr || sh.failure == nullptr || pos_begin > d.max_positions || count > d.max_positions - pos_begin ||
+        count > (INT32_MAX / 2U) / d.kv_heads)
+        return cudaErrorInvalidValue;
+    packed_kv::shadow_kernel<<<count * d.kv_heads * 2U, 32, 0, stream>>>(d, reinterpret_cast<const std::uint16_t*>(k_cache),
+                                                              reinterpret_cast<const std::uint16_t*>(v_cache), *lay, sh.k, sh.v, sh.failure,
+                                                              pos_begin, DecodeRows{nullptr, nullptr}, false, sh.int4, sh.rne);
+    return cudaGetLastError();
+}
+
+cudaError_t kv_shadow_nvfp4_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                                 const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm) {
+    const auto lay = packed_kv::geometry_ok(d) ? packed_kv::layout_of(d, sh.int4) : std::nullopt;
+    if (!lay || rows > kMaxShortRows || sh.k == nullptr || sh.v == nullptr || sh.failure == nullptr) return cudaErrorInvalidValue;
+    if (!detail::kPacked4KvRowMap.supports(rm)) return cudaErrorNotSupported;
+    if (rows == 0) return cudaSuccess;
+    packed_kv::shadow_kernel<<<rows * d.kv_heads * 2U, 32, 0, stream>>>(d, reinterpret_cast<const std::uint16_t*>(k_cache),
+                                                             reinterpret_cast<const std::uint16_t*>(v_cache), *lay, sh.k, sh.v, sh.failure, 0,
+                                                             DecodeRows{pos0_dev, rm.pos}, true, sh.int4, sh.rne);
+    return cudaGetLastError();
+}
+
+std::size_t attention_decode_nvfp4_scratch_floats(const AttentionDims& d, std::uint32_t rows) {
+    if (!packed_kv::geometry_ok(d)) return 0U;
+    const std::size_t g = d.heads / d.kv_heads;
+    return static_cast<std::size_t>(rows) * d.kv_heads * packed_kv::max_tiles_of(d) * (2U * g + g * d.head_dim);
+}
+
+cudaError_t attention_decode_nvfp4(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate, const GroupedView& gv,
+                                   const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                                   const std::uint32_t* pos0_dev, std::uint32_t rows, float* out, float* scratch, cudaStream_t stream,
+                                   const RowMap& rm) {
+    const auto lay = packed_kv::geometry_ok(d) ? packed_kv::layout_of(d, sh.int4) : std::nullopt;
+    if (!lay || rows == 0 || rows > kMaxShortRows || sh.k == nullptr || sh.v == nullptr || scratch == nullptr) return cudaErrorInvalidValue;
+    if (!detail::kPacked4KvRowMap.supports(rm)) return cudaErrorNotSupported;
+    const DecodeRows rp{pos0_dev, rm.pos};
+    const auto* kc = reinterpret_cast<const std::uint16_t*>(k_cache);
+    const auto* vc = reinterpret_cast<const std::uint16_t*>(v_cache);
+    const std::uint32_t g = d.heads / d.kv_heads;
+    cudaError_t e = d.head_dim == 256U ? packed_kv::launch_for_group<256>(g, d, q, qv, kc, vc, *lay, sh, rp, rows, scratch, stream)
+                                       : packed_kv::launch_for_group<128>(g, d, q, qv, kc, vc, *lay, sh, rp, rows, scratch, stream);
+    if (e != cudaSuccess) return e;
+    if (d.head_dim == 256U) split_kv::merge<256><<<rows * d.heads, 256, 0, stream>>>(
+        d, rp, packed_kv::Partials<256>{scratch, packed_kv::max_tiles_of(d)}, gate, gv, out);
+    else split_kv::merge<128><<<rows * d.heads, 128, 0, stream>>>(
+        d, rp, packed_kv::Partials<128>{scratch, packed_kv::max_tiles_of(d)}, gate, gv, out);
     return cudaGetLastError();
 }
 

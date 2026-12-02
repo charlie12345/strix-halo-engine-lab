@@ -55,7 +55,7 @@ enum Record : std::uint32_t {
     kRecCommit = 1, kRecRelease = 2, kRecCapture = 3, kRecRestore = 4, kRecBind = 5, kRecControl = 6,
     kRecLaneCapture = 7, kRecLaneRestore = 8, kRecLaneDrop = 9,
     // lane state files: handle lo, handle hi, path bytes, path packed 4 bytes per word (little-endian)
-    kRecLaneSave = 10, kRecLaneLoad = 11, kRecDiscardVerify = 12
+    kRecLaneSave = 10, kRecLaneLoad = 11, kRecDiscardVerify = 12, kRecSelectedCommit = 13
 };
 constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U;
 
@@ -187,19 +187,41 @@ std::span<const float> ReplicatedCohort::read_final_logits(std::uint32_t lane) {
 }
 bool ReplicatedCohort::samples_on_device() const { return local_.samples_on_device(); }
 std::uint32_t ReplicatedCohort::sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) {
-    if (options_.collective_reads) send(kOpSample, lane, 0U, sample_words(sampler, position));
-    return local_.sample_final(lane, sampler, position);
+    if (!options_.collective_reads || (options_.window_scores_on_lead && selected_commit_pending()))
+        return local_.sample_final(lane, sampler, position);
+    send(kOpSample, lane, 0U, sample_words(sampler, position));
+    try {
+        return local_.sample_final(lane, sampler, position);
+    } catch (const std::exception& error) {
+        abort_replica(error.what());
+        throw;
+    } catch (...) {
+        abort_replica("cohort replica: rank 0 sample failed");
+        throw;
+    }
 }
 bool ReplicatedCohort::samples_in_round() const { return local_.samples_in_round(); }
+bool ReplicatedCohort::samples_windows_in_round() const {
+    return (!options_.collective_reads || options_.window_scores_on_lead) && local_.samples_windows_in_round();
+}
+bool ReplicatedCohort::samples_rejection_windows() const {
+    return (!options_.collective_reads || options_.window_scores_on_lead) && local_.samples_rejection_windows();
+}
+void ReplicatedCohort::sample_windows(std::span<CohortSampleWindow> windows) {
+    if (samples_windows_in_round()) local_.sample_windows(windows);
+}
 bool ReplicatedCohort::reads_window_rows() const { return local_.reads_window_rows(); }
 bool ReplicatedCohort::reads_mixed_window_rows() const { return local_.reads_mixed_window_rows(); }
+std::uint32_t ReplicatedCohort::max_scored_verify_rows() const { return local_.max_scored_verify_rows(); }
 std::span<const float> ReplicatedCohort::read_row_logits(std::uint32_t lane, std::uint32_t row) {
-    if (options_.collective_reads) send(kOpRowLogits, lane, row, {});
+    if (options_.collective_reads && !(options_.window_scores_on_lead && selected_commit_pending()))
+        send(kOpRowLogits, lane, row, {});
     return local_.read_row_logits(lane, row);
 }
 std::uint32_t ReplicatedCohort::sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                                            std::uint64_t position) {
-    if (options_.collective_reads) send(kOpSampleRow, lane, row, sample_words(sampler, position));
+    if (options_.collective_reads && !(options_.window_scores_on_lead && selected_commit_pending()))
+        send(kOpSampleRow, lane, row, sample_words(sampler, position));
     return local_.sample_row(lane, row, sampler, position);
 }
 void ReplicatedCohort::sample_round(std::span<CohortSample> lanes) {
@@ -372,6 +394,20 @@ void ReplicatedCohort::commit(std::span<const std::uint32_t> accept) {
     if (!options_.local_ops) {
         send(kOpFlush, 0U, 0U, {});
         local_.commit(accept);
+    }
+}
+
+void ReplicatedCohort::commit_selected(std::span<const std::uint32_t> keep,
+                                      std::span<const std::uint32_t> terminal) {
+    check_open();
+    if (keep.empty() || keep.size() != terminal.size())
+        throw std::invalid_argument("cohort replica: one selected token per kept count");
+    deferred_.reserve(deferred_.size() + 2U + keep.size() + terminal.size());
+    if (options_.local_ops) local_.commit_selected(keep, terminal);
+    defer(kRecSelectedCommit, keep, terminal);
+    if (!options_.local_ops) {
+        send(kOpFlush, 0U, 0U, {});
+        local_.commit_selected(keep, terminal);
     }
 }
 
@@ -659,7 +695,12 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 if (at + 2U > records.size()) throw pair::ProtocolError("cohort replica: truncated record");
                 const std::uint32_t kind = records[at];
                 if (kind == kRecCommit) at += 2U + std::size_t{records[at + 1U]};
-                else if (kind == kRecRelease) at += 2U;
+                else if (kind == kRecSelectedCommit) {
+                    const std::size_t n = records[at + 1U];
+                    if (n == 0U || n % 2U != 0U || n / 2U > local.lanes())
+                        throw pair::ProtocolError("cohort replica: bad selected commit record");
+                    at += 2U + n;
+                } else if (kind == kRecRelease) at += 2U;
                 else if (kind == kRecDiscardVerify) {
                     if (records[at + 1U] != 0U) throw pair::ProtocolError("cohort replica: bad discard record");
                     at += 2U;
@@ -769,6 +810,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     const std::size_t n = records[at + 1U];
                     local.commit(records.subspan(at + 2U, n));
                     at += 2U + n;
+                } else if (records[at] == kRecSelectedCommit) {
+                    const std::size_t n = records[at + 1U] / 2U;
+                    local.commit_selected(records.subspan(at + 2U, n), records.subspan(at + 2U + n, n));
+                    at += 2U + 2U * n;
                 } else if (records[at] == kRecDiscardVerify) {
                     local.discard_verify();
                     at += 2U;

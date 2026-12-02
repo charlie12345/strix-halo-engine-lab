@@ -91,6 +91,17 @@ void test_plan() {
         const auto p = strix::plan_device_sample_enqueues(g, 8U);
         expect(p.enqueues.size() == 1U && p.rows == 8U, "single group");
     }
+    // A window call admits 64 x 8, including batches with different transforms.
+    {
+        std::vector<DeviceSampleGroup> batch(64U, DeviceSampleGroup{&a, r8});
+        batch.back().sampler = &c;
+        constexpr auto cap = strix::spec::sampled_window_batch_max_rows;
+        const auto p = strix::plan_device_sample_enqueues(batch, 16U, cap);
+        expect(p.rows == 512U && p.order.size() == 64U && p.enqueues.size() == 33U &&
+               p.enqueues.back().offset == 504U, "512 sampled rows remain grouped by transform and request");
+        batch.push_back({&a, r1});
+        expect(throws([&] { (void)strix::plan_device_sample_enqueues(batch, 16U, cap); }), "sampled window limit");
+    }
     // Refusals.
     {
         const std::array<DeviceSampleGroup, 1> over{{{&a, r9}}};

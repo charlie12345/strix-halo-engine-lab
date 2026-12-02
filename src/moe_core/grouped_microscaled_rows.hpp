@@ -133,6 +133,23 @@ STRIX_GROUPED_ROWS_HD constexpr unsigned tile_row_slices(unsigned max_tile_rows,
     return cta_rows == 0U ? 0U : rows / cta_rows + (rows % cta_rows != 0U ? 1U : 0U);
 }
 
+// A wave projects one or two consecutive M16 fragments from an expert's
+// 32-row panel. Only the last panel can have one fragment or be empty.
+inline constexpr unsigned kWavePanelRows = 32U;
+STRIX_GROUPED_ROWS_HD constexpr unsigned wave_row_tiles(unsigned rows, unsigned panel) {
+    const unsigned full = rows / kWavePanelRows;
+    if (panel < full) return 2U;
+    if (panel > full) return 0U;
+    return (rows % kWavePanelRows + 15U) / 16U;
+}
+
+// Reserve a second worker for a hot expert while keeping sparse plans from
+// dispatching one CTA for every row slice of the tallest possible descriptor.
+constexpr unsigned wave_row_workers(unsigned max_tile_rows, unsigned tile_capacity) {
+    const unsigned panels = tile_row_slices(max_tile_rows, tile_capacity, kWavePanelRows);
+    return panels < 2U ? panels : 2U;
+}
+
 // Counts expert panels at both candidate row heights before output tiling.
 // Build this from actual expert counts, excluding empty experts and padding.
 struct RowHistogram {

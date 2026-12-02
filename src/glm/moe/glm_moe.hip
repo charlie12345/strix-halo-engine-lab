@@ -1,6 +1,7 @@
 #include "strix/pair/producer_publish_hip.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "moe_core/compact_route_plan.hpp"
 #include "moe_core/decode.hpp"
 // GLM-5.3-Flash decode MoE (identity and launch structure: glm_moe.hpp).
 #include "glm/moe/glm_moe.hpp"
@@ -49,7 +50,10 @@ constexpr std::size_t kOffPart = kOffY + align256(std::size_t{kMaxPairs} * kHidd
 constexpr std::size_t kOffLogits = kOffPart + align256(std::size_t{kMaxPairs} * 2 * kGateSplits * kInter * 4);
 constexpr std::size_t kOffCount = kOffLogits + align256(std::size_t{kMaxRows} * kExperts * 4);
 constexpr unsigned kCounters = kMaxSlots * kInterBlocks + kDnGroups + 1;
-constexpr std::size_t kMoeBytes = kOffCount + align256(std::size_t{kCounters} * 4);
+namespace grouped = strix::moe_core::grouped_decode;
+using RouteTable = grouped::CompactStorage<kMaxRows * kTopE>;
+constexpr std::size_t kOffRouteTable = kOffCount + align256(std::size_t{kCounters} * 4);
+constexpr std::size_t kMoeBytes = kOffRouteTable + align256(sizeof(RouteTable));
 
 struct Args {
     unsigned rows;
@@ -67,6 +71,7 @@ struct Args {
     I4Experts i4;   // MoeView::i4 (fast_i4: routed slots on the W4A16 core; read only by the I4 kernel instantiations)
     strix::pair::ProducerPublish pub;  // MoeView::publish (down_kernel; the core path publishes with one more launch)
     bool wide_down_stage = false;
+    RouteTable* routes = nullptr;
     __device__ _Float16* at(unsigned pair) const {
         return reinterpret_cast<_Float16*>(ws + kOffAt) + static_cast<std::size_t>(pair) * kInter;
     }
@@ -117,6 +122,28 @@ struct SlotInfo {
 __device__ __forceinline__ void slot_info(const Args& a, unsigned slot, bool use_ids, SlotInfo& si, std::uint32_t* ids /* LDS, 64 */,
                           std::uint32_t* mask /* LDS, kMaskWords */) {
     const unsigned t = threadIdx.x, n = a.rows * kTopE;
+    if (use_ids && a.routes) {
+        if (t == 0U) {
+            const RouteTable& plan = *a.routes;
+            si.count = plan.count;
+            si.active = slot <= plan.count ? 1U : 0U;
+            si.expert = kExperts;
+            if (slot == 0U) {
+                si.nrows = a.rows;
+                si.first = 0U;
+                for (unsigned r = 0; r < a.rows; ++r) si.row[r] = r;
+            } else if (si.active) {
+                const unsigned group = slot - 1U;
+                const unsigned first = plan.begins[group];
+                si.expert = plan.experts[group];
+                si.nrows = plan.begins[group + 1U] - first;
+                si.first = a.rows + first;
+                for (unsigned r = 0; r < si.nrows; ++r) si.row[r] = plan.rows[first + r];
+            }
+        }
+        __syncthreads();
+        return;
+    }
     if (use_ids) {
         if (t < kMaskWords) mask[t] = 0;
         if (t < n) ids[t] = a.ids[t];
@@ -445,6 +472,11 @@ struct DecodeTraits {
     template <class... T> static __device__ __forceinline__ decltype(auto) slot_info(T&&... values) {
         return strix::glm::moe::slot_info(static_cast<T&&>(values)...);
     }
+    static __device__ bool planned_pair(const Args& a, unsigned assignment, unsigned& pair) {
+        if (!a.routes) return false;
+        pair = a.rows + a.routes->inverse[assignment];
+        return true;
+    }
     template <auto A, auto B, auto C, auto D, class... T> static __device__ __forceinline__ decltype(auto) wide_rows(T&&... values) {
         return strix::glm::moe::wide_rows<A, B, C, D>(static_cast<T&&>(values)...);
     }
@@ -709,7 +741,8 @@ Args make_args(const MoeView& v, bool router) {
     auto* ws = static_cast<unsigned char*>(v.ws.base);
     float* logits = v.logits != nullptr ? v.logits : reinterpret_cast<float*>(ws + kOffLogits);
     return {v.rows, v.y, v.router_w, v.bias, v.ids, v.weights, logits, v.experts, v.shared, v.out, ws, v.debug_gate_up,
-            v.i4, v.publish, strix::moe_core::decode_wide_down_stage(v.rows)};
+            v.i4, v.publish, strix::moe_core::decode_wide_down_stage(v.rows),
+            v.rows > 1U && grouped::selected() ? reinterpret_cast<RouteTable*>(ws + kOffRouteTable) : nullptr};
 }
 
 // SG (library splits per gate_up CTA; bitwise at every value). Default = the measurement (node 0, cold synthetic
@@ -732,6 +765,13 @@ void check_launch(const char* what) {
 
 unsigned routed_slots(unsigned rows) { return rows * kTopE < kExperts ? rows * kTopE : kExperts; }
 
+void enqueue_grouped_routes(const Args& a, hipStream_t stream) {
+    if (!a.routes) return;
+    const auto status = grouped::enqueue_compact<kExperts>(
+        {a.ids, nullptr, a.rows * kTopE, kTopE, 0U, kExperts}, a.routes->view(), stream);
+    if (status != hipSuccess) throw std::runtime_error(std::string("glm moe: route plan: ") + hipGetErrorString(status));
+}
+
 template <int MaxR, unsigned SG, bool Pipe>
 void launch_rows_sg(const Args& a, bool router, hipStream_t stream, hipEvent_t* marks, const MoeSplit* sp) {
     const unsigned routed = routed_slots(a.rows);
@@ -739,8 +779,10 @@ void launch_rows_sg(const Args& a, bool router, hipStream_t stream, hipEvent_t* 
         STRIX_HIP_LAUNCH(Rdna3Layout, router_shared_kernel<MaxR, SG, Pipe><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a));
         check_launch("router_shared");
         if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
+        enqueue_grouped_routes(a, stream);
         STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 1, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a));
     } else {
+        enqueue_grouped_routes(a, stream);
         STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 0, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a));
     }
     check_launch("gate_up");
@@ -772,8 +814,10 @@ void launch_rows_i4(const Args& a, bool router, hipStream_t stream, hipEvent_t* 
         STRIX_HIP_LAUNCH(Rdna3Layout, router_shared_kernel<MaxR, SG, false><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a));
         check_launch("router_shared");
         if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
+        enqueue_grouped_routes(a, stream);
         STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 1, false, true><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a));
     } else {
+        enqueue_grouped_routes(a, stream);
         STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 0, false, true><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a));
     }
     check_launch("i4 gate_up");

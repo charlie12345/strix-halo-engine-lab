@@ -1,7 +1,10 @@
+#include "strix/exec/graph_submission.hpp"
 #include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/pair_forward_graph.hpp"
 
 #include <array>
 #include <cstdio>
+#include <optional>
 
 namespace {
 
@@ -56,6 +59,153 @@ void coverage() {
             check(next == lanes, "all lanes covered once", lanes, cap);
         }
     }
+}
+
+void wide_forward() {
+    using strix::serve::run_cohort_passes;
+    std::vector<unsigned> tokens(512U), snapshot, picks;
+    for (unsigned row = 0; row < tokens.size(); ++row) tokens[row] = row;
+    unsigned calls = 0;
+    run_cohort_passes(tokens, tokens, 512U, snapshot, picks, [&](unsigned first, unsigned rows, auto ids, auto out) {
+        ++calls;
+        check(first == 0U && rows == 512U, "64 eight-row windows share one forward", rows, 512U);
+        for (unsigned r = 0; r < rows; ++r) out[r] = ids[r] + 1U;
+    }, [] { throw std::logic_error("unexpected retirement"); });
+    check(calls == 1U && tokens.front() == 1U && tokens.back() == 512U && snapshot.empty(),
+          "wide pass publishes all picks after the forward", 512U, 512U);
+    bool retired = false;
+    try {
+        run_cohort_passes(tokens, tokens, 512U, snapshot, picks, [](unsigned, unsigned, auto, auto out) {
+            out[0] = 0U;
+            throw std::runtime_error("device failure");
+        }, [&] { retired = true; });
+    } catch (const std::runtime_error&) {}
+    check(retired && tokens.front() == 1U, "failed wide pass retires before any pick publishes", 512U, 512U);
+}
+
+void fixed_and_verify_tiles() {
+    using strix::serve::for_each_row_tile;
+    std::vector<std::array<unsigned, 2>> tiles;
+    for_each_row_tile(17U, 8U, [&](unsigned first, unsigned count) { tiles.push_back({first, count}); });
+    check(tiles == std::vector<std::array<unsigned, 2>>{{0U, 8U}, {8U, 8U}, {16U, 1U}},
+          "fixed scratch tiles stay full through the last slice", 17, 8);
+
+    struct Segment { unsigned slot, n_rep, cur, row0, n; };
+    struct Spec {
+        unsigned slot, n_rep, cur;
+        unsigned *row_flag, *replay_flag;
+        const Segment* seg = nullptr;
+        unsigned nseg = 0;
+    };
+    const Segment segments[]{{0, 1, 0, 0, 4}, {8, 2, 1, 4, 7}, {9, 3, 0, 11, 6}};
+    unsigned flags[17]{}, replay_flag = 0;
+    const Spec spec{0, 1, 0, flags, &replay_flag, segments, 3};
+    unsigned visited = 0;
+    for_each_row_tile(17U, 8U, &spec, [&](unsigned first, unsigned count, const Spec* view) {
+        const auto& segment = segments[visited++];
+        check(first == segment.row0 && count == segment.n && view && view->slot == segment.slot &&
+                  view->n_rep == segment.n_rep && view->cur == segment.cur &&
+                  view->row_flag == flags + first && view->replay_flag == &replay_flag,
+              "wide verify preserves each window's replay and flags", 17, 8);
+    });
+    check(visited == 3U, "all verify windows visited", 17, 8);
+    for_each_row_tile(8U, 8U, &spec, [&](unsigned first, unsigned count, const Spec* view) {
+        check(first == 0U && count == 8U && view == &spec, "narrow verify keeps the whole descriptor", 8, 8);
+    });
+}
+
+struct PairGraphFixture {
+    using KeyType = unsigned;
+    strix::serve::PairForwardRound<unsigned> round{};
+    unsigned captures = 0, replays = 0;
+    bool installed = false;
+    [[nodiscard]] unsigned instantiations() const { return captures; }
+    [[nodiscard]] unsigned runs() const { return replays; }
+
+    template <class Record, class Prepare, class Submit>
+    bool try_run(unsigned key, int, Record record, Prepare prepare, Submit submit) {
+        check(key == 3U, "pair key binds the wire phase", 17, 8);
+        const auto ran = strix::exec::submit_graph(!installed,
+            [&] { record(round); ++captures; installed = true; return true; },
+            [&] { return prepare(round); }, [] {}, [&] { installed = false; });
+        if (ran) {
+            submit(round);
+            ++replays;
+        }
+        return ran;
+    }
+};
+
+struct PairExchangeFixture {
+    bool prepare_ok = true, fail_submit = false;
+    unsigned failed_rounds = 0;
+    [[nodiscard]] std::optional<unsigned> forward_replay_phase(int) const { return 3U; }
+    [[nodiscard]] unsigned reduction_messages(unsigned rows) const { return rows == 17U ? 3U : 0U; }
+    template <class Work>
+    void record_forward(unsigned& wire, unsigned messages, Work work) {
+        wire = messages;
+        work();
+    }
+    [[nodiscard]] bool prepare_forward(unsigned wire, unsigned messages) const {
+        check(wire == 13U && messages == wire, "pair wire counts two reductions per layer plus head", 17, 8);
+        return prepare_ok;
+    }
+    void submit_forward(unsigned wire, unsigned reductions) const {
+        check(wire == 13U && reductions == 4U, "pair submit advances the reduction cursor", 17, 8);
+        if (fail_submit) throw std::runtime_error("transport submit failed");
+    }
+    void fail_forward() { ++failed_rounds; }
+};
+
+void pair_forward_capture() {
+    using namespace strix::serve;
+    PairGraphFixture graph;
+    PairExchangeFixture exchange;
+    float buffer[2]{};
+    auto* a = &buffer[0];
+    auto* b = &buffer[1];
+    unsigned layer = 9U;
+    std::uint64_t publications = 10U;
+    bool recording = false, fail_record = false;
+    unsigned ready_calls = 0, heads = 0;
+    const DecodeGraphStats stats{"fixture", 0};
+    const auto run = [&](ForwardGraphDiagnostics diagnostics) {
+        return run_pair_forward(graph, exchange, 0, diagnostics, {17U, 2U, true, false},
+            {a, b, layer, publications}, stats,
+            [&] { ++ready_calls; return true; },
+            [](unsigned& key, unsigned phase) { key = phase; return true; },
+            [&](bool active) { recording = active; },
+            [&] {
+                std::swap(a, b);
+                layer = 42U;
+                publications += 2U;
+                if (fail_record) throw std::runtime_error("graph record failed");
+            }, [&] {
+                check(recording, "pair head is recorded inside the trunk graph", 17, 8);
+                ++heads;
+            });
+    };
+    check(!run({.null_site = true}) && ready_calls == 0U, "diagnostics block capture before touching resources", 17, 8);
+    if (!forward_graphs_enabled()) return;
+
+    fail_record = true;
+    bool threw = false;
+    try { (void)run({}); } catch (const std::runtime_error&) { threw = true; }
+    check(threw && !recording && a == &buffer[0] && b == &buffer[1] && layer == 9U &&
+              publications == 10U && exchange.failed_rounds == 0U,
+          "recording exception restores state before wire prepare", 17, 8);
+    fail_record = false;
+    exchange.prepare_ok = false;
+    check(!run({}) && !recording && a == &buffer[0] && b == &buffer[1] && layer == 9U && publications == 10U,
+          "wire refusal leaves the cursor for eager fallback", 17, 8);
+    exchange.prepare_ok = true;
+    check(run({}) && layer == 1U && publications == 12U && heads == 2U,
+          "replay advances the cursor and accounts publications once", 17, 8);
+    exchange.fail_submit = true;
+    threw = false;
+    try { (void)run({}); } catch (const std::runtime_error&) { threw = true; }
+    check(threw && exchange.failed_rounds == 1U && publications == 12U && heads == 2U,
+          "a failure after wire preparation retires that wire round", 17, 8);
 }
 
 void chunk_coverage() {
@@ -118,6 +268,9 @@ void active_row_coverage() {
 
 int main() {
     coverage();
+    wide_forward();
+    fixed_and_verify_tiles();
+    pair_forward_capture();
     chunk_coverage();
     active_row_coverage();
     if (failures) {

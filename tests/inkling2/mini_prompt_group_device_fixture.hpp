@@ -14,10 +14,9 @@
 // member). --sliced exercises the experimental shared projection passes with the same BF16 operands and checks
 // whether their state and scores are bitwise identical to the solo reference.
 
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
+#include "inkling2/inkling2_mini_resident_cohort.hpp"
 #include "inkling2/inkling2_mini_serve_options.hpp"
 #include "strix/serve/cohort_decode.hpp"
-#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
 
 #include <algorithm>
@@ -144,7 +143,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     const unsigned tail = mini_prefill_tail_capacity(chunk, schedule.tail_divisor, context);
     const unsigned lanes = 2U * n;  // solo arm on slots 0..n-1, group arm on slots n..2n-1
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
-        MiniResidentBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, false, lanes, tail, false, false, true);
+        MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, false, lanes, tail, false, false, true);
     auto& decoder = *owned;
     // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
     if (screened_head) (void)decoder.set_screened_head(true);

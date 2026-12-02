@@ -3,6 +3,7 @@
 // per-lane selection transaction. Invariant: every request's ids equal its solo run (with the selection policy applied
 // row by row), whatever the hooks propose, restore or group; the backend's committed context is the request's.
 #include "strix/env_flags.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 
 #include <algorithm>
@@ -56,6 +57,12 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t max_batch_verify_rows() const override { return batch_rows; }
     std::uint32_t max_positions() const override { return 4096; }
+    bool supports_decode_overlap() const override { return record_advance; }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        advance.push_back(overlap.advances_greedy());
+        forward();
+        overlap.prepare_next();
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         if (first) ctx_.at(lane).clear();
@@ -176,6 +183,7 @@ public:
     }
 
     std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
+        if (cache_budget != 0U) return 0U;
         if (track_weight_routes) check(request_extents.size() == ++restores, "route selected before prefix restore");
         std::size_t best = 0;
         const std::vector<std::uint32_t>* from = nullptr;
@@ -190,10 +198,34 @@ public:
         return best;
     }
     void capture(std::uint32_t lane, std::span<const std::uint32_t> committed) override {
+        if (cache_budget != 0U) return;
         const auto& c = ctx_.at(lane);
         check(committed.size() <= c.size() && std::equal(committed.begin(), committed.end(), c.begin()),
               "captured tokens are the lane's committed context");
         retained.emplace_back(committed.begin(), committed.end());
+    }
+
+    struct PagedSnapshot final : CohortPrefixImage {
+        explicit PagedSnapshot(const std::vector<std::uint32_t>& ids) : tokens(ids) {}
+        std::vector<std::uint32_t> tokens;
+    };
+    unsigned paged_kv_block_rows() const override { return cache_budget == 0U ? 0U : 16U; }
+    std::uint64_t paged_prefix_budget() const override { return cache_budget; }
+    std::uint64_t lane_prefix_bytes(std::uint32_t lane, std::uint64_t rows) override {
+        return ctx_.at(lane).size() == rows ? rows * sizeof(std::uint32_t) : 0U;
+    }
+    std::unique_ptr<const CohortPrefixImage> capture_lane_prefix(std::uint32_t lane, std::uint64_t rows) override {
+        check(ctx_.at(lane).size() == rows, "paged capture after the complete prefix commits");
+        ++prefix_captures;
+        return std::make_unique<PagedSnapshot>(ctx_.at(lane));
+    }
+    bool restore_lane_prefix(std::uint32_t lane, std::uint64_t rows, const CohortPrefixImage& image) override {
+        const auto& saved = dynamic_cast<const PagedSnapshot&>(image);
+        check(saved.tokens.size() == rows, "paged restore uses the published frontier");
+        if (reject_prefix_restore) return false;
+        restored_lanes.push_back(lane);
+        ctx_.at(lane) = saved.tokens;
+        return true;
     }
 
     PrefillGroupCapacity prompt_group_capacity() const override {
@@ -213,7 +245,13 @@ public:
         }
     }
 
+    std::uint64_t cache_budget = 0U;
+    unsigned prefix_captures = 0U;
+    bool reject_prefix_restore = false;
+    std::vector<std::uint32_t> restored_lanes;
     bool drafts_on = false, track_weight_routes = false, in_pass = false;
+    bool record_advance = false;
+    std::vector<bool> advance;
     unsigned bound_selections = 0;
     std::map<std::uint32_t, std::shared_ptr<strix::MtpSelectionTransaction>> selections_;
     std::map<std::uint32_t, PassSelection> passes_;
@@ -250,6 +288,96 @@ std::map<std::uint64_t, CohortResult> run_all(CohortDecoder& dec) {
     std::map<std::uint64_t, CohortResult> out;
     for (auto& r : dec.take_finished()) out[r.id] = std::move(r);
     return out;
+}
+
+void test_paged_prefix() {
+    const bool enabled = strix::envcfg::flag("STRIX_SERVE_PAGED_PREFIX", true, strix::EnvFlagMatch::exact);
+    HookBackend backend(4, 64);
+    backend.cache_budget = 4096U;
+    CohortConfig config;
+    config.prompt_slice = 16U;
+    config.context_draft = false;
+    CohortDecoder decoder(backend, config);
+    auto producer = request(401U, 39U, 12U, 1U);
+    auto follower = request(402U, 41U, 12U, 1U);
+    follower.prompt[17] = (follower.prompt[17] + 1U) % kVocab;
+    decoder.submit(producer);
+    decoder.submit(follower);
+    auto result = run_all(decoder);
+    check(result.at(producer.id).ids == solo(producer) && result.at(follower.id).ids == solo(follower),
+          "paged burst: target IDs equal each cold run");
+    check(result.at(producer.id).restored == 0U && result.at(follower.id).restored == (enabled ? 16U : 0U),
+          "paged burst: follower reuses only the common committed slice");
+    check(!enabled || backend.restored_lanes == std::vector<std::uint32_t>{1U},
+          "paged burst: the consumer uses a different physical lane");
+
+    auto warm = producer;
+    warm.id = 403U;
+    warm.retain = false;
+    decoder.submit(warm);
+    result = run_all(decoder);
+    check(result.at(warm.id).restored == (enabled ? 32U : 0U) && result.at(warm.id).ids == solo(warm),
+          "paged warm: longest prefix after producer release and no-store reads");
+    warm.id = 404U;
+    warm.reuse = false;
+    decoder.submit(warm);
+    result = run_all(decoder);
+    check(result.at(warm.id).restored == 0U && result.at(warm.id).ids == solo(warm), "paged no-read starts cold");
+    warm.id = 405U;
+    warm.reuse = true;
+    backend.reject_prefix_restore = true;
+    decoder.submit(warm);
+    result = run_all(decoder);
+    check(result.at(warm.id).restored == 0U && result.at(warm.id).ids == solo(warm),
+          "paged refused restore starts cold");
+
+    HookBackend tight(2, 64);
+    tight.cache_budget = 352U; // one 16-row entry including its metadata
+    CohortDecoder tight_decoder(tight, config);
+    auto old = request(406U, 27U, 4U, 4U);
+    auto recent = request(407U, 27U, 4U, 5U);
+    tight_decoder.submit(old);
+    tight_decoder.submit(recent);
+    (void)run_all(tight_decoder);
+    recent.id = 408U;
+    recent.retain = false;
+    old.id = 409U;
+    old.retain = false;
+    tight_decoder.submit(recent);
+    tight_decoder.submit(old);
+    result = run_all(tight_decoder);
+    check(result.at(old.id).restored == 0U && result.at(recent.id).restored == (enabled ? 16U : 0U),
+          "paged budget: a newer prefix evicts the old image");
+}
+
+
+void test_decode_advance_admission() {
+    HookBackend backend(2, 16);
+    backend.record_advance = true;
+    CohortConfig config;
+    config.context_draft = false;
+    CohortDecoder decoder(backend, config);
+    const auto request_a = request(96, 3, 10, 4);
+    decoder.submit(request_a);
+    while (backend.forwards == 0U) decoder.step(1U);
+    check(std::ranges::none_of(backend.advance, [](bool advance) { return advance; }),
+          "decode advance: defer to an externally queued request");
+    const auto completed = run_all(decoder);
+    check(completed.at(96).ids == solo(request_a), "decode advance: greedy IDs");
+    const bool expect_advance = decode_advance_enabled() && strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE");
+    check(std::ranges::any_of(backend.advance, [](bool advance) { return advance; }) == expect_advance,
+          "decode advance: arm an eligible greedy step");
+    check(backend.advance.empty() || !backend.advance.back(), "decode advance: stop at the token limit");
+
+    backend.advance.clear();
+    auto sampled = request(97, 3, 6, 8);
+    sampled.sampling.temperature = 0.4F;
+    decoder.submit(sampled);
+    const auto selected = run_all(decoder);
+    check(selected.at(97).ids.size() == sampled.max_tokens && backend.logit_reads != 0U,
+          "decode advance: host sampling still reads its rows");
+    check(std::ranges::none_of(backend.advance, [](bool advance) { return advance; }),
+          "decode advance: keep host sampling on its normal completion");
 }
 
 void test_device_drafts(bool context) {
@@ -548,11 +676,13 @@ void test_selection_refusal() {
 }  // namespace
 
 int main() {
+    test_decode_advance_admission();
     test_device_drafts(false);
     test_device_drafts(true);
     test_uniform_verify_windows(64, 5);
     test_uniform_verify_windows(39, 4);
     test_retained_prefix();
+    test_paged_prefix();
     test_request_weight_routes();
     test_grouped_prompts();
     test_selection(false);

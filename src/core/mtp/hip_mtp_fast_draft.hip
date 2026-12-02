@@ -1,6 +1,6 @@
 #include "strix/hip_check.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
-#include "strix/qwen35/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include <cstdlib>
 #include <hip/hip_fp16.h>
 #include <hip/hip_ext.h>

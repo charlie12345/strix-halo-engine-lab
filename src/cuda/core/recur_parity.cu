@@ -369,7 +369,7 @@ __global__ void __launch_bounds__(128) conv_commit_kernel(CommitBatch b, std::ui
 __global__ void flip_kernel(std::uint32_t* p) { *p ^= 1u; }
 
 bool valid_window(const GdnDims& d, std::uint32_t rows) {
-    return d.key_dim == 128 && d.value_dim == 128 && d.conv_kernel == 4 && rows > 0 && rows <= kMaxRows;
+    return d.key_dim == 128 && d.value_dim == 128 && d.conv_kernel == 4 && rows > 0 && rows <= kMaxShortRows;
 }
 
 }  // namespace
@@ -457,7 +457,7 @@ cudaError_t enqueue_commit(const GdnDims& d, const GdnCommitLayer* layers, std::
 
 cudaError_t enqueue_commit(const GdnDims& d, const GdnCommitLayer* layers, std::uint32_t n, std::uint32_t window_rows,
                            std::uint32_t end, std::uint32_t skip, bool replay, std::uint32_t* parity_dev, cudaStream_t stream) {
-    if (n == 0 || n > kMaxGdnLayers || end > window_rows || window_rows > kMaxRows) return cudaErrorInvalidValue;
+    if (n == 0 || n > kMaxGdnLayers || end > window_rows || window_rows > kMaxShortRows) return cudaErrorInvalidValue;
     if (end > 0 && (skip >> (end - 1) & 1u)) return cudaErrorInvalidValue;  // the path's last row is never skipped
     if (end == 0) return cudaSuccess;
     if (end < 32) skip &= (1u << end) - 1u;

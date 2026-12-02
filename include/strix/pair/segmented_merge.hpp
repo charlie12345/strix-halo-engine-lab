@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/exec/cohort_limits.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -54,6 +56,16 @@ void exchange_segmented_merge(std::span<Row> rows, std::span<Control> controls, 
               std::span<const Row>(peer_rows).subspan(first, count), peer_controls[i]);
         first = ends[i];
     }
+}
+
+// Keep ordinary decode frames on the small stack path.
+template <class Row, class Control, class Exchange, class Merge>
+void exchange_segmented_merge(std::span<Row> rows, std::span<Control> controls, std::span<const unsigned> ends,
+                              Exchange&& exchange, Merge&& merge) {
+    if (rows.size() <= 8U)
+        exchange_segmented_merge<8U>(rows, controls, ends, exchange, merge);
+    else
+        exchange_segmented_merge<exec::kCohortTableMaxRows>(rows, controls, ends, exchange, merge);
 }
 
 }  // namespace strix::pair

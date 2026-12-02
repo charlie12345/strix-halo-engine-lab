@@ -88,6 +88,7 @@ struct Row {
     std::string_view int8_form{};      // the engine's int8 form identity when not kv-int8-tok-v1
     std::string_view fp8_form{};
     unsigned paged_only = 0U;          // format needs the paged storage binding
+    unsigned fast_turbo_only = 0U;     // explicit forms also refused by the quality tier
     [[nodiscard]] constexpr const Cell& cell(kvp::Precision p) const { return cells[form_index(p)]; }
 };
 
@@ -140,10 +141,11 @@ inline constexpr std::array<Row, 20> kRows{{
     {Engine::inkling, Backend::hip, "inkling2-hip", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
      detail::heads(8, 128), false,
      {detail::D(write | decode | prefill | paged, Gate::none, "INT8 token heads"),
-      detail::D(write | decode | prefill | paged, Gate::none, "INT4 groups of 16"),
-      detail::C, detail::C, detail::C}, kvp::Precision::bf16, kvp::Precision::bf16, {},
+      detail::D(write | decode | prefill | paged, Gate::none, "INT4 groups of 16"), detail::C,
+      detail::D(write | decode | prefill | paged, Gate::none, "NVFP4 with power-of-two scales"), detail::C},
+     kvp::Precision::bf16, kvp::Precision::bf16, {},
      attn::kv_grouped_rows::Fp8::identity, kvp::bit(kvp::Precision::fp8) | kvp::bit(kvp::Precision::int8) |
-     kvp::bit(kvp::Precision::int4)},
+     kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4), kvp::bit(kvp::Precision::int8)},
     {Engine::inkling, Backend::cuda, "inkling2-cuda", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
      detail::heads(8, 128), false,
      {detail::D(write | decode | prefill | paged, Gate::none, "INT8 token heads"),
@@ -225,6 +227,11 @@ inline constexpr std::array<Row, 20> kRows{{
             ? std::string("requires STRIX_INK_KV_PAGED=1") : refusal_note(r, *request.value);
         active.unavailable = why;
         return kvp::resolve(tier, request, active);  // throws the shared refusal with the table note
+    }
+    if (tier == profile::Name::quality && request.value && (r.fast_turbo_only & kvp::bit(*request.value))) {
+        const auto native = kvp::resolve(tier, {}, active, kvp::TierDefault::resolved_by_levers);
+        throw kvp::RequestError(std::string(r.caps_engine) + ": " + request.spelling + " " +
+            std::string(kvp::word(*request.value)) + " requires --profile fast or --profile turbo; strix-kv: " + native.json());
     }
     const bool lacks_fp8_default = r.turbo_default == r.native && !active.supports(kvp::Precision::fp8);
     kvp::Resolution res = kvp::resolve(tier, request, active, lacks_fp8_default

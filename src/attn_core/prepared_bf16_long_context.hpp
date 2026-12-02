@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prepared_bf16_attention.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/attn/long_context_plan.hpp"
 
 namespace strix::attn_core::dense {

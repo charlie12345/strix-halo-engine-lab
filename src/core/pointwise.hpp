@@ -3,7 +3,7 @@
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #elif defined(__CUDACC__)
-#include "cuda/core/common.cuh"
+#include "cuda/core/resident_tail.cuh"
 #endif
 #include "strix/device/decode_geometry.hpp"  // the launch plan of elements(), shared by both device languages
 
@@ -42,8 +42,7 @@ __global__ void elements_kernel(Index size, Transform transform) {
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     if constexpr (Pdl) {
         if constexpr (requires { transform.prefetch_weights(); }) transform.prefetch_weights();
-        (void)cuda_core::pdl_wait();
-        cuda_core::pdl_trigger();
+        cuda_core::resident_tail::enter();
     }
 #endif
     visit_elements<GridStride>(size, transform);
@@ -55,6 +54,20 @@ Status elements(std::size_t size, Transform transform, Stream stream) {
     const device::LaunchGeometry geometry = device::decode_geometry::pointwise(size);
     elements_kernel<true, Pdl><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(size, transform);
     return last_error();
+}
+
+// A resident transform uses the same traversal, with an ordered entry before it touches its buffers.
+template <class Transform>
+Status resident_elements(std::size_t size, Transform transform, Stream stream) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (serve::resident_tail_overlap_enabled()) {
+        if (size == 0 || size > std::numeric_limits<std::size_t>::max() / sizeof(float)) return invalid;
+        const auto geometry = device::decode_geometry::pointwise(size);
+        return cuda_core::resident_tail::launch(elements_kernel<true, true, std::size_t, Transform>,
+            geometry.grid<dim3>(), geometry.block<dim3>(), stream, size, transform);
+    }
+#endif
+    return elements(size, transform, stream);
 }
 
 // A single visit per element, with the block width fixed by the operation's launch plan.

@@ -72,8 +72,9 @@ namespace detail {
 // an active gate/up or down tile fails admit(), a down tile names another expert than its gate/up tile or (own(): its
 // own input address and pitch) another assignment interval, the active tiles do not cover [0, assignments) exactly once
 // (row sum and pairwise disjoint intervals; admit() keeps each inside), or a map entry names a token past token_rows.
-__global__ __launch_bounds__(1024) void validate_kernel(TileSource gate, TileSource down, const unsigned* failure,
-                                                        unsigned tiles, unsigned assignments, unsigned token_rows, unsigned* verdict) {
+// Internal linkage: the Inkling resident TUs (engine partition) include this header more than once per executable.
+static __global__ __launch_bounds__(1024) void validate_kernel(TileSource gate, TileSource down, const unsigned* failure,
+                                                               unsigned tiles, unsigned assignments, unsigned token_rows, unsigned* verdict) {
     __shared__ unsigned s_first[kMaxPassTiles], s_rows[kMaxPassTiles];
     __shared__ unsigned s_bad;
     __shared__ unsigned long long s_sum;

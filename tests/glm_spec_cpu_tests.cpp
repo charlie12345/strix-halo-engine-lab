@@ -10,6 +10,7 @@
 // usage: glm_spec_cpu_tests [tokens=2300] [seed=7] [mutant=0]   (mutant 1..3 must FAIL: the checks are not vacuous)
 #include "glm/spec/glm_spec_host.hpp"
 #include "glm/spec/glm_spec_merge.hpp"
+#include "serve/pair_verify_device.hpp"
 #include "strix/spec/drafting.hpp"
 
 #include <bit>
@@ -848,6 +849,22 @@ void old_inline_merge(std::span<MergeRow> rows, MergeCtl& ctl, std::span<const M
 }
 
 void test_merge_rank_order() {
+    // A wide target is still one control and a single packed row span.
+    std::array<MergeRow, 512> wide0{}, wide1{};
+    for (unsigned row = 0; row < wide0.size(); ++row) {
+        wide0[row] = {1.0F, 2U * row + 1U, 2U};
+        wide1[row] = {1.0F, 2U * row, 4U};
+    }
+    MergeCtl c0_wide{}, c1_wide{};
+    c0_wide.replay_flag = 1U;
+    c1_wide.replay_flag = 2U;
+    auto oracle_wide = wide0;
+    auto expected_ctl = c0_wide;
+    old_inline_merge(oracle_wide, expected_ctl, wide1, c1_wide, 0U);
+    merge_rank_order(wide0, c0_wide, wide1, c1_wide, 0U);
+    check(std::memcmp(wide0.data(), oracle_wide.data(), sizeof(wide0)) == 0 &&
+          std::memcmp(&c0_wide, &expected_ctl, sizeof(c0_wide)) == 0, "wide target merge inline oracle");
+
     // All candidates are NaN-free; infinities are excluded here too (head checkpoint owns C5).
     const std::array<MergeRow, 8> r0{{{1, 9, 1}, {2, 8, 2}, {3, 7, 4}, {0.0F, 5, 8},
                                     {-0.0F, 6, 16}, {-4, 3, 32}, {0.0F, 2, 64}, {-0.0F, 1, 128}}};
@@ -908,12 +925,49 @@ void test_merge_rank_order() {
     }
 }
 
+void test_verify_reply() {
+    struct Output {
+        std::vector<std::uint32_t> id, flag;
+        bool replay_flag = false;
+    };
+    strix::spec::PairVerifyReply<MergeCtl, 8> reply{};
+    reply.control.replay_flag = 3U;
+    reply.control.table_version = 12U;
+    reply.picks[0] = {23, 1};
+    reply.picks[1] = {42, 4};
+    MergeCtl control{};
+    const auto out = strix::serve::reply_to_verify<Output>(reply, 2U, control);
+    check(out.id == std::vector<std::uint32_t>{23, 42} && out.flag == std::vector<std::uint32_t>{1, 4} &&
+              out.replay_flag && std::memcmp(&reply.control, &control, sizeof(control)) == 0,
+          "device verify reply preserves picks in row order and the zero normalizer");
+
+    reply.control.mtp_max = -0.0F;
+    reply.control.mtp_sum = 1.234567F;
+    reply.rank1_max = 1.25F;
+    reply.rank1_sum = 5.432101F;
+    MergeCtl oracle = reply.control;
+    MergeCtl peer{};
+    peer.mtp_max = reply.rank1_max;
+    peer.mtp_sum = reply.rank1_sum;
+    old_inline_merge({}, oracle, {}, peer, 0U);
+    (void)strix::serve::reply_to_verify<Output>(reply, 2U, control);
+    check(std::memcmp(&oracle, &control, sizeof(control)) == 0, "scored verify reply matches the rank-order oracle");
+
+    reply.mismatch = 1U;
+    bool threw = false;
+    try { (void)strix::serve::reply_to_verify<Output>(reply, 2U, control); }
+    catch (const std::runtime_error&) { threw = true; }
+    check(threw && std::memcmp(&oracle, &control, sizeof(control)) == 0,
+          "device verify mismatch never publishes control");
+}
+
 int main(int argc, char** argv) {
     const unsigned total = argc > 1 ? static_cast<unsigned>(std::stoul(argv[1])) : 2300;
     const std::uint64_t seed = argc > 2 ? std::stoull(argv[2]) : 7;
     g_mutant = argc > 3 ? std::stoi(argv[3]) : 0;
     try {
         test_merge_rank_order();
+        test_verify_reply();
         test_adaptive();
         test_arbiter_replica();
         test_accept();

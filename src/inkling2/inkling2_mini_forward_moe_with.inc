@@ -58,10 +58,13 @@
 #endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
-        const auto matrices = matrices_.span().subspan(std::size_t{layer} * kExperts, kExperts);
+        const bool alternate = expert_route_.alternate(integer_kind_);
+        const auto format = weights_.expert_format(layer, alternate);
+        const auto image_layer = layer + (alternate ? kPhysicalLayers : 0U);
+        const auto matrices = matrices_.span().subspan(std::size_t{image_layer} * kExperts, kExperts);
         const bool grouped_decode = block_scaled_decode ||
             (integer_kind_ == MiniAppendKind::decode &&
-             wide_grouped_decode_.admits(rows, weights_.expert_format(layer)));
+             wide_grouped_decode_.admits(rows, format));
 #if !defined(__HIPCC__)
         if (!block_scaled_decode && chunk_kind_ != MiniAppendKind::prefill)
             mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
@@ -93,11 +96,11 @@
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
                                                                       gate_route_tap_));
-        else if (weights_.expert_format(layer) == weight::microscaled::MatrixFormat::affine4)
+        else if (format == weight::microscaled::MatrixFormat::affine4)
             check(enqueue_mini_hip_resident_moe_for<MiniMoeAffine4Config>(layer, rows, input, logits, bias, output,
                                                                         buffers, matrices, csr, planned, workspace,
                                                                         stream_, gate_route_tap_));
-        else if (weights_.narrow_experts())
+        else if (weights_.narrow_experts(alternate))
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
                                                                          gate_route_tap_, {},

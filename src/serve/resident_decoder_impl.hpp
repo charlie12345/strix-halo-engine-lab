@@ -26,7 +26,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
                     TensorFormats tensor_formats,
                     weight::microscaled::Nvfp4ScaleSearch narrow_policy,
                     const std::filesystem::path& affine_dir, bool resident_draft_window,
-                    bool wide_serve)
+                    bool wide_serve, bool keep_checkpoint_experts)
     : prefill_rows_(Backend::checked_chunk_rows(max_chunk_rows)),
       tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
           prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -48,7 +48,8 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),
       weight_plan_(measure_startup("weights_open_plan", [&] {
           return Model::read_weight_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts,
-                                         cold_layers, tensor_formats, narrow_policy, affine_dir);
+                                         cold_layers, tensor_formats, narrow_policy, affine_dir,
+                                         keep_checkpoint_experts);
       })),
       weight_storage_(weight_plan_),
       activations_(Model::activation_elements(max_rows_)),

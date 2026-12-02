@@ -83,6 +83,9 @@ inline MiniServeCohort make_mini_device_cohort(
     if constexpr (kServeHip)
         weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head);
     const auto integer = opt.integer_projection;
+    const bool live_experts = opt.expert_width_trial;
+    if (live_experts && (!kServeHip || probe.device_class != kMiniCodaWidthBand.device || integer.active()))
+        throw std::invalid_argument("NVFP4 decode width trial requires gfx1151 without integer projection overrides");
     if (weight_selection.per_request && weight_selection.residency.resident) {
         std::cerr << weight_selection.residency.reason << '\n';
     } else {
@@ -201,7 +204,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats, opt.expert_nvfp4_policy,
-                opt.expert_affine4_dir, resident_draft, wide);
+                opt.expert_affine4_dir, resident_draft, wide, live_experts);
             decoder->set_sampling_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier);
@@ -361,7 +364,7 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool request_weights = weight_selection.per_request && calibrated;
             // The governed HIP FAST pack changes only decode. Bind its ordinary
             // BF16 prompt identity when no alternate prompt arithmetic is selected.
-            if (kServeHip && request_weights && decode_only_pack && opt.tier == profile::Name::fast &&
+            if (kServeHip && (live_experts || (request_weights && decode_only_pack && opt.tier == profile::Name::fast)) &&
                 opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
                 !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
                 decoder->bind_decode_only_weight_routes();
@@ -369,12 +372,15 @@ inline MiniServeCohort make_mini_device_cohort(
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
             candidate->bind_request_weights(
-                [request_weights, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
+                [request_weights, live_experts, tier = opt.tier, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
                  cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
                  device = scope.device_class,
                  product = scope.cost_device, chunk](MiniResidentDecoder& resident,
                                                       const serve::CohortPrefillScope& request) {
+                    const bool coda = live_experts && kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
+                    if (live_experts) resident.set_request_expert_weights(coda);
                     if (!request_weights) {
+                        if (live_experts) return coda ? "nvfp4-coda" : "incumbent";
                         if (!calibrated) return "incumbent";
                         if (cuda_sp4) return kMiniCudaSp4Identity.data();
                         if (governed_sp4) return "sp4t-attn";
@@ -383,8 +389,9 @@ inline MiniServeCohort make_mini_device_cohort(
                     const bool compact = mini_serve_request_compact(options, device, {product, 0U, chunk},
                                                                     request, kServeHip);
                     resident.set_request_compact_weights(compact);
+                    if (coda) return compact ? "nvfp4-coda+sp4t-attn" : "nvfp4-coda";
                     return compact ? "sp4t-attn" : "incumbent";
-                }, request_weights && (automatic_weights || lanes > 1U));
+                }, live_experts || (request_weights && (automatic_weights || lanes > 1U)));
             lanes_bound = binding != nullptr;
             if (binding) lanes_name = binding->drafters_name();
             if (binding) candidate->bind_lanes(std::move(binding));
@@ -473,7 +480,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " down_image " << mini_down_image_name(levers.down_image, opt.combine_image)
               << " dense_a4w4 " << (levers.dense_a4w4 ? opt.dense_a4w4 : 0U)
               << " head " << mini_head_field(levers.head)
-              << " experts " << (!opt.expert_affine4_dir.empty() ? "affine4" : opt.experts_sp3 ? "sp3" : opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
+              << " experts " << (!opt.expert_affine4_dir.empty() ? "affine4" : opt.experts_sp3 ? "sp3" : live_experts ? "nvfp4-coda+checkpoint" : opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
               << " speculation " << (windows ? "auto" : opt.speculation_requested ? "declined" : "off")
               << " verify_window_rows " << cohort->max_window(0U)
               << " prefill_route " << (cohort->prefill_emits_first() ? "emits-first" : "plain")

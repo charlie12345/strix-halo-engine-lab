@@ -83,6 +83,11 @@ public:
 
     void set_step_token(std::optional<unsigned> token) { step_token_ = token; }
     void reset_step_graph() noexcept;
+    void select_expert_image(bool alternate) noexcept {
+        alternate_experts_ = alternate;
+        reset_decode_graphs();
+    }
+
 
     void invalidate_width_graphs() noexcept;
 
@@ -211,6 +216,7 @@ public:
         bool screened;
         bool taped{};
         bool compact{};
+        bool alternate_experts{};
         bool operator==(const WindowBinding&) const = default;
     };
     [[nodiscard]] bool admits_resident_window() const noexcept {
@@ -290,6 +296,7 @@ public:
         }
         auto binding = program.binding;
         binding.taped = taped;
+        binding.alternate_experts = alternate_experts_;
         const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding);
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
@@ -432,10 +439,13 @@ public:
     }
 
 private:
+    void reset_decode_graphs() noexcept;
+
     Model& model_;
     device::native::Stream stream_;
     bool step_graphs_;
     bool cohort_step_graphs_ = false;
+    bool alternate_experts_ = false;
     std::optional<unsigned> step_token_;
     std::vector<unsigned> host_flags_;
     DeviceDecodeReadback decode_readback_;

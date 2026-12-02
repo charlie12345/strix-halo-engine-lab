@@ -61,7 +61,7 @@
                                 const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch) {
         namespace decode = moe_core::microscaled_r1;
         using weight::microscaled::MatrixFormat;
-        const auto format = weights_.expert_format(layer);
+        const auto format = weights_.expert_format(layer, expert_route_.alternate(integer_kind_));
         const auto launch = [&]<class Fn>(const Fn& run) {
 #if defined(__HIPCC__)
             if (format == MatrixFormat::sp3) return run.template operator()<MatrixFormat::sp3>();

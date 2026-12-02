@@ -423,8 +423,13 @@ inline std::optional<weight::microscaled::Nvfp4ScaleSearch> mini_expert_nvfp4_po
     const auto* entry = tier.find(kMiniExpertsNvfp4);
     if (entry == nullptr || entry->value == "0") return std::nullopt;
     if (entry->value == "1") return Search::mse_radius2;
-    if (entry->value == "optimal21") return Search::mse_optimal21;
-    throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0, 1 or optimal21");
+    if (entry->value == "optimal21" || entry->value == kMiniCodaWidthTrial) return Search::mse_optimal21;
+    throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0, 1, optimal21 or optimal21-width");
+}
+
+inline bool mini_expert_width_trial(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniExpertsNvfp4);
+    return entry && entry->value == kMiniCodaWidthTrial;
 }
 
 inline bool mini_experts_nvfp4(const profile::Resolution& tier) {
@@ -475,6 +480,9 @@ inline void require_mini_expert_consumer(const profile::Resolution& tier, bool s
     if (!supports_narrow_experts)
         throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=" + tier.find(kMiniExpertsNvfp4)->value +
                                     " requires native resident model execution");
+    if (mini_expert_width_trial(tier) && (!supports_hip_images ||
+        (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)))
+        throw std::invalid_argument("NVFP4 decode width trial requires HIP FAST or TURBO");
 }
 
 // Resolved state of the exact down-image lever (true: the HIP resident prefill stores the BF16 down image on the qualified

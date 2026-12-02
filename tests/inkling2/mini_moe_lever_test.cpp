@@ -1,3 +1,4 @@
+#include "strix/serve/resident_expert_route.hpp"
 #include "moe_core/grouped_decode_plan.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
@@ -1044,6 +1045,16 @@ void test_narrow_experts() {
         const auto optimal = mini::resolve_mini_profile(options, true);
         require(mini::mini_expert_nvfp4_policy(optimal) == Search::mse_optimal21 &&
                 optimal.qualification() == opted.qualification(), "optimal21 is unqualified outside its startup scope");
+        options.tier = inputs(tier, nullptr, nullptr, nullptr, "optimal21-width");
+        const auto live = mini::resolve_mini_profile(options, true);
+        require(mini::mini_expert_width_trial(live) && mini::mini_expert_nvfp4_policy(live) == Search::mse_optimal21 &&
+                live.qualification() == opted.qualification(), "the dual bank uses the same pack and has its own identity");
+        require(live.fingerprint() != optimal.fingerprint(), "fixed and width-scoped images have different identities");
+        require(!mini::kMiniCodaWidthBand.admits(tier, "gfx1151", 1U) &&
+                mini::kMiniCodaWidthBand.admits(tier, "gfx1151", 1U, true), "C1 width trial is opt-in");
+        for (const auto width : {0U, 2U, 8U, 32U, 64U})
+            require(!mini::kMiniCodaWidthBand.admits(tier, "gfx1151", width, true), "unqualified widths use checkpoint");
+        require(!mini::kMiniCodaWidthBand.admits(tier, "sm_120", 1U, true), "the HIP trial does not qualify CUDA");
         options.tier = inputs(tier, nullptr, nullptr, nullptr, "0");
         require(!mini::mini_experts_nvfp4(mini::resolve_mini_profile(options, true)), "narrow off switch");
     }
@@ -1055,6 +1066,16 @@ void test_narrow_experts() {
         refused = true;
     }
     require(refused, "malformed narrow switch must be refused");
+
+    using Kind = strix::serve::ResidentAppendKind;
+    strix::serve::ResidentExpertRoute route(true);
+    require(route.select(true) && route.alternate(Kind::decode) && route.alternate(Kind::verify) &&
+            !route.alternate(Kind::prefill), "decode and verify select the same bank, prefill uses checkpoint");
+    require(!route.select(true) && route.select(false) && !route.alternate(Kind::decode),
+            "an incumbent round changes the bank once");
+    strix::serve::ResidentExpertRoute checkpoint;
+    require(!checkpoint.select(true) && !checkpoint.alternate(Kind::decode), "absent optional bank is never selected");
+
 
     options.tier = inputs(profile::Name::fast, nullptr, nullptr, nullptr, nullptr);
     options.tier.env = [](const char* key) { return std::strcmp(key, "STRIX_MOE_EXPERTS_C1") == 0 ? "1" : nullptr; };

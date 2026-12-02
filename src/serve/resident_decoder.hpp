@@ -1985,7 +1985,11 @@ private:
         }
         if (screen_->usable()) return true;
         screen_.reset();
-        if (has_tensor_head()) std::cerr << Model::log_name << " head packed screen declined: unsupported shape or plane\n";
+        if (has_tensor_head()) {
+            std::cerr << Model::log_name << " head packed screen declined: unsupported shape or plane\n";
+            profile::record_decline({"head-packed-screen", "on", "full head", profile::DeclineOrigin::backend, {},
+                                     "unsupported shape or plane"}, std::cerr);
+        }
         return false;
     }
 

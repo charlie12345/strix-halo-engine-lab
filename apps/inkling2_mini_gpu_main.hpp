@@ -149,6 +149,11 @@ public:
                       << (enabled ? "on" : window_programs_requested ? "declined (resident route)" : "off");
             if (enabled) std::cerr << " prewarmed " << decoder_.prewarm_window_programs();
             std::cerr << '\n';
+            if (!enabled && window_programs_requested)
+                strix::profile::record_decline({"STRIX_INKLING_WINDOW_PROGRAMS", "1", "0",
+                                                strix::profile::DeclineOrigin::backend, {},
+                                                "resident route: loaded KV, graph or verify form not admitted"},
+                                               std::cerr);
         }
         // Diagnostic (off unless STRIX_INKLING_DUMP_TAPS=FILE): at exit, the prompt ids and the committed draft tap
         // plane, the input of the offline drafter acceptance tool (apps/inkling2_mini_dflash_accept.cpp).

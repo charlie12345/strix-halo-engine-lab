@@ -507,6 +507,10 @@ inline MiniServeCohort make_mini_device_cohort(
                                       : window_programs_declined ? std::string("declined (resident route)")
                                                                  : std::string("off"))
                   << '\n';
+        if (window_programs_declined)
+            profile::record_decline({"STRIX_INKLING_WINDOW_PROGRAMS", "1", "0", profile::DeclineOrigin::backend, {},
+                                     "resident route: loaded KV, graph or verify form not admitted"},
+                                    std::cerr);
     }
     // Prompt pieces beside decoding lanes (mini_serve_pieces): the shared long pieces where the admitted route cuts
     // prompt rows (CUDA either route, HIP the command line's route), the short ones on the HIP held-back route.

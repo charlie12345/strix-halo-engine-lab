@@ -40,6 +40,7 @@
 #include "core/screened_head_plan.hpp"
 #include "dense/rows_bf16_epilogue.cuh"
 #include "head_argmax.cuh"
+#include "resident_tail.cuh"
 #include "strix/head_argmax.hpp"
 
 namespace strix::cuda::core::head_screened {
@@ -70,15 +71,36 @@ __device__ __forceinline__ float head_transform(float y, float cap) {
 
 namespace detail {
 
+// The explicit graph executor owns its edge types. Only eager submission and
+// stream capture can opt these stages into the runtime's programmatic edges.
+inline bool stage_pdl_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_PDL", false, EnvFlagMatch::exact);
+    return enabled && serve::resident_tail_overlap_enabled() &&
+           !cuda_core::explicit_graph_edges && cuda_core::pdl_enabled();
+}
+
+template <bool Pdl>
+__device__ __forceinline__ void enter_stage() {
+    if constexpr (Pdl) (void)cuda_core::resident_tail::enter();
+}
+
+template <class Kernel, class... Args>
+cudaError_t select_stage(Kernel ordered, Kernel dependent, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+    if (stage_pdl_enabled()) return cuda_core::launch_pdl(dependent, grid, block, stream, args...);
+    ordered<<<grid, block, 0, stream>>>(args...);
+    return cudaGetLastError();
+}
+
 // Lane strides of the scratch parts (elements), carried by value into every kernel.
 struct Strides {
     unsigned x, ids, upper, y;
 };
 
 // Kernels are templates (one implicit instantiation per program, as in head_argmax.cuh) so several TUs may include this.
-template <int = 0>
+template <bool Pdl>
 __global__ void __launch_bounds__(256) prep_kernel(const float* x, unsigned x_stride, unsigned width, sh::Bound bound,
                                                    float max_amplitude, State* state, unsigned* key2) {
+    enter_stage<Pdl>();
     __shared__ float partial[8];
     x += std::size_t{blockIdx.x} * x_stride;
     float s = 0.0F;
@@ -105,12 +127,13 @@ __global__ void __launch_bounds__(256) prep_kernel(const float* x, unsigned x_st
 // units t, t + 32, ... in order, then the warp sum), so every bound is bitwise independent of the schedule.
 // Top2 (runner-up trait) also tracks the second-largest lower bound per lane in key2: each warp folds its own top two,
 // then max(key1) and max(min(previous key1, own first), own second) give the global second-largest of the multiset.
-template <unsigned Bits, unsigned Lanes, bool Top2>
+template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl>
 // Two blocks per SM: a group of 8 lanes carries a 4-row tile (32 accumulators + 32 decoded weights per thread); the
 // register cap keeps 16 warps resident (one block of 8 warps cannot cover the memory latency).
 __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(PlaneView plane, const float* x, unsigned lanes,
                                                                         unsigned groups, Strides strides, sh::Bound bound,
                                                                         State* state, float* upper, unsigned* key2) {
+    enter_stage<Pdl>();
     constexpr unsigned TileRows = plan::pass1_tile_rows(Lanes);
     extern __shared__ __align__(16) float xs[];
     __shared__ float nxs[Lanes];
@@ -238,10 +261,11 @@ __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(Plane
 
 // blockIdx.y = lane. Top2: the threshold is the second-largest lower bound; none (fewer than two finite bounds) runs
 // every row.
-template <bool Top2>
+template <bool Top2, bool Pdl>
 __global__ void __launch_bounds__(plan::kCompactThreads) compact_kernel(const float* upper, unsigned rows, float cap,
                                                                         unsigned capacity, Strides strides, State* state,
                                                                         std::uint32_t* ids, const unsigned* key2) {
+    enter_stage<Pdl>();
     State& st = state[blockIdx.y];
     const unsigned key = Top2 ? key2[blockIdx.y] : st.lkey;
     if (st.flag != 0U || (Top2 && key == 0U)) {
@@ -277,9 +301,10 @@ struct PackedSoftcap {
     __device__ float operator()(float value) const { return head_transform(value, cap); }
 };
 
-template <candidates::Format Format>
+template <candidates::Format Format, bool Pdl>
 __global__ void __launch_bounds__(128) packed_pass2_kernel(HeadSpec head, const float* x, float* y,
     const std::uint32_t* ids, const State* state, unsigned capacity, Strides strides) {
+    enter_stage<Pdl>();
     const std::size_t row = blockIdx.y;
     candidates::rescore<Format>(head.candidates, head.width, head.rows, capacity, x + row * strides.x,
         y + row * strides.y, ids + row * strides.ids, state[row].count,
@@ -288,9 +313,10 @@ __global__ void __launch_bounds__(128) packed_pass2_kernel(HeadSpec head, const 
 
 // y already holds G(y) (stored by the mapped pass 2 like the incumbent's softcap store): fold with the shared rule
 // (P = ha::Pick, or ha::Pick2 for the runner-up trait). blockIdx.x = lane; emit(lane, P).
-template <class Emit, class P>
+template <class Emit, class P, bool Pdl>
 __global__ void __launch_bounds__(256) pick_kernel(const float* y, const std::uint32_t* ids, const State* state,
                                                    unsigned rows, unsigned capacity, Strides strides, Emit emit) {
+    enter_stage<Pdl>();
     const unsigned count = state[blockIdx.x].count;
     y += std::size_t{blockIdx.x} * strides.y;
     ids += std::size_t{blockIdx.x} * strides.ids;
@@ -338,14 +364,14 @@ inline std::size_t shared_limit(int device) {
     return static_cast<std::size_t>(optin);
 }
 
-template <unsigned Bits, unsigned Lanes, bool Top2>
+template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl>
 cudaError_t ensure_pass1_shared(std::size_t bytes) {
     if (bytes <= 48U * 1024U) return cudaSuccess;
     int device = 0;
     if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
     static ::strix::core::KernelSharedMemoryGrants grants;
     return grants.ensure(device, bytes, [](std::size_t requested) {
-        return cudaFuncSetAttribute(pass1_kernel<Bits, Lanes, Top2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        return cudaFuncSetAttribute(pass1_kernel<Bits, Lanes, Top2, Pdl>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(requested));
     });
 }
@@ -359,8 +385,9 @@ cudaError_t pass1_form(const Launch& a, const Parts& p, cudaStream_t stream, boo
     const std::size_t smem = geometry.shared_bytes;
     const unsigned groups = plan::pass1_groups(a.lanes, per_group);
     const dim3 grid(geometry.blocks), block(geometry.threads);
-    const auto run = [&](auto kernel, cudaError_t ready) {
-        if (ready != cudaSuccess) return ready;
+    const auto run = [&]<unsigned Lanes, bool Pdl>() {
+        const auto kernel = pass1_kernel<Bits, Lanes, Top2, Pdl>;
+        if (const auto e = ensure_pass1_shared<Bits, Lanes, Top2, Pdl>(smem); e != cudaSuccess) return e;
         if (resident) {  // host query at load: SMs x blocks per SM of this instantiation at this shared size
             int device = 0, sms = 0, per_sm = 0;
             if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
@@ -373,15 +400,24 @@ cudaError_t pass1_form(const Launch& a, const Parts& p, cudaStream_t stream, boo
             *resident = static_cast<unsigned>(sms > 0 ? sms : 0) * static_cast<unsigned>(per_sm > 0 ? per_sm : 0);
         }
         if (!launch) return cudaSuccess;
-        kernel<<<grid, block, smem, stream>>>(a.plane, a.x, a.lanes, groups, p.strides, a.bound, p.state, p.upper,
-                                              p.key2);
-        return cudaGetLastError();
+        if constexpr (Pdl) {
+            return cuda_core::launch_pdl_smem(kernel, grid, block, smem, stream, a.plane, a.x, a.lanes, groups,
+                                              p.strides, a.bound, p.state, p.upper, p.key2);
+        } else {
+            kernel<<<grid, block, smem, stream>>>(a.plane, a.x, a.lanes, groups, p.strides, a.bound, p.state,
+                                                 p.upper, p.key2);
+            return cudaGetLastError();
+        }
+    };
+    const bool pdl = stage_pdl_enabled();
+    const auto select = [&]<unsigned Lanes>() {
+        return pdl ? run.template operator()<Lanes, true>() : run.template operator()<Lanes, false>();
     };
     switch (per_group) {
-    case 1U: return run(pass1_kernel<Bits, 1U, Top2>, ensure_pass1_shared<Bits, 1U, Top2>(smem));
-    case 2U: return run(pass1_kernel<Bits, 2U, Top2>, ensure_pass1_shared<Bits, 2U, Top2>(smem));
-    case 4U: return run(pass1_kernel<Bits, 4U, Top2>, ensure_pass1_shared<Bits, 4U, Top2>(smem));
-    case 8U: return run(pass1_kernel<Bits, 8U, Top2>, ensure_pass1_shared<Bits, 8U, Top2>(smem));
+    case 1U: return select.template operator()<1U>();
+    case 2U: return select.template operator()<2U>();
+    case 4U: return select.template operator()<4U>();
+    case 8U: return select.template operator()<8U>();
     default: return cudaErrorInvalidValue;
     }
 }
@@ -404,9 +440,8 @@ inline unsigned pass1_lanes(unsigned width, unsigned lanes, int device = 0) {
 inline cudaError_t launch_prep(const Launch& a, cudaStream_t stream) {
     const auto p = detail::parts(a);
     const auto geometry = plan::lane_grid(a);
-    detail::prep_kernel<0><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(a.x, p.strides.x, a.head.width, a.bound, a.plane.max_amplitude,
-                                                     p.state, p.key2);
-    return cudaGetLastError();
+    return detail::select_stage(detail::prep_kernel<false>, detail::prep_kernel<true>, geometry.grid<dim3>(),
+        geometry.block<dim3>(), stream, a.x, p.strides.x, a.head.width, a.bound, a.plane.max_amplitude, p.state, p.key2);
 }
 
 // Raises the pass-1 shared-memory limit of the launch's instantiation (host only; the owner runs it once at load for
@@ -439,13 +474,11 @@ inline cudaError_t launch_compact(const Launch& a, cudaStream_t stream) {
     const auto p = detail::parts(a);
     const auto geometry = plan::compact_grid(a);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
-    if (a.runner_up)
-        detail::compact_kernel<true><<<grid, block, 0, stream>>>(
-            p.upper, a.head.rows, a.head.softcap, a.capacity, p.strides, p.state, p.ids, p.key2);
-    else
-        detail::compact_kernel<false><<<grid, block, 0, stream>>>(
-            p.upper, a.head.rows, a.head.softcap, a.capacity, p.strides, p.state, p.ids, p.key2);
-    return cudaGetLastError();
+    const auto launch = [&]<bool Top2>() {
+        return detail::select_stage(detail::compact_kernel<Top2, false>, detail::compact_kernel<Top2, true>,
+            grid, block, stream, p.upper, a.head.rows, a.head.softcap, a.capacity, p.strides, p.state, p.ids, p.key2);
+    };
+    return a.runner_up ? launch.template operator()<true>() : launch.template operator()<false>();
 }
 
 inline cudaError_t launch_pass2(const Launch& a, cudaStream_t stream) {
@@ -453,11 +486,13 @@ inline cudaError_t launch_pass2(const Launch& a, cudaStream_t stream) {
     const auto geometry = plan::pass2_grid(a);
     using enum detail::candidates::Format;
     if (a.head.candidates.format != none) {
-        const auto kernel = a.head.candidates.format == int8_row
-            ? detail::packed_pass2_kernel<int8_row> : detail::packed_pass2_kernel<q6p32>;
-        kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(
-            a.head, a.x, p.y, p.ids, p.state, a.capacity, p.strides);
-        return cudaGetLastError();
+        const auto launch = [&]<detail::candidates::Format Format>() {
+            return detail::select_stage(detail::packed_pass2_kernel<Format, false>,
+                detail::packed_pass2_kernel<Format, true>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                a.head, a.x, p.y, p.ids, p.state, a.capacity, p.strides);
+        };
+        return a.head.candidates.format == int8_row ? launch.template operator()<int8_row>()
+                                                    : launch.template operator()<q6p32>();
     }
     const ::strix::cuda_core::MappedLaneStrides lanes{p.strides.x, p.strides.y, p.strides.ids,
                                                       sizeof(State) / sizeof(std::uint32_t)};
@@ -471,9 +506,9 @@ inline cudaError_t launch_pass2(const Launch& a, cudaStream_t stream) {
 template <class Emit>
 cudaError_t launch_pick(const Launch& a, Emit emit, cudaStream_t stream) {
     const auto p = detail::parts(a);
-    detail::pick_kernel<Emit, ha::Pick>
-        <<<plan::lane_grid(a).grid<dim3>(), plan::lane_grid(a).block<dim3>(), 0, stream>>>(p.y, p.ids, p.state, a.head.rows, a.capacity, p.strides, emit);
-    return cudaGetLastError();
+    const auto geometry = plan::lane_grid(a);
+    return detail::select_stage(detail::pick_kernel<Emit, ha::Pick, false>, detail::pick_kernel<Emit, ha::Pick, true>,
+        geometry.grid<dim3>(), geometry.block<dim3>(), stream, p.y, p.ids, p.state, a.head.rows, a.capacity, p.strides, emit);
 }
 
 // Runner-up trait of the pick: emit(lane, ha::Pick2), the shared top-2 (first == launch_pick's Pick bit for bit, second
@@ -482,9 +517,9 @@ template <class Emit>
 cudaError_t launch_pick2(const Launch& a, Emit emit, cudaStream_t stream) {
     if (!a.runner_up) return cudaErrorInvalidValue;
     const auto p = detail::parts(a);
-    detail::pick_kernel<Emit, ha::Pick2>
-        <<<plan::lane_grid(a).grid<dim3>(), plan::lane_grid(a).block<dim3>(), 0, stream>>>(p.y, p.ids, p.state, a.head.rows, a.capacity, p.strides, emit);
-    return cudaGetLastError();
+    const auto geometry = plan::lane_grid(a);
+    return detail::select_stage(detail::pick_kernel<Emit, ha::Pick2, false>, detail::pick_kernel<Emit, ha::Pick2, true>,
+        geometry.grid<dim3>(), geometry.block<dim3>(), stream, p.y, p.ids, p.state, a.head.rows, a.capacity, p.strides, emit);
 }
 
 // The device State of lane `lane` (diagnostics: copy it after the pick to read the candidate count / fallback).

@@ -802,14 +802,14 @@ inline int w4a4_prompt_parity(const char* checkpoint, weight::FormatId storage,
 }
 #endif
 
-#if !defined(__HIPCC__)
 inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bool wide) {
     constexpr unsigned context = 32U, slots = 64U, steps = 2U;
-    const unsigned physical = wide ? slots : cuda_core::kMaxRows;
+    const unsigned physical = wide ? slots : MiniResidentDecoder::kMixedVerifyPassLimit;
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, 8U, true,
-        MiniForwardBackend::default_step_graphs, storage, 0U, false, physical, 0U, false, false, false,
-        MiniLowBitRows{}, slots);
+        MiniForwardBackend::default_step_graphs, storage, 0U, false, kFixtureHip ? slots : physical,
+        0U, false, false, false, MiniLowBitRows{}, slots, false, kFixtureHip);
     auto& decoder = *owned;
+    if constexpr (kFixtureHip) decoder.set_wide_served_rows(wide);
     decoder.keep_prefill_grouped();
     MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, slots);
     std::array<serve::CohortGroup, slots> groups;
@@ -835,6 +835,9 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
             const unsigned input[] = {cohort_token(slot, 3U + step)};
             unsigned pick[1] = {};
             cohort.verify(std::span(&single, 1U), input, pick);
+            const auto work = cohort.verify_work();
+            if (work.physical_rows != 1U || work.max_pass_rows != 1U)
+                throw std::logic_error("one live lane did not use a one-row pass");
             observe(slot, step, pick[0], expected[slot][step]);
             cohort.commit(std::span(keep).first(1U));
         }
@@ -851,11 +854,18 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
         const auto work = cohort.verify_work();
         if (work.passes != slots / physical || work.physical_rows != slots || work.max_pass_rows != physical)
             throw std::logic_error("cohort ran an unexpected physical pass plan");
+#if defined(__HIPCC__)
+        if (wide && exec::resolve_cohort_programs().capture_enabled(MiniForwardBackend::default_step_graphs, true) &&
+            MiniResidentModel::hip_eager_lanes() &&
+            (step == 0U ? work.captures != 1U : work.replays != 1U))
+            throw std::logic_error("wide HIP cohort did not capture and replay its live width");
+#else
         if (wide && decoder.cohort_programs().enabled && MiniForwardBackend::default_step_graphs) {
             if (work.h2d_bytes != std::size_t{physical} * sizeof(exec::CohortTableRow) ||
                 (step == 0U ? work.captures != 1U : work.replays != 1U))
                 throw std::logic_error("wide cohort did not capture and replay its row table");
         }
+#endif
         for (unsigned i = 0; i < slots; ++i) {
             const auto slot = groups[i].lane;
             LaneStep got;
@@ -867,7 +877,6 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
     std::cout << "PASS serve cohort slots=64 physical_rows=" << physical << '\n';
     return 0;
 }
-#endif
 
 inline int greedy_prefix_probe() {
     constexpr unsigned vocabulary = 16U, lanes = core::ResidentGreedy::max_device_pick_rows >= 128U ? 64U : 8U;
@@ -1046,7 +1055,7 @@ int main(int argc, char** argv) {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
                  "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] "
-                 "[--mixed-windows | --wide-mixed-windows]");
+                 "[--mixed-windows | --wide-mixed-windows] [--split-slots | --wide-slots]");
 #if !defined(__HIPCC__)
         if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {
             if (argc != 7)
@@ -1058,9 +1067,7 @@ int main(int argc, char** argv) {
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
         bool served_prefill = false, graph_times = false, mixed_windows = false, wide_mixed_windows = false;
-#if !defined(__HIPCC__)
         bool split_slots = false, wide_slots = false;
-#endif
         unsigned held_back = 0;  // --served-held-back CHUNK
         bool held_back_levers = false, held_back_incumbent = false;
         std::vector<unsigned> prompt_lengths(inkling2::test::kServedPrompt.begin(), inkling2::test::kServedPrompt.end());
@@ -1072,10 +1079,8 @@ int main(int argc, char** argv) {
             else if (option == "--graph-times") graph_times = true;
             else if (option == "--mixed-windows") mixed_windows = true;
             else if (option == "--wide-mixed-windows") wide_mixed_windows = true;
-#if !defined(__HIPCC__)
             else if (option == "--split-slots") split_slots = true;
             else if (option == "--wide-slots") wide_slots = true;
-#endif
             else if (option == "--served-held-back" && i + 1 < argc)
                 held_back = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--held-back-levers") held_back_levers = true;
@@ -1091,9 +1096,9 @@ int main(int argc, char** argv) {
         if (held_back != 0U)
             return inkling2::test::served_held_back(argv[1], storage, prompt_lengths, held_back, held_back_levers,
                                                     held_back_incumbent);
-#if !defined(__HIPCC__)
         if (split_slots && wide_slots) throw std::invalid_argument("choose one slot pass plan");
         if (split_slots || wide_slots) return inkling2::test::split_slot_lanes(argv[1], storage, wide_slots);
+#if !defined(__HIPCC__)
         inkling2::MiniWeightOptions options;
         options.tier.profile = profile::Name::fast;
         const auto activations = inkling2::admit_mini_moe_w4a4(inkling2::resolve_mini_profile(options, true), "cuda");

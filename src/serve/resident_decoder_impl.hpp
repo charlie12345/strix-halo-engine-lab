@@ -703,16 +703,19 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
     last_logit_rows_ = 0U;
     pending_scores_ = {};  // every forward below rewrites hidden_
     groups_.clear();
+    if (slots.size() == 1U) {
+        // A single row uses its step replay without building a cohort descriptor.
+        auto& state = slots_.at(slots.front())->state();
+        validate_inputs(state, ids, {});
+        top[0] = append(state, ids, true, {}, ResidentAppendKind::decode, {}, nullptr, reads_scores);
+        last_logit_rows_ = async_decode_.pending() ? 0U : 1U;
+        decode_slot_work_.physical_rows = decode_slot_work_.max_pass_rows = decode_slot_work_.passes = 1U;
+        return;
+    }
     for (std::size_t row = 0; row < slots.size(); ++row) {
         auto& state = slots_.at(slots[row])->state();
         validate_inputs(state, ids.subspan(row, 1U), {});
         groups_.push_back({&state, {state.committed(), 1U}});
-    }
-    if (groups_.size() == 1U) {
-        top[0] = append(*groups_[0].state, ids, true, {}, ResidentAppendKind::decode, {}, nullptr, reads_scores);
-        last_logit_rows_ = async_decode_.pending() ? 0U : 1U;
-        decode_slot_work_.physical_rows = decode_slot_work_.max_pass_rows = decode_slot_work_.passes = 1U;
-        return;
     }
     taps_skip_group(slots);  // the grouped passes store no taps (decode_slots)
 
@@ -740,6 +743,10 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                                              screen_ ? screen_->max_lanes() : 0U);
         Forward forward(backend_, workspace());
         auto physical_rows = rows;
+        // Short passes can reuse width classes. Wide packed passes use exactly
+        // their live rows, without padding to the reservation or declining replay.
+        const auto replay_capacity = backend_.packed_decode() && rows <= kCohortPassRows
+            ? std::min(decode_rows_, kCohortPassRows) : rows;
         const auto pass_slots = slots.subspan(first, rows);
         const bool can_advance = !reads_scores && rows == lanes &&
             backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots);
@@ -775,8 +782,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                 backend_.programs().finish();
             }
         }, [&] {
-            const auto capacity = backend_.packed_decode() ? std::min(decode_rows_, kCohortPassRows) : rows;
-            physical_rows = submit_hip_cohort(pass_slots, pass_ids, groups, kind, lanes, capacity, [&](unsigned width) {
+            physical_rows = submit_hip_cohort(pass_slots, pass_ids, groups, kind, lanes, replay_capacity, [&](unsigned width) {
                 if (width == rows) {
                     forward.run_batch(groups, rows, embeddings, hidden, [&] {
                         embed(pass_ids, embeddings, rows, kind, lanes);

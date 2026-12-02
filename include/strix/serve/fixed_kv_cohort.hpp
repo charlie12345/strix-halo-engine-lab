@@ -158,6 +158,7 @@ struct ServedLanePolicy {
     bool native_block_round = false;
     bool automatic_block = false;
     bool wide_named_block = false;
+    bool exact_schedule = false;
     LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
 
     [[nodiscard]] std::uint32_t limit(bool verify_matches_decode, std::uint32_t slots,
@@ -191,7 +192,7 @@ struct ServedLanePolicy {
     const bool served_block = spec::served_block_verify_enabled(block.enabled());
     return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
             .native_block_round = live > 1U && (automatic || explicit_round), .automatic_block = automatic,
-            .wide_named_block = wide_named, .cost_policy = cost_policy};
+            .wide_named_block = wide_named, .exact_schedule = exact_schedule, .cost_policy = cost_policy};
 }
 
 [[nodiscard]] inline ServedLanePolicy admit_served_lane_policy(ServedLanePolicy policy, const CohortBackend& backend,
@@ -201,6 +202,10 @@ struct ServedLanePolicy {
     policy.max_live = policy.limit(verify_matches_decode, backend.lanes(),
                                    std::min(backend.max_round_verify_rows(), backend.rows_per_round()));
     if (policy.automatic_block && !native) policy.max_live = 1U;
+    // EXACT, any drafter source: a mixed round needs verify rows beyond one
+    // anchor per lane. Otherwise every round would run the batched verify
+    // pass without room for a draft, which the plain decode does cheaper.
+    if (policy.exact_schedule && backend.max_round_verify_rows() <= backend.lanes()) policy.max_live = 1U;
     policy.native_block_round = policy.native_block_round && native && policy.max_live > 1U;
     return policy;
 }

@@ -793,6 +793,42 @@ void profile_parity() {
                 "the cost gate off arm keeps the singleton and does not reserve mixed drafting");
         require(lane_policy(named, true, 64U).cost_policy == sv::LaneCostPolicy::legacy,
                 "a named drafter preserves its explicit admission");
+        {
+            // EXACT admission, any drafter source: a mixed round needs verify
+            // rows beyond one anchor per lane (the C1/C8 64-row verify trap).
+            struct RoomBackend final : sv::CohortBackend {
+                std::uint32_t slots = 8U, verify_rows = 8U;
+                std::uint32_t lanes() const override { return slots; }
+                std::uint32_t rows_per_forward() const override { return 64U; }
+                std::uint32_t rows_per_round() const override { return 64U; }
+                std::uint32_t max_round_verify_rows() const override { return verify_rows; }
+                std::uint32_t max_positions() const override { return 4096U; }
+                bool device_drafts() const override { return true; }
+                void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {}
+                void verify(std::span<const sv::CohortGroup>, std::span<const std::uint32_t>,
+                            std::span<std::uint32_t>) override {}
+                void commit(std::span<const std::uint32_t>) override {}
+                void release(std::uint32_t) override {}
+            };
+            set_env(mixed_switch, "1");
+            set_env(block_switch, "1");
+            for (const auto exact : {false, true}) {
+                const auto policy = sv::resolve_served_lane_policy(true, named, 8U, true, exact);
+                require(policy.exact_schedule == exact && policy.max_live > 1U,
+                        "a named drafter requests mixed rounds in every tier");
+                RoomBackend tight;
+                const auto tight_admitted = sv::admit_served_lane_policy(policy, tight, true, true);
+                require(exact ? tight_admitted.max_live == 1U && !tight_admitted.native_block_round
+                              : tight_admitted.max_live > 1U,
+                        "EXACT declines mixed rounds whose verify pass has no row beyond the anchors");
+                RoomBackend roomy;
+                roomy.verify_rows = 64U;
+                require(sv::admit_served_lane_policy(policy, roomy, true, true).max_live > 1U,
+                        "a verify pass with draft room keeps the mixed rounds in every tier");
+            }
+            set_env(mixed_switch, nullptr);
+            set_env(block_switch, nullptr);
+        }
         set_env(cost_switch, "1");
         set_env("STRIX_SERVE_BLOCK_VERIFY", "0");
         const auto block_off = lane_policy(discovered, false, 32U);

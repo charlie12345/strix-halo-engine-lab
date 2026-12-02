@@ -4,17 +4,20 @@
 // from DRAM, not L2. Every geometry must give the activation and output bytes of the one-column geometry (bitwise);
 // then us per launch, registers and local memory per variant. --check-only = identity only.
 // --grouped measures the complete grouped decode schedule at serving widths.
+// --grouped --format mxfp8|nvfp4 selects one process arm for interleaved timing.
 
 #include "moe_core/microscaled_grouped_decode.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -101,8 +104,10 @@ Buffers make(std::uint64_t& expert_bytes, unsigned rows = r1::kMaxRows, bool sha
     }
     std::uniform_real_distribution<float> u(-1.0F, 1.0F), w(0.05F, 0.3F);
     std::vector<float> weights(rows * kTop), input(std::size_t{rows} * kHidden);
-    for (auto& x : weights) x = w(rng);
-    for (auto& x : input) x = u(rng);
+    std::mt19937 input_rng(19937U);
+    auto& activations = rows == r1::kMaxRows ? rng : input_rng;
+    for (auto& x : weights) x = w(activations);
+    for (auto& x : input) x = u(activations);
     b.weights = upload(weights);
     b.input = upload(input);
     check(cudaMalloc(&b.output, sizeof(float) * rows * kHidden), "malloc");
@@ -259,15 +264,23 @@ void run_grouped_format(int iters, bool check_only, bool shared_routes) {
             check(r1::launch_grouped_decode<F, kTop>(args, rows, scratch.activations, nullptr), "grouped");
         };
         const bool compare = F == MatrixFormat::nvfp4 && rows > 1U;
-        if (compare) {
+        if (compare || check_only) {
+            const auto poison = [&] {
+                check(cudaMemset(b.activation, 0xff, std::size_t{rows} * kTop * kInter * sizeof(std::uint16_t)),
+                      "poison activations");
+                check(cudaMemset(b.output, 0xff, std::size_t{rows} * kHidden * sizeof(float)), "poison output");
+            };
+            poison();
             launch(false, 0U);
             const auto reference = read_output(b, rows);
-            check(cudaMemset(b.activation, 0xa5, reference.activation.size() * sizeof(std::uint16_t)),
-                  "poison activations");
-            check(cudaMemset(b.output, 0xa5, reference.output.size() * sizeof(float)), "poison output");
-            launch(true, 0U);
+            poison();
+            launch(compare, 0U);
             const auto candidate = read_output(b, rows);
-            const bool equal = same_output(reference, candidate);
+            const bool equal = std::all_of(reference.output.begin(), reference.output.end(),
+                                           [](float value) { return std::isfinite(value); }) &&
+                               std::find(reference.activation.begin(), reference.activation.end(), 0xffffU) ==
+                                   reference.activation.end() &&
+                               same_output(reference, candidate);
             std::printf("BITS grouped %s rows=%u routes=%s %s\n", format, rows, distribution, equal ? "EQUAL" : "DIFF");
             g_fail |= !equal;
         }
@@ -299,15 +312,27 @@ int main(int argc, char** argv) {
     int iters = 200;
     bool check_only = false;
     bool grouped = false;
+    std::string_view format;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--check-only")) check_only = true;
         else if (!std::strcmp(argv[i], "--grouped")) grouped = true;
+        else if (!std::strcmp(argv[i], "--format") && i + 1 < argc) format = argv[++i];
+        else {
+            std::fprintf(stderr, "expected --iters N, --check-only, --grouped or --format mxfp8|nvfp4\n");
+            return 2;
+        }
+    }
+    if (!format.empty() && (!grouped || (format != "mxfp8" && format != "nvfp4"))) {
+        std::fprintf(stderr, "--format mxfp8|nvfp4 requires --grouped\n");
+        return 2;
     }
     if (grouped) {
         for (const bool shared_routes : {false, true}) {
-            run_grouped_format<MatrixFormat::nvfp4>(iters, check_only, shared_routes);
-            if (!check_only) run_grouped_format<MatrixFormat::mxfp8>(iters, check_only, shared_routes);
+            if (format.empty() || format == "nvfp4")
+                run_grouped_format<MatrixFormat::nvfp4>(iters, check_only, shared_routes);
+            if (format == "mxfp8" || (format.empty() && !check_only))
+                run_grouped_format<MatrixFormat::mxfp8>(iters, check_only, shared_routes);
         }
     } else {
         std::printf("GEOMETRY default g%u d%u\n", r1::detail::kGateColumns, r1::detail::kDownColumns);

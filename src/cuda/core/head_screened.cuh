@@ -80,6 +80,12 @@ inline bool stage_pdl_enabled() {
            !cuda_core::explicit_graph_edges && cuda_core::pdl_enabled();
 }
 
+inline bool stage_stream_weights_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// Every dependent block waits before reading lane flags or touching scratch.
 template <bool Pdl>
 __device__ __forceinline__ void enter_stage() {
     if constexpr (Pdl) (void)cuda_core::resident_tail::enter();
@@ -413,23 +419,21 @@ cudaError_t pass1_form(const Launch& a, const Parts& p, cudaStream_t stream, boo
             return cudaGetLastError();
         }
     };
-    static const bool streaming = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS", false, EnvFlagMatch::exact);
     // Multiple lane groups scan the same plane. Keep the incumbent cache policy
     // whenever the next group can reuse the code lines from this group.
-    const bool stream_weights = streaming && groups == 1U;
-    const auto select = [&]<unsigned Lanes, bool Pdl>() {
-        return stream_weights ? run.template operator()<Lanes, Pdl, true>()
-                              : run.template operator()<Lanes, Pdl, false>();
-    };
+    const bool stream_weights = stage_stream_weights_enabled() && groups == 1U;
     const bool pdl = stage_pdl_enabled();
-    const auto select_pdl = [&]<unsigned Lanes>() {
-        return pdl ? select.template operator()<Lanes, true>() : select.template operator()<Lanes, false>();
+    const auto select = [&]<unsigned Lanes>() {
+        if (pdl) return stream_weights ? run.template operator()<Lanes, true, true>()
+                                      : run.template operator()<Lanes, true, false>();
+        return stream_weights ? run.template operator()<Lanes, false, true>()
+                              : run.template operator()<Lanes, false, false>();
     };
     switch (per_group) {
-    case 1U: return select_pdl.template operator()<1U>();
-    case 2U: return select_pdl.template operator()<2U>();
-    case 4U: return select_pdl.template operator()<4U>();
-    case 8U: return select_pdl.template operator()<8U>();
+    case 1U: return select.template operator()<1U>();
+    case 2U: return select.template operator()<2U>();
+    case 4U: return select.template operator()<4U>();
+    case 8U: return select.template operator()<8U>();
     default: return cudaErrorInvalidValue;
     }
 }

@@ -180,9 +180,11 @@ int main(int argc, char** argv) try {
         const Graph fixture;
         if (argc > 1) {
             const std::string_view mode(argv[1]);
-            if (mode != "--packed-head" && mode != "--packed-head-bench")
-                throw std::invalid_argument("expected --packed-head or --packed-head-bench");
-            strix::test::packed_head_fixture(lp::TensorWeight::int8_row, fixture.stream, mode == "--packed-head-bench");
+            const bool q6 = mode == "--packed-head-q6";
+            if (!q6 && mode != "--packed-head" && mode != "--packed-head-bench")
+                throw std::invalid_argument("expected --packed-head, --packed-head-q6 or --packed-head-bench");
+            const auto format = q6 ? lp::TensorWeight::w6_group32 : lp::TensorWeight::int8_row;
+            strix::test::packed_head_fixture(format, fixture.stream, mode == "--packed-head-bench");
             return 0;
         }
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,

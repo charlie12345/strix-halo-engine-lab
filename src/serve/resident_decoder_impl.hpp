@@ -1423,7 +1423,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
         Model::screened_pick(head_.reason, screen_.has_value(), kind, pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
-        backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U));
+        backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U), !lowbit);
     if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_)) {
         backend_.programs().abandon_step_capture();
         screened_graph_ = screened;

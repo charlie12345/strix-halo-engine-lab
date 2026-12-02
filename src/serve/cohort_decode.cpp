@@ -2502,7 +2502,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const bool advance_greedy = decode_advance_enabled() && !round.lookahead.empty() &&
         riders.empty() && waiting_.empty() && external_queued == 0U && tokens.size() == n &&
-        (!backend_.live_decode_weight_routes() || n > 1U) &&
+        (!backend_.live_decode_weight_routes() || backend_.incumbent_decode_weight_route()) &&
         std::ranges::none_of(lanes_, [](const auto& lane) { return lane && (lane->prompt_left() || lane->first_due); }) &&
         std::ranges::all_of(run, [&](const Lane* lane) {
             return !lane->sampler && !lane->request.selection && !lane->speculator && !lane->drafter &&

@@ -232,6 +232,11 @@ public:
         live_decode_weights_ = live_decode;
     }
     [[nodiscard]] bool live_decode_weight_routes() const override { return live_decode_weights_; }
+    [[nodiscard]] bool incumbent_decode_weight_route() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.incumbent_decode_weight_route(); })
+            return decoder_->incumbent_decode_weight_route();
+        return false;
+    }
     [[nodiscard]] bool supports_decode_independent_prompt_kv() const override {
         if constexpr (requires(const Decoder& decoder) { decoder.supports_decode_independent_prompt_kv(); })
             return decoder_->supports_decode_independent_prompt_kv();

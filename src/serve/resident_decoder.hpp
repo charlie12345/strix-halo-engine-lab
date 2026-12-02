@@ -380,8 +380,12 @@ public:
     // Ordinary prompt pieces and incumbent wide decode can use their own KV paths.
     void bind_decode_only_weight_routes() noexcept { decode_only_weight_routes_ = true; }
 
+    [[nodiscard]] bool incumbent_decode_weight_route() const {
+        return decode_only_weight_routes_ && !backend_.lowbit_applies(ResidentAppendKind::decode, 1U);
+    }
+
     [[nodiscard]] bool supports_decode_independent_prompt_kv() const {
-        return decode_only_weight_routes_ && !lowbit_timing_ && layout_.kv_form() == kv::Form::bf16 &&
+        return decode_only_weight_routes_ && layout_.kv_form() == kv::Form::bf16 &&
             layout_.host_kv_elements_per_plane() == 0U &&
             paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows;
     }
@@ -432,8 +436,8 @@ public:
     [[nodiscard]] std::uint64_t slot_prefix_bytes(unsigned slot, std::uint64_t rows) {
         auto& owner = *slots_.at(slot);
         const auto* state = owner.active_state();
-        if (layout_.kv_form() != kv::Form::bf16 || lowbit_timing_ ||
-            (calibrated_decode_ && !supports_decode_independent_prompt_kv()) ||
+        if (layout_.kv_form() != kv::Form::bf16 ||
+            ((lowbit_timing_ || calibrated_decode_) && !supports_decode_independent_prompt_kv()) ||
             !state || state->poisoned() || state->staged() || rows == 0U ||
             rows % attn::kv_grouped_rows::prefix_page_rows != 0U || rows != state->committed())
             return 0U;
@@ -1685,18 +1689,24 @@ private:
         return lowbit_timing_->select(phase, context, lanes, rows, prefill_rows_, route);
     }
 
+    // A selector for a decode-only pack has no effect on a BF16 pass.
+    [[nodiscard]] bool has_incumbent_weight_timing() const {
+        return lowbit_timing_ && !decode_only_weight_routes_;
+    }
+
     void select_lowbit_arithmetic(ResidentAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
-        if (lowbit_timing_) backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, lanes, rows));
+        if (lowbit_timing_ && (!decode_only_weight_routes_ || backend_.lowbit_applies(kind, rows)))
+            backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(kind, context, lanes, rows));
     }
 
     void select_lowbit_cohort(std::span<const AppendGroup> groups, unsigned lanes) {
-        if (!lowbit_timing_) return;
+        if (!lowbit_timing_ || incumbent_decode_weight_route()) return;
         const auto context = groups.front().state->committed();
         const bool uniform = std::ranges::all_of(groups, [context](const auto& group) {
             return group.state->committed() == context;
         });
-        select_lowbit_arithmetic(ResidentAppendKind::decode, uniform ? context + 1U : 0U,
-                                 lanes, static_cast<unsigned>(groups.size()));
+        backend_.set_lowbit_arithmetic(resolve_lowbit_arithmetic(ResidentAppendKind::decode,
+            uniform ? context + 1U : 0U, lanes, static_cast<unsigned>(groups.size())));
     }
 
     [[nodiscard]] static unsigned checked_pick(unsigned selected) {
@@ -1723,9 +1733,10 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent_cohort = false) {
-        const bool stable_image = !calibrated_decode_ || (decode_only_weight_routes_ && incumbent_cohort);
-        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() || !stable_image || lowbit_timing_ ||
+    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent = false) {
+        const bool stable_image = decode_only_weight_routes_ ? incumbent : !calibrated_decode_;
+        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() ||
+            !stable_image || has_incumbent_weight_timing() ||
             !draft_taps_.span().empty() || cohort_tap_rows_ != 0U || speculative_round_draft_) return false;
         async_rows_.clear();
         for (const auto slot : slots) {
@@ -2084,7 +2095,7 @@ private:
         GroupFacts facts;
         facts.emits_first_route = served_cli_route_ && prefill_emits_first();
         facts.decode_rows = decode_rows_;
-        facts.lowbit_timing = static_cast<bool>(lowbit_timing_);
+        facts.lowbit_timing = has_incumbent_weight_timing();
         facts.compact_prompt_weights = backend_.lowbit_applies(ResidentAppendKind::prefill, Model::group_solo_rows + 1U);
         // Static integer projections are load-wide. Request-scoped classes are checked per candidate.
         facts.integer_class = backend_.integer_prefill() || (!sliced_prefill_group_ && !prompt_integer_rows_ &&

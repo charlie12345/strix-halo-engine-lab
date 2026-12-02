@@ -553,6 +553,9 @@ public:
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,
                                                             std::span<const std::uint32_t>) const noexcept { return 0; }
+    // Whether the selected live route uses the incumbent decode image.
+    // Called after the route has been applied, before arming decode lookahead.
+    [[nodiscard]] virtual bool incumbent_decode_weight_route() const { return false; }
 };
 
 struct CohortRequest;

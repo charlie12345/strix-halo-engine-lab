@@ -988,7 +988,9 @@ void ResidentDecoder<Binding>::decode_split_slots(std::span<const unsigned> slot
             device::native::copy(split_scores_.data() + ::strix::head::logit_row_offset(first, kLogitPitch),
                            logits_.data(), std::size_t{rows} * kLogitPitch * sizeof(float),
                            device::native::device_to_device, stream_.get());
-            device::native::synchronize(stream_.get());
+            // Same-stream ordering protects logits_ from the next pass. Let its host
+            // setup overlap this copy. Retire the last copy before publishing any picks.
+            if (first + rows == slots.size()) device::native::synchronize(stream_.get());
         }, [&] {
             for (const auto slot : slots) slots_[slot]->state().poison();
             last_logit_rows_ = 0U;

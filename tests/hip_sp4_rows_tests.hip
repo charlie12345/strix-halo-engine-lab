@@ -171,19 +171,45 @@ void check_grouped(std::mt19937& rng) {
     for (auto& v : x) v = act(rng);
     Buffer<float> dx(x.size());
     dx.upload(x);
+    Buffer<std::uint16_t> bf16(k);
+    bf16.upload(std::vector<std::uint16_t>(k));
+    Buffer<float> bf16_out(max_rows);
     std::vector<std::unique_ptr<Buffer<float>>> grouped, single;
     for (const auto n : outputs) {
         grouped.push_back(std::make_unique<Buffer<float>>(max_rows * n));
         single.push_back(std::make_unique<Buffer<float>>(max_rows * n));
     }
     constexpr unsigned capacity = 7U;  // the attention role count of a resident GQA binding
+    std::uint64_t grouped_digest = 14695981039346656037ULL, single_digest = grouped_digest;
+    const auto digest = [](std::uint64_t& hash, std::span<const float> values) {
+        for (const auto byte : std::as_bytes(values)) {
+            hash ^= std::to_integer<std::uint8_t>(byte);
+            hash *= 1099511628211ULL;
+        }
+    };
     for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 33U}) {
         std::vector<core::ResidentRowProjection> list;
         for (std::size_t p = 0; p < outputs.size(); ++p)
             list.push_back({views[p], static_cast<unsigned>(outputs[p]), grouped[p]->data});
-        hip_check(core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, list, nullptr,
-                                                                  core::LowBitArithmetic::f16_group_scale),
-                  "sp4 grouped");
+        const std::array mixed{list[0], core::ResidentRowProjection{bf16.data, 1U, bf16_out.data}, list[1], list[2]};
+        hip_check(core::dispatch_resident_rows<capacity>(dx.data, k, rows, mixed, hipSuccess, hipErrorInvalidValue,
+            [&](std::span<const core::Bf16RowProjection> run) {
+                core::f16_tile_gemm::Bf16ProjectionGroup<1U> bf16_group{};
+                const auto& projection = run.front();
+                bf16_group.append({projection.weights, projection.outputs, projection.output, false});
+                core::f16_tile_gemm::gemm_bf16_projections(dx.data, rows, k, bf16_group, nullptr);
+                return hipGetLastError();
+            },
+            [&](auto run) {
+                if (run.size() != outputs.size()) return hipErrorInvalidValue;
+                return core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, run, nullptr,
+                                                                       core::LowBitArithmetic::f16_group_scale);
+            },
+            [](auto run) { return run.size() == 1U; },
+            [&](auto run) {
+                return core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, run,
+                                                                      core::LowBitArithmetic::f16_group_scale);
+            }, true), "sp4 grouped across BF16");
         for (std::size_t p = 0; p < outputs.size(); ++p)
             hip_check(core::enqueue_resident_q8_rows(views[p], static_cast<unsigned>(outputs[p]), dx.data, rows,
                                                      single[p]->data, nullptr, core::LowBitArithmetic::f16_group_scale),
@@ -193,6 +219,8 @@ void check_grouped(std::mt19937& rng) {
             std::vector<float> a(rows * outputs[p]), b(rows * outputs[p]);
             grouped[p]->download(a);
             single[p]->download(b);
+            digest(grouped_digest, a);
+            digest(single_digest, b);
             if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)
                 throw std::runtime_error("SP4 grouped projection " + std::to_string(p) + " rows " + std::to_string(rows) +
                                          " differs from the standalone entry");
@@ -202,8 +230,10 @@ void check_grouped(std::mt19937& rng) {
             if (core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, list, refused))
                 throw std::runtime_error("SP4 grouped list admitted without the group-scale form");
     }
+    if (grouped_digest != single_digest) throw std::runtime_error("SP4 grouped digest differs from standalone");
     std::cout << "sp4 grouped check PASS (q/k/v 3072/1024/1024 x " << k << ", bases " << int{m[0].header.base} << '/'
-              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17 and 33 == standalone bitwise)\n";
+              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17 and 33 == standalone bitwise)"
+              << " grouped_digest=" << std::hex << grouped_digest << " standalone_digest=" << single_digest << std::dec << '\n';
 }
 
 // Real packs (--pack PATH [--limit N]): every strix.sp4t entry of a Strix lowbit pack (the first N) through the resident

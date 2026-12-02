@@ -408,6 +408,46 @@ void check_resident_ranges() {
     }
 }
 
+void check_sp4_grouping() {
+    namespace co = strix::core;
+    namespace w = strix::weight;
+    using P = co::ResidentRowProjection;
+    constexpr unsigned width = 128U;
+    alignas(16) const float input[width]{};
+    alignas(16) const std::uint8_t sp4[w::sp::SP4Storage::row_bytes(width)]{};
+    alignas(16) const std::uint8_t q8[w::Q8Storage::row_bytes(width)]{};
+    alignas(16) const std::uint16_t bf16[width]{};
+    float output[5]{};
+    const w::ResidentMatrixView compact{sp4, w::kSP4TWeightStorage, 1U, width, sizeof(sp4)};
+    const w::ResidentMatrixView other{q8, w::kQ8WeightStorage, 1U, width, sizeof(q8)};
+    const std::array list{P{compact, 1U, output}, P{bf16, 1U, output + 1U},
+                          P{compact, 1U, output + 2U}, P{other, 1U, output + 3U},
+                          P{compact, 1U, output + 4U}};
+    const auto run = [&](bool admit_group) {
+        unsigned calls = 0;
+        const auto result = co::dispatch_resident_rows<list.size()>(input, width, 1U, list, 0, 1,
+            [&](auto group) {
+                check(calls++ == 1U && group.size() == 1U && group.front().output == output + 1U,
+                      "SP4 grouping preserves the intervening BF16 projection");
+                return 0;
+            },
+            [&](auto group) {
+                if (calls++ == 0U)
+                    check(group.size() == 3U && group[0].output == output && group[1].output == output + 2U &&
+                              group[2].output == output + 4U, "SP4 group spans BF16 and Q8 runs in member order");
+                else
+                    check(group.size() == 1U && group.front().output == output + 3U,
+                          "SP4 grouping preserves the intervening Q8 projection");
+                return 0;
+            }, [](auto) { return true; },
+            [&](auto group) { return admit_group || !co::is_resident_sp4(group.front()); }, true);
+        check(result == (admit_group ? 0 : 1) && calls == (admit_group ? 3U : 0U),
+              "SP4 grouping preflights the entire list");
+    };
+    run(true);
+    run(false);
+}
+
 void check_bf16_preflight() {
     namespace co = strix::core;
     namespace w = strix::weight;
@@ -794,6 +834,7 @@ int main() {
     check_grouped_fixture_poison();
     check_rows_select_cells();
     check_resident_ranges();
+    check_sp4_grouping();
     check_bf16_preflight();
     check_group_accumulator();
     check_lowbit_schedule_identity<wei::Q4G64Storage>();

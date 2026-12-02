@@ -213,9 +213,10 @@ inline row_transforms::Status enqueue_resident_q8_projections(
         return row_transforms::invalid;
 #if defined(__HIPCC__)
     constexpr auto success = hipSuccess;
-    // Runs of consecutive projections of one storage, in any order of storages: a low-bit run is one launch of its
-    // route, a Q8_0 run above the sweep one tile launch, a Q8_0 run at or below the sweep one sweep per projection.
+    // SP4 members share one launch. Other storages retain their consecutive runs and dispatch rules.
+    bool sp4_launched = false;
     for (std::size_t i = 0; i < projections.size();) {
+        const auto first = i;
         const auto storage = std::get<weight::ResidentMatrixView>(projections[i].weights).storage;
         std::size_t end = i + 1U;
         while (end < projections.size() && std::get<weight::ResidentMatrixView>(projections[end].weights).storage == storage)
@@ -223,11 +224,15 @@ inline row_transforms::Status enqueue_resident_q8_projections(
         const auto run = projections.subspan(i, end - i);
         i = end;
         if (storage == weight::kSP4TWeightStorage) {
-            // One small-M launch for the run, each projection scaled by its tensor's 2^base. Every output column runs
+            if (sp4_launched) continue;
+            sp4_launched = true;
+            std::array<ResidentRowProjection, Capacity> sp4{};
+            const auto group_members = end == projections.size() ? run : gather_resident_sp4(projections.subspan(first), sp4);
+            // One small-M launch, each projection scaled by its tensor's 2^base. Every output column runs
             // the K chain of the standalone SP4 entry (enqueue_resident_lowbit_rows), so each row has its bits.
             f16_tile_gemm::Q8ProjectionGroup<Capacity> group{};
             f16_tile_gemm::small_m::OuterScales<Capacity> outer{};
-            for (const auto& projection : run) {
+            for (const auto& projection : group_members) {
                 const auto& matrix = std::get<weight::ResidentMatrixView>(projection.weights);
                 outer.value[group.count] = std::ldexp(1.0F, matrix.outer_exponent);
                 group.append({matrix.bytes.data(), projection.outputs, projection.output});

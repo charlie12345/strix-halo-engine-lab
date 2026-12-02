@@ -64,7 +64,11 @@ struct MiniResidentGqaBackend : Base {
             [&](std::span<const core::ResidentRowProjection> group) {
                 return core::resident_q8_projections_admitted<MiniProjectionWeights::role_count>(
                     input, width, rows, group, lowbit_arithmetic);
-            });
+            }
+#if defined(__HIPCC__)
+            , /*group_sp4=*/true
+#endif
+        );
     }
 
 #if defined(__HIPCC__)

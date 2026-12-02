@@ -30,6 +30,19 @@ struct ResidentRowProjection {
     float* output;
 };
 
+inline bool is_resident_sp4(const ResidentRowProjection& projection) {
+    const auto* matrix = std::get_if<weight::ResidentMatrixView>(&projection.weights);
+    return matrix && matrix->storage == weight::kSP4TWeightStorage;
+}
+
+// Every member reads the same input. The caller has already checked the whole list for aliasing.
+template <std::size_t Limit>
+std::span<const ResidentRowProjection> gather_resident_sp4(std::span<const ResidentRowProjection> projections,
+                                                          std::array<ResidentRowProjection, Limit>& group) {
+    const auto end = std::copy_if(projections.begin(), projections.end(), group.begin(), is_resident_sp4);
+    return {group.data(), static_cast<std::size_t>(end - group.begin())};
+}
+
 // Byte ranges of resident launches: [a, a + a_bytes) and [b, b + b_bytes) share no byte.
 inline bool disjoint_byte_ranges(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) {
     const ByteRange first{a, a_bytes}, second{b, b_bytes};
@@ -322,16 +335,24 @@ template <std::size_t Limit, class Status, class Bf16, class Compact, class Bf16
 Status dispatch_resident_rows(const float* input, unsigned width, unsigned rows,
                               std::span<const ResidentRowProjection> projections, Status success, Status invalid,
                               const Bf16& bf16, const Compact& compact, const Bf16Admitted& bf16_admitted,
-                              const CompactAdmitted& compact_admitted) {
+                              const CompactAdmitted& compact_admitted, bool group_sp4 = false) {
     if (projections.empty() || projections.size() > Limit ||
         !resident_list_ranges_disjoint(input, width, rows, projections))
         return invalid;
 
     const auto for_each_run = [&](const auto& visit_bf16, const auto& visit_compact) {
         std::array<Bf16RowProjection, Limit> run{};
+        bool sp4_visited = false;
         for (std::size_t i = 0; i < projections.size();) {
             const auto first = i;
-            if (std::holds_alternative<const std::uint16_t*>(projections[i].weights)) {
+            if (group_sp4 && is_resident_sp4(projections[i])) {
+                ++i;
+                if (sp4_visited) continue;
+                sp4_visited = true;
+                std::array<ResidentRowProjection, Limit> sp4{};
+                if (const auto status = visit_compact(gather_resident_sp4(projections.subspan(first), sp4));
+                    status != success) return status;
+            } else if (std::holds_alternative<const std::uint16_t*>(projections[i].weights)) {
                 while (i < projections.size()) {
                     const auto& projection = projections[i];
                     const auto* bits = std::get_if<const std::uint16_t*>(&projection.weights);
@@ -342,8 +363,10 @@ Status dispatch_resident_rows(const float* input, unsigned width, unsigned rows,
                 if (const auto status = visit_bf16(std::span<const Bf16RowProjection>(run).first(i - first));
                     status != success) return status;
             } else {
+                ++i;
                 while (i < projections.size() &&
-                       std::holds_alternative<weight::ResidentMatrixView>(projections[i].weights)) ++i;
+                       std::holds_alternative<weight::ResidentMatrixView>(projections[i].weights) &&
+                       !(group_sp4 && is_resident_sp4(projections[i]))) ++i;
                 if (const auto status = visit_compact(projections.subspan(first, i - first)); status != success)
                     return status;
             }

@@ -174,6 +174,34 @@ struct WideLivePrice {
     double plain_ms = 0.0, steady_ms = 0.0;
     unsigned plain_samples = 0U, steady_samples = 0U;
     unsigned declined = 0U, backoff = first_backoff, probe_rounds = 0U;
+    // While K keeps winning, plain is re-measured every `period` won
+    // rounds by two plain rounds; only the second is a price (the first still
+    // pays the prior K round's successor draft).
+    static constexpr unsigned default_refresh_period = 256U;
+    unsigned since_plain = 0U, refresh_rounds = 0U;
+    bool after_draft = false;
+
+    // Every served wide round, in order. `priced` = the round is a clean
+    // price sample (decode turn, no capture, steady or plain).
+    void observe_round(bool drafted, double ms, bool priced) noexcept {
+        if (priced && (drafted || !after_draft)) observe(drafted, ms);
+        after_draft = drafted;
+        if (!drafted) since_plain = 0U;
+    }
+    // Called on a won K round; true = run this round plain instead.
+    [[nodiscard]] bool plain_refresh_due(unsigned period = default_refresh_period) noexcept {
+        if (refresh_rounds != 0U) {
+            --refresh_rounds;
+            return true;
+        }
+        if (++since_plain < period) return false;
+        since_plain = 0U;
+        refresh_rounds = 1U;
+        return true;
+    }
+    // Served prices replace the startup quote only on both sides at once:
+    // the same statistic (served mean) at the same live width.
+    [[nodiscard]] bool priced() const noexcept { return priced_plain() && priced_steady(); }
 
     void observe(bool drafted, double ms) noexcept {
         if (!(ms > 0.0) || !std::isfinite(ms)) return;

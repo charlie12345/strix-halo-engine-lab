@@ -291,7 +291,19 @@ struct LaneInput {
     std::uint64_t rng_key = 0U;
     bool argmax = false;
     unsigned slot = 0U;
+    // Block rows this lane may store in its ring (StoreIndirectKv live_rows).
+    // A padded lane of a fixed-width pass borrows a live lane's slot, so it
+    // stores nothing; every other lane stores its whole block.
+    unsigned store_rows = ~0U;
 };
+
+// One physical lane of a resident round. Lanes at or past the live count
+// are padding of a fixed-width pass: no proposals and no ring writes.
+[[nodiscard]] STRIX_DFLASH_HD constexpr LaneInput round_lane_input(
+    const RoundDraftNext& lane, bool padded, bool live) noexcept {
+    const auto count = (padded && !lane.frontier.ready) || !live ? 0U : lane.frontier.depth;
+    return {lane.context.anchor, lane.context.frontier, count, 0.0, 0U, false, lane.slot, live ? ~0U : 0U};
+}
 
 struct TapSlice {
     const std::uint16_t* taps;

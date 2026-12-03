@@ -391,6 +391,7 @@ struct StoreBlockLanes {
     attn::lanes::DeviceLaneCaches caches;
     unsigned rows, width;
     unsigned* failure;
+    const LaneInput* inputs;  // optional: per-lane store_rows (padded lanes store nothing)
     __device__ void operator()(std::size_t i) const {
         const auto stride = std::size_t{rows} * width;
         const auto index = block.first_row + i / stride;
@@ -398,14 +399,16 @@ struct StoreBlockLanes {
         const auto first = index * stride;
         const auto position = positions.resolve(index, lane.first_position);
         StoreIndirectKv{keys + first, values + first, lane.keys, lane.values,
-                         &position, nullptr, width, lane.cache_slots, failure}(i % stride);
+                         &position, inputs ? &inputs[index].store_rows : nullptr, width, lane.cache_slots,
+                         failure}(i % stride);
     }
 };
 
 inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bool row_window, unsigned rows,
     std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k, const float* v,
     float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
-    attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {}) {
+    attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {},
+    const LaneInput* inputs = nullptr) {
     const auto launches = attn::lanes::launch_count(lanes.size());
     const unsigned width = kv_heads * kHeadDim;
 #if defined(__HIPCC__)
@@ -417,10 +420,10 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
         const auto block = attn::lanes::make_block(lanes, i);
         const auto elements = std::size_t{block.count} * rows * width;
         if (caches.directory) {
-            transform(elements, StoreBlockLanes<true>{k, v, block, positions, caches, rows, width, store_failure},
+            transform(elements, StoreBlockLanes<true>{k, v, block, positions, caches, rows, width, store_failure, inputs},
                       stream, "store DFlash block lanes");
         } else {
-            transform(elements, StoreBlockLanes<false>{k, v, block, positions, {}, rows, width, store_failure},
+            transform(elements, StoreBlockLanes<false>{k, v, block, positions, {}, rows, width, store_failure, inputs},
                       stream, "store DFlash block lanes");
         }
     }
@@ -1117,10 +1120,9 @@ public:
         const RoundDraftNext* next;
         device_ops::LaneInput* input;
         bool padded;
+        std::size_t live;
         __device__ void operator()(std::size_t i) const {
-            const auto& lane = next[i];
-            const auto count = padded && !lane.frontier.ready ? 0U : lane.frontier.depth;
-            input[i] = {lane.context.anchor, lane.context.frontier, count, 0.0, 0U, false, lane.slot};
+            input[i] = device_ops::round_lane_input(next[i], padded, i < live);
         }
     };
     struct SeedRoundForeground {
@@ -1139,7 +1141,8 @@ public:
     void enqueue_round_drafts(bool capturing, bool resident) {
         auto& round = *round_drafts_;
         const auto physical = round.launch_lanes();
-        device_ops::transform(physical.size(), PrepareRoundInput{round.next.data(), round.input.data(), !round.padded_lanes.empty()},
+        device_ops::transform(physical.size(), PrepareRoundInput{round.next.data(), round.input.data(), !round.padded_lanes.empty(),
+                              round.padded_lanes.empty() ? physical.size() : round.lanes.size()},
                               stream_, "prepare resident round proposals");
         for_each_block_batch(physical, batch_lanes_, [&](auto lanes, std::size_t first) {
             device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
@@ -2095,7 +2098,7 @@ private:
                 offsetof(device_ops::LaneInput, position)} : attn::lanes::DeviceLanePositions{};
             device_ops::attend_blocks(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window, c_.block,
                 attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(),
-                stream_, positions, replay_caches(l, inputs, indirect));
+                stream_, positions, replay_caches(l, inputs, indirect), inputs);
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
                 const auto row = std::size_t{block} * c_.block;

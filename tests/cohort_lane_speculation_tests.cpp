@@ -1697,6 +1697,28 @@ void test_wide_split_price() {
     unsigned after_win = 0U;
     while (!live.probe_due()) ++after_win;
     check(after_win == 7U, "a won round resets the backoff");
+
+    // Served plain after K is not a price; K winning still re-measures plain.
+    WideLivePrice served;
+    served.observe_round(true, 30.0, true);
+    served.observe_round(false, 90.0, true);
+    served.observe_round(false, 50.0, true);
+    served.observe_round(false, 52.0, false);
+    served.observe_round(true, 31.0, true);
+    check(served.plain_samples == 1U && served.plain_ms == 50.0 && served.steady_samples == 2U && !served.priced(),
+          "the plain round after K (successor tail) and unclean rounds are not prices");
+    served.observe_round(false, 70.0, true);
+    served.observe_round(false, 54.0, true);
+    check(served.priced() && served.plain_ms == 52.0, "both sides served = priced");
+    unsigned refresh_at = 0U, refreshes = 0U;
+    for (unsigned round = 1U; round <= 2U * WideLivePrice::default_refresh_period + 2U; ++round) {
+        const bool plain = served.plain_refresh_due();
+        if (plain && ++refreshes == 1U) refresh_at = round;
+        served.observe_round(!plain, plain ? 48.0 : 30.0, true);
+    }
+    check(refresh_at == WideLivePrice::default_refresh_period && refreshes == 4U,
+          "K winning refreshes plain by two plain rounds per period");
+    check(served.plain_samples == 4U, "only the second refresh round is a plain price");
 }
 
 void test_resident_wide_round() {

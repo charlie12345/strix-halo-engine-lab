@@ -159,24 +159,37 @@ and `strix-lane-cost/v1` receipts show the price source and round decisions.
 
 `STRIX_SERVE_WIDE_VERIFY=1` opts into padded resident verification on admitted
 FAST or TURBO routes with a resident DFlash drafter and width-stable target
-arithmetic. The launch uses eight physical rows per lane in buckets M16
-through M512. A request can use an anchor alone when it reaches its token,
-position or tap limit. Sampled requests use an anchor and read its scores
-when the target can retain all score rows for the pass.
+arithmetic. The unset default is off in both tiers until its own timing
+receipt; the startup line `strix-wide-verify/v1` and
+`strix-wide-verify-reservation/v1 status=admitted` show that a run used it.
+On CUDA the admission also needs the resident decode step
+(`STRIX_RESIDENT_DECODE_STEP=1`), a fixed tensor head (W8A8 or A16) and BF16
+KV for the draft/verify graph. The launch uses eight physical rows per lane in
+buckets M16 through M512. Padded lanes borrow a live lane's draft slot but
+never write its draft KV ring. A request can use an anchor alone when it
+reaches its token, position or tap limit. Sampled requests use an anchor and
+read its scores when the target can retain all score rows for the pass.
 
 The owner calibrates once before opening the listener. It freezes prices
-by physical bucket and maximum live context. The three context classes
-end at 128, 512 and 2048 positions, exclusive. Each class has its own cost
-table identity and a bounded quote window governed by
-`STRIX_SERVE_ROUND_WORK_CALIBRATION_MS`. Missing quotes leave that bucket
-and class on plain decode for the life of the owner. The shortest-context
-ladder also warms the graph executables. A cache hit warms the short
-ladder with four-token seeds and skips the medium- and long-context trials.
-Set `STRIX_COST_TABLE_DIR` to reuse the same quotes across service restarts.
-Each published wide quote uses at least four samples per arm and includes a
-cycle with a freshly bound draft context.
-The scheduler uses the lower measured plain cost and the upper measured
-draft cost. The device and context receipts record the table used for a run.
+by physical bucket and context class (the mean live context of the round).
+The three context classes end at 128, 512 and 2048 positions, exclusive.
+Each class has its own cost table identity and a bounded quote window
+governed by `STRIX_SERVE_ROUND_WORK_CALIBRATION_MS`. A bucket and class
+without a quote grants the draft depth; a declined grant is retried with
+backoff. The shortest-context ladder also warms the graph executables. A
+cache hit warms the short ladder with four-token seeds and skips the medium-
+and long-context trials. Set `STRIX_COST_TABLE_DIR` to reuse the same quotes
+across service restarts.
+A startup sweep is plain after a draft round (not recorded), plain after
+plain, a foreground draft round with one cold lane, and a steady draft round.
+Plain and steady keep their fastest of four samples; the foreground surcharge
+keeps its slowest of two. During service, decode turns without prompt rows
+replace both sides of the quote together once each side has two samples at
+the same live width; while the draft keeps winning, two plain rounds every
+256 won rounds re-measure plain (the second is the price).
+`STRIX_SERVE_WIDE_PLAIN_REFRESH` sets that period (minimum 2, which the ids
+gate uses to alternate the two routes); the startup line prints it.
+The device and context receipts record the table used for a run.
 
 The successor draft uses committed taps and can run while the reply copies
 to the host. A new lane or a lane that advanced through plain decode only

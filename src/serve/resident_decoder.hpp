@@ -1433,9 +1433,8 @@ public:
         const char* reason = !grouped_target ? "resident grouped MoE must include verify"
             : Backend::kBackendHip && !hip_fixed ? "HIP requires the fixed FAST resident arithmetic"
             : !Backend::kBackendHip && !row_split ? "CUDA requires admitted resident row-split attention"
-            : !Backend::kBackendHip && (!decode_step_.wide_verify_identity() ||
-                head_policy().fixed_identity() != kResidentFixedInt8HeadIdentity ||
-                !has_tensor_head()) ? "CUDA requires the fixed resident step and W8A8 head"
+            : !Backend::kBackendHip && (!has_tensor_head() || !head_policy().fixed_int8() ||
+                !decode_step_.wide_verify_identity(true)) ? "CUDA requires the fixed resident step and a fixed tensor head"
             : nullptr;
         if (reason) {
             decline_wide_verify(reason);

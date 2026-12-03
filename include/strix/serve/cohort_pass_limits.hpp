@@ -29,6 +29,14 @@ struct WideVerifyPlan {
     static constexpr unsigned lane_rows = 1U + max_drafts;
     static constexpr unsigned max_lanes = max_rows / lane_rows;
     static constexpr auto control = "STRIX_SERVE_WIDE_VERIFY";
+    // Zero-flag default per tier {FAST, TURBO}: data, flipped only by the
+    // AB+BA C1/C8/C32/C64 receipt of its own route (rf_wide5-TICKET). With
+    // the switch unset the admission below still decides; an admitted plan
+    // prints strix-wide-verify/v1 and the reservation receipt at startup.
+    static constexpr bool default_on_fast = false, default_on_turbo = false;
+    [[nodiscard]] static constexpr bool default_on(profile::Name tier) noexcept {
+        return tier == profile::Name::fast ? default_on_fast : tier == profile::Name::turbo && default_on_turbo;
+    }
     unsigned rows = 0U;
     unsigned tap_rows = 0U;
 
@@ -57,7 +65,7 @@ struct WideVerifyPlan {
 
     [[nodiscard]] static WideVerifyPlan from_env(profile::Name tier, Admission input, unsigned capacity,
                                                std::string_view model) {
-        if (!envcfg::flag(control, false, EnvFlagMatch::exact)) return {};
+        if (!envcfg::flag(control, default_on(tier), EnvFlagMatch::exact)) return {};
         const char* reason = tier != profile::Name::fast && tier != profile::Name::turbo ? "requires FAST or TURBO"
             : input.slots < 2U ? "requires at least two resident slots"
             : !input.packed_target ? "requires packed target decode"

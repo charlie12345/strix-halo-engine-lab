@@ -69,8 +69,11 @@ struct ResidentDecodeStepPlan {
     bool async{};
     bool draft{};
 
-    [[nodiscard]] constexpr bool wide_verify_identity() const noexcept {
-        return enabled && moe && head && attention && graphs && draft;
+    // Wide verification needs every width-dependent route fixed. The head is
+    // fixed either by the step's own W8A8 binding or by a separately bound
+    // fixed tensor head (W8A8 or A16: one arithmetic for any row count).
+    [[nodiscard]] constexpr bool wide_verify_identity(bool fixed_tensor_head = false) const noexcept {
+        return enabled && moe && (head || fixed_tensor_head) && attention && graphs && draft;
     }
 
     [[nodiscard]] constexpr bool block_scaled() const noexcept { return moe && turbo; }

@@ -687,6 +687,52 @@ void test_selectorless_batch_scores() {
            "selector scores or a completed unary copy use edge storage");
 }
 
+// A fixed-width pass pads with lanes that borrow the first live lane's slot
+// at position 0. Their block store must leave that lane's ring untouched,
+// even when the live lane's own block maps to the same ring slots.
+void test_padded_lanes_keep_live_ring() {
+    using strix::spec::RoundDraftNext;
+    constexpr unsigned block = 8U, width = 4U, slots = 24U;
+    const auto digest = [](const std::array<std::uint16_t, slots * width>& ring) {
+        std::uint64_t h = 1469598103934665603ULL;
+        for (const auto v : ring) h = (h ^ v) * 1099511628211ULL;
+        return h;
+    };
+    for (const unsigned frontier : {3U, 30U}) {
+        RoundDraftNext live{};
+        live.context.anchor = 7U;
+        live.context.frontier = frontier;
+        live.frontier.ready = true;
+        live.frontier.depth = 7U;
+        live.slot = 2U;
+        RoundDraftNext pad{};
+        pad.slot = live.slot;
+        const std::array inputs{round_lane_input(live, true, true), round_lane_input(pad, true, false),
+                                round_lane_input(live, false, true)};
+        expect(inputs[0].count == 7U && inputs[0].store_rows >= block, "live lane drafts and stores its block");
+        expect(inputs[1].count == 0U && inputs[1].store_rows == 0U && inputs[1].slot == live.slot,
+               "padded lane borrows the slot but neither drafts nor stores");
+        expect(inputs[2].count == 7U && inputs[2].store_rows == ~0U, "an unpadded pass stores every lane");
+
+        std::array<float, 2U * block * width> rows{};
+        for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<float>(i < block * width ? 1 + i : 1000 + i);
+        std::array<std::uint16_t, slots * width> ring_k{}, ring_v{};
+        unsigned failure = 0U;
+        const auto store = [&](unsigned lane, const unsigned* live_rows) {
+            const auto position = inputs[lane].position;
+            run(block * width, StoreIndirectKv{rows.data() + lane * block * width, rows.data() + lane * block * width,
+                ring_k.data(), ring_v.data(), &position, live_rows, width, slots, &failure});
+        };
+        store(0U, &inputs[0].store_rows);
+        const auto live_digest = digest(ring_k);
+        store(1U, &inputs[1].store_rows);
+        expect(failure == 0U && digest(ring_k) == live_digest && digest(ring_v) == live_digest,
+               "padded store leaves the live lane's ring digest unchanged");
+        store(1U, nullptr);
+        expect(digest(ring_k) != live_digest, "an unmasked padded store would overwrite the live ring");
+    }
+}
+
 void test_replay_reads_current_lane_metadata() {
     using namespace strix::attn::lanes;
     using namespace strix::serve;
@@ -784,6 +830,7 @@ int main() {
     test_batched_proposals();
     test_selectorless_batch_scores();
     test_replay_reads_current_lane_metadata();
+    test_padded_lanes_keep_live_ring();
     if (failures) {
         std::fprintf(stderr, "spec_dflash_rows_tests: %d failures\n", failures);
         return 1;

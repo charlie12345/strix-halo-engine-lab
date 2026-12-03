@@ -72,7 +72,17 @@ struct RoundWorkCalibration {
 constexpr std::uint32_t max_round_work_width = 64U, max_calibration_depth = 7U, round_price_samples = 2U;
 constexpr unsigned wide_price_samples = 4U, wide_foreground_samples = 2U;
 constexpr std::array wide_context_ends{128U, 512U, 2048U};
-constexpr std::array wide_context_seeds{64U, 256U, 1024U};
+// Class 0 seeds short enough that four plain/foreground/steady sweeps fit
+// before the generated context leaves the class (16 + 16 warm + 4 x 18 < 128).
+constexpr std::array wide_context_seeds{16U, 256U, 1024U};
+
+// Won wide K rounds between two plain re-measurement rounds. The ids gate
+// sets 2 to alternate K and plain on every bucket (startup receipt).
+unsigned wide_plain_refresh_rounds() {
+    static const auto rounds = envcfg::number<unsigned>("STRIX_SERVE_WIDE_PLAIN_REFRESH",
+        WideLivePrice::default_refresh_period, 2U, 1U << 20U);
+    return rounds;
+}
 
 std::size_t wide_context_class(std::uint64_t position) {
     return static_cast<std::size_t>(std::ranges::upper_bound(wide_context_ends, position) - wide_context_ends.begin());
@@ -112,7 +122,8 @@ StartupWorkTable read_startup_work_prices(const CostTableCache& cache, std::span
     for (const auto& [name, price] : saved.entries) {
         const bool foreground_entry = wide.rows != 0U && name.starts_with("f.");
         if ((!foreground_entry && !name.starts_with("r.")) ||
-            price.samples < (wide.rows != 0U ? wide_price_samples : round_price_samples)) return {};
+            price.samples < (foreground_entry ? wide_foreground_samples
+                             : wide.rows != 0U ? wide_price_samples : round_price_samples)) return {};
         std::string_view fields(name);
         fields.remove_prefix(2U);
         std::array<std::uint32_t, 4> shape{};
@@ -1000,8 +1011,9 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
             profile::decline_regime("decode", config_.prompt_slice, n), "no-frozen-cost-table"}, std::cerr);
     }
     if (wide_verify && config_.round_calibration_vocabulary != 0U)
-        std::fprintf(stderr, "strix-wide-verify/v1 bucket_max=%u pricing=%s\n", step_scratch_->wide_verify.rows,
-                     wide_pricing ? "startup" : "plain");
+        std::fprintf(stderr, "strix-wide-verify/v1 bucket_max=%u pricing=%s plain_refresh=%u\n",
+                     step_scratch_->wide_verify.rows,
+                     wide_pricing ? "startup" : "plain", wide_plain_refresh_rounds());
     if (bound_mixed_arithmetic && !wide_verify) {
         step_scratch_->startup_pricing = !config_.deterministic_mixed_rounds && n > 1U &&
             config_.round_calibration_vocabulary != 0U &&
@@ -1198,8 +1210,9 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
         else for (const auto depth : {1U, 2U, 4U, cap})
             if (depth <= cap && depth > arms.back()) arms.push_back(depth);
         const std::uint32_t sweeps = wide_pricing ? 2U * wide_price_samples : 4U;
-        // A wide sweep is plain, foreground K, steady K.
-        const auto outputs = 2U + sweeps * (wide_pricing ? 1U + 2U * (1U + cap)
+        // A wide sweep is plain (drains the prior K successor), plain (kept),
+        // foreground K, steady K.
+        const auto outputs = 2U + sweeps * (wide_pricing ? 2U + 2U * (1U + cap)
             : std::accumulate(arms.begin(), arms.end(), 0U,
                 [](std::uint32_t count, std::uint32_t depth) { return count + 1U + depth; }));
         const auto warm_outputs = wide_pricing ? 2U * (cap + 1U) : 0U;
@@ -1285,17 +1298,20 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
                 }
             }
             if (quote_needed && wide_pricing && probe.wide_ready) {
-                // plain, foreground K (after plain, one lane forced cold), steady K (after K).
-                for (std::uint32_t turn = 0U; turn < 3U * sweeps && !expired() && !complete_samples() &&
+                // plain after K (unrecorded: it still pays the prior steady
+                // round's successor draft), plain after plain (kept),
+                // foreground K (after plain, one lane forced cold), steady K.
+                for (std::uint32_t turn = 0U; turn < 4U * sweeps && !expired() && !complete_samples() &&
                      trial.live() == width; ++turn) {
-                    const auto phase = turn % 3U;
+                    const auto step = turn % 4U;
+                    const auto phase = step == 0U ? 0U : step - 1U;
                     probe.depth = phase == 0U ? 0U : cap;
-                    if (phase == 1U) backend_.admit_round_draft_lane((turn / 3U) % width);
+                    if (phase == 1U) backend_.admit_round_draft_lane((turn / 4U) % width);
                     probe.sample = {};
                     exec::GraphCaptureWatch capture;
                     trial.step();
                     const auto& sample = probe.sample;
-                    if (capture.captured() || sample.width != width || sample.depth != probe.depth ||
+                    if (step == 0U || capture.captured() || sample.width != width || sample.depth != probe.depth ||
                         !(sample.ms > 0.0) || !std::isfinite(sample.ms) || sample.context_band != *wide_class)
                         continue;
                     auto& price = phase == 1U ? foreground_price : prices[phase == 0U ? 0U : 1U];
@@ -1397,7 +1413,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
                     "." + std::to_string(quote.verify_passes), {quote.ms, min_samples});
                 cache->record("f." + std::to_string(width) + "." + std::to_string(quote.depth) + "." +
                     std::to_string(quote.verify_rows) + "." + std::to_string(quote.verify_passes),
-                    {quote.foreground_ms, wide_price_samples});
+                    {quote.foreground_ms, wide_foreground_samples});
             }
             if (cache->store()) {
                 auto saved = read_startup_work_prices(*cache, widths, wide);
@@ -3655,13 +3671,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             // draft in the foreground, spread over the rounds that repay it.
             // Served rounds replace either side of the startup quote. With no
             // quote K is granted; a declined K is retried with backoff.
-            auto& live = round.wide_live[{wide_context, wide_bucket}];
-            work_plain_ms = live.priced_plain() ? live.plain_ms : work_band.plain_ms;
+            auto& live = round.wide_live[{wide_context, width}];
+            work_plain_ms = live.priced() ? live.plain_ms : work_band.plain_ms;
             if (!candidates.empty()) {
                 const auto& candidate = candidates.front();
                 std::array<RoundWorkQuote, 1> quote{wide_priced ? work_band.drafts.front()
                     : RoundWorkQuote{candidate.shape.depth, wide_bucket, 1U, 0.0, 0.0}};
-                if (live.priced_steady()) quote.front().ms = live.steady_ms;
+                if (live.priced()) quote.front().ms = live.steady_ms;
                 std::uint32_t foreground_lanes = 0U;
                 double remaining_tokens = 0.0;
                 for (std::size_t k = 0; k < n; ++k) {
@@ -3684,6 +3700,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                             round_work_quote_ms(quote.front(), priced.foreground_share), candidate.expected};
                         wide_reason = "wide-probe";
                     } else wide_reason = "wide-plain";
+                }
+                // A granted K (priced or default) re-measures plain now and then.
+                if (measured_choice.shape.depth != 0U && !measured_choice.probe &&
+                    live.plain_refresh_due(wide_plain_refresh_rounds())) {
+                    measured_choice = {};
+                    wide_reason = "wide-plain-refresh";
                 }
                 if (speculative_replay_trace())
                     std::fprintf(stderr, "strix-wide-price/v2 decision=%s bucket=%u lanes=%u class=%zu priced=%u "
@@ -3724,9 +3746,6 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         else if (measured_choice.probe_price_limited) lane_cost_reason = "probe-price-limit";
         else lane_cost_reason = probe ? "plain-wins" : "probe-backoff";
     }
-    // A lane leaves this turn with a prepared wide block only if it drafts
-    // in a wide round now; any other decode turn ends its prepared block.
-    for (std::size_t k = 0; k < n; ++k) run[k]->wide_warm = wide_round && draft_cap != 0U && rooms[k] != 0U;
     const bool cap_round_proposals = drafts_on_device && backend_.proposes_in_round() &&
         (price_mixed || (co_forward && config_.unified_token_budget));
     const bool dynamic_depth_available = config_.dynamic_draft_depth && !uniform && draft_cap != 0U &&
@@ -3798,6 +3817,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))) &&
         std::ranges::all_of(std::views::iota(std::size_t{0}, n), resident_eligible) && reserve_resident();
     const bool resident_sampled = resident_drafts && has_sampler && !wide_round;
+    // A lane leaves this turn with a prepared wide block only if it drafts
+    // resident in a wide round now (grant kept, rooms[k] != 0); any other
+    // decode turn ends its prepared block. An eager round clears it below.
+    for (std::size_t k = 0; k < n; ++k)
+        run[k]->wide_warm = wide_round && draft_cap != 0U && rooms[k] != 0U && resident_drafts;
     if (resident_drafts) {
         std::size_t offer = 0;
         for (std::size_t k = 0; k < n; ++k) {
@@ -4503,11 +4527,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // Served prices: a plain wide-eligible round, or a replayed steady K
     // round in which no lane drafted in the foreground. Captures, foreground
     // entries and repaired frontiers are not steady prices.
-    if (wide_round && !startup_trial && !captured && !captured_draft && riders.empty()) {
-        auto& live = round.wide_live[{wide_context, wide_bucket}];
-        if (draft_cap == 0U) live.observe(false, decode_ms);
-        else if (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)
-            live.observe(true, decode_ms);
+    // Prefill turns are excluded: the synchronous prompt work lets the prior
+    // successor draft finish outside decode_ms. Keys are the live width.
+    if (wide_round && draft_cap != 0U && !padded_replay)
+        for (std::size_t k = 0; k < n; ++k) run[k]->wide_warm = false;
+    if (wide_round && !startup_trial) {
+        const bool clean = !captured && !captured_draft && riders.empty() && prompt_rows == 0U;
+        const bool drafted = draft_cap != 0U;
+        round.wide_live[{wide_context, width}].observe_round(drafted, decode_ms, clean &&
+            (!drafted || (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)));
     }
     if (startup_trial && padded_replay && (work.captures != 0U || work.replays != 0U))
         startup_trial->wide_ready = true;

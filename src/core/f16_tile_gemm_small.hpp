@@ -36,7 +36,6 @@ namespace strix::core::f16_tile_gemm::small_m {
 // Row tiles of a row block: 1 or 2 (three tiles per CTA measured slower than three one-tile row blocks, whose re-reads of
 // the panel hit the cache).
 inline constexpr unsigned kWaveColumns = 16U, kMaxRowTiles = 2U, kGroups = 2U, kPrefetch = 2U;
-inline constexpr unsigned kSp4BufferedRows = 8U;
 
 template <unsigned RowTiles>
 struct Schedule {
@@ -50,9 +49,6 @@ struct Schedule {
     };
     struct alignas(16) SingleRowStorage {
         std::uint32_t a[1][kStageK / 2U];
-    };
-    struct alignas(16) ShortRowStorage {
-        std::uint32_t a[kSp4BufferedRows][kPitch];
     };
 };
 
@@ -147,22 +143,19 @@ struct Sp4Operand {
 // before_store() runs on every thread before the stores. The CTA covers rows 16 RowTiles row_block .. + 16 RowTiles.
 template <class Operand> inline constexpr bool folded_operand = requires { requires Operand::kFolded; };
 
-template <class Operand, unsigned RowTiles, bool LiveRowsOnly = false, bool SingleRow = false,
-          bool DoubleBufferA = false, class Tile>
+template <class Operand, unsigned RowTiles, bool LiveRowsOnly = false, bool SingleRow = false, class Tile>
 __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsigned col0) {
     constexpr unsigned kDepth = kPrefetch, kStageGroups = 64U * kGroups / Operand::kGroup;
     using Sched = Schedule<RowTiles>;
     using Words = typename Operand::Words;
     static_assert(Operand::kSuperK == Sched::kStageK);
     static_assert(!SingleRow || (RowTiles == 1U && !LiveRowsOnly));
-    static_assert(!DoubleBufferA || (RowTiles == 1U && LiveRowsOnly && std::is_same_v<Operand, Sp4Operand>));
-    constexpr unsigned kBuffers = DoubleBufferA ? 2U : 1U;
-    constexpr unsigned kARows = DoubleBufferA ? kSp4BufferedRows : Sched::kRows;
-    constexpr unsigned kAChunks = SingleRow || DoubleBufferA ? 1U : Sched::kAChunks;
-    constexpr unsigned kSums = SingleRow ? 1U : DoubleBufferA ? kSp4BufferedRows / 2U : 8U;
+    constexpr unsigned kBuffers = 1U;
+    constexpr unsigned kARows = Sched::kRows;
+    constexpr unsigned kAChunks = SingleRow ? 1U : Sched::kAChunks;
+    constexpr unsigned kSums = SingleRow ? 1U : 8U;
     static_assert(kDepth % kBuffers == 0U && kARows * Sched::kChunksPerRow % Sched::kThreads == 0U);
-    using Storage = std::conditional_t<SingleRow, typename Sched::SingleRowStorage,
-                    std::conditional_t<DoubleBufferA, typename Sched::ShortRowStorage, typename Sched::Storage>>;
+    using Storage = std::conditional_t<SingleRow, typename Sched::SingleRowStorage, typename Sched::Storage>;
     __shared__ Storage lds[kBuffers];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wn = tid >> 5U;
     const unsigned c = lane & 15U;
@@ -210,9 +203,8 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
     };
 
     const auto fragment_a = [&](const Storage& stage, unsigned m, unsigned unit) __attribute__((always_inline)) {
-        // The singleton wave broadcasts row zero. The buffered tile repeats
-        // rows 0..7 in the upper half of the fragment, which is never stored.
-        const unsigned row = SingleRow ? 0U : DoubleBufferA ? c % kSp4BufferedRows : 16U * m + c;
+        // The singleton wave broadcasts row zero.
+        const unsigned row = SingleRow ? 0U : 16U * m + c;
         return detail::fragment(&stage.a[row][8U * unit]);
     };
     const auto sync_a = []() __attribute__((always_inline)) {
@@ -244,9 +236,7 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
             const unsigned t = t0 + p;
             if (t >= stages) break;  // uniform
             auto& stage = lds[p % kBuffers];
-            // With two banks, every wave finished stage t-2 before reaching
-            // the publish barrier for t-1. Stage t can reuse that bank.
-            if constexpr (!DoubleBufferA) sync_a();
+            sync_a();
             publish_a(stage);
             sync_a();
             if (t + 1U < stages) load_a(t + 1U);  // in flight across this stage's WMMAs
@@ -344,9 +334,7 @@ struct Sp4ProjectionTile : ProjectionTile {
     }
 };
 
-// DoubleBufferA is the short-row benchmark arm. Its launch must fit one row
-// tile of at most kSp4BufferedRows rows.
-template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false, bool DoubleBufferA = false>
+template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
 void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group,
                 OuterScales<Capacity> outer) {
@@ -356,7 +344,7 @@ void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_byt
     const auto& projection = group.projections[index];
     const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel;
     const Sp4ProjectionTile tile{{a, rows, K, w_row_bytes, &projection}, outer.value[index]};
-    run<Sp4Operand, RowTiles, LiveRowsOnly, false, DoubleBufferA>(tile, blockIdx.y, col0);
+    run<Sp4Operand, RowTiles, LiveRowsOnly>(tile, blockIdx.y, col0);
 }
 
 inline constexpr unsigned kSp4WavesPerPanel = kProjectionPanel / kWaveColumns;

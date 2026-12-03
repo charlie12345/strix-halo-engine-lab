@@ -2273,14 +2273,16 @@ __global__ void __launch_bounds__(256, 1)
 }
 
 // Each y slice runs the incumbent unsplit bidirectional block body.
-template <bool RowWindow>
+template <bool RowWindow, bool Indirect>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
                              attn::lanes::LaneBlock block, unsigned rows, unsigned tiles,
-                             attn::lanes::DeviceLanePositions positions, bool overlap) {
+                             attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches,
+                             bool overlap) {
     resident_tail::enter_if(overlap);
     const auto index = std::size_t{block.first_row} + blockIdx.y;
-    auto b = lanes_detail::bind_lane(dims, shape, image, block.lane[blockIdx.y], index * rows);
+    const auto lane = Indirect ? caches.resolve(index) : block.lane[blockIdx.y];
+    auto b = lanes_detail::bind_lane(dims, shape, image, lane, index * rows);
     b.pos0 = positions.resolve(index, b.pos0);
     flash_body<PadLayoutShape<128>, true, false, true, ContiguousFlashKeys, false, false, false, false, false,
                false, RowWindow>(
@@ -2597,7 +2599,7 @@ cudaError_t lanes_detail::launch_prepared_bf16_lanes_flash(const AttentionDims& 
 
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& image, unsigned rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,
-    cudaStream_t stream, attn::lanes::DeviceLanePositions positions) {
+    cudaStream_t stream, attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches) {
     if (!shape.bidirectional || rows == 0U || lanes.empty() || lanes.size() > UINT_MAX / rows ||
         !image.q || !image.out || image.relative_bias || image.sinks) return cudaErrorInvalidValue;
     for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -2606,14 +2608,16 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
                                            FlashPipe::pad2)) return cudaErrorInvalidValue;
     }
     using Layout = PadLayoutShape<128>;
-    const auto kernel = shape.row_window ? flash_prepared_blocks_kernel<true> : flash_prepared_blocks_kernel<false>;
+    const auto kernel = caches.directory
+        ? (shape.row_window ? flash_prepared_blocks_kernel<true, true> : flash_prepared_blocks_kernel<false, true>)
+        : (shape.row_window ? flash_prepared_blocks_kernel<true, false> : flash_prepared_blocks_kernel<false, false>);
     if (const auto status = flash_smem::reserve<smem_bytes<Layout>()>(kernel); status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
     const auto launches = attn::lanes::launch_count(lanes.size());
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
         if (const auto status = resident_tail::launch_step(kernel, dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream,
-            dims, shape, image, block, rows, tiles, positions); status != cudaSuccess) return status;
+            dims, shape, image, block, rows, tiles, positions, caches); status != cudaSuccess) return status;
     }
     return cudaSuccess;
 }

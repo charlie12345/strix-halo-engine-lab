@@ -290,6 +290,7 @@ struct LaneInput {
     double temperature = 0.0;
     std::uint64_t rng_key = 0U;
     bool argmax = false;
+    unsigned slot = 0U;
 };
 
 struct TapSlice {

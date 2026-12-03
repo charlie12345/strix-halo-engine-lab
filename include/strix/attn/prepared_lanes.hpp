@@ -41,6 +41,22 @@ struct DeviceLanePositions {
     }
 };
 
+// A stable layer directory indexed by the slot in each current query row.
+struct DeviceLaneCaches {
+    const PreparedBf16Lane* directory = nullptr;
+    const unsigned char* slots = nullptr;
+    std::size_t row_stride = 0U;
+    std::size_t slot_stride = 0U;
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    PreparedBf16Lane resolve(std::size_t lane) const {
+        const auto slot = *reinterpret_cast<const unsigned*>(slots + lane * row_stride);
+        return directory[slot * slot_stride];
+    }
+};
+
 // Bounded so that a launch block travels as a kernel argument (graph-capturable, no descriptor upload).
 inline constexpr unsigned kMaxPreparedBf16Lanes = 16U;
 

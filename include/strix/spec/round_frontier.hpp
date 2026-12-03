@@ -38,11 +38,13 @@ struct RoundDraftSeed {
     unsigned row;
     unsigned width;
     unsigned window;
+    unsigned slot = 0U;
 };
 
 struct RoundDraftNext {
     exec::DraftGraphInput context;
     RoundFrontier frontier;
+    unsigned slot = 0U;
 };
 
 [[nodiscard]]
@@ -51,7 +53,7 @@ __host__ __device__
 #endif
 constexpr RoundDraftNext advance_round_draft(
     const RoundDraftSeed& seed, unsigned keep, unsigned anchor, bool stopped, unsigned vocabulary) noexcept {
-    RoundDraftNext next{seed.context, seed.frontier};
+    RoundDraftNext next{seed.context, seed.frontier, seed.slot};
     next.frontier.ready = false;
     next.context.tap_rows = 0U;
     if (stopped || keep == 0U || keep > seed.width || anchor >= vocabulary ||

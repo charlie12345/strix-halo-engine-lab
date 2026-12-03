@@ -4,7 +4,9 @@
 // selector's edge scores + greedy path follow the chosen predecessor (anchor at step 0, softcap after the correction).
 
 #include "attn_core/dense_flash_keysplit.hpp"
+#include "strix/attn/prepared_lanes.hpp"
 #include "strix/exec/draft_graph.hpp"
+#include "strix/serve/speculative_replay.hpp"
 #include "strix/session/step_replay.hpp"
 #include "strix/spec/lane/draft_width.hpp"
 #include "spec/dflash/context_graph.hpp"
@@ -685,6 +687,86 @@ void test_selectorless_batch_scores() {
            "selector scores or a completed unary copy use edge storage");
 }
 
+void test_replay_reads_current_lane_metadata() {
+    using namespace strix::attn::lanes;
+    using namespace strix::serve;
+
+    std::array<std::uint16_t, 6U> keys{7U, 17U, 27U, 37U, 47U, 57U};
+    std::array<PreparedBf16Lane, 6U> rings{};
+    for (std::size_t i = 0U; i < rings.size(); ++i) rings[i].keys = &keys[i];
+
+    struct Row {
+        unsigned position;
+        unsigned slot;
+    };
+    std::array<Row, 2U> input{{{31U, 0U}, {99U, 1U}}};
+    std::array<unsigned, 2U> output{};
+    const auto* base = reinterpret_cast<const unsigned char*>(input.data());
+    // Each slot has two layers. Replay always consumes layer 1 of the
+    // currently named slot, including reorders and a new ring binding.
+    const DeviceLaneCaches device_rings{rings.data() + 1U, base + offsetof(Row, slot), sizeof(Row), 2U};
+    const DeviceLanePositions positions{base, sizeof(Row), offsetof(Row, position)};
+    struct FakeBackend {
+        std::function<void()> launch;
+    };
+    SpeculativeReplayCache<StagedDraftReplayKey, FakeBackend, 2U> cache;
+    unsigned recorded = 0U;
+    const auto replay = [&](const StagedDraftReplayKey& key) {
+        return cache.submit(key, [&](auto& backend) {
+            if (!backend.launch) {
+                ++recorded;
+                backend.launch = [&, device_rings, positions] {
+                    for (std::size_t lane = 0U; lane < output.size(); ++lane)
+                        output[lane] = *device_rings.resolve(lane).keys + positions.resolve(lane, 0U);
+                };
+            }
+            backend.launch();
+            return true;
+        });
+    };
+    StagedDraftReplayKey key{2U, 3U, 0U};
+    expect(replay(key) == SpeculativeReplayResult::capture && output == std::array{48U, 136U},
+           "first physical draft shape captures");
+    input = {{{101U, 1U}, {63U, 0U}}};
+    expect(replay(key) == SpeculativeReplayResult::replay && output == std::array{138U, 80U},
+           "same shape replays after changing position and lane order");
+    input = {{{104U, 2U}, {69U, 0U}}};
+    expect(replay(key) == SpeculativeReplayResult::replay && output == std::array{161U, 86U},
+           "same shape replays when a different slot joins");
+    input = {{{511U, 0U}, {673U, 1U}}};
+    rings[1].keys = &keys[0];
+    expect(replay(key) == SpeculativeReplayResult::replay && output == std::array{518U, 710U},
+           "replay reads a new cache binding at a reused slot");
+    ++key.native_projection.dense;
+    expect(replay(key) == SpeculativeReplayResult::capture && recorded == 2U,
+           "changed physical projection captures separately");
+    ++key.depth;
+    expect(replay(key) == SpeculativeReplayResult::capacity && recorded == 2U,
+           "cold shapes leave the bounded cache intact");
+    --key.depth;
+    expect(replay(key) == SpeculativeReplayResult::replay && recorded == 2U,
+           "known shape still replays after a capacity miss");
+    cache.reset(1U);
+    expect(cache.submit(key, [](auto&) { return false; }) == SpeculativeReplayResult::capture_failed,
+           "capture failure lets the caller fall back eagerly");
+    expect(replay(key) == SpeculativeReplayResult::unavailable && recorded == 2U,
+           "a failed key does not attempt another capture");
+    cache.reset(2U);
+    expect(replay(key) == SpeculativeReplayResult::capture && recorded == 3U,
+           "launch-format epoch change retires the captured executable");
+
+    constexpr auto shape = indirect_draft_shape(33U, std::array{3U, 1U});
+    static_assert(is_indirect_draft_shape(shape));
+    static_assert(shape != indirect_draft_shape(33U, std::array{1U, 3U}));
+    static_assert(shape != indirect_draft_shape(32U, std::array{3U, 1U}));
+    static_assert(indirect_draft_shape(33U, std::array{3U, 0U}) == 0U);
+    static_assert(indirect_draft_shape(16U, std::array{1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U}) == 0U);
+    strix::spec::RoundDraftSeed seed{};
+    seed.slot = 3U;
+    expect(strix::spec::advance_round_draft(seed, 0U, 0U, false, 1U).slot == 3U,
+           "continuation publishes the slot even when the frontier cannot advance");
+}
+
 }  // namespace
 
 int main() {
@@ -701,6 +783,7 @@ int main() {
     test_selector();
     test_batched_proposals();
     test_selectorless_batch_scores();
+    test_replay_reads_current_lane_metadata();
     if (failures) {
         std::fprintf(stderr, "spec_dflash_rows_tests: %d failures\n", failures);
         return 1;

@@ -718,6 +718,16 @@ public:
         };
     }
 
+    [[nodiscard]] serve::ResidentDraftLaunchBinding draft_launch_binding() const noexcept {
+#if defined(__HIPCC__)
+        return {.packed = route_.packed_moe,
+                .wide = dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_),
+                .forced = force_wide_verify_, .packed_window = programs_.packs_resident_verify_dense()};
+#else
+        return {.dense = static_cast<unsigned>(cuda_dense_rows())};
+#endif
+    }
+
     // Served held-back route on a chunk-invariant backend (CUDA): every prefill row keeps the grouped tile, a one-row
     // prefill chunk included (mini_resident_chunk_route grouped_prefill), so a served prompt row's bits do not depend
     // on the admitted chunk or the pieces. Set once before any append; the command line keeps its one-row route.

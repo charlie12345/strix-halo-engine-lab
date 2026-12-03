@@ -121,6 +121,11 @@ public:
         return target_->backend_.draft_projection_binding();
     }
 
+    [[nodiscard]] auto draft_launch_binding() const noexcept
+        requires requires(const Decoder& decoder) { decoder.backend_.draft_launch_binding(); } {
+        return target_->backend_.draft_launch_binding();
+    }
+
 private:
     Decoder* target_;
 };

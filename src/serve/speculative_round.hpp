@@ -8,12 +8,14 @@
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/serve/speculative_replay.hpp"
 #include "strix/spec/round_frontier.hpp"
 #include "strix/spec/round_receipt.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
@@ -341,6 +343,13 @@ struct SpeculativeFullStepBinding {
 };
 #endif
 
+struct SpeculativeContinuationBinding {
+    SpeculativeForwardBinding forward;
+    exec::CohortProgramKey continuation;
+
+    bool operator==(const SpeculativeContinuationBinding&) const = default;
+};
+
 class SpeculativeRoundGraph {
     struct Bucket {
         unsigned rows;
@@ -484,6 +493,8 @@ public:
         }
         submit_native_reply();
         const bool captured = bucket.full_step.instantiations() != captures;
+        trace_continuation("speculative_full_step", {binding.target, binding.continuation},
+                           captured ? "capture:new-key" : "replay");
         if (captured)
             HipFullStepReceipt::capture(route_name, width, reply_rows, bucket.full_step.submissions().nodes - nodes);
         return {.launched = true, .captured = captured, .full_step = true};
@@ -496,6 +507,7 @@ public:
                              Before&& before, Forward&& forward, Finish&& finish, Draft&& draft) {
         const auto width = static_cast<unsigned>(rows.size());
         prepare_submission(rows, width, reply_rows);
+        const bool indirect = continuation_binding && is_indirect_draft_shape(continuation_binding->arena_epoch);
         auto& target = forward_bucket(width);
         const auto capacity = static_cast<unsigned>(table_.span().size());
         const auto complete = [&](bool capturing) {
@@ -514,14 +526,30 @@ public:
             const exec::GraphRouteScope route(exec::GraphRoute::speculative_target);
             if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
                 device::native::synchronize(stream_);
+                if (continuation_binding)
+                    trace_continuation("speculative_continuation", {binding, *continuation_binding}, "eager:target-unavailable");
                 return {};
+            }
+        }
+        if (indirect) {
+            const SpeculativeContinuationBinding key{binding, *continuation_binding};
+            indirect_continuations_.reset(epoch);
+            const exec::GraphRouteScope route(exec::GraphRoute::speculative_continuation);
+            const auto result = indirect_continuations_.submit(*continuation_binding, [&](auto& graph) {
+                return graph.try_launch_resident(stream_, width, [&] { complete(graph.capturing()); }, capacity);
+            });
+            trace_continuation("speculative_continuation", key, speculative_replay_result(result));
+            if (speculative_replay_launched(result)) {
+                submit_native_reply();
+                return {true, target.graph.instantiations() != captures, !compatible,
+                        result == SpeculativeReplayResult::capture};
             }
         }
         // A full bucket can retain its first compatible head and draft. A
         // change in live geometry runs the exact continuation without evicting
         // the program or recording another graph for this width.
         const auto initial_continuations = target.continuation.instantiations();
-        if (compatible && continuation_binding && reply_rows == width) {
+        if (!indirect && compatible && continuation_binding && reply_rows == width) {
             if (!target.continuation_binding) target.continuation_binding = continuation_binding;
             const exec::GraphRouteScope route(exec::GraphRoute::speculative_continuation);
             if (target.continuation_binding == continuation_binding &&
@@ -529,8 +557,21 @@ public:
                     complete(target.continuation.capturing());
                 }, capacity)) {
                 submit_native_reply();
-                return {true, target.graph.instantiations() != captures, false,
-                    target.continuation.instantiations() != initial_continuations};
+                const bool captured = target.continuation.instantiations() != initial_continuations;
+                trace_continuation("speculative_continuation", {binding, *continuation_binding},
+                                   captured ? "capture:legacy-key" : "replay");
+                return {true, target.graph.instantiations() != captures, false, captured};
+            }
+        }
+        if (!indirect) {
+            if (continuation_binding) {
+                const char* reason = !compatible ? "eager:target-binding" : reply_rows != width ? "eager:legacy-padding"
+                    : target.continuation_binding != continuation_binding ? "eager:legacy-key-mismatch" : "eager:key-unavailable";
+                trace_continuation("speculative_continuation", {binding, *continuation_binding}, reason);
+            } else if (speculative_replay_trace()) {
+                std::fprintf(stderr,
+                    "strix-speculative-replay/v1 route=speculative_continuation width=%u rows=%u result=eager:no-binding\n",
+                    width, reply_rows);
             }
         }
         finish(table_.data(), false);
@@ -658,6 +699,19 @@ public:
     }
 
 private:
+    static void trace_continuation(const char* route, const SpeculativeContinuationBinding& binding, const char* result) {
+        if (!speculative_replay_trace()) return;
+        const auto& key = binding.continuation;
+        std::fprintf(stderr,
+            "strix-speculative-replay/v1 route=%s width=%u lanes=%llu cohort=%u rows=%llu history=%u tape=%u "
+            "arithmetic=%llx epilogue=%u format=%llx draft=%llx epoch=%llu result=%s\n",
+            route, key.width, static_cast<unsigned long long>(key.layout >> 32U), binding.forward.cohort_width,
+            static_cast<unsigned long long>(key.profile >> 32U), static_cast<unsigned>(key.profile), binding.forward.tape_rows,
+            static_cast<unsigned long long>(binding.forward.arithmetic), static_cast<unsigned>(key.epilogue),
+            static_cast<unsigned long long>(key.format), static_cast<unsigned long long>(key.arena_epoch),
+            static_cast<unsigned long long>(serve::launch_epoch()), result);
+    }
+
     ForwardBucket& forward_bucket(unsigned width) {
         const auto epoch = serve::launch_epoch();
         if (epoch != launch_epoch_) {
@@ -738,6 +792,7 @@ private:
     SpeculativeReplyFence reply_;
     ForwardGraphInput<RoundHistoryView> histories_{table_.span().size()};
     exec::WidthGraphLru<unsigned, ForwardBucket, 16U> forwards_;
+    SpeculativeReplayCache<exec::CohortProgramKey, device::native::StepGraph, 16U> indirect_continuations_;
     std::uint64_t launch_epoch_ = 0U;
 #if defined(__HIPCC__)
     HipFullStepReceipt full_step_receipt_;

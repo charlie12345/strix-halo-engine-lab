@@ -1925,18 +1925,6 @@ flash_planned_eager_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16
         tile.live_rows, b.out, 1U, d.kv_heads, 8U, b.prepared, {}, {}, storage);
 }
 
-template <class Emit>
-unsigned describe_eager_requests(std::span<const attn::lanes::PreparedBf16Lane> lanes, Emit emit) {
-    const auto continues = [&](unsigned i) {
-        const auto& a = lanes[i];
-        const auto& b = lanes[i - 1U];
-        return a.keys == b.keys && a.values == b.values && a.cache_slots == b.cache_slots && a.wrapped == b.wrapped &&
-               a.first_position == b.first_position + 1U;
-    };
-    const auto rows = static_cast<unsigned>(lanes.size());
-    return attn::describe_decode_tiles(rows, rows, [](unsigned) { return true; }, continues, emit);
-}
-
 template <unsigned TileRows, bool Split, bool Packed = false>
 __global__ void __launch_bounds__((contiguous_decode_threads<TileRows, Packed>), Packed || TileRows != DecodeLaneTile::rows ? 3 : 1)
 flash_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
@@ -2065,6 +2053,7 @@ __host__ __device__ void print_decode_plan(const char* route, attn::DecodePlan p
         case cta_supply: reason = "cta-supply"; break;
         case packed: reason = "packed"; break;
         case long_context: reason = "long-context"; break;
+        case fixed_grid: reason = "fixed-grid"; break;
     }
     const char* path = plan.matrix_rows == 0U ? "incumbent" : plan.splits > 1U ? "packed-split" : "packed-direct";
     printf("cuda_decode_plan route=%s rows=%u physical=%u reqs=%u keys=%u key_bound=%u window=%u ctas4=%llu sm=%u "
@@ -2076,7 +2065,7 @@ __host__ __device__ void print_decode_plan(const char* route, attn::DecodePlan p
 // An opt-in node also runs on graph replays. Reading the lane columns
 // here distinguishes the captured grid from the active windows and splits.
 __global__ void receipt_decode_step(state::LaneView lanes, attn::DecodePlan plan, unsigned kv_heads,
-                                    unsigned sms, unsigned window, const float* split_counts) {
+                                    unsigned sms, unsigned window, const float* split_counts, bool standalone) {
     unsigned live = 0U, requests = 0U, tiles4 = 0U, request_rows = 0U;
     unsigned first = 0U, max_keys = 0U, used_s = 0U;
     for (unsigned row = 0U; row < lanes.lanes; ++row) {
@@ -2095,7 +2084,7 @@ __global__ void receipt_decode_step(state::LaneView lanes, attn::DecodePlan plan
         if (used > used_s) used_s = used;
     }
     if (plan.matrix_rows == 0U) plan.tiles = tiles4;
-    print_decode_plan("replay", plan, lanes.lanes, live, requests, max_keys, window,
+    print_decode_plan(standalone ? "standalone" : "replay", plan, lanes.lanes, live, requests, max_keys, window,
                       static_cast<unsigned long long>(tiles4) * kv_heads, sms, used_s);
 }
 
@@ -2192,7 +2181,7 @@ cudaError_t launch_flash_prepared_lanes(const AttentionDims& d, const PreparedBf
         const dim3 grid(d.kv_heads, block.count);
         if (plan.matrix_rows != 0U) {
             EagerDecodeTiles tiles{};
-            const auto count = describe_eager_requests({block.lane, block.count},
+            const auto count = attn::describe_prepared_decode_tiles({block.lane, block.count},
                 [&](unsigned index, attn::DecodeRequestTile tile) { tiles.tile[index] = tile; });
             const auto kernel = plan.matrix_rows == 16U ? flash_planned_eager_tiles<1U> : flash_planned_eager_tiles<2U>;
             kernel<<<dim3(d.kv_heads, count), 128U, 0U, stream>>>(d, shape, images, block, tiles);
@@ -2269,6 +2258,19 @@ cudaError_t launch_packed_prepared_step_lanes(const AttentionDims& d, const Prep
     return status;
 }
 
+unsigned step_split_grid(const AttentionDims& d, const PreparedBf16Flash& shape,
+                         const PreparedBf16StepLanes& lanes) {
+    using Split = attn_core::DecodeStepKeySplit;
+    const unsigned rows = lanes.lanes.lanes;
+    const auto& split = lanes.split;
+    const unsigned cap = shape.window == 0U ? lanes.cache_slots : std::min(shape.window, lanes.cache_slots);
+    const bool can_split = rows != 0U && rows <= DecodeLaneTile::rows && split.grid >= Split::min_splits &&
+        split.grid <= Split::max_splits && cap >= Split::crossover_keys &&
+        split.workspace.size() >= Split::workspace_floats(rows, d.heads, d.head_dim, split.grid) &&
+        reinterpret_cast<std::uintptr_t>(split.workspace.data()) % alignof(float2) == 0U;
+    return can_split ? Split::grid_for_keys(split.grid, cap, rows) : 1U;
+}
+
 template <class LY>
 cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                              const PreparedBf16LaneImages& images, const PreparedBf16StepLanes& lanes,
@@ -2276,15 +2278,8 @@ cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const Prepa
     const unsigned rows = lanes.lanes.lanes;
     if (rows == 0U) return cudaErrorInvalidValue;
     if (packed_decode_lanes()) {
-        using Split = attn_core::DecodeStepKeySplit;
-        const auto& split = lanes.split;
-        const unsigned cap = shape.window == 0U ? lanes.cache_slots : std::min(shape.window, lanes.cache_slots);
-        const bool can_split = rows <= DecodeLaneTile::rows && split.grid >= Split::min_splits &&
-            split.grid <= Split::max_splits && cap >= Split::crossover_keys &&
-            split.workspace.size() >= Split::workspace_floats(rows, d.heads, d.head_dim, split.grid) &&
-            reinterpret_cast<std::uintptr_t>(split.workspace.data()) % alignof(float2) == 0U;
-        const unsigned splits = can_split ? Split::grid_for_keys(split.grid, cap, rows) : 1U;
-        if (can_split && packs_contiguous_queries(d, layout))
+        const unsigned splits = step_split_grid(d, shape, lanes);
+        if (splits > 1U && packs_contiguous_queries(d, layout))
             return launch_packed_prepared_step_lanes<DecodeLaneTile::rows, true>(d, shape, images, lanes, splits, stream);
         if (layout == PreparedDecodeLanes::legacy && rows > DecodeLaneTile::legacy_rows && wide_decode_lane_tiles())
             return launch_packed_prepared_step_lanes<DecodeLaneTile::rows>(d, shape, images, lanes, splits, stream);
@@ -2304,16 +2299,13 @@ attn::DecodePlan lanes_detail::plan_prepared_bf16_lanes(const AttentionDims& d, 
                                                         std::span<const attn::lanes::PreparedBf16Lane> lanes,
                                                         PreparedDecodeLanes layout, unsigned multiprocessors) {
     if (!packed_decode_lanes() || !packs_contiguous_queries(d, layout)) return {};
-    attn::DecodeRequestShape request{};
-    const auto count = describe_eager_requests(lanes, [&](unsigned, attn::DecodeRequestTile tile) {
-        request.add(tile.live_rows, lanes[tile.first_row].first_position);
-    });
+    const auto request = attn::describe_prepared_decode_visit(lanes);
     const auto keys = request.visible_keys(request.last_key, shape.window);
     // Eager launch blocks own no split scratch. Decide the band once for the visit.
     const auto plan = attn::plan_decode(request, d.heads / d.kv_heads, keys, d.kv_heads, multiprocessors, 1U, 32U);
     if (decode_plan_receipt_enabled()) {
         const auto rows = static_cast<unsigned>(lanes.size());
-        print_decode_plan("eager", plan, rows, rows, count, keys, shape.window,
+        print_decode_plan("eager", plan, rows, rows, request.num_reqs, keys, shape.window,
                           static_cast<unsigned long long>(request.four_row_tiles) * d.kv_heads, multiprocessors, 1U);
     }
     return plan;
@@ -2380,11 +2372,20 @@ cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionD
             : launch_flash_prepared_step_lanes<PadLayoutShape<128>>(d, shape, images, fallback, stream, layout);
     };
     const auto status = launch();
-    if (status != cudaSuccess || layout != PreparedDecodeLanes::packed_queries || standalone_packed_split ||
-        !decode_plan_receipt_enabled())
+    if (status != cudaSuccess || layout != PreparedDecodeLanes::packed_queries || !decode_plan_receipt_enabled())
         return status;
+    if (standalone_packed_split) {
+        const auto grid = packed_decode_lanes() ? step_split_grid(d, shape, lanes) : 1U;
+        plan = {.reason = attn::DecodePlanReason::shape};
+        if (grid > 1U) {
+            plan = {.matrix_rows = 16U, .tile_rows = DecodeLaneTile::rows, .tiles = lanes.lanes.lanes,
+                    .splits = grid, .key_block = KT, .reason = attn::DecodePlanReason::fixed_grid,
+                    .key_bound = shape.window == 0U ? lanes.cache_slots : std::min(shape.window, lanes.cache_slots)};
+        }
+    }
     const auto* counts = plan.splits > 1U ? lanes.split.workspace.data() : nullptr;
-    receipt_decode_step<<<1, 1, 0, stream>>>(lanes.lanes, plan, d.kv_heads, planning.multiprocessors, shape.window, counts);
+    receipt_decode_step<<<1, 1, 0, stream>>>(lanes.lanes, plan, d.kv_heads, planning.multiprocessors,
+                                              shape.window, counts, standalone_packed_split);
     return cudaGetLastError();
 }
 

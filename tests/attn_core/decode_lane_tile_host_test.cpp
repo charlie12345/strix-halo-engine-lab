@@ -202,6 +202,39 @@ void plans() {
     }
 }
 
+void mixed_length_eager_visit() {
+    using namespace strix::attn;
+    std::array<lanes::PreparedBf16Lane, 18U> visit{};
+    std::array<std::uint16_t, 10U> slots{};
+    for (unsigned row = 0U; row < visit.size(); ++row) {
+        const auto request = row / 4U;
+        visit[row] = {&slots[2U * request], &slots[2U * request + 1U],
+                      (request < 4U ? 1024U : 20000U) + row % 4U, 32768U, 0U};
+    }
+    const auto plan = [](std::span<const lanes::PreparedBf16Lane> rows) {
+        const auto shape = describe_prepared_decode_visit(rows);
+        return plan_decode(shape, 3U, shape.visible_keys(shape.last_key, 0U), 8U, 188U, 1U, 32U);
+    };
+    const auto first = lanes::make_block(visit, 0U);
+    const auto last = lanes::make_block(visit, 1U);
+    assert(plan({first.lane, first.count}).reason == DecodePlanReason::width_band);
+    assert(plan({last.lane, last.count}).reason == DecodePlanReason::long_context);
+    const auto together = plan(visit);
+    assert(together.reason == DecodePlanReason::long_context && together.matrix_rows == 16U &&
+           together.key_bound == 20002U && together.splits == 1U && together.tiles == 5U);
+
+    unsigned tiles = 0U;
+    for (const auto& block : {first, last}) {
+        unsigned covered = 0U;
+        tiles += describe_prepared_decode_tiles({block.lane, block.count}, [&](unsigned, DecodeRequestTile tile) {
+            assert(tile.first_row == covered && tile.live_rows <= together.tile_rows);
+            covered += tile.live_rows;
+        });
+        assert(covered == block.count);
+    }
+    assert(tiles == together.tiles);
+}
+
 struct Math {
     static float exp2(float x) { return std::exp2(x); }
     static float fma(float a, float b, float c) { return std::fma(a, b, c); }
@@ -241,6 +274,7 @@ int main() {
     sliding_split_rows();
     windows();
     plans();
+    mixed_length_eager_visit();
     split_sink();
     resolver();
     std::puts("decode lane panels, sliding shards, window partitions, plan, strided coverage, sink combine and profile PASS");

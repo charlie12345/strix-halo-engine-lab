@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/attn/prepared_lanes.hpp"
 #include "strix/exec/cuda_width_band.hpp"
 
 #include <cstddef>
@@ -81,7 +82,7 @@ struct DecodeRequestShape {
     }
 };
 
-enum class DecodePlanReason : unsigned { unavailable, shape, full_wave, width_band, cta_supply, packed, long_context };
+enum class DecodePlanReason : unsigned { unavailable, shape, full_wave, width_band, cta_supply, packed, long_context, fixed_grid };
 
 struct DecodePlan {
     unsigned matrix_rows = 0; // zero selects one query position per warp
@@ -191,6 +192,27 @@ constexpr unsigned describe_decode_tiles(unsigned width, unsigned tile_rows, Wri
         first += rows;
     }
     return tiles;
+}
+
+template <class Emit>
+constexpr unsigned describe_prepared_decode_tiles(std::span<const lanes::PreparedBf16Lane> lanes, Emit emit) {
+    const auto continues = [&](unsigned i) {
+        const auto& a = lanes[i];
+        const auto& b = lanes[i - 1U];
+        return a.keys == b.keys && a.values == b.values && a.cache_slots == b.cache_slots && a.wrapped == b.wrapped &&
+               a.first_position == b.first_position + 1U;
+    };
+    const auto rows = static_cast<unsigned>(lanes.size());
+    return describe_decode_tiles(rows, rows, [](unsigned) { return true; }, continues, emit);
+}
+
+[[nodiscard]] constexpr DecodeRequestShape describe_prepared_decode_visit(
+    std::span<const lanes::PreparedBf16Lane> lanes) {
+    DecodeRequestShape shape{};
+    describe_prepared_decode_tiles(lanes, [&](unsigned, DecodeRequestTile tile) {
+        shape.add(tile.live_rows, lanes[tile.first_row].first_position);
+    });
+    return shape;
 }
 
 } // namespace strix::attn

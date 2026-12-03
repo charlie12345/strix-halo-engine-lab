@@ -99,9 +99,9 @@ struct F16ResidualFlashStorage : PaddedFlashStorage<Width, Width == 512 ? 16 : 3
 };
 
 // The unpadded XOR-swizzled K/V image used by the native CUDA prompt flash.
-template <int Width, int Stages>
+template <int Width, int Stages, int Keys = 32>
 struct SwizzledFlashStorage {
-    static constexpr int D = Width, BYTES = 2 * D, keys = 32;
+    static constexpr int D = Width, BYTES = 2 * D, keys = Keys;
     static constexpr int STAGES = Stages, K_TILE = keys * BYTES, STAGE = 2 * K_TILE;
 };
 

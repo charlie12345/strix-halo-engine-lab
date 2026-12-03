@@ -102,7 +102,13 @@ public:
         using Split = attn_core::DecodeStepKeySplit;
         const auto units = sms > 0 ? static_cast<unsigned>(sms) : 0U;
         const unsigned grid = selected ? Split::grid(kv_heads, units) : 1U;
-        if (planning) tiles_.emplace(exec::kCohortTableMaxRows);
+        if (planning) {
+            tiles_.emplace(exec::kCohortTableMaxRows);
+            int bytes = 0;
+            device::native::check(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, ordinal),
+                                  "read attention shared-memory capacity");
+            max_shared_bytes_ = bytes > 0 ? static_cast<unsigned>(bytes) : 0U;
+        }
         if (selected && planning) {
             // At most 256 row/split pairs. Wide launches can still use the
             // packed direct epilogue when the complete partial set won't fit.
@@ -124,7 +130,7 @@ public:
     [[nodiscard]] cuda_core::PreparedBf16DecodePlanning planning(attn::DecodeRequestShape requests,
                                                                  bool one_full_window, std::uint16_t* output) const {
         return {requests, tiles_ ? tiles_->span() : std::span<attn::DecodeRequestTile>{},
-                multiprocessors_, plan_splits_, one_full_window, output};
+                multiprocessors_, max_shared_bytes_, plan_splits_, one_full_window, output};
     }
 
 private:
@@ -133,6 +139,7 @@ private:
     unsigned grid_ = 1U;
     unsigned multiprocessors_ = 0U;
     bool plan_splits_ = false;
+    unsigned max_shared_bytes_ = 0U;
 };
 #endif
 

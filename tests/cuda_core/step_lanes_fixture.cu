@@ -431,8 +431,12 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
     cc::PreparedBf16DecodePlanning planning{};
     if (candidate) {
         for (const auto& window : steps.front().windows) planning.requests.add(window.rows);
+        int device = 0, bytes_optin = 0;
+        check(cudaGetDevice(&device), "get device");
+        check(cudaDeviceGetAttribute(&bytes_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device), "get shared capacity");
         planning.tiles = {tiles.data(), width};
         planning.multiprocessors = 128U;
+        planning.max_shared_bytes = static_cast<unsigned>(bytes_optin);
         planning.plan_splits = splits > 1U;
         planning.one_full_window = planned == DecodeGraphPlan::full_window;
         planning.direct_bf16_output = bf16_out.data();

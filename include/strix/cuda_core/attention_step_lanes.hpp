@@ -42,6 +42,7 @@ struct PreparedBf16DecodePlanning {
     attn::DecodeRequestShape requests{};
     std::span<attn::DecodeRequestTile> tiles{};
     unsigned multiprocessors = 0U;
+    unsigned max_shared_bytes = 0U;
     bool plan_splits = false;
     bool one_full_window = false;
     // Optional [row][head][D] BF16 destination for a planned direct launch.

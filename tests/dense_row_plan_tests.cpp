@@ -8,6 +8,7 @@
 #include "cuda/core/dense/bf16_row_abi.hpp"
 #include "cuda/core/dense/row_plan.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
+#include "strix/serve/fixed_weight_image.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lowbit_calibration.hpp"
 
@@ -25,6 +26,7 @@
 #include <random>
 #include <span>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1023,7 +1025,71 @@ static bool check_resident_dense_rows() {
         plan(alias, 64U) == WideBf16Verify::refused;
 }
 
+// rf_dense2: the fixed WMMA identity's placements, the controller kept fused-tight on packed decode, the fallback
+// receipt and the SP4 head-only fixed-image gate.
+static bool check_fixed_wmma_bindings() {
+    using strix::core::fma_rows::Bf16FixedPlacement;
+    using strix::core::fma_rows::bf16_fixed_placement;
+    using strix::serve::ResidentDensePolicy;
+    namespace tile = strix::core::f16_tile_gemm;
+    static_assert(tile::Bf16Rows32Shape::rows == 32U && tile::Bf16Rows32Shape::panel == tile::kProjectionPanel);
+    static_assert(tile::Bf16Rows32Shape::threads / 2U == tile::Bf16Rows32Shape::rows);  // one A row per thread pair
+    static_assert(tile::Bf16Rows32Shape::panel == tile::Bf16FewRowsShape::panel &&
+                  tile::Bf16Rows32Shape::col_tiles == tile::Bf16FewRowsShape::col_tiles &&
+                  tile::Bf16Rows32Shape::row_tiles == tile::Bf16FewRowsShape::row_tiles);
+    for (unsigned rows = 1U; rows <= 65U; ++rows) {
+        for (const bool rows32 : {false, true}) {
+            const auto want = rows <= 16U ? Bf16FixedPlacement::short_rows :
+                rows <= 32U && rows32 ? Bf16FixedPlacement::rows32 :
+                rows <= 64U ? Bf16FixedPlacement::few_rows : Bf16FixedPlacement::tile;
+            if (bf16_fixed_placement(rows, rows32) != want) {
+                std::cerr << "fixed placement rows " << rows << " rows32 " << rows32 << '
+';
+                return false;
+            }
+        }
+    }
+    // Packed decode: fused tight controller at every row count of the cohort table, the fixed identity included.
+    constexpr auto fixed = ResidentDensePolicy::resolve(strix::profile::all_on::Tier::fast, true, true, true);
+    static_assert(fixed.hip_fixed_wmma());
+    static_assert(!ResidentDensePolicy::hip_controller_tiled(true) && ResidentDensePolicy::hip_controller_tiled(false));
+    static_assert(ResidentDensePolicy::hip_controller_fused_rows(true, 16U) == strix::exec::kCohortTableMaxRows);
+    static_assert(ResidentDensePolicy::hip_controller_fused_rows(false, 16U) == 16U);
+    for (unsigned rows = 1U; rows <= strix::exec::kCohortTableMaxRows; ++rows)
+        if (rows > ResidentDensePolicy::hip_controller_fused_rows(true, 16U)) return false;
+    // Fallback receipt: one line at the first refusal, every refusal counted.
+    auto& fallbacks = strix::core::fma_rows::bf16_fixed_fallbacks();
+    const auto before = fallbacks.count.load();
+    std::ostringstream receipt;
+    strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 7U, 2U, receipt);
+    strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 9U, 1U, receipt);
+    if (receipt.str() != "strix-hip-dense-fixed-fallback/v1 identity=resident-hip-dense-gemm-candidate@3 width=64 "
+                         "rows=7 projections=2 route=incumbent
+" || fallbacks.count.load() != before + 2U) {
+        std::cerr << "fixed fallback receipt: " << receipt.str();
+        return false;
+    }
+    // SP4 head-only fixed image: only the HIP decode-only calibrated SP4T head over BF16 attention and gates, and
+    // only when requested.
+    using strix::serve::FixedWeightImagePack;
+    constexpr FixedWeightImagePack head_only{true, true, true, true, true, true};
+    static_assert(head_only.binds(true) && !head_only.binds(false));
+    static_assert(!FixedWeightImagePack{false, true, true, true, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, false, true, true, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, false, true, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, true, false, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, true, true, false, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, true, true, true, false}.binds(true));
+    return !strix::serve::fixed_weight_image_requested() ||
+        std::string_view{strix::serve::kFixedWeightImageControl} == "STRIX_SERVE_SP4_HEAD_FIXED_IMAGE";
+}
+
 int main() {
+    if (!check_fixed_wmma_bindings()) {
+        std::cerr << "Fixed WMMA bindings failed
+";
+        return 1;
+    }
     if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() || !check_hip_few_rows_schedule() ||
         !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() ||
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||

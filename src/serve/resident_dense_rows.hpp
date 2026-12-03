@@ -6,24 +6,23 @@
 #include "core/controller_block_plan.hpp"
 #include "core/fma_bf16_rows.hpp"
 
+#include <iostream>
 #include <stdexcept>
 
 namespace strix::serve {
 
 // The short controller uses a wave FP32 dot. Its prefill-only image and
 // fused gate epilogues bind WMMA, even when the ordinary dense call is tight.
+// Packed decode/verify keeps the fused tight controller at every row count, also under the fixed WMMA dense identity
+// (ResidentDensePolicy::hip_controller_tiled / hip_controller_fused_rows).
 struct ResidentHipControllerRows {
     ResidentDensePolicy policy;
     bool packed_decode;
 
-    [[nodiscard]] bool allow_tiled() const noexcept {
-        return !packed_decode || policy.hip_fixed_wmma();
-    }
+    [[nodiscard]] bool allow_tiled() const noexcept { return ResidentDensePolicy::hip_controller_tiled(packed_decode); }
 
     [[nodiscard]] unsigned fused_row_limit() const noexcept {
-        // The fused controller uses tight-row projections internally.
-        if (policy.hip_fixed_wmma()) return 0U;
-        return allow_tiled() ? core::controller_block::kMaxRows : exec::kCohortTableMaxRows;
+        return ResidentDensePolicy::hip_controller_fused_rows(packed_decode, core::controller_block::kMaxRows);
     }
 };
 
@@ -58,6 +57,8 @@ struct ResidentHipDenseRows {
                        std::span<const core::Bf16RowProjection> projections, hipStream_t stream) const {
         using namespace core::fma_rows;
         const bool gemm = admits_gemm(input, width, rows, projections);
+        if (policy.hip_fixed_wmma() && !gemm)
+            note_bf16_fixed_fallback(policy.candidate_name(), width, rows, projections.size(), std::cerr);
         const auto purpose = gemm ? Bf16RowsPurpose::fixed_wmma :
             verify ? Bf16RowsPurpose::verify : Bf16RowsPurpose::automatic;
         const auto launch = [&](std::span<const core::Bf16RowProjection> group) {
@@ -83,6 +84,8 @@ inline hipError_t enqueue_resident_hip_dense(const ResidentDensePolicy& policy, 
     if (policy.hip_fixed_wmma() && bf16_fixed_wmma_group_admitted(input, width, rows, projections, max_outputs))
         return enqueue_bf16_rows(input, width, rows, projections, max_outputs, stream, nullptr,
                                  Bf16RowsPurpose::fixed_wmma);
+    if (policy.hip_fixed_wmma())
+        note_bf16_fixed_fallback(policy.candidate_name(), width, rows, projections.size(), std::cerr);
     const auto plan = plan_wide_bf16_verify(input, width, rows, projections, max_outputs, packed, wide, force_verify);
     if (plan == WideBf16Verify::refused)
         throw std::invalid_argument("resident HIP packed decode: wide dense rows require disjoint projections");

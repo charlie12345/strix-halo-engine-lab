@@ -834,6 +834,20 @@ void fixed_bf16_rows(hipStream_t stream) {
                 check(dense.enqueue(dinput.as<float>(), width, rows, group, stream), "fixed BF16 projection");
                 read_and_compare(rows, false);
             }
+            // Opt-in rows32 placement (STRIX_HIP_BF16_FIXED_M32): the 64-row tile's fragments on two waves store
+            // the bits of every other placement, hence of M1, at rows 17..32 (and below).
+            for (unsigned rows = 1U; rows <= f16_tile_gemm::Bf16Rows32Shape::rows; ++rows) {
+                poison_output();
+                f16_tile_gemm::Bf16ProjectionGroup<fma_rows::kGroupMax> placed{};
+                for (const auto& member : group)
+                    placed.append({member.weights, member.outputs, member.output, member.round_bf16});
+                fma_rows::with_round_store(group.front(), [&](auto store) {
+                    check(f16_tile_gemm::gemm_bf16_rows32_projections<decltype(store)::value>(
+                              dinput.as<float>(), rows, width, pitch, placed, stream), "fixed BF16 rows32 placement");
+                    return 0;
+                });
+                read_and_compare(rows, false);
+            }
             hipGraph_t graph = nullptr;
             hipGraphExec_t executable = nullptr;
             const serve::ResidentHipDenseRows padded{policy, b_cols, true, true, true};

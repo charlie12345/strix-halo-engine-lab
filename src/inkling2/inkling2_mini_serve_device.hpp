@@ -15,6 +15,7 @@
 #endif
 #include "strix/device/gate.hpp"
 #include "strix/profile/admission.hpp"
+#include "strix/serve/fixed_weight_image.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
@@ -160,6 +161,7 @@ inline MiniServeCohort make_mini_device_cohort(
                             (drafter.enabled() || drafters.block.enabled());
     unsigned round_tap_rows = 0U;
     bool lanes_bound = false, resident_block = false, cohort_window_program = false;
+    bool fixed_weight_image = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
     const bool wants_programs = opt.decode_step.target_graphs(mini_window_programs_requested());
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
@@ -177,8 +179,11 @@ inline MiniServeCohort make_mini_device_cohort(
         const bool hip_sp4_head = kServeHip && calibrated && decode_only_pack &&
             weights.head_storage == weight::kSP4TWeightStorage;
         const bool sp4_attention_head = hip_sp4_head && weights.storage == weight::kSP4TWeightStorage;
-        const bool hip_sp4_head_only = hip_sp4_head && weights.storage == weight::kBf16WeightStorage &&
-            weights.gate_storage == weight::kBf16WeightStorage;
+        // The SP4 head-only fixed image (and its wider decode-only prompt KV) binds only under its switch.
+        const bool sp4_route_fix = serve::fixed_weight_image_requested();
+        const bool hip_sp4_head_only = serve::FixedWeightImagePack{kServeHip, calibrated, decode_only_pack,
+            weights.head_storage == weight::kSP4TWeightStorage, weights.storage == weight::kBf16WeightStorage,
+            weights.gate_storage == weight::kBf16WeightStorage}.binds(sp4_route_fix);
         const bool governed_sp4 = sp4_attention_head && weight_options.governed_sp4;
         const bool automatic_weights = governed_sp4 && geometry.chunk_slot_floor != 0U;
         using Cohort = serve::FixedKvCohort<MiniResidentDecoder>;
@@ -223,7 +228,8 @@ inline MiniServeCohort make_mini_device_cohort(
                                                                                    kMiniWideBf16Head, std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
-            const bool decode_only_weights = kServeHip && (live_experts || hip_sp4_head) &&
+            const bool decode_only_weights = kServeHip &&
+                (live_experts || (sp4_route_fix ? hip_sp4_head : sp4_attention_head)) &&
                 opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
                 !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention();
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
@@ -463,6 +469,7 @@ inline MiniServeCohort make_mini_device_cohort(
                         else image = weights.storage == weight::kSP4TWeightStorage ? "sp4t-attn" : "sp4t";
                     } else image = lanes == 1U ? "resident-pack" : "resident-pack-by-width";
                 }
+                fixed_weight_image = hip_sp4_head_only;
                 if (hip_sp4_head_only) candidate->bind_fixed_request_weights(image);
                 else candidate->bind_request_weights(
                     [image](MiniResidentDecoder&, const serve::CohortPrefillScope&) { return image; });
@@ -575,6 +582,8 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << dense_policy.candidate_name()
+              << " sp4_head_fixed_image " << (fixed_weight_image ? serve::kFixedWeightImageIdentity
+                    : serve::fixed_weight_image_requested() ? "declined" : "off")
               << " cuda_router_mma " << (dense_policy.cuda_router != serve::ResidentCudaRouterBand::off
                     ? serve::ResidentDensePolicy::cuda_router_identity : "off")
               << " cuda_controller_split_k " << (serve::controller_fusion_enabled() &&

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <cstddef>
+#include <ostream>
 
 #include "core/byte_range.hpp"
 #include "core/dense_linear.hpp"
@@ -124,6 +127,46 @@ inline bool wide_bf16_verify_candidate(profile::all_on::Tier tier) {
 }
 
 enum class WideBf16Verify { automatic, tight, refused };
+
+// Placement of the fixed WMMA identity by launch rows. Every placement runs the same ascending K16 chain from +0 on
+// the same pack2<bf16> operands with the same lane layout in each 16x16 fragment, so the stored bits of a row do not
+// depend on the placement (only the CTA/wave that computes the fragment changes). rows32 is opt-in
+// (STRIX_HIP_BF16_FIXED_M32): rows 17..32 on two waves of 16 rows x 64 columns instead of the 64-row tile's four
+// waves, two of which only stage padding at those widths.
+enum class Bf16FixedPlacement : unsigned char { short_rows, rows32, few_rows, tile };
+
+[[nodiscard]] constexpr Bf16FixedPlacement bf16_fixed_placement(unsigned rows, bool rows32) noexcept {
+    if (rows <= f16_tile_gemm::Bf16ShortRowsShape::rows) return Bf16FixedPlacement::short_rows;
+    if (rows32 && rows <= f16_tile_gemm::Bf16Rows32Shape::rows) return Bf16FixedPlacement::rows32;
+    return rows <= f16_tile_gemm::Bf16FewRowsShape::rows ? Bf16FixedPlacement::few_rows : Bf16FixedPlacement::tile;
+}
+
+inline bool bf16_fixed_rows32_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_BF16_FIXED_M32", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// A call the fixed identity cannot take (alignment, pitch, aliasing, group, grid) keeps the incumbent
+// width-dependent plan. The first refusal prints one receipt line (the ticket rejects a run that shows it); every
+// refusal is counted.
+struct Bf16FixedFallbacks {
+    std::atomic<unsigned long long> count{0U};
+    std::atomic<bool> reported{false};
+};
+
+inline Bf16FixedFallbacks& bf16_fixed_fallbacks() noexcept {
+    static Bf16FixedFallbacks state;
+    return state;
+}
+
+inline void note_bf16_fixed_fallback(const char* identity, unsigned width, unsigned rows, std::size_t projections,
+                                     std::ostream& out) {
+    auto& state = bf16_fixed_fallbacks();
+    state.count.fetch_add(1U, std::memory_order_relaxed);
+    if (state.reported.exchange(true, std::memory_order_relaxed)) return;
+    out << "strix-hip-dense-fixed-fallback/v1 identity=" << identity << " width=" << width << " rows=" << rows
+        << " projections=" << projections << " route=incumbent\n";
+}
 
 [[nodiscard]] inline bool bf16_fixed_wmma_group_admitted(
     const float* input, unsigned width, unsigned rows, std::span<const Bf16RowProjection> projections,

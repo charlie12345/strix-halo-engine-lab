@@ -1478,10 +1478,8 @@ public:
                 "HIP", "the fixed BF16 row schedule requires gfx1151"}, std::cerr);
             dense_policy_.candidate = false;
         }
-        if (dense_policy_.hip_fixed_wmma() && !uses_packed_screen_weights()) {
-            screen_.reset();
-            head_ = {false, HeadReason::hip_binding};
-        }
+        // The BF16 head and its screen keep the tight-row reduction at every row count (width-independent up to the
+        // cohort table); the fixed WMMA identity covers the dense projections only.
 #endif
         dense_policy_.cuda_controller = decode_step_.controller_band(dense_policy_.cuda_controller);
         dense_policy_.bind_arithmetic(arithmetic, std::cerr);
@@ -2180,8 +2178,6 @@ private:
     }
 
     [[nodiscard]] bool screen_matches(ResidentAppendKind kind, unsigned rows) const noexcept {
-        // The BF16 screen rescores candidates with the tight-row reduction.
-        if (dense_policy_.hip_fixed_wmma() && !uses_packed_screen_weights()) return false;
         return head_screen_policy_.screen_matches(screen_replaced_by_compact(kind, rows), tensor_head_preferred(rows),
                                            uses_packed_screen_weights());
     }
@@ -2252,11 +2248,8 @@ private:
 
     bool try_project_batched_head(const float* input, unsigned rows, std::span<float> scores) {
 #if defined(__HIPCC__)
-        if (dense_policy_.hip_fixed_wmma() && !tensor_head_preferred(rows)) {
-            if (rows <= 1U) return false;
-        } else if (rows <= kCohortPassRows || !resident_batched_head_enabled()) {
-            return false;
-        }
+        // The established HIP cohort paths already project pitched rows. Switch only the wide per-row callers.
+        if (rows <= kCohortPassRows || !resident_batched_head_enabled()) return false;
         project_head_rows(input, rows, scores);
 #else
         if (rows <= 1U || !resident_batched_head_enabled()) return false;

@@ -136,6 +136,15 @@ struct ResidentDensePolicy {
 
     [[nodiscard]] constexpr bool hip_fixed_wmma() const noexcept { return hip && candidate; }
 
+    // HIP controller rows. Packed decode/verify runs the fused tight controller at every row count up to the cohort
+    // table: its per-row reduction does not depend on the live width, so the fixed WMMA dense identity keeps it too
+    // (its separate launches cost 22.4 / 39.4 / 75.6 us against 15.5 / 22.3 / 32.1 fused at rows 1 / 8 / 16,
+    // core/controller_block_plan.hpp). Tiled controller epilogues stay off packed decode.
+    [[nodiscard]] static constexpr bool hip_controller_tiled(bool packed_decode) noexcept { return !packed_decode; }
+    [[nodiscard]] static constexpr unsigned hip_controller_fused_rows(bool packed_decode, unsigned tiled_rows) noexcept {
+        return hip_controller_tiled(packed_decode) ? tiled_rows : wide_rows;
+    }
+
     [[nodiscard]] constexpr const char* candidate_name() const {
         return candidate ? (hip ? hip_candidate_identity : candidate_identity) : "off";
     }

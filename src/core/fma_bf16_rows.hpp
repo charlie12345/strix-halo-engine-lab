@@ -146,7 +146,10 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
     if (path == Bf16RowsPath::wmma) {
         f16_tile_gemm::Bf16ProjectionGroup<kGroupMax> wmma_group{};
         const auto pitch = effective_pitch(projections.front());
-        const bool short_rows = fixed_wmma && rows <= f16_tile_gemm::Bf16ShortRowsShape::rows;
+        // The fixed identity places by launch rows only (bf16_fixed_placement); the placements store the same bits.
+        const auto placement = fixed_wmma ? bf16_fixed_placement(rows, bf16_fixed_rows32_enabled())
+                                          : Bf16FixedPlacement::tile;
+        const bool short_rows = fixed_wmma && placement == Bf16FixedPlacement::short_rows;
         const bool split = !fixed_wmma && Schedule == Bf16RowsSchedule::compact_narrow &&
             bf16_compact_call_split(input, input_width, rows, projections);
         f16_tile_gemm::Bf16ProjectionGroup<kGroupMax> compact_group{};
@@ -171,7 +174,10 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                     if (wmma_group.count == 0U) return hipSuccess;
                 }
             }
-            const bool few_rows = fixed_wmma ? rows <= f16_tile_gemm::Bf16FewRowsShape::rows :
+            if (fixed_wmma && placement == Bf16FixedPlacement::rows32)
+                return f16_tile_gemm::gemm_bf16_rows32_projections<round>(input, rows, input_width,
+                    pitch / sizeof(std::uint16_t), wmma_group, stream);
+            const bool few_rows = fixed_wmma ? placement == Bf16FixedPlacement::few_rows :
                 env_flag_default_on("STRIX_HIP_BF16_FEW_ROWS") &&
                     bf16_wmma_few_rows(input, input_width, rows, projections) && bf16_rows_gfx1151();
             if (few_rows)

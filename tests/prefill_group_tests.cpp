@@ -94,6 +94,21 @@ void resident_refusals() {
     check(group_taps_refused(false, "0", env), "the generic switch wins over the bound alias");
     generic = "0";
     check(!group_taps_refused(true, "1", env), "generic off also wins over the bound alias");
+    {
+        // integ37: the explicit tap switch and the bound draft-tap default of a resident.
+        std::map<std::string, const char*> vars;
+        const auto read = [&](const char* key) { const auto it = vars.find(key); return it == vars.end() ? nullptr : it->second; };
+        vars["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "1";
+        vars["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "0";
+        check(group_taps_switch(read) == 0, "the explicit tap switch reads the shared name first");
+        vars.clear();
+        check(group_taps_switch(read) == -1, "an unset tap switch leaves the bound default");
+        check(!group_taps_default_refused(-1, true, false), "bound BF16 / NVFP4 expert groups admit draft taps (fixtures)");
+        check(group_taps_default_refused(-1, true, true), "the sliced group keeps refusing draft taps (no fixture)");
+        check(group_taps_default_refused(-1, false, false), "an unbound resident keeps refusing draft taps");
+        check(group_taps_default_refused(1, true, false) && !group_taps_default_refused(0, true, true),
+              "the explicit switch wins either way");
+    }
     constexpr auto burst_capacity = PrefillGroupCapacity{.members = 4U, .rows = 512U}.with_opt_in_burst(384U);
     static_assert(burst_capacity.for_schedule(true, true, false).burst_rows == 0U);
     static_assert(burst_capacity.for_schedule(true, true, true, 256U).burst_rows == 256U);

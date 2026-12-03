@@ -168,10 +168,11 @@ struct HipGroupedMoeReceipt {
 
 // The load-time receipt line of a grouped/pretile decision ("strix-hip-moe-default identity=..."); a declined default is
 // also recorded in the strix-decline/v1 form (process log, /v1/capabilities). `lever`: the switch the decision gates;
-// `requested`: what asked for it (the FAST column or the explicit setting text).
+// `requested`: what asked for it (the FAST column or the explicit setting text); `detail`: extra key=value fields.
 inline void report_hip_moe_default(const HipGroupedMoeDecision& d, std::string_view lever, std::string_view requested,
-                                   profile::DeclineOrigin origin, std::ostream& out) {
+                                   profile::DeclineOrigin origin, std::ostream& out, std::string_view detail = {}) {
     out << "strix-hip-moe-default identity=" << d.identity;
+    if (!detail.empty()) out << ' ' << detail;
     if (!d.decline.empty()) out << " decline=" << d.decline;
     out << '\n';
     if (!d.decline.empty())

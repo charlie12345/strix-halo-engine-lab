@@ -845,9 +845,14 @@ public:
         return resident_prefill_group_route(shape, sliced_prefill_group_, group_arithmetic(rows, positions));
     }
 
-    void bind_group_tap_default(bool incumbent, unsigned lane_spec_limit, const char* bound_setting = nullptr) {
-        group_refuse_draft_taps_ = group_taps_refused(
-            !incumbent || lane_speculation_max_live(lane_spec_limit) > 1U, bound_setting);
+    // Binding: the shared draft-tap default (group_taps_default_refused); one explicit switch overrides it.
+    void bind_group_tap_default() {
+        group_taps_switch_ = group_taps_switch();
+        group_taps_bound_ = true;
+    }
+
+    [[nodiscard]] bool group_refuses_draft_taps() const noexcept {
+        return group_taps_default_refused(group_taps_switch_, group_taps_bound_, sliced_prefill_group_);
     }
 
     [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity() const noexcept {
@@ -864,7 +869,10 @@ public:
         const bool repacked = !sliced_prefill_group_ && repacked_prefill_groups_;
         if (repacked) capacity.reason = "nvfp4-expert-bf16-rows";
         capacity.fast = sliced_prefill_group_ || repacked;
-        capacity.group_requires_request = repacked;
+        // The NVFP4 expert BF16-rows group is qualified: native prompt-group fixtures (--nvfp4/--coda/--iu4-fallback,
+        // tk_runner33 fx_pfnarrow) give members identical to solo and served FAST ids equal GROUP 0 in every cell,
+        // so the default auto grouping takes it without an explicit request (STRIX_SERVE_PREFILL_GROUP=0 turns it off).
+        capacity.group_requires_request = false;
         // The arena holds one physical pass whenever all member rows fit in it.
         capacity.max_rows_per_pass = prefill_rows_;
         capacity.max_members_per_pass = members;
@@ -2415,7 +2423,7 @@ private:
             .integer_class = backend_.integer_prefill(),
             .narrow_expert_image = !sliced_prefill_group_ && weight_plan_.repacked_prompt_experts(),
             .narrow_expert_rows_invariant = repacked_prefill_groups_,
-            .draft_taps = group_refuse_draft_taps_ && (!draft_taps_.span().empty() || cohort_tap_rows_ != 0U),
+            .draft_taps = group_refuses_draft_taps() && (!draft_taps_.span().empty() || cohort_tap_rows_ != 0U),
             .iu4 = backend_.prefill_iu4_selected(),
             .w4a4 = backend_.moe_w4a4_bound(),
             .a4w4 = backend_.dense_a4w4_selected(),
@@ -2520,7 +2528,8 @@ private:
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     bool co_forward_enabled_ = false;
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
-    bool group_refuse_draft_taps_ = group_taps_refused(true);
+    int group_taps_switch_ = group_taps_switch();
+    bool group_taps_bound_ = false;     // unbound residents keep refusing draft taps
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
     [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
     bool repacked_prefill_groups_ = false;

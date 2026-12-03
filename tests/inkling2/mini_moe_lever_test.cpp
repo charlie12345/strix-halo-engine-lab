@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <numeric>
 #include <cstdint>
@@ -222,13 +223,25 @@ void test_wide_grouped_decode() {
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto args = inputs(name);
         auto baseline = profile::resolve(mini::kMiniProfile, args);
-        require(mini::mini_wide_grouped_moe(baseline) == (name == profile::Name::fast),
-                "wide grouped MoE: FAST default on (gate v2 WM), EXACT and TURBO off");
+        require(!mini::mini_wide_grouped_moe(baseline),
+                "wide grouped MoE: outside the measured startup scope (no HIP gfx1151) the column stays pending");
+        args.backend = "hip";
+        args.startup_device = "gfx1151";
+        const auto hip = profile::resolve(mini::kMiniProfile, args);
+        const auto* entry = hip.find(mini::kMiniWideGroupedMoe);
+        require(entry != nullptr && mini::mini_wide_grouped_moe(hip) == (name != profile::Name::standard),
+                "wide grouped MoE: FAST default on (gate v2 WM + startup row, HIP gfx1151), TURBO inherits, EXACT off");
+        std::printf("strix-profile-receipt %s %s=%s effective=%d\n", profile::name(name),
+                    std::string(mini::kMiniWideGroupedMoe).c_str(), entry->value.c_str(),
+                    mini::mini_wide_grouped_moe(hip) ? 1 : 0);
+        args.startup_device = "gfx1150";
+        require(!mini::mini_wide_grouped_moe(profile::resolve(mini::kMiniProfile, args)),
+                "wide grouped MoE: another HIP device keeps the tier below");
         {
             // CLI = server: a native HIP command line keeps the FAST default; any other command line declines it.
-            auto hip_cli = baseline;
-            mini::mini_cli_decline_served_route(hip_cli, false, true);
-            require(mini::mini_wide_grouped_moe(hip_cli) == (name == profile::Name::fast),
+            auto hip_cli = hip;
+            mini::mini_cli_decline_served_route(hip_cli, false, false, true);
+            require(mini::mini_wide_grouped_moe(hip_cli) == (name != profile::Name::standard),
                     "HIP command line keeps the grouped MoE FAST default");
             auto other_cli = baseline;
             mini::mini_cli_decline_served_route(other_cli);

@@ -376,7 +376,19 @@ inline constexpr std::string_view kMiniW6DraftHead = "inkling2-mini-w6-draft-hea
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
 inline constexpr std::string_view kMiniTensorDraftIdentity = "tensor-draft-int8-row@1";
 inline constexpr std::string_view kMiniExpertsCodaIdentity = "nvfp4-coda-optimal21@1";
-inline constexpr std::array<profile::LadderRow, 2> kMiniStartupLadder{{
+// Grouped BF16 expert decode (kMiniWideGroupedMoe = 1) on gfx1151: a resident image fixed at load (grouped program and
+// the memory-admitted pretile image, serve::resolve_hip_grouped_moe / resolve_hip_pretile). Quality: gate v2 FAST PASS
+// 2,268 rows (WIDE=1) and WM 4,572 rows / 36 windows, 0 failing (KL 0.0001 / 0.0015, top-1 0.997 / 0.988), tk_runner34.
+// Speed (cluster2, one binary, AB+BA, served coda pack): pretile C1 +13..17 % (fx_hipmoe4 B2, ids == W2), pretile wide
+// C8 / C32 / C64 +24 / +21 / +20 % (PWX, ids == W2 every cell). The row states the lowest arm (1.13x) with 3 % noise.
+// Without the pretile image (declined by memory) C1 is unmeasured against packed R1; the load line prints the decline.
+inline constexpr std::string_view kMiniGroupedMoeStartupReceipt =
+    "HIP gfx1151 grouped BF16 expert decode + sparse pretile (+ wide), served C1/C8/C32/C64 AB+BA (tk_runner34 / "
+    "fx_hipmoe4 B2 / PWX): C1 +13..17 %, C8/C32/C64 +24/+21/+20 %, ids == W2; gate v2 FAST PASS 2,268 + 4,572 rows";
+inline constexpr std::array<profile::LadderRow, 3> kMiniStartupLadder{{
+    {.lever = kMiniWideGroupedMoe, .value = "1", .device = "gfx1151",
+     .speedup = 1.13, .noise = 0.03, .receipt = kMiniGroupedMoeStartupReceipt,
+     .identity = lowprec::kHipGroupedBf16DecodeIdentity, .startup_backends = "hip"},
     {.lever = kMiniTensorDraft, .value = "1", .device = "",
      .speedup = 1.105, .noise = 0.03,
      .receipt = "DFlash2 INT8 draft, Inkling RTX C32 AB+BA, greedy target IDs equal; HIP format enabled per policy",

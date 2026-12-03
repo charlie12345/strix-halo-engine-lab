@@ -613,7 +613,7 @@ public:
 
     // Bind resident expert images and resize the shared CSR arena at startup.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
             const unsigned layer = image % kPhysicalLayers;
@@ -625,12 +625,14 @@ public:
         const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
-        // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load.
+        // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load. The image is
+        // sized for the wide program it is planned for (integ37) or for the TURBO FP16 trait (fx_moefp16).
         if (caps.min_rows != 0U && !caps.register_wmma) {
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
-                banks, bank, kExperts, mini_grouped::uses_wide_pretile());
+                banks, bank, kExperts,
+                caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.free_bytes = memory.free;
@@ -639,7 +641,9 @@ public:
             if (serve::hip_pretile_load::bind(grouped.pretile))
                 serve::report_hip_moe_default(grouped, serve::kHipPretileSwitch,
                                               in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
-                                              profile::DeclineOrigin::memory, std::cerr);
+                                              profile::DeclineOrigin::memory, std::cerr,
+                                              moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()
+                                                  ? "pretile_wide=1" : "pretile_wide=0");
         }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));

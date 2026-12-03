@@ -48,6 +48,36 @@ struct ProposalDepthLane {
     std::uint32_t last_depth = 0;
 };
 
+[[nodiscard]] inline double proposal_depth_acceptance(const ProposalDepthLane& lane, std::size_t depth,
+                                                      double prior, double weight) noexcept {
+    return depth < lane.tried.size() ? (lane.kept[depth] + weight * prior) / (lane.tried[depth] + weight) : prior;
+}
+
+struct ProposalPrefixEstimate {
+    std::uint32_t depth = 0;
+    double accepted = 0.0;
+};
+
+// Stop at the first consistently poor prefix. Unobserved tails can still
+// enter a priced round, but a lane that keeps rejecting its first draft
+// consumes only its anchor until the next request.
+[[nodiscard]] inline ProposalPrefixEstimate measured_proposal_prefix(const ProposalDepthLane& lane, std::uint32_t room,
+                                                                      double prior, double weight) noexcept {
+    ProposalPrefixEstimate prefix;
+    double measured = 1.0, estimated = 1.0;
+    while (prefix.depth < room) {
+        const auto d = prefix.depth;
+        if (d < lane.tried.size() && lane.tried[d] >= 2.0) {
+            measured *= lane.kept[d] / lane.tried[d];
+            if (measured < 0.25) break;
+        }
+        estimated *= proposal_depth_acceptance(lane, d, prior, weight);
+        prefix.accepted += estimated;
+        ++prefix.depth;
+    }
+    return prefix;
+}
+
 // Each lane's acceptance is conditional on reaching that depth. Keep the
 // history responsive to changes in the request without aging unobserved tails.
 inline void observe_proposal_depth(double& tried, double& kept, bool accepted, bool after_plain) noexcept {
@@ -85,11 +115,8 @@ public:
             const auto& lane = lanes[i];
             auto probs = std::span(probabilities_).subspan(offset, std::size_t{room} + 1U);
             probs[0] = 1.0F;
-            for (std::uint32_t d = 0; d < room; ++d) {
-                const double p = d < lane.tried.size()
-                    ? (lane.kept[d] + weight * prior) / (lane.tried[d] + weight) : prior;
-                probs[d + 1U] = static_cast<float>(p);
-            }
+            for (std::uint32_t d = 0; d < room; ++d)
+                probs[d + 1U] = static_cast<float>(proposal_depth_acceptance(lane, d, prior, weight));
             offset += probs.size();
             // A rotating probe buys the next unmeasured prefix when the
             // current estimates would otherwise keep a lane shallow.

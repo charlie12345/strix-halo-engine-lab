@@ -1315,13 +1315,55 @@ void test_cached_depth_and_paid_proposal() {
           "verify prices do not charge the already-paid proposal to the drafted arm alone");
 }
 
-void test_round_proposer(unsigned width, bool exact) {
+void test_measured_round_prices() {
+    using Price = spec::MeasuredRoundDepth;
+    constexpr Price::Shape shallow{1U, 8U, 8U}, deep{4U, 8U, 32U}, other_shape{1U, 7U, 7U};
+    constexpr std::array candidates{Price::Candidate{shallow, 15.0}, Price::Candidate{deep, 22.5}};
+    Price c8;
+    check(c8.choose(8U, candidates, true).shape.depth == 0U, "no draft probe before measuring same-width plain");
+    c8.observe({}, 140.3, 8.0);
+    check(c8.choose(8U, candidates, true).probe, "a cold shape can enter only as a probe");
+    c8.observe(deep, 450.8, 22.5);
+    check(c8.choose(8U, candidates, false).shape.depth == 0U,
+          "22.5 committed at 450.8 ms loses to 8 at 140.3 ms despite greater accepted tokens");
+    c8.observe(shallow, 190.0, 15.0);
+    const auto winner = c8.choose(8U, candidates, false);
+    check(winner.shape == shallow && winner.gain > 1.0 && winner.expected == 15.0,
+          "a measured shallower depth that improves ms per committed token wins");
+    constexpr std::array weak{Price::Candidate{shallow, 9.0}, Price::Candidate{other_shape, 15.0}};
+    check(c8.choose(8U, weak, false).shape.depth == 0U,
+          "neither a lower expected prefix nor an unmeasured shape inherits admission");
+    Price c64;
+    constexpr Price::Shape wide{2U, 64U, 128U};
+    constexpr std::array wide_candidate{Price::Candidate{wide, 101.0}};
+    c64.observe({}, 12.3 * 64.0, 64.0);
+    c64.observe(wide, 20.1 * 101.0, 101.0);
+    check(c64.choose(64U, wide_candidate, false).shape.depth == 0U,
+          "20.1 ms per committed token loses to the 12.3 ms wide plain reference");
+    Price tie;
+    tie.observe({}, 16.0, 8.0);
+    tie.observe(shallow, 30.0, 15.0);
+    check(tie.choose(8U, candidates, false).shape.depth == 0U, "equal token cost keeps the plain route");
+
+    spec::RoundProbeBackoff probes;
+    check(probes.ready(0U), "first managed probe may start after the plain reference");
+    probes.start(0U);
+    check(!probes.ready(15U) && probes.ready(16U), "first loss delays probes across widths");
+    probes.start(16U);
+    check(!probes.ready(47U) && probes.ready(48U), "second loss doubles the delay");
+    probes.start(48U);
+    probes.won(48U);
+    check(!probes.ready(55U) && probes.ready(56U), "a winning probe restores the normal spacing");
+}
+
+void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = engine.mixed_rows = 16U;
     engine.split_rows = width * 3U;
     engine.native_miss_lane = 0U;
     engine.draft_round_ms = 1.0;
+    engine.draft_verify_premium = expensive ? 100.0 : 0.0;
     auto config = batch_config(4U);
     config.lane_speculation.max_live = 1U;
     config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
@@ -1333,8 +1375,9 @@ void test_round_proposer(unsigned width, bool exact) {
     decoder.set_fake_clock(0.01);
     engine.measured_decoder = &decoder;
 
+    constexpr unsigned max_tokens = 96U;
     for (unsigned lane = 0U; lane < width; ++lane)
-        decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, 24U));
+        decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, max_tokens));
     if (!exact) {
         for (unsigned step = 0U; step < 8U && engine.native_rounds.empty(); ++step) decoder.step();
         check(engine.chain_starts == std::vector<std::uint32_t>(width, 0U),
@@ -1346,7 +1389,7 @@ void test_round_proposer(unsigned width, bool exact) {
     check(results.size() == width, label + ": every request completed");
     for (const auto& result : results) {
         const auto lane = static_cast<unsigned>(result.id - 1U);
-        check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 24U)),
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, max_tokens)),
               label + ": target-greedy output after lane-local rejection");
     }
     if (exact) {
@@ -1362,6 +1405,17 @@ void test_round_proposer(unsigned width, bool exact) {
     check(engine.native_rounds.size() < engine.shared_rounds && engine.batch_keeps.size() > 1U &&
           engine.batch_keeps[1].front() == 1U && engine.batch_keeps[1].back() == 2U,
           label + ": plain probe and independent prefix commits");
+    if (expensive) {
+        check(engine.native_rounds.size() <= 4U, label + ": losing probes are bounded over 96 tokens");
+        check(engine.group_rows.size() >= 16U &&
+              std::ranges::all_of(std::span(engine.group_rows).subspan(2U, 14U), [](const auto& rows) {
+                  return std::ranges::all_of(rows, [](auto rows_in_lane) { return rows_in_lane == 1U; });
+              }), label + ": failed probe yields plain rounds during backoff");
+    } else {
+        check(std::ranges::any_of(engine.native_rounds, [&](const auto& lanes) {
+                  return lanes.size() == width - 1U && !lanes.empty() && lanes.front() == 1U;
+              }), label + ": the rejecting lane stops drafting while its peers still propose");
+    }
 }
 
 void test_ragged_tap_batches() {
@@ -1470,7 +1524,9 @@ int main() {
     for (const auto width : {1U, 2U, 8U, 32U, 64U}) test_qualified_schedule(width);
     test_cached_depth_and_paid_proposal();
     test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::unqualified);
+    test_measured_round_prices();
     test_round_proposer(8U, false);
+    test_round_proposer(8U, false, true);
     test_round_proposer(64U, false);
     test_round_proposer(64U, true);
     test_joint_failure();

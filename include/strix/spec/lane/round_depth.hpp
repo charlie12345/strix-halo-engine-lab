@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -107,6 +109,93 @@ private:
     std::vector<Arm> arms_;
     std::uint64_t observations_ = 0U;
     std::optional<Choice> settled_;
+};
+
+// One live width and context band. The plain reference is shared across
+// token grants. Drafted quotes also require the same requested work shape.
+class MeasuredRoundDepth {
+public:
+    struct Shape {
+        std::uint32_t depth = 0, draft_lanes = 0, draft_rows = 0;
+        auto operator<=>(const Shape&) const = default;
+    };
+    struct Candidate {
+        Shape shape;
+        double expected = 0.0;
+    };
+    struct Choice {
+        Shape shape;
+        bool probe = false;
+        double ms = 0.0, expected = 0.0, gain = 1.0;
+    };
+
+    [[nodiscard]] double plain_ms() const { return plain_ms_; }
+    [[nodiscard]] bool has_draft_prices() const { return !drafts_.empty(); }
+
+    [[nodiscard]] Choice choose(std::uint32_t width, std::span<const Candidate> candidates, bool probe) const {
+        const double anchors = static_cast<double>(width);
+        Choice best{{}, false, plain_ms_, anchors};
+        if (plain_ms_ == 0.0) return best;
+        for (const auto& candidate : candidates) {
+            const auto price = drafts_.find(candidate.shape);
+            if (price == drafts_.end()) {
+                if (probe) return {candidate.shape, true, 0.0, candidate.expected, 0.0};
+                continue;
+            }
+            const auto& measured = price->second;
+            // Current lane histories can discount the yield measured for
+            // this shape. They cannot promise more than it has committed.
+            const double expected = std::min(candidate.expected, measured.committed);
+            const double gain = plain_ms_ * expected / (anchors * measured.ms);
+            if (gain > best.gain) best = {candidate.shape, false, measured.ms, expected, gain};
+        }
+        return best;
+    }
+
+    [[nodiscard]] bool wins(std::uint32_t width, double ms, double committed) const {
+        return plain_ms_ > 0.0 && ms > 0.0 && plain_ms_ * committed > static_cast<double>(width) * ms;
+    }
+
+    void observe(const Shape& shape, double ms, double committed) {
+        if (!(ms > 0.0) || !std::isfinite(ms)) return;
+        if (shape.depth == 0U) {
+            update(plain_ms_, ms);
+            return;
+        }
+        auto& price = drafts_[shape];
+        update(price.committed, committed);
+        update(price.ms, ms);
+    }
+
+private:
+    struct Price {
+        double ms = 0.0, committed = 0.0;
+    };
+    static void update(double& estimate, double sample) {
+        estimate += (estimate > 0.0 ? 0.25 : 1.0) * (sample - estimate);
+    }
+    double plain_ms_ = 0.0;
+    std::map<Shape, Price> drafts_;
+};
+
+// Pace cold shapes across the whole decoder. A run through transient widths
+// shares this budget with steady widths. Charge a trial before submitting it.
+class RoundProbeBackoff {
+public:
+    [[nodiscard]] bool ready(std::uint64_t step) const { return step >= next_; }
+    void start(std::uint64_t step) {
+        spacing_ = std::min(2U * spacing_, 128U);
+        next_ = step + spacing_;
+    }
+    void won(std::uint64_t step) {
+        spacing_ = kInitialSpacing;
+        next_ = step + spacing_;
+    }
+
+private:
+    static constexpr unsigned kInitialSpacing = 8U;
+    unsigned spacing_ = kInitialSpacing;
+    std::uint64_t next_ = 0U;
 };
 
 }  // namespace strix::spec

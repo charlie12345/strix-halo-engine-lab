@@ -279,6 +279,9 @@ public:
 private:
     std::uint64_t prepare(std::span<const ::strix::session::SlotRows> windows,
                           std::span<const std::uint32_t> ids, bool resident) override {
+        // A managed cohort grants draft work at its next scheduler boundary.
+        // A verify tail would draft before pricing that round's live shape.
+        if (!admitted_.empty()) return 0U;
         if (resident && resident_sidecar_) {
             dspark_->enqueue_resident_round();
             return std::uint64_t{1} << 63U;  // DSpark binds no next-draft graph tail.

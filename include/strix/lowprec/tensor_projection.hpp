@@ -93,9 +93,10 @@ inline constexpr unsigned kTensorInt8DotMaxK =
 [[nodiscard]] constexpr TensorActivation tensor_projection_activation(
     TensorActivation wide, unsigned rows, bool native_fp8_attention = false,
     TensorActivationPolicy policy = TensorActivationPolicy::by_rows) noexcept {
-    if (rows == 0U || policy == TensorActivationPolicy::fixed_bf16) return TensorActivation::bf16;
+    if (policy == TensorActivationPolicy::fixed_bf16) return TensorActivation::bf16;
     if (policy == TensorActivationPolicy::fixed_int8) return TensorActivation::int8_row;
-    return tensor_cuda_row_weight_route(CudaRowWeightRole::dense, rows) == CudaRowWeightRoute::w8a8 || native_fp8_attention ? wide : TensorActivation::bf16;
+    return tensor_cuda_row_weight_route(CudaRowWeightRole::dense, rows) == CudaRowWeightRoute::w8a8 ||
+        (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
 }
 
 struct TensorProjectionCapability {

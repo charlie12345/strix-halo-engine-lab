@@ -5,6 +5,7 @@
 #include "strix/engine_profile.hpp"
 
 #include <array>
+#include <iostream>
 #include <string_view>
 
 namespace strix::serve {
@@ -63,9 +64,15 @@ inline ResidentCudaDecodeAttention resolve_resident_cuda_decode_attention(profil
                                                                            const profile::Lookup& env) {
     using Layout = cuda_core::PreparedDecodeLanes;
     const bool split = contiguous_bf16 && step_attention_split_candidate(tier, env);
+    const auto layout = cuda_decode_lane_layout(tier, env);
     // In FAST, ROWS8 is placement within the fixed row recipe. The old
     // width-adaptive direct planner remains an explicit TURBO layout.
-    return {tier == profile::Name::fast && !split ? Layout::four_rows : cuda_decode_lane_layout(tier, env), split};
+    if (tier == profile::Name::fast && !split && layout == Layout::packed_queries) {
+        profile::record_decline({std::string(kDecodeQueryPacking), "1", "0", profile::DeclineOrigin::conflict,
+            "CUDA FAST", "packed queries require the per-row key plan and contiguous BF16 KV"}, std::cerr);
+        return {Layout::four_rows, false};
+    }
+    return {layout, split};
 }
 
 }  // namespace strix::serve

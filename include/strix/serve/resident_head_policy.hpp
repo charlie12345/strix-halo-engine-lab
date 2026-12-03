@@ -61,6 +61,12 @@ struct ResidentHeadPolicy {
         return incumbent;
     }
 
+    [[nodiscard]] constexpr std::string_view fixed_identity() const noexcept {
+        if (!fixed_int8()) return {};
+        return activation == lowprec::TensorActivationPolicy::fixed_int8
+            ? kResidentFixedInt8HeadIdentity : kResidentCudaFixedA16HeadIdentity;
+    }
+
     [[nodiscard]] constexpr bool prefers_batched_bf16(unsigned rows) const noexcept {
         return retain_bf16() && rows > lowprec::kTensorCudaHeadW8A8MaxRows;
     }

@@ -240,7 +240,7 @@ void cuda_head_width_bands() {
     constexpr strix::profile::TensorWeights hip{.head = lp::TensorWeight::int8_row};
     constexpr strix::profile::TensorWeights exact{};
     auto fast = combined;
-    fast.fixed_cuda_a16 = true;
+    fast.head_activation = lp::TensorActivationPolicy::fixed_bf16;
     require(!fast.head_policy().retain_bf16() && !fast.head_policy().packed_screen(),
             "fixed INT8 full head does not load or screen the BF16 matrix");
     require(cuda.retain_bf16_head() && !all_rows.retain_bf16_head() && !hip.retain_bf16_head(),
@@ -252,11 +252,23 @@ void cuda_head_width_bands() {
             all_rows.head_policy().choose(0U) == Choice::incumbent &&
             !combined.head_policy().screen_matches(0U), "zero rows have no tensor or screened launch");
     constexpr strix::profile::TensorWeights fixed{.head = lp::TensorWeight::int8_row,
-        .cuda_head_activation8 = true, .fixed_cuda_a16 = true};
+        .cuda_head_activation8 = true, .head_activation = lp::TensorActivationPolicy::fixed_bf16};
     require(!fixed.banded_cuda_head() && !fixed.retain_bf16_head() && !fixed.head_activation8(),
             "FAST CUDA fixed A16 binds the INT8 head without the width band");
-    for (unsigned rows : {1U, 16U, 17U, 32U, 33U})
-        require(fixed.head_policy().choose(rows) != Choice::incumbent, "fixed A16 head always uses the tensor");
+    auto wide_fixed = fixed;
+    wide_fixed.head_activation = lp::TensorActivationPolicy::fixed_int8;
+    require(!wide_fixed.banded_cuda_head() && !wide_fixed.retain_bf16_head() && wide_fixed.head_activation8(),
+            "explicit fixed W8A8 reserves only its tensor image");
+    for (unsigned rows = 1U; rows <= 512U; ++rows) {
+        const auto a16 = fixed.head_policy();
+        const auto a8 = wide_fixed.head_policy();
+        require(a16.choose(rows) == Choice::w8a16 && a8.choose(rows) == Choice::w8a8 &&
+                !a16.screen_matches(rows) && !a8.screen_matches(rows) &&
+                lp::tensor_projection_activation(lp::TensorActivation::int8_row, rows, false, a16.activation) ==
+                    lp::TensorActivation::bf16 &&
+                lp::tensor_projection_activation(lp::TensorActivation::int8_row, rows, false, a8.activation) ==
+                    lp::TensorActivation::int8_row, "one activation and no screen for either fixed head");
+    }
     // Consecutive epilogues can leave and reenter the band on a single load.
     for (unsigned rows : {1U, 32U, 64U, 8U, 16U, 17U, 33U, std::numeric_limits<unsigned>::max(), 1U}) {
         const bool wide = rows > lp::kTensorW8A16MaxRows;
@@ -314,14 +326,14 @@ void cuda_attention_projection_phases() {
                 !exact.attention_policy().use_tensor(decode, rows), "HIP, W6 and EXACT projection routes");
     }
     strix::profile::TensorW6Weights activation{cuda};
-    require(activation.attention_fixed_a16() && !activation.attention_native_candidate(),
+    require((activation.attention_activation_policy() == lp::TensorActivationPolicy::fixed_bf16) && !activation.attention_native_candidate(),
             "standard E4M3 attention uses fixed A16");
-    activation.fixed_cuda_a16 = false;
+    activation.attention_activation = lp::TensorActivationPolicy::by_rows;
     activation.activation8 = true;
-    require(!activation.attention_fixed_a16() && activation.attention_native_candidate(),
+    require(activation.attention_activation_policy() != lp::TensorActivationPolicy::fixed_bf16 && activation.attention_native_candidate(),
             "explicit CUDA native-FP8 binds one activation format");
-    activation.fixed_cuda_a16 = true;
-    require(activation.attention_fixed_a16(), "CUDA FAST retains fixed A16");
+    activation.attention_activation = lp::TensorActivationPolicy::fixed_bf16;
+    require((activation.attention_activation_policy() == lp::TensorActivationPolicy::fixed_bf16), "CUDA FAST retains fixed A16");
 }
 
 void resident_projection_workspaces() {

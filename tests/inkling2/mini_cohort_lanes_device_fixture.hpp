@@ -1031,7 +1031,6 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
         options.tier.backend = "cuda";
         tier = resolve_mini_profile(options, true);
         formats = mini_tensor_weights(tier, false);
-        formats.fixed_cuda_a16 = true;
     }
 #endif
     constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
@@ -1157,6 +1156,159 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
     return 0;
 }
 
+#if !defined(__HIPCC__)
+struct IdStabilityState {
+    std::vector<std::uint16_t> kv;
+    std::vector<float> history;
+    unsigned committed{};
+};
+
+inline IdStabilityState id_stability_state(MiniResidentDecoder& decoder, unsigned slot) {
+    const auto view = decoder.slot_view(slot);
+    IdStabilityState result;
+    result.committed = view.committed;
+    for (const auto visit : MiniSessionStatePlan::visits()) {
+        const auto& layout = view.plan.visit(visit);
+        for (unsigned pos = 0U; pos < view.committed; ++pos) {
+            const auto offset = static_cast<std::size_t>(layout.kv_offset + attn::cache_rows::row_offset(layout.kv, pos));
+            for (const auto plane : {view.kv.keys, view.kv.values}) {
+                const auto first = result.kv.size();
+                result.kv.resize(first + layout.kv.width);
+                mini_gpu::copy(result.kv.data() + first, plane.data() + offset,
+                               layout.kv.width * sizeof(std::uint16_t), mini_gpu::device_to_host, nullptr);
+                mini_gpu::synchronize(nullptr);
+            }
+        }
+    }
+    result.history.resize(view.history.size());
+    mini_gpu::copy(result.history.data(), view.history.data(), view.history.size_bytes(), mini_gpu::device_to_host, nullptr);
+    mini_gpu::synchronize(nullptr);
+    return result;
+}
+
+inline int id_stability(const char* checkpoint, unsigned lanes, unsigned neighbour_prompt, bool graphs) {
+    if (lanes < 2U || lanes > 64U || neighbour_prompt == 0U || neighbour_prompt > 9216U)
+        throw std::invalid_argument("id-stability fixture expects 2..64 lanes and 1..9216 neighbour prompt tokens");
+    constexpr unsigned anchor_prompt = 17U, physical = 128U;
+    const unsigned context = std::max(768U, neighbour_prompt + 1024U);
+    MiniWeightOptions options;
+    options.tier.profile = profile::Name::fast;
+    options.tier.backend = "cuda";
+    const auto tier = resolve_mini_profile(options, true);
+    const auto tensor = mini_tensor_weights(tier, false);
+    auto resident = std::make_unique<MiniResidentDecoder>(checkpoint, context, 512U, true, graphs,
+        weight::kBf16WeightStorage, MiniResidentDecoder::kMaxVerifyRows, false, lanes, 0U, false, false, true,
+        MiniLowBitRows{}, lanes, false, true, kv::Form::bf16, 0U, false, 0U, physical, false, tensor);
+    auto& decoder = *resident;
+    const auto arithmetic = serve::ResidentArithmeticPolicy::served(tier.profile, false);
+    decoder.bind_dense_profile(tier.profile, {}, {}, arithmetic);
+    decoder.bind_mixed_verify_profile(tier.profile);
+    decoder.set_sampling_profile(tier.profile);
+    (void)decoder.set_screened_head(true);
+    const auto attention = serve::resolve_resident_cuda_decode_attention(tier.profile, true, options.tier.env);
+    decoder.step_program_backend().bind_cuda_decode_attention(attention, true, physical, context);
+    if (!decoder.set_slot_windows(true) || !decoder.mixed_slot_scores_supported())
+        throw std::logic_error("id-stability requires windows and STRIX_SERVE_DEVICE_SAMPLED_WINDOWS=1");
+    const auto round_rows = decoder.max_mixed_round_rows();
+    MiniFixedCohort cohort(std::move(resident), context, physical, lanes, {}, round_rows);
+    const auto prefill = [&](unsigned slot, unsigned length) {
+        cohort.release(slot);
+        std::vector<unsigned> prompt(length);
+        for (unsigned row = 0U; row < length; ++row) prompt[row] = cohort_token(slot, row);
+        cohort.prefill(slot, prompt, true);
+    };
+    for (unsigned slot = 1U; slot < lanes; ++slot) prefill(slot, slot == 1U ? neighbour_prompt : 17U);
+    TokenSamplingPolicy sample_policy;
+    sample_policy.temperature = 0.7F;
+    TokenSampler sampler(sample_policy, TokenSamplerOptions{});
+    unsigned captures = 0U, replays = 0U;
+    for (const auto neighbour_depth : {0U, 1U, 7U}) {
+        const unsigned anchor_rows = neighbour_depth == 0U ? 1U : 2U;
+        const unsigned neighbour_rows = neighbour_depth + 1U;
+        if (neighbour_rows > decoder.max_slot_window())
+            throw std::logic_error("id-stability fixture needs an eight-row verify window");
+        std::vector<unsigned> anchor_ids(anchor_rows);
+        for (unsigned row = 0U; row < anchor_rows; ++row) anchor_ids[row] = cohort_token(0U, anchor_prompt + row);
+        std::vector<unsigned> expected_picks(anchor_rows);
+        std::vector<float> expected_logits;
+        prefill(0U, anchor_prompt);
+        const serve::CohortGroup alone{0U, anchor_rows, true};
+        cohort.verify(std::span(&alone, 1U), anchor_ids, expected_picks);
+        for (unsigned row = 0U; row < anchor_rows; ++row) {
+            const auto logits = cohort.read_row_logits(0U, row);
+            expected_logits.insert(expected_logits.end(), logits.begin(), logits.end());
+        }
+        const unsigned keep_one = 1U;
+        cohort.commit(std::span(&keep_one, 1U));
+        const auto expected_state = id_stability_state(decoder, 0U);
+
+        for (bool sample_neighbour : {false, true}) {
+            for (unsigned pos = 0U; pos < lanes; ++pos) {
+                prefill(0U, anchor_prompt);
+                std::vector<serve::CohortGroup> groups;
+                std::vector<unsigned> ids;
+                unsigned anchor_at = 0U;
+                for (unsigned i = 0U; i < lanes; ++i) {
+                    const unsigned slot = i == pos ? 0U : i < pos ? i + 1U : i;
+                    const auto rows = slot == 0U ? anchor_rows : slot == 1U ? neighbour_rows : 1U;
+                    // The verify control reads the anchor's score row only for comparison.
+                    const bool reader = slot == 1U && sample_neighbour;
+                    groups.push_back({slot, rows, reader});
+                    if (slot == 0U) {
+                        anchor_at = static_cast<unsigned>(ids.size());
+                        ids.insert(ids.end(), anchor_ids.begin(), anchor_ids.end());
+                    } else {
+                        const auto committed = decoder.slot_view(slot).committed;
+                        for (unsigned row = 0U; row < rows; ++row)
+                            ids.push_back(cohort_token(slot, committed + row));
+                    }
+                }
+                std::vector<unsigned> picks(ids.size()), keep(lanes, 1U);
+                const auto verify = [&] {
+                    cohort.verify(groups, ids, picks);
+                    const auto work = cohort.verify_work();
+                    captures += work.captures;
+                    replays += work.replays;
+                    if (!std::ranges::equal(std::span(picks).subspan(anchor_at, anchor_rows), expected_picks))
+                        throw std::runtime_error("anchor picks changed with request position, width or reader set");
+                };
+                verify();
+                if (sample_neighbour) {
+                    const auto position = decoder.slot_view(1U).committed;
+                    const auto sampled = cohort.sample_row(1U, 0U, sampler, position);
+                    if (sampled >= kOutputVocabulary) throw std::runtime_error("sampled neighbour emitted an invalid token");
+                }
+                cohort.commit(keep);
+                const auto state = id_stability_state(decoder, 0U);
+                if (state.committed != expected_state.committed || state.kv != expected_state.kv ||
+                    state.history.size() != expected_state.history.size() ||
+                    std::memcmp(state.history.data(), expected_state.history.data(), state.history.size() * sizeof(float)))
+                    throw std::runtime_error("anchor committed K/V or history differs from solo");
+
+                // Announce the same anchor as a reader, replay it from the same prompt and compare the entire row.
+                prefill(0U, anchor_prompt);
+                groups[pos].reads_scores = true;
+                verify();
+                for (unsigned row = 0U; row < anchor_rows; ++row) {
+                    const auto logits = cohort.read_row_logits(0U, row);
+                    if (expected_logits.size() != logits.size() * anchor_rows ||
+                        std::memcmp(logits.data(), expected_logits.data() + row * logits.size(), logits.size_bytes()))
+                        throw std::runtime_error("anchor raw score bytes differ from solo");
+                }
+                cohort.commit(keep);
+            }
+        }
+    }
+    if (graphs && (captures == 0U || replays == 0U))
+        throw std::logic_error("graph fixture did not capture and replay");
+    if (!graphs && (captures != 0U || replays != 0U))
+        throw std::logic_error("eager fixture unexpectedly captured or replayed");
+    std::cout << "PASS id-stability lanes=" << lanes << " neighbour_prompt=" << neighbour_prompt
+              << " captures=" << captures << " replays=" << replays << '\n';
+    return 0;
+}
+#endif
+
 }  // namespace strix::inkling2::test
 
 int main(int argc, char** argv) {
@@ -1199,6 +1351,12 @@ int main(int argc, char** argv) {
                 session::head_gate_u32(argv[6]), format == "int8" ? kv::Form::int8_token : kv::Form::bf16);
         }
 #else
+        if (argc > 2 && std::string_view(argv[2]) == "--id-stability") {
+            if (argc != 6 || (std::string_view(argv[5]) != "eager" && std::string_view(argv[5]) != "graph"))
+                throw std::invalid_argument("expected MODEL --id-stability WIDTH NEIGHBOUR_PROMPT eager|graph");
+            return inkling2::test::id_stability(argv[1], session::head_gate_u32(argv[3]),
+                                               session::head_gate_u32(argv[4]), std::string_view(argv[5]) == "graph");
+        }
         if (argc > 2 && std::string_view(argv[2]) == "--cuda-controller-router-gate") {
             if (argc != 9)
                 throw std::invalid_argument("expected MODEL --cuda-controller-router-gate LEVER MANIFEST OUT ARM ROWS LANES");

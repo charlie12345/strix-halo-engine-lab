@@ -204,7 +204,7 @@ public:
             image->stage_row_weight(operand, layout, source, stream);
         } else {
             const auto contract = GemmQContract{.a = {Format::bf16}, .b = operand, .output = Format::fp32};
-            const bool tight = (cuda_fp8_attention || (format == TensorWeight::int8_row && activation8 &&
+            const bool tight = (cuda_fp8_attention || (format == TensorWeight::int8_row && (activation8 || fixed_bf16) &&
                 device.caps.family == InstructionFamily::nv_blackwell)) && inputs % (plan.splits * 16U) == 0U;
             const auto status = tight
                 ? body::prepare_tight_row_weight(contract, plan, device.caps, cap->pdl, image->launch_,

@@ -32,6 +32,8 @@ inline constexpr std::array kCudaWidthBands{
         CudaRowWeightRoute::w8a8, CudaRowWeightRoute::incumbent, CudaRowWeightRoute::incumbent, CudaDecodeRoute::incumbent},
 };
 
+// These bands are for width-dependent trials. Fixed resident head and
+// attention policies resolve their activation formats before any pass.
 // Weight routes count live rows of their own operation. Decode packing
 // counts live request windows before expanding them into query rows.
 [[nodiscard]] constexpr CudaWidthBand cuda_width_band(unsigned width) noexcept {

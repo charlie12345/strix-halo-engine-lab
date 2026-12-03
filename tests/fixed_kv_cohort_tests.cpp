@@ -1371,6 +1371,56 @@ void test_mixed_scores() {
     check(throws([&] { (void)cohort.read_final_logits(2U); }), "mixed scores: commit withdraws scores");
 }
 
+struct RequestScoreDecoder : MixedScoreDecoder {
+    std::vector<std::uint8_t> decode_readers, verify_readers;
+
+    void decode_slots_with_score_readers(std::span<const std::uint32_t> slots,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+        std::span<const std::uint8_t> readers) {
+        decode_readers.assign(readers.begin(), readers.end());
+        MixedDecoder::decode_slots(slots, tokens, top);
+    }
+
+    void stage_slot_rows_with_score_readers(std::span<const strix::serve::SlotRows> lanes,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+        std::span<const std::uint8_t> readers, std::span<const std::span<const std::uint32_t>>,
+        std::span<std::uint32_t>) {
+        verify_readers.assign(readers.begin(), readers.end());
+        MixedScoreDecoder::stage_slot_rows(lanes, tokens, top, true);
+    }
+};
+
+void test_request_score_readers() {
+    auto owner = std::make_unique<RequestScoreDecoder>();
+    auto& decoder = *owner;
+    FixedKvCohort<RequestScoreDecoder> cohort(std::move(owner), 64U, 12U, 3U);
+    for (unsigned lane = 0U; lane < 3U; ++lane) {
+        constexpr std::array prompt{31U, 32U, 33U};
+        cohort.prefill(lane, prompt, true);
+    }
+    const std::array keep{1U, 1U, 1U};
+    const std::array singles{CohortGroup{2U, 1U, false}, CohortGroup{0U, 1U, true}, CohortGroup{1U, 1U, false}};
+    std::array<unsigned, 3> top{};
+    const std::array tokens{41U, 42U, 43U};
+    cohort.verify(singles, tokens, top);
+    check(decoder.decode_readers == std::vector<std::uint8_t>{0, 1, 0}, "decode carries the reader at its request position");
+    cohort.commit(keep);
+
+    const std::array mixed{CohortGroup{1U, 2U, false}, CohortGroup{2U, 1U, false}, CohortGroup{0U, 1U, true}};
+    const std::array verify_tokens{51U, 52U, 53U, 54U};
+    std::array<unsigned, 4> picks{};
+    cohort.verify(mixed, verify_tokens, picks);
+    check(decoder.verify_readers == std::vector<std::uint8_t>{0, 0, 1} &&
+          cohort.read_final_logits(0U).front() == static_cast<float>(picks[3]),
+          "mixed verify preserves both per-request readers and their packed row offsets");
+    cohort.commit(keep);
+
+    const std::array greedy{CohortGroup{1U, 1U, false}, CohortGroup{0U, 1U, false}, CohortGroup{2U, 1U, false}};
+    cohort.verify(greedy, tokens, top);
+    check(decoder.decode_readers == std::vector<std::uint8_t>{0, 0, 0}, "the next round carries only its own readers");
+    cohort.commit(keep);
+}
+
 struct RetainedScoreDecoder : MixedScoreDecoder {
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return 4U; }
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const { return 12U; }
@@ -1888,6 +1938,7 @@ int main() {
     test_mixed_switches_default_off();
     test_mixed_pass();
     test_mixed_scores();
+    test_request_score_readers();
     test_retained_scores();
     test_selective_scored_verify();
     if (failures != 0) {

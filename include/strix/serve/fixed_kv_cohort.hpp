@@ -619,7 +619,8 @@ public:
                 window_.push_back(group.lane);
                 window_rows_.push_back(offset);
                 groups_.push_back(kOneRow);
-                reads_scores = reads_scores || group.reads_scores;
+                if constexpr (kDecodeScoreReaderSet) decode_score_readers_.push_back(group.reads_scores);
+                else reads_scores = reads_scores || group.reads_scores;
             } else {
                 if constexpr (!kWindows) throw std::logic_error("fixed KV cohort requires one decode row per lane");
                 if (group.rows == 0U || group.rows > max_window(group.lane) || !windows_.empty())
@@ -1313,6 +1314,15 @@ private:
         { decoder.logit_width() } -> std::convertible_to<std::uint32_t>;
         decoder.read_slot_logits(std::uint32_t{}, out);
     };
+    static constexpr bool kDecodeScoreReaderSet = requires(Decoder& decoder, std::span<const std::uint32_t> slots,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, std::span<const std::uint8_t> readers) {
+        decoder.decode_slots_with_score_readers(slots, tokens, top, readers);
+    };
+    static constexpr bool kMixedScoreReaderSet = requires(Decoder& decoder, std::span<const SlotRows> slots,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, std::span<const std::uint8_t> readers,
+        std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep) {
+        decoder.stage_slot_rows_with_score_readers(slots, tokens, top, readers, stops, keep);
+    };
     static constexpr bool kScoreReads = requires(Decoder& decoder, const std::vector<std::uint32_t>& window,
                                                  std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
         decoder.decode_slots(window, tokens, top, bool{});
@@ -1588,7 +1598,10 @@ private:
     }
 
     void decode(std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, bool reads_scores) {
-        if constexpr (kScoreReads) decoder_->decode_slots(window_, tokens, top, reads_scores);
+        if constexpr (kDecodeScoreReaderSet)
+            decoder_->decode_slots_with_score_readers(window_, tokens, top, decode_score_readers_);
+        else if constexpr (kScoreReads)
+            decoder_->decode_slots(window_, tokens, top, reads_scores);
         else decoder_->decode_slots(window_, tokens, top);
         if constexpr (requires { { decoder_->decode_slot_work() } -> std::same_as<CohortVerifyWork>; }) {
             const auto work = decoder_->decode_slot_work();
@@ -1646,6 +1659,7 @@ private:
                       std::span<std::uint32_t> keep = {}, std::span<std::uint32_t> usable = {},
                       std::span<std::uint32_t> resident_inputs = {}) {
         mixed_lanes_.clear();
+        mixed_score_readers_.clear();
         window_tokens_.clear();
         bool packed_scores = false;
         if constexpr (kMixedScoreReads) {
@@ -1665,6 +1679,7 @@ private:
                 window_.push_back(group.lane);
                 window_rows_.push_back(offset);
                 groups_.push_back(kOneRow);
+                if constexpr (kDecodeScoreReaderSet) decode_score_readers_.push_back(group.reads_scores);
             } else {
                 if (group.reads_scores && (!stage_scores || (group.rows != 1U && !(kWindowSamples && packed_scores) && !(kWindowLogits && kStageWholeRound))))
                     throw std::logic_error("fixed KV cohort: a verify window is greedy-only (no readable scores)");
@@ -1672,6 +1687,7 @@ private:
                 groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows, group.reads_scores});
                 mixed_lanes_.push_back({group.lane, group.rows});
+                if constexpr (kMixedScoreReaderSet) mixed_score_readers_.push_back(group.reads_scores);
                 const auto rows = tokens.subspan(offset, group.rows);
                 window_tokens_.insert(window_tokens_.end(), rows.begin(), rows.end());
                 staged_rows += group.rows;
@@ -1713,7 +1729,13 @@ private:
             } else if constexpr (requires { decoder_->stage_resident_slot_rows(lanes,
                     std::span<std::uint32_t>(window_tokens_), top, stops, keep, usable); }) {
                 if (!usable.empty()) decoder_->stage_resident_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable);
+                else if constexpr (kMixedScoreReaderSet)
+                    decoder_->stage_slot_rows_with_score_readers(lanes, window_tokens_, packed_top,
+                                                                  mixed_score_readers_, stops, keep);
                 else decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
+            } else if constexpr (kMixedScoreReaderSet) {
+                decoder_->stage_slot_rows_with_score_readers(lanes, window_tokens_, packed_top,
+                                                              mixed_score_readers_, stops, keep);
             } else if constexpr (requires { decoder_->stage_slot_rows(lanes, tokens, top, reads_scores, stops, keep); })
                 decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
             else if constexpr (kSelectiveMixedScores) {
@@ -1760,6 +1782,7 @@ private:
         mixed_scores_ready_ = false;
         window_.clear();
         window_rows_.clear();
+        decode_score_readers_.clear();
         windows_.clear();
         groups_.clear();
         verify_pending_ = false;
@@ -1807,6 +1830,7 @@ private:
     std::vector<CohortForwardMember> co_forward_members_;
     std::vector<std::uint32_t> co_forward_top_;
     // The one-lane verify window (kWindows): its lane (kNoLane once released), slot, first token index and rows.
+    std::vector<std::uint8_t> decode_score_readers_, mixed_score_readers_;
     struct Window {
         std::uint32_t lane, slot, offset, rows;
         bool reads_scores = false;

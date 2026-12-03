@@ -54,7 +54,7 @@ inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem
             lowprec::device_for_sm(static_cast<unsigned>(major), static_cast<unsigned>(minor))), fixed_grouped);
         if (caps.min_rows == 0U) throw std::invalid_argument("grouped decode gate requires an SM120 device");
         decoder.set_wide_grouped_decode(caps);
-        std::cerr << "Inkling grouped MoE " << caps.active_identity(width) << " rows=" << width << '\n';
+        std::cerr << "Inkling grouped MoE " << (caps.admits_rows(width) ? caps.identity() : "off") << " rows=" << width << '\n';
     }
     return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
 }

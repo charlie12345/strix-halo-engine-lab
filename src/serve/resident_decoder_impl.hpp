@@ -55,9 +55,10 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
               kv_host_tail_rows, paged_kv ? Model::head_width : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows),
               paged_kv ? resident_page_rows(true, kv_form, slot_capacity != 0U) : attn::kv_grouped_rows::page_rows),
       resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),
+      head_policy_(tensor_formats.head_policy()),
       weight_plan_(measure_startup("weights_open_plan", [&] {
           return Model::read_weight_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts,
-                                         cold_layers, tensor_formats, narrow_policy, affine_dir,
+                                         cold_layers, tensor_formats, head_policy_, narrow_policy, affine_dir,
                                          keep_checkpoint_experts);
       })),
       weight_storage_(weight_plan_),
@@ -77,8 +78,8 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       })),
       tensor_formats_(tensor_formats),
       tensor_weights_(tensor_formats.target() ? measure_startup("weights_projection_images", [&] {
-          return std::make_unique<TargetTensorWeights>(checkpoint, tensor_formats, lowprec::kTensorProjectionMaxRows,
-                                                       max_rows_, stream_.get());
+          return std::make_unique<TargetTensorWeights>(checkpoint, tensor_formats, head_policy_,
+                                                       lowprec::kTensorProjectionMaxRows, max_rows_, stream_.get());
       }) : nullptr),
       backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && replayable_kv() && cold_layers == 0U,
                admits_served_route(served_route) || explicit_packed_cohort, lowbit.arithmetic, verify_limit_,
@@ -227,7 +228,8 @@ template <class Binding>
 void ResidentDecoder<Binding>::stage_mixed_slots(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                        std::span<std::uint32_t> top, bool reads_scores,
                        std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
-                       std::span<std::uint32_t> usable, std::span<std::uint32_t> accepted) {
+                       std::span<std::uint32_t> usable, std::span<std::uint32_t> accepted,
+                       std::span<const std::uint8_t> score_readers) {
     std::size_t total = 0;
     for (const auto& lane : lanes) {
         if (lane.rows == 0U || lane.rows > max_slot_window()) throw std::invalid_argument("invalid resident mixed lane");
@@ -254,7 +256,14 @@ void ResidentDecoder<Binding>::stage_mixed_slots(std::span<const ::strix::sessio
 #endif
     mixed_score_windows_.clear();
     retained_mixed_scores_ = reads_scores && total > max_mixed_rows();
-    if (reads_scores && samples_windows_in_round()) mixed_score_windows_.assign(lanes.begin(), lanes.end());
+    if (reads_scores && samples_windows_in_round()) {
+        unsigned offset = 0U;
+        for (std::size_t i = 0U; i < lanes.size(); ++i) {
+            if (score_readers.empty() || score_readers[i] != 0U)
+                mixed_score_windows_.push_back({lanes[i], offset});
+            offset += lanes[i].rows;
+        }
+    }
     settle_pending_scores(false);
     pending_scores_ = {};
     ++mixed_calls_;
@@ -275,8 +284,10 @@ void ResidentDecoder<Binding>::stage_mixed_slots(std::span<const ::strix::sessio
             auto scores = retained_mixed_scores_
                 ? mixed_window_scores_->span().subspan(row * kLogitPitch, rows * kLogitPitch)
                 : std::span<float>{};
+            const bool pass_reads_scores = score_readers.empty() ? reads_scores :
+                std::ranges::any_of(score_readers.subspan(lane, end - lane), [](auto read) { return read != 0U; });
             mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
-                       reads_scores, stops.empty() ? stops : stops.subspan(lane, end - lane),
+                       pass_reads_scores, stops.empty() ? stops : stops.subspan(lane, end - lane),
                        keep.empty() ? keep : keep.subspan(lane, end - lane), scores,
                        lane == 0U && end == lanes.size(), usable, accepted);
             lane = end;
@@ -687,12 +698,14 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
 
 template <class Binding>
 void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
-                  bool reads_scores) {
+                  bool reads_scores, std::span<const std::uint8_t> score_readers) {
+    // Outstanding readers prevent an unconsumed output from being advanced on the shared stream.
+    const bool any_reader = reads_scores || std::ranges::any_of(score_readers, [](auto read) { return read != 0U; });
     decode_slot_work_ = {};
     discard_resident_preview();
     discard_mixed_preview();
     if (async_decode_.pending()) {
-        if (!reads_scores && top.size() == slots.size() && consume_decode_advance(slots, ids, top)) return;
+        if (!any_reader && top.size() == slots.size() && consume_decode_advance(slots, ids, top)) return;
         discard_decode_advance();
     }
 #if !defined(__HIPCC__)
@@ -705,7 +718,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
 #if defined(__HIPCC__)
     // The explicit form shares the packed passes without changing prompt admission.
     if (served_cli_route_ || explicit_packed_cohort_) {
-        decode_slots_served(slots, ids, top, reads_scores);
+        decode_slots_served(slots, ids, top, any_reader);
         if (!async_decode_.pending()) trace_decode_advance("synchronous", slots.size(), decode_slot_work_);
         return;
     }
@@ -736,13 +749,13 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
         const auto width = dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, decode_rows_));
         if (width != 0U) {
             taps_skip_group(slots);
-            decode_cohort(slots, ids, top, width, reads_scores);
+            decode_cohort(slots, ids, top, width, any_reader);
             return;
         }
     }
 #endif
     if (groups_.size() == 1U) {
-        top[0] = append(*groups_[0].state, ids.first(1U), true, {}, ResidentAppendKind::decode, {}, nullptr, reads_scores);
+        top[0] = append(*groups_[0].state, ids.first(1U), true, {}, ResidentAppendKind::decode, {}, nullptr, any_reader);
         last_logit_rows_ = async_decode_.pending() ? 0U : 1U;
         return;
     }
@@ -760,7 +773,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
 #if defined(__HIPCC__)
     // Cohort weights follow decode admission even when the packed kernels use verify geometry.
     const bool lanes_screened = !screen_replaced_by_compact(ResidentAppendKind::decode, rows) &&
-                                verify_lanes_pick_ && !reads_scores && rows > 1U && rows <= verify_screen_lanes();
+                                head_policy().screen_matches(rows) && verify_lanes_pick_ && !any_reader && rows > 1U && rows <= verify_screen_lanes();
 #endif
     select_lowbit_cohort(groups_, {.live_lanes = rows, .physical_rows = rows});
     Forward forward(backend_, workspace());
@@ -901,7 +914,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         select_lowbit_cohort(groups, {.live_lanes = lanes, .physical_rows = rows});
         // Head (Model::served_pass_screened): a one-pass cohort whose scores nobody reads picks through the lanes
         // form of the EXACT screened head; its score rows are recomputed on a read (pending_scores_ below).
-        screened = Model::served_pass_screened(served_lanes_pick_, reads_scores,
+        screened = Model::served_pass_screened(served_lanes_pick_ && head_policy().screen_matches(rows), reads_scores,
                                              screen_replaced_by_compact(ResidentAppendKind::decode, rows), rows, lanes,
                                              screen_ ? screen_->max_lanes() : 0U);
         Forward forward(backend_, workspace());
@@ -1123,7 +1136,8 @@ void ResidentDecoder<Binding>::prefill_gate_rows(std::span<const unsigned> promp
     // Capture the candidate's wide arithmetic on held-out teacher-forced rows.
     const auto tensor_rows = head_policy().retain_bf16()
         ? std::min(score_rows, head_policy().workspace_rows(score_rows)) : score_rows;
-    const auto scratch_rows = std::max(tensor_head_w8a8(tensor_rows) ? tensor_rows : 0U,
+    const auto scratch_rows = std::max(
+        (head_policy().fixed_int8() || tensor_head_w8a8(tensor_rows)) ? tensor_rows : 0U,
                                       wide_bf16_head(score_rows) ? score_rows : 0U);
     device::native::Buffer<float> wide_scores(std::size_t{scratch_rows} * kLogitPitch);
     (void)state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool /*last*/) {
@@ -1503,7 +1517,8 @@ template <class Binding>
 void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
     if (try_project_batched_head(input, rows, logits)) return;
     const bool packed_head = tensor_head_preferred(rows);
-    if (packed_head && (tensor_batch || tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
+    if (packed_head && (head_policy().fixed_int8() || tensor_batch || tensor_head_w8a8(rows) ||
+                        lowprec::resident_projection::reuse_row_weights()) &&
         project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
     static const bool batch_bf16_head = env_flag_default_off("STRIX_CUDA_COHORT_HEAD_ROWS");
     // A non-tile-aligned vocabulary uses the same FP32 reduction in the
@@ -1529,7 +1544,8 @@ template <class Binding>
 void ResidentDecoder<Binding>::project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
     if (try_project_batched_head(input, rows, scores)) return;
     static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
-    if (tensor_head_preferred(rows) && (batch || tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
+    if (tensor_head_preferred(rows) && (head_policy().fixed_int8() || batch || tensor_head_w8a8(rows) ||
+                                       lowprec::resident_projection::reuse_row_weights()) &&
         project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
     if (batch) {
         if (!(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
@@ -1694,7 +1710,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 if (!pick_next && host_logits.empty()) return;
                 const auto tail = hidden.last(std::size_t{head_rows} * Model::hidden_width);
                 if (!gate_head_scores.empty() &&
-                    ((tensor_head_w8a8(head_rows) && project_tensor_head(tail.data(), head_rows, gate_head_scores,
+                    (((head_policy().fixed_int8() || tensor_head_w8a8(head_rows)) && project_tensor_head(tail.data(), head_rows, gate_head_scores,
                                                                     static_cast<unsigned>(kLogitPitch), true)) ||
                      (wide_bf16_head(head_rows) && try_project_batched_head(tail.data(), head_rows, gate_head_scores)))) {
                     for (std::size_t row = 0U; row < head_rows; ++row)
@@ -1946,7 +1962,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     const auto kind = dense_policy_.arithmetic.mixed_kind(width_kind);
     pass_ids_.assign(ids.begin(), ids.end());
 #if defined(__HIPCC__)
-    const bool lanes_screened = Model::served_pass_screened(served_lanes_pick_, reads_scores,
+    const bool lanes_screened = Model::served_pass_screened(served_lanes_pick_ && head_policy().screen_matches(rows), reads_scores,
         screen_replaced_by_compact(ResidentAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
 #else
     const bool lanes_screened = resident_screened_rows(

@@ -1583,23 +1583,58 @@ void test_w6_draft_head() {
     require(refused(request, true), "EXACT excludes draft-head quantization");
 }
 
+void test_fixed_head_resolver_parity() {
+    using strix::serve::ResidentHeadChoice;
+    using enum strix::lowprec::TensorActivationPolicy;
+    constexpr std::array arms{
+        std::pair{"0", ResidentHeadChoice::incumbent}, std::pair{"1", ResidentHeadChoice::w8a16},
+        std::pair{"w8a8", ResidentHeadChoice::w8a8}};
+    for (const auto& [value, choice] : arms) {
+        mini::MiniWeightOptions options;
+        options.tier = inputs(profile::Name::fast);
+        options.tier.backend = "cuda";
+        options.tier.env = [value](const char* name) -> const char* {
+            const std::string_view flag(name);
+            if (flag == "STRIX_INK_TENSOR_HEAD") return value;
+            return flag == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
+        };
+        const auto cli = mini::mini_tensor_weights(mini::resolve_mini_profile(options, true), false);
+        for (const auto lanes : {1U, 64U}) {
+            const auto server = mini::mini_tensor_weights(options, false, "sm_120", {.context = 4096U, .lanes = lanes});
+            require(cli.head_policy().choose(lanes) == choice && server.head_policy().choose(lanes) == choice &&
+                    cli.head_policy().fixed_identity() == server.head_policy().fixed_identity() &&
+                    cli.attention_activation_policy() == fixed_bf16 &&
+                    server.attention_activation_policy() == fixed_bf16,
+                    "CLI and server resolve all three FAST head arms with fixed A16 attention");
+        }
+    }
+}
+
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto fixed = inputs(name);
+        fixed.backend = "cuda";
         fixed.env = [](const char* key) -> const char* {
-            return std::string_view(key) == "STRIX_INK_TENSOR_HEAD" ? "w8a8" : nullptr;
+            const std::string_view flag(key);
+            if (flag == "STRIX_INK_TENSOR_HEAD") return "w8a8";
+            return flag == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
         };
         bool fixed_refused = false;
         try {
             const auto resolved = profile::resolve(mini::kMiniProfile, fixed);
-            auto formats = mini::mini_tensor_weights(resolved, false);
-            formats.fixed_cuda_a16 = true; // Orthogonal attention policy in a served CUDA FAST instance.
+            const auto formats = mini::mini_tensor_weights(resolved, false);
+            mini::MiniWeightOptions options;
+            options.tier = fixed;
+            const auto startup = mini::mini_tensor_weights(options, false, "sm_120", {.context = 4096U, .lanes = 32U});
             using enum strix::lowprec::TensorActivationPolicy;
             require(formats.head == TensorWeight::int8_row && formats.head_activation8() &&
                     formats.head_activation_policy() == fixed_int8 &&
-                    formats.attention_activation_policy() == fixed_bf16,
-                    "the fixed INT8 head overrides the A16 trial clamp only for its own role");
+                    formats.attention_activation_policy() == fixed_bf16 &&
+                    startup.head_policy().fixed_identity() == formats.head_policy().fixed_identity() &&
+                    startup.head_activation_policy() == formats.head_activation_policy() &&
+                    startup.attention_activation_policy() == formats.attention_activation_policy(),
+                    "CLI and server weight resolution agree with an explicit W8A8 head and A16 attention");
         } catch (const std::invalid_argument&) {
             fixed_refused = true;
         }
@@ -1622,7 +1657,8 @@ void test_tensor_formats() {
         } catch (const std::invalid_argument&) {
             refused_without_image = true;
         }
-        require(refused_without_image, "W8A8 requires FAST/TURBO and a resident row-weight image");
+        require(refused_without_image == (name != profile::Name::fast),
+                "CUDA FAST records a decline for general W8A8; TURBO requires an image");
         const auto defaults = profile::resolve(mini::kMiniProfile, inputs(name));
         const auto inactive = mini::mini_tensor_weights(defaults, false);
         require(!inactive.target() && !inactive.activation8 && inactive.drafter == TensorWeight::bf16,
@@ -1663,7 +1699,8 @@ void test_tensor_formats() {
                 hip.head == TensorWeight::int8_row && hip.drafter == TensorWeight::int8_row &&
                 hip.qkvr == TensorWeight::e4m3_row && hip.wo == TensorWeight::e4m3_row,
                 "FAST and TURBO use the backend's TOML formats");
-        require(!cuda.activation8 && !hip.activation8 && cuda.head_activation8() && !hip.head_activation8(),
+        require(!cuda.activation8 && !hip.activation8 && cuda.head_activation8() == (name == profile::Name::turbo) &&
+                    !hip.head_activation8(),
                 "the explicit CUDA INT8 head uses A8 only at wide M without changing other roles");
         require(!cuda.attention_candidate && !hip.attention_candidate, "attention schedule is pending by default");
 
@@ -1696,7 +1733,8 @@ void test_tensor_formats() {
             for (const bool hip_backend : {false, true}) {
                 const auto formats = mini::mini_tensor_weights(one, hip_backend);
                 require((formats.head == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_HEAD") &&
-                        formats.head_activation8() == (!hip_backend && flag == "STRIX_INK_TENSOR_HEAD") &&
+                        formats.head_activation8() == (!hip_backend && name == profile::Name::turbo &&
+                                                       flag == "STRIX_INK_TENSOR_HEAD") &&
                         formats.attention() == (flag == "STRIX_INK_TENSOR_ATTENTION") &&
                         (formats.drafter == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_DRAFT"),
                         "one switch controls one weight role");
@@ -1709,10 +1747,16 @@ void test_tensor_formats() {
         const auto wide = profile::resolve(mini::kMiniProfile, request);
         const auto cuda_wide = mini::mini_tensor_weights(wide, false);
         const auto hip_wide = mini::mini_tensor_weights(wide, true);
-        require(cuda_wide.activation8 && cuda_wide.head == cuda.head && cuda_wide.qkvr == cuda.qkvr &&
+        require(cuda_wide.activation8 == (name == profile::Name::turbo) && cuda_wide.head == cuda.head && cuda_wide.qkvr == cuda.qkvr &&
                 cuda_wide.wo == cuda.wo && hip_wide.activation8 && hip_wide.head == TensorWeight::int8_row &&
                 hip_wide.qkvr == TensorWeight::int8_row && hip_wide.wo == TensorWeight::int8_row,
-                "only explicit FAST and TURBO use native W8A8 by backend");
+                "CUDA FAST declines the general W8A8 switch and HIP retains its existing operand selection");
+        if (name == profile::Name::fast) {
+            require(std::ranges::any_of(profile::process_declines().snapshot(), [](const auto& decline) {
+                return decline.lever == mini::kMiniTensorW8A8 && decline.requested == "1" &&
+                       decline.effective == "0" && decline.regime == "CUDA FAST";
+            }), "CUDA FAST records the incompatible general W8A8 selection");
+        }
     }
 }
 
@@ -1722,6 +1766,7 @@ int main() {
         test_wide_grouped_decode();
         test_block_scaled_moe_decode();
         test_tensor_formats();
+        test_fixed_head_resolver_parity();
         test_w6_draft_head();
         test_cuda_wide_head();
         test_startup_profile();

@@ -205,6 +205,10 @@ public:
         backend_.programs().invalidate_width_graphs();
         screened_graph_ = false;
         screen_.reset();
+        if (selected && head_policy().fixed_int8())
+            profile::record_decline({"head-packed-screen", "on", "off", profile::DeclineOrigin::conflict,
+                std::string(head_policy().fixed_identity()), "the screen and the fixed tensor head accumulate differently"},
+                std::cerr);
         head_ = Model::select_head(selected && !head_policy().fixed_int8() &&
                                    (!uses_packed_screen_weights() || admit_packed_candidate_head()),
                                    [&] { return build_screen(); });
@@ -682,6 +686,17 @@ public:
         stage_mixed_slots(lanes, tokens, top, reads_scores, stops, keep);
     }
 
+    void stage_slot_rows_with_score_readers(std::span<const ::strix::session::SlotRows> lanes,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+        std::span<const std::uint8_t> score_readers, std::span<const std::span<const std::uint32_t>> stops,
+        std::span<std::uint32_t> keep) requires (!Backend::kBackendHip) {
+        if (score_readers.size() != lanes.size()) throw std::invalid_argument("invalid mixed score reader set");
+        const bool any_reader = std::ranges::any_of(score_readers, [](auto read) { return read != 0U; });
+        // Only a fixed tensor head guarantees one output body for score readers and greedy lanes.
+        stage_mixed_slots(lanes, tokens, top, any_reader, stops, keep, {}, {},
+                          head_policy().fixed_int8() ? score_readers : std::span<const std::uint8_t>{});
+    }
+
     void stage_resident_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
                                   std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
                                   std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) {
@@ -699,7 +714,8 @@ private:
     void stage_mixed_slots(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                            std::span<std::uint32_t> top, bool reads_scores,
                            std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
-                           std::span<std::uint32_t> usable = {}, std::span<std::uint32_t> accepted = {});
+                           std::span<std::uint32_t> usable = {}, std::span<std::uint32_t> accepted = {},
+                           std::span<const std::uint8_t> score_readers = {});
 public:
     void commit_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep);
@@ -992,7 +1008,13 @@ public:
     // after this call. Only the verify rows lever's level 2 uses it: lanes whose scores nobody reads pick through the
     // lanes form of the screened head (verify_lanes_pick_), an announced read keeps the full head.
     void decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
-                      bool reads_scores = true);
+                      bool reads_scores = true, std::span<const std::uint8_t> score_readers = {});
+
+    void decode_slots_with_score_readers(std::span<const unsigned> slots, std::span<const unsigned> ids,
+        std::span<unsigned> top, std::span<const std::uint8_t> score_readers) requires (!Backend::kBackendHip) {
+        if (score_readers.size() != slots.size()) throw std::invalid_argument("invalid decode score reader set");
+        decode_slots(slots, ids, top, false, score_readers);
+    }
 
 #if defined(__HIPCC__)
     // Served route lever only (decoder built with served_route; HIP): packed decode in balanced passes of at most
@@ -2042,9 +2064,7 @@ private:
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
-    [[nodiscard]] ResidentHeadPolicy head_policy() const noexcept {
-        return tensor_formats_.head_policy(has_tensor_head());
-    }
+    [[nodiscard]] const ResidentHeadPolicy& head_policy() const noexcept { return head_policy_; }
 
     [[nodiscard]] bool tensor_head_preferred(unsigned rows) const noexcept {
         return head_policy().choose(rows) != ResidentHeadChoice::incumbent;
@@ -2061,7 +2081,7 @@ private:
 #endif
 
     [[nodiscard]] bool admit_packed_candidate_head() const noexcept {
-        return has_tensor_head() && packed_candidate_head_enabled() && !tensor_formats_.head_activation8() &&
+        return head_policy().packed_screen() && packed_candidate_head_enabled() && !tensor_formats_.head_activation8() &&
             supports_packed_candidate_head(tensor_weights_->head->format());
     }
 
@@ -2401,6 +2421,7 @@ private:
     bool wide_serve_ = false;
     SessionPlan layout_;
     const bool resident_draft_window_;
+    const ResidentHeadPolicy head_policy_;
     WeightPlan weight_plan_;
     device::native::StreamOwner stream_;
     typename Model::WeightStorage weight_storage_;
@@ -2471,7 +2492,11 @@ private:
     std::optional<device::native::Buffer<float>> mixed_window_scores_;
     std::uint32_t mixed_window_score_rows_ = 0U;
     bool retained_mixed_scores_ = false;
-    std::vector<session::SlotRows> mixed_score_windows_;
+    struct MixedScoreWindow {
+        session::SlotRows lane;
+        unsigned offset;
+    };
+    std::vector<MixedScoreWindow> mixed_score_windows_;
     std::unique_ptr<resident_detail::NativeSampler> token_sampler_;
     std::vector<float> sampling_host_;
 
@@ -2481,15 +2506,14 @@ private:
     }
 
     [[nodiscard]] const float* window_score_address(std::uint32_t slot, std::uint32_t row) {
-        unsigned offset = 0U;
         for (const auto& window : mixed_score_windows_) {
-            if (window.slot == slot && row < window.rows) {
+            if (window.lane.slot == slot && row < window.lane.rows) {
                 materialize_scores();
-                if (offset + row >= last_logit_rows_)
+                const auto packed_row = window.offset + row;
+                if (packed_row >= last_logit_rows_)
                     throw std::logic_error("resident decoder: no packed scores for that verify row");
-                return active_slot_scores() + ::strix::head::logit_row_offset(offset + row, kLogitPitch);
+                return active_slot_scores() + ::strix::head::logit_row_offset(packed_row, kLogitPitch);
             }
-            offset += window.rows;
         }
         if (staged_window_ != slot || row >= staged_window_score_rows_)
             throw std::logic_error("resident decoder: no scores for that verify row");

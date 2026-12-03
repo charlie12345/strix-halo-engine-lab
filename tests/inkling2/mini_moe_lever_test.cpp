@@ -135,38 +135,43 @@ void test_controller_planes() {
 void test_wide_grouped_decode() {
     namespace lp = strix::lowprec;
     using enum strix::weight::microscaled::MatrixFormat;
-    const auto capability = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120));
+    const auto capability = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120)).bind_server_slots(1U);
     require(!capability.admits(32U, nvfp4) && capability.admits(33U, nvfp4) &&
             capability.admits(strix::exec::kCohortTableMaxRows, mxfp8) &&
             !capability.admits(strix::exec::kCohortTableMaxRows + 1U, mxfp8) && !capability.admits(64U, sp3),
             "grouped BF16 decode only admits the implemented widths and weight storage");
     for (const auto device : {lp::Device::rdna3, lp::Device::gfx1151}) {
-        const auto hip = lp::grouped_decode_capability(lp::capabilities(device));
-        for (const unsigned rows : {0U, 1U, 2U, 4U, 7U, 8U, 32U, 64U, strix::exec::kCohortTableMaxRows,
-                                    strix::exec::kCohortTableMaxRows + 1U}) {
-            const bool grouped = rows >= 8U && rows <= strix::exec::kCohortTableMaxRows;
-            require(hip.admits(rows, nvfp4) == grouped && hip.admits(rows, mxfp8) == grouped &&
-                    !hip.admits(rows, affine4), "HIP grouped BF16 admits the measured width band and supported formats");
-            require(hip.admits_target(rows, true, false) == grouped &&
-                    hip.admits_target(rows, false, false) == grouped && !hip.admits_target(rows, false, true),
-                    "HIP shares the width boundary across decode and verify and keeps prefill separate");
+        const auto available = lp::grouped_decode_capability(lp::capabilities(device));
+        for (const unsigned slots : {1U, 7U, 8U, 32U, 64U}) {
+            const auto hip = available.bind_server_slots(slots);
+            require(!hip.shares_prefill_program() && hip.server_slots == slots &&
+                    hip.slot_policy() == lp::kGroupedBf16DecodeSlotPolicy,
+                    "HIP binds a separate target program from the configured slots");
+            for (const unsigned rows : {0U, 1U, 2U, 7U, 8U, 16U, 32U, 64U, strix::exec::kCohortTableMaxRows,
+                                        strix::exec::kCohortTableMaxRows + 1U}) {
+                const bool grouped = slots >= 8U && rows > 0U && rows <= strix::exec::kCohortTableMaxRows;
+                require(hip.admits(rows, nvfp4) == grouped && hip.admits(rows, mxfp8) == grouped &&
+                        !hip.admits(rows, affine4), "HIP uses the slot program at all supported physical widths");
+                require(hip.admits_target(rows, true, false) == grouped &&
+                        hip.admits_target(rows, false, false) == grouped && !hip.admits_target(rows, false, true),
+                        "HIP binds decode, verify and commit to the same target program");
+            }
         }
-        require(!hip.shares_prefill_program() && hip.identity() == lp::kHipGroupedBf16DecodeIdentity &&
-                hip.width_policy() == lp::kGroupedBf16DecodeWidthPolicy,
-                "HIP widths use a separate target program with the v2 grouped arithmetic");
+        require(available.bind_server_slots(8U).identity() == lp::kHipGroupedBf16DecodeIdentity,
+                "HIP wide slot band selects grouped v2");
     }
-    const lp::GroupedDecodeCapability off;
+    const auto off = lp::GroupedDecodeCapability{}.bind_server_slots(64U);
     require(!off.admits_target(1U, true, false) && !off.admits_target(8U, false, false) &&
-            off.shares_prefill_program() && off.width_policy() == "off", "off leaves the packed target available");
+            off.shares_prefill_program() && off.slot_policy() == "off", "off leaves the packed target available");
     require(capability.uses_target_phase(true, false) && !capability.uses_target_phase(false, false) &&
             capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity &&
-            capability.width_policy() == "off",
+            capability.slot_policy() == "off",
             "CUDA retains its existing candidate phase and identity");
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
-    const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
+    const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-").bind_server_slots(1U);
     require(reg.register_wmma && !reg.shares_prefill_program() && reg.identity() == lp::kHipGroupedBf16DecodeIdentity &&
-            reg.width_policy() == "off" && reg.admits_target(1U, true, false) &&
+            reg.slot_policy() == "off" && reg.admits_target(1U, true, false) &&
             reg.admits(1U, nvfp4) && reg.admits(2U, mxfp8) &&
             reg.admits(17U, nvfp4) && reg.admits(64U, mxfp8) && !reg.admits(0U, nvfp4) &&
             !reg.admits(64U, sp3) && !lp::hip_register_decode_capability("gfx1150").register_wmma,

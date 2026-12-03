@@ -32,9 +32,10 @@ public:
         seen.set(rows);
 
         const std::string_view identity = grouped ? capability.identity() : packed ? "packed-r1" : "grouped-bf16-auto";
-        std::fprintf(stderr, "strix-wide-moe-width/v1 phase=%s rows=%u arithmetic=%s policy=%s grouped_min_rows=%u\n",
-                     decode ? "decode" : "verify", rows, identity.data(), capability.width_policy().data(),
-                     capability.min_rows);
+        std::fprintf(stderr, "strix-wide-moe-width/v1 phase=%s rows=%u arithmetic=%s policy=%s "
+                             "grouped_min_rows=%u server_slots=%u\n",
+                     decode ? "decode" : "verify", rows, identity.data(), capability.slot_policy().data(),
+                     capability.min_rows, capability.server_slots);
     }
 
 private:
@@ -80,13 +81,15 @@ private:
     };
 
     Schedule schedule(const serve::CohortVerifyWork& work, std::size_t solo_passes, unsigned solo_rows) const {
-        if (capability_.min_rows == 0U) return {incumbent_, "disabled"};
+        if (capability_.min_rows == 0U)
+            return {incumbent_, capability_.server_slots != 0U ? "packed-slot-band" : "disabled"};
         if (work.passes == 0U && solo_passes == 0U) return {"unreported", "target-pass-unreported"};
-        if (!supported_) return {incumbent_, "weight-format", true};
+        const bool register_wmma = capability_.register_wmma;
+        if (!supported_) return {incumbent_, "weight-format", register_wmma};
         if (work.max_pass_rows > capability_.max_rows ||
             (solo_passes == 1U && solo_rows > capability_.max_rows))
-            return {"mixed-or-incumbent", "row-limit", true};
-        if (unsupported_) return {"mixed-grouped-decode", "weight-format", true};
+            return {"mixed-or-incumbent", "row-limit", register_wmma};
+        if (unsupported_) return {"mixed-grouped-decode", "weight-format", register_wmma};
         // Register scheduling uses the device-side expert histogram. Pass
         // geometry alone identifies the arithmetic, but cannot resolve that schedule.
         return {capability_.identity().data(), "none"};

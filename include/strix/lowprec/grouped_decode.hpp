@@ -12,10 +12,9 @@ namespace strix::lowprec {
 // candidate keeps the expert weight storage and uses the existing BF16 tile.
 inline constexpr std::string_view kGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v1";
 inline constexpr std::string_view kHipGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v2";
-inline constexpr std::string_view kGroupedBf16DecodeWidthPolicy = "grouped-bf16-expert-decode-width-policy@1";
-// FAST measurements favor packed R1 at C1 and grouped BF16 at C8 and C64.
-// Use the smallest winning cohort width as the cutoff for a physical pass.
-inline constexpr unsigned kHipGroupedBf16MinRows = 8U;
+inline constexpr std::string_view kGroupedBf16DecodeSlotPolicy = "grouped-bf16-expert-decode-slot-policy@1";
+// The first served load with a measured grouped BF16 win was C8.
+inline constexpr unsigned kHipGroupedBf16MinSlots = 8U;
 
 struct GroupedDecodeCapability {
     MatrixClass activation = MatrixClass::none;
@@ -23,10 +22,20 @@ struct GroupedDecodeCapability {
     unsigned max_rows = 0;
     bool register_wmma = false;
     bool includes_verify = false;
+    unsigned server_slots = 0;
 
-    // A unified pass uses prefill arithmetic for every row. A target-only
-    // policy needs its own pass to select the arithmetic at the target width.
+    // Both HIP slot bands keep target rows out of the unified prefill program,
+    // including the packed band whose target would otherwise inherit prefill arithmetic.
     [[nodiscard]] constexpr bool shares_prefill_program() const noexcept { return !includes_verify; }
+
+    // Bind once from the configured startup cap. A lone trailing request and
+    // all speculative window depths use the same target program as a full cohort.
+    [[nodiscard]] constexpr GroupedDecodeCapability bind_server_slots(unsigned slots) const noexcept {
+        if (!includes_verify || register_wmma) return *this;
+        if (slots < kHipGroupedBf16MinSlots)
+            return {.includes_verify = true, .server_slots = slots};
+        return {activation, min_rows, max_rows, false, true, slots};
+    }
 
     [[nodiscard]] constexpr bool uses_target_phase(bool decode, bool prefill) const noexcept {
         return includes_verify ? !prefill : decode;
@@ -36,8 +45,8 @@ struct GroupedDecodeCapability {
         return includes_verify ? kHipGroupedBf16DecodeIdentity : kGroupedBf16DecodeIdentity;
     }
 
-    [[nodiscard]] constexpr std::string_view width_policy() const noexcept {
-        return includes_verify && !register_wmma ? kGroupedBf16DecodeWidthPolicy : std::string_view("off");
+    [[nodiscard]] constexpr std::string_view slot_policy() const noexcept {
+        return server_slots != 0U ? kGroupedBf16DecodeSlotPolicy : std::string_view("off");
     }
 
     [[nodiscard]] constexpr bool admits_rows(unsigned rows) const noexcept {
@@ -60,7 +69,7 @@ struct GroupedDecodeCapability {
     if (!caps.supports(MatrixClass::bf16)) return {};
     if (caps.device == Device::sm_120) return {MatrixClass::bf16, 33U, exec::kCohortTableMaxRows};
     if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
-        return {MatrixClass::bf16, kHipGroupedBf16MinRows, exec::kCohortTableMaxRows, false, true};
+        return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, false, true};
     return {};
 }
 

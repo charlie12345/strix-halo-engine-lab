@@ -60,6 +60,7 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto capacity = kServeHip ? mini_hip_cohort_capacity(opt)
         : mini_cuda_cohort_capacity(opt, packed_decode);
     const auto [rows, slot_cap] = capacity;
+    wide_grouped_moe = wide_grouped_moe.bind_server_slots(slot_cap);
     // The physical row cap of a CUDA pass: the explicit STRIX_CUDA_COHORT_ROWS override, else the cohort table cap.
     const auto cohort_override = exec::cuda_cohort_row_override();
     const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
@@ -527,7 +528,8 @@ inline MiniServeCohort make_mini_device_cohort(
                                     std::min(rows, lanes) >= wide_grouped_moe.min_rows
                   ? wide_grouped_moe.identity() : std::string_view("off"))
 #if defined(__HIPCC__)
-              << " wide_moe_width_policy " << wide_grouped_moe.width_policy()
+              << " wide_moe_slot_policy " << wide_grouped_moe.slot_policy()
+              << " wide_moe_policy_slots " << wide_grouped_moe.server_slots
               << " wide_moe_target_min_rows " << wide_grouped_moe.min_rows
               << " wide_moe_register_min_rows " << (wide_grouped_moe.register_wmma
                   ? moe_core::grouped_microscaled::register_wmma::crossover() : 0U)

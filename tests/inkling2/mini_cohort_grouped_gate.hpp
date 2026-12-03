@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <numeric>
 #include <vector>
 
@@ -88,6 +89,30 @@ inline int capture_grouped_decode_gate(MiniResidentDecoder& decoder, std::span<c
 }
 
 #if defined(__HIPCC__)
+inline int run_grouped_moe_slot_gate(const char* checkpoint, const std::filesystem::path& manifest,
+    const std::filesystem::path& output, std::string_view arm, unsigned scored_rows, unsigned slots,
+    unsigned width, bool nvfp4) {
+    if (width == 0U || width > slots || slots > exec::kCohortTableMaxRows)
+        throw std::invalid_argument("grouped MoE gate expects 1 <= pass width <= server slots <= cohort row limit");
+    const auto windows = load_grouped_gate(manifest, arm, scored_rows);
+    const auto context = grouped_gate_context(windows);
+    hipDeviceProp_t properties{};
+    mini_gpu::check(hipGetDeviceProperties(&properties, mini_gpu::current_device()), "read HIP MoE device");
+    const auto caps = lowprec::grouped_decode_capability(
+        lowprec::capabilities(lowprec::device_for_gfx(properties.gcnArchName)));
+    if (caps.min_rows == 0U) throw std::invalid_argument("grouped MoE slot gate requires RDNA3 or RDNA3.5");
+    const auto selected = grouped_gate_candidate(arm) ? caps.bind_server_slots(slots)
+                                                     : lowprec::GroupedDecodeCapability{};
+    MiniResidentDecoder decoder(checkpoint, context, std::min(context, 512U), true, false,
+        weight::kBf16WeightStorage, 0U, false, width, 0U, nvfp4, false, false, {}, width, false, true);
+    decoder.set_wide_served_rows(true);
+    decoder.keep_prefill_grouped();
+    decoder.set_wide_grouped_decode(selected);
+    std::cerr << "grouped MoE gate slots=" << slots << " rows=" << width << " policy=" << selected.slot_policy()
+              << " arithmetic=" << (selected.min_rows == 0U ? "packed-r1" : selected.identity()) << '\n';
+    return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
+}
+
 inline int run_grouped_w6_gate(const char* checkpoint, const std::filesystem::path& manifest,
     const std::filesystem::path& output, std::string_view arm, unsigned scored_rows, unsigned width) {
     if (width != 1U && width != 32U && width != 64U)

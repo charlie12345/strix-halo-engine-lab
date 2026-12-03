@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -57,6 +58,25 @@ int main() {
     in.explicit_pretile = -1; in.pretile_bytes = 0;
     p = resolve_hip_pretile(in, d);
     require(!p.pretile && !p.decline.empty(), "no NVFP4 bank");
+    // The speculation-window tapes are part of the slot promise BEFORE the pretile decision (slot_footprint with the
+    // requested windows): memory that fits the image plus plain slots but not plus the tapes declines the image with a
+    // printed strix-decline/v1 line; the windows are never silently dropped after the image took their bytes.
+    {
+        HipGroupedMoeInputs w{.profile_default = true, .backend = "hip", .grouped_device = true, .packed_route = true};
+        w.pretile_bytes = 13759414272ULL;
+        w.free_bytes = 30 * GiB;
+        const std::uint64_t plain_slot = 2 * GiB, window_slot = 3 * GiB;
+        w.reserve_bytes = hip_pretile_kv_reserve(plain_slot, plain_slot, 8U, 0U);
+        require(resolve_hip_pretile(w, d).pretile, "image fits beside plain slots");
+        w.reserve_bytes = hip_pretile_kv_reserve(window_slot, window_slot, 8U, 0U);
+        require(w.reserve_bytes > hip_pretile_kv_reserve(plain_slot, plain_slot, 8U, 0U), "tapes grow the promise");
+        const auto tapes = resolve_hip_pretile(w, d);
+        require(!tapes.pretile && tapes.grouped && tapes.decline.find("KV/slot reserve") != std::string::npos,
+                "window tapes decline the pretile image");
+        std::ostringstream line;
+        report_hip_grouped_decision(tapes, line);
+        require(line.str().find("strix-decline/v1") != std::string::npos, "pretile decline is printed");
+    }
     // Switch parsing matches EnvFlagMatch::exact.
     require(explicit_switch(nullptr) == -1 && explicit_switch("") == -1 && explicit_switch("1") == 1 &&
             explicit_switch("0") == 0 && explicit_switch("yes") == 0, "switch parsing");

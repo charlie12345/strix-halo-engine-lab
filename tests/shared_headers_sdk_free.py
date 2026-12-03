@@ -198,6 +198,7 @@ NATIVE_HEADERS = {
     "src/attn_core/prepared_bf16_cohort.hpp",
     "src/attn_core/prepared_bf16_long_context.hpp",
     "src/attn_core/prepared_bf16_blocks.hpp",  # HIP launch of the unsplit DFlash block batch.
+    "include/strix/serve/cohort_draft_context_hip.hpp",  # HIP body of the deferred wide draft context (fx_bindglm).
     "include/strix/serve/pair_sampled_windows_hip.hpp",  # HIP binding of the paired sampled-window exchange.
     "src/core/hip_tile_resources.hpp",
     "src/core/resident_q8_rows.hpp",  # Per-backend resident Q8 row launches; its CUDA branch binds the SP4 MMA1 rows.

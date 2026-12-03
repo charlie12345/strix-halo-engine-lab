@@ -600,7 +600,7 @@ public:
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
             const unsigned layer = image % kPhysicalLayers;

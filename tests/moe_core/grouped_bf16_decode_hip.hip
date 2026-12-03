@@ -40,7 +40,8 @@ struct Config {
 using Shape = Config<packed::MatrixFormat::nvfp4>;
 using Backend = grouped::HipBackend;
 constexpr unsigned kAssignments = Shape::max_rows * Shape::top_k;
-constexpr unsigned kTiles = csr::tile_bound(Shape::max_rows, Shape::top_k, Shape::experts, Backend::rows_per_tile);
+constexpr unsigned kTiles = csr::tile_bound(Shape::max_rows, Shape::top_k, Shape::experts,
+                                             gm::pretile_descriptor_rows(gm::Schedule::pretile_m32));
 constexpr auto kWorkspace = grouped::workspace_requirement<Shape>(Shape::max_rows);
 
 struct Route {
@@ -283,6 +284,23 @@ struct Fixture {
         const auto grouped_weights = weights.download(assignments);
         const auto by_expert = offsets.download(Shape::experts + 1U);
 
+        if (const unsigned panel = gm::pretile_descriptor_rows(schedule)) {
+            const auto used = count.download(1U)[0];
+            const auto tile_experts = experts.download(used);
+            const auto tile_begins = begins.download(used + 1U);
+            const auto gate_tiles = gate_up.download(used);
+            const auto down_tiles = down.download(used);
+            unsigned tile = 0U;
+            for (unsigned e = 0U; e < Shape::experts; ++e)
+                for (unsigned begin = by_expert[e]; begin < by_expert[e + 1U]; begin += panel, ++tile) {
+                    const unsigned live = std::min(panel, by_expert[e + 1U] - begin);
+                    require(tile < used && tile_experts[tile] == e && tile_begins[tile] == begin &&
+                                gate_tiles[tile].rows == live && down_tiles[tile].rows == live,
+                            "paired CSR descriptor or tail", width, tile);
+                }
+            require(tile == used && tile_begins.back() == assignments, "paired CSR extent", width, tile);
+        }
+
         if (schedule == gm::Schedule::histogram) {
             unsigned live = 0U, sparse = 0U;
             for (unsigned e = 0U; e < Shape::experts; ++e) {
@@ -365,15 +383,25 @@ void test(const Fixture& fixture, std::mt19937& rng) {
         if (schedule == gm::Schedule::short_wmma)
             compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
     };
+    const auto check_wide = [&](const Result& reference, std::span<const unsigned> rows) {
+        if (!candidate.wide || !gm::register_wmma::wide_pretile_enabled() || rows.size() <= gm::kSparseDecodeRows)
+            return;
+        const auto n = static_cast<unsigned>(rows.size());
+        const auto schedule = grouped::bind_pretile_schedule(gm::Schedule::sparse_decode, n, Format, candidate,
+            {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, n > 64U, false);
+        require(schedule == gm::pretile_schedule(n, n > 64U), "pretile schedule admission", n, 0U);
+        compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
+    };
 
     std::array<unsigned, Shape::max_rows> ordered{};
     std::iota(ordered.begin(), ordered.end(), 0U);
     // Include a multi-block CSR, a split expert and the transition to the tall schedule.
-    for (unsigned width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
+    for (unsigned width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 16U, 17U, 32U, 33U, 64U, 129U, 257U, Shape::max_rows}) {
         const auto rows = std::span(ordered).first(width);
         const auto reference = fixture.run<Format>(rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::sparse_decode, cache, pretile), rows);
         check_short(reference, rows);
+        check_wide(reference, rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::staged), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::narrow), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::tall), rows);
@@ -387,6 +415,7 @@ void test(const Fixture& fixture, std::mt19937& rng) {
         std::shuffle(permuted.begin(), permuted.end(), rng);
         compare(reference, fixture.run<Format>(permuted, gm::Schedule::sparse_decode, cache, pretile), permuted);
         check_short(reference, permuted);
+        check_wide(reference, permuted);
         if (native_register)
             compare(reference, fixture.run<Format>(permuted, gm::Schedule::histogram, cache), permuted);
         // Keep the selected rows and replace the rest of the batch.

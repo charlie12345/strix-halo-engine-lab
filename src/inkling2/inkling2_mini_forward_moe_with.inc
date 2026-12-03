@@ -4,7 +4,7 @@
         const auto rows = rows_of(input);
         const auto count = route::tile_bound(rows, kExpertsPerToken, kExperts, Moe::rows_per_tile);
         const auto assignments = std::size_t{max_rows_} * kExpertsPerToken;
-        auto bits = route_data_.span();
+        auto bits = route_data_->span();
         const auto take = [&](std::size_t size) {
             const auto ptr = bits.data();
             bits = bits.subspan(size);
@@ -33,7 +33,7 @@
         auto logits = values.first(std::size_t{rows} * kExperts);
         auto route_weights = values.subspan(std::size_t{max_rows_} * kExperts, assignments);
         route::Output planned{
-            values.last(assignments).data(), combine, descriptors_.data(), descriptors_.data() + tiles_,
+            values.last(assignments).data(), combine, descriptors_->data(), descriptors_->data() + tiles_,
             tile_count, flags_.data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, block_scaled_decode ? tiles_ : count,
         };
         const auto router = weights_.bf16(mini_layer_parameter(layer, "mlp.gate.weight"));
@@ -95,10 +95,13 @@
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
-        if (grouped_decode && sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
-        const auto schedule = mini_grouped::bind_short_schedule(
+        if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
+        const auto schedule = mini_grouped::bind_pretile_schedule(
             moe_core::grouped_microscaled::hip_target_schedule(grouped_decode, wide_grouped_decode_.register_wmma),
-            rows, format, workspace.sparse_pretile);
+            rows, format, workspace.sparse_pretile, wide_grouped_decode_, prefill_phase,
+            iu4 || (integer_ && integer_->moe_active(integer_kind_)));
+        if (moe_core::grouped_microscaled::pretile_descriptor_rows(schedule) != 0U)
+            planned.tile_capacity = tiles_;
         const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<
             MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
             schedule, rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(),

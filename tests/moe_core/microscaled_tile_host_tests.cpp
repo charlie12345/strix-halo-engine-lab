@@ -623,6 +623,29 @@ bool wave_panel_coverage() {
     return true;
 }
 
+bool pretile_panel_coverage() {
+    namespace gm = moe::grouped_microscaled;
+    namespace csr = moe::device_grouped;
+    static_assert(gm::pretile_schedule(8U, false) == gm::Schedule::short_wmma);
+    static_assert(gm::pretile_schedule(9U, false) == gm::Schedule::pretile_m32);
+    static_assert(gm::pretile_schedule(64U, false) == gm::Schedule::pretile_m32);
+    static_assert(gm::pretile_schedule(255U, true) == gm::Schedule::pretile_m32);
+    static_assert(gm::pretile_schedule(256U, true) == gm::Schedule::pretile_m64);
+    constexpr unsigned experts = 128U, top_k = 8U;
+    // Hot experts own every row. Each needs its own tails, even when the
+    // total route count is divisible by the panel height.
+    for (unsigned rows = 9U; rows < 1024U; ++rows) {
+        const auto schedule = gm::pretile_schedule(rows, rows > 64U);
+        const auto panel = gm::pretile_descriptor_rows(schedule);
+        const auto count = top_k * ((rows - 1U) / panel + 1U);
+        if (count > csr::tile_bound(rows, top_k, experts, panel) ||
+            csr::tile_bound(rows, top_k, experts, panel) >
+                csr::tile_bound(rows, top_k, experts, gm::pretile_descriptor_rows(gm::Schedule::pretile_m32)))
+            return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -640,7 +663,7 @@ int main() {
         return 1;
     }
     std::cout << "K64/N32 and K64/N128 packed layouts and cached scale operands: bitwise equal\n";
-    if (!wave_panel_coverage()) {
+    if (!wave_panel_coverage() || !pretile_panel_coverage()) {
         std::cerr << "WMMA expert row panel coverage failed\n";
         return 1;
     }

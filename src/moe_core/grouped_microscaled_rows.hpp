@@ -54,23 +54,44 @@ enum class Decode : std::uint8_t { reference, shift };
 // sparse_decode: use the singleton-to-M8 HIP schedule where supported, otherwise automatic. The BF16 K16 chain
 // is identical. The resident dispatcher also uses a one-block CSR for plans in this schedule's sparse regime.
 // short_wmma uses the same sparse CSR and BF16 identity with an N128 panel, shared A and interleaved W13.
-enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma };
+// pretile_m32/m64 use that N128 image with up to two/four M16 fragments from one expert per descriptor.
+enum class Schedule : std::uint8_t {
+    automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma, pretile_m32, pretile_m64
+};
 
 constexpr bool is_sparse_decode(Schedule schedule) {
     return schedule == Schedule::sparse_decode || schedule == Schedule::short_wmma;
 }
 
 inline constexpr unsigned kSparseDecodeRows = 8U;
+inline constexpr unsigned kPretileDecodeRows = 64U;
+inline constexpr unsigned kPretileM64MinRows = 256U;
+
+constexpr unsigned pretile_descriptor_rows(Schedule schedule) {
+    if (schedule == Schedule::pretile_m32) return 32U;
+    if (schedule == Schedule::pretile_m64) return 64U;
+    return 0U;
+}
+
+constexpr Schedule pretile_schedule(unsigned rows, bool prefill) {
+    if (rows <= kSparseDecodeRows) return Schedule::short_wmma;
+    return prefill && rows >= kPretileM64MinRows ? Schedule::pretile_m64 : Schedule::pretile_m32;
+}
 
 #if defined(__HIPCC__)
 namespace register_wmma {
+inline bool wide_pretile_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_PRETILE_WIDE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 struct ShortPolicy {
     bool enabled, pretile, share_a, lookahead, fuse_router, csr_image, fuse_activation, down_image;
 };
 
 inline const ShortPolicy& short_policy() {
     static const ShortPolicy policy{
-        envcfg::flag("STRIX_HIP_MOE_SHORT_WMMA", false, EnvFlagMatch::exact),
+        wide_pretile_enabled() || envcfg::flag("STRIX_HIP_MOE_SHORT_WMMA", false, EnvFlagMatch::exact),
         !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_PRETILE", false, EnvFlagMatch::exact),
         !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_LDS", false, EnvFlagMatch::exact),
         !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_LOOKAHEAD", false, EnvFlagMatch::exact),

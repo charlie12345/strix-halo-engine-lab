@@ -218,8 +218,9 @@ inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
 }
 
 inline bool uses_wide_pretile() {
-    const auto& policy = grouped_microscaled::register_wmma::short_policy();
-    return policy.enabled && policy.pretile;
+    using namespace grouped_microscaled::register_wmma;
+    const auto& policy = short_policy();
+    return wide_pretile_enabled() || (policy.enabled && policy.pretile);
 }
 
 inline grouped_microscaled::Schedule bind_short_schedule(grouped_microscaled::Schedule schedule,
@@ -239,8 +240,30 @@ inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool sta
            (uses_wide_pretile() || sparse_pretile()) && sparse_device();
 }
 
-// Secondary packed image for the HIP sparse projection. The original owner
-// supplies immutable device matrices for all other arithmetic and schedules.
+inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::Schedule schedule,
+        unsigned rows, weight::microscaled::MatrixFormat format, SparsePretile image,
+        lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
+    using namespace grouped_microscaled;
+    const bool target = (schedule == Schedule::sparse_decode && rows <= kPretileDecodeRows) ||
+        (prefill && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U);
+    if (register_wmma::wide_pretile_enabled() && target && !has_projection_override && rows != 0U &&
+        format == weight::microscaled::MatrixFormat::nvfp4 && image.wide && image.gate_up && image.down)
+        return pretile_schedule(rows, prefill);
+    return bind_short_schedule(schedule, rows, format, image);
+}
+
+inline unsigned pretile_tile_capacity(unsigned rows, unsigned top_k, unsigned experts, bool image_ready) {
+    using namespace grouped_microscaled;
+    if (!image_ready || !register_wmma::wide_pretile_enabled()) return 0U;
+    const unsigned short_rows = std::min(rows, kPretileM64MinRows - 1U);
+    const unsigned paired = device_grouped::tile_bound(short_rows, top_k, experts,
+                                                        pretile_descriptor_rows(Schedule::pretile_m32));
+    const unsigned tall = device_grouped::tile_bound(rows, top_k, experts, pretile_descriptor_rows(Schedule::pretile_m64));
+    return std::max(paired, tall);
+}
+
+// Secondary packed image for the HIP grouped projections. The original
+// owner supplies immutable device matrices for packed and diagnostic routes.
 class SparsePretileBank {
     using Buffer = device::native::Buffer<std::uint8_t>;
     struct Image {
@@ -1138,7 +1161,8 @@ template<class Config, class Backend>
 inline typename Backend::Status enqueue(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
     Workspace workspace, typename Backend::Stream stream) {
-    if (plan.schedule == grouped_microscaled::Schedule::short_wmma) return Backend::invalid_value;
+    if (plan.schedule == grouped_microscaled::Schedule::short_wmma ||
+        grouped_microscaled::pretile_descriptor_rows(plan.schedule) != 0U) return Backend::invalid_value;
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
     return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream);
@@ -1193,11 +1217,22 @@ inline typename Backend::Status enqueue_resident(
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
         if ((schedule == grouped_microscaled::Schedule::register_decode ||
              schedule == grouped_microscaled::Schedule::histogram ||
-             schedule == grouped_microscaled::Schedule::short_wmma) && projection_override)
+             schedule == grouped_microscaled::Schedule::short_wmma ||
+             grouped_microscaled::pretile_descriptor_rows(schedule) != 0U) && projection_override)
             return Backend::invalid_value;
     if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, small_host_matrices))
         return status_at("small projection bank admission", Backend::invalid_value);
     unsigned descriptor_rows = Backend::rows_per_tile;
+    const unsigned pretile_rows = grouped_microscaled::pretile_descriptor_rows(schedule);
+    if (pretile_rows != 0U) {
+        if constexpr (!requires { Backend::register_decode; }) return Backend::invalid_value;
+        if (iu4.images || native_mxfp8 || block_scaled_decode || activations != grouped_w4a4::Activations::bf16 ||
+            form != grouped_microscaled::Form::bf16_tile)
+            return Backend::invalid_value;
+        descriptor_rows = pretile_rows;
+        out.tile_capacity = std::min(out.tile_capacity,
+            device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
+    }
     if (block_scaled_decode) {
         using Format = weight::microscaled::MatrixFormat;
         const bool mx = activations == grouped_w4a4::Activations::mxfp8;
@@ -1262,6 +1297,21 @@ inline typename Backend::Status enqueue_resident(
         }
         using enum weight::microscaled::MatrixFormat;
         const auto format = Config::format(layer);
+        if (pretile_rows != 0U) {
+            if constexpr (!activation_epilogue<Config, Backend>) return Backend::invalid_value;
+            const auto& image = workspace.sparse_pretile;
+            constexpr unsigned n128 = core::microscaled_pretile::kWideColumns;
+            if (format != nvfp4 || !image.wide || !image.gate_up || !image.down ||
+                workspace.activation.size() < visit.need.activation ||
+                reinterpret_cast<std::uintptr_t>(workspace.activation.data()) % 16U != 0U ||
+                core::microscaled_pretile::matrix_bytes(visit.gate_up.inputs, visit.gate_up.outputs, n128) == 0U ||
+                core::microscaled_pretile::matrix_bytes(visit.down.inputs, visit.down.outputs, n128) == 0U ||
+                !grouped_microscaled::register_wmma::sparse_device())
+                return Backend::invalid_value;
+            visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
+            visit.gate_up.nvfp4_pretile = image.gate_up;
+            visit.down.nvfp4_pretile = image.down;
+        }
         if (args.register_selected || schedule == grouped_microscaled::Schedule::register_decode ||
             (sparse_plan && !short_wmma && format == nvfp4 &&
              grouped_microscaled::register_wmma::sparse_scale_cache())) {

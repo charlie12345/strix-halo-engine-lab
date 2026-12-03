@@ -26,7 +26,8 @@ namespace gemm = strix::core::f16_tile_gemm;
 inline constexpr unsigned kRowsPerTile = 256U;
 
 inline bool fits(const Args& args) {
-    if ((args.schedule == Schedule::register_decode || args.register_selected) &&
+    if ((args.schedule == Schedule::register_decode || args.register_selected ||
+         pretile_descriptor_rows(args.schedule) != 0U) &&
         (args.form != Form::bf16_tile || args.inputs % kRegisterDecodeStageK != 0U)) return false;
     if ((args.nvfp4_scales || args.nvfp4_pretile) && !args.descriptor_experts) return false;
     return args.form == Form::small_f16 ? fits_small(args) : fits_args(args, gemm::kBK, gemm::kBN);
@@ -402,6 +403,17 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
         return hipErrorInvalidValue;
     }
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
+    if (const unsigned rows = pretile_descriptor_rows(args.schedule)) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>>) {
+            if (args.form == Form::bf16_tile && args.nvfp4_pretile && args.descriptor_experts &&
+                args.max_tile_rows != 0U && args.max_tile_rows <= rows &&
+                core::microscaled_pretile::matrix_bytes(args.inputs, args.outputs,
+                    core::microscaled_pretile::kWideColumns) != 0U && register_wmma::sparse_device())
+                return register_wmma::launch_wide_pretile<Binding>(args, stream);
+        }
+        return hipErrorInvalidValue;
+    }
     if (args.schedule == Schedule::short_wmma) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
         if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
@@ -456,7 +468,8 @@ template <packed::MatrixFormat Format>
 inline hipError_t launch_image(const DownImageArgs& args, hipStream_t stream) {
     if (!fits(args) || !args.image_from || !args.image || !args.nan_seen ||
         reinterpret_cast<std::uintptr_t>(args.image) %
-            (args.schedule == Schedule::short_wmma ? alignof(std::uint32_t) : alignof(std::uint16_t)) != 0U)
+            (args.schedule == Schedule::short_wmma || pretile_descriptor_rows(args.schedule) != 0U
+                ? alignof(std::uint32_t) : alignof(std::uint16_t)) != 0U)
         return hipErrorInvalidValue;
     return launch_tiles<ImageTileBinding<Format>>(args, stream);
 }

@@ -148,10 +148,11 @@ public:
               weights.sp4_split_k_units())),
 #endif
           lag_weights_(kPhysicalLayers * kMiniConvLayerElements),
-          matrices_(kPhysicalLayers * kExperts * (weights.has_alternate_experts() ? 2U : 1U)), route_data_(route_elements(max_rows_, tiles_)),
+          matrices_(kPhysicalLayers * kExperts * (weights.has_alternate_experts() ? 2U : 1U)),
+          route_data_(std::make_unique<mini_gpu::Buffer<unsigned>>(route_elements(max_rows_, tiles_))),
           route_floats_(std::size_t{max_rows_} * (kExperts + 2U * kExpertsPerToken)),
           route_scratch_(Planner::scratch_bytes(max_rows_) / sizeof(unsigned)),
-          descriptors_(2U * tiles_), moe_bf16_(mini_moe_workspace_elements(max_rows_)),
+          descriptors_(std::make_unique<mini_gpu::Buffer<Tile>>(2U * tiles_)), moe_bf16_(mini_moe_workspace_elements(max_rows_)),
           moe_fp32_(mini_moe_workspace_elements(max_rows_)),
           moe_verify_union_(packed_decode && max_rows_ > 1U && moe_core::microscaled_r1::verify_union_selected()
                                 ? 1U : 0U),
@@ -235,7 +236,7 @@ public:
 
     [[nodiscard]] StepProgramBuffers step_program_buffers() noexcept {
         return {max_rows_, packed_decode_, controller_.span(), attention_.span(), lag_weights_.data(),
-                matrices_.span(), route_data_.data(), route_floats_.data(),
+                matrices_.span(), route_data_->data(), route_floats_.data(),
                 route_floats_.data() + std::size_t{max_rows_} * kExperts, moe_bf16_.data(), flags_.span()};
     }
     [[nodiscard]] const device::Profile* step_projection_profile() const noexcept {
@@ -592,6 +593,18 @@ public:
             register_scales_.emplace(banks, bank, stream_);
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());
+        const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,
+                                                                  sparse_pretile_.has_value());
+        if (capacity > tiles_) {
+            auto routes = std::make_unique<mini_gpu::Buffer<unsigned>>(route_elements(max_rows_, capacity));
+            auto descriptors = std::make_unique<mini_gpu::Buffer<Tile>>(2U * capacity);
+            mini_gpu::synchronize(stream_);
+            programs_.invalidate_step_graph();
+            programs_.invalidate_width_graphs();
+            route_data_ = std::move(routes);
+            descriptors_ = std::move(descriptors);
+            tiles_ = capacity;
+        }
 #endif
         wide_grouped_decode_ = caps;
         programs_.invalidate_width_graphs();
@@ -1551,10 +1564,10 @@ private:
 #endif
     mini_gpu::Buffer<float> lag_weights_;
     mini_gpu::Buffer<MiniMoeExpert> matrices_;
-    mini_gpu::Buffer<unsigned> route_data_;
+    std::unique_ptr<mini_gpu::Buffer<unsigned>> route_data_;
     mini_gpu::Buffer<float> route_floats_;
     mini_gpu::Buffer<unsigned> route_scratch_;
-    mini_gpu::Buffer<Tile> descriptors_;
+    std::unique_ptr<mini_gpu::Buffer<Tile>> descriptors_;
     mini_gpu::Buffer<std::uint16_t> moe_bf16_;
     mini_gpu::Buffer<float> moe_fp32_;
     mini_gpu::Buffer<moe::expert_union::Plan> moe_verify_union_;

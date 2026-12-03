@@ -13,6 +13,7 @@
 #include "core/row_transforms.hpp"
 #include "core/short_convolution.hpp"
 #include "attn_core/decode_lane_tile.hpp"
+#include "attn_core/masks.hpp"
 #include "cuda/core/attn_lanes.cuh"
 #include "strix/cuda_core/attention_step_lanes.hpp"
 #include "strix/exec/width_graphs.hpp"
@@ -20,6 +21,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -272,20 +274,21 @@ bool clip_case(const char* name, bool scale, std::vector<std::uint32_t> position
 // ---- attention -------------------------------------------------------------------------------------------
 
 constexpr unsigned kHeads = 24, kKvHeads = 8, kDim = 128, kExtent = 1024, kWindow = 1024;
+constexpr unsigned kContext = 4096U;
 
 struct AttnPool {
-    AttnPool(std::uint32_t slots, std::size_t cache, std::uint32_t seed)
-        : slots_(slots), cache_(cache), plane_(2 * cache + 512) {
+    AttnPool(std::uint32_t slots, std::size_t cache, std::uint32_t seed, std::size_t offset = 0U)
+        : slots_(slots), offset_(offset == 0U ? cache : offset), plane_(offset_ + cache + 512U) {
         Values values(seed);
         image = values.make<__nv_bfloat16>(std::size_t{slots} * 2 * plane_, 1.0F);
     }
-    // Slot s: keys plane then values plane; this visit sits at element offset `cache` of each plane.
+    // Slot s: keys plane then values plane; the visit has guards on both sides.
     [[nodiscard]] std::size_t keys(std::uint32_t slot) const { return std::size_t{slot} * 2 * plane_; }
     [[nodiscard]] std::size_t values(std::uint32_t slot) const { return keys(slot) + plane_; }
-    [[nodiscard]] std::size_t offset() const { return cache_; }
+    [[nodiscard]] std::size_t offset() const { return offset_; }
 
     std::uint32_t slots_;
-    std::size_t cache_, plane_;
+    std::size_t offset_, plane_;
     std::vector<__nv_bfloat16> image;
 };
 
@@ -338,7 +341,7 @@ bool attn_case(const char* name, bool sliding, cc::FlashPipe pipe, std::vector<s
                std::span<const ex::CohortWindow> windows = {},
                cc::PreparedDecodeLanes layout = cc::PreparedDecodeLanes::legacy) {
     constexpr std::uint32_t kSlots = 7;
-    const std::uint32_t cache_slots = sliding ? kWindow + 64U : 4096U;
+    const std::uint32_t cache_slots = sliding ? kWindow + 64U : kContext;
     const AttnPool pool(kSlots, std::size_t{cache_slots} * kKvHeads * kDim, seed);
     const AttnRows rows(width, seed + 1U);
     const Device<float> dq(rows.q), dk(rows.k), dv(rows.v), db(rows.bias), ds(rows.sinks);
@@ -352,10 +355,10 @@ bool attn_case(const char* name, bool sliding, cc::FlashPipe pipe, std::vector<s
     Directory directory(2, kSlots);
     bind_directory(directory, pool, lane_image);
     if (windows.empty()) {
-        directory.upload_step(ex::make_cohort_step(lanes_of(slots, positions), width, kSlots, cache_slots));
+        directory.upload_step(ex::make_cohort_step(lanes_of(slots, positions), width, kSlots, kContext));
     } else {
         const std::vector<std::uint32_t> tokens(slots.size(), 1U);
-        directory.upload_step(ex::make_cohort_window_step(windows, tokens, width, kSlots, sliding ? 4096U : cache_slots));
+        directory.upload_step(ex::make_cohort_window_step(windows, tokens, width, kSlots, kContext));
     }
     const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), 0U};
     const cc::PreparedBf16Flash shape{nullptr, nullptr, kExtent, sliding ? kWindow : 0U, false};
@@ -383,57 +386,93 @@ bool attn_case(const char* name, bool sliding, cc::FlashPipe pipe, std::vector<s
 struct Request {
     std::vector<std::uint32_t> slots, positions;
     std::vector<ex::CohortWindow> windows{};
+    std::vector<unsigned> shards{};
 };
 
 enum class DecodeGraphPlan { incumbent, compact, full_window, four_rows };
+
+struct GraphChecks {
+    const char* name;
+    std::size_t step = 0;
+    bool ok = true;
+
+    template <class... Args>
+    void fail(const char* format, Args... args) {
+        std::fprintf(stderr, "step-lanes graph-%s step=%zu ", name, step);
+        std::fprintf(stderr, format, args...);
+        std::fputc('\n', stderr);
+        ok = false;
+    }
+
+    template <class T>
+    void image(const char* label, const std::vector<T>& expected, const std::vector<T>& actual) {
+        if (same_bytes(expected, actual)) return;
+        const auto* ref = reinterpret_cast<const unsigned char*>(expected.data());
+        const auto* got = reinterpret_cast<const unsigned char*>(actual.data());
+        const auto bytes = expected.size() * sizeof(T);
+        if (expected.size() != actual.size()) {
+            fail("%s size got=%zu expected=%zu", label, actual.size(), expected.size());
+            return;
+        }
+        const auto byte = static_cast<std::size_t>(std::mismatch(ref, ref + bytes, got).first - ref);
+        fail("%s byte=%zu got=0x%02x expected=0x%02x", label, byte, unsigned{got[byte]}, unsigned{ref[byte]});
+    }
+};
 
 bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const std::vector<Request>& steps,
                 std::uint32_t seed, unsigned splits = 1U,
                 cc::PreparedDecodeLanes layout = cc::PreparedDecodeLanes::legacy, bool sliding = false,
                 DecodeGraphPlan planned = DecodeGraphPlan::incumbent, unsigned multiprocessors = 128U,
-                unsigned max_position = 4096U) {
-    constexpr std::uint32_t kSlots = 8U;
+                unsigned max_position = kContext, unsigned slots = 8U) {
     const unsigned cache_slots = sliding ? kWindow + 64U : max_position;
     const strix::core::ShortConvolution plan{kKvHeads * kDim, 4, 0U, 1.0F, 2.0F};
     const std::size_t history_floats = (plan.taps - 1) * plan.channels;
-    const AttnPool pool(kSlots, std::size_t{cache_slots} * kKvHeads * kDim, seed);
+    // Long linear fixtures need full cache images, with the same guarded offsets.
+    const AttnPool pool(slots, std::size_t{cache_slots} * kKvHeads * kDim, seed,
+                        max_position > kContext ? 512U : 0U);
     Values values(seed + 3U);
-    const auto histories = values.make<float>(kSlots * history_floats, 1.0F);
+    const auto histories = values.make<float>(slots * history_floats, 1.0F);
     const auto weights = values.make<float>(plan.taps * plan.channels, 1.0F);
     const Device<float> d_weights(weights);
     Device<__nv_bfloat16> ref_image(pool.image), lane_image(pool.image);
     Device<float> ref_hist(histories), lane_hist(histories);
 
-    Directory directory(3, kSlots);
+    Directory directory(3, slots);
     bind_directory(directory, pool, lane_image);
-    for (std::uint32_t s = 0; s < kSlots; ++s) directory.set(2, s, lane_hist.data() + s * history_floats);
+    for (std::uint32_t s = 0; s < slots; ++s) directory.set(2, s, lane_hist.data() + s * history_floats);
     directory.publish();
 
     strix::device::native::StreamOwner owner;
     const auto stream = owner.get();
     ex::WidthStepGraphs graphs;
     // The program reads the graph object's block: point the directory view at it.
-    const auto view = ex::step_lane_view(graphs.block(), directory.device.data(), kSlots, width);
+    const auto view = ex::step_lane_view(graphs.block(), directory.device.data(), slots, width);
     const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), 0U};
     const cc::PreparedBf16Flash shape{nullptr, nullptr, kExtent, sliding ? kWindow : 0U, false};
     const auto bytes = pool.offset() * sizeof(__nv_bfloat16);
     using Split = strix::attn_core::DecodeStepKeySplit;
-    const auto scratch_size = splits > 1U ? Split::workspace_floats(width, kHeads, kDim, splits) : 0U;
-    constexpr float guard = -1234.0F;
-    const Device<float> scratch(std::vector<float>(scratch_size + 2U, guard));
-    const cc::PreparedBf16StepLanes attention{view, {0U, bytes}, {1U, bytes}, cache_slots, sliding ? 1U : 0U,
-        {{scratch.data(), scratch_size}, splits}};
     const bool candidate = planned != DecodeGraphPlan::incumbent && layout == cc::PreparedDecodeLanes::packed_queries;
-    const bool packs = candidate && planned != DecodeGraphPlan::four_rows;
-    const bool expect_bf16 = packs && splits == 1U;
+    const bool planned_pack = candidate && planned != DecodeGraphPlan::four_rows;
+    const bool standalone_split = splits > 1U && !candidate && width <= strix::attn_core::DecodeLaneTile::rows;
+    const bool expect_bf16 = planned_pack && splits == 1U;
+    cc::PreparedBf16DecodePlanning planning{};
+    if (candidate)
+        for (const auto& window : steps.front().windows) planning.requests.add(window.rows, window.position);
+    const auto partial_rows = planned_pack ? planning.requests.partial_rows(width) : width;
+    constexpr unsigned record_stride = kDim + 2U;
+    const auto scratch_size = splits > 1U ?
+        2U * width + std::size_t{partial_rows} * splits * kHeads * record_stride : 0U;
+    constexpr float guard = -1234.0F;
+    const std::vector<float> pristine_scratch(scratch_size + 4U, guard);
+    Device<float> scratch(pristine_scratch);
+    const cc::PreparedBf16StepLanes attention{view, {0U, bytes}, {1U, bytes}, cache_slots, sliding ? 1U : 0U,
+        {{scratch.data() + 2U, scratch_size}, splits}};
     const std::size_t q_rows = std::size_t{width} * kHeads * kDim, kv_rows = std::size_t{width} * kKvHeads * kDim;
     constexpr std::uint16_t sentinel = 0x7f80U;
     Device<std::uint16_t> bf16_out(std::vector<std::uint16_t>(candidate ? q_rows + 2U : 1U, sentinel));
     using Tile = strix::attn::DecodeRequestTile;
     const Device<Tile> tiles(std::vector<Tile>(width + 1U, Tile{width, width}));
-    cc::PreparedBf16DecodePlanning planning{};
     if (candidate) {
-        for (const auto& window : steps.front().windows) planning.requests.add(window.rows, window.position);
         int device = 0, bytes_optin = 0;
         check(cudaGetDevice(&device), "get device");
         check(cudaDeviceGetAttribute(&bytes_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device), "get shared capacity");
@@ -444,6 +483,12 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
         planning.one_full_window = planned == DecodeGraphPlan::full_window;
         planning.direct_bf16_output = bf16_out.data();
     }
+    const auto selected = cc::lanes_detail::plan_prepared_bf16_step_lanes(dims, shape, attention, layout, planning);
+    GraphChecks checks{name};
+    if ((selected.matrix_rows != 0U) != planned_pack || (selected.splits > 1U) != (planned_pack && splits > 1U))
+        checks.fail("plan M=%u N=%u S=%u reason=%u packed expected=%u split expected=%u", selected.matrix_rows,
+                    selected.key_block, selected.splits, static_cast<unsigned>(selected.reason),
+                    unsigned{planned_pack}, unsigned{planned_pack && splits > 1U});
 
     // Fixed-address operands: a replayed program reads them where the capture saw them.
     Device<float> lane_q(q_rows), lane_k(kv_rows), lane_v(kv_rows), lane_conv(kv_rows), lane_out(q_rows),
@@ -451,9 +496,10 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
     const Device<unsigned> lane_fail(std::vector<unsigned>{0});
     const cc::PreparedBf16LaneImages images{lane_q.data(), lane_conv.data(), lane_v.data(), lane_bias.data(),
                                             lane_sinks.data(), lane_out.data()};
-    bool ok = true;
+    const std::vector<float> pristine_out(q_rows, NAN);
     bool direct_bf16 = false;
     for (std::size_t step = 0; step < steps.size(); ++step) {
+        checks.step = step;
         const auto& request = steps[step];
         const AttnRows rows(width, seed + 11U * static_cast<std::uint32_t>(step));
         const Device<float> dq(rows.q), dk(rows.k), dv(rows.v), db(rows.bias), ds(rows.sinks);
@@ -462,6 +508,8 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
         lane_v.upload(rows.v);
         lane_bias.upload(rows.bias);
         lane_sinks.upload(rows.sinks);
+        lane_out.upload(pristine_out);
+        scratch.upload(pristine_scratch);
         const Device<float> ref_out(q_rows), ref_conv(kv_rows);
         const Device<unsigned> ref_fail(std::vector<unsigned>{0});
         // Reference chain: the per-lane one-row conv of K, then the per-lane append of the convolved K.
@@ -475,9 +523,9 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
         // Program: conv lanes then attention lanes, every per-request operand resolved from the replayed block.
         const auto block = [&] {
             if (request.windows.empty())
-                return ex::make_cohort_step(lanes_of(request.slots, request.positions), width, kSlots, max_position);
+                return ex::make_cohort_step(lanes_of(request.slots, request.positions), width, slots, max_position);
             const std::vector<std::uint32_t> tokens(request.slots.size(), 1U);
-            return ex::make_cohort_window_step(request.windows, tokens, width, kSlots, max_position);
+            return ex::make_cohort_window_step(request.windows, tokens, width, slots, max_position);
         }();
         const bool launched = graphs.try_launch(stream, true, true, block, [&] {
             const conv::LaneArgs<strix::state::LaneState<float>> args{width, lane_k.data(), d_weights.data(), nullptr,
@@ -492,59 +540,142 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
             return false;
         }
         auto ro = ref_out.download(), lo = lane_out.download();
-        ok = ok && direct_bf16 == expect_bf16;
+        if (direct_bf16 != expect_bf16)
+            checks.fail("BF16 output got=%u expected=%u", unsigned{direct_bf16}, unsigned{expect_bf16});
         if (direct_bf16) {
             namespace sf = strix::weight::scalar_float;
             const auto image = bf16_out.download();
             for (std::size_t i = 0; i < q_rows; ++i) lo[i] = sf::u2f(std::uint32_t{image[i]} << 16U);
-            for (auto& expected : ro) expected = sf::bf16_round(expected);
-            ok = ok && image[q_rows] == sentinel && image[q_rows + 1U] == sentinel;
+            for (std::size_t i = 0; i < request.slots.size() * kHeads * kDim; ++i) ro[i] = sf::bf16_round(ro[i]);
+            if (image[q_rows] != sentinel || image[q_rows + 1U] != sentinel)
+                checks.fail("BF16 guards got=0x%04x,0x%04x expected=0x%04x", unsigned{image[q_rows]},
+                            unsigned{image[q_rows + 1U]}, unsigned{sentinel});
         }
         constexpr std::size_t row_size = std::size_t{kHeads} * kDim;
-        const auto records = scratch.download();
-        if (candidate && planned == DecodeGraphPlan::compact) {
+        const auto scratch_image = scratch.download();
+        const auto* records = scratch_image.data() + 2U;
+        if (planned == DecodeGraphPlan::compact && candidate) {
             const auto descriptors = tiles.download();
             unsigned first = 0U;
-            for (unsigned i = 0U; i < request.windows.size(); ++i) {
-                ok = ok && descriptors[i].first_row == first && descriptors[i].live_rows == request.windows[i].rows;
-                first += request.windows[i].rows;
+            for (unsigned i = 0U; i < width + 1U; ++i) {
+                const bool live = i < request.windows.size();
+                Tile expected{width, width};
+                if (live) expected = {first, request.windows[i].rows};
+                else if (i < selected.tiles) expected = {};
+                if (descriptors[i].first_row != expected.first_row || descriptors[i].live_rows != expected.live_rows)
+                    checks.fail("descriptor=%u got=(%u,%u) expected=(%u,%u)", i, descriptors[i].first_row,
+                                descriptors[i].live_rows, expected.first_row, expected.live_rows);
+                if (live) first += expected.live_rows;
             }
-            ok = ok && descriptors[width].first_row == width && descriptors[width].live_rows == width;
         }
         if (planned == DecodeGraphPlan::four_rows) {
-            for (const auto& descriptor : tiles.download())
-                ok = ok && descriptor.first_row == width && descriptor.live_rows == width;
-            for (const auto entry : records) ok = ok && entry == guard;
+            const auto descriptors = tiles.download();
+            for (std::size_t i = 0; i < descriptors.size(); ++i) {
+                if (descriptors[i].first_row == width && descriptors[i].live_rows == width) continue;
+                checks.fail("unused descriptor=%zu got=(%u,%u) expected=(%u,%u)", i, descriptors[i].first_row,
+                            descriptors[i].live_rows, width, width);
+                break;
+            }
+        }
+        if (!standalone_split && (!planned_pack || splits == 1U)) {
+            const auto changed = std::find_if(records, records + scratch_size, [=](float entry) { return entry != guard; });
+            if (changed != records + scratch_size)
+                checks.fail("unused scratch word=%td got=%g expected=%g", changed - records, *changed, guard);
+        }
+        std::vector<unsigned> expected_shards = request.shards;
+        if (planned_pack && splits > 1U && selected.matrix_rows != 0U) {
+            for (const auto& window : request.windows) {
+                const auto keys = window.position - strix::attn_core::mask::window_lo(window.position, shape.window) +
+                                  window.rows;
+                const auto count = strix::attn::DecodePlan::useful_splits(keys, selected.key_block, selected.splits);
+                expected_shards.insert(expected_shards.end(), window.rows, count);
+            }
         }
         for (std::size_t i = 0; i < request.slots.size(); ++i) {
-            const bool sharded = splits > 1U && (packs || (!candidate && width <= strix::attn_core::DecodeLaneTile::rows)) &&
-                request.positions[i] + 1U >= Split::crossover_keys;
-            if (sharded) ok = ok && records[i] > 1.0F && records[i] <= static_cast<float>(splits);
-            if (packs && splits > 1U && !sharded) ok = ok && records[i] == 1.0F;
-            if (!sharded && layout == cc::PreparedDecodeLanes::legacy) {
-                ok = ok && same_rows(ro, lo, i, row_size);
-                if (splits > 1U) ok = ok && records[i] == 0.0F;
-            } else {
-                const float tolerance = packs ? 0.004F : sharded ? 0.002F : 0.00002F;
-                for (std::size_t col = 0; col < row_size; ++col) {
-                    const auto at = i * row_size + col;
-                    ok = ok && std::abs(ro[at] - lo[at]) <= tolerance;
+            const auto pos = request.positions[i];
+            const auto visible = pos - strix::attn_core::mask::window_lo(pos, shape.window) + 1U;
+            const bool sharded = i < expected_shards.size() ? expected_shards[i] > 1U :
+                                 standalone_split && visible >= Split::crossover_keys;
+            if (i < expected_shards.size() && records[i] != static_cast<float>(expected_shards[i])) {
+                checks.fail("shard count row=%zu slot=%u position=%u visible=%u got=%g expected=%u",
+                            i, request.slots[i], pos, visible, records[i], expected_shards[i]);
+            } else if (standalone_split && i >= expected_shards.size() &&
+                       !(sharded ? records[i] > 1.0F && records[i] <= static_cast<float>(splits) : records[i] == 1.0F)) {
+                checks.fail("shard count row=%zu slot=%u position=%u visible=%u got=%g expected=%u..%u",
+                            i, request.slots[i], pos, visible, records[i], sharded ? 2U : 1U, sharded ? splits : 1U);
+            }
+            if (planned_pack && splits > 1U && planned == DecodeGraphPlan::compact &&
+                records[width + i] != static_cast<float>(i))
+                checks.fail("partial row map row=%zu position=%u got=%g expected=%zu", i, pos, records[width + i], i);
+
+            if (i < expected_shards.size()) {
+                for (unsigned shard = 0; shard < expected_shards[i]; ++shard) {
+                    for (unsigned head = 0; head < kHeads; ++head) {
+                        const auto query = (std::size_t{shard} * partial_rows + i) * kHeads + head;
+                        const auto* part = records + 2U * width + query * record_stride;
+                        const bool live = part[1] > 0.0F && std::isfinite(part[0]) && std::isfinite(part[1]);
+                        const bool empty = planned_pack && part[1] == 0.0F && std::isinf(part[0]) && part[0] < 0.0F;
+                        if ((live || empty) && std::isfinite(part[record_stride - 1U]) &&
+                            part[record_stride - 1U] != guard) continue;
+                        checks.fail("partial record row=%zu position=%u head=%u shard=%u max=%g sum=%g last_value=%g",
+                                    i, pos, head, shard, part[0], part[1], part[record_stride - 1U]);
+                        break;
+                    }
                 }
+            }
+
+            const auto first = i * row_size;
+            if (!sharded && layout == cc::PreparedDecodeLanes::legacy) {
+                if (!same_rows(ro, lo, i, row_size)) {
+                    for (std::size_t col = 0; col < row_size; ++col) {
+                        const auto at = first + col;
+                        if (std::memcmp(&ro[at], &lo[at], sizeof(float)) == 0) continue;
+                        checks.fail("EXACT output row=%zu slot=%u position=%u head=%zu component=%zu got=%a expected=%a",
+                                    i, request.slots[i], pos, col / kDim, col % kDim, lo[at], ro[at]);
+                        break;
+                    }
+                }
+            } else {
+                const float tolerance = planned_pack ? 0.004F : sharded ? 0.002F : 0.00002F;
+                float max_error = 0.0F;
+                std::size_t worst = 0;
+                for (std::size_t col = 0; col < row_size; ++col) {
+                    const auto error = std::abs(ro[first + col] - lo[first + col]);
+                    if (!std::isfinite(error) || error > max_error) {
+                        max_error = error;
+                        worst = col;
+                    }
+                    if (!std::isfinite(error)) break;
+                }
+                if (!(max_error <= tolerance))
+                    checks.fail("output row=%zu slot=%u position=%u head=%zu component=%zu got=%g expected=%g "
+                                "max_abs=%g tolerance=%g", i, request.slots[i], pos, worst / kDim, worst % kDim,
+                                lo[first + worst], ro[first + worst], max_error, tolerance);
             }
         }
         if (layout != cc::PreparedDecodeLanes::legacy) {
-            for (std::size_t pad = request.slots.size() * row_size; pad < lo.size(); ++pad)
-                ok = ok && lo[pad] == 0.0F;
+            for (std::size_t pad = request.slots.size() * row_size; pad < lo.size(); ++pad) {
+                if (lo[pad] == 0.0F) continue;
+                checks.fail("padded output row=%zu component=%zu got=%g expected=0", pad / row_size,
+                            pad % row_size, lo[pad]);
+                break;
+            }
         }
-        ok = ok && records[scratch_size] == guard && records[scratch_size + 1U] == guard;
-        ok = ok && same_bytes(ref_image.download(), lane_image.download()) &&
-             same_bytes(ref_hist.download(), lane_hist.download()) && lane_fail.download()[0] == 0U &&
-             ref_fail.download()[0] == 0U;
+        if (scratch_image[0] != guard || scratch_image[1] != guard ||
+            records[scratch_size] != guard || records[scratch_size + 1U] != guard)
+            checks.fail("scratch guards floats=%zu got=%g,%g ... %g,%g expected=%g", scratch_size,
+                        scratch_image[0], scratch_image[1], records[scratch_size], records[scratch_size + 1U], guard);
+        checks.image("K/V image", ref_image.download(), lane_image.download());
+        checks.image("convolution history", ref_hist.download(), lane_hist.download());
+        const auto actual_flag = lane_fail.download()[0], reference_flag = ref_fail.download()[0];
+        if (actual_flag != 0U || reference_flag != 0U)
+            checks.fail("finite flags got=%u reference=%u expected=0", actual_flag, reference_flag);
     }
-    ok = ok && graphs.instantiations() == 1U && graphs.nodes(width) != 0U;
-    std::printf("step-lanes graph-%s %s (instantiations %u nodes %zu)\n", name, ok ? "PASS" : "FAIL",
+    if (graphs.instantiations() != 1U || graphs.nodes(width) == 0U)
+        checks.fail("graph instantiations=%u expected=1 nodes=%zu expected>0", graphs.instantiations(), graphs.nodes(width));
+    std::printf("step-lanes graph-%s %s (instantiations %u nodes %zu)\n", name, checks.ok ? "PASS" : "FAIL",
                 graphs.instantiations(), graphs.nodes(width));
-    return ok;
+    return checks.ok;
 }
 
 // Two different ragged layouts replay the same store. The empty plane, padding and rows past a
@@ -660,15 +791,56 @@ bool query_packing_cases(cc::PreparedDecodeLanes layout) {
     const bool wrapped = attn_case("query-pack-sliding-unaligned", true, cc::FlashPipe::pad2,
         {0, 2, 2, 2, 2, 2, 2, 2, 2}, {100, 1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092}, 16, 44, windows, layout);
     const std::vector<Request> steps{
-        // Independently cross both the first and last 128-key shard edges.
-        {{0, 0, 0, 0, 0, 0, 0, 0}, {1148, 1149, 1150, 1151, 1152, 1153, 1154, 1155}, {{0, 1148, 8, false}}},
+        // The left edge leaves shard 0 one row before the right edge enters shard 9.
+        {{0, 0, 0, 0, 0, 0, 0, 0}, {1148, 1149, 1150, 1151, 1152, 1153, 1154, 1155},
+         {{0, 1148, 8, false}}, {9, 9, 9, 8, 9, 9, 9, 9}},
         // Reuse the capture with two singleton caches and six padded rows.
-        {{1, 6}, {217, 4087}},
+        {{1, 6}, {217, 4087}, {}, {1, 9}},
         // The narrow panel follows a different singleton and starts on a new slot.
-        {{3, 7, 7, 7, 7, 7}, {11, 40, 41, 42, 43, 44}, {{3, 11, 1, false}, {7, 40, 5, false}}},
+        {{3, 7, 7, 7, 7, 7}, {11, 40, 41, 42, 43, 44}, {{3, 11, 1, false}, {7, 40, 5, false}},
+         {1, 1, 1, 1, 1, 1}},
     };
     const bool split = graph_case("query-pack-sliding-split", cc::FlashPipe::pad2, 8, steps, 52, 16, layout, true);
-    return wrapped && split;
+    // The compact plan uses a fixed request bound. Replay the boundary case
+    // with one live window, then move it across the physical ring boundary.
+    const std::vector<Request> compact{
+        {steps.front().slots, steps.front().positions, steps.front().windows},
+        {{6, 6, 6, 6, 6, 6, 6, 6}, {1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092}, {{6, 1085, 8, false}}},
+        {{1}, {217}, {{1, 217, 1, false}}},
+    };
+    const bool planned = graph_case("query-pack-sliding-planned-split", cc::FlashPipe::pad2, 16U, compact, 52U,
+                                   layout == cc::PreparedDecodeLanes::packed_queries ? 16U : 1U,
+                                   layout, true, DecodeGraphPlan::compact);
+    return wrapped && split && planned;
+}
+
+Request verify_request(unsigned position) {
+    Request request;
+    request.windows.push_back({0U, position, 8U, false});
+    for (unsigned row = 0U; row < 8U; ++row) {
+        request.slots.push_back(0U);
+        request.positions.push_back(position + row);
+    }
+    return request;
+}
+
+bool long_decode_plan_cases(cc::PreparedDecodeLanes layout) {
+    const auto pipe = cc::FlashPipe::pad2;
+    const unsigned splits = layout == cc::PreparedDecodeLanes::packed_queries ? 2U : 1U;
+    bool ok = true;
+    for (const unsigned context : {16384U, 32768U}) {
+        const char* full = context == 16384U ? "decode-plan-full-16K" : "decode-plan-full-32K";
+        const char* sliding = context == 16384U ? "decode-plan-sliding-16K" : "decode-plan-sliding-32K";
+        const auto boundary = verify_request(context - 4U);
+        constexpr unsigned ring = kWindow + 64U;
+        const auto ring_edge = (1U + context / ring) * ring;
+        const bool full_ok = graph_case(full, pipe, 16U, {boundary, verify_request(context + 5U)}, 91U,
+                                        splits, layout, false, DecodeGraphPlan::compact, 128U, context + 16U, 1U);
+        const bool sliding_ok = graph_case(sliding, pipe, 16U, {boundary, verify_request(ring_edge - 3U)}, 92U,
+                                           splits, layout, true, DecodeGraphPlan::compact, 128U, ring_edge + 8U, 1U);
+        ok = full_ok && sliding_ok && ok;
+    }
+    return ok;
 }
 
 bool decode_plan_cases(cc::PreparedDecodeLanes layout) {
@@ -718,7 +890,8 @@ bool decode_plan_cases(cc::PreparedDecodeLanes layout) {
     const bool long_split = layout != cc::PreparedDecodeLanes::packed_queries ||
         graph_case("decode-plan-long-full-wave", pipe, 8U, long_full_wave, 74U, 2U, layout, false,
                    DecodeGraphPlan::compact, 16U, 8256U);
-    return c1 && shortened_c1 && c8 && direct && full_wave && long_split;
+    const bool long_context = long_decode_plan_cases(layout);
+    return c1 && shortened_c1 && c8 && direct && full_wave && long_split && long_context;
 }
 
 // Nine requests cross the eager argument block's 16 rows. Its one-request

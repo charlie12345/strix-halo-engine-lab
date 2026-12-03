@@ -31,6 +31,40 @@ void query_panels() {
     }
 }
 
+void sliding_split_rows() {
+    using strix::attn_core::DecodeStepKeySplit;
+    using strix::attn_core::mask::window_lo;
+    constexpr unsigned window = 1024U, ring = 1088U;
+    constexpr unsigned rows = DecodeLaneTile::rows;
+    constexpr unsigned grid = DecodeStepKeySplit::max_splits;
+    constexpr std::array<unsigned, rows> expected{9U, 9U, 9U, 8U, 9U, 9U, 9U, 9U};
+    for (unsigned position : {1148U, 16380U, 32764U}) {
+        const auto first_key = window_lo(position, window), last_key = position + rows - 1U;
+        const auto plan = DecodeStepKeySplit::plan(first_key, last_key, grid);
+        assert(plan.keys_per_split == DecodeStepKeySplit::key_unit);
+        for (unsigned row = 0U; row < rows; ++row) {
+            const auto first = window_lo(position + row, window);
+            const auto last = position + row;
+            const auto first_shard = plan.shard(first), last_shard = plan.shard(last);
+            assert(last_shard - first_shard + 1U == expected[row]);
+            std::array<unsigned, grid> records{};
+            std::array<bool, ring> physical{};
+            unsigned visible = 0U;
+            for (unsigned key = first_key; key <= last_key; ++key) {
+                if (!strix::attn_core::mask::causal_ok(key, last, first)) continue;
+                const auto shard = plan.shard(key);
+                assert(shard - plan.shard(first_key) < grid);
+                ++records.at(shard - first_shard);
+                assert(!physical.at(key % ring));
+                physical[key % ring] = true;
+                ++visible;
+            }
+            assert(visible == window);
+            for (unsigned shard = 0U; shard < grid; ++shard) assert((records[shard] > 0U) == (shard < expected[row]));
+        }
+    }
+}
+
 void windows() {
     // All partitions of 12 packed rows, including a full verify window
     // starting behind a singleton and runs longer than a query tile.
@@ -204,9 +238,10 @@ void resolver() {
 
 int main() {
     query_panels();
+    sliding_split_rows();
     windows();
     plans();
     split_sink();
     resolver();
-    std::puts("decode lane panels, window partitions, plan, strided coverage, sink combine and profile PASS");
+    std::puts("decode lane panels, sliding shards, window partitions, plan, strided coverage, sink combine and profile PASS");
 }

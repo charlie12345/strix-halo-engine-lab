@@ -57,6 +57,8 @@ struct PreparedBf16DecodePlanning {
 // One cache store, one flash grid and an optional finite check over the packed rows. Valid lanes
 // use the one-row arithmetic by default. An admitted FAST workspace enables a split and merge.
 // The optional FAST packed layout shares one matrix panel's K/V operands across positions.
+// With empty planning and an explicit fixed split grid it uses the standalone split,
+// whose tile and per-row shard counts are derived from the live step columns.
 cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                       const PreparedBf16LaneImages& images,
                                                       const PreparedBf16StepLanes& lanes, cudaStream_t stream,

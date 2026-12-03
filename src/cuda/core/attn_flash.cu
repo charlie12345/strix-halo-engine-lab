@@ -2284,6 +2284,8 @@ cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const Prepa
             split.workspace.size() >= Split::workspace_floats(rows, d.heads, d.head_dim, split.grid) &&
             reinterpret_cast<std::uintptr_t>(split.workspace.data()) % alignof(float2) == 0U;
         const unsigned splits = can_split ? Split::grid_for_keys(split.grid, cap, rows) : 1U;
+        if (can_split && packs_contiguous_queries(d, layout))
+            return launch_packed_prepared_step_lanes<DecodeLaneTile::rows, true>(d, shape, images, lanes, splits, stream);
         if (layout == PreparedDecodeLanes::legacy && rows > DecodeLaneTile::legacy_rows && wide_decode_lane_tiles())
             return launch_packed_prepared_step_lanes<DecodeLaneTile::rows>(d, shape, images, lanes, splits, stream);
         return launch_packed_prepared_step_lanes<DecodeLaneTile::legacy_rows>(d, shape, images, lanes, splits, stream);
@@ -2358,6 +2360,10 @@ cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionD
                                                                 cudaStream_t stream, FlashPipe pipe, PreparedDecodeLanes layout,
                                                                 attn::DecodePlan plan,
                                                                 const PreparedBf16DecodePlanning& planning) {
+    // With no replay geometry, an explicit fixed grid still selects the
+    // standalone split. Its tiles and per-row shard counts follow each replay.
+    const bool standalone_packed_split = packs_contiguous_queries(d, layout) &&
+        planning.requests.num_reqs == 0U && lanes.split.grid > 1U;
     const auto launch = [&] {
         if (plan.matrix_rows != 0U) {
             if (plan.key_block == 128U)
@@ -2368,13 +2374,14 @@ cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionD
         }
         auto fallback = lanes;
         // A declined packed plan must not inherit the standalone split grid.
-        if (layout == PreparedDecodeLanes::packed_queries) fallback.split.grid = 1U;
+        if (layout == PreparedDecodeLanes::packed_queries && !standalone_packed_split) fallback.split.grid = 1U;
         return pipe == FlashPipe::swz3
             ? launch_flash_prepared_step_lanes<SwzLayoutShape<128>>(d, shape, images, fallback, stream, layout)
             : launch_flash_prepared_step_lanes<PadLayoutShape<128>>(d, shape, images, fallback, stream, layout);
     };
     const auto status = launch();
-    if (status != cudaSuccess || layout != PreparedDecodeLanes::packed_queries || !decode_plan_receipt_enabled())
+    if (status != cudaSuccess || layout != PreparedDecodeLanes::packed_queries || standalone_packed_split ||
+        !decode_plan_receipt_enabled())
         return status;
     const auto* counts = plan.splits > 1U ? lanes.split.workspace.data() : nullptr;
     receipt_decode_step<<<1, 1, 0, stream>>>(lanes.lanes, plan, d.kv_heads, planning.multiprocessors, shape.window, counts);

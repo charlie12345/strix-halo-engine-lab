@@ -2245,13 +2245,13 @@ int main(int argc, char** argv) try {
     const auto co_forward_unset = [](const char*) -> const char* { return nullptr; };
     using Profile = strix::profile::Name;
     require(!strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_unset) &&
-            strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_on) &&
+            !strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_on) &&
             !strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_unset) &&
             !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_unset) &&
             !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_off) &&
             strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_on) &&
             strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_on),
-            "co-forward phase programs must be opt-in in each supported tier");
+            "co-forward phase programs are opt-in in FAST/TURBO and refused in EXACT until the byte-identity receipt");
     prompt_group_policy();
     admission();
     sampling();

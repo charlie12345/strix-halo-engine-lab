@@ -729,9 +729,9 @@ inline constexpr profile::Engine kMiniProfileWithoutSerialGate = [] {
 inline constexpr std::string_view kMiniCoForward = "serve.chunked-prefill";
 inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
     {.name = kMiniCoForward, .env = "STRIX_INK_CO_FORWARD", .option = "",
-     .value = {"1", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::exact,
-     .ready = {}, .runnable = {true, true, false, true}, .target = "1", .off = "0",
-     .source = "requires mixed-workload byte identity and timing",
+     .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "requires mixed-workload byte identity (receipt) and timing; bit_changing until then",
      .identity = {{{"0", "alternating@1"}, {"1", "phase-programs@2"}}}},
 }};
 inline constexpr profile::Engine kMiniCoForwardProfile{

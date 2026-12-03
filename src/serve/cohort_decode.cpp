@@ -2580,9 +2580,6 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 lane_cost_reason = depth_choice.probe ? "probe" : depth_choice.depth == 0U ? "plain-wins" : "draft-wins";
             }
         } else if (cap != 0U) {
-            const auto single = std::min(cap, physical > width ? physical / width - 1U : 0U);
-            std::uint64_t context = 0U;
-            for (const Lane* lane : run) context = std::max(context, lane->position);
             const StepScratch::DepthKey key{n, spec::context_bin(context), verify_budget, physical, cap};
             if (round.last_depth_key != key) {
                 round.last_depth_policy = &round.draft_depths.try_emplace(key, cap, single).first->second;

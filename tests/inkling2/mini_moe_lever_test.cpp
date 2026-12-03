@@ -191,7 +191,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 46U, "Inkling profile includes the pending padded CUDA head and the integ34 levers");
+    require(mini::kMiniProfile.table.size() == 47U, "Inkling profile includes the W6 draft head");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -1502,6 +1502,52 @@ void test_cuda_wide_head() {
     }
 }
 
+void test_w6_draft_head() {
+    using profile::Name;
+    using strix::lowprec::TensorWeight;
+    auto defaults = inputs(Name::fast);
+    defaults.backend = "hip";
+    defaults.startup_device = "gfx1151";
+    const auto baseline = mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, defaults), true);
+    require(baseline.drafter == TensorWeight::int8_row && !baseline.w6_draft_head,
+            "HIP FAST binds the incumbent INT8 draft backbone");
+
+    auto request = defaults;
+    request.env = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_INK_W6_DRAFT_HEAD" ? "1" : nullptr;
+    };
+    const auto candidate = profile::resolve(mini::kMiniProfile, request);
+    const auto formats = mini::mini_tensor_weights(candidate, true);
+    require(formats.w6_draft_head && formats.drafter == baseline.drafter && !formats.target(),
+            "the W6 candidate head changes the draft role only");
+    const auto* entry = candidate.find(mini::kMiniW6DraftHead);
+    require(entry && profile::declared_identity(entry->lever->identity, entry->value) == strix::lowprec::w6::kSelectorIdentity,
+            "the draft head records the existing W6 projection identity");
+
+    auto both = request;
+    both.env = [](const char* key) -> const char* {
+        const std::string_view flag(key);
+        return flag == "STRIX_INK_W6_DRAFT_HEAD" || flag == "STRIX_INK_W6_DRAFT" ? "1" : nullptr;
+    };
+    const auto combined = mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, both), true);
+    require(combined.w6_draft_head && combined.drafter == TensorWeight::w6_group32 &&
+                combined.draft_schedule == strix::lowprec::TensorSchedule::incumbent && !combined.target(),
+            "HIP FAST can qualify the W6 backbone and W6 head together through the draft roles");
+
+    const auto refused = [&](const profile::Inputs& options, bool hip) {
+        try {
+            return !mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, options), hip).w6_draft_head;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    request.backend = "cuda";
+    require(refused(request, false), "CUDA has no HIP draft-head projection");
+    request.backend = "hip";
+    request.profile = Name::standard;
+    require(refused(request, true), "EXACT excludes draft-head quantization");
+}
+
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
@@ -1522,11 +1568,12 @@ void test_tensor_formats() {
                 "formats await scoped qualification");
         auto pending = inputs(name);
         pending.allow_pending = true;
-        // The HIP W6 trial schedules are pending in the same bands; keep them off so the W8 cells are isolated.
+        // Keep the pending W6 candidates off so the W8 cells are isolated.
         pending.env = [](const char* key) -> const char* {
             const std::string_view k = key;
             return k == "STRIX_INK_TENSOR_W8A8" || k == "STRIX_INK_W6_TILED_ATTENTION" ||
-                    k == "STRIX_INK_W6_DRAFT_SPLIT_K4" ? "0" : nullptr;
+                    k == "STRIX_INK_W6_DRAFT" || k == "STRIX_INK_W6_DRAFT_SPLIT_K4" ||
+                    k == "STRIX_INK_W6_DRAFT_HEAD" ? "0" : nullptr;
         };
         const auto offered = profile::resolve(mini::kMiniProfile, pending);
         const auto trial = mini::mini_tensor_weights(offered, true);
@@ -1614,6 +1661,7 @@ int main() {
         test_wide_grouped_decode();
         test_block_scaled_moe_decode();
         test_tensor_formats();
+        test_w6_draft_head();
         test_cuda_wide_head();
         test_startup_profile();
         test_prompt_fp8_resolution();

@@ -378,6 +378,8 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     const MiniPromptExecution tensor_run{product, extent.context, options.generation.prefill_chunk,
                                          kMiniBuildBackend, &promotion};
     auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
+    if (!options.dflash && tensor_formats.w6_draft_head)
+        throw std::invalid_argument("the W6 draft head gate requires --dflash DIR");
     if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16) {
         const auto* draft = options.tier.find(kMiniTensorDraft);
         if (tensor_formats.drafter != lowprec::TensorWeight::int8_row || !draft || draft->status != profile::Status::set)

@@ -123,9 +123,13 @@ struct ArmSelectorConfig {
     std::uint32_t cold_reprobe_every = 0;
     // Before probing an arm with a declared minimum-token gate, check what its seeded model windows can earn.
     bool price_model_probes = false;
+    // For timed synchronous block passes, charge idle-arm follow to the arm
+    // that ran the pass. Callers with an explicit duration own their boundary.
+    bool price_follower_wall = false;
 };
 
 [[nodiscard]] bool continuous_draft_probes_enabled();
+void bind_served_chain_arm_pricing(ArmSelectorConfig&, bool admitted, bool probe_drafts);
 
 struct ArmStats {
     std::string name;
@@ -197,6 +201,8 @@ public:
                   std::span<const std::uint32_t> path = {}, bool proposed = true);
     // Externally scheduled arms have no drafter to follow the stream.
     void end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms);
+    void end_timed_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double started_ms,
+                        std::span<const std::uint32_t> path, bool proposed);
     void end_resident_pass(std::size_t arm, const ResidentArmRegime&, const ResidentArmWindow&,
                            std::span<const std::uint32_t> emitted);
     [[nodiscard]] const ResidentArmWindowStats* resident_window_stats(
@@ -246,7 +252,8 @@ private:
     void back_off(Arm& arm, bool incomplete);
     void set_probing(std::size_t arm);  // probing_ = arm (kNone: no episode), with ArmSelectorConfig::probe_drafts
     void validate_pass(std::size_t arm) const;
-    void record_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed);
+    void follow_pass(std::size_t arm, std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path);
+    void account_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed);
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;

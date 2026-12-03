@@ -46,6 +46,13 @@ bool continuous_draft_probes_enabled() {
     return envcfg::flag("STRIX_SPEC_CONTINUOUS_DRAFT_PROBES", true, EnvFlagMatch::exact);
 }
 
+void bind_served_chain_arm_pricing(ArmSelectorConfig& config, bool admitted, bool probe_drafts) {
+    if (admitted && envcfg::flag("STRIX_SERVE_CHAIN_ARM_PRICING", true, EnvFlagMatch::exact)) {
+        config.probe_drafts = probe_drafts;
+        config.price_follower_wall = true;
+    }
+}
+
 ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
     cfg_.quiesce_retired = envcfg::flag("STRIX_SPEC_QUIESCE_RETIRED", cfg_.quiesce_retired,
                                         EnvFlagMatch::exact);
@@ -219,17 +226,32 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
 
 void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                            std::span<const std::uint32_t> path, bool proposed) {
+    follow_pass(arm, emitted, path);
+    account_pass(arm, emitted.size(), pass_ms, proposed);
+}
+
+void ArmSelector::end_timed_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double started_ms,
+                                 std::span<const std::uint32_t> path, bool proposed) {
+    if (!cfg_.price_follower_wall) {
+        end_pass(arm, emitted, now_ms() - started_ms, path, proposed);
+        return;
+    }
+    follow_pass(arm, emitted, path);
+    account_pass(arm, emitted.size(), now_ms() - started_ms, proposed);
+}
+
+void ArmSelector::follow_pass(std::size_t arm, std::span<const std::uint32_t> emitted,
+                              std::span<const std::uint32_t> path) {
     validate_pass(arm);
     for (std::size_t j = 0; j < arms_.size(); ++j) {
         auto& other = arms_[j];
         if (j != arm && other.drafter && !(cfg_.quiesce_retired && other.retired)) other.drafter->follow(emitted, path);
     }
-    record_pass(arm, emitted.size(), pass_ms, proposed);
 }
 
 void ArmSelector::end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms) {
     validate_pass(arm);
-    record_pass(arm, emitted, pass_ms, true);
+    account_pass(arm, emitted, pass_ms, true);
 }
 
 void ArmSelector::validate_pass(std::size_t arm) const {
@@ -237,7 +259,7 @@ void ArmSelector::validate_pass(std::size_t arm) const {
     if (arm != active_ && arm != probing_) throw std::logic_error("ArmSelector: pass of an arm that was not picked");
 }
 
-void ArmSelector::record_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed) {
+void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed) {
     pass_ms = std::max(pass_ms, 0.0);
     const auto n = static_cast<double>(emitted);
     ++pass_;

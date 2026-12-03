@@ -52,6 +52,7 @@ public:
     [[nodiscard]] lowprec::TensorSchedule draft_tensor_schedule() const {
         return target_->tensor_formats_.draft_schedule;
     }
+    [[nodiscard]] bool draft_selector_w6_requested() const { return target_->tensor_formats_.w6_draft_head; }
     [[nodiscard]] device::native::Stream stream() const { return target_->stream_.get(); }
     [[nodiscard]] unsigned max_rows() const { return target_->max_rows_; }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections,

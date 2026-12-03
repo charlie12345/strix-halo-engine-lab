@@ -313,6 +313,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     const bool full_round_depth = mixed_rounds && (!hip || native_block_round);
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), full_round_depth);
+    spec::bind_served_chain_arm_pricing(config.lane_speculation.arm_selector,
+        hip && windows && (opt.tier == profile::Name::fast || opt.tier == profile::Name::turbo), kMiniProbeDrafts);
     config.lane_speculation.batch_verify = mixed_rounds;
     config.lane_speculation.verify_pass = serve::mixed_verify_pass(
         hip && !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots) && !native_block_round,

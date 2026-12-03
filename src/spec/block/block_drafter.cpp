@@ -1,5 +1,6 @@
 #include "strix/spec/block/block_drafter.hpp"
 
+#include "strix/env_flags.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
@@ -645,7 +646,11 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     if (sampled) target_.set_first_position(params.context + 1);
     StepParams p = params;
     p.tree_rows = serial_sampled ? 0 : target_.tree_rows();
-    // Several arms: this pass's drafter and the start of its wall (draft + verify + commit + the idle arms' follow).
+    const bool trace_arms = arms_ && [] {
+        static const bool enabled = envcfg::flag("STRIX_SPEC_ARM_TRACE", false, EnvFlagMatch::exact);
+        return enabled;
+    }();
+    // Several arms: pick this pass's drafter and measure the synchronous block.
     const auto arm = select(p);
     const double pass_t0 = arms_ ? arms_->now_ms() : 0.0;
     // Verify pre-launch: the target enqueues the verify of [anchor, host prefix, device drafts] inside the chain call,
@@ -693,6 +698,18 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     std::vector<std::uint32_t> tree_emitted;
     std::span<const std::uint32_t> emitted;
     double verify_ms = 0.0;
+    const auto finish_arm = [&](std::span<const std::uint32_t> path) {
+        if (!arms_) return;
+        const bool probe = trace_arms && arms_->probing() == arm;
+        arms_->end_timed_pass(arm, emitted, pass_t0, path, !block.drafts.empty());
+        if (trace_arms) {
+            std::fprintf(stderr, "strix-chained-arm-pass/v1 arm=%s context=%llu room=%u rows=%u proposed=%zu "
+                "accepted=%u emitted=%zu probe=%u source=%u draft_wall_ms=%.4f verify_commit_wall_ms=%.4f wall_ms=%.4f\n",
+                arms_->stats(arm).name.c_str(), static_cast<unsigned long long>(p.context), p.max_rows, block.rows(),
+                block.drafts.size(), accepted, emitted.size(), probe ? 1U : 0U, static_cast<unsigned>(block.source),
+                block.draft_ms, verify_ms, arms_->now_ms() - pass_t0);
+        }
+    };
     if (block.siblings == 0) {  // linear block: the original rows and commit, bitwise
         rows_.assign(1, anchor_);
         rows_.insert(rows_.end(), block.drafts.begin(), block.drafts.end());
@@ -721,7 +738,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         // The accepted drafts are equal to the target picks by construction.
         emitted = std::span(greedy_).first(accepted + 1U);
         drafter_->observe(block, accepted, verify_ms, emitted, params.context);
-        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, {}, !block.drafts.empty());
+        finish_arm({});
     } else {
         if (launched_rows != 0) throw std::logic_error("block speculator: verify pre-launched for a tree block");
         block.tree_rows(anchor_, tree_);
@@ -736,7 +753,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         emitted = tree_emitted;
         r.sibling_taken = acc.sibling;
         drafter_->observe(block, accepted, verify_ms, emitted, params.context, acc.path);
-        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path, !block.drafts.empty());
+        finish_arm(acc.path);
     }
     if (wide_copy_) wide_copy_->finish_cycle(emitted, wide ? block.copy : 0, wide ? accepted : 0);
     r = record(block, params.context, accepted, verify_ms, greedy_, emitted, r.sibling_taken);

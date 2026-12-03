@@ -414,11 +414,15 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
 namespace w6 = lowprec::hip_backend::w6;
 #endif
 
-inline lowprec::w6::Options w6_options(profile::Name tier) {
+template <class Target>
+lowprec::w6::Options w6_options(const Target& target, profile::Name tier) {
 #if defined(__HIPCC__)
-    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact),
-        envcfg::flag("STRIX_DRAFT_SELECTOR_W6", false, EnvFlagMatch::exact));
+    bool selector = envcfg::flag("STRIX_DRAFT_SELECTOR_W6", false, EnvFlagMatch::exact);
+    if constexpr (requires { target.draft_selector_w6_requested(); })
+        selector |= target.draft_selector_w6_requested();
+    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact), selector);
 #else
+    (void)target;
     (void)tier;
     return {};
 #endif
@@ -666,7 +670,7 @@ private:
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
-          w6_options_(device_ops::w6_options(tier)),
+          w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
                    draft_tensor_schedule(target_, tier)), c_(weights_.config()),
 #if defined(__HIPCC__)
@@ -709,6 +713,12 @@ private:
             std::fprintf(stderr, "DFlash proposal projections %s selector %s\n",
                 weights_.w6_bound() ? lowprec::w6::kProjectionIdentity.data() : "reference",
                 w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "reference");
+        if (graph_trace_ || w6_options_.selector)
+            std::fprintf(stderr, "strix-dflash-draft-binding/v1 tensor_format=%u legacy_w6=%u "
+                "candidate_head=%s layers=%u block=%u top_k=%u selector_rank=%u\n",
+                static_cast<unsigned>(draft_tensor_format(target_, tier)), weights_.w6_bound() ? 1U : 0U,
+                w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "target",
+                c_.layers, c_.block, plan_.top_k, c_.selector_rank);
 #endif
     }
 

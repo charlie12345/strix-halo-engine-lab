@@ -208,6 +208,7 @@ struct Target final : sp::VerifyTarget {
 struct Chain final : sp::ChainDrafter {
     const World& w;
     double acc_a, acc_b, flat_ms, step_ms;
+    double accept_ms = 0.0;
     std::size_t split;
     std::uint64_t stream = 1, drafts = 0, accepts = 0;  // response tokens emitted (the anchor is response[0])
     Chain(const World& world, double a, double b, std::size_t s, double flat, double step)
@@ -226,8 +227,39 @@ struct Chain final : sp::ChainDrafter {
     void accept(std::span<const std::uint32_t> emitted) override {
         ++accepts;
         stream += emitted.size();
+        g_clock += accept_ms;
     }
 };
+
+void test_timed_pass_prices_idle_follow() {
+    const World world{};
+    for (const bool whole_cycle : {false, true}) {
+        Chain sidecar(world, 1.0, 1.0, 0U, 0.0, 0.0);
+        Chain block(world, 1.0, 1.0, 0U, 0.0, 0.0);
+        sidecar.accept_ms = 20.0;
+        sp::BlockConfig bc;
+        sp::BlockDrafter bundled(bc, &sidecar), challenger(bc, &block);
+        sp::ArmSelectorConfig cfg;
+        cfg.clock_ms = [] { return g_clock; };
+        cfg.first_probe = 1U;
+        cfg.probe_passes = 2U;
+        cfg.price_follower_wall = whole_cycle;
+        sp::ArmSelector selector(cfg);
+        selector.add(bundled, "sidecar");
+        selector.add(challenger, "block");
+        constexpr std::array<std::uint32_t, 3> tokens{11U, 12U, 13U};
+        for (const auto expected : {0U, 1U, 1U}) {
+            const auto arm = selector.begin_pass();
+            AS_CHECK(arm == expected, "measure each contender before choosing");
+            const auto start = selector.now_ms();
+            g_clock += 20.0;
+            selector.end_timed_pass(arm, std::span(tokens).first(arm == 0U ? 2U : 3U), start, {}, true);
+        }
+        AS_CHECK(selector.stats(1U).ms == (whole_cycle ? 80.0 : 40.0), "attribute idle-arm work to the selected pass");
+        AS_CHECK(selector.active() == (whole_cycle ? 0U : 1U), "select by emitted tokens per measured cycle");
+        AS_CHECK(sidecar.accepts == 2U && block.accepts == 1U, "both policies update the idle arm once per pass");
+    }
+}
 
 void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
     World w;
@@ -933,6 +965,7 @@ int main() {
     test_retirement();
     test_retired_follow();
     test_probe_drafts();
+    test_timed_pass_prices_idle_follow();
     test_reprobe_after_plain_base();
     test_reprobe_after_cold_demotion();
     test_backoff_after_incomplete_probe();

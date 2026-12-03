@@ -16,11 +16,14 @@ inline constexpr std::string_view kTensorW6Identity = "tensor-q6p32-a16@1";
     return lever;
 }
 
-[[nodiscard]] inline bool tensor_w6_selected(const Resolution& tier, std::string_view name) {
+[[nodiscard]] inline bool tensor_w6_selected(const Resolution& tier, std::string_view name,
+                                              Name minimum = Name::turbo) {
     const auto* entry = tier.find(name);
     if (!entry || entry->value == "0" || entry->value == "off") return false;
-    if (entry->value != "1" || tier.profile != Name::turbo)
-        throw std::invalid_argument(std::string(name) + " requires value 1 under TURBO");
+    const bool admitted = tier.profile == Name::turbo || (minimum == Name::fast && tier.profile == Name::fast);
+    if (entry->value != "1" || !admitted)
+        throw std::invalid_argument(std::string(name) + " requires value 1 under " +
+                                    (minimum == Name::fast ? "FAST or TURBO" : "TURBO"));
     return true;
 }
 
@@ -29,10 +32,11 @@ struct TensorW6Weights : TensorWeights {
     bool attention_candidate{};
     bool w6_tiled_attention{};
     lowprec::TensorSchedule draft_schedule{};
+    bool w6_draft_head{};
 };
 
 struct HipTensorW6Levers {
-    std::string_view tiled_attention, draft_split_k4;
+    std::string_view tiled_attention, draft_split_k4, draft_head;
     bool backend_is_hip{};
 };
 
@@ -58,11 +62,12 @@ struct HipTensorW6Levers {
     constexpr auto w6 = lowprec::TensorWeight::w6_group32;
     if (weights.w6_head) weights.head = w6;
     if (weights.w6_attention) weights.qkvr = weights.wo = w6;
-    if (tensor_w6_selected(tier, draft)) weights.drafter = w6;
+    if (tensor_w6_selected(tier, draft, Name::fast)) weights.drafter = w6;
     if (select_hip(hip.draft_split_k4)) {
         weights.drafter = w6;
         weights.draft_schedule = lowprec::TensorSchedule::w6_draft_split_k4;
     }
+    weights.w6_draft_head = select_hip(hip.draft_head);
     if (const auto* schedule = tier.find(attention_schedule); schedule && schedule->value != "0" &&
         schedule->value != "off") {
         if (schedule->value != "1" || (tier.profile != Name::fast && tier.profile != Name::turbo))

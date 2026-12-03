@@ -5,16 +5,42 @@
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 
+#include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <string_view>
 
 namespace strix::moe_core {
 
 inline bool hip_moe_round_trace_enabled() {
     return envcfg::flag("STRIX_HIP_MOE_ROUND_TRACE", false, EnvFlagMatch::exact);
 }
+
+// Observe the actual MoE dispatch once per target phase, width and path.
+// Capture sees the same dispatch as eager execution. A replay uses that program.
+class HipGroupedWidthReceipt {
+public:
+    void observe(lowprec::GroupedDecodeCapability capability, unsigned rows, bool decode, bool prefill,
+                 bool packed, bool grouped) {
+        if (!enabled_ || prefill || rows > exec::kCohortTableMaxRows) return;
+        const auto path = grouped ? 2U : packed ? 1U : 0U;
+        auto& seen = widths_[decode ? 0U : 1U][path];
+        if (seen.test(rows)) return;
+        seen.set(rows);
+
+        const std::string_view identity = grouped ? capability.identity() : packed ? "packed-r1" : "grouped-bf16-auto";
+        std::fprintf(stderr, "strix-wide-moe-width/v1 phase=%s rows=%u arithmetic=%s policy=%s grouped_min_rows=%u\n",
+                     decode ? "decode" : "verify", rows, identity.data(), capability.width_policy().data(),
+                     capability.min_rows);
+    }
+
+private:
+    bool enabled_ = hip_moe_round_trace_enabled();
+    std::array<std::array<std::bitset<exec::kCohortTableMaxRows + 1U>, 3>, 2> widths_{};
+};
 
 // Bound from the resident weight formats once. Replaying a captured forward
 // does not run the host-side MoE dispatcher again.

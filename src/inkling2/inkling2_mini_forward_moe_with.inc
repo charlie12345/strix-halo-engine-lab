@@ -62,12 +62,16 @@
         const auto format = weights_.expert_format(layer, alternate);
         const auto image_layer = layer + (alternate ? kPhysicalLayers : 0U);
         const auto matrices = matrices_.span().subspan(std::size_t{image_layer} * kExperts, kExperts);
+        const bool decode = integer_kind_ == MiniAppendKind::decode;
+        const bool prefill_phase = chunk_kind_ == MiniAppendKind::prefill;
         const bool grouped_decode = block_scaled_decode ||
-            (wide_grouped_decode_.uses_target_phase(integer_kind_ == MiniAppendKind::decode,
-                                                    chunk_kind_ == MiniAppendKind::prefill) &&
+            (wide_grouped_decode_.uses_target_phase(decode, prefill_phase) &&
              wide_grouped_decode_.admits(rows, format));
-#if !defined(__HIPCC__)
-        if (!block_scaled_decode && chunk_kind_ != MiniAppendKind::prefill)
+#if defined(__HIPCC__)
+        wide_grouped_width_receipt_.observe(wide_grouped_decode_, rows, decode, prefill_phase,
+                                            route_.packed_moe, grouped_decode);
+#else
+        if (!block_scaled_decode && !prefill_phase)
             mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
 #endif
         std::optional<mini_grouped::ExpertCalibration> calibration;

@@ -45,6 +45,7 @@
 #include "inkling2_mini_attention_hip.hpp"
 #include "inkling2_mini_attention_prepare_hip.hpp"
 #include "inkling2_mini_moe_hip.hpp"
+#include "moe_core/hip_grouped_round_receipt.hpp"
 #else
 #include "serve/resident_attention_split.hpp"
 #include "inkling2_mini_attention_cuda.hpp"
@@ -1045,7 +1046,8 @@ public:
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool moe_tail_enabled() const noexcept {
         return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U &&
-               (wide_grouped_decode_.shares_prefill_program() || chunk_kind_ == MiniAppendKind::prefill);
+               !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
+                                                  chunk_kind_ == MiniAppendKind::prefill);
     }
 
     // moe(), then convolve(moe stream) and add(residual, conv, sum, BF16 round) as one down-combine launch: the tail
@@ -1526,6 +1528,9 @@ private:
     bool packed_prompt_projections_ = false;
     bool route_prune_ = false;
     lowprec::GroupedDecodeCapability wide_grouped_decode_{};
+#if defined(__HIPCC__)
+    moe_core::HipGroupedWidthReceipt wide_grouped_width_receipt_;
+#endif
     bool gate_order_null_{};
     bool prepared_round_fold_{};
     std::uint64_t null_applications_{};

@@ -535,10 +535,10 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
     {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {}, .builtin = "0",
      .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true},
      .target = "1", .off = "0",
-     .source = "Grouped BF16 expert tiles. HIP wmma requests histogram-based scheduling on gfx1151; "
+     .source = "Width-selected grouped BF16 expert tiles. HIP wmma requests histogram-based scheduling on gfx1151; "
                "register selection requires a calibrated crossover, and defaults require Gate v2 and speed receipts",
      .omit_builtin_fingerprint = true,
-     .identity = {{{"0", "v1"}, {"1", lowprec::kGroupedBf16DecodeIdentity},
+     .identity = {{{"0", "v1"}, {"1", lowprec::kGroupedBf16DecodeWidthPolicy},
                    {"wmma", lowprec::kHipGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),

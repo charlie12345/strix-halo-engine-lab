@@ -131,7 +131,7 @@ void test_controller_planes() {
     }
 }
 
-// The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
+// Check the shared width policy and the serving profile that exposes it.
 void test_wide_grouped_decode() {
     namespace lp = strix::lowprec;
     using enum strix::weight::microscaled::MatrixFormat;
@@ -140,21 +140,33 @@ void test_wide_grouped_decode() {
             capability.admits(strix::exec::kCohortTableMaxRows, mxfp8) &&
             !capability.admits(strix::exec::kCohortTableMaxRows + 1U, mxfp8) && !capability.admits(64U, sp3),
             "grouped BF16 decode only admits the implemented widths and weight storage");
-    const auto hip = lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151));
-    require(!hip.admits(0U, nvfp4) && hip.admits(1U, nvfp4) && hip.admits(7U, mxfp8) &&
-            hip.admits(8U, nvfp4) && hip.admits(64U, mxfp8) && !hip.admits(64U, affine4),
-            "HIP grouped BF16 admits all target widths on the declared packed formats");
-    require(hip.uses_target_phase(true, false) && hip.uses_target_phase(false, false) &&
-            !hip.uses_target_phase(false, true) && !hip.shares_prefill_program() &&
-            hip.identity() == lp::kHipGroupedBf16DecodeIdentity,
-            "HIP decode and verify share one expert arithmetic across passes");
+    for (const auto device : {lp::Device::rdna3, lp::Device::gfx1151}) {
+        const auto hip = lp::grouped_decode_capability(lp::capabilities(device));
+        for (const unsigned rows : {0U, 1U, 2U, 4U, 7U, 8U, 32U, 64U, strix::exec::kCohortTableMaxRows,
+                                    strix::exec::kCohortTableMaxRows + 1U}) {
+            const bool grouped = rows >= 8U && rows <= strix::exec::kCohortTableMaxRows;
+            require(hip.admits(rows, nvfp4) == grouped && hip.admits(rows, mxfp8) == grouped &&
+                    !hip.admits(rows, affine4), "HIP grouped BF16 admits the measured width band and supported formats");
+            require(hip.admits_target(rows, true, false) == grouped &&
+                    hip.admits_target(rows, false, false) == grouped && !hip.admits_target(rows, false, true),
+                    "HIP shares the width boundary across decode and verify and keeps prefill separate");
+        }
+        require(!hip.shares_prefill_program() && hip.identity() == lp::kHipGroupedBf16DecodeIdentity &&
+                hip.width_policy() == lp::kGroupedBf16DecodeWidthPolicy,
+                "HIP widths use a separate target program with the v2 grouped arithmetic");
+    }
+    const lp::GroupedDecodeCapability off;
+    require(!off.admits_target(1U, true, false) && !off.admits_target(8U, false, false) &&
+            off.shares_prefill_program() && off.width_policy() == "off", "off leaves the packed target available");
     require(capability.uses_target_phase(true, false) && !capability.uses_target_phase(false, false) &&
-            capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity,
+            capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity &&
+            capability.width_policy() == "off",
             "CUDA retains its existing candidate phase and identity");
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
     const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
-    require(reg.register_wmma && !reg.shares_prefill_program() && reg.identity() == hip.identity() &&
+    require(reg.register_wmma && !reg.shares_prefill_program() && reg.identity() == lp::kHipGroupedBf16DecodeIdentity &&
+            reg.width_policy() == "off" && reg.admits_target(1U, true, false) &&
             reg.admits(1U, nvfp4) && reg.admits(2U, mxfp8) &&
             reg.admits(17U, nvfp4) && reg.admits(64U, mxfp8) && !reg.admits(0U, nvfp4) &&
             !reg.admits(64U, sp3) && !lp::hip_register_decode_capability("gfx1150").register_wmma,

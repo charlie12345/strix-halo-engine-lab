@@ -527,6 +527,8 @@ inline MiniServeCohort make_mini_device_cohort(
                                     std::min(rows, lanes) >= wide_grouped_moe.min_rows
                   ? wide_grouped_moe.identity() : std::string_view("off"))
 #if defined(__HIPCC__)
+              << " wide_moe_width_policy " << wide_grouped_moe.width_policy()
+              << " wide_moe_target_min_rows " << wide_grouped_moe.min_rows
               << " wide_moe_register_min_rows " << (wide_grouped_moe.register_wmma
                   ? moe_core::grouped_microscaled::register_wmma::crossover() : 0U)
 #endif

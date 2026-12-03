@@ -14,6 +14,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -27,6 +28,35 @@ namespace model = strix::inkling2;
 namespace packed = strix::weight::microscaled;
 using Small = tile::TileShape<native::kDecodeMBlocks, tile::kDecodeOutputs>;
 using Wide = tile::TileShape<native::kTileMBlocks, tile::kTileOutputs>;
+
+bool resident_grouped_decode_admission() {
+    namespace lp = strix::lowprec;
+    using enum packed::MatrixFormat;
+    const auto normal = lp::grouped_decode_capability(lp::capabilities(lp::Device::rdna35));
+    const auto registers = lp::hip_register_decode_capability("gfx1151:xnack-");
+    std::array format{nvfp4, mxfp8, nvfp4, mxfp8};
+    const auto bind = [&](auto requested, unsigned max_rows, std::ostream& receipt) {
+        return lp::bind_resident_grouped_decode(requested, max_rows, static_cast<unsigned>(format.size()),
+            [&](unsigned image) { return format[image]; }, "STRIX_INK_WIDE_GROUPED_MOE", receipt);
+    };
+    for (const auto caps : {normal, registers}) {
+        std::ostringstream receipt;
+        const auto bound = bind(caps, 64U, receipt);
+        if (!receipt.str().empty() || bound.identity() != lp::kHipGroupedBf16DecodeIdentity ||
+            bound.register_wmma != caps.register_wmma) return false;
+        for (const unsigned rows : {1U, 8U, 9U, 16U, 17U, 32U, 33U, 64U}) {
+            if (!bound.admits_target(rows, true, false) || !bound.admits_target(rows, false, false) ||
+                bound.admits_target(rows, false, true)) return false;
+        }
+    }
+    std::ostringstream width_decline;
+    if (bind(normal, normal.max_rows + 1U, width_decline).min_rows != 0U ||
+        width_decline.str().find("every resident decode and verify width") == std::string::npos) return false;
+    format.back() = affine4;
+    std::ostringstream image_decline;
+    const auto refused = bind(normal, 64U, image_decline);
+    return refused.min_rows == 0U && image_decline.str().find("outside the grouped BF16 format set") != std::string::npos;
+}
 
 constexpr bool narrow_prefill_admission() {
     using namespace moe::grouped_dispatch;
@@ -785,7 +815,8 @@ int main() {
             }
         }
     }
-    if (!whole_visit_admission() || !small_scale_admission() || !wide_wmma_admission()) {
+    if (!whole_visit_admission() || !small_scale_admission() || !wide_wmma_admission() ||
+        !resident_grouped_decode_admission()) {
         std::cerr << "small-form visit or scale admission failed\n";
         return 1;
     }

@@ -2,6 +2,7 @@
 
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/lowprec/capability.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/weight/formats/microscaled.hpp"
 
 #include <string_view>
@@ -53,6 +54,28 @@ struct GroupedDecodeCapability {
         return uses_target_phase(decode, prefill) && admits(rows, weights);
     }
 };
+
+// A resident program binds one decode/verify arithmetic for every loaded
+// expert image and every physical width it can submit.
+template <class Format>
+[[nodiscard]] inline GroupedDecodeCapability bind_resident_grouped_decode(GroupedDecodeCapability requested,
+    unsigned max_rows, unsigned images, Format format, std::string_view setting, std::ostream& out) {
+    if (!requested.includes_verify) return requested;
+    const char* reason = nullptr;
+    if (requested.min_rows != 1U || !requested.admits_rows(max_rows) || images == 0U) {
+        reason = "grouped BF16 cannot cover every resident decode and verify width";
+    } else {
+        for (unsigned image = 0U; image < images; ++image) {
+            if (requested.admits(max_rows, format(image))) continue;
+            reason = "a resident expert image is outside the grouped BF16 format set";
+            break;
+        }
+    }
+    if (!reason) return requested;
+    profile::record_decline({std::string(setting), std::string(requested.identity()), "packed-r1",
+        profile::DeclineOrigin::load, "resident decode and verify", reason}, out);
+    return {};
+}
 
 // Implementation availability. Per-profile defaults additionally require a
 // model, device and workload receipt for this identity.

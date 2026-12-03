@@ -168,6 +168,7 @@ inline MiniServeCohort make_mini_device_cohort(
     std::uint64_t admission_free = 0;
     serve::ResidentSlotFootprint admitted_footprint{};
     serve::ResidentDensePolicy dense_policy;
+    auto bound_grouped_moe = wide_grouped_moe;
     serve::ResidentKvMode selected_kv{opt.kv, opt.kv_paged};
     auto cohort = load_mini_weights(opt.checkpoint, weights, opt.tier, weight_options, scope.view(), extent, "serve", [&](MiniLowBitRows lowbit) {
         selected_kv = {opt.kv, opt.kv_paged};
@@ -239,7 +240,14 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
-            decoder->set_wide_grouped_decode(wide_grouped_moe);
+            const auto& expert_weights = decoder->step_program_weights();
+            bound_grouped_moe = lowprec::bind_resident_grouped_decode(wide_grouped_moe,
+                std::max({row_plan.decode_pass, decoder->max_slot_window(), decoder->max_mixed_rows()}),
+                kPhysicalLayers * (expert_weights.has_alternate_experts() ? 2U : 1U),
+                [&](unsigned image) { return expert_weights.expert_format(image % kPhysicalLayers,
+                                                                          image >= kPhysicalLayers); },
+                kMiniWideGroupedMoe, std::cerr);
+            decoder->set_wide_grouped_decode(bound_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (sp4_attention_head)
                     throw std::runtime_error("SP4 residency requires the admitted emits-first route");
@@ -397,7 +405,7 @@ inline MiniServeCohort make_mini_device_cohort(
                     {profile::Phase::prefill, opt.context, lanes, scope.device_class}), kMiniCoForward, std::cerr);
             decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U &&
                                     opt.prefill_rows_decoding == 0U && opt.prefill_gap_ms.value_or(0.0) == 0.0 &&
-                                    wide_grouped_moe.shares_prefill_program());
+                                    bound_grouped_moe.shares_prefill_program());
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             const auto forward_rows = std::max({row_plan.decode_pass, windows ? decoder->max_slot_window() : 1U,
@@ -414,7 +422,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                          round_rows);
 #if defined(__HIPCC__)
             if (moe_core::hip_moe_round_trace_enabled()) {
-                moe_core::HipGroupedRoundReceipt trace(wide_grouped_moe, packed_decode);
+                moe_core::HipGroupedRoundReceipt trace(bound_grouped_moe, packed_decode);
                 const auto& resident_weights = observed->step_program_weights();
                 for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
                     trace.bind_format(resident_weights.expert_format(layer));
@@ -557,13 +565,13 @@ inline MiniServeCohort make_mini_device_cohort(
               << " cuda_controller_split_k " << (serve::controller_fusion_enabled() &&
                     dense_policy.cuda_controller != serve::ResidentCudaControllerBand::off
                     ? serve::kCudaControllerIdentity : "off")
-              << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
-                                    std::min(rows, lanes) >= wide_grouped_moe.min_rows
-                  ? wide_grouped_moe.identity() : std::string_view("off"))
+              << " wide_moe " << (bound_grouped_moe.min_rows != 0U &&
+                                    std::min(rows, lanes) >= bound_grouped_moe.min_rows
+                  ? bound_grouped_moe.identity() : std::string_view("off"))
 #if defined(__HIPCC__)
               << " decode_attention_wmma " << decode_wmma_identity
-              << " wide_moe_target_min_rows " << wide_grouped_moe.min_rows
-              << " wide_moe_register_min_rows " << (wide_grouped_moe.register_wmma
+              << " wide_moe_target_min_rows " << bound_grouped_moe.min_rows
+              << " wide_moe_register_min_rows " << (bound_grouped_moe.register_wmma
                   ? moe_core::grouped_microscaled::register_wmma::crossover() : 0U)
 #endif
               << " " << selected_kv.precision.identity()

@@ -12,6 +12,8 @@ inline constexpr unsigned kResidentWideHeadRows = 64U;
 inline constexpr std::string_view kResidentWideBf16HeadIdentity = "resident-cuda-bf16-head-mma3-padded@2";
 inline constexpr std::string_view kResidentInt8HeadIdentity = "resident-int8-head-cuda-wide-w8a8@4";
 
+inline constexpr std::string_view kResidentCudaFixedA16HeadIdentity = "resident-int8-head-cuda-fixed-a16@1";
+
 enum class ResidentHeadChoice { incumbent, tensor, w8a16, w8a8 };
 
 // One choice for the live score rows of an epilogue. Forward padding and
@@ -22,8 +24,12 @@ struct ResidentHeadPolicy {
     bool all_rows{};
     bool fixed_cuda_a16{};
 
+    [[nodiscard]] constexpr bool fixed_int8() const noexcept {
+        return cuda_int8 && weight == lowprec::TensorWeight::int8_row && fixed_cuda_a16;
+    }
+
     [[nodiscard]] constexpr bool banded_cuda() const noexcept {
-        return cuda_int8 && !fixed_cuda_a16 && weight == lowprec::TensorWeight::int8_row;
+        return cuda_int8 && weight == lowprec::TensorWeight::int8_row && !fixed_cuda_a16;
     }
 
     [[nodiscard]] constexpr bool retain_bf16() const noexcept {
@@ -37,12 +43,13 @@ struct ResidentHeadPolicy {
     }
 
     [[nodiscard]] constexpr bool packed_screen() const noexcept {
-        return weight != lowprec::TensorWeight::bf16 && !retain_bf16();
+        return weight != lowprec::TensorWeight::bf16 && !retain_bf16() && !fixed_int8();
     }
 
     [[nodiscard]] constexpr ResidentHeadChoice choose(unsigned rows) const noexcept {
         using enum ResidentHeadChoice;
         if (rows == 0U || weight == lowprec::TensorWeight::bf16) return incumbent;
+        if (fixed_int8()) return w8a16;
         if (!banded_cuda()) return tensor;
         switch (lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head, rows, all_rows)) {
             case lowprec::CudaRowWeightRoute::w8a16: return w8a16;
@@ -52,8 +59,12 @@ struct ResidentHeadPolicy {
         return incumbent;
     }
 
+    [[nodiscard]] constexpr bool prefers_batched_bf16(unsigned rows) const noexcept {
+        return retain_bf16() && rows > lowprec::kTensorCudaHeadW8A8MaxRows;
+    }
+
     [[nodiscard]] constexpr bool screen_matches(unsigned rows) const noexcept {
-        return rows != 0U && packed_screen() == (choose(rows) != ResidentHeadChoice::incumbent);
+        return rows != 0U && !fixed_int8() && packed_screen() == (choose(rows) != ResidentHeadChoice::incumbent);
     }
 };
 

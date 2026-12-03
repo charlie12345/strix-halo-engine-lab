@@ -205,7 +205,8 @@ public:
         backend_.programs().invalidate_width_graphs();
         screened_graph_ = false;
         screen_.reset();
-        head_ = Model::select_head(selected && (!uses_packed_screen_weights() || admit_packed_candidate_head()),
+        head_ = Model::select_head(selected && !head_policy().fixed_int8() &&
+                                   (!uses_packed_screen_weights() || admit_packed_candidate_head()),
                                    [&] { return build_screen(); });
 #endif
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
@@ -761,8 +762,9 @@ public:
         return token;
     }
     void set_co_forward(bool enabled) {
-        // A shared forward uses one expert bank for its prompt and decode rows.
+        // A shared forward uses one expert bank and projection image for its prompt and decode rows.
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
+            !tensor_formats_.attention_policy().retain_bf16() &&
             decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !lowbit_timing_ && !backend_.integer_prefill() &&
             !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
             !backend_.lowbit_applies(ResidentAppendKind::prefill, prefill_rows_);

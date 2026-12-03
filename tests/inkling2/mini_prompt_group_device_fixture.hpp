@@ -8,7 +8,7 @@
 // carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
-//       [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--taps | --slot0-taps | --dflash PATH]
+//       [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--taps | --slot0-taps | --dflash PATH]
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
@@ -158,7 +158,7 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
 
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
                          bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
-                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback) {
+                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback, bool tensor_attention) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
     chunk = std::min(chunk, context);
@@ -176,28 +176,58 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     const auto schedule = mini_prefill_schedule(hip, profile::Name::standard);
     const unsigned tail = mini_prefill_tail_capacity(chunk, schedule.tail_divisor, context);
     const unsigned lanes = 2U * n;  // solo arm on slots 0..n-1, group arm on slots n..2n-1
-    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
-        MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, lane_taps || slot0_taps,
-        lanes, tail, narrow, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
-        kv::Form::bf16, 0U, false, 0U, 0U, paged, MiniResidentDecoder::TensorFormats{}, pack);
-    auto& decoder = *owned;
+    const auto load = [&](MiniTensorWeights formats) {
+        auto decoder_owner = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
+            MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, lane_taps || slot0_taps,
+            lanes, tail, narrow, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
+            kv::Form::bf16, 0U, false, 0U, 0U, paged, formats, pack);
+        auto& decoder = *decoder_owner;
 #if defined(__HIPCC__)
-    if (narrow && moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()) {
-        const auto& device = strix::hip::arch::detail::current_device_caps();
-        decoder.set_wide_grouped_decode(lowprec::grouped_decode_capability(
-            lowprec::capabilities(lowprec::device_for_gfx(device.arch))));
-    }
+        if (narrow && moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()) {
+            const auto& device = strix::hip::arch::detail::current_device_caps();
+            decoder.set_wide_grouped_decode(lowprec::grouped_decode_capability(
+                lowprec::capabilities(lowprec::device_for_gfx(device.arch))));
+        }
 #endif
-    if (iu4_fallback) {
-        using enum moe_core::grouped_w4a4::Activations;
-        decoder.set_moe_w4a4(iu4_rot);
-        if (decoder.prefill_group_expert_operands(iu4_rot) != bf16)
-            throw std::logic_error("IU4 request did not retain the narrow BF16 operands");
+        if (iu4_fallback) {
+            using enum moe_core::grouped_w4a4::Activations;
+            decoder.set_moe_w4a4(iu4_rot);
+            if (decoder.prefill_group_expert_operands(iu4_rot) != bf16)
+                throw std::logic_error("IU4 request did not retain the narrow BF16 operands");
+        }
+        if (lane_taps) decoder.set_cohort_draft_taps(context);
+        // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
+        if (screened_head) (void)decoder.set_screened_head(true);
+        decoder.set_sliced_prefill_group(sliced);
+        return decoder_owner;
+    };
+
+    std::vector<std::vector<unsigned>> prompts;
+    for (unsigned i = 0; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
+
+    MiniTensorWeights formats;
+    std::vector<MemberImage> bf16;
+    if (tensor_attention) {
+        if (hip) throw std::invalid_argument("--tensor-attention requires CUDA");
+        profile::Inputs inputs;
+        inputs.profile = profile::Name::fast;
+        inputs.env = [](const char* name) -> const char* {
+            return std::string_view{name} == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
+        };
+        formats = mini_tensor_weights(profile::resolve(kMiniProfile, inputs), hip);
+        if (!formats.attention()) throw std::logic_error("E4M3 attention fixture requires its tensor image");
+        auto reference = load({});
+        auto& reference_decoder = *reference;
+        GroupFixtureCohort baseline(std::move(reference), context, lanes, lanes);
+        bf16.reserve(n);
+        for (unsigned i = 0; i < n; ++i) {
+            baseline.prefill(i, prompts[i], true);
+            bf16.push_back(image_of(baseline, reference_decoder, i));
+        }
     }
-    if (lane_taps) decoder.set_cohort_draft_taps(context);
-    // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
-    if (screened_head) (void)decoder.set_screened_head(true);
-    decoder.set_sliced_prefill_group(sliced);
+
+    auto owned = load(formats);
+    auto& decoder = *owned;
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
     const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
@@ -230,20 +260,23 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         return image;
     };
 
-    std::vector<std::vector<unsigned>> prompts;
-    for (unsigned i = 0; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
-
     // Solo arm: every prompt alone through the adapter.
     std::vector<MemberImage> solo(n);
     for (unsigned i = 0; i < n; ++i) {
         cohort.prefill(i, prompts[i], true);
         solo[i] = read_member(i);
+        if (tensor_attention) {
+            if (const auto why = difference(bf16[i], solo[i]); !why.empty())
+                throw std::runtime_error("E4M3 attention changed prefill rows " + std::to_string(lengths[i]) + ": " + why);
+        }
     }
     std::vector<std::uint16_t> solo0;
     if (slot0_taps) {
         if (!decoder.slot0_taps_complete()) throw std::logic_error("solo slot zero did not capture taps");
         solo0 = copy_taps(decoder, decoder.committed_taps(), lengths.front());
     }
+
+    if (tensor_attention) std::cout << "PASS BF16 prefill with E4M3 decode weights resident\n";
 
     // The scheduler's plan over the arrival-ordered prompts: the oldest candidate is the head; what it refuses runs alone.
     std::vector<serve::GroupCandidate> candidates;
@@ -373,11 +406,11 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
-                                        " [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback]"
+                                        " [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
                                         " [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
-        bool screened = false, sliced = false;
+        bool screened = false, sliced = false, tensor_attention = false;
         bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false;
         using strix::inkling2::test::ExpertImage;
         auto image = ExpertImage::checkpoint;
@@ -388,6 +421,7 @@ int main(int argc, char** argv) {
             else if (option == "--context" && i + 1 < argc) context = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--screened") screened = true;
             else if (option == "--sliced") sliced = true;
+            else if (option == "--tensor-attention") tensor_attention = true;
             else if (option == "--paged") paged = true;
             else if (option == "--nvfp4" || option == "--coda") {
                 if (image != ExpertImage::checkpoint) throw std::invalid_argument("choose one expert image");
@@ -403,7 +437,7 @@ int main(int argc, char** argv) {
         }
         if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
         return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
-                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback);
+                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback, tensor_attention);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -58,26 +59,37 @@ struct Int8Symmetric {
     static constexpr int qmax = 127, qmin = -127;
 };
 
-// FP32 normalization can only move the rounded code by one. Recheck
-// against the adjacent exact FP64 midpoints to preserve scaled RN-even.
+// E4M3 positive finite values in units of 2^-9. Adjacent midpoints
+// are therefore exact multiples of 2^-10.
+inline constexpr auto e4m3_midpoints = [] {
+    constexpr auto units = [](unsigned code) {
+        const auto exponent = code >> 3U;
+        const auto fraction = code & 7U;
+        return exponent == 0U ? fraction : (8U + fraction) << (exponent - 1U);
+    };
+    std::array<double, 128> result{};
+    for (unsigned code = 1U; code < 127U; ++code)
+        result[code] = static_cast<double>(units(code - 1U) + units(code)) * 0x1p-10;
+    result.back() = std::numeric_limits<double>::infinity();
+    return result;
+}();
+
 inline std::uint8_t e4m3_scaled(double magnitude, double scale, double inverse) {
     namespace sf = weight::scalar_float;
-    constexpr std::uint8_t last = 0x7eU;
-    auto code = sf::e4m3_encode(static_cast<float>(std::min(magnitude * inverse, 448.0)));
-    const auto midpoint = [&](unsigned lo) {
-        return 0.5 * (double{sf::e4m3(static_cast<std::uint8_t>(lo))} +
-                      double{sf::e4m3(static_cast<std::uint8_t>(lo + 1U))}) * scale;
-    };
+    const auto value = static_cast<float>(std::min(magnitude * inverse, 448.0));
+    // For normals, discard 20 mantissa bits with RN-even. Exponent
+    // rebiasing also handles a carry out of the three retained bits.
+    const auto bits = sf::f2u(value);
+    const auto code = value < 0x1p-6F ? unsigned{sf::e4m3_encode(value)} :
+        ((bits - (120U << 23U) + 0x7ffffU + ((bits >> 20U) & 1U)) >> 20U);
+    // FP32 normalization can move a tie by one code. Correct against
+    // products of the exact midpoints and the original FP32 scale.
     const bool odd = (code & 1U) != 0U;
-    if (code > 0U) {
-        const double lower = midpoint(code - 1U);
-        if (magnitude < lower || (magnitude == lower && odd)) return static_cast<std::uint8_t>(code - 1U);
-    }
-    if (code < last) {
-        const double upper = midpoint(code);
-        if (magnitude > upper || (magnitude == upper && odd)) return static_cast<std::uint8_t>(code + 1U);
-    }
-    return code;
+    const double lower = e4m3_midpoints[code] * scale;
+    const double upper = e4m3_midpoints[code + 1U] * scale;
+    const bool below = magnitude < lower || (magnitude == lower && odd);
+    const bool above = magnitude > upper || (magnitude == upper && odd);
+    return static_cast<std::uint8_t>(code + unsigned{above} - unsigned{below});
 }
 
 template <class T>
@@ -190,7 +202,9 @@ weight::Status stage_bf16_row_weights(Operand operand, const weight::Slice& sour
     constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t);
     if (layout.bytes == 0U || storage.codes > limit || source.range.bytes != storage.codes * sizeof(std::uint16_t))
         return {weight::Error::unsupported_shape, "invalid BF16 row-weight source"};
-    constexpr auto chunk_elements = std::size_t{1} << 17U;
+    // Each chunk uploads two planes and waits before reusing its buffers.
+    // Amortize those transfers while keeping the BF16 read and code plane bounded.
+    constexpr auto chunk_elements = std::size_t{1} << 21U;
     const auto chunk_rows = std::min(rows, std::max(std::size_t{1}, chunk_elements / columns));
     std::vector<std::uint16_t> input(chunk_rows * columns);
     std::vector<std::uint8_t> codes(chunk_rows * columns);
@@ -205,18 +219,35 @@ weight::Status stage_bf16_row_weights(Operand operand, const weight::Slice& sour
         if constexpr (std::endian::native == std::endian::big) {
             for (auto& x : values) x = static_cast<std::uint16_t>((x << 8U) | (x >> 8U));
         }
-        for (std::size_t r = 0; r < count; ++r) {
-            float scale;
-            try {
-                scale = encode_row_weight(operand, std::span<const std::uint16_t>(values).subspan(r * columns, columns),
-                                          std::span{codes}.subspan(r * columns, columns));
-            } catch (const std::invalid_argument&) {
-                return {weight::Error::malformed, "non-finite BF16 row weight"};
+        const auto encode = [&](std::size_t begin, std::size_t end) {
+            for (std::size_t r = begin; r < end; ++r) {
+                float scale;
+                try {
+                    scale = encode_row_weight(operand, std::span<const std::uint16_t>(values).subspan(r * columns, columns),
+                                              std::span{codes}.subspan(r * columns, columns));
+                } catch (const std::invalid_argument&) {
+                    return false;
+                }
+                const auto bits = std::bit_cast<std::uint32_t>(scale);
+                for (unsigned i = 0; i < sizeof(float); ++i)
+                    scales[r * sizeof(float) + i] = static_cast<std::uint8_t>(bits >> (8U * i));
             }
-            const auto bits = std::bit_cast<std::uint32_t>(scale);
-            for (unsigned i = 0; i < sizeof(float); ++i)
-                scales[r * sizeof(float) + i] = static_cast<std::uint8_t>(bits >> (8U * i));
+            return true;
+        };
+        bool valid;
+        constexpr unsigned workers = 4U;
+        if (values.size() >= chunk_elements / 2U && count >= workers) {
+            // Independent rows write disjoint output ranges. Only the
+            // caller reads the source, submits uploads and owns the stream.
+            std::array<std::future<bool>, workers - 1U> pending;
+            for (unsigned worker = 1U; worker < workers; ++worker)
+                pending[worker - 1U] = std::async(encode, count * worker / workers, count * (worker + 1U) / workers);
+            valid = encode(0U, count / workers);
+            for (auto& task : pending) valid = task.get() && valid;
+        } else {
+            valid = encode(0U, count);
         }
+        if (!valid) return {weight::Error::malformed, "non-finite BF16 row weight"};
         if (const auto status = upload(first * columns, std::as_bytes(std::span{codes}.first(values.size()))); !status)
             return status;
         if (const auto status = upload(layout.scale_offset + first * sizeof(float),

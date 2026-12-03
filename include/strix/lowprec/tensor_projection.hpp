@@ -55,7 +55,7 @@ constexpr bool tensor_weight_row_scaled(TensorWeight weight) noexcept {
 
 enum class TensorActivation : std::uint8_t { bf16, int8_row, e4m3_row };
 inline constexpr std::string_view kTensorW8A8Identity = "tensor-row-w8a8@1";
-inline constexpr std::string_view kTensorCudaW8AttentionIdentity = "tensor-attention-e4m3-row@4";
+inline constexpr std::string_view kTensorCudaW8AttentionIdentity = "tensor-attention-e4m3-row@5";
 using exec::CudaRowWeightRole;
 using exec::CudaRowWeightRoute;
 using exec::kTensorCudaHeadW8A8MaxRows;

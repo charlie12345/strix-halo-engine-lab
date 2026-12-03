@@ -111,6 +111,7 @@ struct TensorWeightLevers {
         return true;
     };
     TensorWeights out;
+    out.fixed_cuda_a16 = !hip && tier.profile == Name::fast;
     if (selected(levers.head)) out.head = formats.head;
     if (selected(levers.attention)) {
         out.qkvr = formats.qkvr;

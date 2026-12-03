@@ -2,7 +2,7 @@
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
-#include "strix/profile/tensor_weights.hpp"
+#include "strix/profile/tensor_w6.hpp"
 
 #include <array>
 #include <cmath>
@@ -106,6 +106,40 @@ void source_and_sizes() {
     require(!lp::weight_storage_total(overflow, total) && total == 100U, "budget failure does not publish");
 }
 
+void stage_large_image() {
+    // Cross the staging boundary with an odd width and output count. The
+    // serial encoder is the reference for codes and little-endian scales.
+    constexpr std::size_t rows = 1073U, columns = 2001U;
+    std::vector<std::uint16_t> input(rows * columns);
+    std::vector<w::Byte> source(input.size() * sizeof(std::uint16_t));
+    for (std::size_t i = 0U; i < input.size(); ++i) {
+        const auto bits = static_cast<std::uint16_t>(0x3c00U + (i * 37U + i / columns) % 0x640U);
+        input[i] = static_cast<std::uint16_t>(bits | (i % 3U == 0U ? 0x8000U : 0U));
+        source[2U * i] = static_cast<w::Byte>(input[i] & 0xffU);
+        source[2U * i + 1U] = static_cast<w::Byte>(input[i] >> 8U);
+    }
+    for (const auto operand : {lp::int8_row_weight, lp::e4m3_row_weight}) {
+        const auto expected = lp::pack_row_weights(operand, std::span<const std::uint16_t>(input), rows, columns);
+        const auto layout = lp::row_weight_image_layout(operand, rows, columns);
+        std::vector<w::Byte> staged(layout.bytes, w::Byte{0xff});
+        const auto upload = [&](std::size_t offset, std::span<const w::Byte> bytes) {
+            std::ranges::copy(bytes, staged.data() + offset);
+            return w::Status{w::Error::ok, {}};
+        };
+        const w::Slice slice{w::memory_source(source), {0U, source.size()}};
+        require(static_cast<bool>(lp::stage_bf16_row_weights(operand, slice, rows, columns, upload)),
+                "stage multiple chunks");
+        require(std::ranges::equal(std::as_bytes(std::span(expected.codes)), std::span(staged).first(input.size())),
+                "parallel staging preserves every code");
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto scale = std::bit_cast<std::uint32_t>(expected.scales[row]);
+            for (unsigned i = 0; i < sizeof(float); ++i)
+                require(staged[layout.scale_offset + row * sizeof(float) + i] ==
+                        static_cast<w::Byte>((scale >> (8U * i)) & 0xffU), "parallel staging preserves scales");
+        }
+    }
+}
+
 void plans_and_resolution() {
     constexpr auto plan = lp::row_weight_plan(2U, 3U, 17U, 3U);
     static_assert(plan.scratch_bytes == 72U && plan.range(0U).first == 0U && plan.range(0U).end == 6U &&
@@ -200,6 +234,10 @@ void cuda_head_width_bands() {
         .cuda_head_activation8 = true, .cuda_head_all_rows = true};
     constexpr strix::profile::TensorWeights hip{.head = lp::TensorWeight::int8_row};
     constexpr strix::profile::TensorWeights exact{};
+    auto fast = combined;
+    fast.fixed_cuda_a16 = true;
+    require(!fast.head_policy().retain_bf16() && !fast.head_policy().packed_screen(),
+            "fixed INT8 full head does not load or screen the BF16 matrix");
     require(cuda.retain_bf16_head() && !all_rows.retain_bf16_head() && !hip.retain_bf16_head(),
             "only the banded CUDA head keeps the incumbent weights");
     require(cuda.head_policy().workspace_rows(1U) == 32U &&
@@ -226,6 +264,11 @@ void cuda_head_width_bands() {
         require(cuda.head_policy().choose(rows) == choice && combined.head_policy().choose(rows) == choice &&
                 cuda.head_policy().screen_matches(rows) == !band &&
                 combined.head_policy().screen_matches(rows) == !band, "head route and screen are independent of attention");
+        require(fast.head_policy().choose(rows) == Choice::w8a16 &&
+                !fast.head_policy().screen_matches(rows), "fixed FAST head across cohort widths");
+        require(cuda.head_policy().prefers_batched_bf16(rows) == (rows > 32U) &&
+                !fast.head_policy().prefers_batched_bf16(rows) && !exact.head_policy().prefers_batched_bf16(rows),
+                "legacy CUDA band prefers the pitched head above 32 score rows");
         require(all_rows.head_policy().choose(rows) == (wide ? Choice::w8a8 : Choice::w8a16) &&
                 hip.head_policy().choose(rows) == Choice::tensor && hip.head_policy().screen_matches(rows) &&
                 exact.head_policy().choose(rows) == Choice::incumbent &&
@@ -234,7 +277,7 @@ void cuda_head_width_bands() {
     }
 }
 
-void cuda_attention_width_bands() {
+void cuda_attention_projection_phases() {
     using enum lp::TensorWeight;
     namespace profile = strix::profile;
     constexpr profile::TensorWeights formats{.qkvr = e4m3_row, .wo = e4m3_row};
@@ -253,23 +296,27 @@ void cuda_attention_width_bands() {
     tier.profile = profile::Name::standard;
     attention.value = "0";
     const auto exact = profile::resolve_tensor_weights(tier, levers, formats, false);
-    const auto band = cuda.attention_policy();
-    require(band.retain_bf16() && band.workspace_rows(64U) == 16U && band.workspace_rows(8U) == 8U &&
-            !band.replaces_bf16() && hip.attention_policy().replaces_bf16() &&
+    const auto phase = cuda.attention_policy();
+    require(phase.retain_bf16() && !phase.replaces_bf16() && hip.attention_policy().replaces_bf16() &&
             cuda_w6.attention_policy().replaces_bf16() && !exact.attention_policy().replaces_bf16(),
-            "resident CUDA W8 keeps BF16 and reserves its narrow workspace");
-    for (unsigned rows : {0U, 1U, 32U, 64U, 8U, 16U, 17U, 33U, 1U}) {
-        const bool narrow = rows >= 1U && rows <= 16U;
-        require(band.use_tensor(rows) == narrow && hip.attention_policy().use_tensor(rows) == (rows != 0U) &&
-                cuda_w6.attention_policy().use_tensor(rows) == (rows != 0U) &&
-                !exact.attention_policy().use_tensor(rows), "attention route follows live rows on each pass");
+            "CUDA E4M3 prefill retains the native BF16 images");
+    using enum strix::serve::ResidentAppendKind;
+    for (unsigned rows : {0U, 1U, 8U, 16U, 17U, 32U, 33U, 64U, 512U, 1U}) {
+        require(!phase.use_tensor(prefill, rows) && phase.use_tensor(decode, rows) == (rows != 0U) &&
+                phase.use_tensor(verify, rows) == (rows != 0U), "CUDA E4M3 takes one route per append phase");
+        require(hip.attention_policy().use_tensor(prefill, rows) == (rows != 0U) &&
+                cuda_w6.attention_policy().use_tensor(prefill, rows) == (rows != 0U) &&
+                !exact.attention_policy().use_tensor(decode, rows), "HIP, W6 and EXACT projection routes");
     }
-    require(band.graph_width(8U, 0U) == 0U && band.graph_width(8U, 8U) == 8U &&
-            band.graph_width(9U, 32U) == 16U && band.graph_width(16U, 64U) == 16U &&
-            band.graph_width(17U, 32U) == 32U && band.graph_width(64U, 64U) == 64U &&
-            hip.attention_policy().graph_width(9U, 32U) == 32U &&
-            exact.attention_policy().graph_width(9U, 32U) == 32U,
-            "graph padding stays in the live route's band");
+    strix::profile::TensorW6Weights activation{cuda};
+    require(activation.attention_fixed_a16() && !activation.attention_native_candidate(),
+            "standard E4M3 attention uses fixed A16");
+    activation.fixed_cuda_a16 = false;
+    activation.activation8 = true;
+    require(!activation.attention_fixed_a16() && activation.attention_native_candidate(),
+            "explicit CUDA native-FP8 binds one activation format");
+    activation.fixed_cuda_a16 = true;
+    require(activation.attention_fixed_a16(), "CUDA FAST retains fixed A16");
 }
 
 void resident_projection_workspaces() {
@@ -341,10 +388,11 @@ int main() try {
     pack_cases();
     e4m3_scaled_midpoints();
     source_and_sizes();
+    stage_large_image();
     plans_and_resolution();
     tensor_projection_capabilities();
     cuda_head_width_bands();
-    cuda_attention_width_bands();
+    cuda_attention_projection_phases();
     resident_projection_workspaces();
     nvfp4_outer_pitches();
     interleaved_operands();

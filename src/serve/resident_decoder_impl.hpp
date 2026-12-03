@@ -495,7 +495,9 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     const bool batch_full = !batch_screened && has_w6_head() &&
                             heads > packed_head_screen_capacity(heads, packed_head_screen_lane_limit());
 #else
-    const bool batch_full = head_policy().retain_bf16() && tensor_head_preferred(heads);
+    const auto policy = head_policy();
+    const bool batch_full = tensor_head_preferred(heads) &&
+        (policy.retain_bf16() || (heads > 1U && policy.fixed_int8()));
 #endif
     std::size_t shared_passes = 0U, slices = 0U;
     for (const auto& pass : passes) {
@@ -731,8 +733,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     // the slot's next sequence), so the cohort keeps its programs and slot 0 drafts without the model afterwards.
     if (!(slots.size() == 1U && slots.front() == 0U)) {
         const auto rows = static_cast<std::uint32_t>(slots.size());
-        const auto width = tensor_formats_.attention_policy().graph_width(rows,
-            dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, decode_rows_)));
+        const auto width = dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, decode_rows_));
         if (width != 0U) {
             taps_skip_group(slots);
             decode_cohort(slots, ids, top, width, reads_scores);
@@ -1243,7 +1244,8 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         (backend_.cuda_sp4_decode_bound() || backend_.lowbit_chunk());
     const bool lanes_screened = resident_screened_rows(
         screen_ && head_.reason == HeadReason::lever && !compact_head && !wide_bf16_head(rows) &&
-            head_policy().screen_matches(rows),
+            head_policy().screen_matches(rows) &&
+            !(resident_batched_head_enabled() && head_policy().prefers_batched_bf16(rows)),
         reads_scores, rows, exec::kCohortTableMaxRows);
     cohort_lanes_.clear();
     for (unsigned row = 0; row < rows; ++row)
@@ -1360,7 +1362,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         pending_scores_ = {hidden_.data(), rows, logits.data()};
         note_resident_head(ResidentHeadPath::screened, rows, resident_head_batches(rows, screen_->max_lanes()));
         if (lanes_picks_++ == 0U)
-            std::fprintf(stderr, "%s CUDA cohort head screened lanes=%u max_lanes=%u\n", Model::short_name, rows,
+            std::fprintf(stderr, "%s CUDA cohort head screened lanes=%u max_lanes=%u scope=first-pass\n", Model::short_name, rows,
                          screen_->max_lanes());
     }
     const auto pass_rows = launched ? width : rows;
@@ -1949,11 +1951,11 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
 #else
     const bool lanes_screened = resident_screened_rows(
         mixed_screened_head_enabled() && screen_ && head_.reason == HeadReason::lever &&
-            !(weights_.compact_head_bound() && backend_.lowbit_chunk()) && head_policy().screen_matches(rows),
+            !(weights_.compact_head_bound() && backend_.lowbit_chunk()) && head_policy().screen_matches(rows) &&
+            !(resident_batched_head_enabled() && head_policy().prefers_batched_bf16(rows)),
         reads_scores, rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
-    const auto width = tensor_formats_.attention_policy().graph_width(rows,
-        dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident)));
+    const auto width = dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));
     const auto calibration = ResidentLowBitShape::mixed_pass(lanes, rows, width);
     select_lowbit_cohort(groups_, calibration);
     const auto bucket = calibration.physical_rows;

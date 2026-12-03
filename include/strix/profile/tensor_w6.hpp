@@ -33,6 +33,14 @@ struct TensorW6Weights : TensorWeights {
     bool w6_tiled_attention{};
     lowprec::TensorSchedule draft_schedule{};
     bool w6_draft_head{};
+
+    [[nodiscard]] constexpr bool attention_native_candidate() const noexcept {
+        return attention_candidate || (attention_policy().retain_bf16() && activation8);
+    }
+
+    [[nodiscard]] constexpr bool attention_fixed_a16() const noexcept {
+        return fixed_cuda_a16 || (attention_policy().retain_bf16() && !attention_native_candidate());
+    }
 };
 
 struct HipTensorW6Levers {

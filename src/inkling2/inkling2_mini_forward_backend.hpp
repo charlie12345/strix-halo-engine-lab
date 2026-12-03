@@ -1385,7 +1385,7 @@ private:
                               rows > 1U && rows <= moe::expert_union::max_rows;
         route_flag_rows_ = route_.packed_moe ? rows : 1U;
         chunk_rows_ = rows;
-        attention_weights_.select(rows, live_rows ? live_rows : rows);
+        attention_weights_.select(weight_kind, rows, live_rows ? live_rows : rows);
     }
 
     void clear_flags() {

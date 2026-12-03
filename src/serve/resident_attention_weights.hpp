@@ -5,7 +5,7 @@
 
 #include <cstdio>
 #include <set>
-#include <utility>
+#include <tuple>
 
 namespace strix::serve {
 
@@ -13,14 +13,15 @@ class ResidentAttentionWeights {
 public:
     void bind(ResidentAttentionWeightPolicy policy) noexcept { policy_ = policy; }
 
-    void select(unsigned rows, unsigned live_rows) {
-        use_tensor_ = policy_.use_tensor(live_rows);
+    void select(ResidentAppendKind kind, unsigned rows, unsigned live_rows) {
+        use_tensor_ = policy_.use_tensor(kind, live_rows);
         static const bool receipt = envcfg::flag("STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT", false, EnvFlagMatch::exact);
-        if (receipt && live_rows != 0U && reported_.emplace(live_rows, rows).second) {
-            const char* route = policy_.retain_bf16() ? (use_tensor_ ? "cuda-w8-band" : "bf16")
-                                                     : (use_tensor_ ? "tensor" : "incumbent");
-            std::fprintf(stderr, "strix-resident-attention-weights/v1 rows=%u physical_rows=%u route=%s\n",
-                         live_rows, rows, route);
+        if (receipt && live_rows != 0U && reported_.emplace(kind, live_rows, rows).second) {
+            const auto route = policy_.route(kind, live_rows);
+            const auto phase = kind == ResidentAppendKind::prefill ? "prefill" :
+                kind == ResidentAppendKind::verify ? "verify" : "decode";
+            std::fprintf(stderr, "strix-resident-attention-weights/v2 phase=%s rows=%u physical_rows=%u route=%s\n",
+                         phase, live_rows, rows, route.data());
         }
     }
 
@@ -29,7 +30,7 @@ public:
 private:
     ResidentAttentionWeightPolicy policy_{};
     bool use_tensor_{};
-    std::set<std::pair<unsigned, unsigned>> reported_;
+    std::set<std::tuple<ResidentAppendKind, unsigned, unsigned>> reported_;
 };
 
 } // namespace strix::serve

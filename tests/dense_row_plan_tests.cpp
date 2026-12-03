@@ -1032,7 +1032,7 @@ static bool check_fixed_wmma_bindings() {
     using strix::core::fma_rows::bf16_fixed_placement;
     using strix::serve::ResidentDensePolicy;
     namespace tile = strix::core::f16_tile_gemm;
-    static_assert(tile::Bf16Rows32Shape::rows == 32U && tile::Bf16Rows32Shape::panel == tile::kProjectionPanel);
+    static_assert(tile::Bf16Rows32Shape::rows == 32U && tile::Bf16Rows32Shape::panel == tile::kBN / 2U);
     static_assert(tile::Bf16Rows32Shape::threads / 2U == tile::Bf16Rows32Shape::rows);  // one A row per thread pair
     static_assert(tile::Bf16Rows32Shape::panel == tile::Bf16FewRowsShape::panel &&
                   tile::Bf16Rows32Shape::col_tiles == tile::Bf16FewRowsShape::col_tiles &&
@@ -1043,8 +1043,7 @@ static bool check_fixed_wmma_bindings() {
                 rows <= 32U && rows32 ? Bf16FixedPlacement::rows32 :
                 rows <= 64U ? Bf16FixedPlacement::few_rows : Bf16FixedPlacement::tile;
             if (bf16_fixed_placement(rows, rows32) != want) {
-                std::cerr << "fixed placement rows " << rows << " rows32 " << rows32 << '
-';
+                std::cerr << "fixed placement rows " << rows << " rows32 " << rows32 << '\n';
                 return false;
             }
         }
@@ -1064,8 +1063,7 @@ static bool check_fixed_wmma_bindings() {
     strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 7U, 2U, receipt);
     strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 9U, 1U, receipt);
     if (receipt.str() != "strix-hip-dense-fixed-fallback/v1 identity=resident-hip-dense-gemm-candidate@3 width=64 "
-                         "rows=7 projections=2 route=incumbent
-" || fallbacks.count.load() != before + 2U) {
+                         "rows=7 projections=2 route=incumbent\n" || fallbacks.count.load() != before + 2U) {
         std::cerr << "fixed fallback receipt: " << receipt.str();
         return false;
     }
@@ -1086,8 +1084,7 @@ static bool check_fixed_wmma_bindings() {
 
 int main() {
     if (!check_fixed_wmma_bindings()) {
-        std::cerr << "Fixed WMMA bindings failed
-";
+        std::cerr << "Fixed WMMA bindings failed\n";
         return 1;
     }
     if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() || !check_hip_few_rows_schedule() ||

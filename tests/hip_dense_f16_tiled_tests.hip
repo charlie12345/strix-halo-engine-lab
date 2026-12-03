@@ -870,7 +870,7 @@ void fixed_bf16_rows(hipStream_t stream) {
             dinput.upload(inputs);
         }
     }
-    std::cout << "BF16 fixed WMMA rows M1..65: byte-identical across positions, pitches, stores and replay\n";
+    std::cout << "BF16 fixed WMMA rows M1..65 (and the rows32 placement M1..32): byte-identical across positions, pitches, stores and replay\n";
 }
 
 void bench_fixed_bf16_rows(hipStream_t stream) {

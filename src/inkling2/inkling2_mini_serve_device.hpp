@@ -13,6 +13,7 @@
 #if defined(__HIPCC__)
 #include "moe_core/hip_grouped_round_receipt.hpp"
 #endif
+#include "core/bf16_rows_plan.hpp"
 #include "strix/device/gate.hpp"
 #include "strix/profile/admission.hpp"
 #include "strix/serve/fixed_weight_image.hpp"
@@ -246,7 +247,8 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_mixed_verify_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
-            if (decode_only_weights && hip_sp4_head_only && !live_experts)
+            // The route and the startup receipt follow the decoder's decision, not the request.
+            const bool fixed_decode_image = decode_only_weights && hip_sp4_head_only && !live_experts &&
                 decoder->bind_fixed_decode_weight_image();
 #if defined(__HIPCC__)
             auto& forward = decoder->step_program_backend();
@@ -469,8 +471,8 @@ inline MiniServeCohort make_mini_device_cohort(
                         else image = weights.storage == weight::kSP4TWeightStorage ? "sp4t-attn" : "sp4t";
                     } else image = lanes == 1U ? "resident-pack" : "resident-pack-by-width";
                 }
-                fixed_weight_image = hip_sp4_head_only;
-                if (hip_sp4_head_only) candidate->bind_fixed_request_weights(image);
+                fixed_weight_image = fixed_decode_image;
+                if (fixed_decode_image) candidate->bind_fixed_request_weights(image);
                 else candidate->bind_request_weights(
                     [image](MiniResidentDecoder&, const serve::CohortPrefillScope&) { return image; });
             }
@@ -582,6 +584,8 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << dense_policy.candidate_name()
+              << " bf16_fixed_rows32 " << (dense_policy.hip_fixed_wmma() && core::fma_rows::bf16_fixed_rows32_enabled()
+                    ? "on" : "off")
               << " sp4_head_fixed_image " << (fixed_weight_image ? serve::kFixedWeightImageIdentity
                     : serve::fixed_weight_image_requested() ? "declined" : "off")
               << " cuda_router_mma " << (dense_policy.cuda_router != serve::ResidentCudaRouterBand::off

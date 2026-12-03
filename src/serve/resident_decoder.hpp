@@ -399,12 +399,14 @@ public:
 
     // The loader identifies a compact image that supports only the group-scale
     // reduction. Its timing lookup cannot select a different eligible form.
-    void bind_fixed_decode_weight_image() {
+    // Returns whether the image was bound, so the loader's route and receipt follow the decoder's decision.
+    [[nodiscard]] bool bind_fixed_decode_weight_image() {
         fixed_decode_weight_image_ = calibrated_decode_ &&
             backend_.lowbit_arithmetic() == core::LowBitArithmetic::f16_group_scale &&
             backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
             backend_.lowbit_applies(ResidentAppendKind::verify, max_verify_rows());
         if (fixed_decode_weight_image_) lowbit_timing_.reset();
+        return fixed_decode_weight_image_;
     }
 
     [[nodiscard]] bool incumbent_decode_weight_route() const {

@@ -131,7 +131,7 @@ struct ArmSelectorConfig {
     // depth after this many committed tokens without an offer.
     std::uint32_t steady_probe_tokens = 0;
     bool steady_probe_regret = false;  // frozen singleton prices debit expected time lost to the incumbent
-
+    bool steady_plain_floor = false;  // settle paid work against the same number of plain tokens
 };
 
 [[nodiscard]] bool continuous_draft_probes_enabled();
@@ -234,6 +234,8 @@ public:
     [[nodiscard]] std::uint64_t exits() const { return exits_; }  // fast exits (probe or active arm back to arm 0)
     // The steady selector charges frozen expected regret. Other selectors book realized probe losses.
     [[nodiscard]] double probe_ledger_ms() const { return ledger_; }
+    [[nodiscard]] bool plain_floor_reached() const { return steady_plain_floor_reached_; }
+    [[nodiscard]] double plain_savings_ms() const { return steady_plain_savings_ms_; }
     [[nodiscard]] const ArmSelectorConfig& config() const { return cfg_; }
 
 private:
@@ -282,6 +284,8 @@ private:
     std::uint64_t steady_context_ = 0;
     std::optional<Decision> steady_offer_;
     double steady_probe_credit_ms_ = 0.0, steady_incumbent_ms_per_token_ = 0.0;
+    double steady_plain_savings_ms_ = 0.0;
+    bool steady_plain_floor_reached_ = false;
 };
 
 // "strix-speculation-selector/v1 arms N | NAME passes P tokens T probes Q ms M ...[ | active NAME]": the selector's

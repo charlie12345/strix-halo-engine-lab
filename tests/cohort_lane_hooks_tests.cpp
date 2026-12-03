@@ -76,6 +76,7 @@ public:
     std::array<unsigned, 2> cold_verify_visits{};
     double prefill_wall = 0.0;
     bool capture_cold_verify = false;
+    std::function<double(std::size_t, double)> verify_price_sample;
     unsigned retired_lanes = 0U, discarded_windows = 0U;
     bool reject_shape = false;
     bool reject_verify = false;
@@ -101,6 +102,7 @@ public:
         if (verify_clock) {
             auto ms = tokens.size() <= verify_prices.size() ? verify_prices[tokens.size() - 1U]
                 : 33.8 + 7.5 * static_cast<double>(tokens.size() - 1U);
+            if (verify_price_sample) ms = verify_price_sample(tokens.size(), ms);
             if (capture_cold_verify && tokens.size() <= cold_verify_visits.size()) {
                 const auto visit = cold_verify_visits[tokens.size() - 1U]++;
                 if (visit == 0U) {
@@ -422,7 +424,7 @@ void test_chain_startup_calibration() {
     check(clock - start > 5000.0 && clock - start < 8000.0,
           "the default budget admits the full calibration beyond the old deadline");
     for (std::uint32_t rows = 1U; rows <= 8U; ++rows)
-        check(std::ranges::count(backend.verify_shapes, std::vector<std::uint32_t>{rows}) >= 4,
+        check(std::ranges::count(backend.verify_shapes, std::vector<std::uint32_t>{rows}) >= 5,
               "every physical verify width is sampled");
     if (!lane_config.startup_depth_costs) return;
 
@@ -455,27 +457,47 @@ void test_chain_startup_calibration() {
 
     backend.release(0U);
     const auto releases = backend.retired_lanes;
+    auto other_cold = lane_config;
+    other_cold.startup_depth_costs.reset();
+    backend.chain_arms.front().chain = &synthetic;
+    warm_row_two(0.1);
+    calibrate_lane_depth(backend, other_cold, 8U, 64U);
+    backend.verify_price_sample = {};
+    check(backend.retired_lanes == releases + 1U && other_cold.startup_depth_costs,
+          "an independent startup publishes after retiring its synthetic lane");
+    if (!other_cold.startup_depth_costs) return;
+
     CohortDecoder fresh(backend, config);
-    check(backend.retired_lanes == releases + 1U, "the serving constructor runs and retires the trial before admission");
+    check(backend.retired_lanes == releases + 2U, "the serving constructor runs and retires the trial before admission");
 
     constexpr std::array strong_prior{0.95, 0.9, 0.9, 0.9, 0.8, 0.8, 0.8};
-    CalibratedChain correct(prompt);
-    backend.chain_arms.front().chain = &correct;
-    backend.chain_arms.front().position_prior = strong_prior;
-    backend.prefill(0U, std::span(prompt).first(3U), true);
-    LaneSpeculator drafted(backend, 0U, lane_config, 8U, nullptr, true);
-    drafted.start(prompt.back(), prompt);
-    ids.clear();
     plain.max_tokens = 24U;
-    std::uint32_t accepted = 0U;
-    while (ids.size() < plain.max_tokens) {
-        params.context = 3U + ids.size();
-        params.remaining = static_cast<std::uint32_t>(plain.max_tokens - ids.size());
-        accepted += drafted.step(ids, params).accepted;
-    }
-    check(accepted > 0U && ids == solo(plain),
-          "changing the preferred greedy arm preserves the complete target continuation");
-    backend.release(0U);
+    const auto replay = [&](const CohortConfig::LaneSpeculation& prices) {
+        CalibratedChain correct(prompt);
+        backend.chain_arms.front().chain = &correct;
+        backend.chain_arms.front().position_prior = strong_prior;
+        backend.prefill(0U, std::span(prompt).first(3U), true);
+        LaneSpeculator drafted(backend, 0U, prices, 8U, nullptr, true);
+        drafted.start(prompt.back(), prompt);
+        std::array<double, 8> curve{};
+        for (std::uint32_t rows = 1U; rows <= 8U; ++rows)
+            curve[rows - 1U] = drafted.drafter().arbiter().seeded_verify_ms(rows, 0U);
+        ids.clear();
+        std::uint32_t accepted = 0U;
+        std::vector<std::array<std::uint32_t, 3>> trace;
+        while (ids.size() < plain.max_tokens) {
+            params.context = 3U + ids.size();
+            params.remaining = static_cast<std::uint32_t>(plain.max_tokens - ids.size());
+            const auto pass = drafted.step(ids, params);
+            accepted += pass.accepted;
+            trace.push_back({pass.rows, pass.proposed, pass.accepted});
+        }
+        check(accepted > 0U && ids == solo(plain),
+              "changing the preferred greedy arm preserves the complete target continuation");
+        backend.release(0U);
+        return std::pair{curve, trace};
+    };
+    check(replay(lane_config) == replay(other_cold), "cold outliers preserve the table and request trace");
 }
 
 void test_chain_cold_start_and_request_evidence() {
@@ -734,6 +756,46 @@ std::map<std::uint64_t, CohortResult> run_all(CohortDecoder& dec) {
     std::map<std::uint64_t, CohortResult> out;
     for (auto& r : dec.take_finished()) out[r.id] = std::move(r);
     return out;
+}
+
+void test_chain_plain_floor_serving() {
+    const bool floor = strix::envcfg::flag("STRIX_SERVE_CHAIN_PLAIN_FLOOR", true, strix::EnvFlagMatch::exact);
+    constexpr std::array<double, 8> prices{25.0, 34.0, 42.0, 50.0, 64.0, 72.0, 80.0, 109.0};
+    constexpr std::array<double, 7> prior{0.95, 0.9, 0.9, 0.8, 0.7, 0.6, 0.5};
+    const auto input = request(901U, 12U, 32U, 9U);
+    for (const bool timeout : {false, true}) {
+        double clock = 0.0;
+        HookBackend backend(1U, 8U);
+        CalibratedChain synthetic({}, &clock, 7.0);
+        CalibratedChain wrong(input.prompt, nullptr, 0.0, 0U);
+        backend.verify_clock = &clock;
+        backend.verify_prices = prices;
+        if (timeout) backend.verify_price_sample = [](std::size_t, double) { return 9000.0; };
+        backend.chain_arms = {{&synthetic, "model"}};
+        backend.chain_arms.front().position_prior = prior;
+        CohortConfig config;
+        config.context_draft = false;
+        config.lane_speculation.enabled = true;
+        config.lane_speculation.arm_selector.clock_ms = [&] { return clock; };
+        config.lane_speculation.startup_depth_calibration =
+            lane_depth_calibration(65536U, "host-fixture", strix::device::Visible{}, {}, "test");
+        CohortDecoder decoder(backend, config);
+        backend.verify_price_sample = {};
+        backend.verify_shapes.clear();
+        backend.chain_arms.front().chain = &wrong;
+        decoder.submit(input);
+        const auto result = run_all(decoder).at(input.id);
+        check(result.error.empty() && result.ids == solo(input), "the handoff preserves target IDs");
+        if (floor) {
+            check(decoder.lane_speculation_steps() == (timeout ? 0U : 1U),
+                  "ordinary decode follows the crossing offer or calibration timeout");
+            check(std::ranges::count_if(backend.verify_shapes, [](const auto& groups) {
+                return groups.size() == 1U && groups.front() > 1U;
+            }) == (timeout ? 0 : 1), "only the first losing verify can spend above plain");
+        } else {
+            check(decoder.lane_speculation_steps() > 1U, "off keeps the previous scalar route");
+        }
+    }
 }
 
 void test_paged_prefix(bool live_weights, bool stable_prompt_kv) {
@@ -1175,6 +1237,7 @@ void test_selection_refusal() {
 int main() {
     test_chain_startup_calibration();
     test_chain_cold_start_and_request_evidence();
+    test_chain_plain_floor_serving();
     test_calibrated_lane_depth();
     test_work_priced_lane_arms();
     test_decode_advance_admission();

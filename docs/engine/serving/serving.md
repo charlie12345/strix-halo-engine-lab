@@ -105,7 +105,7 @@ during this work queue until the table or fallback policy is ready. On a cache
 miss the server prefills one short synthetic request, times verify plus commit
 at each legal width up to eight rows, and times each proposal program at its
 legal depths. It retires the synthetic lane before admitting queued work. Each published price uses the
-minimum of two samples after consecutive warm runs of that width or depth.
+median of three samples after two consecutive warmups of that width or depth.
 Graph capture restarts the warmup for that program. Model draft prices use
 the centers of device-scaled bins to absorb small timing differences. Synthetic
 acceptance stays out of the model's proposal priors and request history.
@@ -115,6 +115,10 @@ with the expected verified prefix of each drafter. Probes spend a fraction
 of the incumbent's modeled time on the expected cost of trying a challenger.
 The selector starts each request with the configured priors and zero probe
 credit. Its lookup index and verified prefix outcomes belong to that request.
+After an offer, the selector charges the priced draft and verify work against
+what the committed tokens would have cost in plain decode. Plain takes over at
+the next step if it wins the comparison or cumulative savings turn negative.
+Scheduled rechecks also need enough savings to pay for a first-token rejection.
 A complete table is frozen in the shared cost-table cache for
 the same binary, device, assets and serving configuration, so subsequent
 starts use the same prices. `STRIX_COST_TABLE=0` takes fresh measurements
@@ -124,7 +128,9 @@ An explicit `STRIX_SERVE_CHAIN_DEPTH_COSTS` table takes precedence.
 `STRIX_SERVE_CHAIN_STARTUP_CALIBRATION=0` selects the incumbent costs.
 `STRIX_SERVE_CHAIN_CALIBRATION_MS` sets the sampling budget in milliseconds
 (default 8000). A device operation already submitted at the deadline completes
-before the slot is released. An incomplete table uses the incumbent costs.
+before the slot is released. An incomplete table uses ordinary greedy scalar
+decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=0` restores the previous arm selection
+and lets an incomplete calibration use the incumbent costs.
 The `strix-chain-startup-calibration/v1` line reports its source and elapsed
 time. These prices apply to greedy scalar chains under FAST.
 

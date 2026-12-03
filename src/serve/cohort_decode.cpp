@@ -2616,6 +2616,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool native_scope = live_lanes == 1U && !any_ride && !(admission_first && hold_round_drafts) &&
         resolve_decode_route(config_.decode_route, live_lanes) == DecodeRoute::native;
     const auto native_rows = native_scope ? std::min(decode_tokens, backend_.rows_per_forward()) : 0U;
+    bool scalar_plain_round = false;
     for (const auto id : plan.decode_lanes) {
         Lane& l = *lanes_[id];
         l.decoded = true;  // a decode pass (round or speculator step) runs for it in this step
@@ -2629,7 +2630,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             backend_.resident_draft_available(l.sampler != nullptr);
         const bool use_native = native_scope && !l.request.selection && native_rows != 0U &&
             (greedy || (l.sampler && l.sampler->coupled() && backend_.samples_policy_on_device(l.sampler->policy())));
-        if (use_native || (speculate && !batch_policy && !l.request.selection &&
+        // The calibrated singleton can hand back to ordinary decode at a
+        // commit boundary, including after a temporary change in occupancy.
+        const bool scalar_floor = resident_scope && greedy && lane_speculation.arm_selector.steady_plain_floor &&
+            ((!try_resident && !lane_speculation.startup_depth_costs) ||
+             (l.speculator && l.speculator->plain_floor_reached()) ||
+             (l.alternate_speculator && l.alternate_speculator->plain_floor_reached()));
+        scalar_plain_round |= scalar_floor && !use_native;
+        if (use_native || (speculate && !batch_policy && !scalar_floor && !l.request.selection &&
                            (greedy || try_resident || coupled_window))) {
             const double s0 = now_ms();
             const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
@@ -2970,7 +2978,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         draft_cap = batch_speculate
             ? std::min({draft_cap, spec_rows - 1U, joint_rows - static_cast<std::uint32_t>(n)}) : 0U;
     }
-    if (fixed_cohort || (co_forward && !mixed_windows) || (admission_first && hold_round_drafts)) draft_cap = 0U;
+    if (scalar_plain_round || fixed_cohort || (co_forward && !mixed_windows) || (admission_first && hold_round_drafts))
+        draft_cap = 0U;
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
     if (schedule && schedule->draft_cap) draft_cap = std::min(draft_cap, *schedule->draft_cap);
     const auto physical = backend_.max_batch_verify_rows();

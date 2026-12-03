@@ -145,6 +145,7 @@ public:
     LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const CohortConfig::LaneSpeculation& config,
                    std::uint32_t max_rows, TokenSampler* sampler = nullptr, bool use_startup_prices = false);
     [[nodiscard]] bool uses_startup_prices() const noexcept { return config_.startup_depth_costs != nullptr; }
+    [[nodiscard]] bool plain_floor_reached() const noexcept { return selector_ && selector_->plain_floor_reached(); }
     LaneSpeculator(const LaneSpeculator&) = delete;
     LaneSpeculator& operator=(const LaneSpeculator&) = delete;
 

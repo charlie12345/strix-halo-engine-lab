@@ -10,6 +10,7 @@
 #include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -414,8 +415,8 @@ void bind_depth_costs(spec::BlockSetup& setup, const LaneDepthCosts& costs, std:
 
 using CalibrationClock = std::chrono::steady_clock;
 constexpr std::uint32_t calibration_width = 8U;
-constexpr unsigned calibration_warmups = 2U, calibration_samples = 2U;
-constexpr unsigned calibration_visits = calibration_warmups + calibration_samples + 1U; // allow one capture
+constexpr unsigned calibration_warmups = 2U, calibration_samples = 3U;
+constexpr unsigned calibration_visits = calibration_warmups + calibration_samples + 2U;
 
 struct LaneCalibrationBudget {
     const std::function<double()>& clock_ms;
@@ -427,6 +428,7 @@ struct LaneCalibrationBudget {
         return clock_ms ? clock_ms() :
             std::chrono::duration<double, std::milli>(CalibrationClock::now().time_since_epoch()).count();
     }
+
     [[nodiscard]] bool expired() const {
         return CalibrationClock::now() - start >= limit ||
                (clock_ms && now_ms() - start_ms >= static_cast<double>(limit.count()));
@@ -434,26 +436,27 @@ struct LaneCalibrationBudget {
 };
 
 struct LanePriceSample {
-    double minimum_ms = 0.0;
+    std::array<double, calibration_samples> samples{};
     unsigned warmed = 0U;
     unsigned count = 0U;
 
     void add(double ms, bool captured) {
         if (captured) {
-            *this = {}; // a fresh executable must warm up again
-            return;
+            *this = {};
+        } else if (std::isfinite(ms) && ms > 0.0) {
+            if (warmed < calibration_warmups) ++warmed;
+            else samples[count++] = ms;
         }
-        if (!std::isfinite(ms) || ms <= 0.0) return;
-        if (warmed < calibration_warmups) {
-            ++warmed; // first replay / eager launch and its next use
-            return;
-        }
-        if (count++ == 0U || ms < minimum_ms) minimum_ms = ms;
     }
-    [[nodiscard]] bool complete() const { return count >= calibration_samples; }
+    [[nodiscard]] bool complete() const { return count == samples.size(); }
+    [[nodiscard]] double median_ms() const {
+        auto sorted = samples;
+        std::ranges::sort(sorted);
+        return sorted[sorted.size() / 2U];
+    }
     [[nodiscard]] double price(double quantum_ms, bool draft) const {
         if (!complete()) return 0.0;
-        const auto units = minimum_ms / quantum_ms;
+        const auto units = median_ms() / quantum_ms;
         return quantum_ms * (draft ? std::floor(units) + 0.5 : std::max(1.0, std::round(units)));
     }
 };
@@ -573,7 +576,7 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
         // Choose a power-of-two grid from the speed of the bound target.
         // The slow scalar target gets a coarser grid than a sub-ms GPU pass.
         const auto verify_quantum = !verify_samples.front().complete() ? 1.0 :
-            std::exp2(std::floor(std::log2(std::max(0.012, verify_samples.front().minimum_ms) / 12.0)));
+            std::exp2(std::floor(std::log2(std::max(0.012, verify_samples.front().median_ms()) / 12.0)));
         if (sample_prices(verify_samples, costs->verify, {}, verify_quantum) && !budget.expired() &&
             backend.lane_speculation_ready(lane)) {
             const auto arms = backend.lane_chain_arms(lane, anchor, position);
@@ -678,6 +681,7 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
         !envcfg::flag("STRIX_SERVE_CHAIN_STEADY_ARMS", true, EnvFlagMatch::exact) ||
         !envcfg::flag("STRIX_SERVE_CHAIN_STARTUP_CALIBRATION", true, EnvFlagMatch::exact))
         return;
+    config.arm_selector.steady_plain_floor = envcfg::flag("STRIX_SERVE_CHAIN_PLAIN_FLOOR", true, EnvFlagMatch::exact);
     const auto width = std::min({calibration_width, max_rows, backend.max_window(0U)});
     if (width < 2U) return;
     const LaneCalibrationBudget budget{config.arm_selector.clock_ms, std::chrono::milliseconds(
@@ -689,7 +693,7 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
             auto key = input->key;
             key.binary = cost_table_executable_identity();
             if (!key.binary.empty()) {
-                key.policy = cost_table_policy_identity(key.policy + ";v3;rows=" + std::to_string(width) +
+                key.policy = cost_table_policy_identity(key.policy + ";v4;rows=" + std::to_string(width) +
                     ";slice=" + std::to_string(prompt_slice) + ";context=" + std::to_string(backend.max_positions()) +
                     ";slots=" + std::to_string(backend.lanes()));
                 cache.emplace(std::move(*directory), std::move(key), CostTableOptions{.recheck_fraction = 0.0,
@@ -715,8 +719,9 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
     const auto elapsed = std::chrono::duration<double, std::milli>(CalibrationClock::now() - budget.start).count();
     const char* reason = costs ? "complete" : budget.expired() ? "budget" : "incomplete";
     std::fprintf(stderr, "strix-chain-startup-calibration/v1 source=%s elapsed_ms=%.3f verify_rows=%zu drafters=%zu "
-                         "reason=%s\n", costs ? source : "fallback", elapsed,
-                 costs ? costs->verify.size() : 0U, costs ? costs->drafts.size() : 0U, reason);
+                         "reason=%s plain_floor=%s\n", costs ? source : "fallback", elapsed,
+                 costs ? costs->verify.size() : 0U, costs ? costs->drafts.size() : 0U, reason,
+                 config.arm_selector.steady_plain_floor ? (costs ? "on" : "plain") : "off");
     if (!costs) return;
     for (std::size_t i = 0U; i < costs->verify.size(); ++i)
         std::fprintf(stderr, "strix-chain-startup-verify/v1 rows=%zu ms=%.6f\n", i + 1U, costs->verify[i]);
@@ -790,6 +795,7 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
     if (calibrated) spec::bind_served_chain_arm_pricing(policy, true, policy.probe_drafts);
     if (!config_.depth_costs || (!calibrated && offered.size() < 2U)) policy.steady_probe_tokens = 0U;
     policy.steady_probe_regret = calibrated;
+    policy.steady_plain_floor = calibrated && policy.steady_plain_floor;
     const bool steady = policy.steady_probe_tokens != 0U;
     const bool separate_lookup = std::ranges::any_of(offered, [](const auto& arm) { return !arm.chain && arm.copy; });
     selector_.emplace(std::move(policy));
@@ -843,9 +849,10 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
         }
         // Two or more arms: the shared selector (the command line's rule: fewer arms = the single drafter).
         auto offered = lookup_only_ ? std::vector<spec::ChainArm>{} : backend_.lane_chain_arms(lane_, anchor, position);
-        if (offered.size() >= 2U || (config_.depth_costs && !offered.empty())) {
+        if (offered.size() >= 2U || (config_.depth_costs && !offered.empty()) ||
+            (uses_startup_prices() && config_.arm_selector.steady_plain_floor)) {
             build_arms(offered);
-            ++chain_starts_;
+            if (!offered.empty()) ++chain_starts_;
         } else {
             spec::ChainDrafter* const engine =
                 lookup_only_ ? nullptr : backend_.lane_chain_drafter(lane_, anchor, position);
@@ -873,7 +880,10 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
             // lookup index is rebuilt from the whole stream below).
             lookup_only_ = true;
             chain_.attach(nullptr);
-            build(false);
+            if (uses_startup_prices() && config_.arm_selector.steady_plain_floor)
+                build_arms({});
+            else
+                build(false);
         }
     } else if (chain_.engine() != nullptr) {
         if (spec::ChainDrafter* const engine = restart()) {

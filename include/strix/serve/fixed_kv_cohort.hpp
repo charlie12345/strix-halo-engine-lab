@@ -125,7 +125,7 @@ public:
     [[nodiscard]] virtual bool round_drafts() const { return false; }
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
     // Serving startup: reserve every slot's round draft state (admission only resets it).
-    virtual void prepare_round_drafts() {}
+    virtual void prepare_round_drafts(unsigned) {}
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
@@ -883,8 +883,8 @@ public:
     // draft state is budgeted per slot, so the first wide batch admits without
     // allocating it.
     void prepare_round_drafts() {
-        if (!lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
-        measure_startup("round_draft_reserve", [&] { lanes_binding_->prepare_round_drafts(); });
+        if (lanes_ < 2U || !lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
+        measure_startup("round_draft_reserve", [&] { lanes_binding_->prepare_round_drafts(lanes_); });
     }
     [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {

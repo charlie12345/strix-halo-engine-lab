@@ -14,6 +14,7 @@
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/mixed_verify.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
@@ -1502,11 +1503,39 @@ void test_round_proposer_persistent_width_limit() {
           "a different execution width can still win on the same backend");
 }
 
-// FAST deterministic rounds: inside a busy period the draft geometry is a
-// function of the table published at the last idle cohort and the round
-// state. Two backends whose clocks disagree (drafts win / drafts lose) run
-// the same cold geometry; their prices take effect only after the idle.
-void test_round_proposer_frozen_prices(unsigned width) {
+void test_round_work_quotes() {
+    using Price = spec::MeasuredRoundDepth;
+    constexpr Price::Shape first{1U, 8U, 8U};
+    const std::array candidates{Price::Candidate{first, 14.4, 1U}};
+    static_assert(round_verify_pass_bound(8U, first, 16U) == 1U);
+    static_assert(round_verify_pass_bound(64U, {1U, 64U, 64U}, 16U) == 8U);
+    static_assert(round_verify_pass_bound(8U, {2U, 7U, 13U}, 8U) == 4U);
+    const CycleCost prior;
+    spec::RoundWorkHistory history, reversed;
+    const auto choose = [&](const spec::RoundWorkHistory& observations, bool retry = false) {
+        return choose_round_work(observations, prior, 8U, 1U, candidates, retry);
+    };
+    check(choose(history).shape == first, "cold width can use a profitable work prior immediately");
+    history.observe(first, 1U, 1U);
+    history.observe(first, 3U, 1U);
+    reversed.observe(first, 3U, 1U);
+    reversed.observe(first, 1U, 1U);
+    check(choose(history).shape == first, "a busy period uses the same published quote throughout");
+    history.publish();
+    reversed.publish();
+    check(history.quote(first).accepted == reversed.quote(first).accepted &&
+              history.quote(first).rounds == reversed.quote(first).rounds,
+          "committed prefixes are accumulated independently of observation order");
+    check(choose(history).shape.depth == 0U && choose(reversed).shape.depth == 0U,
+          "the next busy period reads the carried evidence of poor acceptance");
+    check(choose(history, true).probe, "a structurally viable but rejected shape can retry");
+    history.observe(first, 8U, 2U);
+    history.publish();
+    check(history.quote(first).verify_passes == 2U && !choose(history, true).probe,
+          "additional physical forwards carry across idle boundaries and constrain retries");
+}
+
+void test_round_proposer_deterministic(unsigned width) {
     auto config = batch_config(4U);
     config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
     config.lane_speculation.cost_policy = LaneCostPolicy::measured;
@@ -1519,39 +1548,78 @@ void test_round_proposer_frozen_prices(unsigned width) {
         engine.draft_round_ms = 1.0;
         engine.draft_verify_premium = premium;
     };
-    const auto label = "frozen round prices C" + std::to_string(width);
-    const auto batch = [&](SpecBackend& engine, double clock_ms) {
+    const auto label = "deterministic round C" + std::to_string(width);
+    const auto batch = [&](SpecBackend& engine, double clock_ms, bool reverse, unsigned count) {
         const auto first = engine.group_rows.size();
         CohortDecoder decoder(engine, config);
         decoder.set_fake_clock(clock_ms);
         engine.measured_decoder = &decoder;
-        for (unsigned lane = 0U; lane < width; ++lane)
+        for (unsigned i = 0U; i < count; ++i) {
+            const auto lane = reverse ? count - 1U - i : i;
             decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, 96U));
+        }
         decoder.run();
         const auto results = decoder.take_finished();
-        check(results.size() == width, label + ": every request completed");
+        check(results.size() == count, label + ": every request completed");
         for (const auto& result : results) {
             const auto lane = static_cast<unsigned>(result.id - 1U);
             check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 96U)),
-                  label + ": target-greedy IDs");
+                  label + ": target-greedy IDs in either request order");
         }
         engine.measured_decoder = nullptr;
         return std::vector<std::vector<std::uint32_t>>(
             engine.group_rows.begin() + static_cast<std::ptrdiff_t>(first), engine.group_rows.end());
     };
-    SpecBackend wins(width, false, false), loses(width, false, false);
+    SpecBackend wins(width, false, false), loses(width, false, false), reordered(width, false, false);
     setup(wins, 0.0);
     setup(loses, 100.0);
-    const auto wins_cold = batch(wins, 0.01);
-    const auto loses_cold = batch(loses, 0.37);
-    check(wins_cold == loses_cold, label + ": the first busy period's geometry ignores the clock");
-    check(std::ranges::any_of(wins_cold, [](const auto& rows) {
-              return std::ranges::any_of(rows, [](auto lane_rows) { return lane_rows > 1U; });
-          }), label + ": a cold width drafts on the clock-free probe schedule");
-    const auto wins_warm = batch(wins, 0.01);
-    const auto loses_warm = batch(loses, 0.01);
-    check(wins_warm != loses_warm, label + ": measured prices take effect after the cohort was idle");
-    check(batch(wins, 0.37) != wins_cold, label + ": the published table keeps serving later busy periods");
+    setup(reordered, 0.0);
+    batch(wins, 0.01, false, 1U);
+    check(wins.draft_admissions.empty(), label + ": singleton never binds a managed draft context");
+    const auto wins_cold = batch(wins, 0.01, false, width);
+    const auto loses_cold = batch(loses, 0.37, false, width);
+    const auto reversed_cold = batch(reordered, 0.37, true, width);
+    check(wins_cold == reversed_cold, label + ": reversing arrival order preserves uniform verify geometry");
+    check(wins_cold == loses_cold, label + ": first busy period ignores measured wall costs");
+    const auto drafted = std::ranges::count_if(wins_cold, [](const auto& rows) {
+        return std::ranges::any_of(rows, [](auto rows_in_lane) { return rows_in_lane > 1U; });
+    });
+    if (width == 8U) {
+        check(drafted > 16 && !wins_cold.empty() && wins_cold.front() == std::vector<std::uint32_t>(width, 2U),
+              label + ": the cold request batch drafts from its first decode round");
+        check(wins.draft_admissions.size() == width, label + ": each participating slot is bound once");
+    } else {
+        check(drafted == 0 && wins.draft_admissions.empty(),
+              label + ": additional full passes rule out the wide probe before any draft work");
+    }
+    const auto wins_warm = batch(wins, 0.37, false, width);
+    const auto loses_warm = batch(loses, 0.01, false, width);
+    batch(reordered, 0.01, false, width);
+    check(wins_warm == loses_warm, label + ": prior-period wall costs cannot affect later geometry");
+}
+
+void test_round_proposer_survivor() {
+    SpecBackend engine(2U, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = 2U;
+    engine.ready[1] = false;
+    auto config = batch_config(2U);
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.round_proposer = true;
+    config.deterministic_mixed_rounds = true;
+    CohortDecoder decoder(engine, config);
+    const auto short_request = request(1U, {3U, 1U, 2U}, 1U);
+    const auto survivor = request(2U, {5U, 1U, 2U}, 24U);
+    decoder.submit(short_request);
+    decoder.submit(survivor);
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 2U, "the survivor and short request both finish");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(result.id == 1U ? short_request : survivor),
+              "the surviving nonzero slot keeps the target's IDs");
+    check(engine.draft_admissions == std::vector<std::uint32_t>{1U} && !engine.native_rounds.empty(),
+          "the surviving slot binds its draft context on the first affordable grant");
 }
 
 void test_ragged_tap_batches() {
@@ -1666,8 +1734,10 @@ int main() {
     test_round_proposer(64U, false);
     test_round_proposer(64U, true);
     test_round_proposer_persistent_width_limit();
-    test_round_proposer_frozen_prices(8U);
-    test_round_proposer_frozen_prices(64U);
+    test_round_work_quotes();
+    test_round_proposer_deterministic(8U);
+    test_round_proposer_deterministic(64U);
+    test_round_proposer_survivor();
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

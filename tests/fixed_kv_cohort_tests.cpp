@@ -868,8 +868,8 @@ struct LaneBinding final : strix::serve::FixedKvLaneBinding {
     bool round_drafts() const override { return round_enabled; }
     bool proposes_in_round() const override { return round_enabled; }
     void admit_round_draft_lane(std::uint32_t lane) override { draft_slots.push_back(lane); }
-    unsigned reserves = 0U;
-    void prepare_round_drafts() override { ++reserves; }
+    std::vector<unsigned> reserves;
+    void prepare_round_drafts(unsigned slots) override { reserves.push_back(slots); }
     bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
         return position != 0U && std::ranges::find(draft_slots, lane) != draft_slots.end();
     }
@@ -919,11 +919,11 @@ void test_lane_binding() {
         auto cohort = make(raw, bound, true);
         check(!cohort->device_drafts() && !cohort->proposes_in_round(), "lane binding: round proposals are opt-in");
         cohort->prepare_round_drafts();
-        check(bound->reserves == 0U, "lane binding: no startup draft reserve without round proposals");
+        check(bound->reserves.empty(), "lane binding: no startup draft reserve without round proposals");
         bound->round_enabled = true;
         cohort->prepare_round_drafts();
-        check(bound->reserves == 1U && bound->draft_slots.empty(),
-              "lane binding: the selected service reserves round draft state once, before any admission");
+        check(bound->reserves == std::vector<unsigned>{cohort->lanes()} && bound->draft_slots.empty(),
+              "lane binding: startup reserves exactly the selected service's slots, before any admission");
         const strix::serve::CohortProposal lanes[] = {{2U, 1U, 17U, 19U, 23U}, {1U, 2U, 27U, 29U, 31U}};
         check(cohort->device_drafts() && cohort->proposes_in_round(), "lane binding: enabled binding supplies round proposals");
         cohort->admit_round_draft_lane(2U);

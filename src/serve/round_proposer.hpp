@@ -123,11 +123,11 @@ public:
         return !admitted_.empty() && round_drafts();
     }
 
-    void prepare_round_drafts() override {
+    void prepare_round_drafts(unsigned slots) override {
         if (admitted_.empty() || !round_drafts()) return;
         try {
-            if (block_round_available()) dflash_->reserve_round_lanes();
-            if (sidecar_round_available()) dspark_->reserve_round_lanes(decoder_.cohort_draft_tap_rows());
+            if (block_round_available()) dflash_->reserve_round_lanes(slots);
+            if (sidecar_round_available()) dspark_->reserve_round_lanes(slots, decoder_.cohort_draft_tap_rows());
         } catch (const std::runtime_error& error) {
             // Admission keeps its per-slot reservation and decline.
             std::fprintf(stderr, "%s round draft reserve deferred to admission: %s\n", Binding::model.data(), error.what());

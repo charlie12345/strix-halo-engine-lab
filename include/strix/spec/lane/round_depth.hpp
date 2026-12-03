@@ -122,6 +122,7 @@ public:
     struct Candidate {
         Shape shape;
         double expected = 0.0;
+        std::uint32_t verify_passes = 1U;
     };
     struct Choice {
         Shape shape;
@@ -133,18 +134,10 @@ public:
     [[nodiscard]] double plain_ms() const { return plain_ms_; }
     [[nodiscard]] bool has_draft_prices() const { return !drafts_.empty(); }
 
-    // cold_probe: a frozen table without a plain price may still try the first
-    // full-width shape on a scheduled probe round. The choice reads no clock.
-    [[nodiscard]] Choice choose(std::uint32_t width, std::span<const Candidate> candidates, bool probe,
-                                bool cold_probe = false) const {
+    [[nodiscard]] Choice choose(std::uint32_t width, std::span<const Candidate> candidates, bool probe) const {
         const double anchors = static_cast<double>(width);
         Choice best{{}, false, plain_ms_, anchors};
-        if (plain_ms_ == 0.0) {
-            if (!probe || !cold_probe) return best;
-            for (const auto& candidate : candidates)
-                if (candidate.shape.draft_lanes == width) return {candidate.shape, true, 0.0, candidate.expected, 0.0};
-            return best;
-        }
+        if (plain_ms_ == 0.0) return best;
         // Use the cheapest full-width geometry as a price for trying more
         // work at the same width. Partial-width grants need their own quote.
         const auto first_layer = drafts_.find({1U, width, width});
@@ -237,8 +230,6 @@ struct MeasuredRoundWidth {
         draft_phase_limited |= phase_limit;
         // The separately timed draft phase finished before verify's capture.
         if (captured_verify) return;
-        // A cold probe ran before any plain price: it records its quote and
-        // leaves the verdict to a probe that can be compared.
         if (choice.probe && depth.plain_ms() > 0.0) {
             if (!phase_limit && depth.wins(width, ms, committed)) probes.won();
             else probes.lost();
@@ -247,41 +238,43 @@ struct MeasuredRoundWidth {
     }
 };
 
-// The measured widths of one backend. Unfrozen, a round decides from and
-// learns into the same entry. Frozen (FAST deterministic rounds), decisions
-// read the table published at the last idle cohort and advance only its
-// round counters; timed observations go to a learning copy that is
-// published when no request is live. Geometry inside a busy period is then
-// a function of the published table and the round state, never the clock.
-template <class Key>
-class MeasuredRoundTable {
+// Work counts and committed prefixes are independent of timing and can be
+// combined in any order. Keep the published observations fixed throughout a
+// busy period, while each request still adapts from its own accepted prefix.
+class RoundWorkHistory {
 public:
-    explicit MeasuredRoundTable(bool frozen) noexcept : frozen_(frozen) {}
+    struct Observation {
+        std::uint64_t rounds = 0U, accepted = 0U;
+        std::uint32_t verify_passes = 0U;
 
-    [[nodiscard]] bool frozen() const noexcept { return frozen_; }
-    [[nodiscard]] MeasuredRoundWidth& decide(const Key& key) { return published_[key]; }
-    [[nodiscard]] MeasuredRoundWidth& learn(const Key& key) {
-        if (!frozen_) return published_[key];
-        dirty_ = true;
-        auto [entry, added] = learning_.try_emplace(key);
-        if (added) {
-            const auto published = published_.find(key);
-            if (published != published_.end()) entry->second = published->second;
+        void merge(const Observation& other) {
+            rounds += other.rounds;
+            accepted += other.accepted;
+            verify_passes = std::max(verify_passes, other.verify_passes);
         }
-        return entry->second;
+    };
+
+    [[nodiscard]] Observation quote(const MeasuredRoundDepth::Shape& shape) const {
+        const auto found = published_.find(shape);
+        return found == published_.end() ? Observation{} : found->second;
     }
-    // Call only with no live request. Returns true when a new table took effect.
-    bool publish() {
-        if (!frozen_ || !dirty_) return false;
-        published_ = learning_;
-        dirty_ = false;
-        return true;
+
+    void observe(const MeasuredRoundDepth::Shape& shape, std::uint32_t accepted, std::uint32_t verify_passes) {
+        pending_[shape].merge({1U, accepted, verify_passes});
     }
+
+    void publish() {
+        for (const auto& [shape, observation] : pending_) published_[shape].merge(observation);
+        pending_.clear();
+    }
+
+    // A changed request distribution can retry a structurally viable shape
+    // even after earlier acceptance has priced it out.
+    [[nodiscard]] bool advance_probe() { return ++rounds_ % 32U == 0U; }
 
 private:
-    bool frozen_;
-    bool dirty_ = false;
-    std::map<Key, MeasuredRoundWidth> published_, learning_;
+    std::map<MeasuredRoundDepth::Shape, Observation> published_, pending_;
+    std::uint64_t rounds_ = 0U;
 };
 
 }  // namespace strix::spec

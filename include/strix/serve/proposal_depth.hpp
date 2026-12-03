@@ -3,6 +3,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/spec/lane/round_depth.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,6 +91,54 @@ inline void observe_proposal_depth(double& tried, double& kept, bool accepted, b
     }
     tried += 1.0;
     kept += accepted ? 1.0 : 0.0;
+}
+
+// A resident verify pass never splits a lane's window. Uniform windows
+// have an exact packing count. For ragged windows, a closed next-fit pass
+// has fewer free rows than the largest window. Price that bound even when
+// another order would pack better.
+[[nodiscard]] constexpr std::uint32_t round_verify_pass_bound(
+    std::uint32_t width, const spec::MeasuredRoundDepth::Shape& shape, std::uint32_t physical) noexcept {
+    if (width == 0U || physical <= shape.depth) return 0U;
+    const auto rows = width + shape.draft_rows;
+    if (rows <= physical) return 1U;
+    const auto window = shape.depth + 1U;
+    const bool uniform = shape.draft_lanes == width && shape.draft_rows == std::uint64_t{width} * shape.depth;
+    const auto per_pass = uniform ? physical / window : physical - shape.depth;
+    return 1U + ((uniform ? width : rows) - 1U) / per_pass;
+}
+
+// Price deterministic work with the configured coefficients. Extra target
+// rows consume row work and may require additional whole forwards. The draft
+// coefficients, when supplied, charge proposal work separately.
+[[nodiscard]] inline spec::MeasuredRoundDepth::Choice choose_round_work(
+    const spec::RoundWorkHistory& history, const CycleCost& prior,
+    std::uint32_t width, std::uint32_t plain_passes,
+    std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry) {
+    const auto anchors = static_cast<double>(width);
+    const double plain = prior.fixed_ms * plain_passes + (prior.row_ms + prior.lane_ms) * anchors;
+    spec::MeasuredRoundDepth::Choice best{{}, false, plain, anchors};
+    auto probe = best;
+    for (const auto& candidate : candidates) {
+        if (candidate.verify_passes == 0U) continue;
+        const auto& shape = candidate.shape;
+        const auto quote = history.quote(shape);
+        const auto passes = std::max(candidate.verify_passes, quote.verify_passes);
+        const double cost = prior.fixed_ms * passes + prior.lane_ms * anchors +
+            prior.row_ms * (anchors + shape.draft_rows) + prior.draft_fixed_ms + prior.draft_row_ms * shape.draft_rows;
+        if (!(cost > 0.0) || !(plain * candidate.expected > anchors * cost)) continue;
+        const double local = candidate.expected - anchors;
+        // Two prior rounds keep very short previous periods from dominating
+        // the acceptance already seen by this request.
+        const double expected = anchors + std::min(local, (static_cast<double>(quote.accepted) + 2.0 * local) /
+                                                          (static_cast<double>(quote.rounds) + 2.0));
+        const double gain = plain * expected / (anchors * cost);
+        if (gain > best.gain) best = {shape, false, cost, expected, gain};
+        const double local_gain = plain * candidate.expected / (anchors * cost);
+        if (retry && quote.rounds != 0U && local_gain > probe.gain)
+            probe = {shape, true, cost, candidate.expected, local_gain};
+    }
+    return best.shape.depth == 0U && probe.probe ? probe : best;
 }
 
 // Price the complete target round over all active anchors before invoking

@@ -151,9 +151,11 @@ public:
     }
 
     // Serving startup: every extra slot's context, unbound; admission binds it.
-    void reserve_round_lanes(unsigned context_rows) {
-        if (lane_slots_ > 1U && slot_contexts_.size() < lane_slots_ - 1U) slot_contexts_.resize(lane_slots_ - 1U);
-        for (auto& context : slot_contexts_)
+    void reserve_round_lanes(unsigned slots, unsigned context_rows) {
+        const auto count = std::min(slots, lane_slots_);
+        if (count < 2U) return;
+        if (slot_contexts_.size() < count - 1U) slot_contexts_.resize(count - 1U);
+        for (auto& context : std::span(slot_contexts_).first(count - 1U))
             if (!context) context = std::make_unique<Context>(context_rows, weights_);
     }
 

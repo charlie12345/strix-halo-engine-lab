@@ -175,6 +175,34 @@ struct StoreTapBlock {
     }
 };
 
+// Rotate each independent head pair and publish its two BF16 cells in the
+// same launch. The rounded pair is also the input to the ring encoding.
+struct RotateStoreTapBlock {
+    ops::rope::SplitHalfBf16 rotary;
+    const float* values;
+    TapBlock block;
+    unsigned slots;
+    unsigned* failure;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto half = rotary.head_width / 2U;
+        const auto stride = std::size_t{rotary.heads} * half;
+        const auto row = static_cast<unsigned>(i / stride) + block.slices[0].offset;
+        const auto& slice = block.at(row);
+        const auto offset = 2U * slice.offset * stride;
+        const auto pair = std::size_t{row - slice.offset} * stride + i % stride;
+        auto rotate = rotary;
+        rotate.rows += offset;
+        rotate.first_position = slice.position;
+        rotate(pair);
+        const auto channel = pair / half * rotate.head_width + pair % half;
+        const StoreIndirectKv store{rotate.rows, values + offset, slice.keys, slice.values,
+            &slice.position, nullptr, rotary.heads * rotary.head_width, slots, failure};
+        store(channel);
+        store(channel + half);
+    }
+};
+
 struct StoreRoundContext {
     struct Ring {
         std::uint16_t* keys;
@@ -220,8 +248,17 @@ struct LaneGraphInput {
 };
 
 struct KvRing {
+private:
+    std::optional<gpu::Buffer<std::uint16_t>> owned_keys, owned_values;
+
+public:
     KvRing(unsigned capacity, unsigned kv_width)
-        : keys(std::size_t{capacity} * kv_width), values(keys.span().size()), slots(capacity), width(kv_width) {}
+        : owned_keys(std::in_place, std::size_t{capacity} * kv_width), owned_values(std::in_place, owned_keys->span().size()),
+          keys(owned_keys->span()), values(owned_values->span()), slots(capacity), width(kv_width) {}
+
+    KvRing(unsigned capacity, unsigned kv_width, std::span<std::uint16_t> storage)
+        : keys(storage.first(std::size_t{capacity} * kv_width)), values(storage.subspan(keys.size())),
+          slots(capacity), width(kv_width) {}
 
     void store(const float* k, const float* v, unsigned first, unsigned rows, unsigned heads, unsigned* failure,
                gpu::Stream stream) const {
@@ -248,7 +285,7 @@ struct KvRing {
                   stream, "store indirect DFlash KV");
     }
 
-    gpu::Buffer<std::uint16_t> keys, values;
+    std::span<std::uint16_t> keys, values;
     unsigned slots, width;
 };
 
@@ -636,7 +673,7 @@ private:
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
           lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity(cohort_rows)),
-          early_lane_reply_(serve::cheap_mixed_verify(tier)),
+          managed_round_(cohort_rows != 0U), early_lane_reply_(serve::cheap_mixed_verify(tier)),
           sampled_batches_(batched_proposals_ && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
                            envcfg::flag("STRIX_DFLASH_BATCH_SAMPLED", true, EnvFlagMatch::exact)),
           draft_runner_({.id = "dflash", .kind = DraftKind::block, .graph = "dflash.block",
@@ -704,10 +741,44 @@ public:
 
     // Serving startup: every slot's draft KV rings, so a wide first batch
     // admits its lanes without allocating. Admission then only resets them.
-    void reserve_round_lanes() {
+    void reserve_round_lanes(unsigned slots) {
+        const auto count = std::min(slots, lane_slots_);
+        if (count < 2U || round_ring_storage_) return;
         lane_contexts_.resize(lane_slots_);
-        for (auto& context : lane_contexts_)
-            if (context.rings.empty()) context.rings = make_rings();
+        auto contexts = std::span(lane_contexts_).first(count);
+        const auto ring_elements = std::size_t{plan_.ring_slots()} * plan_.kv_width;
+        if (ring_elements > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) / 2U / c_.layers / count)
+            throw std::runtime_error("DFlash round ring reserve is too large");
+        const auto layer_elements = 2U * ring_elements;
+        const auto slot_elements = layer_elements * c_.layers;
+        // Every span has a stable address for the duration of a captured
+        // program. The singleton ring and unreserved slots keep their owners.
+        if (std::ranges::all_of(contexts, [](const auto& context) { return context.rings.empty(); })) {
+            try {
+                round_ring_storage_.emplace(slot_elements * count);
+            } catch (const std::runtime_error&) {
+                // A device may accept the same budget in smaller allocations.
+            }
+        }
+        if (trace_lane_drafts_)
+            std::fprintf(stderr, "dflash-lane-reserve slots=%u bytes=%zu layout=%s\n", count,
+                slot_elements * count * sizeof(std::uint16_t), round_ring_storage_ ? "packed" : "per-slot");
+        if (!round_ring_storage_) {
+            for (auto& context : contexts)
+                if (context.rings.empty()) context.rings = make_rings();
+            return;
+        }
+        const auto storage = round_ring_storage_->span();
+        for (unsigned slot = 0U; slot < count; ++slot) {
+            Rings rings;
+            rings.reserve(c_.layers);
+            for (unsigned layer = 0U; layer < c_.layers; ++layer) {
+                const auto offset = slot * slot_elements + layer * layer_elements;
+                rings.push_back(std::make_unique<device_ops::KvRing>(plan_.ring_slots(), plan_.kv_width,
+                                                                    storage.subspan(offset, layer_elements)));
+            }
+            contexts[slot].rings = std::move(rings);
+        }
     }
 
     void admit_round_lane(unsigned slot) {
@@ -1006,6 +1077,10 @@ public:
         if (lanes.empty()) return {};
         return resident_draft_transaction([&] {
             const auto start = draft_trace_stamp();
+            lane_context_rows_ = 0U;
+            lane_context_batches_ = 0U;
+            const auto captures_before = staged_lane_graphs_.instantiations();
+            const auto runs_before = staged_lane_graphs_.runs();
             lane_contexts_.resize(lane_slots_);
             lane_replies_.start_device(lanes.size(), max_drafts(), lane_slots_);
             if (readback) lane_replies_.reserve_pinned();
@@ -1035,7 +1110,11 @@ public:
             if (readback && early_lane_reply_ && lanes.size() > 1U) lane_replies_.submit_pinned_read(stream_);
             pending_lanes_ = lanes.size();
             last_round_lanes_.assign(lanes.begin(), lanes.end());
-            if (trace_lane_drafts_) lane_submit_ms_ = draft_trace_ms(draft_trace_stamp() - start);
+            if (trace_lane_drafts_) {
+                lane_submit_ms_ = draft_trace_ms(draft_trace_stamp() - start);
+                lane_graph_captures_ = staged_lane_graphs_.instantiations() - captures_before;
+                lane_graph_runs_ = staged_lane_graphs_.runs() - runs_before;
+            }
             return lane_replies_.device_rows();
         }, [&] { discard_lane_drafts(); });
     }
@@ -1086,10 +1165,12 @@ public:
             if (trace_lane_drafts_) {
                 std::fprintf(stderr,
                     "dflash-lane-reply lanes=%zu passes=%zu block_rows=%zu early_copy=%u "
-                    "submit_ms=%.3f reply_wait_ms=%.3f\n",
+                    "submit_ms=%.3f reply_wait_ms=%.3f context_rows=%zu context_batches=%u "
+                    "captures=%u graph_runs=%llu\n",
                     pending_lanes_, (pending_lanes_ + batch_lanes_ - 1U) / batch_lanes_,
                     pending_lanes_ * c_.block, unsigned{early}, lane_submit_ms_,
-                    draft_trace_ms(draft_trace_stamp() - start));
+                    draft_trace_ms(draft_trace_stamp() - start), lane_context_rows_, lane_context_batches_,
+                    lane_graph_captures_, static_cast<unsigned long long>(lane_graph_runs_));
             }
             const auto input = lane_input_host_->span().first(pending_lanes_);
             for (std::size_t i = 0; i < input.size(); ++i) {
@@ -1650,16 +1731,20 @@ private:
                 }
                 const auto elements = std::size_t{block.rows} * plan_.kv_width;
                 const ops::rope::SplitHalfBf16 rotary{ck_.data(), device_ops::kHeadDim, c_.kv_heads, 0U, c_.rope_theta};
-                device_ops::transform(elements / 2U, device_ops::RotateTapBlock{rotary, block}, stream_,
-                                      "rotate DFlash tap batch");
-                device_ops::transform(elements, device_ops::StoreTapBlock{ck_.data(), cv_.data(), block,
-                    plan_.kv_width, plan_.ring_slots(),
 #if defined(__HIPCC__)
-                    failure_.data()
+                auto* tap_failure = failure_.data();
 #else
-                    nullptr
+                unsigned* tap_failure = nullptr;
 #endif
-                    }, stream_, "store DFlash tap batch");
+                if (managed_round_) {
+                    device_ops::transform(elements / 2U, device_ops::RotateStoreTapBlock{
+                        rotary, cv_.data(), block, plan_.ring_slots(), tap_failure}, stream_, "rotate and store DFlash taps");
+                } else {
+                    device_ops::transform(elements / 2U, device_ops::RotateTapBlock{rotary, block}, stream_,
+                                          "rotate DFlash tap batch");
+                    device_ops::transform(elements, device_ops::StoreTapBlock{ck_.data(), cv_.data(), block,
+                        plan_.kv_width, plan_.ring_slots(), tap_failure}, stream_, "store DFlash tap batch");
+                }
             });
         });
     }
@@ -1682,6 +1767,10 @@ private:
     void project_lane_context(std::span<const LaneRequest> lanes, bool batched = false) {
         const auto tw = c_.tap_width();
         for_each_tap_batch(lane_tap_ranges_, context_chunk(), [&](auto slices, unsigned rows) {
+            if (trace_lane_drafts_) {
+                lane_context_rows_ += rows;
+                ++lane_context_batches_;
+            }
             if (batched && slices.size() > 1U) {
                 project_tap_batch(slices, lanes, rows);
                 return;
@@ -2327,9 +2416,13 @@ private:
 #endif
     const unsigned lane_slots_;
     const unsigned batch_lanes_;
+    const bool managed_round_;
     const bool early_lane_reply_;
     const bool trace_lane_drafts_ = envcfg::flag("STRIX_SERVE_STEP_TRACE", false);
     double lane_submit_ms_ = 0.0;
+    std::size_t lane_context_rows_ = 0U;
+    unsigned lane_context_batches_ = 0U, lane_graph_captures_ = 0U;
+    std::uint64_t lane_graph_runs_ = 0U;
     const bool batched_proposals_ = envcfg::flag("STRIX_DFLASH_BATCH_PROPOSALS", true, EnvFlagMatch::exact);
     const bool batch_pointwise_ = envcfg::flag("STRIX_DFLASH_BATCH_POINTWISE", true, EnvFlagMatch::exact);
     const bool staged_graph_enabled_ = envcfg::flag("STRIX_DFLASH_STAGED_LANE_GRAPH", true, EnvFlagMatch::exact);
@@ -2347,6 +2440,7 @@ private:
     const bool row_weight_graph_enabled_ = envcfg::flag("STRIX_DFLASH_ROW_WEIGHT_GRAPH", true, EnvFlagMatch::exact);
 #endif
     Rings rings_;
+    std::optional<device_ops::gpu::Buffer<std::uint16_t>> round_ring_storage_;
     std::vector<LaneContext> lane_contexts_;
     std::vector<LaneRequest> last_round_lanes_;
     std::optional<RoundDrafts> round_drafts_;

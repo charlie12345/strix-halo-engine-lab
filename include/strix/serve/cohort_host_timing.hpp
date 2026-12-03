@@ -37,6 +37,13 @@ struct CohortHostStep {
     bool prepared = false, advance_allowed = false;
 };
 
+// The step-budget clock of this thread (strix/serve/step_stage_clock.hpp) is told when the host starts waiting on a
+// device reply, so the device time until the next submit reads as idle. Null unless STRIX_SERVE_STEP_BUDGET is set.
+struct StepWaitHook {
+    static inline thread_local void (*mark)(void*) = nullptr;
+    static inline thread_local void* context = nullptr;
+};
+
 // Only the synchronous issuer of a cohort step records its device waits.
 class CohortHostTimingScope {
 public:
@@ -48,7 +55,9 @@ public:
     class ReplyWait {
     public:
         explicit ReplyWait(bool mailbox = false) noexcept
-            : step_(active_), begin_(step_ ? CohortHostStep::now() : 0), mailbox_(mailbox) {}
+            : step_(active_), begin_(step_ ? CohortHostStep::now() : 0), mailbox_(mailbox) {
+            if (StepWaitHook::mark) StepWaitHook::mark(StepWaitHook::context);
+        }
         ~ReplyWait() {
             if (!step_) return;
             step_->readback_ns += CohortHostStep::now() - begin_;

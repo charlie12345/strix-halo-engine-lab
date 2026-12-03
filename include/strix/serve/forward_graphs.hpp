@@ -4,6 +4,7 @@
 #include "strix/exec/route_counters.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/kv_storage.hpp"
+#include "strix/serve/step_stage_clock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -274,7 +275,9 @@ public:
     }
 
     void launch(Stream stream) const {
+        step_stage(StepStage::graph, stream);
         device::native::check(STRIX_FORWARD_GRAPH_RT(GraphLaunch)(executable_, stream), "launch forward graph");
+        step_stage(StepStage::other, stream);  // closes the replay interval
         route_counter_.launched();
     }
 

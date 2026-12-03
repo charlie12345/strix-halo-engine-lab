@@ -1,5 +1,6 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
+#include "strix/serve/step_budget.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 
@@ -81,8 +82,12 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
 struct CohortSession::HostTiming {
     std::array<CohortHostStep, 512> rows{};
     std::size_t used = 0, dropped = 0;
+    // STRIX_SERVE_STEP_BUDGET: aggregated lines, every step counted (no row limit).
+    std::unique_ptr<StepBudget> budget;
+    CohortHostStep budget_row{};
 
     void flush() {
+        if (budget) budget->flush();
         for (std::size_t i = 0; i < used; ++i) {
             const auto& r = rows[i];
             const auto ns = [](std::int64_t value) { return static_cast<long long>(value); };
@@ -369,14 +374,21 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 
 void CohortSession::turn(SessionRuntime& owner) {
     CohortHostStep* timing = nullptr;
-    if (host_step_timing_enabled()) {
+    const bool row_timing = host_step_timing_enabled();
+    const auto budget_steps = step_budget_steps();
+    if (row_timing || budget_steps != 0U) {
         if (!host_timing_) host_timing_ = std::make_unique<HostTiming>();
-        if (host_timing_->used < host_timing_->rows.size()) {
+        if (budget_steps != 0U && !host_timing_->budget) host_timing_->budget = std::make_unique<StepBudget>(budget_steps);
+        if (row_timing && host_timing_->used < host_timing_->rows.size())
             timing = &host_timing_->rows[host_timing_->used];
+        else if (host_timing_->budget)
+            timing = &host_timing_->budget_row;
+        if (timing) {
             *timing = {};
             timing->turn_start = CohortHostStep::now();
         }
     }
+    StepBudget* const budget = host_timing_ ? host_timing_->budget.get() : nullptr;
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
@@ -441,7 +453,13 @@ void CohortSession::turn(SessionRuntime& owner) {
     if (ran_step) {
         if (owner_.scheduler_admin) apply_scheduler();
         const auto waiting = cycle_receipt_enabled() ? queue_.snapshot().queued : (queue_.has_queued_work() ? 1U : 0U);
-        cohort_.step(waiting, timing);
+        if (budget) {
+            const StepBudget::Scope budget_scope(budget);
+            cohort_.step(waiting, timing);
+            budget->end_step();  // the step's last device mark
+        } else {
+            cohort_.step(waiting, timing);
+        }
         if (timing) timing->step_end = CohortHostStep::now();
         if (owner_.scheduler_admin || owner_.scheduler_metrics) publish_scheduler();
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {
@@ -503,9 +521,12 @@ void CohortSession::turn(SessionRuntime& owner) {
         if (timing && timing->step_start != 0) {
             timing->finished = static_cast<unsigned>(finished.size());
             timing->turn_end = CohortHostStep::now();
-            ++host_timing_->used;
+            if (budget) budget->add(*timing);
+            if (timing != &host_timing_->budget_row) ++host_timing_->used;
         } else if (!timing && ran_step) {
             ++host_timing_->dropped;
+        } else if (!ran_step && budget) {
+            budget->idle_turn();
         }
         if (cohort_.idle()) host_timing_->flush();
     }

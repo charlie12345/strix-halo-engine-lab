@@ -111,8 +111,8 @@ struct DecodeKeyBlocks {
 // writing rows in the same request. The emitted tiles retain lane offsets
 // so the consumers can address output rows across padding holes.
 template <class Writes, class Continues, class Emit>
-STRIX_DECODE_PLAN_HD constexpr unsigned describe_decode_tiles(unsigned width, unsigned tile_rows, Writes writes,
-                                                               Continues continues, Emit emit) {
+constexpr unsigned describe_decode_tiles(unsigned width, unsigned tile_rows, Writes writes, Continues continues,
+                                         Emit emit) {
     unsigned tiles = 0;
     for (unsigned first = 0; first < width;) {
         if (!writes(first)) {

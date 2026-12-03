@@ -2008,10 +2008,10 @@ constexpr int planned_decode_smem() {
 template <int KeyBlock, unsigned Panels, bool Split>
 __global__ void __launch_bounds__(128, KeyBlock == 32 ? 2 : 1)
 flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                         PreparedBf16StepLanes lanes, PreparedBf16DecodePlanning planning) {
+                         PreparedBf16StepLanes lanes, const attn::DecodeRequestTile* tiles, float* scratch,
+                         unsigned partial_rows, std::uint16_t* direct_bf16_output) {
     using LY = PlannedDecodeLayout<KeyBlock>;
-    const auto tile = planning.one_full_window ? attn::DecodeRequestTile{0U, lanes.lanes.lanes} :
-        planning.tiles.data()[blockIdx.y];
+    const auto tile = tiles ? tiles[blockIdx.y] : attn::DecodeRequestTile{0U, lanes.lanes.lanes};
     if (tile.live_rows == 0U) return;
     const auto b = lanes_detail::bind_lane(d, shape, images, lanes_detail::resolve_step_lane(lanes, tile.first_row),
                                           tile.first_row);
@@ -2021,11 +2021,9 @@ flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
         const auto splits = keys < 4U * attn::DecodePlan::keys_per_split ? 1U :
             attn::DecodePlan::useful_splits(keys, KeyBlock, gridDim.z);
         if (blockIdx.z >= splits) return;
-        auto* scratch = lanes.split.workspace.data();
         const unsigned width = lanes.lanes.lanes;
-        const auto partial_row = planning.one_full_window ? tile.first_row :
-            static_cast<unsigned>(scratch[width + tile.first_row]);
-        partials = {{}, scratch + 2U * width, planning.requests.partial_rows(width), partial_row, splits};
+        const auto partial_row = tiles ? static_cast<unsigned>(scratch[width + tile.first_row]) : tile.first_row;
+        partials = {{}, scratch + 2U * width, partial_rows, partial_row, splits};
         if (blockIdx.x == 0U && blockIdx.z == 0U && threadIdx.x < tile.live_rows)
             scratch[tile.first_row + threadIdx.x] = static_cast<float>(splits);
     }
@@ -2034,7 +2032,7 @@ flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
                true, Split, 128U, packed_decode_query_group, Split, Panels, !Split>(
         b.dims, b.q, {tile.live_rows, d.heads, d.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
         tile.live_rows, b.out, 1U, d.kv_heads, 8U, b.prepared, {}, {}, storage, partials,
-        planning.direct_bf16_output ? planning.direct_bf16_output + std::size_t{tile.first_row} * d.heads * d.head_dim : nullptr);
+        direct_bf16_output ? direct_bf16_output + std::size_t{tile.first_row} * d.heads * d.head_dim : nullptr);
 }
 
 __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages images,
@@ -2063,12 +2061,16 @@ cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16
                                            flash_planned_step_tiles<KeyBlock, Panels, false>;
     constexpr auto bytes = planned_decode_smem<KeyBlock, Panels>();
     if (const auto status = flash_smem::reserve<bytes>(kernel); status != cudaSuccess) return status;
-    kernel<<<dim3(d.kv_heads, plan.tiles, plan.splits), 128U, bytes, stream>>>(d, shape, images, lanes, planning);
+    // A full-window replay has no descriptor buffer. Resolve the host spans here.
+    const auto* tiles = planning.one_full_window ? nullptr : planning.tiles.data();
+    auto* workspace = lanes.split.workspace.data();
+    const auto partial_rows = planning.requests.partial_rows(lanes.lanes.lanes);
+    kernel<<<dim3(d.kv_heads, plan.tiles, plan.splits), 128U, bytes, stream>>>(
+        d, shape, images, lanes, tiles, workspace, partial_rows, planning.direct_bf16_output);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess || plan.splits == 1U) return status;
     merge_planned_step_tiles<<<dim3(d.heads, lanes.lanes.lanes), d.head_dim, 0, stream>>>(
-        d, images, lanes.lanes, lanes.split.workspace.data(), planning.requests.partial_rows(lanes.lanes.lanes),
-        planning.one_full_window);
+        d, images, lanes.lanes, workspace, partial_rows, planning.one_full_window);
     return cudaGetLastError();
 }
 

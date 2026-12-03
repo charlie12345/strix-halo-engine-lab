@@ -811,37 +811,55 @@ __global__ void kv_store_prepared_step_lanes_kernel(AttentionDims d, PreparedBf1
                         lane.prepared.wrapped);
 }
 
+// The step columns and the tile writer both belong to the device.
+template <class Emit>
+__device__ unsigned describe_step_decode_tiles(const state::LaneView& lanes, unsigned tile_rows, Emit emit) {
+    unsigned tiles = 0U;
+    for (unsigned first = 0U; first < lanes.lanes;) {
+        if (!state::lane_writes(lanes, first)) {
+            ++first;
+            continue;
+        }
+        const unsigned window_rows = state::lane_window_rows(lanes, first);
+        for (unsigned offset = 0U; offset < window_rows;) {
+            const unsigned rows = min(tile_rows, window_rows - offset);
+            emit(tiles++, attn::DecodeRequestTile{first + offset, rows});
+            offset += rows;
+        }
+        first += window_rows;
+    }
+    return tiles;
+}
+
 // The attention launch depends on all cache stores, so one store CTA can
 // also publish the compact descriptors without adding a graph node.
 __global__ void kv_store_planned_step_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                                                 PreparedBf16StepLanes lanes, attn::DecodePlan plan, PreparedBf16DecodePlanning planning,
+                                                 PreparedBf16StepLanes lanes, attn::DecodePlan plan,
+                                                 attn::DecodeRequestTile* tiles, float* row_map, std::uint16_t* direct_bf16_output,
                                                  bool overlap) {
     resident_tail::enter_if(overlap);
     if (blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U) {
         unsigned partial_row = 0U;
-        const auto count = attn::describe_decode_tiles(lanes.lanes.lanes, plan.tile_rows,
-            [&](unsigned row) { return state::lane_writes(lanes.lanes, row); },
-            [&](unsigned row) { return state::lane_continues_window(lanes.lanes, row); },
+        const auto count = describe_step_decode_tiles(lanes.lanes, plan.tile_rows,
             [&](unsigned index, attn::DecodeRequestTile tile) {
                 if (index >= plan.tiles) return;
-                planning.tiles.data()[index] = tile;
-                if (plan.splits > 1U) {
-                    auto* row_map = lanes.split.workspace.data() + lanes.lanes.lanes;
+                tiles[index] = tile;
+                if (row_map) {
                     for (unsigned row = 0U; row < tile.live_rows; ++row)
                         row_map[tile.first_row + row] = static_cast<float>(partial_row + row);
                     partial_row += tile.live_rows;
                 }
             });
-        for (unsigned index = count; index < plan.tiles; ++index) planning.tiles.data()[index] = {};
+        for (unsigned index = count; index < plan.tiles; ++index) tiles[index] = {};
     }
     const unsigned row = blockIdx.y;
     if (!state::lane_writes(lanes.lanes, row)) {
         const unsigned group = d.heads / d.kv_heads;
         const unsigned width = d.head_dim * group;
         const auto offset = (std::size_t{row} * d.heads + blockIdx.x * group) * d.head_dim;
-        if (planning.direct_bf16_output) {
+        if (direct_bf16_output) {
             for (unsigned col = threadIdx.x; col < width; col += blockDim.x)
-                planning.direct_bf16_output[offset + col] = 0U;
+                direct_bf16_output[offset + col] = 0U;
         } else {
             for (unsigned col = threadIdx.x; col < width; col += blockDim.x)
                 images.out[offset + col] = 0.0F;
@@ -1273,8 +1291,10 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
 
     const auto threads = d.head_dim < 256U ? d.head_dim : 256U;
     const dim3 grid(d.kv_heads, lanes.lanes.lanes);
+    auto* row_map = plan.splits > 1U ? lanes.split.workspace.data() + lanes.lanes.lanes : nullptr;
     auto status = plan.matrix_rows != 0U && !planning.one_full_window ?
-        resident_tail::launch_step(kv_store_planned_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes, plan, planning) :
+        resident_tail::launch_step(kv_store_planned_step_lanes_kernel, grid, threads, 0, stream,
+            d, shape, images, lanes, plan, planning.tiles.data(), row_map, planning.direct_bf16_output) :
         resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes);
     if (status == cudaSuccess)
         status = lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout, plan, planning);

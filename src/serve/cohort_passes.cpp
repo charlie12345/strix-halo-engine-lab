@@ -11,9 +11,9 @@ bool wide_cohort_rows_enabled() {
     return envcfg::flag("STRIX_SERVE_WIDE_ROWS", true);
 }
 
-unsigned bind_wide_cohort_rows(unsigned rows, unsigned wide_rows, bool explicit_rows, const char* unavailable) {
-    constexpr auto setting = "STRIX_SERVE_WIDE_ROWS";
-    if (!envcfg::parse_flag(envcfg::lookup_unrecorded(setting), false) || rows == wide_rows) return rows;
+unsigned bind_wide_cohort_rows(const char* setting, unsigned rows, unsigned wide_rows, bool explicit_rows,
+                               const char* unavailable) {
+    if (!envcfg::flag(setting, false) || rows == wide_rows) return rows;
     if (explicit_rows) unavailable = "explicit-packed-rows";
     if (unavailable == nullptr) return wide_rows;
     profile::record_decline({setting, std::to_string(wide_rows), std::to_string(rows),

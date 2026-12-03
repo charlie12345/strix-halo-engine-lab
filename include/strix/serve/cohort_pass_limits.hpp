@@ -11,8 +11,10 @@ namespace strix::serve {
 
 // Only native routes whose arithmetic is width invariant bind this setting.
 [[nodiscard]] bool wide_cohort_rows_enabled();
-// An opt-in width can replace a default while retaining an explicit width or a route's fixed geometry.
-[[nodiscard]] unsigned bind_wide_cohort_rows(unsigned rows, unsigned wide_rows, bool explicit_rows,
+// An opt-in width can replace a default while retaining an explicit width or a route's fixed geometry. The engine names
+// its own opt-in `setting` (default off): STRIX_SERVE_WIDE_ROWS is default-on for the engines that bound it, and one
+// switch never carries two defaults.
+[[nodiscard]] unsigned bind_wide_cohort_rows(const char* setting, unsigned rows, unsigned wide_rows, bool explicit_rows,
                                               const char* unavailable = nullptr);
 
 // Candidate for wide packed serving. The slot reservation is independent of

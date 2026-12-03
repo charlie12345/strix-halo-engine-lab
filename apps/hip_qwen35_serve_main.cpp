@@ -117,7 +117,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
-    o.engine.packed_rows = sv::bind_wide_cohort_rows(o.engine.packed_rows, 64U, explicit_packed_rows,
+    o.engine.packed_rows = sv::bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", o.engine.packed_rows, 64U, explicit_packed_rows,
         o.tensor_pair ? "fixed-tensor-pair-width" : nullptr);
     if (!q::HipEngine::supports_packed_rows(o.engine.packed_rows))
         throw std::invalid_argument("--packed-rows expects 16, 32 or 64");

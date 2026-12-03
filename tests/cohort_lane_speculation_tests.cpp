@@ -1176,12 +1176,12 @@ void test_opt_in_serving_bindings() {
     for (const auto* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
         const bool on = setting != nullptr && setting[0] == '1';
         const ScopedEnv lane_spec("STRIX_SERVE_LANE_SPEC", setting);
-        const ScopedEnv wide_rows("STRIX_SERVE_WIDE_ROWS", setting);
+        const ScopedEnv wide_rows("STRIX_QWEN_HIP_WIDE_ROWS", setting);
         check(bind_lane_spec_opt_in(legacy) == on, "Flash HIP lane pricing is explicit");
         check(!bind_lane_spec_opt_in(legacy, "requires-shared-cohort-route"), "Flash HIP private route stays incumbent");
-        check(bind_wide_cohort_rows(16U, 64U, false) == (on ? 64U : 16U), "dense HIP keeps the off width");
-        check(bind_wide_cohort_rows(32U, 64U, true) == 32U, "dense HIP keeps explicit --packed-rows");
-        check(bind_wide_cohort_rows(16U, 64U, false, "fixed-tensor-pair-width") == 16U,
+        check(bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", 16U, 64U, false) == (on ? 64U : 16U), "dense HIP keeps the off width");
+        check(bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", 32U, 64U, true) == 32U, "dense HIP keeps explicit --packed-rows");
+        check(bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", 16U, 64U, false, "fixed-tensor-pair-width") == 16U,
               "dense HIP tensor pair keeps its native width");
     }
     {

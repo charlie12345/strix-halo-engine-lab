@@ -388,6 +388,8 @@ public:
         if constexpr (kSlotGroups) {
             if (!emits_first_) return decoder_->prefill_group_capacity();  // the plain route's grouped prompt pass
         }
+        if constexpr (requires { decoder_->prefill_group_refusal(); })
+            return PrefillGroupCapacity::refused(decoder_->prefill_group_refusal());
         return CohortBackend::prompt_group_capacity();
     }
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override {

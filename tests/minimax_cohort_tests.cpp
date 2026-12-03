@@ -360,7 +360,8 @@ void collect(sv::CohortDecoder& decoder, std::vector<sv::CohortResult>& results)
 
 // Both ranks through the production assembly (make_lead / follow) over one pipe.
 void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false,
-              unsigned group_width = 0, bool slot_owner = false, bool sample_greedy_logits = false) {
+              unsigned group_width = 0, bool slot_owner = false, bool sample_greedy_logits = false,
+              bool group_requested = false) {
     const std::uint64_t cap = options.capacity;
     Pipe pipe;
     const auto slots = options.lane_spec == sv::PairLaneSpec::legacy ? kSlots : static_cast<std::uint32_t>(reqs.size());
@@ -381,6 +382,7 @@ void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Op
     try {
         auto lead = mc::make_lead(run.rank0, run.rank0, slots, options);
         auto config = mc::config(cap, windows, slots, options.lane_spec);
+        if (group_requested) config.prompt_group.explicit_mode = true;
         if (options.lane_spec != sv::PairLaneSpec::legacy) config.context_draft = false;
         sv::CohortDecoder decoder(*lead.replica, std::move(config));
         for (const auto& r : reqs) decoder.submit(r);
@@ -919,6 +921,19 @@ void pair_grouped() {
                                 std::to_string(n) + ", " + std::to_string(run.rank0.groups.size()) + " calls)");
         std::cout << tag << run.rank0.groups.size() << " grouped call(s), " << grouped << " members, " << solo << " solo\n";
     }
+    {
+        const auto reqs = requests(8, 0U, false);
+        Run burst;
+        auto options = opts(256, false);
+        options.lane_spec = sv::PairLaneSpec::plain;
+        run_pair(burst, reqs, options, false, 4U, false, false, true);
+        check(burst.follower_error.empty() && burst.rank0.trace == burst.rank1.trace &&
+              burst.rank0.groups == std::vector<std::uint32_t>{8U}, "MiniMax opt-in all-arrived C8 uses one group dispatch");
+        check(burst.results.size() == reqs.size(), "MiniMax opt-in C8 finishes every request");
+        for (std::size_t i = 0; i < std::min(reqs.size(), burst.results.size()); ++i)
+            check(burst.results[i].error.empty() && burst.results[i].ids == solo_greedy(reqs[i], 256),
+                  "MiniMax opt-in C8 keeps the solo IDs");
+    }
     {  // sampled lanes read their member row: the same ids as the ungrouped route
         const auto reqs = requests(6, 2U, false);
         Run grouped, plain;
@@ -992,8 +1007,13 @@ void decoder_contract() {
     check(decoder.frontier(0U) == 0U, "decoder: release resets the slot");
     check(decoder.prefill_group_capacity().members == 0U, "decoder: no engine unit, no groups");
     engine.width = 4U;
-    check(decoder.prefill_group_capacity().members == 2U && decoder.prefill_group_capacity().passes == 1U,
+    const auto capacity = decoder.prefill_group_capacity();
+    check(capacity.members == 2U && capacity.passes == 1U,
           "decoder: group capacity = the lanes, units of the engine width");
+    check(capacity.for_schedule(false, true).burst_rows == 0U &&
+          capacity.for_schedule(false, true, true, 80U).burst_rows == 80U &&
+          capacity.for_schedule(false, false, true).burst_rows == 0U,
+          "MiniMax burst uses the native group limit and honors both controls");
     check(decoder.prefill_route_class(20U) == mc::kRouteGroup && decoder.prefill_route_class(48U) == mc::kRouteSolo &&
               decoder.prefill_route_class(65U) == mc::kRouteSolo,
           "decoder: route class (one EXL3 chunk groups)");

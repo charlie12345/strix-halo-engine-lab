@@ -330,6 +330,32 @@ void test_group() {
     check(solo_dec.take_finished().size() == reqs.size() && solo_ops.group_passes == 0U, name + ": no capacity, no groups");
 }
 
+void test_opt_in_prefill_burst() {
+    auto cfg = config(8U, 0U);
+    cfg.group = {.members = 8U, .rows = 1024U, .member_rows = 512U};
+    cfg.group_policy = cfg.group_policy.sized_to_pass(1024U);
+    cfg.group_policy.explicit_mode = true;
+    FakeOps ops(8U);
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    const auto cap = backend->prompt_group_capacity();
+    check(cap.for_schedule(false, true).burst_rows == 0U &&
+          cap.for_schedule(false, true, cfg.group_policy.requested_grouping()).burst_rows == 1024U,
+          "DS41 burst uses the agreed device pass only when requested");
+    CohortDecoder dec(*backend, ds::ds41_cohort_scheduling(cfg));
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+        reqs.push_back(request(i, prompt_of(347U, i + 3U), 4U));
+        dec.submit(reqs.back());
+    }
+    dec.run();
+    const auto results = dec.take_finished();
+    check(results.size() == 8U && ops.group_passes == 4U && ops.group_members == 8U,
+          "DS41 C8 uses four passes with two 347-row prompts");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(reqs.at(result.id).prompt, 4U),
+              "DS41 opt-in C8 keeps the solo IDs");
+}
+
 CohortRetention retention() {
     CohortRetention ret;
     ret.identity = {"deepseek-v4.1-fake", "exact", "ds41-attention-state-v1", 1};
@@ -877,6 +903,7 @@ int main() {
     test_decode_overlap(8U, 7U);
     test_concurrent(0);
     test_group();
+    test_opt_in_prefill_burst();
     test_concurrent(7);
     test_home();
     test_burst_prefix(true);

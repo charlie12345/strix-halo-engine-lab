@@ -98,13 +98,36 @@ and state for that request.
 
 ## Grouped prompt prefill
 
-DeepSeek V4.1's HIP pair and Inkling 2 Mini's HIP resident server enable automatic grouped
-prompt prefill in all three tiers where the route qualifies. Waiting whole short prompts of
-the same route class can share a pass with separate state and a bounded row budget. DeepSeek
-negotiates the common capacity across ranks. Inkling groups on the eligible BF16 prompt path.
-An ineligible prompt runs separately. Start with `STRIX_SERVE_PREFILL_GROUP=0` to serve
-prompts separately, or use the `STRIX_SERVE_PREFILL_GROUP_MEMBERS` and
-`STRIX_SERVE_PREFILL_GROUP_ROWS` limits to bound a group.
+Waiting short prompts can share a pass when their solo arithmetic classes and
+the executor's limits allow it. DeepSeek V4.1 negotiates the common capacity
+across ranks. Inkling 2 Mini groups on the eligible BF16 prompt path. Each
+member keeps its own positions, KV, history, draft inputs and score row.
+
+An EXACT group must preserve each request's complete generated token IDs
+under the same execution identity, prompt, sampling settings and seed. The group
+must also preserve each member's committed state and final logits bit for bit
+against its solo pass. The executor declines a group when widening its pass
+would select an unqualified arithmetic form.
+
+Set `STRIX_SERVE_PREFILL_GROUP=0` for the solo comparison or `auto` to explicitly
+request grouping. The `_MEMBERS` and `_ROWS` suffixes bound the number of members
+and total rows. `STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS` sets the exclusive limit
+on a member's prompt rows. An explicit limit takes precedence over pass sizing.
+The executor's physical capacity and route constraints still apply. The
+`strix-prefill-group/v1` receipt reports the effective limits or the reason for
+solo service.
+
+MiniMax, GLM and DeepSeek V4.1 cohort servers can use the executor's cold burst
+window with an explicit group setting. Set `STRIX_SERVE_BURST_ADMISSION=0` to
+compare ordinary group admission with the burst window disabled. The same
+explicit group settings make the Qwen CUDA servers size the policy to their
+admitted pass. ERNIE layer pairs report a single-prompt executor. Single-rank
+ERNIE uses its local group capacity.
+
+For the resident Inkling tap gate, `STRIX_SERVE_GROUP_TAPS_REFUSE` takes
+precedence over the compatibility alias `STRIX_INKLING_GROUP_TAPS_REFUSE`.
+Integer prefill projections run solo, including when
+`STRIX_INK_PREFILL_BATCH=1` requests sliced groups.
 
 ## Replica routing
 

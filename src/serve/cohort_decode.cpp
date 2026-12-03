@@ -540,19 +540,17 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
                      lane_cost_mode(lane_spec.cost_policy), lane_spec.max_live,
                      lane_spec_rows_, backend_.max_batch_verify_rows());
     }
-    // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
+    // A provisional executor window can opt in through an explicit grouping request.
+    const auto& group_policy = config_.prompt_group;
+    const auto capacity = backend_.prompt_group_capacity();
+    const bool requested = group_policy.requested_grouping();
+    const bool burst_default = config_.burst_admission ||
+        (requested && capacity.burst_requires_group_request && capacity.burst_rows != 0U);
     config_.burst_admission =
-        env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", config_.burst_admission ? 1U : 0U, 0U, 1U) != 0U;
-    if (config_.prompt_group.groups()) {
-        const auto group = backend_.prompt_group_capacity()
-            .for_schedule(config_.prompt_group_one_pass, config_.burst_admission);
-        if (group.members != 1U || group.burst_rows != 0U)
-            std::fprintf(stderr,
-                "strix-prefill-group/v1 members=%llu rows=%llu passes=%u burst_rows=%u burst=%u reason=%s\n",
-                static_cast<unsigned long long>(std::min<std::uint64_t>({group.members, config_.prompt_group.max_members, n})),
-                static_cast<unsigned long long>(std::min<std::uint64_t>(group.rows, config_.prompt_group.max_rows)),
-                group.passes, group.burst_rows, static_cast<unsigned>(config_.burst_admission), group.reason);
-    }
+        env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", burst_default ? 1U : 0U, 0U, 1U) != 0U;
+    const auto group = capacity.for_schedule(config_.prompt_group_one_pass, config_.burst_admission,
+                                             requested, group_policy.max_rows);
+    report_prefill_group(group_policy, group, n, config_.burst_admission);
     // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());
@@ -1338,14 +1336,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // stay within the backend's limits). Riding lanes take no part in the prompt service below.
     const bool grouping = config_.prompt_group.groups();
     const auto capacity = grouping ? backend_.prompt_group_capacity()
-        .for_schedule(config_.prompt_group_one_pass, config_.burst_admission) : PrefillGroupCapacity{};
+        .for_schedule(config_.prompt_group_one_pass, config_.burst_admission,
+                      config_.prompt_group.requested_grouping(), config_.prompt_group.max_rows) : PrefillGroupCapacity{};
     const bool burst_window = capacity.burst_rows != 0U && capacity.members >= 2U;
     const bool group_before_ride = burst_window && config_.burst_admission &&
         std::none_of(lanes_.begin(), lanes_.end(), [](const auto& lane) {
             return lane && lane->prompt_left() == 0 && lane->decoded;
         });
-    const bool resident_burst = group_before_ride && capacity.burst_requires_admission;
-    if (!resident_burst) round.grouped_burst_through.reset();
+    const bool cold_burst = group_before_ride && capacity.burst_requires_admission;
+    if (!cold_burst) round.grouped_burst_through.reset();
     const ForwardPromptRows fwd = config_.forward_prompts && !config_.uniform_verify_windows
         ? backend_.forward_prompt_rows() : ForwardPromptRows{};
     const auto step_token_cap = config_.max_num_batched_tokens == 0U
@@ -1493,7 +1492,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool burst_follow = lane_decoding && std::ranges::all_of(step_lanes, [&](const StepLane& entry) {
         return entry.prompt || !lanes_[entry.lane]->decoded;
     });
-    const bool cold_burst_follow = resident_burst && burst_follow;
+    const bool cold_burst_follow = cold_burst && burst_follow;
     const auto in_burst = [&](const Lane& lane) {
         return !cold_burst_follow || !round.grouped_burst_through || lane.order <= *round.grouped_burst_through;
     };
@@ -1542,7 +1541,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool token_limited = config_.max_num_batched_tokens != 0U;
     // Lanes waiting on their very first decode do not spend anchors in a
     // standalone burst pass. The accounting below defers their decode if needed.
-    const auto prompt_room = token_limited && (!resident_burst || chunked_step)
+    const auto prompt_room = token_limited && (!cold_burst || chunked_step)
         ? step_token_cap - static_cast<std::uint32_t>(plan.decode_lanes.size()) : step_token_cap;
     // Grouped prompts: when the planner's head is a whole short prompt, other whole short prompts that arrived after
     // it may share its pass (plan_prefill_group: arrival order, one route class, at most one slice of rows).
@@ -1605,12 +1604,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             }
             PrefillGroupPolicy policy = config_.prompt_group;
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, want));
-            plan_prefill_group(candidates, policy, PrefillGroupCost{}, std::numeric_limits<double>::infinity(),
-                               capacity, group);
+            if (const char* why = plan_prefill_group(candidates, policy, PrefillGroupCost{},
+                    std::numeric_limits<double>::infinity(), capacity, group);
+                why != nullptr && candidates.size() > 1U) report_prefill_group_refusal(why);
             // A final member can lack company after packing a burst into physical
             // passes. Finish a whole eligible prompt from the same admitted burst.
             const auto& first = candidates.front();
-            burst_tail = group.size() == 1U && group_window != 0U && resident_burst &&
+            burst_tail = group.size() == 1U && group_window != 0U && cold_burst &&
                 round.grouped_burst_through && h.order <= *round.grouped_burst_through &&
                 h.whole && first.rows < policy.short_rows && first.rows <= policy.max_rows &&
                 first.rows <= capacity.member_rows && capacity.accepts(first.route_class);
@@ -1659,7 +1659,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             return;
         }
         prompt_ms = now_ms() - t0;
-        if (resident_burst && !round.grouped_burst_through) {
+        if (cold_burst && !round.grouped_burst_through) {
             const auto newest = std::ranges::max_element(step_lanes, {}, &StepLane::order);
             round.grouped_burst_through = newest->order;
         }

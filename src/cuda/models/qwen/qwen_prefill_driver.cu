@@ -3221,25 +3221,47 @@ std::uint64_t Prefill::prefill_chunk(SessionId session, const std::vector<std::u
     return S.length;
 }
 
-std::uint32_t Prefill::prefill_group_rows(std::uint32_t member_rows) const noexcept {
+serve::PrefillGroupCapacity Prefill::prefill_group_capacity(std::uint32_t member_rows) const noexcept {
     const auto& m = *impl_;
-    if (!m.cfg.decode || m.cfg.export_state || m.tier || m.route_policy.enabled || m.cap < 16U) return 0U;
-    if (member_rows <= 16U) return 16U;  // the solo and shared pass both use exactly 16 padded rows
     const auto& forms = m.cfg.forms;
-    if (m.cfg.expert_narrow || m.cfg.expert_arithmetic != qwen_packs::ExpertArithmetic::incumbent ||
-        forms.hc_mma || forms.qsa_mma || forms.moe_mma || forms.ple_a8) return 0U;
-    // Above the decode-shaped forms, the incumbent prefill kernels use a single row-independent arithmetic.
-    return m.cap;
+    const serve::PrefillGroupRestriction restrictions[] = {
+        {!m.cfg.decode, "no-resident-decode-state"},
+        {m.cfg.export_state, "prefill-export-state"},
+        {m.tier != nullptr, "tiered-expert-residency"},
+        {m.route_policy.enabled, "alternate-route-storage"},
+    };
+    const serve::PrefillGroupRestriction tall[] = {
+        {m.cfg.expert_narrow.has_value(), "width-dependent-expert-arithmetic"},
+        {m.cfg.expert_arithmetic != qwen_packs::ExpertArithmetic::incumbent, "alternate-expert-arithmetic"},
+        {static_cast<bool>(m.cfg.prefill_allocation), "row-dependent-lowbit-prefill"},
+        {forms.hc_mma, "tall-group-hc-mma-unqualified"},
+        {forms.qsa_mma, "tall-group-qsa-mma-unqualified"},
+        {forms.moe_mma, "tall-group-moe-mma-unqualified"},
+        {forms.ple_a8, "tall-group-ple-a8-unqualified"},
+    };
+    return serve::padded_prefill_group_capacity(kMaxStepRows, m.cap, kFixedPrefillGroupRows, 8U,
+                                               member_rows, restrictions, tall);
+}
+
+std::uint32_t Prefill::prefill_group_rows(std::uint32_t member_rows) const noexcept {
+    return static_cast<std::uint32_t>(prefill_group_capacity(member_rows).rows);
 }
 
 void Prefill::prefill_group(std::span<const PrefillMember> members) {
     auto& m = *impl_;
-    if (members.size() < 2U || members.size() > kMaxStepRows ||
-        prefill_group_rows(members.front().rows) == 0U ||
-        m.cohort_open || m.pre_session || m.window || m.table_mode || m.qsa_cut || m.after_layer)
-        throw std::logic_error("prefill_group: incompatible engine or window");
-    const auto limit = prefill_group_rows(members.front().rows);
-    const bool short_form = members.front().rows <= 16U;
+    if (members.size() < 2U || members.size() > kMaxStepRows)
+        throw std::logic_error("prefill_group: invalid member count");
+    const auto capacity = prefill_group_capacity(members.front().rows);
+    if (capacity.members < 2U) {
+        serve::report_prefill_group_refusal(capacity.reason);
+        throw std::logic_error(std::string("prefill_group: ") + capacity.reason);
+    }
+    if (m.cohort_open || m.pre_session || m.window || m.table_mode || m.qsa_cut || m.after_layer) {
+        serve::report_prefill_group_refusal("incompatible-prefill-window");
+        throw std::logic_error("prefill_group: incompatible window");
+    }
+    const auto limit = capacity.rows;
+    const bool short_form = members.front().rows <= kFixedPrefillGroupRows;
     std::array<Segment, kMaxStepRows> segments{};
     std::uint32_t rows = 0, count = 0;
     for (const auto& member : members) {
@@ -3247,7 +3269,7 @@ void Prefill::prefill_group(std::span<const PrefillMember> members) {
         if (state.window_open || state.prefilling || member.end > member.tokens.size() || member.end > state.capacity ||
             member.from >= member.end || (member.from != 0 && member.from != state.length) ||
             member.rows == 0 || member.rows > member.end - member.from || member.rows > limit - rows ||
-            (member.rows <= 16U) != short_form ||
+            (member.rows <= kFixedPrefillGroupRows) != short_form ||
             std::any_of(segments.begin(), segments.begin() + count, [&](const auto& seg) { return seg.s == &state; }))
             throw std::invalid_argument("prefill_group: invalid prompt member");
         segments[count++] = {&state, m.tok_pinned + rows, member.from, member.rows, rows};
@@ -3263,7 +3285,7 @@ void Prefill::prefill_group(std::span<const PrefillMember> members) {
             std::memcpy(m.tok_pinned + seg.offset, member.tokens.data() + seg.p0,
                         std::size_t{seg.rows} * sizeof(std::uint32_t));
         }
-        m.run_block(segments.data(), count, std::max<std::uint32_t>(16U, round_up(rows, 8U)));
+        m.run_block(segments.data(), count, std::max(kFixedPrefillGroupRows, round_up(rows, 8U)));
         for (std::size_t i = 0; i < members.size(); ++i)
             m.prefill_draft(segments[i], members[i].tokens, members[i].end, false);
         ck(cudaStreamSynchronize(m.stream), "grouped prefill chunk");

@@ -1,3 +1,4 @@
+#include "strix/serve/prefill_group_rows.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_state.hpp"
@@ -223,12 +224,13 @@ int served_prefill_gate() {
 // Grouped prompt service: whole members packed in order into passes of at most one chunk; a prompt of at most the
 // tight-rows bound is alone only; a member of more than one chunk is refused.
 int prompt_group_gate() {
-    using namespace strix::inkling2;
-    static_assert(mini_group_route_class(10U) == 1U && mini_group_route_class(kMiniGroupSoloRows) == 1U &&
-                  mini_group_route_class(kMiniGroupSoloRows + 1U) == 0U && mini_group_route_class(8192U) == 0U);
-    const auto packed = [](std::initializer_list<std::size_t> rows, unsigned chunk) {
-        const std::vector<std::size_t> v(rows);
-        return mini_group_pass_members(v, chunk);
+    const auto packed = [](std::initializer_list<unsigned> lengths, unsigned chunk) {
+        if (std::ranges::any_of(lengths, [chunk](unsigned length) { return length == 0U || length > chunk; }))
+            return std::vector<unsigned>{};
+        std::vector<unsigned> counts;
+        for (const auto& pass : strix::serve::plan_prefill_group_rows(lengths, chunk, chunk))
+            counts.push_back(static_cast<unsigned>(pass.size()));
+        return counts;
     };
     using Counts = std::vector<unsigned>;
     // the burst of the receipt (4 x 666 and 4 x 1885 rows = 10,204): two 8192-row passes, 6 + 2 members
@@ -239,24 +241,6 @@ int prompt_group_gate() {
     if (packed({4096U, 17U}, 4096U) != Counts{1U, 1U}) return 23;
     if (!packed({40U, 8193U}, 8192U).empty() || !packed({40U, 0U}, 8192U).empty()) return 24;
     if (!packed({}, 8192U).empty()) return 25;
-    // Grouping admission (both backends): a lane count of two or more on the emits-first served route, and none of the
-    // reasons a prompt row would differ from its solo call; the first reason in order wins.
-    MiniGroupFacts facts;
-    facts.emits_first_route = true;
-    facts.decode_rows = 16U;
-    if (mini_group_refusal(facts) != nullptr) return 31;
-    auto refused = [&](auto set) {
-        auto f = facts;
-        set(f);
-        return std::string_view(mini_group_refusal(f) ? mini_group_refusal(f) : "");
-    };
-    if (refused([](auto& f) { f.emits_first_route = false; }) != "held-back-route") return 32;
-    if (refused([](auto& f) { f.decode_rows = 1U; }) != "one-slot") return 33;
-    if (refused([](auto& f) { f.lowbit_timing = true; }) != "per-chunk-lowbit-arithmetic") return 34;
-    if (refused([](auto& f) { f.compact_prompt_weights = true; }) != "compact-prompt-weights") return 35;
-    if (refused([](auto& f) { f.integer_class = true; }) != "integer-prefill-class") return 36;
-    if (refused([](auto& f) { f.narrow_expert_image = true; }) != "narrow-expert-image") return 37;
-    if (refused([](auto& f) { f.emits_first_route = false; f.integer_class = true; }) != "held-back-route") return 39;
     std::size_t total = 0;
     for (const auto n : packed({100U, 200U, 300U, 4000U, 17U, 1000U, 3500U}, 4096U)) total += n;
     return total == 7U ? 0 : 26;

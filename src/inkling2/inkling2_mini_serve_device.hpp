@@ -354,21 +354,19 @@ inline MiniServeCohort make_mini_device_cohort(
                     resident.set_prompt_fp8_attention(mini_prompt_fp8_attention(selected));
                     static_cast<void>(resident.set_dense_a4w4(mini_dense_a4w4(selected)));
                 };
-                // Route classification and execution resolve the same request. Integer prompts keep their solo pass.
-                decoder->set_prompt_integer_rows([select_prompt](std::uint64_t tokens, std::uint64_t positions) {
+                decoder->bind_prompt_group_arithmetic([select_prompt](std::uint64_t tokens, std::uint64_t positions) {
                     profile::Resolution selected;
-                    const auto activations = select_prompt(tokens, positions, false, &selected);
-                    return activations != moe_core::grouped_w4a4::Activations::bf16 ||
-                           mini_prompt_fp8_attention(selected) || (kServeHip && mini_dense_a4w4(selected) != 0U);
+                    const auto experts = select_prompt(tokens, positions, false, &selected);
+                    const auto dense = mini_dense_a4w4(selected);
+                    const bool fp8_attention = mini_prompt_fp8_attention(selected);
+                    return serve::PrefillGroupArithmetic{
+                        .identity = static_cast<std::uint32_t>(experts) | (dense << 8U) |
+                            (static_cast<std::uint32_t>(fp8_attention) << 16U),
+                        .integer_class = experts != moe_core::grouped_w4a4::Activations::bf16 || (kServeHip && dense != 0U),
+                        .fp8_attention = fp8_attention,
+                    };
                 });
-                if (opt.sliced_prefill && route) {
-                    decoder->set_sliced_prefill_group(true, [select_prompt](std::uint64_t tokens, std::uint64_t positions) {
-                        profile::Resolution selected;
-                        const auto experts = select_prompt(tokens, positions, false, &selected);
-                        return static_cast<std::uint32_t>(experts) | (mini_dense_a4w4(selected) << 8U) |
-                               (static_cast<std::uint32_t>(mini_prompt_fp8_attention(selected)) << 16U);
-                    });
-                }
+                decoder->set_sliced_prefill_group(opt.sliced_prefill && route);
             }
 #if !defined(__HIPCC__)
             decoder->set_packed_paged_attention_split(arithmetic.allow_width_dependent_trial(mode.paged &&

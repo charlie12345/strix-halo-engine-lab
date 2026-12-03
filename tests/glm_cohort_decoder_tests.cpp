@@ -650,6 +650,11 @@ void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = t
     auto sched = gs::glm_cohort_scheduling(cc);
     check(sched.prompt_group.groups(), name + ": grouping is on by default for eligible GLM prefill");
     check(sched.prompt_group.short_rows == gs::kGroupShortRows, name + ": the GLM short-prompt limit");
+    const auto cap = backend->prompt_group_capacity();
+    check(cap.for_schedule(false, true).burst_rows == 0U, name + ": default scheduling keeps the old group window");
+    check(cap.for_schedule(false, true, true, 512U).burst_rows == (supported ? std::min<std::uint64_t>(cap.rows, 512U) : 0U),
+          name + ": only the exact chunked MTP bootstrap offers a burst");
+    sched.prompt_group.explicit_mode = true;
     if (!on) sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
     sv::CohortDecoder dec(*backend, std::move(sched));
     const auto reqs = requests(n);

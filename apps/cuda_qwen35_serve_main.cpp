@@ -74,7 +74,7 @@ sv::CohortConfig schedule(q::CudaCohortBackend& backend, const Options& options)
     config.prompt_group = sv::PrefillGroupPolicy::from_env([](const char* name) {
         const auto* value = strix::envcfg::text(name);
         return std::string(value ? value : "");
-    });
+    }).sized_to_pass_if_requested(backend.rows_per_forward());
     config.burst_admission = config.prompt_group.groups();
     config.forward_prompts = options.mixed;
     config.context_draft = options.draft;

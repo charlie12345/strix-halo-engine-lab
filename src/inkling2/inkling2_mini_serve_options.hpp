@@ -268,12 +268,11 @@ inline MiniPromptExecution mini_served_prompt_execution(MiniPromptExecution resi
 // _MEMBERS / _ROWS tighten the limits. `env(name)` returns the value or an empty string.
 template <class Env>
 inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, Env env, unsigned sliced_members = 0U) {
-    auto policy = serve::PrefillGroupPolicy::from_env(env, serve::PrefillGroupPolicy::Mode::automatic, chunk + 1U);
+    using Policy = serve::PrefillGroupPolicy;
     const bool sliced = sliced_members >= 2U;
-    if (sliced && env("STRIX_SERVE_PREFILL_GROUP_MEMBERS").empty()) policy.max_members = sliced_members;
-    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty())
-        policy.max_rows = (sliced ? std::min(policy.max_members, sliced_members) : kMiniGroupPasses) * chunk;
-    return policy;
+    const auto policy = Policy::from_env(env, Policy::Mode::automatic, chunk + 1U,
+                                         sliced ? sliced_members : Policy::kDefaultMaxMembers);
+    return policy.sized_to_pass(chunk, sliced ? std::min(policy.max_members, sliced_members) : kMiniGroupPasses);
 }
 inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, unsigned sliced_members = 0U) {
     return mini_serve_prompt_group(chunk, [](const char* name) -> std::string {

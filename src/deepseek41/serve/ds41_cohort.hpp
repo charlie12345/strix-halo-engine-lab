@@ -156,7 +156,9 @@ public:
         return next;
     }
     // Grouped whole prompts (fresh slots): ONE device pass; each member's state and first id equal its solo prefill.
-    [[nodiscard]] ::strix::serve::PrefillGroupCapacity prefill_group_capacity() const { return cfg_.group; }
+    [[nodiscard]] ::strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
+        return cfg_.group.with_opt_in_burst(cfg_.group.rows);
+    }
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const { return ops_.route_class(rows); }
     void prefill_group_first(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
                              std::span<std::uint32_t> firsts) {
@@ -549,9 +551,8 @@ private:
     config.prompt_slice = c.capacity;
     config.prompt_share = 0.0;
     config.burst_admission = true;
-    // grouped whole short prompts (the private lead's prefill_group): the agreed policy, off without a group capacity
+    // Use the pair's agreed policy and let the capacity report any executor refusal.
     config.prompt_group = c.group_policy;
-    if (c.group.members < 2U) config.prompt_group.mode = ::strix::serve::PrefillGroupPolicy::Mode::off;
     // requests of a burst sharing a prompt prefix (the same document, edit C8): the first reads it, the others restore
     // its checkpoint at the last shared block boundary (the private lead served them from its prefix cache)
     config.burst_prefix_rows = c.prefix_block;

@@ -438,40 +438,35 @@ void ResidentDecoder<Binding>::forward_slots_with_prompts(std::span<const serve:
 template <class Binding>
 void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slots, std::span<const std::span<const unsigned>> prompts,
                          std::span<unsigned> tops) {
-    if (const char* why = group_refusal())
+    if (const char* why = group_refusal(true)) {
+        report_prefill_group_refusal(why);
         throw std::logic_error(std::string("resident decoder: grouped prefill refused: ") + why);
-    if (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected())
-        throw std::logic_error("resident decoder: grouped prefill requires the BF16 prompt route");
+    }
     const std::size_t members = slots.size();
     if (members < 2U || members != prompts.size() || members != tops.size() || members > decode_rows_)
         throw std::invalid_argument("resident decoder: invalid prompt group size");
-    std::vector<std::size_t> rows(members);
+    std::vector<unsigned> rows(members);
     for (std::size_t m = 0; m < members; ++m) {
-        rows[m] = prompts[m].size();
-        if (rows[m] <= Model::group_solo_rows || rows[m] > prefill_rows_)
+        const auto length = prompts[m].size();
+        if (length <= Model::group_solo_rows || length > prefill_rows_) {
+            report_prefill_group_refusal(length <= Model::group_solo_rows ? "tight-prefill-rows" : "member-row-capacity");
             throw std::logic_error("resident decoder: a group member must be one solo chunk of more than the tight rows");
+        }
+        rows[m] = static_cast<unsigned>(length);
         if (std::ranges::find(slots.first(m), slots[m]) != slots.begin() + static_cast<std::ptrdiff_t>(m))
             throw std::invalid_argument("resident decoder: duplicate slot in a prompt group");
     }
-    std::vector<serve::PrefillGroupPass> passes;
+    // A cut of a whole pass width keeps each member in one pass on the incumbent route.
+    unsigned alignment = prefill_rows_;
     if (sliced_prefill_group_) {
-        const std::vector<unsigned> lengths(rows.begin(), rows.end());
 #if defined(__HIPCC__)
         constexpr auto tile_rows = attn_core::dense::positions_per_block<AttentionProjectedPolicy>();
-        passes = serve::plan_prefill_group_rows(lengths, prefill_rows_, std::min(tile_rows, prefill_rows_));
+        alignment = std::min(tile_rows, prefill_rows_);
 #else
-        passes = serve::plan_prefill_group_rows(lengths, prefill_rows_);
+        alignment = 1U;
 #endif
-    } else {
-        std::size_t first = 0U;
-        for (const auto count : Model::group_pass_members(rows, prefill_rows_)) {
-            auto& pass = passes.emplace_back();
-            pass.reserve(count);
-            for (std::size_t m = first; m < first + count; ++m)
-                pass.push_back({m, 0U, static_cast<unsigned>(rows[m])});
-            first += count;
-        }
     }
+    const auto passes = plan_prefill_group_rows(rows, prefill_rows_, alignment);
     for (std::size_t m = 0; m < members; ++m) {
         reset_slot(slots[m]);
         validate_inputs(slots_.at(slots[m])->state(), prompts[m], {});

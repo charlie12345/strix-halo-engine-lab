@@ -236,49 +236,4 @@ inline constexpr unsigned kMiniGroupSoloRows = 16U;
 // two of eight burst prompts there). The trade: the burst's first ids arrive together, after the whole group work.
 inline constexpr unsigned kMiniGroupPasses = 8U;
 
-// Route class of a prompt of `rows` rows for grouping: 1 = alone only (tight-rows body), 0 = groupable.
-constexpr unsigned mini_group_route_class(unsigned long long rows) noexcept { return rows <= kMiniGroupSoloRows ? 1U : 0U; }
-
-// What decides whether a decoder may group whole prompts (both backends): the served route lever with the emits-first
-// prompt route, a cohort of at least two lanes, and every prompt row being the EXACT BF16 row of the solo call.
-struct MiniGroupFacts {
-    bool emits_first_route = false;       // served route lever admitted and the prompt route emits first
-    unsigned decode_rows = 0;             // cohort lanes
-    bool lowbit_timing = false;           // per-chunk low-bit arithmetic choice
-    bool compact_prompt_weights = false;  // compact weights serve prompt rows
-    bool integer_class = false;           // a lossy integer prefill class is selected (HIP IU4, CUDA W4A4)
-    bool narrow_expert_image = false;
-};
-
-// Why grouped prompt prefill is off (nullptr: it may group). Same reasons and order on HIP and CUDA.
-constexpr const char* mini_group_refusal(const MiniGroupFacts& facts) noexcept {
-    if (!facts.emits_first_route) return "held-back-route";
-    if (facts.decode_rows < 2U) return "one-slot";
-    if (facts.lowbit_timing) return "per-chunk-lowbit-arithmetic";
-    if (facts.compact_prompt_weights) return "compact-prompt-weights";
-    if (facts.integer_class) return "integer-prefill-class";
-    if (facts.narrow_expert_image) return "narrow-expert-image";
-    return nullptr;
-}
-
-// Whole members, in order, packed into passes of at most `chunk` rows: the member count of each pass (a pass never
-// splits a member; a member of more than `chunk` rows is refused with an empty result).
-inline std::vector<unsigned> mini_group_pass_members(std::span<const std::size_t> rows, unsigned chunk) {
-    std::vector<unsigned> passes;
-    std::size_t used = 0;
-    unsigned count = 0;
-    for (const auto n : rows) {
-        if (n == 0U || n > chunk) return {};
-        if (count != 0U && used + n > chunk) {
-            passes.push_back(count);
-            used = 0;
-            count = 0;
-        }
-        used += n;
-        ++count;
-    }
-    if (count != 0U) passes.push_back(count);
-    return passes;
-}
-
 }  // namespace strix::inkling2

@@ -86,7 +86,7 @@ ArmResult run_arm(q::CudaCohortBackend& be, const std::vector<sv::CohortRequest>
     cfg.prompt_group = sv::PrefillGroupPolicy::from_env([](const char* name) {
         const auto* value = strix::envcfg::text(name);
         return std::string(value ? value : "");
-    }, sv::PrefillGroupPolicy::Mode::off);
+    }, sv::PrefillGroupPolicy::Mode::off).sized_to_pass_if_requested(be.rows_per_forward());
     cfg.burst_admission = cfg.prompt_group.groups();
     sv::CohortDecoder dec(be, cfg);
     ArmResult a;

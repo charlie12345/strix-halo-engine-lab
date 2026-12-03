@@ -19,6 +19,7 @@
 #include "strix/cuda/qwen_mtp_diagnostic.hpp"
 #include "strix/qwen_weight_packs.hpp"
 #include "strix/lever.hpp"
+#include "strix/serve/prefill_group.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,8 @@
 namespace strix::weight { class PrefillAllocation; }
 
 namespace strix::cuda::qwen_prefill {
+
+inline constexpr std::uint32_t kFixedPrefillGroupRows = 16U;
 
 struct Config {
     std::string model_gguf;            // production UD-Q4_K_XL merged GGUF
@@ -342,6 +345,7 @@ public:
     std::uint64_t prefill_chunk(SessionId session, const std::vector<std::uint32_t>& tokens, std::uint64_t position,
                                 std::uint64_t from, std::uint32_t max_rows);
     // Independent prompt chunks using the same prefill kernel form as their solo calls.
+    [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity(std::uint32_t member_rows) const noexcept;
     [[nodiscard]] std::uint32_t prefill_group_rows(std::uint32_t member_rows = 1U) const noexcept;
     void prefill_group(std::span<const PrefillMember> members);
     // Prefill overlap (decode-first serving): a second set of block buffers and its own stream, so a prefill chunk of a

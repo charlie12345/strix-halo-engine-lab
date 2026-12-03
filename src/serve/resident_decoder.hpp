@@ -121,7 +121,6 @@ class ResidentDecoder {
     using ForwardWorkspace = typename Model::ForwardWorkspace;
     using TapPlan = typename Model::TapPlan;
     using HeadReason = typename Model::HeadReason;
-    using GroupFacts = typename Model::GroupFacts;
     using WeightPlan = typename Model::WeightPlan;
     using Weights = typename Model::Weights;
     using TargetTensorWeights = typename Model::TargetTensorWeights;
@@ -772,7 +771,9 @@ public:
     }
 
     [[nodiscard]] bool co_forward_prompt_eligible(const serve::CohortPrefillScope& scope) const {
-        return co_forward_enabled_ && (!prompt_integer_rows_ || !prompt_integer_rows_(scope.prompt_rows, scope.positions));
+        if (!co_forward_enabled_) return false;
+        const auto arithmetic = group_arithmetic(scope.prompt_rows, scope.positions);
+        return !arithmetic.integer_class && !arithmetic.fp8_attention;
     }
 
     // One resident prefill-form layer walk. The shared binding supplies the flat
@@ -784,8 +785,8 @@ public:
     // Grouped emits-first prefill (serve::FixedKvCohort::prefill_group, serve::plan_prefill_group): whole waiting prompts
     // run their layers as ONE work, so every dense matrix and routed expert is read once for all members' rows.
     //  - A member is exactly one solo call chunk (rows <= the call chunk, no tail rule splits it) and has more than
-    //    Model::group_solo_rows rows (its solo pass takes the tile body, as the group's pass does); route class 1 = alone.
-    //  - Members are packed whole, in order, into passes of at most one call chunk (Model::group_pass_members); each pass is
+    //    Model::group_solo_rows rows (its solo pass takes the tile body, as the group's pass does).
+    //  - Members are packed whole, in order, into passes of at most one call chunk; each pass is
     //    one packed forward (the decode lanes' append_batch) of kind prefill. Each member's attention stage runs as its own
     //    solo chunk (Backend::attention_batch), its convolution histories and KV rows are its own, and its
     //    first id comes from the one-row head of its last row, the head its solo call's last chunk runs (screened pick
@@ -793,41 +794,33 @@ public:
     //  - Score row r of the call is member r's last row (read_slot_logits(r)); a screened pick defers it like a lone pick.
     //  - Refused (capacity members 0) wherever a prompt row is not the EXACT BF16 row of the solo call: a per-chunk low-bit
     //    arithmetic choice, compact prompt weights, the integer prefill class, a narrow expert image, or the held-back
-    //    route (Model::group_refusal; the same rule on HIP and CUDA). Prefill records the taps on every bound plane.
-    // The incumbent route runs an integer prefill prompt alone (route class 2). The experimental sliced route admits
-    // same-arithmetic prompts, including W4A4/IU4A4, into shared passes. Every member keeps its own state and final head row.
-    void set_prompt_integer_rows(std::function<bool(std::uint64_t, std::uint64_t)> rule) {
-        prompt_integer_rows_ = std::move(rule);
+    //    route (the same rule on HIP and CUDA). Prefill records the taps on every bound plane.
+    // Both routes keep integer prompts on their solo pass. The sliced experiment also
+    // keeps distinct supported projection identities in distinct groups.
+    void bind_prompt_group_arithmetic(std::function<PrefillGroupArithmetic(std::uint64_t, std::uint64_t)> rule) {
+        prompt_group_arithmetic_ = std::move(rule);
     }
-    void set_sliced_prefill_group(bool selected,
-        std::function<std::uint32_t(std::uint64_t, std::uint64_t)> arithmetic = {}) {
-        sliced_prefill_group_ = selected;
-        sliced_prefill_arithmetic_ = std::move(arithmetic);
-    }
+    void set_sliced_prefill_group(bool selected) noexcept { sliced_prefill_group_ = selected; }
+
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows, std::uint64_t positions = 0U) const {
-        const auto shape = Model::group_route_class(rows);
-        if (sliced_prefill_group_ && sliced_prefill_arithmetic_)
-            return shape | (sliced_prefill_arithmetic_(rows, positions) << 2U);
-        return shape | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
+        const auto shape = rows <= Model::group_solo_rows ? kGroupSoloShape : 0U;
+        return resident_prefill_group_route(shape, sliced_prefill_group_, group_arithmetic(rows, positions));
     }
 
     void bind_group_tap_default(bool incumbent, unsigned lane_spec_limit) {
-        group_refuse_draft_taps_ = Model::refuse_group_taps(!incumbent || lane_speculation_max_live(lane_spec_limit) > 1U);
+        group_refuse_draft_taps_ = group_taps_refused(!incumbent || lane_speculation_max_live(lane_spec_limit) > 1U);
     }
 
     [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity() const noexcept {
         serve::PrefillGroupCapacity capacity;
-        if (const char* why = group_refusal()) {
-            capacity.members = 0U;
-            capacity.reason = why;
-            return capacity;
-        }
+        if (const char* why = group_refusal()) return PrefillGroupCapacity::refused(why);
         const unsigned members = sliced_prefill_group_ ? std::min(decode_rows_, prefill_rows_) : decode_rows_;
         capacity.members = members;
         capacity.passes = sliced_prefill_group_ ? members : Model::group_passes;
         capacity.rows = std::uint64_t{capacity.passes} * prefill_rows_;
         capacity.member_rows = prefill_rows_;
-        capacity.rejected_class_mask = sliced_prefill_group_ ? 1U : 1U | 2U;
+        capacity.rejected_class_mask = kResidentGroupRejected;
+        capacity.route_refusal = resident_prefill_group_route_refusal;
         capacity.reason = sliced_prefill_group_ ? "sliced-prefill-rows" : "bf16-tile-rows";
         capacity.fast = sliced_prefill_group_;
         // A whole-prompt burst up to the arena's row count fits in one physical pass.
@@ -2288,19 +2281,26 @@ private:
 #endif
 
     // Why grouped prompt prefill is off for this decoder (nullptr: it may group); see prefill_group_first.
-    [[nodiscard]] const char* group_refusal() const noexcept {
-        GroupFacts facts;
-        facts.emits_first_route = served_cli_route_ && prefill_emits_first();
-        facts.decode_rows = decode_rows_;
-        facts.lowbit_timing = has_incumbent_weight_timing();
-        facts.compact_prompt_weights = backend_.lowbit_applies(ResidentAppendKind::prefill, Model::group_solo_rows + 1U);
-        // Static integer projections are load-wide. Request-scoped classes are checked per candidate.
-        facts.integer_class = backend_.integer_prefill() || (!sliced_prefill_group_ && !prompt_integer_rows_ &&
-            (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected()));
-        facts.narrow_expert_image = !sliced_prefill_group_ && weight_plan_.repacked_prompt_experts();
-        if (const char* reason = Model::group_refusal(facts)) return reason;
-        if (group_refuse_draft_taps_ && (!draft_taps_.span().empty() || cohort_tap_rows_ != 0U)) return "draft-taps";
-        return nullptr;
+    [[nodiscard]] PrefillGroupArithmetic group_arithmetic(std::uint64_t rows, std::uint64_t positions) const {
+        return prompt_group_arithmetic_ ? prompt_group_arithmetic_(rows, positions) : PrefillGroupArithmetic{};
+    }
+
+    [[nodiscard]] const char* group_refusal(bool request_bound = false) const noexcept {
+        return prefill_group_refusal({
+            .emits_first_route = served_cli_route_ && prefill_emits_first(),
+            .decode_rows = decode_rows_,
+            .lowbit_timing = has_incumbent_weight_timing(),
+            .compact_prompt_weights = backend_.lowbit_applies(ResidentAppendKind::prefill, Model::group_solo_rows + 1U),
+            .integer_class = backend_.integer_prefill(),
+            .narrow_expert_image = !sliced_prefill_group_ && weight_plan_.repacked_prompt_experts(),
+            .draft_taps = group_refuse_draft_taps_ && (!draft_taps_.span().empty() || cohort_tap_rows_ != 0U),
+            .iu4 = backend_.prefill_iu4_selected(),
+            .w4a4 = backend_.moe_w4a4_bound(),
+            .a4w4 = backend_.dense_a4w4_selected(),
+            // These three images can be rebound per request. While planning,
+            // classify the prospective candidate instead of the previous image.
+            .request_arithmetic_pending = !request_bound && static_cast<bool>(prompt_group_arithmetic_),
+        });
     }
 
     void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only);
@@ -2397,12 +2397,11 @@ private:
     bool co_forward_decode_first_ = false;
     std::vector<std::size_t> co_forward_picks_;
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
-    bool group_refuse_draft_taps_ = Model::refuse_group_taps(true);
+    bool group_refuse_draft_taps_ = group_taps_refused(true);
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
     [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
-    std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;
-    std::function<std::uint32_t(std::uint64_t, std::uint64_t)> sliced_prefill_arithmetic_;
-    bool sliced_prefill_group_ = false;  // set_prompt_integer_rows (empty: no integer class)
+    std::function<PrefillGroupArithmetic(std::uint64_t, std::uint64_t)> prompt_group_arithmetic_;
+    bool sliced_prefill_group_ = false;
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     core::ResidentGreedy greedy_;

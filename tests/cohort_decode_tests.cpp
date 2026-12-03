@@ -2300,6 +2300,45 @@ void test_grouped_burst_before_decode() {
     }
 }
 
+void test_sliced_integer_prompts_run_solo() {
+    class SlicedBackend final : public GroupCountBackend {
+    public:
+        using GroupCountBackend::GroupCountBackend;
+        PrefillGroupCapacity prompt_group_capacity() const override {
+            return {.members = lanes_, .rows = 128U, .member_rows = 64U,
+                    .rejected_class_mask = kResidentGroupRejected, .route_refusal = resident_prefill_group_route_refusal};
+        }
+        std::uint32_t prompt_route_class(std::uint64_t rows) const override {
+            return resident_prefill_group_route(0U, true, {.integer_class = rows == 18U});
+        }
+        void prefill_group(std::span<const CohortPrompt> members) override {
+            for (const auto& member : members)
+                check(member.tokens.size() != 18U, "sliced integer prompt never reaches the grouped executor");
+            ++groups;
+            CohortBackend::prefill_group(members);
+        }
+        unsigned groups = 0U;
+    };
+    SlicedBackend backend(4U, 4U, 97U);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 64U;
+    cfg.admission = QueueSelection::fifo;
+    cfg.prompt_order = PromptOrder::short_class;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> requests;
+    for (const auto rows : {18U, 18U, 19U, 19U}) {
+        requests.push_back({requests.size(), std::vector<std::uint32_t>(rows, 17U), 4U, {}});
+        decoder.submit(requests.back());
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == requests.size() && backend.groups == 1U, "only the BF16 prompts reach the grouped executor");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
+              "sliced integer refusal retains the solo IDs");
+}
+
 // The constructor's checks are one shared function a launcher can call before device work (validate_prompt_pieces).
 void test_piece_validation() {
     const PromptPieceRule rule{16, 16};
@@ -2970,6 +3009,7 @@ int main() {
     test_step_trace_changes_nothing();
     test_burst_admission();
     test_grouped_burst_before_decode();
+    test_sliced_integer_prompts_run_solo();
     test_gap_debt();
     test_gap_row_cost_floor();
     test_piece_validation();

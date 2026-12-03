@@ -153,7 +153,8 @@ struct Options {
     // Both change only which rows run when: every request's tokens are unchanged (restore and chunking contracts).
     // Preserve the legacy scheduling path unless explicitly enabled and qualified on CUDA hardware.
     bool prefix_inflight = false, prefill_short_first = false;
-    std::uint32_t prefill_chunk = 1024;        // rows per prefill chunk while others decode; 0 = auto (fitted, see chunk_done)
+    static constexpr std::uint32_t kDefaultPrefillChunk = 1024U;
+    std::uint32_t prefill_chunk = kDefaultPrefillChunk;        // rows per prefill chunk while others decode; 0 = auto (fitted, see chunk_done)
     std::uint32_t prefill_overlap_rows = 1024;  // largest chunk on the prefill stream (overlap); its scratch is sized to it
     bool prefill_overlap = false;               // STRIX_QRTX_PREFILL_OVERLAP=1: chunks on a second stream beside the steps
     bool prefill_poll = false;                  // STRIX_QRTX_PREFILL_POLL=1 (overlap): decode steps keep running until the chunk
@@ -628,6 +629,11 @@ public:
             const auto* value = strix::envcfg::text(name);
             return std::string(value ? value : "");
         }, serve::PrefillGroupPolicy::Mode::automatic, serve::PrefillGroupPolicy::kDefaultMaxRows + 1U);
+        const auto tall = e_.prefill_group_capacity(qp::kFixedPrefillGroupRows + 1U);
+        const auto width = o_.prefill_chunk != 0U ? o_.prefill_chunk : Options::kDefaultPrefillChunk;
+        prompt_groups_ = prompt_groups_.sized_to_pass_if_requested(
+            std::min(width, static_cast<std::uint32_t>(tall.rows)));
+        serve::report_prefill_group(prompt_groups_, tall, o_.http_slots);
         mtp_ = qc::speculation_enabled() && !o_.engine.mtp_sidecar_gguf.empty() && o_.mtp_depth > 0;
         if (mtp_ && qc::round_cost_enabled()) round_costs_.resize(o.http_slots + 1U);
         dh_ = std::make_unique<strix::MtpDepthHost>(std::min<std::uint32_t>(o_.mtp_depth, qc::kWindowRows - 1U), o_.min_p, mtp_ && strix::mtp_depth_controller_enabled());
@@ -1057,17 +1063,16 @@ private:
         const auto offer = [&](const Slot& s) {
             const auto rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                 s.n - 1 - s.prefilled, px::clip_chunk(s.prefilled, max_rows, s.marks.stops)));
-            candidates.push_back({lane_of(s), rows, candidates.size(), rows <= 16U ? 0U : 1U});
+            candidates.push_back({lane_of(s), rows, candidates.size(), rows <= qp::kFixedPrefillGroupRows ? 0U : 1U});
         };
         offer(*first);
-        const auto row_cap = e_.prefill_group_rows(candidates.front().rows);
-        // The native capacity rejects profiles and forms whose grouped rows differ from their solo rows.
-        if (row_cap == 0U) return {first};
-        const serve::PrefillGroupCapacity capacity{.members = 8, .rows = row_cap, .member_rows = row_cap};
+        const auto capacity = e_.prefill_group_capacity(candidates.front().rows);
         for (Slot* s : lanes)
             if (s != first && !s->job->ticket->cancelled()) offer(*s);
-        const auto group = serve::plan_prefill_group(candidates, prompt_groups_, {},
-                                                      std::numeric_limits<double>::infinity(), capacity);
+        std::vector<std::uint64_t> group;
+        if (const char* why = serve::plan_prefill_group(candidates, prompt_groups_, {},
+                std::numeric_limits<double>::infinity(), capacity, group);
+            why != nullptr && candidates.size() > 1U) serve::report_prefill_group_refusal(why);
         std::vector<Slot*> selected;
         for (auto lane : group) selected.push_back(&slots_[lane]);
         return selected;

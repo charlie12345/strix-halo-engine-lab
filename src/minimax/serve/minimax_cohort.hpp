@@ -210,8 +210,8 @@ public:
         c.rows = lanes * c.member_rows;
         c.passes = static_cast<std::uint32_t>((lanes + width - 1U) / width);  // engine units of `width` members
         c.rejected_class_mask = kRouteSolo;
-        c.reason = "minimax multi-slot prefill (one engine chunk per member, EXL3)";
-        return c;
+        c.reason = "minimax-multi-slot-prefill";
+        return c.with_opt_in_burst(c.rows);
     }
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const {
         return rows == 0U || rows > native_.group_member_rows() || native_.int4_regime(rows) ? kRouteSolo : kRouteGroup;

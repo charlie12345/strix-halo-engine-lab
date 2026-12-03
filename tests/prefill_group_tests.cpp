@@ -9,6 +9,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace strix::serve;
@@ -27,9 +28,90 @@ std::vector<GroupCandidate> burst(const std::vector<std::uint32_t>& rows, std::u
     return c;
 }
 std::vector<std::uint64_t> ids(std::initializer_list<std::uint64_t> v) { return v; }
+void resident_refusals() {
+    const PrefillGroupFacts bf16{.emits_first_route = true, .decode_rows = 8U};
+    const auto refusal = [&](auto field) {
+        auto facts = bf16;
+        facts.*field = true;
+        return std::string_view(prefill_group_refusal(facts));
+    };
+    check(prefill_group_refusal(bf16) == nullptr, "Inkling BF16 is eligible");
+    check(refusal(&PrefillGroupFacts::lowbit_timing) == "per-chunk-lowbit-arithmetic", "per-chunk arithmetic is refused");
+    check(refusal(&PrefillGroupFacts::compact_prompt_weights) == "compact-prompt-weights", "compact prompt weights are refused");
+    check(refusal(&PrefillGroupFacts::narrow_expert_image) == "narrow-expert-image", "narrow expert image is refused");
+    check(refusal(&PrefillGroupFacts::draft_taps) == "draft-taps", "tap refusal is shared");
+    for (auto field : {&PrefillGroupFacts::iu4, &PrefillGroupFacts::w4a4, &PrefillGroupFacts::a4w4}) {
+        check(refusal(field) == "integer-prefill-class", "a bound integer image is refused before execution");
+        auto pending = bf16;
+        pending.*field = pending.request_arithmetic_pending = true;
+        check(prefill_group_refusal(pending) == nullptr, "a prior request's image does not affect a fresh candidate");
+    }
+    const PrefillGroupCapacity capacity{
+        .members = 8U, .rejected_class_mask = kResidentGroupRejected, .route_refusal = resident_prefill_group_route_refusal
+    };
+    const auto integer = resident_prefill_group_route(0U, true, {.identity = 3U, .integer_class = true});
+    auto offers = burst({20U, 21U}, integer);
+    std::vector<std::uint64_t> selected;
+    const auto why = plan_prefill_group(offers, {}, {}, kInf, capacity, selected);
+    check(why != nullptr && std::string_view(why) == "integer-prefill-class" && selected == ids({100U}),
+          "sliced integer requests go solo with the same refusal as a bound integer image");
+    offers[0].route_class = 0U;
+    const auto follower = plan_prefill_group(offers, {}, {}, kInf, capacity, selected);
+    check(follower != nullptr && std::string_view(follower) == "integer-prefill-class" && selected == ids({100U}),
+          "an incompatible sliced follower keeps its separate solo pass");
+    check(!capacity.accepts(resident_prefill_group_route(kGroupSoloShape, true, {})), "tight rows stay solo");
+    check(capacity.accepts(resident_prefill_group_route(0U, true, {.identity = 1U, .fp8_attention = true})) &&
+          !capacity.accepts(resident_prefill_group_route(0U, false, {.identity = 1U, .fp8_attention = true})),
+          "the experimental FP8 route still relies on the sliced arithmetic identity");
+    std::map<std::string, const char*> env;
+    const auto read = [&](const char* key) { const auto it = env.find(key); return it == env.end() ? nullptr : it->second; };
+    check(group_taps_refused(true, read) && !group_taps_refused(false, read), "tap defaults follow the binding");
+    env["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "0";
+    check(!group_taps_refused(true, read), "the Inkling tap alias is still read");
+    env["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "1";
+    check(group_taps_refused(true, read), "the shared tap name takes precedence over the alias");
+    env["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "1";
+    env["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "0";
+    check(!group_taps_refused(true, read), "the shared off value overrides the old on value");
+}
+
+void qwen_cuda_group_rules() {
+    const PrefillGroupPolicy baseline;
+    check(baseline.sized_to_pass_if_requested(1024U).short_rows == 64U, "dense CUDA keeps its default short cutoff");
+    auto requested = baseline;
+    requested.explicit_mode = true;
+    const auto dense = requested.sized_to_pass_if_requested(1024U);
+    check(dense.short_rows == 513U && dense.max_rows == 1024U, "dense CUDA offers two 512-row members with a 1024-row pass");
+    check(requested.sized_to_pass_if_requested(256U).short_rows == 129U, "dense CUDA sizes to the actual packed width");
+    const auto tall = padded_prefill_group_capacity(8U, 1024U, 16U, 8U, 512U, {}, {});
+    const auto offers = burst({512U, 512U});
+    auto moe = dense;
+    moe.explicit_rows = true;
+    moe.max_rows = 512U;
+    check(plan_prefill_group(offers, moe, {}, kInf, tall).size() == 1U &&
+          plan_prefill_group(offers, dense, {}, kInf, tall).size() == 2U,
+          "MoE CUDA 512 versus 1024 admits a tall pair only when both chunks fit");
+    for (auto reason : {"tall-group-hc-mma-unqualified", "tall-group-qsa-mma-unqualified",
+                        "tall-group-moe-mma-unqualified", "tall-group-ple-a8-unqualified", "row-dependent-lowbit-prefill"}) {
+        const PrefillGroupRestriction restriction[] = {{true, reason}};
+        const auto refused = padded_prefill_group_capacity(8U, 1024U, 16U, 8U, 512U, {}, restriction);
+        const auto tiny = padded_prefill_group_capacity(8U, 1024U, 16U, 8U, 8U, {}, restriction);
+        check(refused.rows == 0U && std::string_view(refused.reason) == reason &&
+              plan_prefill_group(offers, dense, {}, kInf, refused).size() == 1U, "unqualified tall form refuses with its reason");
+        check(tiny.rows == 16U && plan_prefill_group(burst({8U, 8U}), dense, {}, kInf, tiny).size() == 2U,
+              "fixed padded groups keep the same form as solo");
+    }
+    const PrefillGroupRestriction no_decode[] = {{true, "no-resident-decode-state"}};
+    const auto refused = padded_prefill_group_capacity(8U, 1024U, 16U, 8U, 8U, no_decode, {});
+    check(!refused.accepts(0U) && std::string_view(refused.reason) == "no-resident-decode-state",
+          "a global refusal also applies to fixed padded groups");
+}
+
 }  // namespace
 
 int main() {
+    resident_refusals();
+    qwen_cuda_group_rules();
     {
         const std::vector<unsigned> lengths(8U, 4096U);
         const auto passes = plan_prefill_group_rows(lengths, 6144U, 64U);
@@ -228,6 +310,17 @@ int main() {
     const auto p = PrefillGroupPolicy::from_env(env);
     check(p.max_members == 4 && p.max_rows == 128, "members and rows from the environment");
     check(p.explicit_rows && p.sized_to_pass(1024U).max_rows == 128U, "explicit rows survive sized_to_pass");
+    e["STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS"] = "65";
+    const auto short_limit = PrefillGroupPolicy::from_env(env).sized_to_pass(4096U, 8U);
+    check(short_limit.short_rows == 65U && short_limit.max_rows == 128U && short_limit.requested_grouping(),
+          "explicit short and total rows survive multipass sizing");
+    for (const char* bad : {"0", "-1", "25rows", "1073741825"}) {
+        e["STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS"] = bad;
+        threw = false;
+        try { (void)PrefillGroupPolicy::from_env(env); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "invalid short-row override refused");
+    }
+    e.erase("STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS");
     for (const char* bad : {"maybe", "2"}) {
         e["STRIX_SERVE_PREFILL_GROUP"] = bad;
         threw = false;

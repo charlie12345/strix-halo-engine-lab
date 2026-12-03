@@ -2332,11 +2332,12 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     // FAST profile: grouped only after its identity fixture (strix::ds41::kGroupFastQualified) or with an explicit auto;
     // the qualified own capacity then enters the pair agreement (both ranks group alike)
     const auto own_capacity = prefill ? serve::qualify_fast(prefill->group_capacity(), group_policy_own, strix::ds41::kGroupFastQualified)
-                                      : serve::PrefillGroupCapacity{0U};
+                                      : serve::PrefillGroupCapacity::refused("no-device-prefill");
     const auto group_pair = prefill ? pair_group_agreement(fwd, group_policy_own, own_capacity)
-                                    : serve::PrefillGroupAgreement{group_policy_own, serve::PrefillGroupCapacity{0U}};
+                                    : serve::PrefillGroupAgreement{group_policy_own, own_capacity};
     const auto& group_policy = group_pair.policy;
     const auto& group_capacity = group_pair.capacity;
+    serve::report_prefill_group(group_policy, group_capacity, a.slots);
     const char* const group_mode = group_policy.groups() && group_capacity.members >= 2U ? "auto" : "off";
     const char* const group_reason = !group_policy.groups() ? "policy-solo" :
         prefill ? group_capacity.reason : "no-device-prefill";
@@ -4053,14 +4054,17 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
                                 const bool image = request(*q).job.embeds != nullptr;
                                 static bool group_image_noted = false;  // the image decline is printed once (one serving loop per process)
                                 if (image && !std::exchange(group_image_noted, true))
-                                    std::fprintf(stderr, "prefill group: %s (such a prompt runs alone)\n", serve::kGroupImageDecline);
+                                    serve::report_prefill_group_refusal(serve::kGroupImageDecline);
                                 cands.push_back({i, rows, i, prefill->route_class(rows), image});
                             }
                             const bool decoding = std::any_of(running.begin(), running.end(), [](const auto& q) { return !q->device_prefill; });
                             const double gap_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count();
                             const double budget = decoding ? sched.admit_first.max_decode_gap_ms - gap_ms : std::numeric_limits<double>::infinity();
                             if (cands.size() >= 2U && cands.front().id == pick) {
-                                auto ids = serve::plan_prefill_group(cands, group_policy, serve::PrefillGroupCost{sched.tdev_a * 1e3, sched.tdev_b * 1e3}, budget, group_capacity);
+                                std::vector<std::uint64_t> ids;
+                                if (const char* why = serve::plan_prefill_group(cands, group_policy,
+                                        serve::PrefillGroupCost{sched.tdev_a * 1e3, sched.tdev_b * 1e3}, budget,
+                                        group_capacity, ids)) serve::report_prefill_group_refusal(why);
                                 serve::limit_prefill_overtakes(ids, waiting,
                                     [](auto* q) -> std::uint32_t& { return q->prefill_overtakes; });
                                 if (ids.size() >= 2U)
@@ -4534,10 +4538,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         cc.max_draft = cc.native_fixed_rows - 1U;
     }
     if (a.prefix_cache_mb != 0U && a.prefix_block % BatchForward::max_rows == 0U) cc.prefix_block = a.prefix_block;
-    if (group_pair.policy.groups()) {
-        cc.group = group_pair.capacity;
-        cc.group_policy = group_pair.policy;
-    }
+    cc.group = group_pair.capacity;
+    cc.group_policy = group_pair.policy;
     auto local = dsv::make_ds41_cohort(ops, cc);
     serve::ReplicaOptions replica;
     replica.local_ops = true;          // commit and release touch rank-local state only (positions, slot room)

@@ -153,6 +153,10 @@ void prompt_group_policy() {
         4096U, env({{"STRIX_SERVE_PREFILL_GROUP_MEMBERS", "4"}}), 32U);
     require(sliced_tight.max_members == 4U && sliced_tight.max_rows == 4U * 4096U,
             "the group member limit also bounds the sliced row offer");
+    const auto short_limit = mini::mini_serve_prompt_group(
+        4096U, env({{"STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS", "65"}}), 32U);
+    require(short_limit.short_rows == 65U && short_limit.max_rows == 32U * 4096U,
+            "sliced prefill honors the exclusive short-row override");
     const auto rule = mini::mini_prefill_piece_rule(true, true);
     require(mini::mini_serve_scheduling(8192U, rule).prompt_group.short_rows == 8193U,
             "prompt group: the served scheduling carries it");
@@ -1072,8 +1076,8 @@ void profile_parity() {
                 const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, 1U);
                 require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
                         "the singleton binding keeps its own selector");
-                mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered};
-                const auto* reason = mini::mini_group_refusal(group);
+                sv::PrefillGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered};
+                const auto* reason = sv::prefill_group_refusal(group);
                 const auto group_policy = mini::mini_serve_prompt_group(loaded->prefill_rows,
                     [](const char*) { return std::string{}; });
                 require(group_policy.groups(), "every tier requests grouping for eligible BF16 prompts");

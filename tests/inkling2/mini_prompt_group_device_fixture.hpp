@@ -5,7 +5,7 @@
 // committed frontier, the live K/V rows of every visit and the recurrent histories of the member's slot, then two decode
 // steps (ids and scores) of every lane. The prompt list may end with (or contain) a member of at most
 // kMiniGroupSoloRows rows: the scheduler's plan refuses it into a solo prefill and the decoder refuses it when a group
-// carries it. Needs the model checkpoint; HIP and CUDA (one decoder rule, mini_group_refusal).
+// carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
 //       [--screened] [--sliced] [--paged] [--taps | --slot0-taps | --dflash PATH]

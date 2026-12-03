@@ -174,6 +174,16 @@ void test_wide_grouped_decode() {
         auto baseline = profile::resolve(mini::kMiniProfile, args);
         require(mini::mini_wide_grouped_moe(baseline) == (name == profile::Name::fast),
                 "wide grouped MoE: FAST default on (gate v2 WM), EXACT and TURBO off");
+        {
+            // CLI = server: a native HIP command line keeps the FAST default; any other command line declines it.
+            auto hip_cli = baseline;
+            mini::mini_cli_decline_served_route(hip_cli, false, true);
+            require(mini::mini_wide_grouped_moe(hip_cli) == (name == profile::Name::fast),
+                    "HIP command line keeps the grouped MoE FAST default");
+            auto other_cli = baseline;
+            mini::mini_cli_decline_served_route(other_cli);
+            require(!mini::mini_wide_grouped_moe(other_cli), "non-HIP command line declines grouped MoE");
+        }
         args.env = [](const char* key) -> const char* {
             return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "1" : nullptr;
         };

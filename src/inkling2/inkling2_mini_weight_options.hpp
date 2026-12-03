@@ -960,12 +960,15 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
 // The command line's resolution never runs the served route lever (its own route is the command line's): an explicit
 // request stays visible as `requested` with the reason, and its effective value is the builtin, so the native summary,
 // qualification and fingerprint carry no server-only setting. The decode gate
-// binds the register WMMA arm to measure its expert arithmetic with route replay.
-inline void mini_cli_decline_served_route(profile::Resolution& tier, bool register_gate = false) {
+// binds the register WMMA arm to measure its expert arithmetic with route replay. A native HIP command line keeps the
+// grouped MoE switch (1 or the FAST default): it binds the same shared resolver as strix-serve.
+inline void mini_cli_decline_served_route(profile::Resolution& tier, bool register_gate = false,
+                                          bool hip_grouped = false) {
     for (auto& entry : tier.entries) {
         if (!entry.lever || (entry.lever->name != kMiniServedCliRoute && entry.lever->name != kMiniWideGroupedMoe))
             continue;
         if (entry.lever->name == kMiniWideGroupedMoe && register_gate && entry.value == "wmma") continue;
+        if (entry.lever->name == kMiniWideGroupedMoe && hip_grouped && entry.value == "1") continue;
         if (entry.value == entry.lever->builtin && entry.requested.empty()) continue;
         if (entry.requested.empty()) entry.requested = entry.value;
         entry.value = std::string(entry.lever->builtin);

@@ -229,7 +229,18 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
-            decoder->set_wide_grouped_decode(wide_grouped_moe);
+            if (wide_grouped_moe.min_rows != 0U) {
+                // Binding: the pretile image is admitted after the KV/slot promise of the slot cap (shared resolver).
+                const auto slot = wide ? decoder->slot_footprint(windows && packed_decode)
+                    : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
+                decoder->set_wide_grouped_decode(wide_grouped_moe,
+                    serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
+                std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
+                    envcfg::text(serve::kHipWideGroupedSwitch.data()),
+                    serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
+            } else {
+                decoder->set_wide_grouped_decode(wide_grouped_moe);
+            }
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");

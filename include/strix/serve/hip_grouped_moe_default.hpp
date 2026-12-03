@@ -13,14 +13,18 @@
 // reason. An explicit setting (environment or CLI) always wins over the profile default; EXACT never
 // reaches this resolver (the profile row has no default column there).
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace strix::serve {
 
 inline constexpr std::string_view kHipPretileSwitch = "STRIX_HIP_MOE_SPARSE_PRETILE";
+inline constexpr std::string_view kHipWideGroupedSwitch = "STRIX_INK_WIDE_GROUPED_MOE";
 
 struct HipGroupedMoeInputs {
     bool profile_default = false;   // the FAST column asked for it (no explicit setting)
@@ -91,6 +95,72 @@ inline bool bind(bool on) {
 [[nodiscard]] inline int explicit_switch(const char* text) {
     if (text == nullptr || *text == '\0') return -1;
     return std::string_view{text} == "1" ? 1 : 0;  // EnvFlagMatch::exact: only "1" is on
+}
+
+// The grouped switch as both front ends (strix-serve and the HIP command line) read it. `wide`: the profile resolution
+// engaged the lever (explicit 1/wmma, or the FAST column); `explicit_text`: the raw STRIX_INK_WIDE_GROUPED_MOE text.
+// An explicit 1 stays grouped (the caller refuses a device or route that cannot run it); wmma is the register arm;
+// an unset switch is the FAST profile default and goes through resolve_hip_grouped_moe.
+[[nodiscard]] inline HipGroupedMoeDecision resolve_hip_grouped_switch(bool wide, const char* explicit_text,
+                                                                      HipGroupedMoeInputs in) {
+    HipGroupedMoeDecision out;
+    if (!wide) {
+        out.identity = "packed-r1";
+        return out;
+    }
+    const std::string_view text = explicit_text ? std::string_view{explicit_text} : std::string_view{};
+    if (text == "wmma") return {.grouped = true, .pretile = false, .identity = "register-wmma", .decline = {}};
+    if (!text.empty()) return {.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
+    in.profile_default = true;
+    return resolve_hip_grouped_moe(in);
+}
+
+// KV/slot bytes the slot plan still needs after the pretile image: the promise of `slots` slots minus what the free
+// snapshot already holds (slot zero's resident part), capped by an explicit KV budget (`kv_limit`, 0: none).
+[[nodiscard]] inline std::uint64_t hip_pretile_kv_reserve(std::uint64_t slot_bytes, std::uint64_t first_resident,
+                                                          std::uint32_t slots, std::uint64_t kv_limit) {
+    if (slots == 0U || slot_bytes == 0U) return 0U;
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t promise = slot_bytes > max / slots ? max : slot_bytes * slots;
+    std::uint64_t need = promise - std::min(promise, first_resident);
+    if (kv_limit != 0U) need = std::min(need, kv_limit);
+    return need;
+}
+
+// What actually runs after the decoder bound its grouped decode: one strict receipt line per load.
+struct HipGroupedMoeReceipt {
+    bool grouped = false;             // grouped decode capability bound (min_rows != 0)
+    bool register_wmma = false;       // the register WMMA arm (no pretile image by construction)
+    bool pretile_decided = false;     // the load-time pretile decision (hip_pretile_load)
+    std::uint64_t pretile_bytes = 0;  // bytes the built pretile image holds (0: no bank)
+
+    [[nodiscard]] bool bank_active() const { return pretile_bytes != 0U; }
+    [[nodiscard]] std::string identity() const {
+        if (!grouped) return "packed-r1";
+        if (register_wmma) return "register-wmma";
+        return bank_active() ? "grouped-bf16+pretile" : "grouped-bf16";
+    }
+    [[nodiscard]] std::string line() const {
+        return "strix-hip-moe-receipt/v1 identity=" + identity() + " pretile_bytes=" + std::to_string(pretile_bytes) +
+               " bank=" + (bank_active() ? "active" : "inactive") +
+               " decided=" + (pretile_decided ? "1" : "0");
+    }
+};
+
+// Refuses a load whose explicitly requested arm (wide 1/wmma, pretile 1/0) is not the one that runs. The profile
+// default is never refused: its receipt names what runs (decided=1 bank=inactive: the image was admitted by memory but
+// the decoder declined it, e.g. request-resident weights). Returns the receipt line.
+[[nodiscard]] inline std::string require_hip_moe_arm(const HipGroupedMoeReceipt& r, const char* wide_text,
+                                                     int explicit_pretile) {
+    const std::string_view wide = wide_text ? std::string_view{wide_text} : std::string_view{};
+    const auto refuse = [&](std::string_view what) {
+        throw std::runtime_error(std::string(what) + " requested but not active (" + r.line() + ")");
+    };
+    if (wide == "wmma" && !(r.grouped && r.register_wmma)) refuse("STRIX_INK_WIDE_GROUPED_MOE=wmma");
+    if (wide == "1" && !(r.grouped && !r.register_wmma)) refuse("STRIX_INK_WIDE_GROUPED_MOE=1");
+    if (explicit_pretile == 1 && !r.bank_active()) refuse("STRIX_HIP_MOE_SPARSE_PRETILE=1");
+    if (explicit_pretile == 0 && r.bank_active()) refuse("STRIX_HIP_MOE_SPARSE_PRETILE=0");
+    return r.line();
 }
 
 }  // namespace strix::serve

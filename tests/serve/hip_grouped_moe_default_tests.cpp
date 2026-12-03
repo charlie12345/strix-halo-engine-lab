@@ -3,10 +3,20 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 namespace {
 void require(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL %s\n", what); std::exit(1); }
+}
+bool refused(const strix::serve::HipGroupedMoeReceipt& r, const char* wide, int pretile) {
+    try {
+        (void)strix::serve::require_hip_moe_arm(r, wide, pretile);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
 }
 }  // namespace
 
@@ -53,6 +63,34 @@ int main() {
     // One load-time identity: first bind wins, a different later value is refused.
     require(hip_pretile_load::bind(true) && hip_pretile_load::enabled(), "first bind");
     require(hip_pretile_load::bind(true) && !hip_pretile_load::bind(false) && hip_pretile_load::enabled(), "frozen");
+    // One switch for strix-serve and the HIP command line: unset = FAST default through the resolver,
+    // explicit 1 = grouped, wmma = the register arm, lever off = packed R1.
+    const HipGroupedMoeInputs hip{.backend = "hip", .grouped_device = true, .packed_route = true};
+    require(resolve_hip_grouped_switch(true, nullptr, hip).identity == "grouped-bf16", "switch default grouped");
+    require(!resolve_hip_grouped_switch(true, nullptr, {.backend = "hip", .grouped_device = true}).grouped,
+            "switch default declines non-packed");
+    require(resolve_hip_grouped_switch(true, "1", {}).grouped, "switch explicit 1");
+    require(resolve_hip_grouped_switch(true, "wmma", hip).identity == "register-wmma", "switch wmma");
+    require(!resolve_hip_grouped_switch(false, nullptr, hip).grouped, "switch off");
+    // KV/slot reserve: the slot cap's promise minus slot zero's resident part, capped by an explicit KV budget.
+    require(hip_pretile_kv_reserve(GiB, GiB, 64, 0) == 63 * GiB, "reserve 64 slots");
+    require(hip_pretile_kv_reserve(GiB, 0, 4, 2 * GiB) == 2 * GiB, "reserve kv cap");
+    require(hip_pretile_kv_reserve(GiB, GiB, 1, 0) == 0 && hip_pretile_kv_reserve(0, 0, 8, 0) == 0, "reserve none");
+    require(hip_pretile_kv_reserve(~0ULL, 0, 2, 0) == ~0ULL, "reserve saturates");
+    // Strict receipt: an explicit arm that is not the one running refuses the load.
+    const HipGroupedMoeReceipt wm_pretile{.grouped = true, .register_wmma = true};
+    require(refused(wm_pretile, "wmma", 1), "wmma + pretile=1 refused (no image on the register arm)");
+    require(!refused(wm_pretile, "wmma", -1), "wmma alone runs");
+    const HipGroupedMoeReceipt bank{.grouped = true, .pretile_decided = true, .pretile_bytes = 13 * GiB};
+    require(!refused(bank, nullptr, -1) && !refused(bank, "1", 1), "grouped + bank");
+    require(refused(bank, nullptr, 0) && refused(bank, "wmma", -1), "bank against a forced-off or wmma request");
+    const HipGroupedMoeReceipt plain{.grouped = true};
+    require(refused(plain, "1", 1) && !refused(plain, "1", 0), "pretile=1 without bank refused");
+    require(refused(HipGroupedMoeReceipt{}, "1", -1), "wide=1 without grouped refused");
+    require(!refused(HipGroupedMoeReceipt{.grouped = true, .pretile_decided = true}, nullptr, -1),
+            "profile default never refused");
+    require(bank.line() == "strix-hip-moe-receipt/v1 identity=grouped-bf16+pretile pretile_bytes=" +
+                std::to_string(13 * GiB) + " bank=active decided=1", "receipt line");
     std::puts("hip_grouped_moe_default_tests PASS");
     return 0;
 }

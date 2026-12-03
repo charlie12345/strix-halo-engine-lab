@@ -20,7 +20,7 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     bool wide = opt.wide_grouped_moe;
     if (wide && envcfg::text("STRIX_INK_WIDE_GROUPED_MOE") == nullptr) {
         const auto decision = serve::resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda"});
-        std::cerr << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline << '\n';
+        serve::report_hip_grouped_decision(decision, std::cerr);
         wide = decision.grouped;
     }
     if (wide && grouped.min_rows == 0U)

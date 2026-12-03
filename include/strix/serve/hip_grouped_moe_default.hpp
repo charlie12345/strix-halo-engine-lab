@@ -13,10 +13,13 @@
 // reason. An explicit setting (environment or CLI) always wins over the profile default; EXACT never
 // reaches this resolver (the profile row has no default column there).
 
+#include "strix/profile/decline.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -161,6 +164,15 @@ struct HipGroupedMoeReceipt {
     if (explicit_pretile == 1 && !r.bank_active()) refuse("STRIX_HIP_MOE_SPARSE_PRETILE=1");
     if (explicit_pretile == 0 && r.bank_active()) refuse("STRIX_HIP_MOE_SPARSE_PRETILE=0");
     return r.line();
+}
+
+// The grouped switch's load line, as every front end prints it (strix-serve HIP/CUDA, HIP command line), plus the
+// strix-decline/v1 record when the FAST default (or an explicit request) does not run.
+inline void report_hip_grouped_decision(const HipGroupedMoeDecision& decision, std::ostream& out) {
+    out << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline << '\n';
+    if (!decision.decline.empty())
+        profile::record_decline({std::string{kHipWideGroupedSwitch}, "1", decision.identity,
+                                 profile::DeclineOrigin::load, {}, decision.decline}, out);
 }
 
 }  // namespace strix::serve

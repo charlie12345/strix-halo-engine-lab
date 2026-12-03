@@ -454,8 +454,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
                 {.backend = "hip", .grouped_device = grouped.min_rows != 0U,
                  .packed_route = options.generation.packed_decode});
             if (!decision.grouped)
-                std::cerr << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline
-                          << '\n';
+                serve::report_hip_grouped_decision(decision, std::cerr);
             if (decision.grouped && grouped.min_rows == 0U)
                 throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
             if (decision.grouped && !options.generation.packed_decode)

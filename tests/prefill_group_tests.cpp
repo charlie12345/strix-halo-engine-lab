@@ -111,6 +111,18 @@ void qwen_cuda_group_rules() {
     const auto dense = requested.sized_to_pass_if_requested(1024U);
     check(dense.short_rows == 513U && dense.max_rows == 1024U, "dense CUDA offers two 512-row members with a 1024-row pass");
     check(requested.sized_to_pass_if_requested(256U).short_rows == 129U, "dense CUDA sizes to the actual packed width");
+    const auto dense_off = baseline.sized_to_pass_if_requested(1024U);
+    check(dense_off.describe() == baseline.describe(), "dense CUDA unset keeps the serialized policy");
+    check(plan_prefill_group(burst({80U, 80U}), dense_off, {}, kInf) == ids({100}) &&
+          plan_prefill_group(burst({80U, 80U}), dense, {}, kInf) == ids({100, 101}),
+          "dense CUDA held-back grouped geometry requires the explicit arm");
+    const auto off = PrefillGroupPolicy::from_env([](const char* key) {
+        return std::string(key == std::string_view("STRIX_SERVE_PREFILL_GROUP") ? "0" : "");
+    }).sized_to_pass_if_requested(1024U);
+    check(off.mode == PrefillGroupPolicy::Mode::off && off.max_rows == baseline.max_rows &&
+          off.short_rows == baseline.short_rows &&
+          plan_prefill_group(burst({32U, 32U}), off, {}, kInf) == ids({100}),
+          "explicit group off preserves the row limits and singleton geometry");
     const auto tall = padded_prefill_group_capacity(8U, 1024U, 16U, 8U, 512U, {}, {});
     const auto offers = burst({512U, 512U});
     auto moe = dense;

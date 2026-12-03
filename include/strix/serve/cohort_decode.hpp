@@ -746,6 +746,8 @@ struct CohortConfig {
     // that arrives raises the live count at once, so a lane that drafts alone drops to the capped window at its next
     // round. Example {7, 0}: drafts only while one lane is live (a backend whose windows are their own forward).
     std::vector<std::uint32_t> max_draft_by_live{};
+    // Explicit live-width limit on all draft offers, including adaptive rounds.
+    std::uint32_t draft_regime_max_live = 0;
     CycleCost prior{};                  // the engine's measured prior: fixed + row * rows + lane * lanes (ms)
     bool learn_cost = true;             // replace the prior by the fit of the observed steps
     std::uint32_t fit_min_steps = 8;    // steps with at least two distinct row counts before the fit is used
@@ -987,6 +989,10 @@ struct ServedMixedRounds {
 [[nodiscard]] bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, std::uint32_t slots,
     bool exact, const char* round_refusal = nullptr, const char* proposal_refusal = nullptr);
 
+// Opt-in serving bindings. An explicit common switch takes precedence over the family alias.
+// An unavailable route reports its reason only when the corresponding switch was requested.
+[[nodiscard]] bool bind_lane_spec_opt_in(const char* alias, const char* unavailable = nullptr);
+void bind_lane_spec_regime(CohortConfig& config, std::uint32_t measured_max_live, const char* unavailable = nullptr);
 
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE

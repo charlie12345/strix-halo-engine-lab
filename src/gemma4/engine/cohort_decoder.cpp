@@ -444,6 +444,7 @@ void Gemma4CohortDecoder::prefill_slots(std::span<const strix::serve::CohortProm
     };
     std::vector<Item> joined;
     std::size_t used = 0;
+    const bool group_requested = strix::serve::prefill_group_auto_requested();
     for (const auto& member : members) {
         auto& s = slot(member.lane);
         if (member.first) start(s);
@@ -451,7 +452,12 @@ void Gemma4CohortDecoder::prefill_slots(std::span<const strix::serve::CohortProm
         const auto n = prompt_chunk_rows(s.prompt.size(), s.processed, s.state->frontier(), chunk_);
         const bool one_chunk = member.first && n == member.tokens.size() && n > 8U && used + n <= chunk_ &&
                                std::equal(member.tokens.begin(), member.tokens.end(), s.prompt.begin());
-        if (!one_chunk || !backend_.prefill_batch_supported()) {
+        // Bind the same per-member hidden-demand admission as the Coordinator.
+        if (!one_chunk || !backend_.prefill_batch_supported() ||
+            (group_requested && backend_.prefill_batch_class(n, demand(s.draft.get())) == 0U)) {
+            if (one_chunk && group_requested)
+                strix::serve::report_prefill_group_opt_in_refusal("unqualified-prefill-member",
+                    strix::profile::DeclineOrigin::request);
             prefill_slot(member.lane, member.tokens, false);
             continue;
         }
@@ -474,6 +480,8 @@ void Gemma4CohortDecoder::prefill_slots(std::span<const strix::serve::CohortProm
     if (joined.size() > 1U) {
         ++calls_.prefill_batch;
         results = backend_.prefill_rows_batch(items, any_hidden, any_taps);
+        if (results.size() == joined.size() && group_requested)
+            strix::serve::report_prefill_group_dispatch(joined.size(), used);
     }
     if (results.empty()) {  // one member, or unsupported: the same chunks, one call each
         for (const auto& item : joined)

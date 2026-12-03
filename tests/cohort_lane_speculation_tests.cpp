@@ -860,7 +860,7 @@ public:
 };
 
 void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split = false) {
-    const ScopedLaneLimit limit(lanes);
+    const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(lanes).c_str());
     SpecBackend engine(lanes, true, false);
     engine.physical_rows = split ? 8U : 39U;
     engine.mixed_rows = split ? engine.physical_rows : 64U;
@@ -965,7 +965,7 @@ void test_native_tail() {
 
 void test_native_budget(unsigned width, bool packed, MixedVerifyPass pass = MixedVerifyPass::single,
                         bool anchors_only = false) {
-    const ScopedLaneLimit limit(width);
+    const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(width).c_str());
     constexpr unsigned physical_rows = 16U;
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
@@ -1160,12 +1160,85 @@ void test_adaptive_depth(unsigned width, unsigned physical, bool wins, bool serv
               static_cast<std::uint32_t>(result.id - 1U), 1U}, 128U)), "adaptive output matches plain decode");
 }
 
+void test_opt_in_serving_bindings() {
+    constexpr auto legacy = "STRIX_QWEN_LANE_SPEC";
+    const ScopedEnv legacy_off(legacy, nullptr);
+    const ScopedEnv live_limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
+    for (const auto* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
+        const bool on = setting != nullptr && setting[0] == '1';
+        const ScopedEnv lane_spec("STRIX_SERVE_LANE_SPEC", setting);
+        const ScopedEnv wide_rows("STRIX_SERVE_WIDE_ROWS", setting);
+        check(bind_lane_spec_opt_in(legacy) == on, "Flash HIP lane pricing is explicit");
+        check(!bind_lane_spec_opt_in(legacy, "requires-shared-cohort-route"), "Flash HIP private route stays incumbent");
+        check(bind_wide_cohort_rows(16U, 64U, false) == (on ? 64U : 16U), "dense HIP keeps the off width");
+        check(bind_wide_cohort_rows(32U, 64U, true) == 32U, "dense HIP keeps explicit --packed-rows");
+        check(bind_wide_cohort_rows(16U, 64U, false, "fixed-tensor-pair-width") == 16U,
+              "dense HIP tensor pair keeps its native width");
+    }
+    {
+        const ScopedEnv legacy_on(legacy, "1");
+        const ScopedEnv common_unset("STRIX_SERVE_LANE_SPEC", nullptr);
+        check(bind_lane_spec_opt_in(legacy), "Flash HIP still honors the legacy alias");
+        const ScopedEnv common_off("STRIX_SERVE_LANE_SPEC", "0");
+        check(!bind_lane_spec_opt_in(legacy), "shared Flash HIP switch wins over the alias");
+    }
+
+    struct RunResult {
+        std::vector<std::vector<std::uint32_t>> ids, verify_rows;
+        bool proposed = false;
+    };
+    const auto run = [](unsigned width, const char* setting, bool adaptive) {
+        const ScopedEnv regime("STRIX_SERVE_LANE_SPEC_REGIME", setting);
+        SpecBackend engine(width, false, false);
+        engine.native_drafts = true;
+        engine.physical_rows = engine.mixed_rows = 64U;
+        engine.split_rows = 64U;
+        auto config = batch_config(4U);
+        config.lane_speculation = {};
+        config.adaptive_draft_depth = adaptive;
+        const auto initial_depth = config.max_draft;
+        bind_lane_spec_regime(config, 16U, "no-resident-mtp");
+        check(config.draft_regime_max_live == 0U, "a missing MTP arm cannot change the config");
+        bind_lane_spec_regime(config, 16U);
+        const bool on = setting != nullptr && setting[0] == '1';
+        check(config.draft_regime_max_live == (on ? 16U : 0U) &&
+              max_draft_for_live(config, 16U) == initial_depth &&
+              max_draft_for_live(config, 17U) == (on ? 0U : initial_depth),
+              "dense HIP cap is 16 live requests only on explicit opt-in");
+        CohortDecoder decoder(engine, config);
+        decoder.set_fake_clock(0.01);
+        engine.measured_decoder = &decoder;
+        for (unsigned i = 0U; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 24U));
+        decoder.run();
+        RunResult result;
+        result.ids.resize(width);
+        for (auto& lane : decoder.take_finished()) {
+            check(lane.error.empty(), "dense HIP regime completes each lane");
+            result.ids.at(lane.id - 1U) = std::move(lane.ids);
+        }
+        check(std::ranges::all_of(result.ids, [](const auto& ids) { return ids.size() == 24U; }),
+              "every dense HIP request emitted its full limit");
+        result.verify_rows = std::move(engine.group_rows);
+        result.proposed = !engine.native_rounds.empty();
+        return result;
+    };
+    for (const bool adaptive : {false, true}) {
+        const auto baseline = run(32U, nullptr, adaptive);
+        const auto off = run(32U, "0", adaptive);
+        const auto on = run(32U, "1", adaptive);
+        check(baseline.ids == off.ids && baseline.verify_rows == off.verify_rows && baseline.proposed,
+              "dense HIP unset and off preserve verify geometry and IDs");
+        check(on.ids == off.ids && !on.proposed, "dense HIP C32 refuses draft offers and keeps every ID");
+    }
+    check(run(16U, "1", true).proposed, "dense HIP still drafts at C16");
+}
+
 void test_lane_cost_gate(unsigned width, unsigned physical, unsigned expected_depth, unsigned expected_probes,
                          double draft_ms, bool reject = false, LaneCostPolicy policy = LaneCostPolicy::measured,
                          bool exact_schedule = false) {
     // Declining the batch must leave the ordinary decode width intact, even
     // with an explicit admission override and more logical than physical rows.
-    const ScopedLaneLimit limit(width);
+    const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(width).c_str());
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = engine.mixed_rows = physical;
@@ -1938,6 +2011,7 @@ int main() {
     test_native_budget(32U, false);
     test_native_budget(64U, false, MixedVerifyPass::prefer_single, true);
     test_live_verify_budget();
+    test_opt_in_serving_bindings();
     test_adaptive_depth(8U, 16U, true);
     test_adaptive_depth(64U, 16U, false);
     test_adaptive_depth(2U, 16U, true, true);

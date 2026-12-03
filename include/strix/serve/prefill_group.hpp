@@ -10,9 +10,11 @@
 #include <cstdint>
 #include <iostream>
 #include <span>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Which waiting short prompts share ONE device prefill pass.
@@ -118,11 +120,27 @@ inline constexpr std::uint32_t kResidentGroupRejected = kGroupSoloShape | kGroup
     return "tight-prefill-rows";
 }
 
+// The literal auto arm opts in to new arithmetic/geometry bindings. Legacy aliases retain their behavior.
+[[nodiscard]] inline bool prefill_group_auto_requested() {
+    const auto* value = envcfg::lookup_unrecorded("STRIX_SERVE_PREFILL_GROUP");
+    return value != nullptr && std::string_view(value) == "auto";
+}
+
+inline void report_prefill_group_opt_in_refusal(const char* reason, profile::DeclineOrigin origin) {
+    if (profile::record_decline({"STRIX_SERVE_PREFILL_GROUP", "auto", "solo", origin, {}, reason}, std::cerr))
+        std::fprintf(stderr, "strix-prefill-group/v1 members=1 reason=%s\n", reason);
+}
+
 inline void report_prefill_group_refusal(const char* reason, bool requested = false) {
     std::fprintf(stderr, "strix-prefill-group/v1 members=1 reason=%s\n", reason);
-    if (requested)
+    if (requested || prefill_group_auto_requested())
         std::cerr << profile::decline_line({"STRIX_SERVE_PREFILL_GROUP", "auto", "solo", profile::DeclineOrigin::request,
                                             "phase=prefill", reason}) << '\n';
+}
+
+inline void report_prefill_group_dispatch(std::size_t members, std::size_t rows) {
+    std::fprintf(stderr, "strix-prefill-group/v1 members=%zu rows=%zu passes=1 burst_rows=0 burst=0 reason=admitted\n",
+        members, rows);
 }
 
 // Physical limits supplied by the execution owner, after resolving its options.
@@ -352,7 +370,7 @@ inline void report_prefill_group(const PrefillGroupPolicy& policy, const Prefill
                                  std::uint64_t slots, bool burst = false) {
     const auto members = std::min<std::uint64_t>({capacity.members, policy.max_members, slots});
     const auto rows = std::min<std::uint64_t>(capacity.rows, policy.max_rows);
-    const char* reason = capacity.reason;
+    const char* reason = capacity.reason != nullptr ? capacity.reason : "backend-has-no-group-pass";
     if (!policy.groups()) reason = "policy-solo";
     else if (capacity.members != 0U && slots < 2U) reason = "one-slot";
     else if (capacity.members >= 2U && (rows < 2U || capacity.member_rows == 0U)) reason = "group-row-budget";
@@ -396,14 +414,25 @@ public:
                      capacity.accepts(first.route_class)) {}
 
     bool try_join(const GroupCandidate& member, const PrefillGroupCapacity& capacity,
-                  const PrefillGroupCost& cost = {}, double gap_ms = std::numeric_limits<double>::infinity()) {
-        if (!groupable_ || members_ >= capacity.members || member.image_rows || member.rows == 0U ||
-            member.rows > capacity.member_rows || member.route_class != route_) return false;
+                  const PrefillGroupCost& cost = {}, double gap_ms = std::numeric_limits<double>::infinity(),
+                  const char** refusal = nullptr) {
+        if (refusal != nullptr) *refusal = nullptr;
+        const auto reject = [refusal](const char* why) {
+            if (refusal != nullptr) *refusal = why;
+            return false;
+        };
+        if (members_ == 0U) return false;  // no current pass
+        if (!groupable_) return reject("unqualified-prefill-member");
+        if (members_ >= capacity.members) return reject("group-member-budget");
+        if (member.image_rows) return reject(kGroupImageDecline);
+        if (member.rows == 0U || member.rows > capacity.member_rows) return reject("prefill-member-row-budget");
+        if (member.route_class != route_) return reject("prefill-route-class-mismatch");
         const auto rows = rows_ + member.rows;
         const auto windows = windows_ + capacity.window_count(member.rows);
         const auto local_rows = local_rows_ + capacity.local_count(member.rows, member.route_class);
-        if (rows > capacity.rows || windows > capacity.windows || local_rows > capacity.local_rows ||
-            !(cost.ms(rows, members_ + 1U) <= gap_ms)) return false;
+        if (rows > capacity.rows || windows > capacity.windows || local_rows > capacity.local_rows)
+            return reject("group-row-budget");
+        if (!(cost.ms(rows, members_ + 1U) <= gap_ms)) return reject("decode-gap-budget");
         rows_ = rows;
         windows_ = windows;
         local_rows_ = local_rows;

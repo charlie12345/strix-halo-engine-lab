@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #ifdef __linux__
 #include <fstream>
@@ -787,7 +788,16 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         // Continuation mixes all ready rows in the bounded forward below,
         // including a legacy request's long prompt. Legacy-only calls retain
         // their existing many-row prefill scheduling and arithmetic.
-        if (const auto chunk = continuation ? 0 : backend_.prefill_chunk_rows()) {
+        const auto chunk = continuation ? 0U : backend_.prefill_chunk_rows();
+        const bool group_requested = strix::serve::prefill_group_auto_requested();
+        const char* group_refusal = !group_requested ? nullptr :
+            !prefill_batch_enabled() ? "family-prefill-batching-off" :
+            continuation ? "native-input-continuation" :
+            prompt_prefill_hook.begin ? "pair-single-prompt" :
+            chunk == 0U ? "no-many-row-prefill" : nullptr;
+        if (group_refusal != nullptr)
+            strix::serve::report_prefill_group_opt_in_refusal(group_refusal, strix::profile::DeclineOrigin::backend);
+        if (chunk != 0U) {
             // With a prefill limit, at most that many prefill calls run this step, round-robin from the cursor; the
             // other prompt streams sit this step out (scheduling only: rows and their order per stream are unchanged).
             // PREFILL_BATCH: streams whose chunks fit join one call (one weight pass for all of them); without it each
@@ -819,10 +829,15 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 // rows: otherwise where a chunk ends decides which prompt rows a decode pass writes (a short tail goes
                 // through forward_rows), so chunk ends stay those of the stream alone.
                 if (prefill_budget_ && decoding && backend_.prefill_matches_decode()) n = std::min(n,prefill_budget_);
-                const auto route = prefill_batch_enabled() ? backend_.prefill_batch_class(n, demand(s)) : 0U;
+                const auto route = group_refusal == nullptr && prefill_batch_enabled()
+                    ? backend_.prefill_batch_class(n, demand(s)) : 0U;
                 const serve::GroupCandidate candidate{i, static_cast<std::uint32_t>(n), j,
                     route == 0U ? solo_class : route << 1U};
-                const bool join = group.try_join(candidate, capacity);
+                const char* refusal = nullptr;
+                const bool join = group.try_join(candidate, capacity, {}, std::numeric_limits<double>::infinity(),
+                                                 group_requested && group_refusal == nullptr ? &refusal : nullptr);
+                if (refusal != nullptr)
+                    strix::serve::report_prefill_group_opt_in_refusal(refusal, strix::profile::DeclineOrigin::request);
                 if (!join && prefill_limit_ && calls.size() == prefill_limit_) { prefilled[i] = true; --rowed; continue; }
                 if (!join) {
                     calls.emplace_back();
@@ -850,7 +865,9 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 // plan keeps only the pass's last row keeps every row for a multi-segment last_committed pass itself.
                 HiddenDemand any_hidden = HiddenDemand::none;
                 bool any_taps = false;
+                std::size_t group_rows = 0U;
                 for (const auto& c : call) {
+                    group_rows += c.rows;
                     const auto& s = *slots_[c.slot];
                     any_hidden = merge(any_hidden,c.hidden); any_taps |= s.draft && s.draft->wants_taps();
                 }
@@ -865,6 +882,8 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                     }
                     results = backend_.prefill_rows_batch(items,any_hidden,any_taps);
                     require(results.size() == call.size(), "backend batched prefill returned another segment count");
+                    if (group_requested)
+                        strix::serve::report_prefill_group_dispatch(call.size(), group_rows);
                 } else {
                     const auto& s = *slots_[call.front().slot];
                     if (prompt_prefill_hook.begin && call.front().position == 0 && s.prompt_processed == 0)

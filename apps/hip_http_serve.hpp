@@ -470,7 +470,8 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     // Keep the sidecar loaded in the plain A/B arm: the HIP HTTP route
     // requires it at startup even when no speculative row is requested.
     const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
-    const bool lane_spec = drafts && !options.baseline && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
+    const bool lane_spec = serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC",
+        !drafts ? "drafts-disabled" : options.baseline ? "baseline-route" : nullptr);
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec);
     serve::CohortConfig cohort;
@@ -665,6 +666,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                               constraints, rtx_import);
             return;
         }
+        (void)serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC", "requires-shared-cohort-route");
         // Qwen native-control binding begin.
         serve::NativeBatchOwner::Native native;
         native.family = "Qwen";

@@ -490,6 +490,7 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
 struct CohortDecoder::StepScratch {
     const bool host_pipeline = host_pipeline_enabled();
     std::set<std::string, std::less<>> reported_group_refusals;
+    bool reported_draft_regime_refusal = false;
     const bool lazy_context_draft = env_flag_default_on("STRIX_SERVE_LAZY_CONTEXT_DRAFT");
     StartupRoundTrial* startup_trial = nullptr;
     bool startup_pricing = false;
@@ -581,6 +582,21 @@ bool lane_spec_by_regime(const char* setting) {
     return value == nullptr || *value == '\0';
 }
 
+bool bind_lane_spec_opt_in(const char* alias, const char* unavailable) {
+    constexpr auto common = "STRIX_SERVE_LANE_SPEC";
+    const auto* value = envcfg::lookup_unrecorded(common);
+    const bool explicit_common = value != nullptr && *value != '\0';
+    const bool requested = explicit_common ? envcfg::parse_flag(value, false) : unavailable == nullptr
+        ? lane_spec_switch(alias, false) : envcfg::parse_flag(envcfg::lookup_unrecorded(alias), false);
+    if (!requested) return false;
+    if (unavailable == nullptr) return true;
+    profile::record_decline({explicit_common ? common : alias, "on", "off", profile::DeclineOrigin::backend,
+        {}, unavailable}, std::cerr);
+    return false;
+}
+
+void apply_lane_spec_regime(CohortConfig& config, std::optional<std::uint32_t> measured_max_live) {
+
 void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live) {
     const auto regime = lane_speculation_max_live(max_live);
     config.lane_speculation.max_live = std::min(config.lane_speculation.max_live, regime);
@@ -627,6 +643,18 @@ bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, st
                  config.lane_speculation.max_live, config.max_draft, static_cast<unsigned>(config.price_mixed_rows),
                  static_cast<unsigned>(batched));
     return batched;
+}
+
+void bind_lane_spec_regime(CohortConfig& config, std::uint32_t measured_max_live, const char* unavailable) {
+    constexpr auto setting = "STRIX_SERVE_LANE_SPEC_REGIME";
+    if (!envcfg::parse_flag(envcfg::lookup_unrecorded(setting), false)) return;
+    if (unavailable != nullptr) {
+        profile::record_decline({setting, "on", "off", profile::DeclineOrigin::backend, {}, unavailable}, std::cerr);
+        return;
+    }
+    apply_lane_spec_regime(config, measured_max_live);
+    config.draft_regime_max_live = lane_speculation_max_live(measured_max_live);
+    std::fprintf(stderr, "strix-lane-spec-regime/v1 max_live=%u\n", config.draft_regime_max_live);
 }
 
 void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_live, std::uint32_t cap) {
@@ -2387,7 +2415,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool mixed_windows = co_forward &&
         (fwd.decode_windows || (config_.unified_token_budget && fwd.unified_verify_rows != 0U));
     const bool round_proposer = lane_speculation.round_proposer;
-    bool speculate = lane_speculation.enabled && (round_proposer || live_lanes <= lane_speculation.max_live);
+    const bool draft_regime_refused = config_.draft_regime_max_live != 0U && live_lanes > config_.draft_regime_max_live;
+    if (draft_regime_refused && !plan.decode_lanes.empty() && !round.reported_draft_regime_refusal) {
+        profile::record_decline({"STRIX_SERVE_LANE_SPEC_REGIME", "draft", "plain", profile::DeclineOrigin::request,
+            profile::decline_regime("decode", 0U, live_lanes), "live-width-above-measured-crossover"}, std::cerr);
+        round.reported_draft_regime_refusal = true;
+    }
+    bool speculate = !draft_regime_refused && lane_speculation.enabled &&
+                     (round_proposer || live_lanes <= lane_speculation.max_live);
     // A surviving lane may still have a native round drafter after the
     // other requests drain, even when it has no solo drafter binding.
     const bool ordinary_batch_policy = lane_speculation.enabled && lane_speculation.batch_verify &&
@@ -2442,7 +2477,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool hold_round_drafts = round_proposer &&
         (admission_first || (config_.deterministic_mixed_rounds && batch_policy)) && (external_queued != 0U || !waiting_.empty() ||
             std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->prompt_left() != 0U; }));
-    const bool adaptive_geometry = !hold_round_drafts && config_.adaptive_draft_depth &&
+    const bool adaptive_geometry = !draft_regime_refused && !hold_round_drafts && config_.adaptive_draft_depth &&
         !step_scratch_->startup_pricing &&
         !any_ride && !config_.uniform_verify_windows &&
         plan.decode_lanes.size() >= spec::kAdaptiveDraftMinLanes && backend_.max_batch_verify_rows() > 1U &&

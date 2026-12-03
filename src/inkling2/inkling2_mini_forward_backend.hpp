@@ -378,6 +378,8 @@ public:
         if (selection.active()) integer_.emplace(selection, tier, weights_, matrices_.data(), max_rows_, stream_);
 #if defined(__HIPCC__)
         force_wide_verify_ = core::fma_rows::wide_bf16_verify_candidate(tier);
+#else
+        cuda_small_moe_union_ = moe_core::grouped_decode::cuda_small_union_selected(tier);
 #endif
     }
 
@@ -1544,6 +1546,9 @@ private:
     serve::ResidentDensePolicy dense_policy_{};
 #if defined(__HIPCC__)
     attn::HipDecodeWmma hip_attention_wmma_{};
+    static constexpr bool cuda_small_moe_union_ = false;
+#else
+    bool cuda_small_moe_union_{};
 #endif
     bool cohort_rows_;  // packed cohort decode passes of up to max_rows_ lanes (mini_packed_cohort_rows)
     bool grouped_prefill_ = false;  // keep_prefill_grouped (served held-back route, CUDA)

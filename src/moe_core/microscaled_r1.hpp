@@ -264,8 +264,8 @@ STRIX_R1_HD constexpr std::uint64_t cuda_union_warp_words(unsigned width, unsign
 }
 
 template <packed::MatrixFormat Format>
-constexpr unsigned cuda_union_stage_bytes(unsigned width, unsigned outputs) {
-    const auto bytes = cuda_union_warp_words<Format>(width, outputs) * kWavesPerBlock * sizeof(unsigned);
+constexpr unsigned cuda_union_stage_bytes(unsigned width, unsigned outputs, unsigned waves = kWavesPerBlock) {
+    const auto bytes = cuda_union_warp_words<Format>(width, outputs) * waves * sizeof(unsigned);
     return bytes <= kCudaUnionStageMaxBytes ? static_cast<unsigned>(bytes) : 0U;
 }
 
@@ -1726,9 +1726,9 @@ __device__ __forceinline__ unsigned union_take(unsigned (&mask)[Words], unsigned
 }
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, unsigned kInputs, bool CanStageCuda,
-          class Assignments>
+          unsigned Waves = kWavesPerBlock, bool Prefetch = CanStageCuda, class Assignments>
 __device__ __forceinline__ void project_grouped_gate_up(Args args, unsigned expert, Assignments assignments) {
-    const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, GateColumns);
+    const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, GateColumns, Waves);
 #if defined(__HIPCC__)
     // Staged passes (union_stage_bytes; the launcher sized the dynamic LDS with the same rule): every wave of the CTA
     // stages, so a wave past the columns stays for the barriers and skips its dot.
@@ -1745,7 +1745,7 @@ __device__ __forceinline__ void project_grouped_gate_up(Args args, unsigned expe
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     extern __shared__ unsigned packed_tiles[];
     constexpr unsigned kOutputs = 2U * GateColumns;
-    const cuda_body::UnionWeightTile<Format, GateColumns, kOutputs, CanStageCuda> tile{
+    const cuda_body::UnionWeightTile<Format, GateColumns, kOutputs, CanStageCuda, Prefetch> tile{
         args.matrices[expert].gate_up, col, args.intermediate, live, args.hidden, lane,
         assignments.size() > kInputs, packed_tiles,
         static_cast<unsigned>(cuda_union_warp_words<Format>(args.hidden, kOutputs))};
@@ -2043,12 +2043,12 @@ void gate_up_verify_union(Args args, const verify_union::Plan* plan) {
 }
 
 template <packed::MatrixFormat Format, unsigned DownColumns, unsigned Inputs, bool CanStageCuda,
-          class Assignments, class Store>
+          bool Prefetch = CanStageCuda, class Assignments, class Store>
 __device__ __forceinline__ void project_grouped_down(Args args, unsigned expert, unsigned col, unsigned live,
                                                     unsigned lane, Assignments assignments, Store store) {
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     extern __shared__ unsigned packed_tiles[];
-    const cuda_body::UnionWeightTile<Format, DownColumns, DownColumns, CanStageCuda> tile{
+    const cuda_body::UnionWeightTile<Format, DownColumns, DownColumns, CanStageCuda, Prefetch> tile{
         args.matrices[expert].down, col, 0U, live, args.intermediate, lane,
         assignments.size() > Inputs, packed_tiles,
         static_cast<unsigned>(cuda_union_warp_words<Format>(args.intermediate, DownColumns))};

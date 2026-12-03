@@ -16,6 +16,8 @@
 //   --verify-window-only compares the prepared small-window union with serial one-row identity,
 //   then times R=1..8 against the incumbent decode plan on the same routes. R=1 is a control.
 //   --grouped-decode-only compares grouped gate/up and down against packed rows at R=8/17/32/33/64.
+//   --small-union-only checks the compact CUDA window against serial packed rows, then times it against
+//   the incumbent packed dispatch with the same route trace (uniform, correlated, or --routes FILE).
 
 #include "cuda/core/common.cuh"
 #include "moe_core/microscaled_grouped_decode.hpp"
@@ -27,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -703,6 +706,184 @@ void run_verify_windows(Bench& b, int iters, bool check_only, const std::vector<
 }
 
 template <MatrixFormat F>
+void run_small_union(int iters, bool check_only, const std::vector<std::vector<RouteSample>>& recorded) {
+    namespace decode = strix::moe_core::grouped_decode;
+    constexpr unsigned max_rows = r1::verify_union::max_rows;
+    constexpr auto route_words = decode::compact_tile_bytes(max_rows, kTop, kExperts) / sizeof(unsigned);
+    constexpr auto projections = std::size_t{max_rows} * kTop * kHidden;
+    const auto b = make<F>();
+    constexpr unsigned waves = r1::detail::kStagedDecodeWaves<true>;
+    constexpr unsigned threads = waves * r1::detail::kWarp;
+    constexpr auto geometry = r1::detail::kStagedDecodeGeometry<kTop, true>;
+    const auto resources = [&]<bool Gate>() {
+        const auto kernel = r1::detail::project_decode_tiles<F, kTop, Gate, 0U, true, r1::EntryComplete>;
+        const unsigned smem = Gate ? r1::cuda_union_stage_bytes<F>(kHidden, 2U * geometry.gate_columns, waves)
+                                   : r1::cuda_union_stage_bytes<F>(kInter, geometry.down_columns, waves);
+        cudaFuncAttributes attrs{};
+        int blocks = 0;
+        check(cudaFuncGetAttributes(&attrs, kernel), "small union attributes");
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, smem), "small union occupancy");
+        std::printf("RESOURCES SMALL_UNION %s %s regs=%d local=%zu shared=%zu+%u max_warps_per_sm=%d\n",
+                    name<F>(), Gate ? "gate_up" : "down", attrs.numRegs, attrs.localSizeBytes,
+                    attrs.sharedSizeBytes, smem, blocks * static_cast<int>(waves));
+    };
+    resources.template operator()<true>();
+    resources.template operator()<false>();
+    auto* route_scratch = device<unsigned>(route_words);
+    auto* projection_scratch = device<float>((projections + 1U) / 2U);
+    const r1::GroupedDecodeWorkspace scratch{std::size_t{max_rows} * kTop * kInter,
+                                             {route_scratch, route_words},
+                                             {projection_scratch, (projections + 1U) / 2U}};
+    cudaStream_t stream{};
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "small union stream");
+    const auto launch = [&](r1::Args args, unsigned rows, bool selected) {
+        const auto status = decode::try_launch<kExperts, kTop>(F, rows, args, scratch, stream, true, selected);
+        if (status) check(*status, "packed dispatch");
+        else check(r1::launch_rows<F, kTop>(args, stream, rows, max_rows, false, false), "packed rows fallback");
+    };
+    const auto compare = [&](r1::Args a, r1::Args c, unsigned rows, const char* routes) {
+        fill(route_scratch, route_words, 0x77777777U);
+        verify_single_rows<F>(a, rows, stream);
+        launch(c, rows, true);
+        const auto x = snap(b.a), y = snap(b.b);
+        const auto ids = download(c.ids, rows * kTop), status = download(c.failure, rows);
+        const auto expected = route::expert_union(ids, status, {}, rows, kTop, kExperts);
+        const auto plan = decode::compact_tile_output(route_scratch, rows, kTop, kExperts, rows * kTop);
+        bool plan_equal = download(plan.count, 1U)[0] == (rows == 1U ? 0x77777777U : expected.size());
+        if (rows > 1U && plan_equal) {
+            const auto experts = download(plan.experts, expected.size());
+            const auto begins = download(plan.begins, expected.size() + 1U);
+            const auto slots = download(plan.slots, rows * kTop);
+            unsigned first = 0U;
+            for (std::size_t e = 0U; e < expected.size(); ++e) {
+                const auto& group = expected[e];
+                plan_equal &= experts[e] == group.expert && begins[e] == first &&
+                              begins[e + 1U] - begins[e] == group.assignments.size() &&
+                              std::equal(group.assignments.begin(), group.assignments.end(), slots.begin() + first);
+                first += static_cast<unsigned>(group.assignments.size());
+            }
+            plan_equal &= begins.back() == first;
+        }
+        const bool route_equal = same(x.ids, y.ids) && same(x.weights, y.weights) && same(x.status, y.status);
+        const bool activation_equal = same(x.activation, y.activation);
+        const bool output_equal = same(x.output, y.output);
+        char detail[180];
+        std::snprintf(detail, sizeof(detail), "%s R=%u routes=%s distinct=%zu/%u plan=%d route=%d act=%d out=%d",
+                      name<F>(), rows, routes, expected.size(), rows * kTop, plan_equal, route_equal,
+                      activation_equal, output_equal);
+        verdict("SMALL_UNION", plan_equal && route_equal && activation_equal && output_equal, detail);
+    };
+    const auto time = [&](const std::vector<r1::Args>& visits, unsigned rows, const char* route_kind) {
+        if (check_only || g_fail || visits.empty()) return;
+        std::size_t unique = 0U;
+        for (const auto& args : visits) {
+            const auto ids = download(args.ids, rows * kTop);
+            unique += route::expert_union(ids, {}, {}, rows, kTop, kExperts).size();
+        }
+        const auto graph = [&](bool selected) {
+            return capture(stream, [&] { for (const auto& args : visits) launch(args, rows, selected); });
+        };
+        const auto off = graph(false);
+        const auto on = graph(true);
+        const auto [off_us, on_us] = time_pair(stream, off, on, visits.size(), iters);
+        std::printf("TIME SMALL_UNION %s R=%u routes=%s visits=%zu distinct=%.2f/%u off_us=%.2f on_us=%.2f ratio=%.3f\n",
+                    name<F>(), rows, route_kind, visits.size(), static_cast<double>(unique) / static_cast<double>(visits.size()),
+                    rows * kTop, off_us, on_us, on_us / off_us);
+    };
+    const auto put_routes = [&](std::span<const unsigned> ids, std::span<const float> weights,
+                                std::span<const unsigned> status) {
+        clear(b.a);
+        clear(b.b);
+        const std::array arms{b.a, b.b};
+        for (const auto& arm : arms) {
+            check(cudaMemcpy(arm.ids, ids.data(), ids.size_bytes(), cudaMemcpyHostToDevice), "small union ids");
+            check(cudaMemcpy(arm.weights, weights.data(), weights.size_bytes(), cudaMemcpyHostToDevice), "small union weights");
+            check(cudaMemcpy(arm.status, status.data(), status.size_bytes(), cudaMemcpyHostToDevice), "small union status");
+        }
+    };
+    const auto release_routes = [](const r1::Args& args) {
+        check(cudaFree(const_cast<unsigned*>(args.ids)), "free small union ids");
+        check(cudaFree(const_cast<float*>(args.weights)), "free small union weights");
+        check(cudaFree(const_cast<unsigned*>(args.failure)), "free small union status");
+    };
+    for (unsigned rows = 1U; rows <= max_rows; ++rows) {
+        for (unsigned set = 0U; set < 2U; ++set) {
+            clear(b.a);
+            clear(b.b);
+            const auto a = source<SelectionPolicy>(b, b.a, set), c = source<SelectionPolicy>(b, b.b, set);
+            for (unsigned row = 0U; row < rows; ++row)
+                check(strix::moe_core::enqueue_route_wave<SelectionPolicy, Math, Traits>(
+                    a.logits + row * kExperts, a.bias, a.ids + row * kTop, a.weights + row * kTop,
+                    a.failure + row, 1U, stream), "serial route");
+            check(strix::moe_core::enqueue_route_wave<SelectionPolicy, Math, Traits>(
+                c.logits, c.bias, c.ids, c.weights, c.failure, rows, stream), "window route");
+            check(cudaStreamSynchronize(stream), "window route sync");
+            compare(args_of(b, b.a), args_of(b, b.b), rows, set == 0U ? "uniform" : "correlated");
+        }
+        if (rows == 8U) {
+            // Replayed duplicates exercise more than eight assignments to one expert.
+            std::vector<unsigned> ids(rows * kTop, 7U), status(rows, 0U);
+            std::vector<float> weights(rows * kTop);
+            for (unsigned i = 0; i < weights.size(); ++i) weights[i] = static_cast<float>(i + 1U) / 512.0F;
+            ids[kTop] = kExperts;
+            status.back() = 1U;
+            put_routes(ids, weights, status);
+            compare(args_of(b, b.a), args_of(b, b.b), rows, "duplicate-failed-invalid");
+            std::fill(status.begin(), status.end(), 1U);
+            put_routes(ids, weights, status);
+            compare(args_of(b, b.a), args_of(b, b.b), rows, "all-failed");
+        }
+        if (!check_only && !g_fail && std::has_single_bit(rows)) {
+            for (unsigned parity = 0U; parity < 2U; ++parity) {
+                std::vector<r1::Args> visits;
+                for (unsigned set = parity; set < kSets; set += 2U) {
+                    auto args = args_of(b, b.b);
+                    auto* ids = device<unsigned>(rows * kTop);
+                    auto* weights = device<float>(rows * kTop);
+                    auto* status = device<unsigned>(rows);
+                    check(strix::moe_core::enqueue_route_wave<SelectionPolicy, Math, Traits>(
+                        source<SelectionPolicy>(b, b.b, set).logits, b.bias, ids, weights, status, rows, stream),
+                        "time route");
+                    args.ids = ids;
+                    args.weights = weights;
+                    args.failure = status;
+                    visits.push_back(args);
+                }
+                check(cudaStreamSynchronize(stream), "time routes sync");
+                time(visits, rows, parity == 0U ? "uniform" : "correlated");
+                for (const auto& args : visits) release_routes(args);
+            }
+        }
+    }
+    for (const auto& file : recorded) {
+        std::array<std::vector<r1::Args>, max_rows + 1U> by_width;
+        bool checked = false;
+        for (const auto& sample : file) {
+            if (sample.rows > max_rows) continue;
+            const std::vector<unsigned> status(sample.rows, 0U);
+            put_routes(sample.ids, sample.weights, status);
+            compare(args_of(b, b.a), args_of(b, b.b), sample.rows, "recorded");
+            checked = true;
+            if (!check_only && !g_fail) {
+                auto args = args_of(b, b.b);
+                args.ids = upload(sample.ids);
+                args.weights = upload(sample.weights);
+                args.failure = upload(status);
+                by_width[sample.rows].push_back(args);
+            }
+        }
+        if (!checked) throw std::runtime_error("no recorded small union windows");
+        for (unsigned rows = 1U; rows <= max_rows; ++rows) {
+            time(by_width[rows], rows, "recorded");
+            for (const auto& args : by_width[rows]) release_routes(args);
+        }
+    }
+    check(cudaStreamDestroy(stream), "destroy small union stream");
+    check(cudaFree(projection_scratch), "free small union projections");
+    check(cudaFree(route_scratch), "free small union plan");
+}
+
+template <MatrixFormat F>
 void run_grouped_decode(int iters, bool check_only) {
     constexpr unsigned capacity = 64U;
     const auto b = make<F>(capacity);
@@ -820,17 +1001,22 @@ void run(int iters, bool check_only, bool verify_only, const std::vector<std::ve
 
 int main(int argc, char** argv) try {
     int iters = 50;
-    bool check_only = false, verify_only = false, cohort_only = false;
+    bool check_only = false, verify_only = false, cohort_only = false, small_union_only = false;
     std::vector<std::vector<RouteSample>> recorded;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--check-only")) check_only = true;
         else if (!std::strcmp(argv[i], "--verify-window-only")) verify_only = true;
+        else if (!std::strcmp(argv[i], "--small-union-only")) small_union_only = true;
         else if (!std::strcmp(argv[i], "--grouped-decode-only") || !std::strcmp(argv[i], "--cohort-gate-only")) cohort_only = true;
         else if (!std::strcmp(argv[i], "--routes") && i + 1 < argc) recorded.push_back(strix::test::read_routes(argv[++i], kExperts, kTop, kMax, kSets));
-        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--verify-window-only | --grouped-decode-only] [--routes FILE]...");
+        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--verify-window-only | --grouped-decode-only | --small-union-only] [--routes FILE]...");
     }
-    if (cohort_only) {
+    if (small_union_only) {
+        if (verify_only || cohort_only) throw std::invalid_argument("--small-union-only is a standalone mode");
+        run_small_union<MatrixFormat::nvfp4>(iters, check_only, recorded);
+        run_small_union<MatrixFormat::mxfp8>(iters, check_only, recorded);
+    } else if (cohort_only) {
         if (verify_only || !recorded.empty()) throw std::invalid_argument("--grouped-decode-only takes synthetic routes");
         run_grouped_decode<MatrixFormat::nvfp4>(iters, check_only);
         run_grouped_decode<MatrixFormat::mxfp8>(iters, check_only);

@@ -1,6 +1,13 @@
 #pragma once
 
+#include "moe_core/microscaled_r1_geometry.hpp"
+
 namespace strix::moe_core::microscaled_r1 {
+
+// Down tiles use all warps on one expert. Each warp still accumulates a full
+// K row with the packed GEMV lane mapping.
+inline constexpr unsigned kCudaSmallUnionWarps = 4U;
+inline constexpr Geometry kCudaSmallUnionGeometry{2U, 4U};
 
 // A CUDA warp fetches a 128-byte code run per output as 32 consecutive words.
 // Each FMA lane receives its original pair for every stripe in K order.

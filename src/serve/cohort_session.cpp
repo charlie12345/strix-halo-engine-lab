@@ -143,6 +143,7 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
         throw std::invalid_argument("cohort session arrival gather must not be negative");
     if (owner_.idle && owner_.idle_interval <= std::chrono::milliseconds::zero())
         throw std::invalid_argument("cohort session idle interval must be positive");
+    cohort_.calibrate_startup();
 }
 
 session::Capabilities CohortSession::caps() const {
@@ -367,9 +368,6 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 }
 
 void CohortSession::turn(SessionRuntime& owner) {
-    // The listener has opened before the owner runs. Publish the table at
-    // this idle boundary, before taking the first queued request.
-    cohort_.calibrate_startup();
     CohortHostStep* timing = nullptr;
     if (host_step_timing_enabled()) {
         if (!host_timing_) host_timing_ = std::make_unique<HostTiming>();

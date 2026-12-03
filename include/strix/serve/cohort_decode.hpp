@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/decode_route.hpp"
 #include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
@@ -241,6 +242,8 @@ public:
         return std::min(rows_per_forward(), max_batch_verify_rows());
     }
     // Optional live cap for a target-only mixed round, within its admitted grant.
+    [[nodiscard]] virtual WideVerifyPlan wide_verify_plan() const { return {}; }
+    virtual void finish_wide_verify_calibration() {}
     [[nodiscard]] virtual std::uint32_t limit_verify_rows(std::uint32_t, std::uint32_t offered) const { return offered; }
     [[nodiscard]] virtual std::uint32_t max_positions() const = 0;     // positions one lane can hold
     // Starts or continues the lane's prompt: appends `tokens` to the lane's committed state (no logits needed).
@@ -955,6 +958,7 @@ struct CohortConfig {
     // A bound, batch-invariant greedy target may price mixed rounds on its
     // resident device at startup. Zero leaves the clock-free default.
     std::uint32_t round_calibration_vocabulary = 0U;
+    std::shared_ptr<const LaneDepthCalibration> wide_verify_calibration{};
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
@@ -1030,7 +1034,7 @@ public:
     CohortDecoder(const CohortDecoder&) = delete;
     CohortDecoder& operator=(const CohortDecoder&) = delete;
 
-    // Completes the one-time greedy singleton calibration on an idle owner.
+    // Publishes startup prices on the idle owner before it admits requests.
     void calibrate_startup();
     void submit(CohortRequest request);       // queued; joins at the next step boundary
     // Passes an engine control message to the backend now, between steps (CohortBackend::control).
@@ -1129,7 +1133,7 @@ private:
     double now_ms();
     void admit();
     void calibrate_startup_depth();
-    void calibrate_startup_rounds(bool work_pricing = false);
+    void calibrate_startup_rounds(bool work_pricing = false, std::optional<std::size_t> wide_class = {});
     [[nodiscard]] bool frozen_round_work_table() const;
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);

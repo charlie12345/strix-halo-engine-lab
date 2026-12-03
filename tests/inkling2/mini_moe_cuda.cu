@@ -1,6 +1,6 @@
 #include "mini_moe_cuda.hpp"
 
-#include "inkling2/inkling2_mini_moe_cuda_exact.hpp"
+#include "inkling2/inkling2_mini_moe_cuda.hpp"
 #include "mini_moe_device_fixture.hpp"
 
 #include <algorithm>
@@ -15,6 +15,18 @@ using fixture::Cuda;
 
 struct CudaDispatch : Cuda {
     static constexpr auto enqueue_resident = strix::inkling2::enqueue_mini_cuda_resident_moe;
+};
+
+template <bool BlockScaled>
+struct CudaServed : Cuda {
+    template <class... Args>
+    static cudaError_t enqueue_resident(unsigned layer, Args&&... rest) {
+        namespace mini = strix::inkling2;
+        using Act = strix::moe_core::grouped_w4a4::Activations;
+        const auto activation = BlockScaled ? (layer < mini::kMxFp8First ? Act::nvfp4 : Act::mxfp8) : Act::bf16;
+        return mini::enqueue_mini_cuda_resident_moe_decoded(mini::mini_cuda_moe_decode(), layer,
+            std::forward<Args>(rest)..., activation, mini::mini_cuda_moe_schedule(), false, {}, BlockScaled, BlockScaled);
+    }
 };
 
 template <class T>
@@ -110,18 +122,19 @@ bool tile_forms(Cuda::Stream stream) {
             ++tiles;
         }
         const unsigned bound = std::min(rows, mma::kRowsPerTile);
-        Cuda::require(mma::detail::launch_form<Format, geometry::kDecodeMBlocks, mma::kDecodeOutputs>(
-            {small_tiles.data, tiles, width, width, nullptr, nullptr, bound}, stream));
-        Cuda::require(mma::detail::launch_form<Format, geometry::kTileMBlocks, mma::kTileOutputs>(
-            {wide_tiles.data, tiles, width, width, nullptr, nullptr, bound}, stream));
+        const auto launch = [&]<unsigned M, unsigned N>(view::Args args) {
+            Cuda::require(mma::detail::launch_form<Format, M, N>(args, stream, mma::projection_launch<M, N>(args)));
+        };
+        launch.template operator()<geometry::kDecodeMBlocks, mma::kDecodeOutputs>(
+            {small_tiles.data, tiles, width, width, nullptr, nullptr, bound});
+        launch.template operator()<geometry::kTileMBlocks, mma::kTileOutputs>(
+            {wide_tiles.data, tiles, width, width, nullptr, nullptr, bound});
         // Exponent-shift weight decode (view::Decode::shift): bitwise the reference decode in both forms.
         view::Args shifted_small{shift_small_tiles.data, tiles, width, width, nullptr, nullptr, bound};
         view::Args shifted_wide{shift_wide_tiles.data, tiles, width, width, nullptr, nullptr, bound};
         shifted_small.decode = shifted_wide.decode = view::Decode::shift;
-        Cuda::require(
-            mma::detail::launch_form<Format, geometry::kDecodeMBlocks, mma::kDecodeOutputs>(shifted_small, stream));
-        Cuda::require(
-            mma::detail::launch_form<Format, geometry::kTileMBlocks, mma::kTileOutputs>(shifted_wide, stream));
+        launch.template operator()<geometry::kDecodeMBlocks, mma::kDecodeOutputs>(shifted_small);
+        launch.template operator()<geometry::kTileMBlocks, mma::kTileOutputs>(shifted_wide);
         // Tall slab schedule (view::Schedule::tall): bitwise the staged forms, both decodes.
         view::Args tall_args{tall_tiles.data, tiles, width, width, nullptr, nullptr, bound};
         view::Args shifted_tall{shift_tall_tiles.data, tiles, width, width, nullptr, nullptr, bound};
@@ -164,6 +177,10 @@ int main() {
     if (!check_router_bits(33U) || !check_router_bits(2048U)) return 1;
     const auto verify_stream = Cuda::create_stream();
     const bool verified = fixture::verify_dispatch<CudaDispatch>(verify_stream) &&
+                          fixture::run_resident<CudaServed<false>, 512U>(verify_stream) &&
+                          fixture::run_resident<CudaServed<false>, 512U, false>(verify_stream, true) &&
+                          fixture::run_resident<CudaServed<true>, 512U, true, true>(verify_stream) &&
+                          fixture::run_resident<CudaServed<true>, 512U, false, true>(verify_stream, true) &&
                           fixture::check_cuda_r1(verify_stream);
     Cuda::destroy_stream(verify_stream);
     if (!verified) return 1;

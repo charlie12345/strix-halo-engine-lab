@@ -468,6 +468,13 @@ struct BatchPaths {
         auto* selected = picks + first;
         auto* claims = confidence + first;
         const auto input = lanes[lane];
+        if (input.count == 0U) {
+            for (unsigned row = 0U; row < depth; ++row) {
+                selected[row] = 0U;
+                claims[row] = 0.0F;
+            }
+            return;
+        }
         if (!Sampled || input.temperature == 0.0 || K == 1U) {
             GreedyPath{edges, ids, depth, K, selected, claims}(0U);
             return;

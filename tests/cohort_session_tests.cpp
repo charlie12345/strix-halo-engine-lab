@@ -345,8 +345,8 @@ void exercise_startup_owner() {
                   "owner retires the startup lane before preparing the first request");
         };
         sv::CohortSession session(queue, backend, config, std::move(hooks));
-        check(backend.startup_attempts == 0U && backend.releases == 0U,
-              "session construction does not use a device lane before the listener");
+        check(backend.startup_attempts == expected && backend.releases >= expected,
+              "session completes startup calibration before the listener");
         for (unsigned repeat = 0U; repeat < 2U; ++repeat) {
             const auto request = job({11U, 12U, 13U}, 1U);
             auto ticket = queue.submit(request);

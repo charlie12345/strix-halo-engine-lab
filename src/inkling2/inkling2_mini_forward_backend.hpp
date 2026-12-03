@@ -332,7 +332,7 @@ public:
         cuda_decode_lanes_ = choice.layout;
         programs_.set_decode_attention_planning(
             step_attention_split_.configure(supported_kv, choice.row_split, choice.layout, kQueryHeads, kHeadWidth,
-                                             mixed_rows, context));
+                                             mixed_rows, context, choice.workspace_rows));
     }
 #endif
 

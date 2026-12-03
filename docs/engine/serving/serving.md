@@ -149,9 +149,47 @@ Requests use these prices and verified prefix outcomes throughout serving.
 
 `STRIX_SERVE_ROUND_WORK_PRICING=0` restores the previous deterministic prices.
 `STRIX_SERVE_ROUND_WORK_COST` supplies explicit coefficients in priority over
-startup measurements. `STRIX_SERVE_ROUND_WORK_CALIBRATION_MS` sets the sampling
-budget in milliseconds (default 12000). The `strix-round-work-calibration/v1`
+startup measurements. Deterministic work pricing requires a persistent cost table
+for startup measurements. Without one it records `no-frozen-cost-table`.
+`STRIX_SERVE_ROUND_WORK_CALIBRATION_MS` sets the sampling budget in milliseconds
+(default 12000). The `strix-round-work-calibration/v1`
 and `strix-lane-cost/v1` receipts show the price source and round decisions.
+
+### Resident wide verify
+
+`STRIX_SERVE_WIDE_VERIFY=1` opts into padded resident verification on admitted
+FAST or TURBO routes with a resident DFlash drafter and width-stable target
+arithmetic. The launch uses eight physical rows per lane in buckets M16
+through M512. A request can use an anchor alone when it reaches its token,
+position or tap limit. Sampled requests use an anchor and read its scores
+when the target can retain all score rows for the pass.
+
+The owner calibrates once before opening the listener. It freezes prices
+by physical bucket and maximum live context. The three context classes
+end at 128, 512 and 2048 positions, exclusive. Each class has its own cost
+table identity and a bounded quote window governed by
+`STRIX_SERVE_ROUND_WORK_CALIBRATION_MS`. Missing quotes leave that bucket
+and class on plain decode for the life of the owner. The shortest-context
+ladder also warms the graph executables. A cache hit warms the short
+ladder with four-token seeds and skips the medium- and long-context trials.
+Set `STRIX_COST_TABLE_DIR` to reuse the same quotes across service restarts.
+Each published wide quote uses at least four samples per arm and includes a
+cycle with a freshly bound draft context.
+The scheduler uses the lower measured plain cost and the upper measured
+draft cost. The device and context receipts record the table used for a run.
+
+The successor draft uses committed taps and can run while the reply copies
+to the host. A new lane or a lane that advanced through plain decode only
+refreshes the projection it needs. Each target submission follows the
+scheduler's next grant.
+
+`strix-wide-verify-reservation/v1` reports the admitted width, slots, device
+bytes in the target row buffers, bytes charged for window programs,
+the slot footprint and the free memory observed at admission. Enable
+`STRIX_SERVE_SPECULATIVE_REPLAY_TRACE=1` for one replay or fallback receipt
+per multi-lane decode turn, including turns that also served prompt rows.
+The replay gate uses all eligible service turns and excludes startup trials.
+
 
 ## Grouped prompt prefill
 

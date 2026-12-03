@@ -22,6 +22,7 @@
 #include "strix/spec/lane/block_batch.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/round_frontier.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
@@ -129,7 +130,7 @@ struct Tuning {
 
 double verify_cost(std::uint32_t rows) { return 2.0 + 0.25 * static_cast<double>(rows); }
 
-class SpecBackend final : public CohortBackend {
+class SpecBackend : public CohortBackend {
 public:
     SpecBackend(std::uint32_t lanes, bool chain_on, bool hybrid)
         : ready(lanes, true), chain_starts(lanes, 0), released(lanes, 0), drafts(lanes, 0),
@@ -1624,6 +1625,298 @@ void test_round_work_quotes() {
           "additional physical forwards carry across idle boundaries and constrain retries");
 }
 
+void test_wide_verify_prices() {
+    constexpr auto plan = WideVerifyPlan::resolve(strix::profile::Name::fast, true, 1024U, true);
+    static_assert(plan.rows == 512U && plan.bucket(129U) == 256U && plan.bucket(511U) == 512U &&
+                  plan.bucket(513U) == 0U && plan.reserve(64U, 64U, 8U) == 512U &&
+                  plan.lane_bucket(1U) == 0U && plan.lane_bucket(3U) == 32U &&
+                  plan.lane_bucket(64U) == 512U && plan.lane_bucket(63U) == 512U && plan.lane_bucket(40U) == 512U);
+    static_assert(WideVerifyPlan::resolve(strix::profile::Name::standard, true, 1024U, true).rows == 0U);
+    static_assert(WideVerifyPlan::resolve(strix::profile::Name::turbo, true, 300U, true).rows == 256U);
+    constexpr WideVerifyPlan taps{512U, 1024U};
+    static_assert(taps.draft_room(1016U) == 7U && taps.draft_room(1021U) == 2U &&
+                  taps.draft_room(1023U) == 0U && taps.draft_room(1024U) == 0U);
+    using Price = spec::MeasuredRoundDepth;
+    constexpr Price::Shape draft{7U, 64U, 448U};
+    constexpr std::array samples{RoundWorkQuote{7U, 512U, 1U, 35.0}};
+    const MeasuredRoundWorkBand prices{52.0, samples};
+    constexpr std::array match{Price::Candidate{draft, 260.0, 1U, plan.bucket(512U)}};
+    constexpr std::array over_budget{Price::Candidate{draft, 260.0, 2U, plan.bucket(512U)}};
+    check(choose_round_work({}, {}, 64U, 1U, match, false, 0.0, &prices).shape == draft,
+          "wide depth uses the quote for its physical bucket");
+    check(choose_round_work({}, {}, 64U, 1U, over_budget, false, 0.0, &prices).shape.depth == 0U,
+          "wide depth cannot spend a quote for a different number of forwards");
+}
+
+void test_resident_wide_round() {
+    constexpr unsigned width = 64U;
+    const ScopedLaneLimit limit(width);
+    const ScopedEnv startup("STRIX_SERVE_ROUND_STARTUP_CALIBRATION", "1");
+    struct ResidentBackend final : SpecBackend {
+        explicit ResidentBackend(unsigned lanes) : SpecBackend(lanes, false, false) {
+            physical_rows = mixed_rows = max_rows();
+            native_drafts = true;
+            startup_plain_delay = std::chrono::milliseconds(8);
+        }
+        static constexpr unsigned max_rows() { return WideVerifyPlan::max_rows; }
+        WideVerifyPlan wide_verify_plan() const override { return {max_rows()}; }
+        bool prefers_device_greedy_prefix() const override { return true; }
+        std::uint32_t max_window(std::uint32_t lane) const override {
+            return lane == short_slot ? 1U : SpecBackend::max_window(lane);
+        }
+        std::optional<unsigned> short_slot;
+        bool frontier_miss = false;
+        unsigned active_drafted_rounds = 0U, sampled_wide_rounds = 0U, reused_proposals = 0U;
+        unsigned full_context_refreshes = 0U, incremental_context_refreshes = 0U;
+        std::array<spec::RoundFrontier, width> successors{};
+        std::array<spec::ResidentTapFrontier, width> contexts{};
+        std::uint32_t max_scored_verify_rows() const override { return max_rows(); }
+        bool supports_final_logits() const override { return true; }
+        std::span<const float> read_final_logits(std::uint32_t lane) override {
+            return one_hot[lane];
+        }
+        std::array<std::array<float, kVocab>, width> one_hot{};
+
+        bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t) override {
+            reserved.assign(lanes.begin(), lanes.end());
+            if (measured_decoder) {
+                unsigned foreground = 0U;
+                for (const auto& lane : lanes) {
+                    auto& context = contexts[lane.lane];
+                    const auto position = static_cast<unsigned>(lane.position);
+                    context.bind(lane.generation, position, true);
+                    const spec::RoundFrontier grant{lane.generation, position, lane.pending, lane.room, true};
+                    const auto take = spec::take_wide_round_draft(grant, successors[lane.lane], lane.lane, foreground);
+                    if (take.use_prepared) ++reused_proposals;
+                    else {
+                        ++foreground;
+                        if (context.position() == 0U) ++full_context_refreshes;
+                        else if (context.position() != position) ++incremental_context_refreshes;
+                        context.publish(position);
+                    }
+                }
+            }
+            return true;
+        }
+        void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                    std::span<std::uint32_t> top) override {
+            work = {.physical_rows = static_cast<unsigned>(tokens.size()), .passes = 1U};
+            SpecBackend::verify(groups, tokens, top);
+            for (const auto& member : groups) {
+                auto& scores = one_hot[member.lane];
+                scores.fill(-100.0F);
+                scores[top[member.offset + member.rows - 1U]] = 100.0F;
+            }
+        }
+        void verify_resident_greedy(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+            std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+            std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
+            propose_round(reserved);
+            std::vector<std::uint32_t> ids(tokens.begin(), tokens.end()), draft, depths;
+            std::vector<double> confidence;
+            std::size_t offer = 0U;
+            for (std::size_t i = 0U; i < groups.size(); ++i) {
+                const auto& group = groups[i];
+                depths.push_back(group.rows - 1U);
+                if (group.rows > 1U) {
+                    check(offer < reserved.size() && reserved[offer].lane == group.lane &&
+                        reserved[offer].room == group.rows - 1U, "trimmed resident grant follows slot order");
+                    ++offer;
+                    propose(group.lane, group.rows - 1U, draft, confidence);
+                    std::ranges::copy(draft, ids.begin() + group.offset + 1U);
+                }
+                usable[i] = group.rows;
+            }
+            check(offer == reserved.size(), "one-row lanes need no resident proposal");
+            (void)verify_greedy_prefixes(groups, ids, top, stops, keep);
+            if (measured_decoder) {
+                std::size_t offer_index = 0U;
+                for (std::size_t i = 0; i < groups.size(); ++i) {
+                    const auto& group = groups[i];
+                    successors[group.lane] = {};
+                    if (group.rows == 1U) continue;
+                    const auto& proposal = reserved[offer_index++];
+                    const auto position = static_cast<unsigned>(proposal.position);
+                    const auto anchor = top[group.offset + keep[i] - 1U];
+                    const auto stopped = std::ranges::find(stops[i], anchor) != stops[i].end();
+                    const spec::RoundDraftSeed seed{{nullptr, position, 0U, position, proposal.pending},
+                        {proposal.generation, position, proposal.pending, proposal.room, true},
+                        max_positions(), group.offset, group.rows, static_cast<unsigned>(i), group.lane};
+                    const auto successor = spec::advance_round_draft(seed, keep[i], anchor, stopped, kVocab).frontier;
+                    successors[group.lane] = successor;
+                    if (successor.ready) contexts[group.lane].publish(successor.position);
+                }
+            }
+            const auto bucket = wide_verify_plan().lane_bucket(static_cast<unsigned>(groups.size()));
+            const bool capture = !std::exchange(installed[std::countr_zero(bucket)], true);
+            work = {.physical_rows = bucket, .passes = 1U, .captures = unsigned{capture},
+                    .replays = unsigned{!capture}, .round_readbacks = 1U, .round_frontier_miss = frontier_miss};
+            if (measured_decoder) {
+                ++active_drafted_rounds;
+                if (std::ranges::any_of(groups, &CohortGroup::reads_scores)) {
+                    ++sampled_wide_rounds;
+                    check(std::ranges::all_of(groups, [](const auto& group) {
+                        return !group.reads_scores || group.rows == 1U;
+                    }) && !reserved.empty(), "sampled anchors share the drafted greedy target");
+                }
+            }
+            if (bucket == max_rows()) wide_calls.push_back({std::move(depths), capture});
+        }
+        CohortVerifyWork verify_work() const override { return work; }
+        std::array<bool, std::bit_width(WideVerifyPlan::max_rows)> installed{};
+        std::vector<std::pair<std::vector<std::uint32_t>, bool>> wide_calls;
+        std::vector<CohortProposal> reserved;
+        CohortVerifyWork work;
+    } engine(width);
+    auto config = batch_config(8U);
+    config.round_calibration_vocabulary = kVocab;
+    config.lane_speculation.max_live = width;
+    config.lane_speculation.round_proposer = true;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.context_draft = false;
+    config.accept_prior = 0.9;
+    CohortDecoder decoder(engine, config);
+    decoder.calibrate_startup();
+    check(engine.wide_calls.size() > 1U && decoder.idle(), "startup captures and prices M512");
+    check(std::ranges::count(engine.installed, true) == 6, "startup captures all six ladder buckets");
+    engine.wide_calls.clear();
+    engine.native_miss_lane = width - 2U;
+    engine.measured_decoder = &decoder;
+    decoder.set_fake_clock(1.0);
+    for (unsigned live : {64U, 63U, 40U}) {
+        engine.wide_calls.clear();
+        engine.short_slot = live - 1U;
+        for (unsigned i = 0U; i < live; ++i) {
+            const unsigned lane = live == 63U ? live - 1U - i : i;
+            decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, 25U));
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == live, "ragged M512 fixture completed all requests");
+        for (const auto& result : results) {
+            const auto lane = static_cast<unsigned>(result.id - 1U);
+            check(result.error.empty() &&
+                result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 25U)),
+                "M512 and M1 emit the entire same greedy stream");
+        }
+        check(std::ranges::any_of(engine.wide_calls, [&](const auto& call) {
+            return call.first.size() == live && !call.second &&
+                std::ranges::find(call.first, 0U) != call.first.end() &&
+                std::ranges::find(call.first, 7U) != call.first.end();
+        }), "same M512 capture replays trimmed last-token lanes at C" + std::to_string(live));
+    }
+
+    engine.wide_calls.clear();
+    engine.short_slot.reset();
+    for (unsigned lane = 0U; lane <= width; ++lane)
+        decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, lane == width ? 2U : 25U));
+    for (unsigned i = 0U; i < 16U && engine.wide_calls.empty(); ++i) decoder.step();
+    check(!engine.wide_calls.empty() && engine.wide_calls.front().first.size() == width &&
+          decoder.live() == width, "queued requests do not suppress a priced decode-only M512 round");
+    decoder.run();
+    const auto queued = collect(decoder);
+    check(queued.size() == width + 1U, "queued request finishes after reuse");
+    const auto last = request(width + 1U, {3U, width % kVocab, 1U}, 2U);
+    check(queued.contains(last.id) && queued.at(last.id).ids == solo(last), "last-token request matches its M1 stream");
+
+    const auto directory = std::filesystem::temp_directory_path() / ("strix-wide-round-cache-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const ScopedEnv cache_dir("STRIX_COST_TABLE_DIR", directory.string().c_str());
+    const ScopedEnv cache_enabled("STRIX_COST_TABLE", "1");
+    auto calibration = std::make_shared<LaneDepthCalibration>();
+    calibration->vocabulary = kVocab;
+    calibration->key.engine = "wide-round-test";
+    calibration->key.device = "fake-device-0";
+    calibration->key.model = "fake-target-and-drafter";
+    config.wide_verify_calibration = calibration;
+    ResidentBackend cold(width);
+    CohortDecoder cold_decoder(cold, config, /*defer_startup_calibration=*/true);
+    {
+        const ScopedEnv budget("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", "1");
+        cold_decoder.calibrate_startup();
+    }
+    check(std::ranges::count(cold.installed, true) == 6, "price deadline never stops ladder capture");
+    check(!std::filesystem::exists(directory) || std::filesystem::is_empty(directory),
+          "expired price ladder is not persisted");
+    const auto cold_calls = cold.wide_calls.size();
+    cold_decoder.submit(request(701U, {3U, 2U, 1U}, 12U));
+    cold_decoder.run();
+    cold_decoder.calibrate_startup();
+    check(cold.wide_calls.size() == cold_calls && cold_decoder.idle(),
+          "a partial ladder never resumes at the next idle boundary");
+    check(!std::filesystem::exists(directory) || std::filesystem::is_empty(directory),
+          "running requests cannot persist more startup quotes");
+
+    ResidentBackend priced(width);
+    CohortDecoder priced_decoder(priced, config);
+    check(std::filesystem::exists(directory) && !std::filesystem::is_empty(directory),
+          "a fresh owner persists complete width and context ladders");
+    ResidentBackend cached(width);
+    CohortDecoder cached_decoder(cached, config);
+    cached_decoder.calibrate_startup();
+    check(std::ranges::count(cached.installed, true) == 6 && cached.wide_calls.size() == 2U,
+          "complete cache warms the short ladder and skips quote and long-prompt trials");
+
+    cached.measured_decoder = &cached_decoder;
+    cached.wide_calls.clear();
+    cached_decoder.set_fake_clock(13.0);
+    for (unsigned index = 0U; index < width; ++index) {
+        auto job = request(720U + index, {3U, index % kVocab, 1U}, 128U);
+        job.prompt.resize(1024U, 1U);
+        cached_decoder.submit(std::move(job));
+    }
+    cached_decoder.run();
+    check(cached_decoder.take_finished().size() == width && !cached.wide_calls.empty(),
+          "long-context work uses its startup quote after cache reload");
+
+    ResidentBackend exact(width);
+    auto exact_config = config;
+    exact_config.exact_schedule = true;
+    CohortDecoder exact_decoder(exact, exact_config);
+    for (unsigned index = 0U; index < 8U; ++index)
+        exact_decoder.submit(request(800U + index, {3U, index % kVocab, 1U}, 18U));
+    exact_decoder.run();
+    const auto exact_results = collect(exact_decoder);
+    check(exact_results.size() == 8U && std::ranges::count(exact.installed, true) == 0, "EXACT never constructs a wide round");
+    for (unsigned index = 0U; index < 8U; ++index) {
+        const auto job = request(800U + index, {3U, index % kVocab, 1U}, 18U);
+        check(exact_results.contains(job.id) && exact_results.at(job.id).ids == solo(job),
+              "EXACT preserves the complete M1 output");
+    }
+
+    ResidentBackend churn(8U);
+    ScopedLaneLimit small_limit(8U);
+    auto churn_config = config;
+    churn_config.lane_speculation.max_live = 8U;
+    CohortDecoder churn_decoder(churn, churn_config);
+    churn.measured_decoder = &churn_decoder;
+    churn_decoder.set_fake_clock(1.0);
+    const auto churn_request = [](unsigned index) {
+        auto job = request(800U + index, {3U, index % kVocab, 1U}, 16U + index % 20U);
+        job.prompt.resize(3U + index % 5U, 1U);
+        if (index % 8U == 7U) {
+            job.sampling.temperature = 0.8F;
+            job.sampling.top_k = 1U;
+        }
+        return job;
+    };
+    for (unsigned index = 0U; index < width; ++index)
+        churn_decoder.submit(churn_request(index));
+    churn_decoder.run();
+    const auto results = collect(churn_decoder);
+    check(results.size() == width && churn.active_drafted_rounds > 8U, "C8 churn keeps using the wide target");
+    check(churn.sampled_wide_rounds > 0U, "C8 runs a sampled anchor alongside drafted greedy lanes");
+    check(churn.reused_proposals > 0U && churn.incremental_context_refreshes > 0U && churn.full_context_refreshes <= width,
+          "C8 churn retains projected contexts through plain turns and refreshes at most one full context per lease");
+    for (unsigned index = 0U; index < width; ++index) {
+        const auto job = churn_request(index);
+        check(results.contains(job.id) && results.at(job.id).error.empty() && results.at(job.id).ids == solo(job),
+              "C8 churn preserves full IDs, including the sampled anchor neighbours");
+    }
+    std::filesystem::remove_all(directory);
+
+}
+
 void test_calibrated_verify_quotes() {
     using Price = spec::MeasuredRoundDepth;
     const CycleCost prior{35.0, 0.0};
@@ -1874,7 +2167,7 @@ void test_startup_work_price_cache() {
         if (warm_cache) engine.startup_draft_delay = std::chrono::milliseconds(15);
         else engine.startup_plain_delay = std::chrono::milliseconds(15);
         CohortDecoder decoder(engine, config);
-        check(engine.group_rows.empty(), "work calibration waits for the scheduler's first turn");
+        check(engine.group_rows.empty(), "work calibration waits for the startup owner");
         decoder.calibrate_startup();
         const auto trials = engine.group_rows.size();
         decoder.calibrate_startup();
@@ -2202,6 +2495,8 @@ int main() {
     test_round_proposer_persistent_width_limit();
     test_round_work_quotes();
     test_calibrated_verify_quotes();
+    test_wide_verify_prices();
+    test_resident_wide_round();
     test_recorded_round_work_prices();
     test_calibrated_cohort_depth();
     test_startup_round_prices();

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -154,15 +155,20 @@ bool run(typename Device::Stream stream) {
     return true;
 }
 
-template <class Device>
-bool run_resident(typename Device::Stream stream) {
+template <class Device, unsigned Rows = Device::MoeBackend::rows_per_tile + 3U,
+          bool Nvfp4 = true, bool BlockScaled = false>
+bool run_resident(typename Device::Stream stream, bool uniform = false) {
     namespace grouped = strix::moe_core::device_grouped;
-    // Multiple CSR chunks and a partial router block; expert 0 spans two tiles (131 rows with 128-row tiles).
+    // Multiple CSR chunks and a partial router block; the hot expert spans tiles.
     constexpr unsigned tile_rows = Device::MoeBackend::rows_per_tile;
-    constexpr unsigned rows = tile_rows + 3U;
+    constexpr unsigned rows = Rows;
     constexpr unsigned assignments = rows * model::kExpertsPerToken;
-    constexpr unsigned tile_capacity = grouped::tile_bound(rows, model::kExpertsPerToken, model::kExperts, tile_rows);
-    constexpr unsigned layer = model::kMxFp8First - 1U;
+    const unsigned tile_capacity = grouped::tile_bound(rows, model::kExpertsPerToken, model::kExperts,
+                                                       BlockScaled ? 16U : tile_rows);
+    const unsigned descriptor_rows = BlockScaled && strix::moe_core::grouped_w4a4::adaptive_decode_rows_enabled()
+        ? strix::moe_core::grouped_dispatch::block_scaled_descriptor_rows(
+            rows, model::kExpertsPerToken, model::kExperts, tile_capacity, tile_rows) : tile_rows;
+    constexpr unsigned layer = Nvfp4 ? model::kMxFp8First - 1U : model::kMxFp8First;
     constexpr float sentinel = -171.0F;
 
     Managed<Device, float> input(rows * kHiddenWidth), output(rows * kHiddenWidth);
@@ -173,22 +179,31 @@ bool run_resident(typename Device::Stream stream) {
     bias.data[0] = 0.25F;  // Changes order, but does not appear in the mixture weights.
     for (unsigned row = 0; row < rows; ++row) {
         auto* values = logits.data + std::size_t(row) * model::kExperts;
-        values[0] = -0.5F;  // This expert spans more than one tile for both backends.
-        for (unsigned slot = 1; slot < model::kExpertsPerToken; ++slot) {
-            values[1U + (row * 7U + slot * 13U) % (model::kExperts - 1U)] = 0.0F;
+        if (uniform) {
+            for (unsigned slot = 0U; slot < model::kExpertsPerToken; ++slot)
+                values[(row * 7U + slot * 13U) % model::kExperts] = 0.0F;
+        } else {
+            values[0] = -0.5F;  // This expert spans multiple tiles.
+            for (unsigned slot = 1U; slot < model::kExpertsPerToken; ++slot)
+                values[1U + (row * 7U + slot * 13U) % (model::kExperts - 1U)] = 0.0F;
         }
     }
     const auto oracle_route = model::select_mini_routes(logits.span(), bias.span());
     const auto oracle = strix::moe_core::build_expert_major_plan(
-        {rows, model::kExpertsPerToken, model::kExperts, 0, oracle_route.experts}, oracle_route.weights, tile_rows);
+        {rows, model::kExpertsPerToken, model::kExperts, 0, oracle_route.experts}, oracle_route.weights, descriptor_rows);
 
-    Matrices<Device, true> positive(false), negative(true);
+    Matrices<Device, Nvfp4> positive(false), negative(true);
     Managed<Device, model::MiniMoeExpert> matrices(model::kExperts);
     for (unsigned e = 0; e < model::kExperts; ++e) matrices.data[e] = (e % 2U) ? negative.view() : positive.view();
     const auto work_elements = model::mini_moe_workspace_elements(rows);
     Managed<Device, std::uint16_t> bf16(work_elements);
     Managed<Device, float> fp32(work_elements);
-    const model::MiniMoeWorkspace workspace{bf16.span(), fp32.span()};
+    std::optional<Managed<Device, std::uint8_t>> scaled;
+    if constexpr (BlockScaled) {
+        using Activations = strix::moe_core::grouped_w4a4::Activations;
+        scaled.emplace(model::mini_moe_nvfp4_image_bytes(rows, Nvfp4 ? Activations::nvfp4 : Activations::mxfp8));
+    }
+    const model::MiniMoeWorkspace workspace{bf16.span(), fp32.span(), {}, scaled ? scaled->span() : std::span<std::uint8_t>{}};
     using Planner = grouped::Planner<model::kExperts, model::kExpertsPerToken>;
     Managed<Device, unsigned> ids(assignments), route_status(rows), scratch(Planner::scratch_bytes(rows) / sizeof(unsigned));
     Managed<Device, float> weights(assignments), assignment_weights(assignments);
@@ -223,24 +238,47 @@ bool run_resident(typename Device::Stream stream) {
             gate_up.data[i].rows != tile.rows || down.data[i].rows != tile.rows) return false;
     }
 
-    // Compare the grouped computation with scalar activation and combination.
-    // Use device route weights here since the normalization is checked above.
-    using strix::moe::combine_round_bf16;
-    for (unsigned row = 0; row < rows; ++row) {
-        for (unsigned col = 0; col < kHiddenWidth; ++col) {
-            const auto base = std::size_t(row) * kHiddenWidth + col % kExpertWidth;
-            const float active = combine_round_bf16(model::kMiniExpertActivation<Math>(
-                input.data[base], input.data[base + kExpertWidth]));
-            float expected = 0.0F;
-            for (unsigned rank = 0; rank < model::kExpertsPerToken; ++rank) {
-                const auto index = std::size_t(row) * model::kExpertsPerToken + rank;
-                const auto grouped_row = oracle.combine_rows[index];
-                const auto slot = oracle.grouping.assignment_slots[grouped_row];
-                const bool neg = oracle_route.experts[std::size_t(row) * model::kExpertsPerToken + slot] % 2U != 0;
-                expected += assignment_weights.data[grouped_row] * (neg ? -active : active);
+    if constexpr (!BlockScaled) {
+        // Compare the grouped computation with scalar activation and combination.
+        // Use device route weights here since the normalization is checked above.
+        using strix::moe::combine_round_bf16;
+        for (unsigned row = 0; row < rows; ++row) {
+            for (unsigned col = 0; col < kHiddenWidth; ++col) {
+                const auto base = std::size_t(row) * kHiddenWidth + col % kExpertWidth;
+                const float active = combine_round_bf16(model::kMiniExpertActivation<Math>(
+                    input.data[base], input.data[base + kExpertWidth]));
+                float expected = 0.0F;
+                for (unsigned rank = 0; rank < model::kExpertsPerToken; ++rank) {
+                    const auto index = std::size_t(row) * model::kExpertsPerToken + rank;
+                    const auto grouped_row = oracle.combine_rows[index];
+                    const auto slot = oracle.grouping.assignment_slots[grouped_row];
+                    const bool neg = oracle_route.experts[std::size_t(row) * model::kExpertsPerToken + slot] % 2U != 0;
+                    expected += assignment_weights.data[grouped_row] * (neg ? -active : active);
+                }
+                if (output.data[std::size_t(row) * kHiddenWidth + col] != combine_round_bf16(expected)) return false;
             }
-            if (output.data[std::size_t(row) * kHiddenWidth + col] != combine_round_bf16(expected)) return false;
         }
+    }
+
+    if constexpr (rows == 512U) {
+        Managed<Device, float> solo(output.size);
+        std::ranges::fill(solo.span(), sentinel);
+        auto single = out;
+        single.tile_capacity = grouped::tile_bound(1U, model::kExpertsPerToken, model::kExperts, tile_rows);
+        for (unsigned row = 0U; row < rows; ++row) {
+            const std::size_t offset = std::size_t{row} * kHiddenWidth;
+            Device::require(Device::enqueue_resident(layer, 1U, input.span().subspan(offset, kHiddenWidth),
+                logits.span().subspan(std::size_t{row} * model::kExperts, model::kExperts), bias.span(),
+                solo.span().subspan(offset, kHiddenWidth), route, matrices.span(), csr, single, workspace,
+                stream, nullptr));
+        }
+        Device::sync(stream);
+        if (*failure.data != 0U || std::memcmp(solo.data, output.data, output.span().size_bytes()) != 0) {
+            std::cerr << "M512 vs M1 grouped CSR output differs, uniform=" << uniform << '\n';
+            return false;
+        }
+        std::cout << "M512 vs M1 grouped CSR PASS uniform=" << uniform
+                  << " block_scaled=" << BlockScaled << " nvfp4=" << Nvfp4 << '\n';
     }
 
     // A nonfinite route on reuse must neither consume old descriptors nor write output.

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <span>
+#include <utility>
 
 namespace strix::serve {
 
@@ -54,7 +55,7 @@ struct StagedDraftReplayKey {
     bool operator==(const StagedDraftReplayKey&) const = default;
 };
 
-enum class SpeculativeReplayResult { capture, replay, capacity, capture_failed, unavailable };
+enum class SpeculativeReplayResult { capture, replay, capacity, capture_failed, unavailable, binding_mismatch };
 
 [[nodiscard]] constexpr const char* speculative_replay_result(SpeculativeReplayResult result) {
     switch (result) {
@@ -63,6 +64,7 @@ enum class SpeculativeReplayResult { capture, replay, capacity, capture_failed, 
     case SpeculativeReplayResult::capacity: return "eager:key-capacity";
     case SpeculativeReplayResult::capture_failed: return "eager:capture-failed";
     case SpeculativeReplayResult::unavailable: return "eager:key-unavailable";
+    case SpeculativeReplayResult::binding_mismatch: return "eager:binding-mismatch";
     }
     return "eager:unknown";
 }
@@ -85,11 +87,25 @@ public:
             return SpeculativeReplayResult::capacity;
         auto& entry = cache_.touch(key);
         if (entry.attempted && !entry.installed) return SpeculativeReplayResult::unavailable;
-        const bool replay = entry.installed;
+        const auto before = [&] {
+            if constexpr (requires { entry.backend.instantiations(); }) return entry.backend.instantiations();
+            else return unsigned{entry.installed};
+        }();
         entry.attempted = true;
         entry.installed = submit_graph(entry.backend);
         if (!entry.installed) return SpeculativeReplayResult::capture_failed;
-        return replay ? SpeculativeReplayResult::replay : SpeculativeReplayResult::capture;
+        if constexpr (requires { entry.backend.instantiations(); })
+            return entry.backend.instantiations() != before ? SpeculativeReplayResult::capture : SpeculativeReplayResult::replay;
+        return before != 0U ? SpeculativeReplayResult::replay : SpeculativeReplayResult::capture;
+    }
+
+    // A physical round bucket owns one executable. A binding that would
+    // change its launches can still run eagerly without evicting it.
+    template <class SameBucket, class Submit>
+    SpeculativeReplayResult submit_bound(const Key& key, SameBucket&& same_bucket, Submit&& submit_graph) {
+        if (cache_.most_recent_if([&](const Key& seen) { return same_bucket(seen, key) && seen != key; }))
+            return SpeculativeReplayResult::binding_mismatch;
+        return submit(key, std::forward<Submit>(submit_graph));
     }
 
     void reset(std::uint64_t epoch) {

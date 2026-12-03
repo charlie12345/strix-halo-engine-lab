@@ -69,6 +69,10 @@ struct ResidentDecodeStepPlan {
     bool async{};
     bool draft{};
 
+    [[nodiscard]] constexpr bool wide_verify_identity() const noexcept {
+        return enabled && moe && head && attention && graphs && draft;
+    }
+
     [[nodiscard]] constexpr bool block_scaled() const noexcept { return moe && turbo; }
     [[nodiscard]] constexpr bool packed_decode(bool incumbent) const noexcept { return incumbent || moe; }
 
@@ -163,7 +167,7 @@ struct ResidentDecodeStepPlan {
             }
             return "unknown"sv;
         };
-        constexpr std::array controller_bands{"off"sv, "17..128"sv, "17..32"sv, "33..64"sv, "65..128"sv};
+        constexpr std::array controller_bands{"off"sv, "17..128"sv, "17..32"sv, "33..64"sv, "65..128"sv, "17..512"sv};
         const auto grouped = members.grouped_moe.min_rows == 0U ? "off"sv : members.grouped_moe.identity();
         const auto& tensors = members.tensors;
         const auto head_id = tensors.head == lowprec::TensorWeight::int8_row &&

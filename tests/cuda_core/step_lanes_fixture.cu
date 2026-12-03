@@ -16,6 +16,7 @@
 #include "attn_core/masks.hpp"
 #include "cuda/core/attn_lanes.cuh"
 #include "strix/cuda_core/attention_step_lanes.hpp"
+#include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
 #include "strix/exec/step_lanes.hpp"
 
@@ -1144,7 +1145,135 @@ bool row_split_probe(bool smoke) {
     return linear && ring;
 }
 
+// Compare the native fixed row reduction over padded M512 and M1. Replay
+// after rejected suffixes, moving the records between rows and slot orders.
+template <bool Paged>
+bool wide_row_split() {
+    namespace gpu = strix::device::native;
+    constexpr unsigned width = 512U, slots = 64U, context = 2080U;
+    namespace kv_rows = strix::attn::kv_grouped_rows;
+    constexpr unsigned heads = Paged ? 6U : 3U, kv_heads = Paged ? 2U : 1U, dim = 128U;
+    constexpr unsigned q_width = heads * dim, kv_width = kv_heads * dim, bias_extent = 64U;
+    constexpr unsigned page_rows = kv_rows::prefix_page_rows;
+    constexpr unsigned page_count = (context + page_rows - 1U) / page_rows;
+    constexpr auto plane_elements = std::size_t{page_rows} * kv_width;
+    constexpr auto cache_rows = Paged ? 2U * page_count * plane_elements : std::size_t{context} * kv_width;
+    using Lane = strix::attn::lanes::PreparedBf16Lane;
+    gpu::StreamOwner stream;
+    Directory directory(2U, slots);
+    Values values(7301U);
+    const auto seed_keys = values.make<__nv_bfloat16>(slots * cache_rows, 0.9F);
+    const auto seed_values = values.make<__nv_bfloat16>(Paged ? 1U : slots * cache_rows, 1.1F);
+    Device<__nv_bfloat16> keys(seed_keys), vals(seed_values), solo_keys(seed_keys), solo_vals(seed_values);
+    Device<std::uintptr_t> pages(Paged ? slots * page_count : 1U), solo_pages(Paged ? slots * page_count : 1U);
+    if constexpr (Paged) {
+        std::vector<std::uintptr_t> host_pages(slots * page_count), host_solo(host_pages.size());
+        for (unsigned slot = 0U; slot < slots; ++slot) {
+            directory.set(0U, slot, pages.data() + slot * page_count);
+            for (unsigned page = 0U; page < page_count; ++page) {
+                // Both images have the same non-affine table, including a page boundary inside a K7 window.
+                const auto physical = (page * 7U + 3U) % page_count;
+                const auto offset = slot * cache_rows + physical * 2U * plane_elements;
+                host_pages[slot * page_count + page] = reinterpret_cast<std::uintptr_t>(keys.data() + offset);
+                host_solo[slot * page_count + page] = reinterpret_cast<std::uintptr_t>(solo_keys.data() + offset);
+            }
+        }
+        pages.upload(host_pages);
+        solo_pages.upload(host_solo);
+    } else {
+        for (unsigned slot = 0U; slot < slots; ++slot) {
+            directory.set(0U, slot, keys.data() + slot * cache_rows);
+            directory.set(1U, slot, vals.data() + slot * cache_rows);
+        }
+    }
+    directory.publish();
+    Device<float> q(values.make<float>(width * q_width, 1.0F)),
+        k(values.make<float>(width * kv_width, 0.9F)), v(values.make<float>(width * kv_width, 0.8F)),
+        bias(values.make<float>(width * heads * bias_extent, 0.5F)), sinks(values.make<float>(width * heads, 1.5F)),
+        out(width * q_width), solo(width * q_width);
+    Device<unsigned> failure(std::vector<unsigned>{0U});
+    constexpr auto partials = strix::attn::DecodeRowSplit::workspace_floats(64U,
+        strix::attn::DecodeRowSplit::capacity(context), heads, dim);
+    Device<float> scratch(partials);
+    const std::span<float> work{scratch.data(), partials};
+    const cc::AttentionDims dims{heads, kv_heads, dim, 0.09F, context};
+    const cc::PreparedBf16Flash shape{nullptr, nullptr, bias_extent, 0U, false};
+    const cc::PreparedBf16LaneImages images{q.data(), k.data(), v.data(), bias.data(), sinks.data(), out.data()};
+    const cc::PreparedBf16StepLanes step{directory.lanes(width), {0U, 0U}, {1U, 0U}, context, false, {work, 1U}};
+    const kv_rows::Pages geometry{nullptr, 0U, plane_elements * sizeof(__nv_bfloat16), {}, page_rows};
+    const strix::attn::PagedStepLanes paged_step{directory.lanes(width), {0U, 0U}, geometry, 0U, width};
+    const auto capture = [&] {
+        if constexpr (Paged)
+            check(cc::append_attention_prepared_paged_step_lanes(dims, shape, images, paged_step,
+                strix::kv::Form::bf16, stream.get(), failure.data(), {work, true}), "M512 paged row-split append");
+        else
+            check(cc::append_attention_prepared_bf16_step_lanes(dims, shape, images, step, stream.get(),
+                cc::FlashPipe::pad2, failure.data(), cc::PreparedDecodeLanes::packed_queries, {.row_split = true}),
+                "M512 row-split append");
+    };
+    std::array<unsigned, slots> position{};
+    for (unsigned slot = 0U; slot < slots; ++slot) position[slot] = slot % 2U ? 2039U + slot % 5U : 12U + slot % 7U;
+    gpu::BasicStepGraph<> graph;
+    unsigned turn = 0U;
+    for (unsigned live : {64U, 63U, 40U}) {
+        std::vector<ex::CohortWindow> windows;
+        unsigned active = 0U;
+        for (unsigned lane = 0U; lane < live; ++lane) {
+            const auto slot = (lane * 17U + turn * 13U) % slots;
+            const auto count = turn == 0U || lane % 5U != 0U ? 8U : 1U + slot % 7U;
+            windows.push_back({slot, position[slot], count, false});
+            active += count;
+        }
+        const std::vector<unsigned> tokens(active, 7U);
+        directory.upload_step(ex::make_cohort_window_step(windows, tokens, width, slots, context));
+        check(cudaMemsetAsync(out.data(), 0xff, width * q_width * sizeof(float), stream.get()), "poison M512 output");
+        if (!graph.try_launch_resident(stream.get(), width, capture, width)) return false;
+        unsigned row = 0U;
+        for (const auto& window : windows) {
+            const auto slot = window.slot;
+            auto slot_pages = geometry;
+            if constexpr (Paged) slot_pages.blocks = solo_pages.data() + slot * page_count;
+            for (unsigned i = 0U; i < window.rows; ++i, ++row) {
+                const cc::PreparedBf16LaneImages one{q.data() + row * q_width, k.data() + row * kv_width,
+                    v.data() + row * kv_width, bias.data() + row * heads * bias_extent, sinks.data() + row * heads,
+                    solo.data() + row * q_width};
+                if constexpr (Paged) {
+                    const kv_rows::Lane lane{slot_pages, window.position + i};
+                    const std::array host_lane{lane};
+                    check(cc::append_attention_prepared_paged_lanes(dims, shape, one, host_lane, strix::kv::Form::bf16,
+                        stream.get(), failure.data(), {},
+                        {}, {work, true}), "M1 paged row-split append");
+                } else {
+                    auto* key = reinterpret_cast<std::uint16_t*>(solo_keys.data() + slot * cache_rows);
+                    auto* value = reinterpret_cast<std::uint16_t*>(solo_vals.data() + slot * cache_rows);
+                    const Lane lane{key, value, window.position + i, context, 0U};
+                    check(cc::append_attention_prepared_bf16_lanes(dims, shape, one, std::span(&lane, 1U), stream.get(),
+                        cc::FlashPipe::pad2, failure.data(), cc::PreparedDecodeLanes::four_rows, 0U, {work, nullptr}),
+                        "M1 row-split append");
+                }
+            }
+            // The next pass overwrites the rejected suffix before using it.
+            position[slot] += std::min(window.rows, 1U + slot % 2U);
+        }
+        gpu::synchronize(stream.get());
+        const auto actual = out.download();
+        const auto reference = solo.download();
+        if (failure.download().front() != 0U ||
+            std::memcmp(actual.data(), reference.data(), active * q_width * sizeof(float)) != 0 ||
+            !std::ranges::all_of(std::span(actual).subspan(active * q_width), [](float value) { return value == 0.0F; }))
+            return false;
+        ++turn;
+    }
+    const bool pass = graph.instantiations() == 1U && graph.submissions().launches == 3U &&
+        same_bytes(keys.download(), solo_keys.download()) && same_bytes(vals.download(), solo_vals.download());
+    std::printf("M512 vs M1 %s row-split attention and cache bytes %s, C64/C63/C40\n",
+                Paged ? "paged BF16 GQA" : "contiguous BF16", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--row-split-wide") == 0)
+        return wide_row_split<false>() && wide_row_split<true>() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--row-split") == 0)
         return row_split_probe(false) ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--row-split-smoke") == 0)

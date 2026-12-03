@@ -383,10 +383,13 @@ if(BUILD_TESTING)
     target_link_libraries(strix-cuda-inkling2-mini-projected-bias-test PRIVATE strix_cuda_core_kernels)
     add_executable(strix-cuda-resident-lowbit-refusal-test ${_cc_root}/tests/cuda/resident_lowbit_refusal_tests.cu)
     target_link_libraries(strix-cuda-resident-lowbit-refusal-test PRIVATE strix_cuda_core_kernels strix-weight)
+    add_executable(strix-cuda-resident-async-decode-tests ${_cc_root}/tests/resident_async_decode_tests.cu)
+    target_link_libraries(strix-cuda-resident-async-decode-tests PRIVATE strix_cuda_core_kernels)
     set(_cc_mini_tests strix-cuda-inkling2-mini-short-conv-test strix-cuda-inkling2-mini-attention-test
         strix-cuda-inkling2-mini-dense-test strix-cuda-inkling2-mini-residual-test strix-cuda-inkling2-mini-step-graph-test
         strix-cuda-inkling2-mini-projected-bias-test
-        strix-cuda-inkling2-mini-controller-operand-test strix-cuda-resident-lowbit-refusal-test)
+        strix-cuda-inkling2-mini-controller-operand-test strix-cuda-resident-lowbit-refusal-test
+        strix-cuda-resident-async-decode-tests)
     if(TARGET strix_inkling2_mini_checkpoint)
         add_executable(strix-cuda-inkling2-mini-dspark-test ${_cc_root}/tests/inkling2/mini_dspark_device.cu)
         target_link_libraries(strix-cuda-inkling2-mini-dspark-test PRIVATE

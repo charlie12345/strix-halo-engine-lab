@@ -334,7 +334,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     serve::bind_lane_depth_costs(config.lane_speculation,
         windows && opt.tier == profile::Name::fast && (!mixed_rounds || native_drafts || device.scalar_depth_calibration),
         hip ? &config.prior : nullptr);
-    config.lane_speculation.startup_depth_calibration = device.scalar_depth_calibration;
+    if (opt.tier == profile::Name::fast)
+        config.lane_speculation.startup_depth_calibration = device.scalar_depth_calibration;
     config.lane_speculation.verify_pass = serve::mixed_verify_pass(
         hip && !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots) && !native_block_round,
         serve::cheap_mixed_verify(opt.tier));
@@ -348,7 +349,9 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
     config.admission_first_drafts = lane_policy.admission_first;
     config.calibrated_round_work = hip && config.deterministic_mixed_rounds;
-    if (mixed_rounds && serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast())
+    const bool wide_verify = backend.wide_verify_plan().rows != 0U;
+    if (wide_verify) config.wide_verify_calibration = device.scalar_depth_calibration;
+    if (mixed_rounds && (wide_verify || serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast()))
         config.round_calibration_vocabulary = kVocabulary;
     if (mixed_rounds) {
         config.context_draft = native_drafts;

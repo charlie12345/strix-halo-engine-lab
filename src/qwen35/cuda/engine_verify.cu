@@ -10,7 +10,7 @@ RowsOut CudaEngine::Impl::forward_fed(const std::uint32_t* host_ids, std::uint32
                     std::uint32_t k, LogitRows want) {
     const std::uint32_t rows = nhost + k;
     if (!mtp_ok) throw std::runtime_error("forward_rows_fed: no MTP feed (no MTP tensors loaded)");
-    if (rows == 0 || rows > RM || nhost > rows) throw std::runtime_error("forward_rows_fed: rows must be 1..32");
+    if (rows == 0 || rows > cc::kMaxShortRows || nhost > rows) throw std::runtime_error("forward_rows_fed: rows must be 1..32");
     core::validate_token_ids(host_ids, nhost, c.vocab);
     StepUpload in{};
     in.step = linear_inputs(nullptr, rows, committed);
@@ -27,7 +27,8 @@ RowsOut CudaEngine::Impl::forward_fed(const std::uint32_t* host_ids, std::uint32
     }
     window_prologue(rows);
     upload_step(d_step, in, offsetof(StepUpload, feed_indices) + rows * sizeof(in.feed_indices[0]));
-    CK(si::enqueue(&d_step->step, si::FedRows{{d_pos, d_ids}, {d_feed, d_step->feed_indices}}, s));
+    CK(si::enqueue(&d_step->step, si::FedRows{{d_pos, d_ids.data(), d_ids.size()}, {d_feed, d_step->feed_indices}},
+                  in.step.h.rows, s));
     tree_mode = false;  // a fed verify is a linear window
     last_tree = false;
     return run_rows(rows, want);
@@ -85,12 +86,12 @@ void CudaEngine::Impl::mtp_linear_inputs(const std::uint32_t* tokens, std::uint3
     StepUpload in{};
     in.step = linear_inputs(tokens, rows, pos0);
     upload_step(d_mstep, in);
-    CK(si::enqueue(&d_mstep->step, si::Linear{{d_mpos, d_mids}}, s));
+    CK(si::enqueue(&d_mstep->step, si::Linear{{d_mpos, d_mids.data(), d_mids.size()}}, in.step.h.rows, s));
 }
 
 void CudaEngine::Impl::mtp_kv(const std::uint32_t* next_tokens, const float* hidden_dev, std::uint32_t rows, std::uint32_t pos0) {
     if (!mtp_ok) throw std::runtime_error("mtp_kv: no MTP tensors loaded");
-    if (rows == 0 || rows > RM) throw std::runtime_error("mtp_kv: bad rows/pos0");
+    if (rows == 0 || rows > cc::kMaxShortRows) throw std::runtime_error("mtp_kv: bad rows/pos0");
     core::require_capacity(pos0, rows, opt.max_positions);
     core::validate_token_ids(next_tokens, rows, c.vocab);
     mtp_linear_inputs(next_tokens, rows, pos0);
@@ -112,7 +113,7 @@ void CudaEngine::Impl::mtp_kv_read(std::uint32_t pos0, std::uint32_t rows, std::
 
 CudaEngine::MtpOut CudaEngine::Impl::mtp(const std::uint32_t* next_tokens, const float* hidden_dev, std::uint32_t rows, std::uint32_t pos0, bool want_top) {
     if (!mtp_ok) throw std::runtime_error("mtp_forward: no MTP tensors loaded");
-    if (rows == 0 || rows > RM) throw std::runtime_error("mtp_forward: bad rows/pos0");
+    if (rows == 0 || rows > cc::kMaxShortRows) throw std::runtime_error("mtp_forward: bad rows/pos0");
     core::require_capacity(pos0, rows, opt.max_positions);
     core::validate_token_ids(next_tokens, rows, c.vocab);
     mtp_linear_inputs(next_tokens, rows, pos0);
@@ -139,7 +140,8 @@ CudaEngine::MtpOut CudaEngine::Impl::mtp_fed(const std::uint32_t* in_host, std::
         in.step = linear_inputs(nullptr, 1, pos);
         in.feed_indices[0] = in_slot;
         upload_step(d_mstep, in, offsetof(StepUpload, feed_indices) + sizeof(in_slot));
-        CK(si::enqueue(&d_mstep->step, si::FedRow{{d_mpos, d_mids}, {d_feed, d_mstep->feed_indices}}, s));
+        CK(si::enqueue(&d_mstep->step, si::FedRow{{d_mpos, d_mids.data(), d_mids.size()}, {d_feed, d_mstep->feed_indices}},
+                       in.step.h.rows, s));
     }
     mtp_body_launch(hidden_dev, 1);
     CudaEngine::MtpOut o;
@@ -168,11 +170,11 @@ void CudaEngine::Impl::mtp_slot_rows(const CudaEngine::MtpSlotRow* rows, std::ui
     }
     for (std::uint32_t r = 0; r < n; ++r)
         if (!rows[r].dev_id) core::validate_token_ids(&ids[r], 1, c.vocab);
-    CK(cudaMemcpyAsync(d_mids, ids, n * 4, cudaMemcpyHostToDevice, s));
+    CK(cudaMemcpyAsync(d_mids.data(), ids, n * 4, cudaMemcpyHostToDevice, s));
     CK(cudaMemcpyAsync(d_rpos, pos, n * 4, cudaMemcpyHostToDevice, s));
     CK(cudaMemcpyAsync(d_rslot, slot, n * 4, cudaMemcpyHostToDevice, s));
     for (std::uint32_t r = 0; r < n; ++r)
-        if (rows[r].dev_id) CK(cudaMemcpyAsync(d_mids + r, rows[r].dev_id, 4, cudaMemcpyDeviceToDevice, s));
+        if (rows[r].dev_id) CK(cudaMemcpyAsync(d_mids.data() + r, rows[r].dev_id, 4, cudaMemcpyDeviceToDevice, s));
     const cc::RowMap rm{d_rpos, d_rslot, ss.kv_stride};
     mtp_body(d_rgather, n, false, &rm);
     CudaEngine::MtpOut o;
@@ -238,7 +240,7 @@ void CudaEngine::Impl::mtp_feed_read(std::uint32_t n, std::uint32_t* host) {
 void CudaEngine::Impl::mtp_body(const float* hidden_dev, std::uint32_t rows, bool kv_only, const cc::RowMap* slots) {
     const std::uint32_t H = c.hidden;
     const cc::GroupedView src{rows, 1, H, H, H}, dst{rows, 1, H, 2 * H, H};
-    CK(cc::embedding_rows(embd, d_mids, mtmp, rows, s));
+    CK(cc::embedding_rows(embd, d_mids.data(), mtmp, rows, s));
     CK(cc::rmsnorm(mtmp, src, m_enorm, mcat, dst, c.rms_eps, s));
     CK(cc::rmsnorm(hidden_dev, src, m_hnorm, mcat + H, dst, c.rms_eps, s));
     CK(cc::dense_rows(m_eh, mcat, mx, rows, nullptr, s, opt.dense_arithmetic));

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 
 // Incumbent reference bodies copied from src/qwen35/cuda/engine.cu:284-382.
 namespace incumbent {
@@ -16,25 +17,24 @@ struct InputPack {
     std::uint32_t ids[cc::kMaxRows];
 };
 // Token-tree window descriptor (strix/spec/tree_window.hpp), absolute: tree[0] = leaf mask, tree[1 + r] = position of row r,
-// tree[1 + 32 + r] = K/V index of row r. Written by the same input launch (tree == nullptr: linear window, nothing written).
+// tree[self_offset + r] = K/V index of row r. Written by the same input launch (tree == nullptr: linear window, nothing written).
 struct TreePack {
     std::uint32_t leaf;
     std::uint32_t pos[cc::kMaxRows];
     std::uint32_t idx[cc::kMaxRows];
 };
-constexpr std::uint32_t kTreeWords = 1 + 2 * cc::kMaxRows;
 __global__ void set_inputs_kernel(InputPack in, std::uint32_t* pos, std::uint32_t* ids) {
     if (threadIdx.x == 0) *pos = in.pos0;
     if (threadIdx.x < cc::kMaxRows) ids[threadIdx.x] = in.ids[threadIdx.x];
 }
 // Token-tree window: the same inputs + the tree descriptor (leaf mask, row positions, K/V indices) in one launch.
-__global__ void set_inputs_tree_kernel(InputPack in, std::uint32_t* pos, std::uint32_t* ids, TreePack tp, std::uint32_t* tree) {
+__global__ void set_inputs_tree_kernel(InputPack in, std::uint32_t* pos, std::uint32_t* ids, TreePack tp, std::uint32_t* tree, unsigned self_offset) {
     if (threadIdx.x == 0) *pos = in.pos0;
     if (threadIdx.x < cc::kMaxRows) ids[threadIdx.x] = in.ids[threadIdx.x];
     if (threadIdx.x == 0) tree[0] = tp.leaf;
     if (threadIdx.x < cc::kMaxRows) {
         tree[1 + threadIdx.x] = tp.pos[threadIdx.x];
-        tree[1 + cc::kMaxRows + threadIdx.x] = tp.idx[threadIdx.x];
+        tree[self_offset + threadIdx.x] = tp.idx[threadIdx.x];
     }
 }
 // Draft head output. Subset head (group_of set): compact row -> token id (slot group_of[row / group], row % group), in place
@@ -114,7 +114,7 @@ __global__ void set_slot_inputs_kernel(SlotPack in, SlotDev d) {
 namespace {
 using namespace e2i;
 namespace head = strix::cuda::core::head;
-static_assert(incumbent::kTreeWords == scatter::kTreeWords);
+static_assert(incumbent::cc::kMaxRows == kShortRows);
 
 void check(cudaError_t error) {
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -149,40 +149,40 @@ void launch_incumbent(Mode mode, const ScatterCase& c, const ScatterCase* device
     switch (mode) {
         case Mode::linear: {
             incumbent::InputPack in{c.positions[0], {}};
-            std::copy_n(c.ids, kRows, in.ids);
-            incumbent::set_inputs_kernel<<<1, kRows>>>(in, pos, ids);
+            std::copy_n(c.ids, kShortRows, in.ids);
+            incumbent::set_inputs_kernel<<<1, kShortRows>>>(in, pos, ids);
             break;
         }
         case Mode::tree: {
             incumbent::InputPack in{c.positions[0], {}};
-            std::copy_n(c.ids, kRows, in.ids);
+            std::copy_n(c.ids, kShortRows, in.ids);
             incumbent::TreePack tree{c.tree.leaf, {}, {}};
-            std::copy_n(c.positions, kRows, tree.pos);
-            std::copy_n(c.tree.self_kv, kRows, tree.idx);
-            incumbent::set_inputs_tree_kernel<<<1, kRows>>>(in, pos, ids, tree, out->tree.words + 1);
+            std::copy_n(c.positions, kShortRows, tree.pos);
+            std::copy_n(c.tree.self_kv, kShortRows, tree.idx);
+            incumbent::set_inputs_tree_kernel<<<1, kShortRows>>>(in, pos, ids, tree, out->tree.words + 1, 1U + exec::kStepMaxRows);
             break;
         }
         case Mode::fed_row:
-            incumbent::fed_inputs_kernel<<<1, kRows>>>(device->feeds, c.indices[0], c.positions[0], pos, ids);
+            incumbent::fed_inputs_kernel<<<1, kShortRows>>>(device->feeds, c.indices[0], c.positions[0], pos, ids);
             break;
         case Mode::fed_rows: {
             incumbent::FedPack in{c.positions[0], {}, {}};
-            std::copy_n(c.ids, kRows, in.ids);
-            std::copy_n(c.indices, kRows, in.slot);
-            incumbent::fed_rows_kernel<<<1, kRows>>>(in, device->feeds, pos, ids);
+            std::copy_n(c.ids, kShortRows, in.ids);
+            std::copy_n(c.indices, kShortRows, in.slot);
+            incumbent::fed_rows_kernel<<<1, kShortRows>>>(in, device->feeds, pos, ids);
             break;
         }
         case Mode::slots: {
             incumbent::SlotPack in{};
-            std::copy_n(c.ids, kRows, in.ids);
-            std::copy_n(c.positions, kRows, in.pos);
-            std::copy_n(c.slots, kRows, in.slot);
-            std::copy_n(c.groups.row0, kRows, in.g_row0);
-            std::copy_n(c.groups.rows, kRows, in.g_rows);
-            std::copy_n(c.groups.slot, kRows, in.g_slot);
+            std::copy_n(c.ids, kShortRows, in.ids);
+            std::copy_n(c.positions, kShortRows, in.pos);
+            std::copy_n(c.slots, kShortRows, in.slot);
+            std::copy_n(c.groups.row0, kShortRows, in.g_row0);
+            std::copy_n(c.groups.rows, kShortRows, in.g_rows);
+            std::copy_n(c.groups.slot, kShortRows, in.g_slot);
             const incumbent::SlotDev view{ids, out->positions.words + 1, out->slots.words + 1,
                 out->group_row0.words + 1, out->group_rows.words + 1, out->group_slot.words + 1};
-            incumbent::set_slot_inputs_kernel<<<1, kRows>>>(in, view);
+            incumbent::set_slot_inputs_kernel<<<1, kShortRows>>>(in, view);
             break;
         }
     }
@@ -195,11 +195,16 @@ void check_scatter(Mode mode, const char* name) {
         if (shape.mode != mode) continue;
         const auto c = make_scatter(shape);
         const Device<ScatterCase> input(c);
-        const Device<exec::StepBlock> step(descriptor(shape, c));
+        const auto block = descriptor(shape, c);
+        const Device<exec::StepBlock> step(block);
         const ScatterOutput seed;
         const Device<ScatterOutput> reference(seed), shared(seed);
         launch_incumbent(mode, c, input.ptr, reference.ptr);
-        with_scatter_view(mode, input.ptr, shared.ptr, [&](auto view) { check(scatter::enqueue(step.ptr, view, nullptr)); });
+        with_scatter_view(mode, input.ptr, shared.ptr, [&](auto view) {
+            if (scatter::enqueue(step.ptr, view, kShortRows + 1U, nullptr) != cudaErrorInvalidValue)
+                throw std::runtime_error("scatter accepted an oversized launch");
+            check(scatter::enqueue(step.ptr, view, block.h.rows, nullptr));
+        });
         const auto actual = shared.download();
         if (!equal_bytes(actual, reference.download()) || !equal_bytes(actual, scatter_oracle(mode, c))) {
             std::fprintf(stderr, "%s byte mismatch at %u rows, position %u\n", name, shape.rows, shape.first);
@@ -208,6 +213,40 @@ void check_scatter(Mode mode, const char* name) {
         ++count;
     }
     std::printf("PASS E2i %s (%u cases)\n", name, count);
+}
+
+void check_empty_scatter() {
+    constexpr unsigned width = 8U;
+    strix::session::ResidentVerifyMetadata preview;
+    if (!prepare_context_end_preview(preview)) throw std::runtime_error("context-end preview setup");
+    const ScatterOutput seed;
+    const Device<ScatterOutput> out(seed);
+    const scatter::Linear view{{out.ptr->anchor.words + 1, out.ptr->ids.words + 1, width}};
+    const auto c = make_scatter({Mode::linear, width});
+    const Device<exec::StepBlock> step(descriptor({Mode::linear, width}, c));
+    check(scatter::enqueue(step.ptr, view, width, nullptr));
+    if (!equal_bytes(out.download(), scatter_oracle(Mode::linear, c, width)))
+        throw std::runtime_error("width-eight scatter setup");
+
+    check(cudaMemcpy(step.ptr, &preview.step, sizeof(preview.step), cudaMemcpyHostToDevice));
+    check(scatter::enqueue(step.ptr, view, width, nullptr));
+    if (!equal_bytes(out.download(), padding_oracle(Mode::linear, width)))
+        throw std::runtime_error("context-end preview did not clear the launch extent");
+    std::puts("PASS E2i context-end preview and scatter guards");
+}
+
+// Run in a separate process because the intentional device fault is sticky.
+void check_device_width_mismatch() {
+    constexpr unsigned width = 8U;
+    const auto c = make_scatter({Mode::linear, width / 2U});
+    const Device<exec::StepBlock> step(descriptor({Mode::linear, width / 2U}, c));
+    const Device<ScatterOutput> out(ScatterOutput{});
+    const scatter::Linear view{{out.ptr->anchor.words + 1, out.ptr->ids.words + 1, width}};
+    check(scatter::enqueue(step.ptr, view, width, nullptr));
+    const auto status = cudaStreamSynchronize(nullptr);
+    if (status != cudaErrorIllegalInstruction && status != cudaErrorLaunchFailure)
+        throw std::runtime_error("nonempty device width mismatch did not fail asynchronously");
+    std::puts("PASS E2i nonempty device width mismatch");
 }
 
 template <bool Two>
@@ -220,7 +259,7 @@ void launch_draft(DraftCase c, const DraftInput* input, DraftOutput* out, bool r
     const auto gap = c.has(gap_input) ? input->gap : nullptr;
     const auto feed_gap = c.has(gap_output) ? out->gap.words + 1 : nullptr;
     if (reference) {
-        incumbent::draft_map_kernel<Two><<<1, kRows>>>(top, map, c.rows, c.group, feed, top2, feed2, gap, feed_gap);
+        incumbent::draft_map_kernel<Two><<<1, kShortRows>>>(top, map, c.rows, c.group, feed, top2, feed2, gap, feed_gap);
         check(cudaGetLastError());
     } else {
         check(head::enqueue_draft_remap<Two>(top, map, c.rows, c.group, feed, nullptr, top2, feed2, gap, feed_gap));
@@ -253,13 +292,19 @@ void check_draft() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--device-width-mismatch") {
+            check_device_width_mismatch();
+            return 0;
+        }
+        if (argc != 1) throw std::invalid_argument("expected --device-width-mismatch or no arguments");
         check_scatter(Mode::linear, "plain scatter");
         check_scatter(Mode::tree, "tree scatter");
         check_scatter(Mode::fed_row, "single fed-row scatter");
         check_scatter(Mode::fed_rows, "mixed fed-rows scatter");
         check_scatter(Mode::slots, "slot scatter");
+        check_empty_scatter();
         check_draft();
         return 0;
     } catch (const std::exception& e) {

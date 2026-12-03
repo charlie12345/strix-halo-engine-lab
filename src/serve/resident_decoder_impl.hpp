@@ -1034,10 +1034,11 @@ void ResidentDecoder<Binding>::embed_lanes(MutableRows output, unsigned rows, Re
     const auto gain = Model::embed_norm(weights_);
     backend_.start_chunk(rows, kind, cohort_width);
     if (row_table) {
-        backend_.check(cuda::core::step_inputs::enqueue_cohort_tokens(row_table, rows, lane_ids_.data(), stream_.get()));
+        backend_.check(cuda::core::step_inputs::enqueue_cohort_tokens(row_table, rows, lane_ids_.span(), stream_.get()));
     } else {
         backend_.check(cuda::core::step_inputs::enqueue(block ? block : backend_.programs().cohort_block(),
-            cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data()}}, stream_.get()));
+            cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data(), lane_ids_.span().size()}},
+            rows, stream_.get()));
     }
     backend_.check(Model::embed_cuda(table.data(), gain.data(), lane_ids_.data(), output.data(), rows,
                                                 stream_.get()));
@@ -1230,7 +1231,8 @@ void ResidentDecoder<Binding>::embed(std::span<const unsigned> ids, MutableRows 
     if (backend_.programs().window_capturing()) {
         // A captured verify window reads its ids from the window block (row r = the window's id r).
         backend_.check(cuda::core::step_inputs::enqueue(backend_.programs().window_block(),
-            cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data()}}, stream_.get()));
+            cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data(), lane_ids_.span().size()}},
+            rows, stream_.get()));
         backend_.check(Model::embed_cuda(table.data(), gain.data(), lane_ids_.data(), output.data(), rows,
                                                     stream_.get()));
         return;

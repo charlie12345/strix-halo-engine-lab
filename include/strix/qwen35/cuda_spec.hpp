@@ -23,6 +23,7 @@
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/spec/block_drafter.hpp"
 #include "strix/spec/mtp_chain.hpp"
+#include "strix/spec/tree_window.hpp"
 
 namespace strix::qwen35 {
 
@@ -92,7 +93,7 @@ public:
         e_.set_runner_ups(on);
     }
     [[nodiscard]] std::uint32_t tree_rows() const override {
-        return tree_ && e_.supports_tree_kv() ? strix::cuda_core::kMaxRows : 0U;
+        return tree_ && e_.supports_tree_kv() ? spec::kTreeWindowMaxRows : 0U;
     }
     void verify_tree(const strix::spec::TreeRows& rows, std::vector<std::uint32_t>& greedy) override {
         tw_ = strix::spec::tree_window(rows);

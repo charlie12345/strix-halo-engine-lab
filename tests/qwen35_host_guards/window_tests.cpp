@@ -76,27 +76,6 @@ cudaError_t gdn_commit(const G&, const GdnCommitLayer*, std::uint32_t, std::uint
 }  // namespace strix::cuda_core
 
 #include "window_types.inc"
-void set_inputs_kernel(InputPack in, std::uint32_t* pos, std::uint32_t* ids) {
-    calls += 'I';
-    *pos = in.pos0;
-    for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) ids[i] = in.ids[i];
-}
-void set_inputs_tree_kernel(InputPack in, std::uint32_t* pos, std::uint32_t* ids, TreePack tp, std::uint32_t* tree) {
-    calls += 'R';
-    *pos = in.pos0;
-    for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) ids[i] = in.ids[i];
-    tree[0] = tp.leaf;
-    for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) {
-        tree[1 + i] = tp.pos[i];
-        tree[1 + cc::kMaxRows + i] = tp.idx[i];
-    }
-}
-void fed_rows_kernel(FedPack in, const std::uint32_t* feed, std::uint32_t* pos, std::uint32_t* ids) {
-    calls += 'F';
-    *pos = in.pos0;
-    for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) ids[i] = in.slot[i] == kFeedHostRow ? in.ids[i] : feed[in.slot[i]];
-}
-
 struct Impl {
     using LogitRows = q::LogitRows;
     using RowsOut = q::RowsOut;
@@ -117,11 +96,12 @@ struct Impl {
     cudaStream_t s = nullptr;
     bool mtp_ok = true;
     std::uint32_t pos_word = 0, ids_words[cc::kMaxRows] = {}, feed_words[CudaEngine::kMtpFeedSlots] = {}, parity_word = 0, top_words[cc::kMaxRows] = {};
-    std::uint32_t *d_pos = &pos_word, *d_ids = ids_words, *d_feed = feed_words, *d_parity = &parity_word, *d_top = top_words;
+    std::uint32_t *d_pos = &pos_word, *d_feed = feed_words, *d_parity = &parity_word, *d_top = top_words;
+    std::span<std::uint32_t> d_ids{ids_words};
     float logit_words[4] = {}, x_words[4] = {}, xn_words[4] = {};
     float *logits = logit_words, *x = x_words, *xn = xn_words;
-    std::uint32_t tree_words[1 + 2 * cc::kMaxRows] = {};
-    std::uint32_t* d_tree = tree_words;
+    std::uint32_t tree_words[si::kTreeWords] = {};
+    std::span<std::uint32_t> d_tree{tree_words};
     bool tree_mode = false, last_tree = false;
     std::uint32_t committed = 0, last_rows = 0, d8_end = 0;
     bool graphs_on = true;
@@ -292,7 +272,7 @@ static void run() {
         e.commit_rows(0);
         e.forward(ids, 4, q::LogitRows::all, &tw);
         check(calls == "IBTELRBTEL" && e.graphs.size() == 2 && e.tree_mode && e.last_tree, "tree window: own input kernel and graph");
-        check(e.tree_words[0] == tw.leaf && e.tree_words[1 + 3] == 22 && e.tree_words[1 + cc::kMaxRows + 3] == 23,
+        check(e.tree_words[0] == tw.leaf && e.tree_words[1 + 3] == 22 && e.tree_words[si::kTreeSelfOffset + 3] == 23,
               "tree inputs at absolute positions / K/V indices");
         e.opt.decode_attn8 = true;
         clear();

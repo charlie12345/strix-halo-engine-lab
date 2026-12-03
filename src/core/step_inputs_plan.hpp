@@ -3,6 +3,7 @@
 #include "strix/exec/descriptor.hpp"
 #include "strix/spec/block_drafter.hpp"
 
+#include <cstddef>
 #include <type_traits>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -15,13 +16,15 @@
 namespace strix::cuda::core::step_inputs {
 
 inline constexpr auto kRows = exec::kStepMaxRows;
-inline constexpr auto kTreeWords = 1U + 2U * kRows;
+inline constexpr auto kTreeSelfOffset = 1U + kRows;
+inline constexpr auto kTreeWords = kTreeSelfOffset + kRows;
 
 // Legacy scratch views for consumers that have yet to read the X3 rows directly.
 // Device launches bind device pointers, stable across replay.
 struct LinearOutput {
     std::uint32_t* position;  // scalar position of the anchor row
-    std::uint32_t* ids;       // kRows
+    std::uint32_t* ids;
+    std::size_t capacity;     // elements in ids
 };
 
 struct Linear { LinearOutput out; };
@@ -35,6 +38,7 @@ struct Tree {
     LinearOutput out;
     const TreeMetadata* metadata;
     std::uint32_t* words;  // [leaf mask][kRows absolute positions][kRows self K/V indices]
+    std::size_t word_capacity;
 };
 
 struct Feed {
@@ -58,17 +62,49 @@ struct SlotGroups {
 
 struct Slots {
     const SlotGroups* groups;
-    std::uint32_t *ids, *position, *slot, *group_row0, *group_rows, *group_slot;  // kRows each
+    std::uint32_t *ids, *position, *slot, *group_row0, *group_rows, *group_slot;
+    std::size_t capacity;  // smallest of the six output arrays, in elements
 };
+
+// Zero means the requested launch cannot be projected into this view. The short
+// scratch ABI zero-pads through row 31 when the view has room. Wide steps
+// include their own padding in the descriptor width.
+template <class View>
+[[nodiscard]] STRIX_STEP_SCATTER_HD constexpr std::uint32_t scatter_rows(View v, std::uint32_t step_rows) {
+    std::size_t capacity;
+    if constexpr (std::is_same_v<View, Slots>) {
+        capacity = v.capacity;
+    } else {
+        capacity = v.out.capacity;
+        if constexpr (std::is_same_v<View, FedRow>) {
+            if (capacity > 1U) capacity = 1U;
+        } else if constexpr (std::is_same_v<View, Tree>) {
+            const auto self_capacity = v.word_capacity > kTreeSelfOffset ? v.word_capacity - kTreeSelfOffset : 0U;
+            if (capacity > self_capacity) capacity = self_capacity;
+            if (capacity > exec::kStepMaskRows) capacity = exec::kStepMaskRows;
+        }
+    }
+    if (step_rows == 0U || step_rows > kRows || step_rows > capacity) return 0U;
+    const auto padded = step_rows < exec::kStepMaskRows ? exec::kStepMaskRows : step_rows;
+    return capacity < padded ? static_cast<std::uint32_t>(capacity) : padded;
+}
 
 namespace detail {
 
 // Projection to scratch only. Padding is initialized for the legacy consumers;
 // StateTable writes and RowOut status are the responsibility of the downstream program.
 template <class View>
-STRIX_STEP_SCATTER_HD inline void scatter_row(const exec::StepBlock& step, View v, std::uint32_t i) {
+[[nodiscard]] STRIX_STEP_SCATTER_HD inline bool scatter_row(const exec::StepBlock& step, View v, std::uint32_t i,
+                                                           std::uint32_t width, std::uint32_t threads) {
+    const bool empty = step.h.rows == 0U;
+    if (!empty && step.h.rows != width) return false;
+    if (i >= threads) return true;
+
     if constexpr (std::is_same_v<View, FedRow>) {
-        if (i == 0U && exec::step_row_valid(step, i)) {
+        if (empty) {
+            *v.out.position = 0U;
+            v.out.ids[0] = 0U;
+        } else if (exec::step_row_valid(step, i)) {
             *v.out.position = exec::step_row(step, i).position;
             v.out.ids[0] = v.feed.ids[v.feed.indices[0]];
         }
@@ -81,9 +117,9 @@ STRIX_STEP_SCATTER_HD inline void scatter_row(const exec::StepBlock& step, View 
             v.ids[i] = id;
             v.position[i] = position;
             v.slot[i] = valid ? row.slot : 0U;
-            v.group_row0[i] = v.groups->row0[i];
-            v.group_rows[i] = v.groups->rows[i];
-            v.group_slot[i] = v.groups->slot[i];
+            v.group_row0[i] = empty ? 0U : v.groups->row0[i];
+            v.group_rows[i] = empty ? 0U : v.groups->rows[i];
+            v.group_slot[i] = empty ? 0U : v.groups->slot[i];
         } else {
             if constexpr (std::is_same_v<View, FedRows>) {
                 if (valid) {
@@ -91,9 +127,9 @@ STRIX_STEP_SCATTER_HD inline void scatter_row(const exec::StepBlock& step, View 
                     if (index != spec::DraftFeed::kHost) id = v.feed.ids[index];
                 }
             } else if constexpr (std::is_same_v<View, Tree>) {
-                if (i == 0U) v.words[0] = v.metadata->leaf;
+                if (i == 0U) v.words[0] = empty ? 0U : v.metadata->leaf;
                 v.words[1U + i] = position;
-                v.words[1U + kRows + i] = valid ? v.metadata->self_kv[i] : 0U;
+                v.words[kTreeSelfOffset + i] = valid ? v.metadata->self_kv[i] : 0U;
             } else {
                 static_assert(std::is_same_v<View, Linear>);
             }
@@ -101,6 +137,7 @@ STRIX_STEP_SCATTER_HD inline void scatter_row(const exec::StepBlock& step, View 
             v.out.ids[i] = id;
         }
     }
+    return true;
 }
 
 }  // namespace detail

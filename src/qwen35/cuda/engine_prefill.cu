@@ -56,10 +56,11 @@ void CudaEngine::Impl::pf_make_slot(Slot& sl, std::uint32_t C) {
     sl.ao = sl.alloc<float>(static_cast<std::size_t>(C) * c.heads * c.head_dim);
     sl.hid = sl.alloc<float>(static_cast<std::size_t>(C) * c.intermediate);
     sl.ids = sl.alloc<std::uint32_t>(C);
-    sl.wpos = sl.alloc<std::uint32_t>(C / 32 + 1);
+    sl.wpos = sl.alloc<std::uint32_t>(C / cc::kMaxShortRows + 1U);
     sl.pos = sl.alloc<std::uint32_t>(1);
     sl.cpar = sl.alloc<std::uint32_t>(1);
-    if (opt.prefill_arith == PrefillArith::exact) sl.scr = sl.alloc<float>(cc::attention_scratch_floats(ad, RM));
+    if (opt.prefill_arith == PrefillArith::exact)
+        sl.scr = sl.alloc<float>(cc::attention_scratch_floats(ad, cc::kMaxShortRows));
     CK(cc::dense_big_reserve(C, std::max(c.intermediate, H), static_cast<std::uint64_t>(c.intermediate) * H, 3, sl.bc));
 }
 
@@ -239,8 +240,8 @@ void CudaEngine::Impl::pf_attn(Slot& sl, std::uint32_t l, const LayerW& w, std::
     CK(cc::rope_apply(sl.k, kvv, c.rotary_dim, cos_t, sin_t, sl.pos, sl.st));
     CK(cc::kv_store(ad, sl.k, sl.v, kc[l], vc[l], sl.pos, rows, sl.st));
     if (opt.prefill_arith == PrefillArith::exact) {
-        for (std::uint32_t r0 = 0, wi = 0; r0 < rows; r0 += RM, ++wi) {
-            const std::uint32_t rw = std::min<std::uint32_t>(RM, rows - r0);
+        for (std::uint32_t r0 = 0, wi = 0; r0 < rows; r0 += cc::kMaxShortRows, ++wi) {
+            const auto rw = std::min(cc::kMaxShortRows, rows - r0);
             const cc::GroupedView qs{rw, c.heads, D, qgw, 2 * D}, qd{rw, c.heads, D, c.heads * D, D};
             CK(cc::attention_decode(ad, sl.q + static_cast<std::size_t>(r0) * c.heads * D, qd,
                                     sl.qg + static_cast<std::size_t>(r0) * qgw + D, qs, kc[l], vc[l], sl.wpos + wi, rw,
@@ -268,7 +269,7 @@ void CudaEngine::Impl::pf_chunk(Slot& sl, const std::uint32_t* tokens, std::uint
     CK(cudaMemcpyAsync(sl.ids, tokens, static_cast<std::size_t>(rows) * 4, cudaMemcpyHostToDevice, sl.st));
     CK(cudaMemcpyAsync(sl.pos, &pos0, 4, cudaMemcpyHostToDevice, sl.st));
     CK(cudaMemcpyAsync(sl.cpar, &read_side, 4, cudaMemcpyHostToDevice, sl.st));
-    CK(cc::iota_u32(sl.wpos, (rows + RM - 1) / RM, pos0, RM, sl.st));
+    CK(cc::iota_u32(sl.wpos, (rows - 1U) / cc::kMaxShortRows + 1U, pos0, cc::kMaxShortRows, sl.st));
     CK(cc::embedding_rows(embd, sl.ids, sl.x, rows, sl.st));
     std::uint32_t gi = 0;
     for (std::uint32_t l = 0; l < c.layers; ++l) {
@@ -303,7 +304,7 @@ void CudaEngine::Impl::pf_chunk(Slot& sl, const std::uint32_t* tokens, std::uint
 CudaEngine::PrefillAdmission CudaEngine::Impl::admit_prefill(std::uint32_t n, std::uint64_t headroom) {
     if (n == 0) throw std::runtime_error("admit_prefill: n must be >= 1");
     CudaEngine::PrefillAdmission a;
-    a.fallback_rows = RM;
+    a.fallback_rows = cc::kMaxShortRows;
     pf.declined = false;
     pf.slot_cap = UINT32_MAX;
     if (const char* fb = big_fallback()) {
@@ -371,8 +372,8 @@ RowsOut CudaEngine::Impl::prefill(const std::uint32_t* tokens, std::uint32_t n, 
     last_rows = 0;
     if (fallback != nullptr) {  // windows + commit
         RowsOut o;
-        for (std::uint32_t p = 0; p < n; p += RM) {
-            const std::uint32_t r = std::min<std::uint32_t>(RM, n - p);
+        for (std::uint32_t p = 0; p < n; p += cc::kMaxShortRows) {
+            const auto r = std::min(cc::kMaxShortRows, n - p);
             o = forward(tokens + p, r, p + r == n ? want : LogitRows::none);
             if (rows_out != nullptr)
                 CK(cudaMemcpyAsync(rows_out + static_cast<std::size_t>(p) * c.hidden, rows_pre ? o.hidden_pre : o.hidden_post,

@@ -4,19 +4,23 @@
 
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
+#include <span>
 
 namespace strix::exec { struct CohortTableRow; }
 
 namespace strix::cuda::core::step_inputs {
 
-// The caller orders descriptor/sidecar producers and consumers on the stream.
-cudaError_t enqueue(const exec::StepBlock* step, Linear v, cudaStream_t stream);
-cudaError_t enqueue(const exec::StepBlock* step, Tree v, cudaStream_t stream);
-cudaError_t enqueue(const exec::StepBlock* step, FedRow v, cudaStream_t stream);
-cudaError_t enqueue(const exec::StepBlock* step, FedRows v, cudaStream_t stream);
-cudaError_t enqueue(const exec::StepBlock* step, Slots v, cudaStream_t stream);
+// The caller supplies the launch width (including explicit padding) and orders
+// descriptor/sidecar producers and consumers on the stream. A zero-row device
+// descriptor clears the launched projection. Other width mismatches leave
+// scratch untouched and fail asynchronously.
+cudaError_t enqueue(const exec::StepBlock* step, Linear v, unsigned rows, cudaStream_t stream);
+cudaError_t enqueue(const exec::StepBlock* step, Tree v, unsigned rows, cudaStream_t stream);
+cudaError_t enqueue(const exec::StepBlock* step, FedRow v, unsigned rows, cudaStream_t stream);
+cudaError_t enqueue(const exec::StepBlock* step, FedRows v, unsigned rows, cudaStream_t stream);
+cudaError_t enqueue(const exec::StepBlock* step, Slots v, unsigned rows, cudaStream_t stream);
 cudaError_t enqueue_cohort_tokens(const exec::CohortTableRow* table, unsigned rows,
-                                  std::uint32_t* ids, cudaStream_t stream);
+                                  std::span<std::uint32_t> ids, cudaStream_t stream);
 
 }  // namespace strix::cuda::core::step_inputs
 #endif

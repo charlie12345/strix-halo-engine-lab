@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -185,8 +186,9 @@ struct CudaEngine::Impl {
     float *x = nullptr, *xn = nullptr, *z = nullptr, *gout = nullptr, *qg = nullptr, *q = nullptr, *k = nullptr, *v = nullptr,
           *ao = nullptr, *hid = nullptr, *logits = nullptr, *scratch = nullptr, *cos_t = nullptr, *sin_t = nullptr;
     float *mx = nullptr, *mxn = nullptr, *mcat = nullptr, *mtmp = nullptr, *mlogits = nullptr;
-    std::uint32_t *d_ids = nullptr, *d_pos = nullptr, *d_top = nullptr, *d_parity = nullptr;
-    std::uint32_t* d_tree = nullptr;  // token-tree scratch (leaf mask, absolute positions / K/V indices)
+    std::uint32_t *d_pos = nullptr, *d_top = nullptr, *d_parity = nullptr;
+    std::span<std::uint32_t> d_ids, d_mids;
+    std::span<std::uint32_t> d_tree;  // token-tree scratch (leaf mask, absolute positions / K/V indices)
     StepUpload *d_step = nullptr, *d_mstep = nullptr;
     // Each queued upload owns its pinned source until the copy-completion event.
     cc::UniqueHandle<void*, cudaFreeHost> h_step_uploads;
@@ -199,7 +201,7 @@ struct CudaEngine::Impl {
     void* d_argws = nullptr;
     std::uint32_t *d_rpos = nullptr, *d_rslot = nullptr, *d_rfeed = nullptr;  // MTP round rows (mtp_slot_rows)
     float* d_rgather = nullptr;
-    std::uint32_t *d_mids = nullptr, *d_mpos = nullptr, *d_mtop = nullptr, *d_mtop2 = nullptr;  // d_mtop2: draft runner-ups
+    std::uint32_t *d_mpos = nullptr, *d_mtop = nullptr, *d_mtop2 = nullptr;  // d_mtop2: draft runner-ups
     float* d_mgap = nullptr;  // draft head top-1 minus runner-up logit per row (sibling selector)
     // Draft runner-ups (argmax2 + gap) are computed only while a token-tree target asks for them (set_runner_ups); off,
     // the draft head runs the plain argmax launches and the feed's runner-up slots read back as none.
@@ -249,6 +251,11 @@ struct CudaEngine::Impl {
         allocations.push_back(std::move(owner));
         if (zero) CK(cudaMemset(p, 0, core::checked_product({n, sizeof(T)})));
         return p;
+    }
+
+    template <class T>
+    std::span<T> alloc_span(std::size_t n, bool zero = false) {
+        return {alloc<T>(n, zero), n};
     }
 
     void upload_step(StepUpload* dst, const StepUpload& in, std::size_t bytes = sizeof(exec::StepBlock));

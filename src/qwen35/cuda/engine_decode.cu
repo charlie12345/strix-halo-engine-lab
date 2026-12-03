@@ -81,7 +81,7 @@ void CudaEngine::Impl::mlp(const LayerW& w, const Bufs& b, std::uint32_t rows) {
 void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
     const std::uint32_t H = c.hidden;
     const cc::GroupedView hv{rows, 1, H, H, H};
-    CK(cc::embedding_rows(embd, d_ids, x, rows, s));
+    CK(cc::embedding_rows(embd, d_ids.data(), x, rows, s));
     std::uint32_t gi = 0;
     for (std::uint32_t l = 0; l < c.layers; ++l) {
         const LayerW& w = L[l];
@@ -93,12 +93,12 @@ void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
                 multi(ws, ys, 4, xn, rows);
             }
             const auto& cl = commit_layers[gi++];
-            CK(cc::gdn_window(gd, cl.layer, cl.state, cl.win, z, gout, rows, c.rms_eps, d_parity, s, tree_mode ? d_tree : nullptr));
+            CK(cc::gdn_window(gd, cl.layer, cl.state, cl.win, z, gout, rows, c.rms_eps, d_parity, s, tree_mode ? d_tree.data() : nullptr));
             window_project(w.out, recur_output_activation, true, gout, x, rows, x);
         } else {
             Bufs ab{x, xn, d_pos, kc[l], vc[l], {}, decode8_on() ? &pf.sh[l] : nullptr, true};
             if (q4_on()) ab.sh4 = &q4[l];
-            if (tree_mode) ab.rm = cc::RowMap{d_tree + 1, nullptr, 0, d_tree + 1 + cc::kMaxRows};
+            if (tree_mode) ab.rm = cc::RowMap{d_tree.data() + 1, nullptr, 0, d_tree.data() + si::kTreeSelfOffset};
             attn_mixer(w, ab, rows);
         }
         mlp(w, Bufs{x, xn, d_pos, nullptr, nullptr, {}, nullptr, true}, rows);
@@ -123,7 +123,7 @@ void CudaEngine::Impl::window_prologue(std::uint32_t rows) {
 }
 
 RowsOut CudaEngine::Impl::forward(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want, const strix::spec::TreeWindow* tree) {
-    if (rows == 0 || rows > RM) throw std::runtime_error("forward_rows: rows must be 1..32");
+    if (rows == 0 || rows > cc::kMaxShortRows) throw std::runtime_error("forward_rows: rows must be 1..32");
     if (tree && tree->rows != rows) throw std::runtime_error("forward_tree: descriptor rows != rows");
     if (tree && !supports_tree_kv()) throw std::runtime_error("forward_tree: selected KV reader cannot read indexed leaf keys");
     core::validate_token_ids(tokens, rows, c.vocab);
@@ -147,10 +147,11 @@ RowsOut CudaEngine::Impl::forward(const std::uint32_t* tokens, std::uint32_t row
             }
         }
         upload_step(d_step, in, offsetof(StepUpload, tree) + sizeof(in.tree));
-        CK(si::enqueue(&d_step->step, si::Tree{{d_pos, d_ids}, &d_step->tree, d_tree}, s));
+        CK(si::enqueue(&d_step->step, si::Tree{{d_pos, d_ids.data(), d_ids.size()}, &d_step->tree, d_tree.data(), d_tree.size()},
+                       in.step.h.rows, s));
     } else {
         upload_step(d_step, in);
-        CK(si::enqueue(&d_step->step, si::Linear{{d_pos, d_ids}}, s));
+        CK(si::enqueue(&d_step->step, si::Linear{{d_pos, d_ids.data(), d_ids.size()}}, in.step.h.rows, s));
     }
     tree_mode = tree != nullptr;
     last_tree = tree_mode;
@@ -182,7 +183,7 @@ void CudaEngine::Impl::prepare_step_program() {
 
     const cp::DecodeStorage storage{
         c.hidden, c.vocab, c.rotary_dim, c.rms_eps, {ad.heads, ad.kv_heads, ad.head_dim, ad.max_positions, ad.scale},
-        matrix(embd), matrix(head), out_norm, d_ids, d_pos, cos_t, sin_t,
+        matrix(embd), matrix(head), out_norm, d_ids.data(), d_pos, cos_t, sin_t,
         x, xn, qg, q, k, v, ao, scratch, hid, logits, d_top, d_argws
     };
     std::vector<cp::Visit> visits;
@@ -228,7 +229,7 @@ RowsOut CudaEngine::Impl::forward_step_program(std::uint32_t token) {
         StepUpload in{};
         in.step = linear_inputs(&token, 1, committed);
         upload_step(d_step, in);
-        CK(si::enqueue(&d_step->step, si::Linear{{d_pos, d_ids}}, s));
+        CK(si::enqueue(&d_step->step, si::Linear{{d_pos, d_ids.data(), d_ids.size()}}, in.step.h.rows, s));
     });
     const auto stats = executor.graph_stats(program.key);
     last_nodes = stats.nodes;
@@ -350,14 +351,15 @@ void CudaEngine::Impl::configure_slots(std::uint32_t n, bool mtp) {
         ss.cl.push_back(cl);
     }
     ss.parity = alloc<std::uint32_t>(n, true);
-    ss.accept = alloc<std::uint32_t>(RM, true);
-    ss.dev.ids = d_ids;
-    ss.dev.pos = alloc<std::uint32_t>(RM);
-    ss.dev.slot = alloc<std::uint32_t>(RM);
-    ss.dev.g_row0 = alloc<std::uint32_t>(RM, true);
-    ss.dev.g_rows = alloc<std::uint32_t>(RM, true);
-    ss.dev.g_slot = alloc<std::uint32_t>(RM, true);
-    ss.book.configure(n, opt.max_positions, RM);
+    const auto row_capacity = static_cast<std::uint32_t>(d_ids.size());
+    ss.accept = alloc<std::uint32_t>(row_capacity, true);
+    ss.dev.ids = d_ids.data();
+    ss.dev.pos = alloc<std::uint32_t>(row_capacity);
+    ss.dev.slot = alloc<std::uint32_t>(row_capacity);
+    ss.dev.g_row0 = alloc<std::uint32_t>(row_capacity, true);
+    ss.dev.g_rows = alloc<std::uint32_t>(row_capacity, true);
+    ss.dev.g_slot = alloc<std::uint32_t>(row_capacity, true);
+    ss.book.configure(n, opt.max_positions, row_capacity);
     CK(cudaDeviceSynchronize());
     } catch (...) {
         (void)cudaStreamSynchronize(s);
@@ -398,7 +400,7 @@ void CudaEngine::Impl::trunk_slots(std::uint32_t rows, std::uint32_t groups, Log
     const cc::GroupedView hv{rows, 1, H, H, H};
     const cc::RowMap rm{ss.dev.pos, ss.dev.slot, ss.kv_stride};
     const cc::GdnSlotTable tab = slot_table();
-    CK(cc::embedding_rows(embd, d_ids, x, rows, s));
+    CK(cc::embedding_rows(embd, d_ids.data(), x, rows, s));
     std::uint32_t gi = 0;
     for (std::uint32_t l = 0; l < c.layers; ++l) {
         const LayerW& w = L[l];
@@ -452,7 +454,8 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
     set_step_width(in.step, rows);
     upload_step(d_step, in, offsetof(StepUpload, groups) + sizeof(in.groups));
     CK(si::enqueue(&d_step->step, si::Slots{&d_step->groups, ss.dev.ids, ss.dev.pos, ss.dev.slot,
-                                            ss.dev.g_row0, ss.dev.g_rows, ss.dev.g_slot}, s));
+                                            ss.dev.g_row0, ss.dev.g_rows, ss.dev.g_slot, ss.book.max_rows()},
+                  in.step.h.rows, s));
     constexpr auto row_bits = std::bit_width(RM);
     const std::uint32_t key = rows | (n << row_bits) |
         (static_cast<std::uint32_t>(want) << (2U * row_bits)) | (std::uint32_t{auto_commit} << (2U * row_bits + 2U));

@@ -119,6 +119,7 @@ public:
     [[nodiscard]] session::StepReplayBlock* descriptor() const noexcept;
     [[nodiscard]] StepBlock* step_descriptor() const noexcept;
     [[nodiscard]] CudaStepOut* output() const noexcept;
+    [[nodiscard]] std::span<CudaStepOut> output_span() const noexcept;
 
     [[nodiscard]] CudaTicket submit(const Program& program, const CudaStepIn& input, CudaSubmitOptions options = {});
     // The bound pick/accept launch writes the next input in place, advances

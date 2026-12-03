@@ -150,7 +150,8 @@ StepProfile profile_entry(const Options& options, const KernelEntry& entry, cons
 
     const LaunchWork work{site.weight_bytes, site.state_bytes, 2U * site.macs, &entry, options.peak_tops};
     CudaExecutor executor(false);
-    native::check(cudaMemset(executor.output(), 0, sizeof(CudaStepOut) * kStepMaxRows), "initialize synthetic MoE reply");
+    const auto reply = executor.output_span();
+    native::check(cudaMemset(reply.data(), 0, reply.size_bytes()), "initialize synthetic MoE reply");
     native::check(cudaStreamSynchronize(nullptr), "wait for synthetic MoE reply initialization");
     return profile(executor, program, CudaStepIn{}, {std::span(&work, 1), options.byte_gbps, options.repeats});
 }

@@ -35,6 +35,7 @@
 #include <optional>
 #include <ranges>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -485,6 +486,7 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
 
 struct CohortDecoder::StepScratch {
     const bool host_pipeline = host_pipeline_enabled();
+    std::set<std::string, std::less<>> reported_group_refusals;
     const bool lazy_context_draft = env_flag_default_on("STRIX_SERVE_LAZY_CONTEXT_DRAFT");
     StartupRoundTrial* startup_trial = nullptr;
     bool startup_pricing = false;
@@ -678,7 +680,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     }
     // A provisional executor window can opt in through an explicit grouping request.
     const auto& group_policy = config_.prompt_group;
-    const auto capacity = backend_.prompt_group_capacity();
+    const auto capacity = group_policy.groups() ? backend_.prompt_group_capacity()
+                                                : PrefillGroupCapacity::refused("policy-solo");
     const bool requested = group_policy.requested_grouping();
     const bool burst_default = config_.burst_admission ||
         (requested && capacity.burst_requires_group_request && capacity.burst_rows != 0U);
@@ -686,7 +689,9 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", burst_default ? 1U : 0U, 0U, 1U) != 0U;
     const auto group = capacity.for_schedule(config_.prompt_group_one_pass, config_.burst_admission || config_.rolling_prefill,
                                              requested, group_policy.max_rows);
-    report_prefill_group(group_policy, group, n, config_.burst_admission);
+    if (group_policy.explicit_mode ||
+        (group_policy.groups() && (group.members != 1U || group.burst_rows != 0U)))
+        report_prefill_group(group_policy, group, n, config_.burst_admission);
     if (config_.rolling_prefill) {
         const auto pass = group.single_pass();
         const auto arena_rows = n >= 2U ? rolling_arena_rows(pass, group_policy) : 0U;
@@ -2036,7 +2041,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             constexpr std::uint32_t kPackingLookahead = 4U;
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
                     prefill_ms_left, capacity, group, rolling ? kPackingLookahead : 0U);
-                why != nullptr && candidates.size() > 1U) report_prefill_group_refusal(why);
+                why != nullptr && candidates.size() > 1U && round.reported_group_refusals.emplace(why).second)
+                report_prefill_group_refusal(why);
             // A final member can lack company after packing a burst into physical
             // passes. Finish a whole eligible prompt from the same admitted burst.
             burst_tail = group.size() == 1U && group_window != 0U && cold_burst &&

@@ -82,16 +82,21 @@ void resident_refusals() {
     check(capacity.accepts(resident_prefill_group_route(0U, true, {.identity = 1U, .fp8_attention = true})) &&
           !capacity.accepts(resident_prefill_group_route(0U, false, {.identity = 1U, .fp8_attention = true})),
           "the experimental FP8 route still relies on the sliced arithmetic identity");
-    std::map<std::string, const char*> env;
-    const auto read = [&](const char* key) { const auto it = env.find(key); return it == env.end() ? nullptr : it->second; };
-    check(group_taps_refused(true, read) && !group_taps_refused(false, read), "tap defaults follow the binding");
-    env["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "0";
-    check(!group_taps_refused(true, read), "the Inkling tap alias is still read");
-    env["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "1";
-    check(group_taps_refused(true, read), "the shared tap name takes precedence over the alias");
-    env["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "1";
-    env["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "0";
-    check(!group_taps_refused(true, read), "the shared off value overrides the old on value");
+    const char* generic = nullptr;
+    const auto env = [&](const char* name) -> const char* {
+        return std::string_view(name) == "STRIX_SERVE_GROUP_TAPS_REFUSE" ? generic : nullptr;
+    };
+    check(group_taps_refused(true, nullptr, env) && !group_taps_refused(false, nullptr, env),
+          "tap defaults follow the binding");
+    check(!group_taps_refused(true, "0", env) && group_taps_refused(false, "1", env),
+          "an adapter can supply its legacy setting");
+    generic = "1";
+    check(group_taps_refused(false, "0", env), "the generic switch wins over the bound alias");
+    generic = "0";
+    check(!group_taps_refused(true, "1", env), "generic off also wins over the bound alias");
+    constexpr auto burst_capacity = PrefillGroupCapacity{.members = 4U, .rows = 512U}.with_opt_in_burst(384U);
+    static_assert(burst_capacity.for_schedule(true, true, false).burst_rows == 0U);
+    static_assert(burst_capacity.for_schedule(true, true, true, 256U).burst_rows == 256U);
 }
 
 void qwen_cuda_group_rules() {

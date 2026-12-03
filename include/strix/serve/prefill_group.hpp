@@ -82,15 +82,14 @@ struct PrefillGroupFacts {
     return nullptr;
 }
 
-template <class Env>
-[[nodiscard]] bool group_taps_refused(bool fallback, Env env) {
-    const char* value = env("STRIX_SERVE_GROUP_TAPS_REFUSE");
-    if (value == nullptr) value = env("STRIX_INKLING_GROUP_TAPS_REFUSE");
-    return envcfg::parse_flag(value, fallback);
+template<class Env>
+[[nodiscard]] bool group_taps_refused(bool fallback, const char* bound_setting, Env env) {
+    const char* generic = env("STRIX_SERVE_GROUP_TAPS_REFUSE");
+    return envcfg::parse_flag(generic != nullptr ? generic : bound_setting, fallback);
 }
 
-[[nodiscard]] inline bool group_taps_refused(bool fallback) {
-    return group_taps_refused(fallback, [](const char* name) { return envcfg::text(name); });
+[[nodiscard]] inline bool group_taps_refused(bool fallback, const char* bound_setting = nullptr) {
+    return group_taps_refused(fallback, bound_setting, [](const char* name) { return envcfg::text(name); });
 }
 
 struct PrefillGroupArithmetic {

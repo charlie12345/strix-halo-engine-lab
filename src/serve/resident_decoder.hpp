@@ -845,8 +845,9 @@ public:
         return resident_prefill_group_route(shape, sliced_prefill_group_, group_arithmetic(rows, positions));
     }
 
-    void bind_group_tap_default(bool incumbent, unsigned lane_spec_limit) {
-        group_refuse_draft_taps_ = group_taps_refused(!incumbent || lane_speculation_max_live(lane_spec_limit) > 1U);
+    void bind_group_tap_default(bool incumbent, unsigned lane_spec_limit, const char* bound_setting = nullptr) {
+        group_refuse_draft_taps_ = group_taps_refused(
+            !incumbent || lane_speculation_max_live(lane_spec_limit) > 1U, bound_setting);
     }
 
     [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity() const noexcept {

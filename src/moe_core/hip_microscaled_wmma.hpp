@@ -325,23 +325,12 @@ template <class Binding>
 inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t stream) {
     constexpr bool nvfp4 = decltype(std::declval<typename Binding::Tile>().weights)::kNvfp4;
     constexpr unsigned waves = kSparseWorkgroupWaves;
-    const auto& policy = short_policy();
     const unsigned panels = args.outputs / core::microscaled_pretile::kWideColumns;
     if (panels == 0U || args.count > std::numeric_limits<unsigned>::max() / panels)
         return hipErrorInvalidValue;
-    const auto launch = [&]<bool Pretile>() {
-        if (!policy.share_a) {
-            if (!policy.lookahead)
-                return launch_decode<Binding, waves, false, Pretile, false, true, false>(args, stream);
-            return launch_decode<Binding, waves, false, Pretile, true, true, false>(args, stream);
-        }
-        if (!policy.lookahead)
-            return launch_decode<Binding, waves, false, Pretile, false, true, true>(args, stream);
-        return launch_decode<Binding, waves, false, Pretile, true, true, true>(args, stream);
-    };
     if constexpr (nvfp4)
-        if (args.nvfp4_pretile) return launch.template operator()<true>();
-    return launch.template operator()<false>();
+        if (args.nvfp4_pretile) return launch_decode<Binding, waves, false, true, true, true, true>(args, stream);
+    return launch_decode<Binding, waves, false, false, true, true, true>(args, stream);
 }
 
 template <class Binding, unsigned Waves>

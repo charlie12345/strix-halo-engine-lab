@@ -557,8 +557,9 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
     }();
     for (const unsigned n : widths) {
         const bool prefill = Wide && n == C::max_rows;
-        const auto schedule = dispatch::bind_pretile_schedule(
-            prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F, pretile,
+        const auto schedule = dispatch::bind_pretile_schedule<C>(
+            prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
+            {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
             {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, prefill, false);
         if constexpr (Wide) {
             if (grouped::register_wmma::wide_pretile_enabled() && schedule != grouped::pretile_schedule(n, prefill)) {
@@ -578,8 +579,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             require_hip(submit(n, schedule), "resident sparse");
             const auto actual = host_copy(output.data(), reference.size());
             const auto actual_activation = host_copy(d.act, ref_activation.size());
-            const bool compact = schedule == grouped::Schedule::short_wmma &&
-                                 grouped::register_wmma::short_policy().down_image;
+            const bool compact = schedule == grouped::Schedule::short_wmma;
             const auto down_matches = [&] {
                 if (compact) {
                     const auto image = host_copy(d.gu_in, ref_down.size());

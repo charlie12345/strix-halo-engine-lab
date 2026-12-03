@@ -96,9 +96,9 @@
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
         if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
-        const auto schedule = mini_grouped::bind_pretile_schedule(
+        const auto schedule = mini_grouped::bind_pretile_schedule<MiniMoeConfig>(
             moe_core::grouped_microscaled::hip_target_schedule(grouped_decode, wide_grouped_decode_.register_wmma),
-            rows, format, workspace.sparse_pretile, wide_grouped_decode_, prefill_phase,
+            rows, format, workspace, wide_grouped_decode_, prefill_phase,
             iu4 || (integer_ && integer_->moe_active(integer_kind_)));
         if (moe_core::grouped_microscaled::pretile_descriptor_rows(schedule) != 0U)
             planned.tile_capacity = tiles_;

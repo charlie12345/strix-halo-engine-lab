@@ -85,21 +85,9 @@ inline bool wide_pretile_enabled() {
     return enabled;
 }
 
-struct ShortPolicy {
-    bool enabled, pretile, share_a, lookahead, fuse_router, csr_image, fuse_activation, down_image;
-};
-
-inline const ShortPolicy& short_policy() {
-    static const ShortPolicy policy{
-        wide_pretile_enabled() || envcfg::flag("STRIX_HIP_MOE_SHORT_WMMA", false, EnvFlagMatch::exact),
-        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_PRETILE", false, EnvFlagMatch::exact),
-        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_LDS", false, EnvFlagMatch::exact),
-        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_LOOKAHEAD", false, EnvFlagMatch::exact),
-        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_ROUTER_FUSION", false, EnvFlagMatch::exact),
-        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_CSR_IMAGE", false, EnvFlagMatch::exact),
-        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_ACTIVATION_FUSION", false, EnvFlagMatch::exact),
-        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_DOWN_IMAGE", false, EnvFlagMatch::exact)};
-    return policy;
+inline bool short_wmma_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SHORT_WMMA", false, EnvFlagMatch::exact);
+    return wide_pretile_enabled() || enabled;
 }
 
 }  // namespace register_wmma

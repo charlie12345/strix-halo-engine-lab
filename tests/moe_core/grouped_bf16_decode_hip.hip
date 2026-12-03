@@ -217,7 +217,7 @@ struct Fixture {
             for (unsigned rep = 0U; rep < 4U; ++rep) {
                 check(hipMemset(failure.data(), 0, sizeof(unsigned)), "clear router arrival");
                 const auto fused = strix::moe_core::try_enqueue_grouped_bf16_route_topk<Route, Math, Traits>(
-                    grouped::bind_short_schedule(gm::Schedule::sparse_decode, n, packed::MatrixFormat::mxfp8, {}),
+                    gm::register_wmma::short_wmma_enabled() ? gm::Schedule::short_wmma : gm::Schedule::sparse_decode,
                     n, Shape::hidden, input.data(), router.data(), logits.data(),
                     bias.data(), ids.data(), route_weights.data(), status.data(), failure.data(), nullptr);
                 if (!fused) return;
@@ -378,8 +378,8 @@ void test(const Fixture& fixture, std::mt19937& rng) {
 
     const auto candidate = wide_prepacked ? wide_prepacked->view(0U) : grouped::SparsePretile{};
     const auto check_short = [&](const Result& reference, std::span<const unsigned> rows) {
-        const auto schedule = grouped::bind_short_schedule(gm::Schedule::sparse_decode,
-            static_cast<unsigned>(rows.size()), Format, candidate);
+        const auto schedule = grouped::bind_short_schedule<Config<Format>>(gm::Schedule::sparse_decode,
+            static_cast<unsigned>(rows.size()), Format, {.bf16 = {}, .fp32 = {}, .activation = fixture.activation.span(), .sparse_pretile = candidate});
         if (schedule == gm::Schedule::short_wmma)
             compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
     };
@@ -387,7 +387,8 @@ void test(const Fixture& fixture, std::mt19937& rng) {
         if (!candidate.wide || !gm::register_wmma::wide_pretile_enabled() || rows.size() <= gm::kSparseDecodeRows)
             return;
         const auto n = static_cast<unsigned>(rows.size());
-        const auto schedule = grouped::bind_pretile_schedule(gm::Schedule::sparse_decode, n, Format, candidate,
+        const auto schedule = grouped::bind_pretile_schedule<Config<Format>>(gm::Schedule::sparse_decode, n, Format,
+            {.bf16 = {}, .fp32 = {}, .activation = fixture.activation.span(), .sparse_pretile = candidate},
             {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, n > 64U, false);
         require(schedule == gm::pretile_schedule(n, n > 64U), "pretile schedule admission", n, 0U);
         compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
@@ -437,36 +438,39 @@ void test(const Fixture& fixture, std::mt19937& rng) {
 
 template<bool Packed>
 __global__ __launch_bounds__(64) void store_down_image(const float* values, std::uint16_t* image, float* exact,
-                                                       unsigned* nan_seen) {
+                                                       unsigned* nan_seen, unsigned stride) {
     const unsigned row = threadIdx.x / 32U, column = threadIdx.x % 32U;
     const auto value = values[threadIdx.x];
-    const gm::gemm::Bf16NanExactStore store{image, exact, nan_seen, 32U, 0U};
+    const gm::gemm::Bf16NanExactStore store{image, exact, nan_seen, stride, 0U};
     if constexpr (Packed) store.put_adjacent(0U, row, column, value);
     else store.put(0U, row, column, value);
 }
 
-void test_packed_down_image() {
+void test_packed_down_image(unsigned stride) {
     constexpr unsigned size = 64U;
     constexpr std::array words{0x3f808000U, 0xffc00123U, 0x7f800123U, 0x7f800000U, 0x80000000U, 0x00000001U};
     std::array<float, size> host{};
     for (unsigned i = 0U; i < size; ++i)
         host[i] = __builtin_bit_cast(float, words[i % words.size()]);
-    Device<float> input(size), exact_ref(size), exact_short(size);
-    Device<std::uint16_t> image_ref(size), image_short(size);
+    const unsigned elements = stride + 32U;
+    Device<float> input(size), exact_ref(elements), exact_short(elements);
+    Device<std::uint16_t> image_ref(elements), image_short(elements);
     Device<unsigned> seen_ref(1U), seen_short(1U);
     input.upload(host);
     exact_ref.poison();
     exact_short.poison();
+    image_ref.poison();
+    image_short.poison();
     check(hipMemset(seen_ref.data(), 0, sizeof(unsigned)), "clear scalar NaN marker");
     check(hipMemset(seen_short.data(), 0, sizeof(unsigned)), "clear packed NaN marker");
     hipLaunchKernelGGL((store_down_image<false>), dim3(1U), dim3(size), 0, nullptr,
-                       input.data(), image_ref.data(), exact_ref.data(), seen_ref.data());
+                       input.data(), image_ref.data(), exact_ref.data(), seen_ref.data(), stride);
     hipLaunchKernelGGL((store_down_image<true>), dim3(1U), dim3(size), 0, nullptr,
-                       input.data(), image_short.data(), exact_short.data(), seen_short.data());
+                       input.data(), image_short.data(), exact_short.data(), seen_short.data(), stride);
     check(hipGetLastError(), "test packed down image");
-    const auto scalar = exact_ref.download(size), packed_values = exact_short.download(size);
-    require(image_ref.download(size) == image_short.download(size) &&
-            std::memcmp(scalar.data(), packed_values.data(), size * sizeof(float)) == 0 &&
+    const auto scalar = exact_ref.download(elements), packed_values = exact_short.download(elements);
+    require(image_ref.download(elements) == image_short.download(elements) &&
+            std::memcmp(scalar.data(), packed_values.data(), elements * sizeof(float)) == 0 &&
             seen_ref.download(1U)[0] == 1U && seen_short.download(1U)[0] == 1U,
             "packed BF16 image and NaN side channel", 2U, 0U);
 }
@@ -609,8 +613,10 @@ int test_dot2_wmma() {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--wmma-dot2") == 0) return test_dot2_wmma();
-    if (gm::register_wmma::short_policy().enabled && gm::register_wmma::sparse_device())
-        test_packed_down_image();
+    if (gm::register_wmma::short_wmma_enabled() && gm::register_wmma::sparse_device()) {
+        test_packed_down_image(32U);
+        test_packed_down_image(33U);
+    }
     std::mt19937 rng(20261202U);
     const Fixture fixture;
     fixture.check_fused_router();

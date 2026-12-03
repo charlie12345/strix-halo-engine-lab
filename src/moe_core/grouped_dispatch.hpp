@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/microscaled_pretile.hpp"
 #include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/expert_major_plan.hpp"
@@ -218,38 +219,13 @@ inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
 }
 
 inline bool uses_wide_pretile() {
-    using namespace grouped_microscaled::register_wmma;
-    const auto& policy = short_policy();
-    return wide_pretile_enabled() || (policy.enabled && policy.pretile);
-}
-
-inline grouped_microscaled::Schedule bind_short_schedule(grouped_microscaled::Schedule schedule,
-        unsigned rows, weight::microscaled::MatrixFormat format, SparsePretile image) {
-    using namespace grouped_microscaled;
-    using enum weight::microscaled::MatrixFormat;
-    const auto& policy = register_wmma::short_policy();
-    const bool weight_ready = format == mxfp8 ||
-        (format == nvfp4 && (!policy.pretile || (image.wide && image.gate_up && image.down)));
-    return policy.enabled && schedule == Schedule::sparse_decode && rows != 0U && rows <= kSparseDecodeRows &&
-           weight_ready && register_wmma::sparse_device() ? Schedule::short_wmma : schedule;
+    return grouped_microscaled::register_wmma::short_wmma_enabled();
 }
 
 inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
     using namespace grouped_microscaled::register_wmma;
     return stable_weights && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
            (uses_wide_pretile() || sparse_pretile()) && sparse_device();
-}
-
-inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::Schedule schedule,
-        unsigned rows, weight::microscaled::MatrixFormat format, SparsePretile image,
-        lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
-    using namespace grouped_microscaled;
-    const bool target = (schedule == Schedule::sparse_decode && rows <= kPretileDecodeRows) ||
-        (prefill && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U);
-    if (register_wmma::wide_pretile_enabled() && target && !has_projection_override && rows != 0U &&
-        format == weight::microscaled::MatrixFormat::nvfp4 && image.wide && image.gate_up && image.down)
-        return pretile_schedule(rows, prefill);
-    return bind_short_schedule(schedule, rows, format, image);
 }
 
 inline unsigned pretile_tile_capacity(unsigned rows, unsigned top_k, unsigned experts, bool image_ready) {
@@ -481,6 +457,76 @@ inline constexpr bool activation_epilogue = requires {
     Config::Activation::gate_cap;
     Config::Activation::up_cap;
 };
+
+// Admission uses host-visible shape and storage before the router or the
+// projection launcher sees the selected schedule.
+template<class Config, class Backend>
+inline const char* wide_wmma_refusal(unsigned rows, weight::microscaled::MatrixFormat format,
+                                     const Workspace& workspace, bool incompatible_operands = false) {
+    using enum weight::microscaled::MatrixFormat;
+    namespace pretile = core::microscaled_pretile;
+    if (incompatible_operands || (format != nvfp4 && format != mxfp8)) return "incompatible expert operands";
+    if (pretile::matrix_bytes(Config::hidden, 2U * Config::intermediate, pretile::kWideColumns) == 0U ||
+        pretile::matrix_bytes(Config::intermediate, Config::hidden, pretile::kWideColumns) == 0U)
+        return "expert geometry requires K64 and N128 panels";
+    if constexpr (!activation_epilogue<Config, Backend>) return "backend has no activated gate/up projection";
+    const auto required = workspace_requirement<Config>(rows).activation;
+    if (required == 0U || workspace.activation.size() < required ||
+        reinterpret_cast<std::uintptr_t>(workspace.activation.data()) % 16U != 0U)
+        return "activation workspace is too small or misaligned";
+    const auto& image = workspace.sparse_pretile;
+    if (format == nvfp4 && (!image.wide || !image.gate_up || !image.down)) return "N128 pretiled bank is absent";
+    return nullptr;
+}
+
+#if defined(__HIPCC__)
+template<class Config, class Backend>
+inline const char* short_wmma_refusal(unsigned rows) {
+    if (!grouped_microscaled::register_wmma::sparse_device()) return "device has no short WMMA schedule";
+    device_grouped::Args geometry{};
+    geometry.rows = rows;
+    geometry.top_k = Config::top_k;
+    geometry.rows_per_tile = Backend::rows_per_tile;
+    return device_grouped::fits_sparse_decode(geometry) ? nullptr : "sparse CSR assignment capacity";
+}
+
+template<class Config, class Backend = HipBackend>
+inline grouped_microscaled::Schedule bind_short_schedule(grouped_microscaled::Schedule schedule,
+        unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
+        bool incompatible_operands = false) {
+    using namespace grouped_microscaled;
+    if (!register_wmma::short_wmma_enabled() || schedule != Schedule::sparse_decode ||
+        rows == 0U || rows > kSparseDecodeRows) return schedule;
+    const char* reason = short_wmma_refusal<Config, Backend>(rows);
+    if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, incompatible_operands);
+    if (!reason) return Schedule::short_wmma;
+    profile::record_decline({"STRIX_HIP_MOE_SHORT_WMMA", "on", "incumbent",
+                             profile::DeclineOrigin::backend, {}, reason}, std::cerr);
+    return schedule;
+}
+
+template<class Config, class Backend = HipBackend>
+inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::Schedule schedule,
+        unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
+        lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
+    using namespace grouped_microscaled;
+    using enum weight::microscaled::MatrixFormat;
+    const bool target = (schedule == Schedule::sparse_decode && rows <= kPretileDecodeRows) ||
+        (prefill && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U);
+    if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4) {
+        const auto candidate = pretile_schedule(rows, prefill);
+        const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
+        if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
+        if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);
+        if (!reason) return candidate;
+        profile::record_decline({"STRIX_HIP_MOE_PRETILE_WIDE", "on", "incumbent",
+                                 profile::DeclineOrigin::backend, {}, reason}, std::cerr);
+        return schedule;
+    }
+    return bind_short_schedule<Config, Backend>(schedule, rows, format, workspace, has_projection_override);
+}
+
+#endif
 
 template<class Config, class Backend, class A = grouped_microscaled::Args>
 inline typename Backend::Status project_activated(unsigned layer, const A& args, typename Backend::Stream stream) {
@@ -1086,20 +1132,8 @@ inline typename Backend::Status enqueue_visit(
         auto rebased = down;
         rebased.rebase_from = workspace.bf16.data();
         rebased.rebase_to = workspace.activation.data();
-#if defined(__HIPCC__)
-        if (gate_up.schedule == grouped_microscaled::Schedule::short_wmma &&
-            !grouped_microscaled::register_wmma::short_policy().fuse_activation) {
-            if constexpr (in_place) status = project<Config, Backend>(plan.physical_layer, rows_in_place(gate_up), stream);
-            else status = project_rows(gate_up);
-            if (status != Backend::success) return status;
-            status = Config::Activation::launch({workspace.fp32.data(), workspace.activation.data(), assignments,
-                                                Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
-        } else
-#endif
-        {
-            if constexpr (in_place) status = project_activated<Config, Backend>(plan.physical_layer, rows_in_place(activated), stream);
-            else status = project_activated<Config, Backend>(plan.physical_layer, activated, stream);
-        }
+        if constexpr (in_place) status = project_activated<Config, Backend>(plan.physical_layer, rows_in_place(activated), stream);
+        else status = project_activated<Config, Backend>(plan.physical_layer, activated, stream);
         if (status != Backend::success) return status;
 #if defined(__CUDACC__) || defined(__HIPCC__)
         capture_down(workspace.activation.data());
@@ -1325,10 +1359,9 @@ inline typename Backend::Status enqueue_resident(
             visit.down.outputs % core::microscaled_pretile::kWideColumns != 0U))
             return Backend::invalid_value;
         if (sparse_plan && (format == nvfp4 || format == mxfp8)) {
-            const auto& policy = grouped_microscaled::register_wmma::short_policy();
             if constexpr (requires { Backend::token_rows; }) {
                 static const bool csr_image = envcfg::flag("STRIX_HIP_MOE_SPARSE_CSR_IMAGE", false, EnvFlagMatch::exact);
-                if (short_wmma ? policy.csr_image : csr_image) {
+                if (short_wmma || csr_image) {
                     args.sparse_token_input = input.data();
                     visit.token_image_ready = true;
                 }
@@ -1338,19 +1371,19 @@ inline typename Backend::Status enqueue_resident(
                     reinterpret_cast<std::uintptr_t>(workspace.activation.data()) % 16U == 0U;
                 const auto& image = workspace.sparse_pretile;
                 if (short_wmma) {
-                    if (!activated || (format == nvfp4 && policy.pretile && (!image.wide || !image.gate_up || !image.down)))
+                    if (!activated || (format == nvfp4 && (!image.wide || !image.gate_up || !image.down)))
                         return Backend::invalid_value;
                     visit.gate_up.pair_rows = plan.down.data();
                 }
                 if (activated && format == nvfp4 && image.gate_up && image.down &&
-                    image.wide == short_wmma && (!short_wmma || policy.pretile)) {
+                    image.wide == short_wmma) {
                     visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
                     visit.gate_up.nvfp4_pretile = image.gate_up;
                     visit.down.nvfp4_pretile = image.down;
                 }
                 if constexpr (down_image<Config, Backend>) {
                     if (short_wmma) {
-                        workspace.nan_seen = policy.down_image ? route.scratch.data() : nullptr;
+                        workspace.nan_seen = route.scratch.data();
                         args.sparse_nan_seen = workspace.nan_seen;
                     } else {
                         const auto panels = Config::hidden / grouped_microscaled::sparse_output_panel();

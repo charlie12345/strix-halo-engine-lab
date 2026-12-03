@@ -595,6 +595,8 @@ public:
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,
                                                                   sparse_pretile_.has_value());
+        // Serve setup binds capacity before a caller borrows StepProgramBuffers.
+        // Graph invalidation cannot refresh an already returned route_ids pointer.
         if (capacity > tiles_) {
             auto routes = std::make_unique<mini_gpu::Buffer<unsigned>>(route_elements(max_rows_, capacity));
             auto descriptors = std::make_unique<mini_gpu::Buffer<Tile>>(2U * capacity);

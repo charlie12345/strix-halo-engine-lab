@@ -654,6 +654,40 @@ static_assert(!moe::grouped_microscaled::sparse_down_combine_rows(8U, 7U));
 static_assert(!moe::grouped_microscaled::sparse_down_combine_rows(9U, 9U));
 static_assert(!moe::grouped_microscaled::sparse_down_combine_rows(0U, 0U));
 
+struct WmmaActivation {
+    static constexpr float gate_cap = 1.0F, up_cap = 1.0F;
+};
+
+struct WmmaBackend {
+    template<packed::MatrixFormat>
+    static constexpr auto launch_activated = nullptr;
+};
+
+template<unsigned Hidden>
+struct WmmaShape {
+    using Activation = WmmaActivation;
+    static constexpr unsigned hidden = Hidden, intermediate = 64U, top_k = 1U, experts = 1U, max_rows = 8U;
+};
+
+bool wide_wmma_admission() {
+    namespace dispatch = moe::grouped_dispatch;
+    using enum packed::MatrixFormat;
+    using Valid = WmmaShape<128U>;
+    alignas(16) std::array<std::uint16_t, 72U> activation{};
+    std::uint8_t bank{};
+    dispatch::Workspace workspace{.bf16 = {}, .fp32 = {}, .activation = std::span(activation).first(64U)};
+    if (!dispatch::wide_wmma_refusal<Valid, WmmaBackend>(1U, nvfp4, workspace) ||
+        dispatch::wide_wmma_refusal<Valid, WmmaBackend>(1U, mxfp8, workspace)) return false;
+    workspace.sparse_pretile = {&bank, &bank, true};
+    if (dispatch::wide_wmma_refusal<Valid, WmmaBackend>(1U, nvfp4, workspace) ||
+        !dispatch::wide_wmma_refusal<WmmaShape<192U>, WmmaBackend>(1U, nvfp4, workspace) ||
+        !dispatch::wide_wmma_refusal<Valid, dispatch::HipBackend>(1U, nvfp4, workspace) ||
+        !dispatch::wide_wmma_refusal<Valid, WmmaBackend>(2U, nvfp4, workspace) ||
+        !dispatch::wide_wmma_refusal<Valid, WmmaBackend>(1U, nvfp4, workspace, true)) return false;
+    workspace.activation = std::span(activation).subspan(1U, 64U);
+    return dispatch::wide_wmma_refusal<Valid, WmmaBackend>(1U, nvfp4, workspace) != nullptr;
+}
+
 int main() {
     using moe::grouped_microscaled::DecodeHistogram;
     static_assert(!DecodeHistogram{16U, 16U, 16U, 0U}.use_register(3U));
@@ -736,7 +770,7 @@ int main() {
             }
         }
     }
-    if (!whole_visit_admission() || !small_scale_admission()) {
+    if (!whole_visit_admission() || !small_scale_admission() || !wide_wmma_admission()) {
         std::cerr << "small-form visit or scale admission failed\n";
         return 1;
     }

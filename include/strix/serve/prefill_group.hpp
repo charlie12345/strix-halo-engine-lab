@@ -47,7 +47,11 @@ inline constexpr const char* kGroupImageDecline = "image rows not supported in g
 struct PrefillGroupCost {
     double a_ms = 0.0;   // fixed ms of one pass
     double b_ms = 0.0;   // ms per row
-    [[nodiscard]] constexpr double ms(std::uint64_t rows) const noexcept { return a_ms + b_ms * static_cast<double>(rows); }
+    double member_ms = 0.0;  // each member after the first
+    [[nodiscard]] constexpr double ms(std::uint64_t rows, std::uint64_t members = 1U) const noexcept {
+        return a_ms + b_ms * static_cast<double>(rows) +
+            member_ms * static_cast<double>(members > 0U ? members - 1U : 0U);
+    }
 };
 
 // A resident prompt group preserves the arithmetic of each member's solo prefill.
@@ -134,14 +138,17 @@ struct PrefillGroupCapacity {
     // together); beside a decoding lane the group stays within one slice unit (and the priced gap). The owner splits the
     // members into its sub-passes; `rows` still bounds the whole group.
     std::uint32_t passes = 1;
-    // A certified one-pass arena may exceed the solo slice. Cold bursts and
-    // rolling prefill use this limit without assuming the full group is one pass.
+    // Scheduling window for a burst. The executor may split it into multiple passes.
     std::uint32_t burst_rows = 0;
-    // A provisional one-pass window uses the existing burst admission switch.
+    // A provisional burst window uses the existing burst admission switch.
     bool burst_requires_admission = false;
     // New bindings also require an explicit group setting before spending the cold burst window.
     bool burst_requires_group_request = false;
     const char* (*route_refusal)(std::uint32_t) = nullptr;
+    // Both limits must be certified by the executor for one physical pass.
+    // A zero field means that rolling prefill cannot dispatch a group here.
+    std::uint64_t max_rows_per_pass = 0;
+    std::uint64_t max_members_per_pass = 0;
 
     [[nodiscard]] static constexpr PrefillGroupCapacity refused(const char* why) noexcept {
         return {.members = 0U, .rows = 0U, .member_rows = 0U, .reason = why};
@@ -165,6 +172,14 @@ struct PrefillGroupCapacity {
         if (burst_requires_admission ? !admit_burst : one_pass) capacity.burst_rows = 0U;
         if (burst_requires_group_request)
             capacity.burst_rows = requested_grouping ? std::min(capacity.burst_rows, policy_rows) : 0U;
+        return capacity;
+    }
+
+    [[nodiscard]] constexpr PrefillGroupCapacity single_pass() const noexcept {
+        auto capacity = *this;
+        capacity.passes = 1U;
+        capacity.rows = std::min(rows, max_rows_per_pass);
+        capacity.members = capacity.rows == 0U ? 0U : std::min(members, max_members_per_pass);
         return capacity;
     }
 
@@ -344,7 +359,7 @@ public:
         const auto windows = windows_ + capacity.window_count(member.rows);
         const auto local_rows = local_rows_ + capacity.local_count(member.rows, member.route_class);
         if (rows > capacity.rows || windows > capacity.windows || local_rows > capacity.local_rows ||
-            !(cost.ms(rows) <= gap_ms)) return false;
+            !(cost.ms(rows, members_ + 1U) <= gap_ms)) return false;
         rows_ = rows;
         windows_ = windows;
         local_rows_ = local_rows;
@@ -358,14 +373,24 @@ private:
     bool groupable_ = false;
 };
 
+[[nodiscard]] inline const char* prefill_group_member_refusal(const GroupCandidate& member,
+        const PrefillGroupPolicy& policy, const PrefillGroupCapacity& capacity) {
+    if (member.image_rows) return kGroupImageDecline;
+    if (member.rows == 0U) return "empty-prefill-member";
+    if (const char* why = capacity.candidate_refusal(member.route_class)) return why;
+    if (member.rows >= policy.short_rows) return "short-row-limit";
+    if (member.rows > capacity.member_rows) return "member-row-capacity";
+    return nullptr;
+}
+
 // Members of the next prefill pass, as candidate ids in arrival order (empty only when there is no candidate).
 //   candidates     prompts ready for their prefill now, oldest first (strictly increasing arrival_seq)
-//   cost           the family's measured pass cost (a + b x rows)
+//   cost           the family's measured pass cost
 //   gap_budget_ms  decode-gap budget left for this pass (the admit-first gap); +infinity when nothing decodes.
 //                  It only limits company: the oldest prompt runs even when it alone exceeds the budget.
 inline const char* plan_prefill_group(std::span<const GroupCandidate> candidates, const PrefillGroupPolicy& policy,
                                       const PrefillGroupCost& cost, double gap_budget_ms, const PrefillGroupCapacity& capacity,
-                                      std::vector<std::uint64_t>& ids) {
+                                      std::vector<std::uint64_t>& ids, std::uint32_t packing_lookahead = 0U) {
     ids.clear();
     if (candidates.empty()) return nullptr;
     for (std::size_t i = 1; i < candidates.size(); ++i)
@@ -374,13 +399,8 @@ inline const char* plan_prefill_group(std::span<const GroupCandidate> candidates
     const GroupCandidate& first = candidates.front();
     ids.push_back(first.id);
     if (!policy.groups()) return "policy-solo";
-    const auto member_refusal = [&](const GroupCandidate& member) -> const char* {
-        if (member.image_rows) return kGroupImageDecline;
-        if (member.rows == 0U) return "empty-prefill-member";
-        if (const char* why = capacity.candidate_refusal(member.route_class)) return why;
-        if (member.rows >= policy.short_rows) return "short-row-limit";
-        if (member.rows > capacity.member_rows) return "member-row-capacity";
-        return nullptr;
+    const auto member_refusal = [&](const GroupCandidate& member) {
+        return prefill_group_member_refusal(member, policy, capacity);
     };
     if (const char* why = member_refusal(first)) return why;
     auto limit = capacity;
@@ -388,6 +408,7 @@ inline const char* plan_prefill_group(std::span<const GroupCandidate> candidates
     limit.rows = std::min<std::uint64_t>(policy.max_rows, capacity.rows);
     PrefillGroupBudget budget(first, limit);
     std::uint32_t bypassed = 0;
+    std::uint32_t skipped = 0;
     const char* refusal = nullptr;
     for (std::size_t i = 1; i < candidates.size(); ++i) {
         const GroupCandidate& c = candidates[i];
@@ -406,7 +427,9 @@ inline const char* plan_prefill_group(std::span<const GroupCandidate> candidates
         }
         if (!budget.try_join(c, limit, cost, gap_budget_ms)) {
             refusal = "group-pass-budget";
-            break;
+            if (skipped == packing_lookahead || c.overtakes >= kMaxQueueOvertakes) break;
+            ++skipped;
+            continue;
         }
         ids.push_back(c.id);
     }

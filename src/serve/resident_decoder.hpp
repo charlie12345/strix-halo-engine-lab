@@ -823,8 +823,9 @@ public:
         capacity.route_refusal = resident_prefill_group_route_refusal;
         capacity.reason = sliced_prefill_group_ ? "sliced-prefill-rows" : "bf16-tile-rows";
         capacity.fast = sliced_prefill_group_;
-        // A whole-prompt burst up to the arena's row count fits in one physical pass.
-        // The sliced experiment can impose additional per-member cuts.
+        // The arena holds one physical pass whenever all member rows fit in it.
+        capacity.max_rows_per_pass = prefill_rows_;
+        capacity.max_members_per_pass = members;
         if (!sliced_prefill_group_ && prefill_rows_ / 2U > Model::group_solo_rows) {
             capacity.burst_rows = prefill_rows_;
             capacity.burst_requires_admission = true;

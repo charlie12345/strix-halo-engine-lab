@@ -24,10 +24,12 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -252,6 +254,7 @@ struct CohortDecoder::Lane {
     std::uint32_t pending = 0;      // next decode input
     unsigned overtakes = 0;
     double waited_ms = 0;
+    double last_emit_ms = -1.0;  // no decode deadline before this lane publishes its first output
     std::uint64_t bytes = 0;
     std::unique_ptr<MtpContextDraft> drafter;
     bool draft_prompt_indexed = false;
@@ -282,6 +285,7 @@ struct CohortDecoder::Lane {
     bool decoded = false;             // a decode pass ran since the prompt finished (burst follow-up group rule)
     bool whole = false;               // the backend's prefill reads the whole prompt and emits the first id
     bool first_due = false;           // whole prompt restored: the first id is due from the restored last row
+    bool prefill_deferred_for_gap = false;
     bool riding = false;              // the prompt is served inside decode forwards (CohortConfig::forward_prompts)
     std::uint64_t prefix_checked_at = 0U;
     bool home_read = false;           // the shared KV home saw the lane's prompt boundary (CohortLaneHome::prompt_read)
@@ -500,6 +504,33 @@ bool cohort_schedule_calibration_enabled(bool exact_schedule) {
     return !exact_schedule && envcfg::flag("STRIX_SERVE_SCHEDULE_CALIBRATION", false, EnvFlagMatch::exact);
 }
 
+static std::optional<RollingPrefillCost> resolve_rolling_prefill_cost(std::optional<RollingPrefillCost> configured) {
+    constexpr auto name = "STRIX_SERVE_ROLLING_PREFILL_COST";
+    if (const char* value = envcfg::text(name); value != nullptr && *value != '\0') {
+        std::istringstream input(value);
+        input.imbue(std::locale::classic());
+        RollingPrefillCost cost;
+        if (!(input >> cost.prefill.a_ms >> cost.prefill.b_ms >> cost.prefill.member_ms
+                    >> cost.decode_fixed_ms >> cost.decode_lane_ms) || !(input >> std::ws).eof())
+            throw std::invalid_argument(std::string(name) + " needs five space-separated costs in ms");
+        configured = cost;
+    }
+    if (configured) {
+        const auto& c = *configured;
+        const double terms[] = {c.prefill.a_ms, c.prefill.b_ms, c.prefill.member_ms, c.decode_fixed_ms, c.decode_lane_ms};
+        if (std::ranges::any_of(terms, [](double ms) { return !std::isfinite(ms) || ms < 0.0; }) ||
+            !(c.prefill.ms(1U) > 0.0) || !(c.decode_ms(1U) > 0.0) ||
+            !std::isfinite(c.prefill.ms(UINT32_MAX, UINT32_MAX) + c.decode_ms(UINT32_MAX)))
+            throw std::invalid_argument("rolling prefill needs finite, nonnegative costs and positive pass and decode prices");
+    }
+    return configured;
+}
+
+static std::uint32_t rolling_arena_rows(const PrefillGroupCapacity& pass, const PrefillGroupPolicy& policy) {
+    if (!policy.groups() || pass.members < 2U) return 0U;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>({pass.rows, pass.burst_rows, policy.max_rows}));
+}
+
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
     config_.prompt_order = static_cast<PromptOrder>(envcfg::choice(
         "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
@@ -509,6 +540,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.unified_token_budget = unified_token_budget_enabled(config_.unified_token_budget);
     config_.rolling_prefill = config_.unified_token_budget &&
         envcfg::flag("STRIX_SERVE_ROLLING_PREFILL", config_.rolling_prefill, EnvFlagMatch::exact);
+    if (config_.rolling_prefill)
+        config_.rolling_prefill_cost = resolve_rolling_prefill_cost(config_.rolling_prefill_cost);
     if (config_.rolling_prefill && config_.max_num_batched_tokens == 0U)
         config_.max_num_batched_tokens = 8192U;
     mixed_prompt_admission_ = config_.unified_token_budget &&
@@ -557,12 +590,28 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
                                              requested, group_policy.max_rows);
     report_prefill_group(group_policy, group, n, config_.burst_admission);
     if (config_.rolling_prefill) {
-        const auto arena_rows = group_policy.groups() && group.members >= 2U && n >= 2U
-            ? std::min(group.burst_rows, group_policy.max_rows) : 0U;
+        const auto pass = group.single_pass();
+        const auto arena_rows = n >= 2U ? rolling_arena_rows(pass, group_policy) : 0U;
+        if (const auto& c = config_.rolling_prefill_cost) {
+            const auto occupied_slice = config_.prompt_slice_decoding != 0U ? config_.prompt_slice_decoding
+                                                                            : std::max(config_.prompt_slice, 1U);
+            const auto rows = limits.rows(std::max(arena_rows, occupied_slice));
+            const auto members = group_policy.groups()
+                ? std::max<std::uint64_t>(1U, std::min<std::uint64_t>({pass.members, group_policy.max_members, n})) : 1U;
+            rolling_prefill_gap_ms_ = c->prefill.ms(rows, members) + c->decode_ms(n);
+        }
         const auto cold_passes = arena_rows != 0U && config_.burst_admission && group.burst_requires_admission &&
-            config_.prompt_gap_ms == 0.0 ? 2U : 1U;
-        std::fprintf(stderr, "strix-rolling-prefill/v1 tokens=%u cold_passes=%u arena_rows=%u\n",
-                     config_.max_num_batched_tokens, cold_passes, arena_rows);
+            config_.prompt_gap_ms == 0.0 && config_.rolling_prefill_cost ? 2U : 1U;
+        std::fprintf(stderr, "strix-rolling-prefill/v1 tokens=%u cold_passes=%u arena_rows=%u pass_rows=%llu "
+                     "pass_members=%llu gap_ms=%.3f pricing=%s\n", config_.max_num_batched_tokens, cold_passes, arena_rows,
+                     static_cast<unsigned long long>(pass.rows), static_cast<unsigned long long>(pass.members),
+                     config_.prompt_gap_ms > 0.0 ? config_.prompt_gap_ms : rolling_prefill_gap_ms_,
+                     config_.rolling_prefill_cost ? "frozen"
+                         : config_.prompt_gap_ms > 0.0 ? "observed" : "one-pass");
+        if (const auto& c = config_.rolling_prefill_cost)
+            std::fprintf(stderr, "strix-rolling-prefill-cost/v1 prefill_fixed_ms=%.6g row_ms=%.6g member_ms=%.6g "
+                         "decode_fixed_ms=%.6g decode_lane_ms=%.6g\n", c->prefill.a_ms, c->prefill.b_ms, c->prefill.member_ms,
+                         c->decode_fixed_ms, c->decode_lane_ms);
     }
     // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
@@ -1290,6 +1339,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             l.result.cancelled = true;
             end = true;
         }
+        if (config_.rolling_prefill && config_.rolling_prefill_cost && !end) l.last_emit_ms = now_ms();
         return end;
     };
     // A whole-prompt lane whose prefill just ended: its first id comes from the prefill's last row (the selection
@@ -1352,11 +1402,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // stay within the backend's limits). Riding lanes take no part in the prompt service below.
     const bool rolling = config_.rolling_prefill;
     const bool grouping = config_.prompt_group.groups();
-    const auto capacity = grouping ? backend_.prompt_group_capacity()
+    const auto offered_capacity = grouping ? backend_.prompt_group_capacity()
         .for_schedule(config_.prompt_group_one_pass, config_.burst_admission || rolling,
                       config_.prompt_group.requested_grouping(), config_.prompt_group.max_rows) : PrefillGroupCapacity{};
-    const bool burst_window = grouping && capacity.burst_rows != 0U && capacity.members >= 2U;
-    const auto arena_rows = std::min(config_.prompt_group.max_rows, capacity.burst_rows);
+    const auto capacity = rolling ? offered_capacity.single_pass() : offered_capacity;
+    const auto arena_rows = rolling_arena_rows(capacity, config_.prompt_group);
+    const bool burst_window = rolling ? arena_rows != 0U : grouping && capacity.burst_rows != 0U && capacity.members >= 2U;
     const bool group_before_ride = burst_window && config_.burst_admission &&
         std::none_of(lanes_.begin(), lanes_.end(), [](const auto& lane) {
             return lane && lane->prompt_left() == 0 && lane->decoded;
@@ -1414,7 +1465,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             const auto rows = l->prompt_left();
             const bool fresh = l->prompt_read == l->prompt_start && rows <= fwd.prompt_rows && !l->needs_prefix_checkpoint();
             const bool group_candidate = group_before_ride && fresh && l->prompt_start == 0 &&
-                rows <= capacity.burst_rows && rows <= capacity.member_rows && rows < config_.prompt_group.short_rows;
+                rows <= (rolling ? arena_rows : capacity.burst_rows) &&
+                rows <= capacity.member_rows && rows < config_.prompt_group.short_rows;
             ride[i] = l->riding || (decoder_live && fresh && !group_candidate) ? 1 : 0;
             any_ride = any_ride || ride[i] != 0;
         }
@@ -1444,13 +1496,45 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         std::any_of(step_lanes.begin(), step_lanes.end(), [](const StepLane& s) { return !s.prompt; });
     std::uint32_t busy = config_.prompt_slice_decoding;
     const bool gap_bounded = bounded_regime && config_.prompt_gap_ms > 0.0;
+    const auto* frozen = rolling && config_.rolling_prefill_cost ? &*config_.rolling_prefill_cost : nullptr;
+    double gap_target = 0.0;
+    double elapsed_since_emit = 0.0;
+    double decode_price = 0.0;
+    if (frozen && std::ranges::any_of(step_lanes, &StepLane::prompt)) {
+        std::size_t decoders = 0U;
+        double oldest_emit = std::numeric_limits<double>::infinity();
+        for (const auto& entry : step_lanes) {
+            if (entry.prompt) continue;
+            ++decoders;
+            const auto last = lanes_[entry.lane]->last_emit_ms;
+            if (last >= 0.0) oldest_emit = std::min(oldest_emit, last);
+        }
+        decode_price = frozen->decode_ms(decoders);
+        if (std::isfinite(oldest_emit)) {
+            elapsed_since_emit = now_ms() - oldest_emit;
+            // The target stays fixed across arrivals. Reserve the cost of the
+            // round planned at this boundary.
+            gap_target = gap_bounded ? config_.prompt_gap_ms : rolling_prefill_gap_ms_;
+        } else if (gap_bounded) {
+            // A split-prefill lane still needs its first output. Keep explicit
+            // gap pricing while waiting for its first publication timestamp.
+            gap_target = config_.prompt_gap_ms;
+        }
+    }
+    const double prefill_ms_left = gap_target > 0.0 ? gap_target - elapsed_since_emit - decode_price
+                                                   : std::numeric_limits<double>::infinity();
     // the rows one pass may hold under the target, unfloored: grouped company never takes a pass past it; a floored
     // grant above it is an overshoot, as is any dispatched pass priced above the target. Before a row cost is learned
     // the price of a pass is bounded below by its fixed cost and the last decode round (row cost 0): when that bound
     // alone exceeds the target no company joins and the head pass is recorded as an overshoot.
     const double row_ms_bound = last_row_ms_ > 0.0 ? last_row_ms_ : 0.0;
     std::uint64_t gap_room = std::numeric_limits<std::uint64_t>::max();
-    if (gap_bounded && !rolling) {
+    if (gap_target > 0.0) {
+        const auto cost = frozen->prefill;
+        gap_room = cost.ms(0U) > prefill_ms_left ? 0U : cost.ms(full_slice) <= prefill_ms_left ? full_slice
+            : gap_bounded_rows(prefill_ms_left, cost.a_ms, cost.b_ms, 0.0, 0U, full_slice);
+        if (gap_bounded) busy = static_cast<std::uint32_t>(std::max<std::uint64_t>(busy, gap_room));
+    } else if (gap_bounded) {
         busy = static_cast<std::uint32_t>(gap_bounded_rows(config_.prompt_gap_ms, config_.prompt_pass_fixed_ms,
                                                            last_row_ms_, last_decode_ms_, busy, full_slice));
         if (row_ms_bound > 0.0)
@@ -1459,12 +1543,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         else if (gap_pass_ms(config_.prompt_pass_fixed_ms, 0.0, last_decode_ms_, 0U) > config_.prompt_gap_ms)
             gap_room = 0U;
     }
-    const auto account_gap = [&](std::uint64_t rows, bool over) {  // the ONE overshoot record of both dispatch paths
-        if (!gap_bounded) return;
-        const double predicted = gap_pass_ms(config_.prompt_pass_fixed_ms, row_ms_bound, last_decode_ms_, rows);
-        if (over || predicted > config_.prompt_gap_ms) {
+    const auto account_gap = [&](std::uint64_t rows, bool over, std::size_t members = 1U) {
+        if (!gap_bounded && gap_target == 0.0) return;
+        const double target = gap_target > 0.0 ? gap_target : config_.prompt_gap_ms;
+        const double predicted = gap_target > 0.0 ? frozen->prefill.ms(rows, members) + decode_price + elapsed_since_emit
+            : gap_pass_ms(config_.prompt_pass_fixed_ms, row_ms_bound, last_decode_ms_, rows);
+        if ((over && gap_target == 0.0) || predicted > target) {
             ++gap_overshoots_;
-            gap_overshoot_ms_ = std::max(gap_overshoot_ms_, predicted - config_.prompt_gap_ms);
+            gap_overshoot_ms_ = std::max(gap_overshoot_ms_, predicted - target);
         }
     };
     const std::uint32_t units[1] = {bounded_regime ? busy : full_slice};
@@ -1481,7 +1567,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (mixed_prompt_admission_) limits.members_per_forward = fwd.members != 0U ? fwd.members : active_lanes;
     limits.prompt_row_budget = fill_after_verify ? 1U : fwd.rows;
     if (!chunked_step) limits.prompt_units = units;
-    limits.prompt_share = rolling ? 0.0 : config_.prompt_share;
+    limits.prompt_share = rolling && !gap_bounded ? 0.0 : config_.prompt_share;
     limits.short_first_rows = config_.short_first_rows;
     limits.prompt_order = config_.prompt_order;
     auto& plan = round.plan;
@@ -1538,7 +1624,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             injected = true;
         }
     }
-    if (!fill_after_verify && !decode_due)
+    if (!rolling && !fill_after_verify && !decode_due)
         for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
     auto& riders = round.riders;
     auto& rider_run = round.rider_run;
@@ -1564,11 +1650,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     std::uint64_t waiting_prompt_rows = 0U;
     if (rolling || config_.trace_steps)
         for (const auto& entry : step_lanes) waiting_prompt_rows += entry.prompt_remaining;
-    const bool rolling_cold = rolling && cold_burst && config_.prompt_gap_ms == 0.0 && (!lane_decoding || burst_follow);
-    // A one-pass arena can absorb the backlog. A thin queue or an explicit
-    // decode gap target keeps the configured decoding slice.
-    const bool rolling_wide = rolling && burst_window && !gap_bounded &&
-        (!lane_decoding || rolling_cold || (arena_rows > units[0] && waiting_prompt_rows > units[0]));
+    const bool rolling_cold = frozen && cold_burst && config_.prompt_gap_ms == 0.0 && !lane_decoding;
+    const bool can_widen = rolling && burst_window && !gap_bounded &&
+        (!lane_decoding || (frozen && arena_rows > units[0]));
+    bool rolling_wide = false;
+    std::uint64_t head_eligible_rows = 0U;
     const char* prefill_reason = decode_due ? "decode-due" : "no-prompt";
     auto& group = round.group;
     group.clear();
@@ -1578,7 +1664,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const Lane& h = *lanes_[head];
         const bool prefill_burst = !lane_decoding || burst_follow;
         const bool wide = !rolling && capacity.passes > 1U && prefill_burst;
-        const auto group_window = rolling ? (rolling_wide ? arena_rows : 0U)
+        const auto group_window = rolling ? (can_widen ? arena_rows : 0U)
             : burst_window && (!lane_decoding || (burst_follow && config_.burst_admission)) ? capacity.burst_rows : 0U;
         const auto unit = plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         const std::uint64_t head_rows = group_window != 0U ? group_window : burst_follow && wide ? full_slice : unit;
@@ -1623,27 +1709,48 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 if (lanes_[i]->needs_prefix_checkpoint()) break;
                 offer(i);
             }
+            const auto first = candidates.front();
+            if (can_widen && prefill_group_member_refusal(first, config_.prompt_group, capacity) == nullptr) {
+                for (const auto& c : candidates) {
+                    if (c.route_class == first.route_class && c.rows <= want &&
+                        capacity.window_count(c.rows) <= capacity.windows &&
+                        capacity.local_count(c.rows, c.route_class) <= capacity.local_rows &&
+                        prefill_group_member_refusal(c, config_.prompt_group, capacity) == nullptr)
+                        head_eligible_rows += c.rows;
+                }
+                rolling_wide = !lane_decoding || head_eligible_rows > units[0];
+            }
+            if (rolling && head_first && !rolling_wide) {
+                // A thin head class keeps ordinary admission order even when
+                // there is a large backlog in other classes.
+                std::erase_if(candidates, [&](const GroupCandidate& c) {
+                    return c.id != head && lanes_[c.id]->order < h.order;
+                });
+            }
             PrefillGroupPolicy policy = config_.prompt_group;
-            policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, want));
-            if (const char* why = plan_prefill_group(candidates, policy, PrefillGroupCost{},
-                    std::numeric_limits<double>::infinity(), capacity, group);
+            const auto group_room = rolling && !rolling_wide ? std::min<std::uint64_t>(want, units[0]) : want;
+            policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, group_room));
+            constexpr std::uint32_t kPackingLookahead = 4U;
+            if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
+                    prefill_ms_left, capacity, group, rolling ? kPackingLookahead : 0U);
                 why != nullptr && candidates.size() > 1U) report_prefill_group_refusal(why);
             // A final member can lack company after packing a burst into physical
             // passes. Finish a whole eligible prompt from the same admitted burst.
-            const auto& first = candidates.front();
             burst_tail = group.size() == 1U && group_window != 0U && cold_burst &&
-                ((rolling_cold && first.rows <= full_slice && backend_.prompt_call_chunk(first.rows) == first.rows) ||
+                ((rolling && rolling_wide && first.rows <= full_slice && backend_.prompt_call_chunk(first.rows) == first.rows &&
+                  (!frozen || frozen->prefill.ms(first.rows) <= prefill_ms_left)) ||
                  (round.grouped_burst_through && h.order <= *round.grouped_burst_through)) &&
                 h.whole && first.rows < policy.short_rows && first.rows <= policy.max_rows &&
                 first.rows <= capacity.member_rows && capacity.accepts(first.route_class);
             if (burst_tail) plan.prompt.front().rows = first.rows;
-            if (policy.route_lookahead != 0U) {
+            if (policy.route_lookahead != 0U || rolling) {
                 // Charge a waiting prompt once per group that actually bypasses it.
                 std::size_t next_member = 1;
                 for (std::size_t i = 1; i < candidates.size() && next_member < group.size(); ++i) {
                     const auto id = candidates[i].id;
                     if (id == group[next_member]) ++next_member;
-                    else ++lanes_[id]->overtakes;
+                    else if (!rolling || std::ranges::find(plan.overtaken, id) == plan.overtaken.end())
+                        ++lanes_[id]->overtakes;
                 }
             }
         }
@@ -1668,7 +1775,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                                m.result.weight_extent});
             prompt_rows += m.prompt_left();
         }
-        account_gap(prompt_rows, false);
+        account_gap(prompt_rows, false, group.size());
         prompt_rows = 0;
         const double t0 = now_ms();
         try {
@@ -1709,8 +1816,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     if (group.size() <= 1U && !plan.prompt.empty()) {
         Lane& l = *lanes_[plan.prompt.front().lane];
-        const bool cuttable = (token_limited || rolling_wide) && backend_.prompt_piece_rule().cuttable();
-        const bool arena_piece = rolling_wide && lane_decoding && !burst_tail && cuttable;
+        const bool cuttable = (token_limited || can_widen) && backend_.prompt_piece_rule().cuttable();
+        const bool arena_piece = can_widen && lane_decoding && !burst_tail && cuttable &&
+            !l.needs_prefix_checkpoint() && l.prompt_left() > units[0];
         const std::uint64_t ordinary_want = plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         const std::uint64_t want = arena_piece ? std::min(arena_rows, full_slice) : ordinary_want;
         bool over = false;  // no bit-safe cut fits the priced grant: the smallest bit-safe piece runs
@@ -1723,10 +1831,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             l.prompt_read < l.share_at && l.prompt_read + prompt_rows > l.share_at;
         if (prefix_cut) {
             prompt_rows = l.share_at - l.prompt_read;
-        } else if (arena_piece || (token_limited && cuttable && (!rolling || !burst_tail) &&
+        } else if (arena_piece || (gap_target > 0.0 && cuttable && !burst_tail) ||
+                   (token_limited && cuttable && (!rolling || !burst_tail) &&
                    (prompt_rows > prompt_room || (config_.prompt_slice_decoding == 0U &&
                        (l.prompt_read < l.region_end || (rolling && lane_decoding)))))) {
-            prompt_rows = piece_rows(l, std::min<std::uint64_t>(want, prompt_room), full_slice, bounded_regime, true, over);
+            const auto room = gap_target > 0.0 ? std::min<std::uint64_t>(prompt_room, gap_room) : prompt_room;
+            prompt_rows = piece_rows(l, std::min(want, room),
+                                     full_slice, bounded_regime, true, over);
         }
         // A bit-safe piece that cannot share an already open iteration
         // waits for a new budget. A fresh iteration can run an indivisible
@@ -1735,7 +1846,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             prompt_rows = 0U;
             prefill_reason = "decode-due";
         }
+        if (prompt_rows != 0U && gap_target > 0.0 && frozen->prefill.ms(prompt_rows) > prefill_ms_left &&
+            !l.prefill_deferred_for_gap) {
+            // Refresh the deadline once. If even the smallest legal piece is
+            // still too expensive, run it next turn and record the overshoot.
+            l.prefill_deferred_for_gap = true;
+            prompt_rows = 0U;
+            prefill_reason = "decode-deadline";
+        }
         if (prompt_rows != 0U) {
+            l.prefill_deferred_for_gap = false;
             prefill_reason = token_limited && prompt_rows > prompt_room ? "indivisible-piece"
                 : rolling && burst_tail ? "rolling-cold-tail" : arena_piece ? "backlog-piece" : "prompt-slice";
             account_gap(prompt_rows, over);  // a piece the target cannot hold (the floor, a piece above the grant)
@@ -1781,6 +1901,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             emit_first(plan.prompt.front().lane);
         }
     }
+    if (rolling && !fill_after_verify && !decode_due && (prompt_rows != 0U || chunked_step))
+        for (const auto i : plan.overtaken)
+            if (std::ranges::find(group, i) == group.end()) ++lanes_[i]->overtakes;
     for (auto& [l, error] : first_done) finish(*l, std::move(error));
     // Burst admission (CohortConfig::burst_admission): a prompt pass ran while every decoding lane still holds only its
     // first id, and either it completed a prompt (that lane joins the next round) or another whole prompt waits in a
@@ -2223,14 +2346,17 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         std::fprintf(stderr,
                      "cohort-trace step %llu start_ms %.3f idle_ms %.3f prompt_rows %llu prompt_ms %.3f decode_lanes %zu "
                      "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f mixed_prompt_rows %u grouped_members %zu mixed_prompt_members %zu "
-                     "prefill_calls_total %llu waiting_prompt_rows %llu prefill_reason %s token_room %u held_prefill_rows %u\n",
+                     "prefill_calls_total %llu waiting_prompt_rows %llu prefill_reason %s token_room %u held_prefill_rows %u "
+                     "head_eligible_rows %llu gap_target_ms %.3f elapsed_since_emit_ms %.3f\n",
                      static_cast<unsigned long long>(steps_), step_start_ms,
                      last_step_end_ms_ > 0.0 ? step_start_ms - last_step_end_ms_ : 0.0,
                      static_cast<unsigned long long>(prompt_rows), prompt_ms, decode_lanes, decode_ms,
                      end - step_start_ms, waiting, planner_.debt_ms(), rider_rows, group.size() > 1U ? group.size() : 0U, riders.size(),
                      static_cast<unsigned long long>(prefill_passes_),
                      static_cast<unsigned long long>(waiting_prompt_rows),
-                     riders.empty() ? prefill_reason : "co-forward", prompt_room, held_rows);
+                     riders.empty() ? prefill_reason : "co-forward", prompt_room, held_rows,
+                     static_cast<unsigned long long>(head_eligible_rows),
+                     gap_bounded ? config_.prompt_gap_ms : gap_target, elapsed_since_emit);
         last_step_end_ms_ = end;
     };
     if (run.empty() && !riders.empty()) {  // a prompt-only batch, or legacy riders beside lone-lane speculation

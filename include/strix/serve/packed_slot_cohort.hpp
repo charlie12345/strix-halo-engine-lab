@@ -153,7 +153,8 @@ public:
         const auto rows = group_rows_ != 0U ? group_rows_ : prompt_rows_;
         const auto window = group_rows_ != 0U ? group_rows_ : row_limit_;
         return {.members = prompt_members_, .rows = rows, .member_rows = rows, .windows = prompt_members_,
-                .local_rows = rows, .window_rows = window, .reason = group_reason_, .burst_rows = group_rows_};
+                .local_rows = rows, .window_rows = window, .reason = group_reason_, .burst_rows = group_rows_,
+                .max_rows_per_pass = rows, .max_members_per_pass = prompt_members_};
     }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {

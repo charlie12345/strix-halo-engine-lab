@@ -132,15 +132,31 @@ Integer prefill projections run solo, including when
 `STRIX_SERVE_ROLLING_PREFILL=1` opts into a shared iteration budget
 (`STRIX_SERVE_MAX_NUM_BATCHED_TOKENS`, 8192 by default for this policy).
 The scheduler reserves decode anchors and spends the remaining rows on prompt
-work and optional speculative verification. Above the configured decoding slice,
-waiting prompt work can use one certified group pass or bit-safe chunk up to
-the group arena limit.
-An explicit decode gap target keeps the configured decoding slice. With burst
-admission enabled, a cold iteration can carry one completed prompt pass across
-an admission boundary so later arrivals can share the next pass. After that pass,
-ready decoders run. A bit-safe piece that cannot share a fresh iteration can run
-alone and is followed by decode. Row grants use queue order and capacity.
-Step tracing records the pass rows, waiting rows, budget and selection reason.
+work and optional speculative verification. The executor supplies the row and
+member ceilings for a physical group pass. The burst window can span multiple
+passes, so the rolling scheduler intersects it with those ceilings. Only
+eligible rows in the selected prompt's route class can trigger wider grouping.
+The planner can skip up to four compatible followers that exceed the remaining
+pass budget, subject to the queue's aging limit.
+
+Set `STRIX_SERVE_ROLLING_PREFILL_COST` to five space-separated millisecond costs
+for the loaded engine, backend and numerical route. In order, they are the
+fixed prefill cost, cost per prefill row, cost per additional group member,
+fixed decode cost, and cost per decode lane. The values are read at startup.
+The implicit gap buys an admitted prefill pass and a full decode round. Before
+dispatching standalone prefill the scheduler charges time since the oldest
+ready lane's last token delivery and reserves the planned decode round. An
+explicit decode gap overrides the implicit target and uses priced prompt
+slices. Without calibration, explicit gap pricing uses the existing observed
+cost and rolling uses ordinary slices beside decode.
+
+With burst admission and calibration, a cold iteration can carry one completed
+pass across an admission boundary. The next prefill still has to fit the
+oldest ready lane's deadline. A bit-safe piece that cannot fit a refreshed
+deadline runs for progress and records an overshoot. A piece that cannot share
+the token budget runs alone and is followed by decode. Step tracing records
+the pass and waiting rows, eligible rows for the selected route, selection
+reason, gap target and elapsed time since the oldest token delivery.
 
 `STRIX_SERVE_ARRIVAL_GATHER_MS` sets the idle cohort's initial wait in milliseconds.
 The window closes when the slots fill or the deadline elapses. Queue control

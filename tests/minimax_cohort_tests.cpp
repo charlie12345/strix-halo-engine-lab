@@ -361,7 +361,7 @@ void collect(sv::CohortDecoder& decoder, std::vector<sv::CohortResult>& results)
 // Both ranks through the production assembly (make_lead / follow) over one pipe.
 void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false,
               unsigned group_width = 0, bool slot_owner = false, bool sample_greedy_logits = false,
-              bool group_requested = false) {
+              bool group_requested = false, bool rolling = false) {
     const std::uint64_t cap = options.capacity;
     Pipe pipe;
     const auto slots = options.lane_spec == sv::PairLaneSpec::legacy ? kSlots : static_cast<std::uint32_t>(reqs.size());
@@ -383,6 +383,8 @@ void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Op
         auto lead = mc::make_lead(run.rank0, run.rank0, slots, options);
         auto config = mc::config(cap, windows, slots, options.lane_spec);
         if (group_requested) config.prompt_group.explicit_mode = true;
+        config.rolling_prefill = rolling;
+        if (rolling) config.unified_token_budget = true;
         if (options.lane_spec != sv::PairLaneSpec::legacy) config.context_draft = false;
         sv::CohortDecoder decoder(*lead.replica, std::move(config));
         for (const auto& r : reqs) decoder.submit(r);
@@ -923,16 +925,19 @@ void pair_grouped() {
     }
     {
         const auto reqs = requests(8, 0U, false);
-        Run burst;
         auto options = opts(256, false);
         options.lane_spec = sv::PairLaneSpec::plain;
-        run_pair(burst, reqs, options, false, 4U, false, false, true);
-        check(burst.follower_error.empty() && burst.rank0.trace == burst.rank1.trace &&
-              burst.rank0.groups == std::vector<std::uint32_t>{8U}, "MiniMax opt-in all-arrived C8 uses one group dispatch");
-        check(burst.results.size() == reqs.size(), "MiniMax opt-in C8 finishes every request");
-        for (std::size_t i = 0; i < std::min(reqs.size(), burst.results.size()); ++i)
-            check(burst.results[i].error.empty() && burst.results[i].ids == solo_greedy(reqs[i], 256),
-                  "MiniMax opt-in C8 keeps the solo IDs");
+        for (bool rolling : {false, true}) {
+            Run burst;
+            run_pair(burst, reqs, options, false, 4U, false, false, true, rolling);
+            const auto expected = rolling ? std::vector<std::uint32_t>{4U, 4U} : std::vector<std::uint32_t>{8U};
+            check(burst.follower_error.empty() && burst.rank0.trace == burst.rank1.trace &&
+                  burst.rank0.groups == expected, "MiniMax C8 rolling dispatches at most one unit of four per call");
+            check(burst.results.size() == reqs.size(), "MiniMax opt-in C8 finishes every request");
+            for (std::size_t i = 0; i < std::min(reqs.size(), burst.results.size()); ++i)
+                check(burst.results[i].error.empty() && burst.results[i].ids == solo_greedy(reqs[i], 256),
+                      "MiniMax opt-in C8 keeps the solo IDs");
+        }
     }
     {  // sampled lanes read their member row: the same ids as the ungrouped route
         const auto reqs = requests(6, 2U, false);

@@ -699,6 +699,18 @@ struct QualifiedCohortSchedule {
 // Startup-only opt-in for collecting new prices and running probe schedules.
 [[nodiscard]] bool cohort_schedule_calibration_enabled(bool exact_schedule);
 
+// Startup calibration for one standalone prefill pass and its following decode
+// round. Bind the cost for the engine, backend, and numerical route in use.
+struct RollingPrefillCost {
+    PrefillGroupCost prefill;
+    double decode_fixed_ms = 0.0;
+    double decode_lane_ms = 0.0;
+
+    [[nodiscard]] constexpr double decode_ms(std::size_t lanes) const noexcept {
+        return decode_fixed_ms + decode_lane_ms * static_cast<double>(lanes);
+    }
+};
+
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
         MtpContextDraftConfig c;
@@ -750,8 +762,9 @@ struct CohortConfig {
     bool burst_admission = false;
     // Opt-in row-budget scheduling (STRIX_SERVE_ROLLING_PREFILL). A certified
     // one-pass arena may absorb backlog and the cold start can span admission
-    // turns. Decode anchors always have room before another hold is allowed.
+    // turns when its startup calibration can price the next decode deadline.
     bool rolling_prefill = false;
+    std::optional<RollingPrefillCost> rolling_prefill_cost;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
     // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
     // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
@@ -1098,6 +1111,7 @@ private:
     std::uint64_t lane_spec_ready_false_ = 0;
     std::uint32_t lane_spec_rows_ = 0;  // the lane speculator's widest window (max_rows within rows_per_forward)
     double gap_overshoot_ms_ = 0;
+    double rolling_prefill_gap_ms_ = 0;  // implicit gap priced once from the admitted geometry
     std::uint32_t peak_live_ = 0;
     double decode_ms_ = 0, prompt_ms_ = 0, fake_clock_ms_ = 0, fake_now_ = 0;
     // Gap-bounded pieces: ms per row of the last prefill pass (its fixed cost removed) and of the last decode round.

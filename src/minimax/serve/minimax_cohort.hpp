@@ -209,6 +209,8 @@ public:
         c.member_rows = native_.group_member_rows();
         c.rows = lanes * c.member_rows;
         c.passes = static_cast<std::uint32_t>((lanes + width - 1U) / width);  // engine units of `width` members
+        c.max_members_per_pass = std::min<std::uint64_t>(lanes, width);
+        c.max_rows_per_pass = c.max_members_per_pass * c.member_rows;
         c.rejected_class_mask = kRouteSolo;
         c.reason = "minimax-multi-slot-prefill";
         return c.with_opt_in_burst(c.rows);

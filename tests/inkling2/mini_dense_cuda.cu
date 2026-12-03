@@ -288,6 +288,20 @@ bool check_fused_resident_group(unsigned rows, bool rounded, bool bench = false)
             std::all_of(actual[i]->data + n, actual[i]->data + actual[i]->size,
                         [](float v) { return v == guard; });
     }
+    if (passed && !bench) {
+        // The same activation occupies different MMA row slots in the
+        // fused group. Compare those rows with the singleton dispatch.
+        for (const auto row : {0U, 7U, 15U, 16U, 31U, rows - 1U}) {
+            auto solo = reference;
+            for (auto& projection : solo)
+                projection.output += std::size_t{row} * projection.outputs;
+            require(mini::enqueue_mini_cuda_dense_rows(input.data + std::size_t{row} * width, width, 1U,
+                solo, stream.get(), cc::DenseArith::mma3, nullptr, operand));
+        }
+        require(cudaStreamSynchronize(stream.get()));
+        for (std::size_t i = 0; passed && i < count; ++i)
+            passed = same_floats(expected[i]->data, actual[i]->data, expected[i]->size);
+    }
     if (passed && bench) {
         cudaEvent_t start{}, stop{};
         require(cudaEventCreate(&start));

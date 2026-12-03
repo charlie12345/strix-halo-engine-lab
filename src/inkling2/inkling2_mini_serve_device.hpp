@@ -44,6 +44,10 @@ inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::MemoryBudget& budget, std::string_view backend,
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
+    const auto arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, kServeHip);
+    if (!arithmetic.allow_width_dependent_trial(wide_grouped_moe.min_rows != 0U,
+                                               kMiniWideGroupedMoe, std::cerr))
+        wide_grouped_moe = {};
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
@@ -198,8 +202,11 @@ inline MiniServeCohort make_mini_device_cohort(
             const auto mixed_verify_rows = wants_windows
                 ? row_plan.mixed_rows(chunk, spec_limit, kMiniMaxVerifyRows) : 0U;
             const MiniPromptExecution tensor_run{scope.cost_device, opt.context, chunk, kMiniBuildBackend, &promotion};
-            const auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
-                                                            extent, tensor_run);
+            auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
+                                                      extent, tensor_run);
+            tensor_formats.fixed_cuda_a16 = arithmetic.cuda_fast;
+            tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(tensor_formats.wide_bf16_head,
+                                                                                   kMiniWideBf16Head, std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
@@ -213,7 +220,7 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->set_sampling_profile(opt.tier);
             decoder->bind_mixed_verify_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
-            dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device);
+            dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
 #if defined(__HIPCC__)
             decoder->step_program_backend().bind_hip_attention_profile(opt.tier);
 #endif
@@ -359,15 +366,19 @@ inline MiniServeCohort make_mini_device_cohort(
                 }
             }
 #if !defined(__HIPCC__)
-            decoder->set_packed_paged_attention_split(mode.paged &&
-                serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env));
-            decoder->step_program_backend().set_step_attention_split(!mode.paged && kv_form == kv::Form::bf16 &&
-                serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env));
+            decoder->set_packed_paged_attention_split(arithmetic.allow_width_dependent_trial(mode.paged &&
+                serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
+                serve::kPackedPagedAttentionSplit, std::cerr));
+            decoder->step_program_backend().set_step_attention_split(arithmetic.allow_width_dependent_trial(
+                !mode.paged && kv_form == kv::Form::bf16 &&
+                serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
+                serve::kStepAttentionSplit, std::cerr));
             decoder->step_program_backend().set_cuda_decode_lane_layout(
                 serve::cuda_decode_lane_layout(opt.tier, opt.weight_options.tier.env));
 #endif
-            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
-                {profile::Phase::prefill, opt.context, lanes, scope.device_class});
+            const bool co_forward = arithmetic.allow_width_dependent_trial(
+                mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
+                    {profile::Phase::prefill, opt.context, lanes, scope.device_class}), kMiniCoForward, std::cerr);
             decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U &&
                                     opt.prefill_rows_decoding == 0U && opt.prefill_gap_ms.value_or(0.0) == 0.0 &&
                                     wide_grouped_moe.shares_prefill_program());

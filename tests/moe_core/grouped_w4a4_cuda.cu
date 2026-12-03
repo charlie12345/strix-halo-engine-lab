@@ -1016,8 +1016,34 @@ void mxfp8_smoke(unsigned rows) {
         check(std::memcmp(result.data(), alternate_result.data(), result.size() * sizeof(float)) == 0,
               "MXFP8 tile schedule preserves projection bits and prefix sentinel");
     }
+    // Move the same token from a ragged expert tile to its own descriptor.
+    // The quantized down activation and the score must follow the token.
+    auto solo_tiles = tiles;
+    solo_tiles[0].rows = solo_tiles[1].rows = 1U;
+    CK(cudaMemcpy(d_tiles, solo_tiles.data(), solo_tiles.size() * sizeof(view::TileRows), cudaMemcpyHostToDevice));
+    auto solo_gate = fused;
+    auto solo_down = project_down;
+    solo_gate.tiles.max_tile_rows = solo_down.tiles.max_tile_rows = 1U;
+    solo_gate.adaptive_decode_rows = solo_down.adaptive_decode_rows = true;
     const auto host_token = gw::make_mxfp8_image(image_bytes.data(), tokens, hidden);
     const auto host_down = gw::make_mxfp8_image(image_bytes.data() + inputs_bytes, first + rows, inner);
+    for (const auto row : {first, first + rows / 2U, first + rows - 1U}) {
+        CK(cudaMemcpy(d_index + first, index.data() + row, sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+        CK(cuda_gw::launch_mxfp8_image(solo_gate, nullptr));
+        CK(cuda_gw::launch_mxfp8_image(solo_down, nullptr));
+        std::array<float, hidden> solo_result{};
+        std::array<std::uint8_t, inner> solo_codes{};
+        std::array<std::uint8_t, inner / 32U> solo_scales{};
+        CK(cudaMemcpy(solo_result.data(), results + first * hidden, sizeof(solo_result), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(solo_codes.data(), down_image.codes + first * down_image.code_row,
+                      sizeof(solo_codes), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(solo_scales.data(), down_image.scales + first * down_image.scale_row,
+                      sizeof(solo_scales), cudaMemcpyDeviceToHost));
+        check(std::memcmp(solo_result.data(), result.data() + row * hidden, sizeof(solo_result)) == 0 &&
+                  std::memcmp(solo_codes.data(), host_down.codes + row * host_down.code_row, sizeof(solo_codes)) == 0 &&
+                  std::memcmp(solo_scales.data(), host_down.scales + row * host_down.scale_row, sizeof(solo_scales)) == 0,
+              "MXFP8 singleton and ragged tile preserve activation and projection bits");
+    }
     for (unsigned r = 0; r < tokens; ++r)
         for (unsigned k = 0; k < hidden; ++k) {
             const float x = input[r * hidden + k];
@@ -1059,8 +1085,11 @@ void mxfp8_smoke(unsigned rows) {
           "MXFP8 epilogue keeps prefix rows intact");
     if (failures == 0) {
         std::printf("SMOKE MXFP8 PASS rows=%u token bytes, fused gate/up bytes, down projection\n", rows);
-        if (rows == 17U)
+        if (rows == 17U) {
+            CK(cudaMemcpy(d_tiles, tiles.data(), tiles.size() * sizeof(view::TileRows), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_index, index.data(), index.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
             std::printf("SMOKE MXFP8 no-model visit %.4f ms\n", static_cast<double>(median_ms(visit)));
+        }
     }
     for (void* p : {static_cast<void*>(d_input), static_cast<void*>(d_index), static_cast<void*>(d_gate_codes),
                     static_cast<void*>(d_gate_scales), static_cast<void*>(d_down_codes), static_cast<void*>(d_down_scales),

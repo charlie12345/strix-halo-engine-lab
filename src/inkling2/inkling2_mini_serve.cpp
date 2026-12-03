@@ -142,6 +142,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
+    const auto arithmetic = serve::ResidentArithmeticPolicy::served(out.tier, resolved.backend == "hip");
     out.sp4_cohort = serve::sp4_batch_dense_policy(resolution,
         resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");
     out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
@@ -214,8 +215,14 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.verify_rows = mini_speculation_verify_rows(mini_verify_rows(resolution), out.speculation);
     // The W4A4 class is admitted for the resolved backend (HIP refuses a selected class instead of running BF16).
     out.moe_w4a4 = admit_mini_moe_w4a4(resolution, resolved.backend);
-    out.sliced_prefill = mini_prompt_batch(resolution);
+    out.sliced_prefill = arithmetic.allow_width_dependent_trial(mini_prompt_batch(resolution), kMiniPromptBatch, std::cerr);
     out.fp8_attention = mini_prompt_fp8_attention(resolution);
+    if (auto env = arithmetic.bind_trial_environment(out.weight_options.tier.env, resolution.find(kMiniPromptFp8), std::cerr)) {
+        out.weight_options.tier.env = std::move(*env);
+        const auto prompt = resolve_mini_weight_profile(out.weight_options, out.weight_options.tier);
+        out.moe_w4a4 = admit_mini_moe_w4a4(prompt, resolved.backend);
+        out.fp8_attention = mini_prompt_fp8_attention(prompt);
+    }
     // Admission of the served route lever (kMiniServedCliRoute): a server of either backend runs the command line's
     // route (mini_served_prefill_emits_first; the receipt carries requested / admitted, mini_served_route_startup_field).
     const bool hip = resolved.backend == "hip";

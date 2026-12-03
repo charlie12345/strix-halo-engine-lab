@@ -197,6 +197,12 @@ void cuda_head_width_bands() {
     require(cuda.retain_bf16_head() && !all_rows.retain_bf16_head() && !hip.retain_bf16_head(),
             "only the banded CUDA head keeps the incumbent weights");
     require(!cuda.tensor_head_rows(0U) && !all_rows.tensor_head_rows(0U), "zero rows have no tensor route");
+    constexpr strix::profile::TensorWeights fixed{.head = lp::TensorWeight::int8_row,
+        .cuda_head_activation8 = true, .fixed_cuda_a16 = true};
+    require(!fixed.banded_cuda_head() && !fixed.retain_bf16_head() && !fixed.head_activation8(),
+            "FAST CUDA fixed A16 binds the INT8 head without the width band");
+    for (unsigned rows : {1U, 16U, 17U, 32U, 33U})
+        require(fixed.tensor_head_rows(rows), "fixed A16 head takes one route at every width");
     for (unsigned rows : {1U, 8U, 16U, 17U, 32U, 33U, 64U, std::numeric_limits<unsigned>::max()}) {
         const bool wide = rows > lp::kTensorW8A16MaxRows;
         const bool band = wide && rows <= lp::kTensorCudaHeadW8A8MaxRows;

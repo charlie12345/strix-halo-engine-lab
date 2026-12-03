@@ -7,6 +7,7 @@
 #include "core/weight_certificate.hpp"
 #include "cuda/core/dense/bf16_row_abi.hpp"
 #include "cuda/core/dense/row_plan.hpp"
+#include "strix/serve/resident_arithmetic.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lowbit_calibration.hpp"
 
@@ -23,6 +24,7 @@
 #include <stdexcept>
 #include <random>
 #include <span>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -864,6 +866,41 @@ static bool check_resident_warp_k() {
     return true;
 }
 
+static bool check_resident_arithmetic() {
+    using strix::profile::Name;
+    using strix::serve::ResidentAppendKind;
+    using strix::serve::ResidentArithmeticPolicy;
+    constexpr auto fast_cuda = ResidentArithmeticPolicy::served(Name::fast, false);
+    constexpr auto fast_hip = ResidentArithmeticPolicy::served(Name::fast, true);
+    constexpr auto exact = ResidentArithmeticPolicy::served(Name::standard, false);
+    constexpr auto turbo = ResidentArithmeticPolicy::served(Name::turbo, false);
+    static_assert(fast_cuda.mixed_kind(ResidentAppendKind::verify) == ResidentAppendKind::verify);
+    static_assert(fast_cuda.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::verify);
+    static_assert(fast_cuda.mixed_kind(ResidentAppendKind::prefill) == ResidentAppendKind::prefill);
+    static_assert(fast_hip.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
+    static_assert(exact.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
+    static_assert(turbo.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
+    std::ostringstream receipt;
+    if (fast_cuda.allow_width_dependent_trial(false, "fixture", receipt) ||
+        !fast_hip.allow_width_dependent_trial(true, "fixture", receipt) ||
+        !exact.allow_width_dependent_trial(true, "fixture", receipt) ||
+        !turbo.allow_width_dependent_trial(true, "fixture", receipt) || !receipt.str().empty())
+        return false;
+    static constexpr strix::profile::Lever lever{
+        .name = "fixture", .env = "STRIX_FIXTURE_PROMPT", .option = "", .value = {}, .builtin = "0",
+        .target = "1", .off = "0", .source = "",
+    };
+    strix::profile::Entry entry;
+    entry.lever = &lever;
+    entry.value = "1";
+    const auto env = [](const char* key) { return std::string_view(key) == lever.env ? "1" : "other"; };
+    const auto fixed = fast_cuda.bind_trial_environment(env, &entry, receipt);
+    const auto original = turbo.bind_trial_environment(env, &entry, receipt);
+    return fixed && std::string_view((*fixed)("STRIX_FIXTURE_PROMPT")) == "0" &&
+           std::string_view((*fixed)("STRIX_FIXTURE_OTHER")) == "other" && !original &&
+           receipt.str().find("requires TURBO") != std::string::npos;
+}
+
 static bool check_resident_dense_rows() {
     using strix::profile::all_on::Tier;
     using strix::serve::ResidentAppendKind;
@@ -967,7 +1004,8 @@ int main() {
         !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() ||
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||
         !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split() ||
-        !check_resident_warp_k() || !check_resident_dense_rows() || !check_mixed_lowbit_shape()) {
+        !check_resident_warp_k() || !check_resident_dense_rows() || !check_mixed_lowbit_shape() ||
+        !check_resident_arithmetic()) {
         std::cerr << "Dense row or projection chunk policy failed\n";
         return 1;
     }

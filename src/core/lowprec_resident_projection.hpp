@@ -118,19 +118,21 @@ public:
     [[nodiscard]] static std::unique_ptr<Image> load(TensorWeight format, Device device,
         const weight::Slice& source, unsigned outputs, unsigned inputs, gpu::Stream stream, bool activation8 = false,
         TensorSchedule schedule = TensorSchedule::incumbent, const std::optional<weight::Slice>& packed_w6 = std::nullopt,
-        bool try_attention_candidate = false) {
+        bool try_attention_candidate = false, bool fixed_cuda_a16 = false) {
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);
         const bool candidate = try_attention_candidate && tensor_attention_schedule(schedule) &&
             (format == TensorWeight::w6_group32 || format == TensorWeight::e4m3_row);
         const auto a8 = tensor_w8a8_activation(format, device.caps, inputs);
-        const bool native_fp8_attention = candidate && a8 == TensorActivation::e4m3_row && inputs % 32U == 0U;
+        const bool native_fp8_attention = !fixed_cuda_a16 && candidate &&
+            a8 == TensorActivation::e4m3_row && inputs % 32U == 0U;
         const bool cuda_fp8_attention = tensor_cuda_fp8_attention(format, schedule, device.caps, inputs);
-        const auto wide = activation8 || native_fp8_attention || cuda_fp8_attention ? a8 : TensorActivation::bf16;
+        const auto wide = !fixed_cuda_a16 && (activation8 || native_fp8_attention || cuda_fp8_attention)
+            ? a8 : TensorActivation::bf16;
         const auto source_row = std::uint64_t{inputs} * sizeof(std::uint16_t);
         if (!cap || !source.source || outputs == 0U || source.range.bytes / source_row != outputs ||
             source.range.bytes % source_row != 0U)
             throw std::invalid_argument("unsupported tensor projection source or device");
-        if (activation8 && wide == TensorActivation::bf16)
+        if (activation8 && !fixed_cuda_a16 && wide == TensorActivation::bf16)
             throw std::invalid_argument("unsupported W8A8 tensor projection shape or device");
 
         const bool group6 = format == TensorWeight::w6_group32;

@@ -69,7 +69,7 @@ public:
             const auto packed = format == lowprec::TensorWeight::w6_group32
                 ? w6_pack.find(full_name, *tensor, n, k) : std::nullopt;
             auto image = Image::load(format, device, rows, n, k, stream, activation8, schedule, packed,
-                                     formats.attention_candidate);
+                                     formats.attention_candidate, formats.fixed_cuda_a16);
             image->include_workspace(scratch, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
@@ -116,7 +116,8 @@ public:
                   << " wo " << tensor_projection::storage_id(formats.wo).name << " packed_bytes " << packed_bytes
                   << " source_bytes " << source_bytes
                   << " workspace_bytes " << scratch.bytes()
-                  << " activation " << (formats.activation8 ? lowprec::kTensorW8A8Identity : "bf16")
+                  << " activation " << (formats.fixed_cuda_a16 ? "fixed-bf16" :
+                      (formats.activation8 ? lowprec::kTensorW8A8Identity : "bf16"))
                   << " head_activation " << (head && head->activation(lowprec::kTensorW8A16MaxRows + 1U) !=
                       lowprec::TensorActivation::bf16 ? lowprec::kTensorW8A8Identity : "bf16")
                   << " attention_schedule " << (formats.w6_tiled_attention ? lowprec::kW6TiledAttentionIdentity :

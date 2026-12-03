@@ -1389,12 +1389,13 @@ public:
     // Bind the numerical policy before any resident programs are captured.
     ResidentDensePolicy bind_dense_profile(profile::Name tier,
                                            std::span<const profile::DecodeWidthBand> cuda_bands = {},
-                                           std::string_view device = {}) {
+                                           std::string_view device = {},
+                                           ResidentArithmeticPolicy arithmetic = {}) {
         constexpr unsigned minimum = Backend::kBackendHip ? ResidentDensePolicy::short_rows + 1U
                                                           : kCudaControllerMinRows;
-        if (std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}) < minimum)
-            return {};
-        dense_policy_ = ResidentDensePolicy::from_env(Model::integer_tier(tier), Backend::kBackendHip, cuda_bands, device);
+        if (std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}) >= minimum)
+            dense_policy_ = ResidentDensePolicy::from_env(Model::integer_tier(tier), Backend::kBackendHip, cuda_bands, device);
+        dense_policy_.bind_arithmetic(arithmetic, std::cerr);
         backend_.bind_dense_policy(dense_policy_);
         return dense_policy_;
     }

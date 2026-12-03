@@ -6,6 +6,7 @@
 #include "strix/profile/all_on_tier.hpp"
 #include "strix/serve/controller_fusion.hpp"
 #include "strix/serve/resident_append_kind.hpp"
+#include "strix/serve/resident_arithmetic.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -78,6 +79,13 @@ struct ResidentDensePolicy {
     std::string_view receipt_device{};
     ResidentCudaRouterBand cuda_router = ResidentCudaRouterBand::off;
     ResidentCudaControllerBand cuda_controller = ResidentCudaControllerBand::off;
+    ResidentArithmeticPolicy arithmetic{};
+
+    void bind_arithmetic(ResidentArithmeticPolicy policy, std::ostream& out) {
+        arithmetic = policy;
+        if (!arithmetic.allow_width_dependent_trial(cuda_router != ResidentCudaRouterBand::off, cuda_router_control, out))
+            cuda_router = ResidentCudaRouterBand::off;
+    }
 
     [[nodiscard]] static constexpr ResidentDensePolicy resolve(profile::all_on::Tier tier, bool hip,
                                                                bool cuda_requested, bool candidate_requested,

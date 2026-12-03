@@ -1009,17 +1009,28 @@ inline int greedy_prefix_probe() {
     return 0;
 }
 
-inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide = false) {
+inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide, bool fast) {
     constexpr unsigned context = 256U;
     const unsigned slots = wide ? 64U : 8U, physical = wide ? 128U : 16U;
 #if defined(__HIPCC__)
     if (wide) throw std::invalid_argument("wide mixed windows require the CUDA row table");
+    if (fast) throw std::invalid_argument("--fast-target requires CUDA");
 #endif
     constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
         MiniForwardBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
         MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical);
     auto& decoder = *owned;
+#if !defined(__HIPCC__)
+    if (fast) {
+        MiniWeightOptions options;
+        options.tier.profile = profile::Name::fast;
+        options.tier.backend = "cuda";
+        const auto tier = resolve_mini_profile(options, true);
+        decoder.bind_dense_profile(tier.profile, {}, {}, serve::ResidentArithmeticPolicy::served(tier.profile, false));
+        if (mini_block_scaled_moe_decode(tier, "cuda")) decoder.enable_block_scaled_moe_decode();
+    }
+#endif
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
     const auto round_rows = decoder.max_mixed_round_rows();
     MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, round_rows);
@@ -1133,7 +1144,7 @@ int main(int argc, char** argv) {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
                  "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] "
-                 "[--mixed-windows | --wide-mixed-windows] [--split-slots | --wide-slots]");
+                 "[--mixed-windows | --wide-mixed-windows [--fast-target]] [--split-slots | --wide-slots]");
         if (argc > 2 && std::string_view(argv[2]) == "--decode-advance-identity") {
             if (argc != 5) throw std::invalid_argument("expected MODEL --decode-advance-identity LANES KV");
             return inkling2::test::decode_advance_identity(argv[1], session::head_gate_u32(argv[3]), argv[4]);
@@ -1183,6 +1194,7 @@ int main(int argc, char** argv) {
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
         bool served_prefill = false, graph_times = false, mixed_windows = false, wide_mixed_windows = false;
+        bool fast_target = false;
         bool split_slots = false, wide_slots = false;
         unsigned held_back = 0;  // --served-held-back CHUNK
         bool held_back_levers = false, held_back_incumbent = false;
@@ -1195,6 +1207,7 @@ int main(int argc, char** argv) {
             else if (option == "--graph-times") graph_times = true;
             else if (option == "--mixed-windows") mixed_windows = true;
             else if (option == "--wide-mixed-windows") wide_mixed_windows = true;
+            else if (option == "--fast-target") fast_target = true;
             else if (option == "--split-slots") split_slots = true;
             else if (option == "--wide-slots") wide_slots = true;
             else if (option == "--served-held-back" && i + 1 < argc)
@@ -1206,7 +1219,8 @@ int main(int argc, char** argv) {
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
         if (mixed_windows || wide_mixed_windows)
-            return inkling2::test::mixed_windows(argv[1], storage, wide_mixed_windows);
+            return inkling2::test::mixed_windows(argv[1], storage, wide_mixed_windows, fast_target);
+        if (fast_target) throw std::invalid_argument("--fast-target requires a mixed-window fixture");
         if (served_prefill)
             return inkling2::test::served_prefill(argv[1], storage, prompt_lengths);
         if (held_back != 0U)

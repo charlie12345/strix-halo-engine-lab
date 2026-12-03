@@ -13,9 +13,11 @@ struct TensorWeights {
     bool cuda_head_activation8{};
     bool wide_bf16_head{};
     bool cuda_head_all_rows{};
+    bool fixed_cuda_a16{};
 
     [[nodiscard]] constexpr bool banded_cuda_head() const noexcept {
-        return cuda_head_activation8 && head == lowprec::TensorWeight::int8_row;
+        // fx_cudainv: FAST CUDA binds A16 at load, so the width band (A8 past M16) only serves other tiers.
+        return cuda_head_activation8 && !fixed_cuda_a16 && head == lowprec::TensorWeight::int8_row;
     }
 
     [[nodiscard]] constexpr bool retain_bf16_head() const noexcept {
@@ -27,9 +29,8 @@ struct TensorWeights {
         return !banded_cuda_head() || lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head,
             rows, cuda_head_all_rows) != lowprec::CudaRowWeightRoute::incumbent;
     }
-
     [[nodiscard]] bool head_activation8() const noexcept {
-        return activation8 || (cuda_head_activation8 && head == lowprec::TensorWeight::int8_row);
+        return activation8 || banded_cuda_head();
     }
 
     [[nodiscard]] bool attention() const noexcept {

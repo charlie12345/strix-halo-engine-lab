@@ -1906,10 +1906,13 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
 #if defined(__HIPCC__)
     // The aggregate may exceed the solo verify width. Every query still
     // needs the solo verify attention geometry.
-    constexpr auto kind = ResidentAppendKind::verify;
+    constexpr auto width_kind = ResidentAppendKind::verify;
 #else
-    const auto kind = rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
+    const auto width_kind = rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
 #endif
+    // The CUDA FAST eager fallback also needs the solo verify query
+    // geometry. A graph may still use the same physical bucket as before.
+    const auto kind = dense_policy_.arithmetic.mixed_kind(width_kind);
     pass_ids_.assign(ids.begin(), ids.end());
 #if defined(__HIPCC__)
     const bool lanes_screened = Model::served_pass_screened(served_lanes_pick_, reads_scores,

@@ -15,9 +15,10 @@ namespace strix::serve {
 // scheduling inputs and cannot select a different FAST numerical identity.
 struct ResidentArithmeticPolicy {
     bool cuda_fast = false;
+    bool hip_fast = false;
 
     [[nodiscard]] static constexpr ResidentArithmeticPolicy served(profile::Name tier, bool hip) noexcept {
-        return {!hip && tier == profile::Name::fast};
+        return {!hip && tier == profile::Name::fast, hip && tier == profile::Name::fast};
     }
 
     [[nodiscard]] constexpr ResidentAppendKind mixed_kind(ResidentAppendKind width_kind) const noexcept {
@@ -25,9 +26,9 @@ struct ResidentArithmeticPolicy {
     }
 
     [[nodiscard]] bool allow_width_dependent_trial(bool requested, std::string_view setting, std::ostream& out) const {
-        if (!requested || !cuda_fast) return requested;
+        if (!requested || (!cuda_fast && !hip_fast)) return requested;
         profile::record_decline({std::string(setting), "on", "off", profile::DeclineOrigin::backend,
-            "serve CUDA FAST", "the width-dependent arithmetic requires TURBO"}, out);
+            hip_fast ? "serve HIP FAST" : "serve CUDA FAST", "the width-dependent arithmetic requires TURBO"}, out);
         return false;
     }
 

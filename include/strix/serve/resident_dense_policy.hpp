@@ -64,6 +64,7 @@ struct ResidentDensePolicy {
 
     void bind_arithmetic(ResidentArithmeticPolicy policy, std::ostream& out) {
         arithmetic = policy;
+        if (hip) candidate = arithmetic.allow_width_dependent_trial(candidate, candidate_control, out);
         if (!arithmetic.allow_width_dependent_trial(cuda_router != ResidentCudaRouterBand::off, cuda_router_control, out))
             cuda_router = ResidentCudaRouterBand::off;
     }

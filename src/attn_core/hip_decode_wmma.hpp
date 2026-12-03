@@ -4,13 +4,19 @@
 #include "prepared_bf16_packed_decode.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_wave32_dpp.hpp"
+#include "strix/serve/resident_arithmetic.hpp"
+
+#include <iostream>
 
 #include <cstdio>
 
 namespace strix::attn_core::dense::packed_decode {
 
-inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier) {
-    const bool trial = envcfg::flag(attn::kHipDecodeWmmaLever.env.data(), false, EnvFlagMatch::exact);
+inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
+                                                  serve::ResidentArithmeticPolicy arithmetic = {}) {
+    const bool trial = arithmetic.allow_width_dependent_trial(
+        envcfg::flag(attn::kHipDecodeWmmaLever.env.data(), false, EnvFlagMatch::exact),
+        attn::kHipDecodeWmmaLever.env, std::cerr);
     if (!trial || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
     int device = 0;
     hipDeviceProp_t properties{};

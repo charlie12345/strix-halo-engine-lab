@@ -46,7 +46,8 @@ inline MiniServeCohort make_mini_device_cohort(
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
     const auto arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, kServeHip);
-    wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
+    if (!kServeHip)
+        wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
     const auto& budget = device_binding.budget;
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
@@ -114,7 +115,8 @@ inline MiniServeCohort make_mini_device_cohort(
         weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head) &&
                                              lowbit_head.value != "sp4t-attn";
     const auto integer = opt.integer_projection;
-    const bool live_experts = opt.expert_width_trial;
+    const bool live_experts = arithmetic.allow_width_dependent_trial(opt.expert_width_trial,
+        "STRIX_MOE_EXPERTS_NVFP4", std::cerr);
     if (live_experts && (!kServeHip || probe.device_class != kMiniCodaWidthBand.device || integer.active()))
         throw std::invalid_argument("NVFP4 decode width trial requires gfx1151 without integer projection overrides");
     if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
@@ -229,7 +231,7 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
 #if defined(__HIPCC__)
-            decoder->step_program_backend().bind_hip_attention_profile(opt.tier);
+            decoder->step_program_backend().bind_hip_attention_profile(opt.tier, arithmetic);
 #endif
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
@@ -472,7 +474,7 @@ inline MiniServeCohort make_mini_device_cohort(
         }
         chunk_rows = admitted.chunk;
         return std::move(admitted.service);
-    });
+    }, arithmetic);
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
     const auto admitted_lane_policy = serve::admit_served_lane_policy(lane_policy, *cohort, packed_decode, resident_block);

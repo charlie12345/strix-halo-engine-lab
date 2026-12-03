@@ -312,8 +312,8 @@ public:
     }
 
 #if defined(__HIPCC__)
-    bool bind_hip_attention_profile(profile::Name tier) {
-        hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier);
+    bool bind_hip_attention_profile(profile::Name tier, serve::ResidentArithmeticPolicy arithmetic = {}) {
+        hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier, arithmetic);
         return hip_attention_wmma_.enabled;
     }
 #else

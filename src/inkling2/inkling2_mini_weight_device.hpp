@@ -141,11 +141,13 @@ inline void require_mini_calibrated_cli_slot(const MiniLowBitRows& lowbit, std::
 template <class Load>
 auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, profile::Name tier,
                        const MiniWeightOptions& options, const weight::WeightLoadScope& scope,
-                       weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load) {
+                       weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load,
+                       serve::ResidentArithmeticPolicy served_arithmetic = {}) {
     const bool lowbit = mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage);
     const auto resolution = profile::resolve(kMiniProfile, options.tier);
     const auto arithmetic = core::resident_lowbit_arithmetic(resolution);
-    const bool sp4_split_k = weight::sp4_split_k_enabled(resolution);
+    const bool sp4_split_k = served_arithmetic.allow_width_dependent_trial(weight::sp4_split_k_enabled(resolution),
+        weight::kSp4SplitKLever.env, std::cerr);
     if (sp4_split_k && (plan.storage != weight::kSP4TWeightStorage || scope.backend != weight::Backend::hip))
         throw std::invalid_argument("STRIX_SP4_SPLIT_K requires HIP resident SP4T attention weights");
     const auto group_scale_storage = [](weight::FormatId storage) {
@@ -184,7 +186,9 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
             std::cerr << "strix-sp4-split-k identity=" << weight::kSp4SplitKIdentity
                       << " compute_units=" << rows.sp4_split_k_units << '\n';
         }
+        const bool hip_cohort_timing = admits_arithmetic() && served_arithmetic.hip_fast;
         if (!kMiniProfile.ladder.empty() && !(scope.checkpoint == weight::Digest256{}) &&
+            (!hip_cohort_timing || served_arithmetic.allow_width_dependent_trial(true, "resident-lowbit-timing", std::cerr)) &&
             (mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage))) {
             // The plan the launch runs (launch_lowbit_group: the folded-scale candidate never takes the profile plan).
             const auto row_plan = core::bound_lowbit_row_plan(device::native::current_device(),

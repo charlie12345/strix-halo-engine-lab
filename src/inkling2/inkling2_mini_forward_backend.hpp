@@ -627,7 +627,7 @@ public:
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
         // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load. The image is
-        // sized for the wide program it is planned for (integ37) or for the TURBO FP16 trait (fx_moefp16).
+        // sized for the wide program it is planned for or for the TURBO FP16 trait.
         if (caps.min_rows != 0U && !caps.register_wmma) {
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));

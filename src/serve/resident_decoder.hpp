@@ -870,7 +870,7 @@ public:
         if (repacked) capacity.reason = "nvfp4-expert-bf16-rows";
         capacity.fast = sliced_prefill_group_ || repacked;
         // The NVFP4 expert BF16-rows group is qualified: native prompt-group fixtures (--nvfp4/--coda/--iu4-fallback,
-        // tk_runner33 fx_pfnarrow) give members identical to solo and served FAST ids equal GROUP 0 in every cell,
+        // route) give members identical to solo and served FAST ids equal GROUP 0 in every cell,
         // so the default auto grouping takes it without an explicit request (STRIX_SERVE_PREFILL_GROUP=0 turns it off).
         capacity.group_requires_request = false;
         // The arena holds one physical pass whenever all member rows fit in it.

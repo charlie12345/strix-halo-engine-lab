@@ -83,7 +83,7 @@ constexpr Schedule pretile_schedule(unsigned rows, bool prefill) {
 namespace register_wmma {
 // An explicit STRIX_HIP_MOE_PRETILE_WIDE wins ("1" on, anything else off). Unset, the wide program follows the
 // serve's single load-time pretile decision (serve::hip_pretile_load, admitted by memory): the wide program reads
-// the same pretile image and its ids equal W2 in every measured cell (fx_pretilewide), so it rides the image.
+// the same pretile image and its ids equal W2 in every measured cell, so it rides the image.
 inline bool wide_pretile_enabled() {
     static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_WIDE"));
     return forced >= 0 ? forced == 1 : ::strix::serve::hip_pretile_load::enabled();

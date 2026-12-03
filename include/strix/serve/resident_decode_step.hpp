@@ -105,7 +105,7 @@ struct ResidentDecodeStepPlan {
             std::pair{settings.grouped_moe, moe ? (block_scaled() ? "0" : "all") : nullptr},
             std::pair{settings.block_scaled_moe, moe ? (block_scaled() ? "1" : "0") : nullptr},
             std::pair{settings.coda, block_scaled() ? "optimal21" : nullptr},
-            std::pair{settings.head, head ? "w8a8" : nullptr},  // fixed W8A8 head in FAST and TURBO (fx_idstab policy)
+            std::pair{settings.head, head ? "w8a8" : nullptr},  // fixed W8A8 head in FAST and TURBO (shared served head policy)
             std::pair{settings.attention, attention ? "1" : nullptr},
             std::pair{settings.pack_queries, attention ? "1" : nullptr},
             std::pair{settings.split_attention, attention ? "1" : nullptr},

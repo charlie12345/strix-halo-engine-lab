@@ -462,7 +462,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     if (options.decode_step.enabled) {
         const auto caps = mini_integer::device_caps();
         options.decode_step.require_native(caps.device == lowprec::Device::sm_120);
-        // Head / attention arithmetic is the shared served policy (fx_idstab: tensor_formats carries
+        // Head / attention arithmetic is the shared served policy (tensor_formats carries
         // head_activation / attention_activation); the step only binds the width-dependent trials.
         tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(
             tensor_formats.wide_bf16_head, kMiniWideBf16Head, std::cerr);

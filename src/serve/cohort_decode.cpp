@@ -974,8 +974,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     if (!defer_startup_calibration) calibrate_startup_depth();
 }
 
-// The scalar depth table (fx_startcal2) may publish in the constructor or at the owner's first idle turn; the round
-// work prices (fx_workprice) wait for the scheduler's first turn. Both read the same startup calibration input, which
+// The scalar depth table may publish in the constructor or at the owner's first idle turn; the round
+// work prices wait for the scheduler's first turn. Both read the same startup calibration input, which
 // is released once both are done.
 void CohortDecoder::calibrate_startup_depth() {
     auto& lane_spec = config_.lane_speculation;

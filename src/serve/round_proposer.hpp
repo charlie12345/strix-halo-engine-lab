@@ -397,7 +397,7 @@ private:
     static constexpr auto kNoOffer = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> block_offer_by_slot_;
     std::vector<serve::CohortProposal> sidecar_lanes_;
-    // Measured round prices only under explicit schedule calibration (fx_schedcost).
+    // Measured round prices only under explicit schedule calibration.
     const bool price_round_drafts_;
     bool block_wins_ties_;
     bool mixed_dspark_;

@@ -4,6 +4,7 @@
 // row by row), whatever the hooks propose, restore or group; the backend's committed context is the request's.
 #include "strix/device/gate.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
@@ -72,6 +73,9 @@ public:
     std::vector<strix::spec::ChainArm> chain_arms;
     double* verify_clock = nullptr;
     std::span<const double> verify_prices{};
+    std::array<unsigned, 2> cold_verify_visits{};
+    double prefill_wall = 0.0;
+    bool capture_cold_verify = false;
     unsigned retired_lanes = 0U, discarded_windows = 0U;
     bool reject_shape = false;
     bool reject_verify = false;
@@ -85,6 +89,7 @@ public:
     }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
+        if (verify_clock) *verify_clock += prefill_wall;
         if (first) ctx_.at(lane).clear();
         ctx_.at(lane).insert(ctx_[lane].end(), tokens.begin(), tokens.end());
         decoded_.at(lane) = false;
@@ -93,9 +98,20 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "verify with an open window");
-        if (verify_clock)
-            *verify_clock += tokens.size() <= verify_prices.size() ? verify_prices[tokens.size() - 1U]
+        if (verify_clock) {
+            auto ms = tokens.size() <= verify_prices.size() ? verify_prices[tokens.size() - 1U]
                 : 33.8 + 7.5 * static_cast<double>(tokens.size() - 1U);
+            if (capture_cold_verify && tokens.size() <= cold_verify_visits.size()) {
+                const auto visit = cold_verify_visits[tokens.size() - 1U]++;
+                if (visit == 0U) {
+                    const strix::exec::GraphRecording capture;
+                    ms = 0.25;
+                } else if (visit <= 2U) {
+                    ms = tokens.size() == 1U ? 32.0 : 46.0;
+                }
+            }
+            *verify_clock += ms;
+        }
         verify_shapes.emplace_back();
         std::size_t base = 0;
         for (const auto& g : groups) {
@@ -326,7 +342,8 @@ public:
 
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override {
         check(prefix.empty(), "calibrated draft is priced from the anchor");
-        if (clock_) *clock_ += wall_;
+        if (clock_) *clock_ += k != 0U && k <= prices.size() ? prices[k - 1U] : wall_;
+        if (offers) offers->emplace_back(stream_.size(), k);
         auto candidate = stream_;
         for (std::uint32_t i = 0; i < k; ++i) {
             out.push_back((next_id(candidate) + static_cast<unsigned>(i >= hits_)) % kVocab);
@@ -337,6 +354,9 @@ public:
         stream_.insert(stream_.end(), emitted.begin(), emitted.end());
     }
 
+    std::span<const double> prices;
+    std::vector<std::pair<std::size_t, std::uint32_t>>* offers = nullptr;
+
 private:
     std::vector<std::uint32_t> stream_;
     double* clock_;
@@ -345,13 +365,15 @@ private:
 };
 
 void test_chain_startup_calibration() {
-    constexpr std::array<double, 8> verify{26.4, 37.2, 45.7, 54.0, 62.9, 69.5, 77.4, 109.2};
+    constexpr std::array verify{26.3, 37.3, 45.7, 54.0, 62.9, 69.5, 77.4, 109.2};
     constexpr std::array<std::uint32_t, 4> prompt{1U, 5U, 3U, 2U};
     constexpr std::array model_prior{0.12, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1};
     double clock = 0.0;
     HookBackend backend(1U, 8U);
     backend.verify_clock = &clock;
     backend.verify_prices = verify;
+    backend.capture_cold_verify = true;
+    backend.prefill_wall = 2500.0;
     CalibratedChain synthetic({}, &clock, 9.2, 0U);
     backend.chain_arms = {{&synthetic, "model"}, {nullptr, "lookup"}};
     backend.chain_arms.front().position_prior = model_prior;
@@ -393,9 +415,12 @@ void test_chain_startup_calibration() {
     }
 
     auto& lane_config = config.lane_speculation;
+    const auto start = clock;
     calibrate_lane_depth(backend, lane_config, 8U, 64U);
     check(lane_config.startup_depth_costs != nullptr && backend.retired_lanes == 1U,
           "measured verify and draft curves are published after retiring the startup lane");
+    check(clock - start > 5000.0 && clock - start < 8000.0,
+          "the default budget admits the full calibration beyond the old deadline");
     for (std::uint32_t rows = 1U; rows <= 8U; ++rows)
         check(std::ranges::count(backend.verify_shapes, std::vector<std::uint32_t>{rows}) >= 4,
               "every physical verify width is sampled");
@@ -411,9 +436,11 @@ void test_chain_startup_calibration() {
           "plain has its own arm and statistics");
     if (!selector) return;
     check(selector->drafter(0U).chain_cost_ms(7U) == 9.0 &&
+          selector->drafter(0U).arbiter().seeded_verify_ms(1U, 0U) == 26.0 &&
+          selector->drafter(0U).arbiter().seeded_verify_ms(2U, 0U) == 38.0 &&
           selector->drafter(0U).arbiter().seeded_verify_ms(8U, 0U) == 110.0 &&
           selector->drafter(0U).arbiter().survival(strix::spec::Source::model, 0U, 1U) == model_prior.front(),
-          "minima are quantized and synthetic acceptance never enters the request");
+          "discard capture and cold replays before pricing widths 1/2 or learning request acceptance");
     strix::spec::StepParams params;
     params.context = 3U;
     params.remaining = params.max_rows = 8U;
@@ -449,6 +476,100 @@ void test_chain_startup_calibration() {
     check(accepted > 0U && ids == solo(plain),
           "changing the preferred greedy arm preserves the complete target continuation");
     backend.release(0U);
+}
+
+void test_chain_cold_start_and_request_evidence() {
+    constexpr std::array verify{26.3, 37.3, 45.8, 54.1, 62.9, 69.6, 77.5, 109.2};
+    constexpr std::array sidecar_ms{4.8516, 5.5161, 6.5297, 6.8705};
+    // Fit uniform priors at four drafts to the 27.8 ms/token model share and
+    // the forced sidecar's throughput. The receipt aggregates prefix outcomes.
+    constexpr std::array hchat_flash{0.663, 0.663, 0.663, 0.663, 0.663, 0.663, 0.663};
+    constexpr std::array hchat_sidecar{0.595, 0.595, 0.595, 0.595};
+    constexpr std::array productive_flash{0.95, 0.90, 0.90, 0.90, 0.80, 0.80, 0.80};
+    using Offers = std::vector<std::pair<std::size_t, std::uint32_t>>;
+    struct Trace {
+        std::vector<std::vector<std::uint32_t>> widths;
+        Offers flash, sidecar;
+        bool operator==(const Trace&) const = default;
+    };
+    std::vector<Trace> cold_traces;
+    // Both sides of the jitter seen at DFlash2 depth 3 before coarser bins.
+    for (const auto depth3_ms : {10.26, 11.24}) {
+        const std::array flash_ms{9.4202, 9.4202, depth3_ms, 9.0685, 8.4678, 8.5884, 9.4285};
+        double clock = 0.0;
+        CalibratedChain startup_flash({}, &clock), startup_sidecar({}, &clock);
+        startup_flash.prices = flash_ms;
+        startup_sidecar.prices = sidecar_ms;
+        HookBackend backend(1U, 8U);
+        backend.verify_clock = &clock;
+        backend.verify_prices = verify;
+        backend.chain_arms = {{.chain = &startup_flash, .name = "flash", .copy = false},
+                              {.chain = &startup_sidecar, .name = "sidecar", .copy = false}};
+        backend.chain_arms[1].tune = [](strix::spec::BlockConfig& config) { config.chain_max_k = 4U; };
+        CohortConfig config;
+        config.context_draft = false;
+        config.lane_speculation.enabled = true;
+        auto& lane_config = config.lane_speculation;
+        lane_config.arm_selector.clock_ms = [&] { return clock; };
+        lane_config.startup_depth_calibration =
+            lane_depth_calibration(65536U, "host-fixture", strix::device::Visible{}, {}, "cold");
+        // A cap below the fixture's prompt cost expires without publishing a partial table.
+        if (cold_traces.empty()) {
+            backend.prefill_wall = 8100.0;
+            calibrate_lane_depth(backend, lane_config, 8U, 64U);
+            check(!lane_config.startup_depth_costs && backend.verify_shapes.empty() && backend.retired_lanes == 1U,
+                  "expired budget retires the synthetic lane without buying a verify");
+            backend.prefill_wall = 0.0;
+        }
+        calibrate_lane_depth(backend, lane_config, 8U, 64U);
+        check(lane_config.startup_depth_costs != nullptr, "each cold start produces a complete table");
+        if (!lane_config.startup_depth_costs) return;
+        lane_config.startup_depth_calibration.reset();
+        CohortDecoder decoder(backend, config);
+        const std::vector<std::uint32_t> prompt{1U, 5U, 3U, 2U};
+        std::vector<Trace> request_traces;
+        for (const bool productive : {false, true, false, true}) {
+            Trace trace;
+            CalibratedChain flash(prompt, &clock, 9.0, productive ? 4U : 0U), sidecar(prompt, &clock, 6.0, 0U);
+            flash.offers = &trace.flash;
+            sidecar.offers = &trace.sidecar;
+            backend.chain_arms.front().chain = &flash;
+            backend.chain_arms.front().position_prior = productive ? productive_flash : hchat_flash;
+            backend.chain_arms[1].chain = &sidecar;
+            backend.chain_arms[1].position_prior = hchat_sidecar;
+            if (request_traces.empty()) {
+                LaneSpeculator lane(backend, 0U, lane_config, 8U, nullptr, true);
+                lane.start(prompt.back(), prompt);
+                const auto* selector = lane.selector();
+                check(selector && selector->drafter(0U).chain_cost_ms(3U) == 11.0,
+                      "both sides of the depth-three jitter have the same draft price");
+            }
+            backend.verify_shapes.clear();
+            CohortRequest request{1U + request_traces.size(), prompt, 96U, {}};
+            decoder.submit(request);
+            decoder.run();
+            auto result = decoder.take_finished();
+            check(result.size() == 1U && result.front().ids == solo(request), "scalar route preserves greedy IDs");
+            if (result.size() != 1U) return;
+            check(request_traces.empty() ? result.front().restored == 0U : result.front().restored == prompt.size() - 1U,
+                  "repeated requests exercise the retained prefix without keeping selector evidence");
+            check(result.front().lane_speculation.find("\"evidence\":\"request\"") != std::string::npos,
+                  "calibrated lane reports the request evidence scope");
+            if (productive) {
+                check(!trace.flash.empty() && result.front().accepted > 0U, "profitable model still drafts");
+            } else {
+                check(!backend.verify_shapes.empty() && backend.verify_shapes.front() == std::vector<std::uint32_t>{1U} &&
+                      result.front().lane_speculation.find(" | active plain") != std::string::npos,
+                      "hchat's modeled prefix loses to the warm plain row");
+            }
+            trace.widths = backend.verify_shapes;
+            request_traces.push_back(std::move(trace));
+        }
+        check(request_traces[0] == request_traces[2] && request_traces[1] == request_traces[3],
+              "a reused lane keeps the request trace after a different request learns");
+        if (cold_traces.empty()) cold_traces = std::move(request_traces);
+        else check(cold_traces == request_traces, "independent cold tables choose the same arms and widths");
+    }
 }
 
 void test_calibrated_lane_depth() {
@@ -1053,6 +1174,7 @@ void test_selection_refusal() {
 
 int main() {
     test_chain_startup_calibration();
+    test_chain_cold_start_and_request_evidence();
     test_calibrated_lane_depth();
     test_work_priced_lane_arms();
     test_decode_advance_admission();

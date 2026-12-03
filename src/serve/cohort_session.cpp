@@ -83,7 +83,8 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
       queue_max_wait_ms_(config.admission_max_wait_ms),
       prompt_slice_(config.prompt_slice), prompt_slice_decoding_(config.prompt_slice_decoding),
       prompt_group_(config.prompt_group),
-      home_(lane_home(backend, owner_.retention)), cohort_(backend, with_home(std::move(config), home_.get())),
+      home_(lane_home(backend, owner_.retention)),
+      cohort_(backend, with_home(std::move(config), home_.get()), /*defer_startup_calibration=*/true),
       store_(slots_, 1U, request_lease_hooks()),
       route_counters_(exec::route_counters_enabled() ? backend.startup_route_counters() : exec::RouteCounters{}),
       route_snapshot_{route_counters_},
@@ -328,6 +329,9 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 }
 
 void CohortSession::turn(SessionRuntime& owner) {
+    // The listener has opened before the owner runs. Publish the table at
+    // this idle boundary, before taking the first queued request.
+    cohort_.calibrate_startup();
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.

@@ -199,7 +199,11 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
 
     expire_arms(params.context);
     set_probing(kNone);
-    if (!steady_start_) steady_start_ = params.context;
+    if (!steady_start_) {
+        steady_start_ = params.context;
+        // The configured base is the first incumbent of a calibrated request.
+        if (cfg_.steady_probe_regret) active_ = base_;
+    }
     const auto age = [&](const Arm& arm) {
         const auto last = arm.last_offer.value_or(*steady_start_);
         return params.context >= last ? params.context - last : 0U;
@@ -224,7 +228,10 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
         const auto& decision = plan.block.decision;
         if (decision.k == 0U) continue;
         const auto score = decision.expected_tokens / decision.expected_ms;
-        if (arm.empty_retry_tokens == 0U && score > best_rate) {
+        // A calibrated challenger needs a margin over the incumbent. Its
+        // incumbent still loses immediately when its rate falls below plain.
+        const auto threshold = cfg_.steady_probe_regret && index != active_ ? best_rate * cfg_.switch_in : best_rate;
+        if (arm.empty_retry_tokens == 0U && score > threshold) {
             best_rate = score;
             best = index;
         }

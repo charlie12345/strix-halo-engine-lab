@@ -301,7 +301,8 @@ std::string lane_speculation_receipt(const LaneSpeculator& sp, std::uint32_t lan
     return "{\"lane\":" + u(lane) + ",\"steps\":" + u(counts.steps) + ",\"suspends\":" + u(counts.suspends) +
            ",\"resumes\":" + u(counts.resumes) + ",\"chained\":" + b(sp.chained()) + ",\"lookup_only\":" +
            b(sp.lookup_only()) + ",\"chain_starts\":" + u(sp.chain_starts()) + ",\"ready_false\":" +
-           u(sp.ready_refusals()) + ",\"chain_null\":" + u(sp.chain_refusals()) + arms + ",\"passes\":" + u(passes) +
+           u(sp.ready_refusals()) + ",\"chain_null\":" + u(sp.chain_refusals()) + arms +
+           (sp.uses_startup_prices() ? ",\"evidence\":\"request\"" : "") + ",\"passes\":" + u(passes) +
            ",\"emitted\":" + u(emitted) + ",\"model\":" + source(spec::Source::model) + ",\"lookup\":" +
            source(spec::Source::lookup) + ",\"serial\":" + source(spec::Source::serial) + ",\"episode_open\":" +
            b(arbiter.episode_open()) + ",\"episode_closed_loss\":" + b(arbiter.episode_loss_ms() >= 0.0) + "}";
@@ -621,7 +622,11 @@ static std::uint32_t rolling_arena_rows(const PrefillGroupCapacity& pass, const 
     return static_cast<std::uint32_t>(std::min<std::uint64_t>({pass.rows, pass.burst_rows, policy.max_rows}));
 }
 
-CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
+CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config)
+    : CohortDecoder(backend, std::move(config), false) {}
+
+CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool defer_startup_calibration)
+    : backend_(backend), config_(std::move(config)) {
     config_.prompt_order = static_cast<PromptOrder>(envcfg::choice(
         "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
@@ -792,8 +797,18 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
             measure_startup("round_calibration", [&] { calibrate_startup_rounds(); });
     }
     if (config_.make_native_draft_policy) step_scratch_->native_draft = config_.make_native_draft_policy();
-    if (!config_.exact_schedule)
-        calibrate_lane_depth(backend_, config_.lane_speculation, lane_spec_rows_, config_.prompt_slice);
+    if (config_.exact_schedule) {
+        lane_spec.startup_depth_calibration.reset();
+        lane_spec.startup_depth_costs.reset();
+    }
+    if (!defer_startup_calibration) calibrate_startup();
+}
+
+void CohortDecoder::calibrate_startup() {
+    auto& lane_spec = config_.lane_speculation;
+    if (!lane_spec.startup_depth_calibration || !idle()) return;
+    calibrate_lane_depth(backend_, lane_spec, lane_spec_rows_, config_.prompt_slice);
+    lane_spec.startup_depth_calibration.reset();
 }
 
 void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, std::uint64_t slice_first_chunk) {
@@ -2430,6 +2445,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             sp->suspend();
             sp.swap(l.alternate_speculator);
         }
+        // Only the immutable price table comes from the cohort. The lookup
+        // index, acceptance history and probe credit belong to this request.
         if (!sp) sp = std::make_unique<LaneSpeculator>(
             backend_, id, lane_speculation, lane_spec_rows_, l.sampler.get(), startup);
         if (!sp->active()) {

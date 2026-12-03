@@ -993,10 +993,13 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
 class CohortDecoder {
 public:
     CohortDecoder(CohortBackend& backend, CohortConfig config);
+    CohortDecoder(CohortBackend& backend, CohortConfig config, bool defer_startup_calibration);
     ~CohortDecoder();
     CohortDecoder(const CohortDecoder&) = delete;
     CohortDecoder& operator=(const CohortDecoder&) = delete;
 
+    // Completes the one-time greedy singleton calibration on an idle owner.
+    void calibrate_startup();
     void submit(CohortRequest request);       // queued; joins at the next step boundary
     // Passes an engine control message to the backend now, between steps (CohortBackend::control).
     void control(std::span<const std::uint32_t> words);

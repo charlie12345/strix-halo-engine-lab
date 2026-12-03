@@ -1,7 +1,9 @@
+#include "strix/device/gate.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/session/checkpoint_io.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,7 +48,8 @@ public:
     std::uint32_t lanes() const override { return static_cast<std::uint32_t>(contexts.size()); }
     std::uint32_t rows_per_forward() const override { return pass_rows_; }
     std::uint32_t rows_per_round() const override { return lanes(); }
-    std::uint32_t max_positions() const override { return 32; }
+    std::uint32_t max_positions() const override { return reject_startup ? 4096U : 32U; }
+    std::uint32_t max_window(std::uint32_t) const override { return reject_startup ? pass_rows_ : 1U; }
     sv::PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
     sv::PrefillGroupCapacity prompt_group_capacity() const override {
         return group_prefill ? sv::PrefillGroupCapacity{.members = lanes(), .rows = std::max(32U, 4U * lanes()),
@@ -60,6 +63,10 @@ public:
     }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) override {
         backend_contract(pending.empty(), "prefill overlaps an uncommitted batch");
+        if (reject_startup && ids.size() > 32U) {
+            ++startup_attempts;
+            throw std::invalid_argument("startup rehearsal rejected by fixture");
+        }
         auto& context = contexts.at(lane);
         if (first) { context.clear(); ++starts; }
         context.insert(context.end(), ids.begin(), ids.end());
@@ -143,7 +150,8 @@ public:
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
     bool sampled = false, retain = false, group_prefill = false, record_routes = false;
-    std::uint32_t group_calls = 0;
+    bool reject_startup = false;
+    std::uint32_t group_calls = 0, startup_attempts = 0;
     unsigned max_passes = 0;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
 private:
@@ -314,6 +322,38 @@ void exercise_session() {
     auto valid = queue.submit(valid_job);
     drain_owner(runtime, queue);
     check(drain(valid) == solo(valid_job) && runtime.live() == 0, "admission refusal leaked a lease");
+}
+
+void exercise_startup_owner() {
+    for (const bool exact : {false, true}) {
+        Backend backend(1U, 8U);
+        backend.reject_startup = true;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.exact_schedule = exact;
+        config.context_draft = false;
+        config.prompt_slice = 64U;
+        config.lane_speculation.enabled = true;
+        config.lane_speculation.startup_depth_calibration =
+            sv::lane_depth_calibration(65536U, "host-fixture", strix::device::Visible{}, {}, "owner");
+        const auto expected = exact ? 0U : 1U;
+        sv::CohortSessionHooks hooks;
+        hooks.prepare = [&](const sv::GenerationJob&, sv::CohortRequest&) {
+            check(backend.startup_attempts == expected && backend.releases >= expected,
+                  "owner retires the startup lane before preparing the first request");
+        };
+        sv::CohortSession session(queue, backend, config, std::move(hooks));
+        check(backend.startup_attempts == 0U && backend.releases == 0U,
+              "session construction does not use a device lane before the listener");
+        for (unsigned repeat = 0U; repeat < 2U; ++repeat) {
+            const auto request = job({11U, 12U, 13U}, 1U);
+            auto ticket = queue.submit(request);
+            check(ticket != nullptr, "queue accepted the first request");
+            drain_owner(session.runtime(), queue);
+            check(drain(ticket) == solo(request), "startup fallback preserves the requested target ID");
+        }
+        check(backend.startup_attempts == expected, "owner tries startup calibration once in FAST and skips in EXACT");
+    }
 }
 // The receipt split on a controlled decoder clock: every clock read advances 1 ms. The decoder's own event times
 // (submit, first id, done) reach the finished hook; the receipt must report prefill_ms = first - submit and
@@ -910,6 +950,7 @@ void exercise_token_cli() {
 int main() {
     try {
         exercise_session();
+        exercise_startup_owner();
         exercise_wide_session();
         exercise_token_cli();
         exercise_receipt_split();

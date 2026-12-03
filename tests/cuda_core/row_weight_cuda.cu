@@ -15,6 +15,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -420,9 +421,12 @@ void fixed_heads(cudaStream_t stream, lp::resident_projection::Device device) {
                         project();
                         compare();
                         check(cudaMemsetAsync(row, 0xa5, n * sizeof(float), stream));
-                        require(graph.try_launch_resident(stream, rows, project), "capture fixed head");
+                        if (!graph.try_launch_resident(stream, rows, project, kFixedFixtureRows))
+                            throw std::runtime_error("capture fixed head rows=" + std::to_string(rows));
                         compare();
                     });
+                    require(graph.instantiations() == 1U && graph.submissions().nodes != 0U &&
+                            graph.submissions().launches >= (rows > 1U ? 2U : 1U), "fixed head graph reuse");
                 }
             }
         }
@@ -513,9 +517,12 @@ void fixed_attention(cudaStream_t stream, lp::resident_projection::Device device
                 compare();
                 for (const auto& projection : projections)
                     check(cudaMemsetAsync(projection.output + std::size_t{pos} * n, 0xa5, n * sizeof(float), stream));
-                require(graph.try_launch_resident(stream, rows, group_project), "capture fixed attention group");
+                if (!graph.try_launch_resident(stream, rows, group_project, kFixedFixtureRows))
+                    throw std::runtime_error("capture fixed attention group rows=" + std::to_string(rows));
                 compare();
             });
+            require(graph.instantiations() == 1U && graph.submissions().nodes != 0U &&
+                    graph.submissions().launches >= (rows > 1U ? 2U : 1U), "fixed attention graph reuse");
         }
         if constexpr (Count > 1U) require(launched_local, "fixture did not admit a local attention batch");
     };

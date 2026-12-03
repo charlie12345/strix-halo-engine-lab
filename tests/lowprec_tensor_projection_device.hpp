@@ -24,6 +24,7 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -254,26 +255,23 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
 #if defined(__HIPCC__)
     const unsigned group_rows = tiled ? lp::kTensorProjectionMaxRows : batch_rows;
 #else
-    const unsigned group_rows = group_attention_rows ? lp::kTensorProjectionMaxRows : batch_rows;
+    const unsigned group_rows = group_attention_rows ||
+            (format == lp::TensorWeight::e4m3_row && schedule == lp::TensorSchedule::attention)
+        ? lp::kTensorProjectionMaxRows : batch_rows;
 #endif
     const unsigned other_outputs = other_image->outputs();
     const gpu::Buffer<float> other(std::size_t{group_rows} * other_outputs);
     const auto matrix = image->matrix();
     const std::array<core::ResidentRowProjection, 2U> projections{{
         {matrix, n, y.data()}, {other_image->matrix(), other_outputs, other.data()}}};
-    const auto forward = [&] {
-        gpu::check(rp::dispatch<2U>(x.data(), k, batch_rows, projections,
+    const auto forward = [&](unsigned rows) {
+        gpu::check(rp::dispatch<2U>(x.data(), k, rows, projections,
             [&](const weight::ResidentMatrixView& view) {
                 return view.bytes.data() == matrix.bytes.data() ? image.get() : other_image;
             }, work, stream,
             [](std::span<const core::Bf16RowProjection>) { return core::row_transforms::invalid; }),
             "run grouped attention projection");
     };
-    forward();
-    gpu::BasicStepGraph<> graph;
-    for (unsigned replay = 0U; replay < 2U; ++replay)
-        if (!graph.try_launch_resident(stream, batch_rows, forward))
-            throw std::runtime_error("could not capture grouped attention projections");
     std::vector<float> second(std::size_t{group_rows} * other_outputs);
     const auto check_group = [&](unsigned rows) {
         gpu::copy(output.data(), y.data(), std::size_t{rows} * n * sizeof(float), gpu::device_to_host, stream);
@@ -291,27 +289,23 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                 throw std::runtime_error("grouped projection changed bits from independent replay");
         }
     };
-    check_group(batch_rows);
-#if !defined(__HIPCC__)
-    if (group_attention_rows) {
-        const std::array<const rp::Image*, 2U> images{image.get(), other_image};
-        for (const unsigned rows : {17U, 32U, 33U, 64U}) {
-            const auto group = [&] {
-                const auto status = rp::Image::project_group(x.data(), 0U, rows, images, projections,
-                    lp::TensorEpilogue::raw, work, stream, rows);
-                if (!status) throw std::runtime_error("CUDA wide attention group declined");
-                gpu::check(*status, "run CUDA wide attention group");
-            };
-            gpu::BasicStepGraph<> wide_graph;
-            group();
-            check_group(rows);
-            for (unsigned replay = 0U; replay < 2U; ++replay)
-                if (!wide_graph.try_launch_resident(stream, rows, group))
-                    throw std::runtime_error("could not capture CUDA wide attention group");
+    const auto check_graph = [&](unsigned rows) {
+        const auto project = [&] { forward(rows); };
+        project();
+        check_group(rows);
+        gpu::BasicStepGraph<> graph;
+        for (unsigned replay = 0U; replay < 2U; ++replay) {
+            gpu::clear(y.data(), std::size_t{rows} * n * sizeof(float), stream);
+            gpu::clear(other.data(), std::size_t{rows} * other_outputs * sizeof(float), stream);
+            if (!graph.try_launch_resident(stream, rows, project, group_rows))
+                throw std::runtime_error("could not capture grouped attention projections rows=" + std::to_string(rows));
             check_group(rows);
         }
-    }
-#else
+        if (graph.instantiations() != 1U || graph.submissions().launches != 2U || graph.submissions().nodes == 0U)
+            throw std::runtime_error("grouped attention graph did not replay");
+    };
+    check_graph(batch_rows);
+#if defined(__HIPCC__)
     if (tiled) {
         for (const unsigned rows : {17U, 32U, 33U, 64U}) {
             const auto status = rp::Image::project_group(x.data(), 0U, rows, images, projections,
@@ -321,6 +315,9 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             check_group(rows);
         }
     }
+#else
+    if (group_rows > batch_rows)
+        for (const unsigned rows : {17U, 32U, 33U, 64U}) check_graph(rows);
 #endif
 }
 
@@ -439,7 +436,7 @@ inline void resident_projection_composition_fixture(device::native::Stream strea
             for (unsigned replay = 0U; replay < 2U; ++replay) {
                 fill(attention_y);
                 fill(head_y);
-                if (!graph.try_launch_resident(stream, attention_rows, composed))
+                if (!graph.try_launch_resident(stream, attention_rows, composed, max_rows))
                     throw std::runtime_error("could not capture co-resident W8 projections");
                 compare();
             }

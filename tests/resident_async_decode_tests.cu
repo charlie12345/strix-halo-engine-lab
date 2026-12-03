@@ -144,7 +144,7 @@ void test_recorded_reply_dependency() {
                        "write fixture speculative reply");
             ready.record(producer.get(), graph.capturing());
         };
-        require(graph.try_launch_resident(producer.get(), 1U, forward), "capture fixture reply event");
+        require(graph.try_launch_resident(producer.get(), 1U, forward, 1U), "capture fixture reply event");
         copy.submit(ready, [&](auto transfer) {
             gpu::copy(host.host().data(), result.data(), sizeof(word), gpu::device_to_host, transfer);
         });

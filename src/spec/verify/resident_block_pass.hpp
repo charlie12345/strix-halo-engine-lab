@@ -348,7 +348,7 @@ public:
 #endif
             const exec::GraphRouteScope route(full_step ? exec::GraphRoute::resident_full_step :
                                                           exec::GraphRoute::resident_lookahead);
-            const bool ran = slot.graph.try_launch_resident(stream_, width, work);
+            const bool ran = slot.graph.try_launch_resident(stream_, width, work, exec::kResidentDraftVerifyRows);
 #if defined(__HIPCC__)
             if (full_step) {
                 if (!ran) full_step_receipt_.decline("resident-block", exec::FullStepDecline::capture_unavailable, width);

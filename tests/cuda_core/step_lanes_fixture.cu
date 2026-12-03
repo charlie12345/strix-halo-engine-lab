@@ -455,6 +455,9 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
     const bool candidate = planned != DecodeGraphPlan::incumbent && layout == cc::PreparedDecodeLanes::packed_queries;
     const bool planned_pack = candidate && planned != DecodeGraphPlan::four_rows;
     const bool standalone_split = splits > 1U && !candidate && width <= strix::attn_core::DecodeLaneTile::rows;
+    // The per-row producer writes directly if one shard covers the window.
+    // Packed queries always leave at least one partial for the merge.
+    const unsigned single_shard_records = layout == cc::PreparedDecodeLanes::packed_queries ? 1U : 0U;
     const bool expect_bf16 = planned_pack && splits == 1U;
     cc::PreparedBf16DecodePlanning planning{};
     if (candidate)
@@ -601,9 +604,11 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
                 checks.fail("shard count row=%zu slot=%u position=%u visible=%u got=%g expected=%u",
                             i, request.slots[i], pos, visible, records[i], expected_shards[i]);
             } else if (standalone_split && i >= expected_shards.size() &&
-                       !(sharded ? records[i] > 1.0F && records[i] <= static_cast<float>(splits) : records[i] == 1.0F)) {
+                       !(sharded ? records[i] > 1.0F && records[i] <= static_cast<float>(splits) :
+                                   records[i] == static_cast<float>(single_shard_records))) {
                 checks.fail("shard count row=%zu slot=%u position=%u visible=%u got=%g expected=%u..%u",
-                            i, request.slots[i], pos, visible, records[i], sharded ? 2U : 1U, sharded ? splits : 1U);
+                            i, request.slots[i], pos, visible, records[i], sharded ? 2U : single_shard_records,
+                            sharded ? splits : single_shard_records);
             }
             if (planned_pack && splits > 1U && planned == DecodeGraphPlan::compact &&
                 records[width + i] != static_cast<float>(i))

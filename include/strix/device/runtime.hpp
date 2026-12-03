@@ -310,10 +310,10 @@ public:
     }
 
     // The producer and consumer share device-owned state. No host descriptor
-    // allocation or copy is needed between replays.
+    // allocation or copy is needed between replays. The owner supplies its
+    // physical capacity, which is independent of the scalar descriptor limit.
     template <class Work>
-    bool try_launch_resident(Stream stream, unsigned rows, Work&& work,
-                             unsigned row_limit = session::step_replay_max_rows) {
+    bool try_launch_resident(Stream stream, unsigned rows, Work&& work, unsigned row_limit) {
         return try_launch_bound(stream, rows, Descriptor{}, work, StepDescriptorUpload::resident, row_limit);
     }
 

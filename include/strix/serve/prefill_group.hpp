@@ -318,6 +318,7 @@ struct PrefillGroupPolicy {
     // within ONE physical pass (also where the executor offers several sub-passes); explicit _MEMBERS / _ROWS stay
     // binding; members never exceed the policy range. A capacity without one-pass limits keeps the policy.
     static constexpr std::uint32_t kBurstMaxMembers = 64;
+    static constexpr std::uint32_t kBurstRouteLookahead = 4;  // differently routed prompts a burst may bypass
     [[nodiscard]] constexpr PrefillGroupPolicy widened_for_burst(const PrefillGroupCapacity& c) const noexcept {
         PrefillGroupPolicy p = *this;
         if (!groups() || c.max_members_per_pass < 2U || c.max_rows_per_pass < 2U) return p;
@@ -327,6 +328,10 @@ struct PrefillGroupPolicy {
         if (!explicit_rows)
             p.max_rows = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(c.max_rows_per_pass, std::numeric_limits<std::uint32_t>::max()));
+        // A burst mixes route classes (a <= short-shape prompt among long ones): bypass a few differently routed
+        // prompts instead of ending the group at the first one. Bypassed prompts are charged an overtake
+        // (kMaxQueueOvertakes bounds the wait) and run in their own class's pass.
+        p.route_lookahead = std::max(route_lookahead, kBurstRouteLookahead);
         return p;
     }
     [[nodiscard]] constexpr std::uint32_t storage_rows(std::uint32_t context) const noexcept {

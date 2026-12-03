@@ -285,6 +285,24 @@ reason, gap target and elapsed time since the oldest token delivery.
 The window closes when the slots fill or the deadline elapses. Queue control
 wakeups leave the deadline in effect.
 
+`STRIX_SERVE_BURST_ONE_PASS=1` (default off) lets an idle cohort's prompt group
+fill the executor's certified single physical pass (up to 64 members), and
+`STRIX_SERVE_ARRIVAL_GATHER_MAX_MS` (default 300) caps an idle gather that
+restarts its wait on each admitted arrival. The load line
+`strix-burst-one-pass/v1` states whether the lever applies and why not
+(for example `rolling-prefill`). A failed pass wider than an ordinary group is
+retried once in ordinary groups.
+
+`STRIX_SERVE_MIXED_WINDOWS=1` (default off) serves whole greedy prompts of at
+most `STRIX_SERVE_MIXED_PROMPT_ROWS` rows (default 256) as kept verify windows
+of the backend's window width inside the decode forward: running lanes take
+their rows first, waiting prompts fill the remaining verify budget of the same
+forward, and no running lane waits for a separate prompt pass. The route is
+chosen per prompt, never by load. It replaces the phase-program co-forward
+when both are requested. The load line `strix-mixed-windows/v1` states the
+window, the row limit and the reason; a summary line at exit counts the rows,
+pieces and merged and standalone steps.
+
 ## Replica routing
 
 Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5 Bolt E4B declare the

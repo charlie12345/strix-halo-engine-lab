@@ -216,6 +216,20 @@ void one_pass_burst() {
     check(!off.widened_for_burst(cap).groups(), "off stays off");
     cap.max_members_per_pass = 128U;
     check(policy.widened_for_burst(cap).max_members == PrefillGroupPolicy::kBurstMaxMembers, "members capped at 64");
+    // Class mix: a differently routed prompt (e.g. a <= 16-row solo shape) no longer ends the burst's group.
+    cap.max_members_per_pass = 64U;
+    auto classes = burst(std::vector<std::uint32_t>(10U, 50U));
+    classes[1].route_class = 1U;
+    check(wide.route_lookahead == PrefillGroupPolicy::kBurstRouteLookahead && policy.route_lookahead == 0U,
+          "the burst bypasses differently routed prompts; the decode-side policy does not");
+    plan_prefill_group(classes, policy, {}, kInf, cap, got);
+    check(got.size() == 1U, "decode-side: the first other class ends the group");
+    plan_prefill_group(classes, wide, {}, kInf, cap, got, 4U);
+    check(got.size() == 9U && std::find(got.begin(), got.end(), 101U) == got.end(),
+          "burst: the other class is bypassed (it runs in its own pass) and the rest still group");
+    for (std::size_t i = 2; i < 7; ++i) classes[i].route_class = 1U;
+    plan_prefill_group(classes, wide, {}, kInf, cap, got, 4U);
+    check(got.size() == 1U, "more than kBurstRouteLookahead other-class prompts in a row: the group stops (bounded)");
 }
 
 }  // namespace

@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -126,20 +128,80 @@ inline void observe_proposal_depth(double& tried, double& kept, bool accepted, b
         padded_verify_width(tail * window, capacity);
 }
 
+// `ms` is the steady round: every lane reuses the block prepared by the
+// previous round. `foreground_ms` is the same round entered from a plain
+// round, where every lane drafts in the foreground (0 = not measured).
 struct RoundWorkQuote {
     std::uint32_t depth, verify_rows, verify_passes;
     double ms;
+    double foreground_ms = 0.0;
 };
 
+// `foreground_share` is the part of the one-time foreground surcharge this
+// round pays: foreground lanes / width / amortising rounds, in [0, 1].
 struct MeasuredRoundWorkBand {
     double plain_ms = 0.0;
     std::span<const RoundWorkQuote> drafts{};
+    double foreground_share = 0.0;
 };
+
+// Steady price plus the share of the foreground surcharge actually incurred.
+[[nodiscard]] inline double round_work_quote_ms(const RoundWorkQuote& quote, double foreground_share) noexcept {
+    const double share = foreground_share > 0.0 ? (foreground_share < 1.0 ? foreground_share : 1.0) : 0.0;
+    const double surcharge = quote.foreground_ms > quote.ms ? quote.foreground_ms - quote.ms : 0.0;
+    return quote.ms + surcharge * share;
+}
+
+// Rounds over which a lane that enters the wide schedule now repays its
+// foreground draft: remaining tokens over expected tokens per round, 1..16.
+[[nodiscard]] inline double foreground_amortising_rounds(double remaining_tokens, double tokens_per_round) noexcept {
+    if (!(tokens_per_round > 0.0) || !(remaining_tokens > 0.0)) return 1.0;
+    const double rounds = remaining_tokens / tokens_per_round;
+    return rounds < 1.0 ? 1.0 : rounds > 16.0 ? 16.0 : rounds;
+}
 
 [[nodiscard]] inline double plain_round_work_ms(const CycleCost& prior, std::uint32_t width,
                                                  std::uint32_t passes) noexcept {
     return prior.fixed_ms * passes + (prior.row_ms + prior.lane_ms) * width;
 }
+
+// Served wide rounds per (mean-context class, bucket). Once both sides have
+// samples they replace the startup quote, and a K declined by price is
+// retried with backoff (two rounds: the foreground entry, then one steady
+// round that is observed), so a plain decision cannot latch for the lifetime.
+struct WideLivePrice {
+    static constexpr unsigned first_backoff = 8U, max_backoff = 64U, min_samples = 2U;
+    double plain_ms = 0.0, steady_ms = 0.0;
+    unsigned plain_samples = 0U, steady_samples = 0U;
+    unsigned declined = 0U, backoff = first_backoff, probe_rounds = 0U;
+
+    void observe(bool drafted, double ms) noexcept {
+        if (!(ms > 0.0) || !std::isfinite(ms)) return;
+        auto& mean = drafted ? steady_ms : plain_ms;
+        auto& samples = drafted ? steady_samples : plain_samples;
+        // Running mean for the first samples, then an EWMA (alpha 1/4).
+        mean = samples == 0U ? ms : mean + (ms - mean) / static_cast<double>(std::min(samples + 1U, 4U));
+        if (samples < std::numeric_limits<unsigned>::max()) ++samples;
+    }
+    [[nodiscard]] bool priced_plain() const noexcept { return plain_samples >= min_samples; }
+    [[nodiscard]] bool priced_steady() const noexcept { return steady_samples >= min_samples; }
+    void won() noexcept {
+        declined = probe_rounds = 0U;
+        backoff = first_backoff;
+    }
+    // Called on a declined round; true = run K anyway (a probe).
+    [[nodiscard]] bool probe_due() noexcept {
+        if (probe_rounds != 0U) {
+            --probe_rounds;
+            return true;
+        }
+        if (++declined < backoff) return false;
+        declined = 0U;
+        backoff = std::min(backoff * 2U, max_backoff);
+        probe_rounds = 1U;
+        return true;
+    }
+};
 
 // Price deterministic work with the configured coefficients. The marginal
 // cost of a speculative verify row can differ from that of a plain anchor.
@@ -167,7 +229,7 @@ struct MeasuredRoundWorkBand {
             const auto price = std::ranges::find(measured->drafts, shape.depth, &RoundWorkQuote::depth);
             if (price == measured->drafts.end() || physical_rows > price->verify_rows ||
                 passes > price->verify_passes) continue;
-            cost = price->ms;
+            cost = round_work_quote_ms(*price, measured->foreground_share);
         } else {
             const auto extra_row_ms = verify_row_ms > 0.0 ? verify_row_ms : prior.row_ms;
             const double row_cost = verify_row_ms > 0.0

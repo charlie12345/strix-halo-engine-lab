@@ -1648,6 +1648,57 @@ void test_wide_verify_prices() {
           "wide depth cannot spend a quote for a different number of forwards");
 }
 
+// rf_wide4: a K round is priced steady plus the foreground surcharge actually
+// incurred (foreground lanes / width / amortising rounds), and a declined K
+// is retried with backoff instead of latching plain.
+void test_wide_split_price() {
+    using Price = spec::MeasuredRoundDepth;
+    constexpr RoundWorkQuote quote{7U, 512U, 1U, 30.0, 60.0};
+    check(round_work_quote_ms(quote, 0.0) == 30.0 && round_work_quote_ms(quote, 0.5) == 45.0 &&
+          round_work_quote_ms(quote, 2.0) == 60.0 && round_work_quote_ms(quote, -1.0) == 30.0,
+          "steady price plus the clamped share of the foreground surcharge");
+    check(round_work_quote_ms(RoundWorkQuote{7U, 512U, 1U, 30.0, 0.0}, 1.0) == 30.0 &&
+          round_work_quote_ms(RoundWorkQuote{7U, 512U, 1U, 30.0, 20.0}, 1.0) == 30.0,
+          "an unmeasured or cheaper foreground round adds nothing");
+    check(foreground_amortising_rounds(256.0, 4.0) == 16.0 && foreground_amortising_rounds(8.0, 4.0) == 2.0 &&
+          foreground_amortising_rounds(2.0, 4.0) == 1.0 && foreground_amortising_rounds(0.0, 4.0) == 1.0 &&
+          foreground_amortising_rounds(64.0, 0.0) == 1.0, "foreground amortises over 1..16 rounds");
+    // 64 lanes, plain 52 ms, 260 expected tokens: K pays iff cost < 52 * 260 / 64 = 211.25 ms.
+    constexpr Price::Shape draft{7U, 64U, 448U};
+    constexpr std::array candidates{Price::Candidate{draft, 260.0, 1U, 512U}};
+    const std::array quotes{RoundWorkQuote{7U, 512U, 1U, 35.0, 300.0}};
+    const MeasuredRoundWorkBand steady{52.0, quotes, 0.0};
+    const MeasuredRoundWorkBand all_foreground{52.0, quotes, 1.0};
+    const MeasuredRoundWorkBand amortised{52.0, quotes, 1.0 / 16.0};
+    check(choose_round_work({}, {}, 64U, 1U, candidates, false, 0.0, &steady).shape == draft,
+          "steady K wins at its steady price");
+    check(choose_round_work({}, {}, 64U, 1U, candidates, false, 0.0, &all_foreground).shape.depth == 0U,
+          "charging the whole foreground entry on one round declines K (the fx_widever3 bias)");
+    check(choose_round_work({}, {}, 64U, 1U, candidates, false, 0.0, &amortised).shape == draft,
+          "the foreground entry spread over the repaying rounds keeps K");
+    WideLivePrice live;
+    check(!live.priced_plain() && !live.priced_steady(), "no served price before two samples");
+    live.observe(false, 50.0);
+    live.observe(false, 54.0);
+    live.observe(true, 40.0);
+    live.observe(true, std::numeric_limits<double>::quiet_NaN());
+    check(live.priced_plain() && live.plain_ms == 52.0 && !live.priced_steady() && live.steady_ms == 40.0,
+          "served prices average finite samples");
+    for (unsigned i = 0U; i < 6U; ++i) live.observe(true, 20.0);
+    check(live.priced_steady() && live.steady_ms > 20.0 && live.steady_ms < 23.0, "served steady price tracks recent rounds");
+    unsigned probes = 0U, first = 0U, second = 0U;
+    for (unsigned round = 1U; round <= 200U; ++round) {
+        if (!live.probe_due()) continue;
+        if (++probes == 1U) first = round;
+        else if (probes == 3U) second = round;
+    }
+    check(first == 8U && second == 25U && probes >= 2U * 4U, "declined K probes two rounds, backoff 8, 16, ... 64, never latched");
+    live.won();
+    unsigned after_win = 0U;
+    while (!live.probe_due()) ++after_win;
+    check(after_win == 7U, "a won round resets the backoff");
+}
+
 void test_resident_wide_round() {
     constexpr unsigned width = 64U;
     const ScopedLaneLimit limit(width);
@@ -2496,6 +2547,7 @@ int main() {
     test_round_work_quotes();
     test_calibrated_verify_quotes();
     test_wide_verify_prices();
+    test_wide_split_price();
     test_resident_wide_round();
     test_recorded_round_work_prices();
     test_calibrated_cohort_depth();

@@ -243,7 +243,8 @@ PreparedBf16Args bind_prepared_bf16(unsigned kv_heads, unsigned window, unsigned
 
 template <class Policy, class Lanes>
 hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, unsigned count,
-    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma);
+    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma,
+    bool filter_short = false);
 
 // Eager and captured scalar appends use the same lane arguments and combine
 // records as a prepared cohort. The device position belongs to the replay.
@@ -279,15 +280,17 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         const auto bound = args.window == 0U ? args.cache_slots : std::min(args.window, args.cache_slots);
         const auto visible = device_position ? bound : last - mask::window_lo(last, args.window) + 1U;
         wmma = wmma.for_window(args.rows, visible);
-        if (!wmma.enabled) return std::nullopt;
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
         const auto lane_splits = device_position ? splits : lane_key_splits(last, args.window);
         if (lane_splits > splits || (args.rows > 1U && lane_splits > 1U && workspace.size() / args.rows < lane_ws))
             return std::nullopt;
         PreparedSequenceLaneTable table{device_position, {}};
         if constexpr (DensePagedPieces<Policy>) table.pages = args.pages;
+        // A request can move between a singleton submission and a cohort.
+        // On this trial, both use packed flash below the same live crossover.
+        const bool filter_short = wmma.enabled && device_position && args.rows == 1U;
         return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
-                                                      workspace.data(), lane_ws, wmma);
+                                                      workspace.data(), lane_ws, wmma, filter_short);
     }
     return std::nullopt;
 }
@@ -658,7 +661,8 @@ void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::siz
 
 template <class Policy, class Lanes>
 hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, unsigned count,
-    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma) {
+    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma,
+    bool filter_short) {
     using Shape = typename Policy::Shape;
     const dim3 grid(count, base.kv_heads, splits);
     constexpr bool can_pack = packed_decode::supported<Policy> &&
@@ -670,7 +674,15 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
         if constexpr (packed_decode::wmma_supported<Policy>) {
             used_wmma = packed && wmma.admits(packed_decode::wmma_kv_form<Policy>);
             if (used_wmma) {
-                status = packed_decode::launch_wmma<Policy>(base, lanes, count, splits, stream, workspace, lane_ws, wmma);
+                status = packed_decode::launch_wmma<Policy>(base, lanes, count, splits, stream, workspace, lane_ws,
+                                                            wmma, filter_short);
+                if (status == hipSuccess && filter_short) {
+                    using ShortLanes = packed_decode::WmmaShortLanes<Lanes>;
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (packed_decode::flash<Policy, PreparedBf16Args, ShortLanes>),
+                        grid, dim3(packed_decode::threads<Policy>), 0, stream,
+                        base, (ShortLanes{lanes, wmma.independent_rows}), count, workspace, lane_ws);
+                    status = hipGetLastError();
+                }
             }
         }
         if (packed && !used_wmma) {
@@ -760,15 +772,11 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
                                                          width, stores, count, failure, stream);
         if (status != hipSuccess) return status;
         const unsigned splits = max_lane_key_splits(chunk, window);
-        auto route = wmma;
-        if (may_pack) {
-            unsigned visible = 0U;
-            for (const auto& lane : chunk)
-                visible = std::max(visible, lane.first_position - mask::window_lo(lane.first_position, window) + 1U);
-            route = hip_decode_wmma_window(route, count, visible, continues);
-        }
+        const auto route = may_pack ? hip_decode_wmma_batch(wmma, count, window, continues,
+            [&](unsigned i) { return chunk[i].first_position; }) : HipDecodeWmmaBatch{wmma};
         auto* ws = splits > 1U ? workspace.data() : nullptr;
-        status = launch_prepared_lane_attention<Policy>(base, table, count, splits, stream, ws, lane_ws, route);
+        status = launch_prepared_lane_attention<Policy>(base, table, count, splits, stream, ws, lane_ws,
+                                                        route.wmma, route.filter_short);
         if (status != hipSuccess) return status;
         begin += count;
     }
@@ -825,7 +833,7 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             }
             if constexpr (paged_kv::can_fuse<F>) paged_kv::note_hip_visit_store<F>();
         }
-        const auto launch = [&]<class Lanes>(const Lanes& block, unsigned splits, attn::HipDecodeWmma route) {
+        const auto launch = [&]<class Lanes>(const Lanes& block, unsigned splits, HipDecodeWmmaBatch route) {
             using Table = PreparedPagedLaneTable<Lanes>;
             const Table table{block};
             if (!visit_store) {
@@ -833,7 +841,8 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
                 if (status != hipSuccess) return status;
             }
             auto* ws = splits > 1U ? workspace.data() : nullptr;
-            return launch_prepared_lane_attention<Policy>(base, table, block.count, splits, stream, ws, lane_ws, route);
+            return launch_prepared_lane_attention<Policy>(base, table, block.count, splits, stream, ws, lane_ws,
+                                                            route.wmma, route.filter_short);
         };
         const bool may_pack = packed_decode::wmma_supported<Policy> && wmma.admits(F) &&
                               packed_hip_decode_attention_enabled();
@@ -849,14 +858,8 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             const auto chunk = rest.first(width);
             for (const auto& lane : chunk)
                 splits = std::max(splits, lane_key_splits(lane.position, window));
-            auto route = wmma;
-            if (may_pack) {
-                unsigned visible = 0U;
-                for (const auto& lane : chunk)
-                    visible = std::max(visible, lane.position - mask::window_lo(lane.position, window) + 1U);
-                // The host lane view describes this uploaded eager batch.
-                route = hip_decode_wmma_window(route, width, visible, continues);
-            }
+            const auto route = may_pack ? hip_decode_wmma_batch(wmma, width, window, continues,
+                [&](unsigned i) { return chunk[i].position; }) : HipDecodeWmmaBatch{wmma};
             metadata.first_row = first;
             metadata.count = width;
             const auto status = metadata.lanes ? launch(metadata, splits, route) :
@@ -945,8 +948,11 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         }();
         if (status != hipSuccess) return status;
         auto* ws = splits > 1U ? workspace.data() : nullptr;
+        const auto route = wmma.for_window(count, visible);
+        // The captured shape bounds the panel count, but live positions
+        // decide which singleton rows reach the crossover on every replay.
         status = launch_prepared_lane_attention<Policy>(
-            base, lanes, count, splits, stream, ws, lane_ws, wmma.for_window(count, visible));
+            base, lanes, count, splits, stream, ws, lane_ws, route, route.enabled);
         if (status != hipSuccess) return status;
     }
     return hipSuccess;

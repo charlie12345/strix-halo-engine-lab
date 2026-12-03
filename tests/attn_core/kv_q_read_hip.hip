@@ -5,6 +5,8 @@
 #include "paged_kv_store_fixture.hpp"
 
 #include <array>
+#include <limits>
+#include <vector>
 
 namespace {
 namespace lp = strix::lowprec;
@@ -177,6 +179,186 @@ struct WmmaPolicy : strix::attn_core::dense::PreparedBf16Policy<128U, 3U, true, 
     static constexpr float kScaleLog2 = PreparedPolicy::kScaleLog2;
     static constexpr bool kHipDecodeWmma = true;
 };
+
+template <strix::kv::Form Form, bool Paged = true>
+bool wmma_cohort_permutation() {
+    namespace dense = strix::attn_core::dense;
+    namespace grouped = strix::attn::kv_grouped_rows;
+    using strix::attn_core::PreparedGqaAttentionRows;
+    constexpr unsigned count = 64U, capacity = 16U, dim = 128U, heads = 3U, width = heads * dim;
+    constexpr unsigned page_rows = grouped::page_rows_for(Form), blocks = 17U, slots = blocks * page_rows;
+    constexpr unsigned extent = 24U;
+    constexpr grouped::Row<Form> layout{1U, dim};
+    constexpr auto stride = layout.bytes(), plane_bytes = stride * page_rows, page_bytes = 2U * plane_bytes;
+    constexpr auto scratch_size = capacity * dense::lane_workspace_floats(heads, dim);
+    constexpr auto linear_plane = std::size_t{slots} * dim;
+    static_assert(Paged || Form == strix::kv::Form::bf16);
+    const auto position = [](unsigned id) {
+        // Include unsplit rows, odd key tiles, and both sides of the crossover.
+        constexpr std::array short_positions{109U, 128U, 509U, 1024U, 1936U, 2031U, 2045U, 2046U};
+        return id < count / 2U ? short_positions[id % short_positions.size()] : 2047U + (id - count / 2U) * 3U;
+    };
+    kv_q_cases::Buffer<Runtime, std::uint8_t> prefix(blocks * page_bytes), private_pages(Paged ? count * page_bytes : 1U);
+    kv_q_cases::Buffer<Runtime, std::uintptr_t> tables(Paged ? count * blocks : 1U);
+    kv_q_cases::Buffer<Runtime, grouped::Lane> lanes(Paged ? count : 1U);
+    kv_q_cases::Buffer<Runtime, std::uint16_t> linear(Paged ? 1U : count * 2U * linear_plane);
+    std::array<dense::PreparedBf16Lane, count> linear_lanes{};
+    kv_q_cases::Buffer<Runtime, strix::state::SlotEntry> entries(count);
+    kv_q_cases::Buffer<Runtime, unsigned> descriptor(3U * count), failure(1U);
+    kv_q_cases::Buffer<Runtime, std::uint16_t> zero(dim);
+    kv_q_cases::Buffer<Runtime, float> q(count * width), k(count * dim), v(count * dim),
+        bias(count * heads * extent), sink(count * heads), output(count * width), scratch(scratch_size);
+    std::vector<float> expected(count * width);
+    const auto sample = [](unsigned i, unsigned salt) {
+        return static_cast<int>((i * 13U + salt * 29U + (i >> 5U)) % 53U) - 26;
+    };
+    std::fill_n(zero.get(), dim, std::uint16_t{0});
+    std::fill_n(prefix.get(), blocks * page_bytes, std::uint8_t{0});
+    *failure.get() = 0U;
+    for (unsigned pos = 0U; pos < slots; ++pos) {
+        for (const bool value : {false, true}) {
+            auto* row = prefix.get() + (pos / page_rows) * page_bytes + (value ? plane_bytes : 0U) +
+                (pos % page_rows) * stride;
+            const float scale = 0.006F + static_cast<float>(pos % 11U) * 0.001F;
+            if constexpr (Form == strix::kv::Form::int8_token)
+                *reinterpret_cast<float*>(layout.scales(row, 0U)) = scale;
+            for (unsigned d = 0U; d < dim; ++d) {
+                const int code = sample(pos * dim + d, value ? 7U : 3U);
+                if constexpr (Form == strix::kv::Form::int8_token)
+                    layout.codes(row, 0U)[d] = static_cast<std::uint8_t>(code);
+                else
+                    reinterpret_cast<std::uint16_t*>(layout.codes(row, 0U))[d] =
+                        strix::weight::scalar_float::bf16_encode(static_cast<float>(code) * scale);
+            }
+            if constexpr (!Paged)
+                std::memcpy(linear.get() + (value ? linear_plane : 0U) + pos * dim, row, stride);
+        }
+    }
+    for (unsigned id = 0U; id < count; ++id) {
+        if constexpr (Paged) {
+            auto* const table = tables.get() + id * blocks;
+            auto* const writable = private_pages.get() + id * page_bytes;
+            const unsigned block = position(id) / page_rows;
+            std::memcpy(writable, prefix.get() + block * page_bytes, page_bytes);
+            for (unsigned page = 0U; page < blocks; ++page)
+                table[page] = reinterpret_cast<std::uintptr_t>(page == block ? writable : prefix.get() + page * page_bytes);
+            entries[id] = {reinterpret_cast<std::uintptr_t>(table), 0U, 0U, blocks, 0U};
+        } else {
+            auto* const keys = linear.get() + id * 2U * linear_plane;
+            if (id != 0U) std::copy_n(linear.get(), 2U * linear_plane, keys);
+            entries[id] = {reinterpret_cast<std::uintptr_t>(keys), 0U, 0U, slots, 0U};
+        }
+    }
+    const auto pages = [&](unsigned id) { return grouped::Pages{tables.get() + id * blocks, 0U, plane_bytes, {}, page_rows}; };
+    auto* const pos = descriptor.get();
+    auto* const slot = pos + count;
+    auto* const writes = slot + count;
+    const PreparedGqaAttentionRows image{q.get(), k.get(), v.get(), bias.get(), sink.get(), output.get(), 0U, count};
+    const dense::PreparedBf16Cache cache{nullptr, nullptr, zero.get(), slots, false};
+    const strix::state::LaneView view{pos, slot, writes, entries.get(), 1U, count, count};
+    const auto wmma = strix::attn::HipDecodeWmma{true}.for_decode(true, true);
+    const auto workspace = std::span<float>(scratch.get(), scratch_size);
+    hipStream_t stream{};
+    hipGraph_t graph{};
+    hipGraphExec_t executable{};
+    Runtime::check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    Runtime::check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    // The replay carries the general window shape. The live descriptors in
+    // this fixture each name an independent BQ16 query.
+    if constexpr (Paged) {
+        const dense::PreparedPagedStepLanes replay{view, {0U, 0U}, pages(0U), slots, false};
+        Runtime::check(dense::append_prepared_paged_step_lanes<WmmaPolicy>(1U, 0U, extent, image, replay, Form,
+            zero.get(), failure.get(), stream, workspace, 0U, wmma.for_decode(true)));
+    } else {
+        const dense::PreparedBf16StepLanes replay{view, {0U, 0U}, {0U, linear_plane * sizeof(std::uint16_t)}, slots, false};
+        Runtime::check(dense::append_prepared_bf16_step_lanes<WmmaPolicy>(1U, 0U, extent, image, replay,
+            zero.get(), failure.get(), stream, workspace, 0U, wmma.for_decode(true)));
+    }
+    Runtime::check(hipStreamEndCapture(stream, &graph));
+    Runtime::check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0U));
+
+    bool identical = true;
+    for (const bool captured : {false, true}) {
+        for (unsigned repeat = 0U; repeat < 3U; ++repeat) {
+            for (unsigned row = 0U; row < count; ++row) {
+                const unsigned id = repeat < 2U ? row : (row % 2U) * (count / 2U) + row / 2U;
+                slot[row] = id;
+                pos[row] = position(id);
+                writes[row] = strix::state::kLaneWrites;
+                if constexpr (Paged) {
+                    lanes[row] = {pages(id), pos[row]};
+                } else {
+                    auto* const keys = linear.get() + id * 2U * linear_plane;
+                    linear_lanes[row] = {keys, keys + linear_plane, pos[row], slots, 0U};
+                }
+                const auto fill = [&](float* dst, unsigned cols, unsigned salt, float scale) {
+                    for (unsigned i = 0U; i < cols; ++i)
+                        dst[row * cols + i] = static_cast<float>(sample(id * cols + i, salt)) * scale;
+                };
+                fill(q.get(), width, 11U, 0.03F);
+                fill(k.get(), dim, 23U, 0.02F);
+                fill(v.get(), dim, 29U, 0.01F);
+                fill(bias.get(), heads * extent, 31U, 0.003F);
+                fill(sink.get(), heads, 37U, 0.005F);
+            }
+            *failure.get() = 0U;
+            std::fill(workspace.begin(), workspace.end(), -555.0F - static_cast<float>(repeat));
+            std::fill_n(output.get(), count * width, std::numeric_limits<float>::quiet_NaN());
+            if (captured) {
+                Runtime::check(hipGraphLaunch(executable, stream));
+            } else if constexpr (Paged) {
+                Runtime::check(dense::append_prepared_paged_lanes<WmmaPolicy, true>(1U, 0U, extent,
+                    image, cache, {lanes.get(), count}, Form, failure.get(), stream, workspace,
+                    {lanes.get(), 0U, plane_bytes, 0U, count}, wmma));
+            } else {
+                Runtime::check(dense::append_prepared_bf16_lanes<WmmaPolicy>(1U, 0U, extent, image, linear_lanes,
+                    zero.get(), failure.get(), stream, workspace, wmma));
+            }
+            Runtime::check(hipStreamSynchronize(stream));
+            identical = identical && *failure.get() == 0U;
+            for (unsigned row = 0U; row < count; ++row) {
+                const auto* const actual = output.get() + row * width;
+                auto* const reference = expected.data() + slot[row] * width;
+                if (!captured && repeat == 0U) {
+                    identical = identical && std::all_of(actual, actual + width, [](float x) { return std::isfinite(x); });
+                    std::copy_n(actual, width, reference);
+                } else if (std::memcmp(reference, actual, width * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "WMMA lane differs form=%s layout=%s replay=%u repeat=%u slot=%u position=%u\n",
+                        strix::kv::name(Form).data(), Paged ? "paged" : "linear", captured ? 1U : 0U, repeat, slot[row], pos[row]);
+                    identical = false;
+                    break;
+                }
+            }
+        }
+    }
+    Runtime::check(hipGraphExecDestroy(executable));
+    Runtime::check(hipGraphDestroy(graph));
+    // Rows 0 and 1 of the permuted image straddle the crossover. Check the
+    // same row when a scheduler submits its request separately.
+    for (unsigned row = 0U; row < 2U; ++row) {
+        const PreparedGqaAttentionRows solo{q.get() + row * width, k.get() + row * dim, v.get() + row * dim,
+            bias.get() + row * heads * extent, sink.get() + row * heads, output.get(), pos[row], 1U};
+        for (const bool device_step : {false, true}) {
+            const auto* device_position = device_step ? pos + row : nullptr;
+            const auto splits = dense::lane_key_splits(pos[row], 0U);
+            if constexpr (Paged) {
+                Runtime::check(dense::append_prepared_paged_rows<WmmaPolicy, true>(1U, 0U, extent, solo, cache,
+                    pages(slot[row]), Form, failure.get(), stream, workspace, splits, device_position, {}, false,
+                    wmma.for_decode(true)));
+            } else {
+                const auto& lane = linear_lanes[row];
+                const dense::PreparedBf16Cache stored{lane.keys, lane.values, zero.get(), slots, false};
+                Runtime::check(dense::append_prepared_bf16<WmmaPolicy, true>(1U, 0U, extent, solo, stored,
+                    failure.get(), stream, workspace, splits, device_position, false, wmma.for_decode(true)));
+            }
+            Runtime::check(hipStreamSynchronize(stream));
+            identical = identical && *failure.get() == 0U &&
+                std::memcmp(expected.data() + slot[row] * width, output.get(), width * sizeof(float)) == 0;
+        }
+    }
+    Runtime::check(hipStreamDestroy(stream));
+    return identical;
+}
 
 template <class Policy = PreparedPolicy>
 bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U, unsigned window = 257U,
@@ -447,6 +629,17 @@ int main(int argc, char** argv) {
         if (exact.enabled || !prepared_row_pages<WmmaPolicy>(strix::kv::Form::bf16, false, 4160U, 0U, exact) ||
             !prepared_row_pages<WmmaPolicy>(strix::kv::Form::bf16, false, 512U, 257U, exact)) return 1;
         std::puts("prepared EXACT BF16 cohort, scalar and replay bits PASS");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--wmma-c64-fixture") == 0) {
+        namespace dense = strix::attn_core::dense;
+        const std::string_view arch(props.gcnArchName);
+        if (!native || arch.substr(0U, arch.find(':')) != "gfx1151") return 77;
+        if (!dense::packed_hip_decode_attention_enabled() || !dense::hip_paged_int8_read_enabled()) return 77;
+        if (!wmma_cohort_permutation<strix::kv::Form::bf16, false>() ||
+            !wmma_cohort_permutation<strix::kv::Form::bf16>() ||
+            !wmma_cohort_permutation<strix::kv::Form::int8_token>()) return 1;
+        std::puts("WMMA C64 unchanged and permuted cohort bits PASS (linear/paged BF16, paged INT8, eager/replay)");
         return 0;
     }
     if (argc == 2 && (std::strcmp(argv[1], "--wmma-fixture") == 0 ||

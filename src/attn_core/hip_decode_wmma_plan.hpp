@@ -1,21 +1,40 @@
 #pragma once
 
+#include "masks.hpp"
 #include "strix/attn/hip_decode_wmma.hpp"
 
 namespace strix::attn_core {
 
-// Host metadata can bound the width per cache before enqueue. Replay
-// descriptors can instead choose the panel count from the current window.
-template <class ContinuesWindow>
-inline attn::HipDecodeWmma hip_decode_wmma_window(attn::HipDecodeWmma wmma, unsigned count,
-                                                  unsigned visible_keys, ContinuesWindow continues_window) {
-    if (!wmma.enabled || count == 0U) return wmma;
-    unsigned longest = 1U, rows = 1U;
-    for (unsigned row = 1U; row < count; ++row) {
-        rows = continues_window(row) ? rows + 1U : 1U;
-        if (rows > longest) longest = rows;
+// Single-query admission uses the row's visible span, including on replay.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr bool hip_decode_wmma_short(unsigned position, unsigned window) {
+    return position - mask::window_lo(position, window) < attn::HipDecodeWmma::min_decode_keys - 1U;
+}
+
+struct HipDecodeWmmaBatch {
+    attn::HipDecodeWmma wmma;
+    bool filter_short = false;
+};
+
+// The host can omit empty launches when it knows every window in the batch.
+// A verify window always uses WMMA; a singleton uses its own visible keys.
+template <class ContinuesWindow, class Position>
+inline HipDecodeWmmaBatch hip_decode_wmma_batch(attn::HipDecodeWmma wmma, unsigned count, unsigned window,
+                                                ContinuesWindow continues_window, Position position) {
+    unsigned longest = 0U;
+    bool has_short = false;
+    for (unsigned first = 0U; first < count;) {
+        unsigned rows = 1U;
+        while (!wmma.independent_rows && rows < count - first && continues_window(first + rows)) ++rows;
+        if (rows == 1U && hip_decode_wmma_short(position(first), window)) has_short = true;
+        else if (rows > longest) longest = rows;
+        first += rows;
     }
-    return wmma.for_window(longest, visible_keys);
+    wmma.enabled = wmma.enabled && longest != 0U;
+    wmma.max_window_rows = longest;
+    return {wmma, wmma.enabled && has_short};
 }
 
 // End an eager launch at a window boundary when the preceding windows

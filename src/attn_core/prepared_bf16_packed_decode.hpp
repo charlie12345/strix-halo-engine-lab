@@ -2,6 +2,7 @@
 
 #include "decode_lane_tile.hpp"
 #include "dense_flash_prefill.hpp"
+#include "hip_decode_wmma_plan.hpp"
 #include "hip_paged_lowbit_read.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
@@ -46,6 +47,18 @@ inline constexpr unsigned waves = 1U + (Policy::Shape::frags - 1U) / value_fragm
 
 template <class Policy>
 inline constexpr unsigned threads = wave_width * waves<Policy>;
+
+// Select the incumbent flash only for singleton windows below the WMMA
+// crossover. The WMMA launch owns padding in a mixed dispatch.
+template <class Lanes>
+struct WmmaShortLanes : Lanes {
+    static constexpr bool kWmmaShortSingletons = true;
+    bool independent;
+
+    __device__ bool continues_window(unsigned index) const {
+        return !independent && Lanes::continues_window(index);
+    }
+};
 
 template <class Policy>
 inline constexpr bool lowbit_paged = [] {
@@ -137,13 +150,24 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     constexpr unsigned VF = F < value_fragments ? F : value_fragments;
     constexpr auto operand = tile::Operand::bf16;
     const unsigned first = blockIdx.x, kv_head = blockIdx.y, split = blockIdx.z;
-    const unsigned rows = DecodeLaneTile::count<columns / G>(first, count, [&](unsigned i) {
-        return lanes.continues_window(i);
-    });
+    const unsigned rows = [&] {
+        if constexpr (requires { Lanes::kWmmaShortSingletons; }) {
+            if (!prepared_lane_reads(lanes, first) || (first != 0U && lanes.continues_window(first)) ||
+                (first + 1U < count && lanes.continues_window(first + 1U))) return 0U;
+            return 1U;
+        } else {
+            return DecodeLaneTile::count<columns / G>(first, count, [&](unsigned i) {
+                return lanes.continues_window(i);
+            });
+        }
+    }();
     if (rows == 0U || skip_unreadable_prepared_lane<Policy>(base, lanes, first)) return;
 
     auto args = prepared_lane_args<Policy>(base, lanes, first);
     args.rows = rows;
+    if constexpr (requires { Lanes::kWmmaShortSingletons; }) {
+        if (!hip_decode_wmma_short(args.first_position, args.window)) return;
+    }
     if (!Policy::valid(args)) {
         if (threadIdx.x == 0U && split == 0U) atomicOr(base.failure, 2U);
         return;

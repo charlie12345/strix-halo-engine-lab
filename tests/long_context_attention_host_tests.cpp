@@ -228,6 +228,9 @@ void test_hip_decode_wmma_policy() {
     static_assert(turbo.for_decode(true).enabled && !turbo.for_decode(false).enabled);
     static_assert(!turbo.for_window(1U, 2047U).enabled && turbo.for_window(1U, 2048U).enabled);
     static_assert(turbo.for_window(2U, 128U).enabled);
+    static_assert(!turbo.for_decode(true, true).for_window(64U, 2047U).enabled);
+    static_assert(ac::hip_decode_wmma_short(2046U, 0U) && !ac::hip_decode_wmma_short(2047U, 0U));
+    static_assert(ac::hip_decode_wmma_short(32767U, 2047U) && !ac::hip_decode_wmma_short(32767U, 2048U));
     static_assert(!HipDecodeWmma::resolve(Name::standard, "gfx1151", true).for_window(8U, 4096U).enabled);
 
     using Tile = ac::HipDecodeWmmaTile<3U>;
@@ -245,9 +248,25 @@ void test_hip_decode_wmma_policy() {
     require(ac::hip_decode_wmma_chunk(8U, 23U, continues) == 2U, "eager chunk must keep the next verify window intact");
     require(ac::hip_decode_wmma_chunk(8U, 13U, [&](unsigned i) { return continues(10U + i); }) == 8U,
             "a window taller than the eager workspace must make progress");
-    const auto verify = ac::hip_decode_wmma_window(turbo, 10U, 257U, continues);
-    require(verify.enabled && verify.max_window_rows == 8U, "launch bound is the longest same-cache window");
-    require(!ac::hip_decode_wmma_window(turbo, 2U, 257U, continues).enabled, "short independent lanes use the incumbent");
+    const auto position = [](unsigned i) { return 256U + i; };
+    const auto verify = ac::hip_decode_wmma_batch(turbo, 10U, 257U, continues, position);
+    require(verify.wmma.enabled && verify.wmma.max_window_rows == 8U && verify.filter_short,
+            "short singleton routes stay separate from the neighboring verify window");
+    require(!ac::hip_decode_wmma_batch(turbo, 2U, 257U, continues, position).wmma.enabled,
+            "short independent lanes use the incumbent");
+    // Four 16-row scratch slices, first grouped by context and then interleaved.
+    constexpr auto separate = [](unsigned) { return false; };
+    for (const bool interleaved : {false, true}) {
+        for (unsigned first = 0U; first < 64U; first += 16U) {
+            const auto context = [&](unsigned i) {
+                const auto row = first + i;
+                return (interleaved ? row % 2U == 0U : row < 32U) ? 2046U : 2047U;
+            };
+            const auto batch = ac::hip_decode_wmma_batch(turbo, 16U, 0U, separate, context);
+            require(batch.wmma.enabled == (interleaved || first >= 32U) && batch.filter_short == interleaved &&
+                    batch.wmma.max_window_rows <= 1U, "scratch slices cannot promote short singleton windows");
+        }
+    }
     std::puts("HIP_DECODE_WMMA_POLICY PASS");
 }
 

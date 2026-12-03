@@ -45,7 +45,7 @@ inline void note_hip_decode_wmma() {
     constexpr auto panels = Mode == WmmaPanels::one ? "bq16" :
         Mode == WmmaPanels::two ? "bq32" : "window-bq16-or-bq32";
     static const int receipt = std::fprintf(stderr,
-        "strix-hip-decode-wmma/v2 identity=%s kv=%s panel_policy=%s event=enqueue\n",
+        "strix-hip-decode-wmma/v3 identity=%s kv=%s panel_policy=%s event=enqueue\n",
         attn::HipDecodeWmma::identity, Form == kv::Form::int8_token ? "int8" : "bf16", panels);
     static_cast<void>(receipt);
 }
@@ -61,7 +61,8 @@ inline constexpr bool wmma_contiguous_window = [] {
 // each wave processes alternating 16-key tiles of the same split.
 template <WmmaPanels Mode, class Policy, class BaseArgs, class Lanes>
 __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
-    BaseArgs base, Lanes lanes, unsigned count, float* workspace, std::size_t lane_ws) {
+    BaseArgs base, Lanes lanes, unsigned count, float* workspace, std::size_t lane_ws,
+    bool singletons, bool filter_short) {
     using S = typename Policy::Shape;
     using Tile = HipDecodeWmmaTile<S::group>;
     constexpr unsigned D = S::dim, G = S::group, F = S::frags;
@@ -70,7 +71,7 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
     constexpr unsigned key_tiles = Mode == WmmaPanels::two ? 1U : 2U;
     constexpr auto operand = tile::Operand::bf16;
     constexpr bool int8 = wmma_kv_form<Policy> == kv::Form::int8_token;
-    constexpr bool direct_keys = int8 && Mode == WmmaPanels::one;
+    constexpr bool direct_key_storage = int8 && Mode == WmmaPanels::one;
     static_assert(wmma_supported<Policy> && columns == attn::HipDecodeWmma::panel_queries);
     const unsigned kv_head = blockIdx.y, split = blockIdx.z;
     constexpr bool contiguous = wmma_contiguous_window<Lanes>;
@@ -80,6 +81,7 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
             const unsigned remaining = count - first;
             return remaining < Tile::tile_rows ? remaining : Tile::tile_rows;
         } else {
+            if (singletons) return 1U;
             return Tile::count(first, count, [&](unsigned i) { return lanes.continues_window(i); });
         }
     }();
@@ -87,6 +89,12 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
 
     auto args = prepared_lane_args<Policy>(base, lanes, first);
     args.rows = rows;
+    if (filter_short && rows == 1U && hip_decode_wmma_short(args.first_position, args.window)) {
+        // A singleton tile can also be the tail of a multi-tile verify window.
+        // Its fallback launch sees the whole window and will skip that row.
+        const bool verify_tail = !singletons && first != 0U && lanes.continues_window(first);
+        if (!verify_tail) return;
+    }
     if (!Policy::valid(args)) {
         if (threadIdx.x == 0U && split == 0U) atomicOr(base.failure, 2U);
         return;
@@ -108,6 +116,7 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
     const unsigned wave = threadIdx.x / wave_width;
     const unsigned lane = threadIdx.x % wave_width, column = lane % columns, half = lane / columns;
     const bool two_panels = Mode == WmmaPanels::two || (Mode == WmmaPanels::per_window && Tile::uses_two_panels(rows));
+    const bool direct_keys = int8 && !two_panels;
     const unsigned query_index = (two_panels ? wave * columns : 0U) + column;
     const unsigned key_wave = two_panels ? 0U : wave;
     const unsigned row = query_index / G, head = kv_head * G + query_index % G;
@@ -118,7 +127,7 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
     const unsigned lo = mask::window_lo(position, window);
 
     struct KvTile {
-        tile::U4 k[direct_keys ? 1U : columns * pieces];
+        tile::U4 k[direct_key_storage ? 1U : columns * pieces];
         alignas(16) std::uint16_t v[D * columns];
         float key_scale[int8 ? columns : 1U], value_scale[int8 ? columns : 1U];
     };
@@ -166,8 +175,9 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
             for (unsigned i = worker; i < columns * pieces; i += workers) {
                 const unsigned key = i / pieces, piece = i % pieces;
                 const auto [key_piece, value_piece] = load(key, piece);
-                if constexpr (!direct_keys)
-                    kv_tile.k[tile::piece_slot(key, piece, pieces)] = key_piece;
+                if constexpr (!direct_key_storage) {
+                    if (!direct_keys) kv_tile.k[tile::piece_slot(key, piece, pieces)] = key_piece;
+                }
                 stage_value_piece(kv_tile.v, key, piece, value_piece);
             }
         };
@@ -186,8 +196,8 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
                             kv_tile.value_scale[key] = value_head.scale;
                         }
                         const auto v = value_head.template load_unscaled<tile::U4>(piece * 8U);
-                        if constexpr (direct_keys) return {{}, v};
-                        else return {key_head.template load_unscaled<tile::U4>(piece * 8U), v};
+                        if (direct_keys) return {{}, v};
+                        return {key_head.template load_unscaled<tile::U4>(piece * 8U), v};
                     } else {
                         const auto load = [&](const std::uint8_t* src) -> tile::U4 {
                             return src ? reinterpret_cast<const tile::U4*>(page.layout.codes(src, kv_head))[piece]
@@ -209,15 +219,21 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
         // Every lane in an active wave participates in WMMA and the shuffles.
         if (t < last_tile) {
             auto logits = [&] {
-                if constexpr (direct_keys) {
-                    // One query panel consumes each key tile. Keep K out of
-                    // LDS and use the incumbent's direct score fragment order.
-                    const auto page = Policy::read_kv_tile_pieces(args, key_begin, kv_head);
+                const auto direct_score = [&]<class P>() {
+                    // BQ16 uses the same direct fragment order in both
+                    // dedicated and mixed-window launches.
+                    const auto page = P::read_kv_tile_pieces(args, key_begin, kv_head);
                     const auto key = HipPagedInt8Head::bind(page.layout, wmma_page_row(page, column, false), kv_head);
                     return score<F, true>(query, [&](unsigned d, bool) {
                         return key.template load_unscaled<tile::U4>(d);
                     }, lane);
+                };
+                if constexpr (direct_key_storage) {
+                    return direct_score.template operator()<Policy>();
                 } else {
+                    if constexpr (int8 && Mode == WmmaPanels::per_window) {
+                        if (direct_keys) return direct_score.template operator()<Policy>();
+                    }
                     tile::Acc even_score = tile::acc_zero(), odd_score = tile::acc_zero();
 #pragma unroll 1
                     for (unsigned f = 0U; f < F; f += 2U) {
@@ -358,19 +374,22 @@ __global__ __launch_bounds__(2U * wave_width) void flash_wmma(
 
 template <class Policy, class BaseArgs, class Lanes>
 hipError_t launch_wmma(BaseArgs base, Lanes lanes, unsigned count, unsigned splits, hipStream_t stream,
-                       float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma = {}) {
+                       float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma,
+                       bool filter_short = false) {
     if (count == 0U) return hipSuccess;
     using Tile = HipDecodeWmmaTile<Policy::Shape::group>;
     const unsigned grid_rows = wmma_contiguous_window<Lanes> ? 1U + (count - 1U) / Tile::tile_rows : count;
     const dim3 grid(grid_rows, base.kv_heads, splits);
+    const unsigned max_rows = wmma_contiguous_window<Lanes> || wmma.max_window_rows == 0U
+        ? count : wmma.max_window_rows;
     const auto launch = [&]<WmmaPanels Mode> {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_wmma<Mode, Policy, BaseArgs, Lanes>),
-                            grid, dim3(2U * wave_width), 0, stream, base, lanes, count, workspace, lane_ws);
+                            grid, dim3(2U * wave_width), 0, stream, base, lanes, count, workspace, lane_ws,
+                            max_rows == 1U, filter_short);
         const auto status = hipGetLastError();
         if (status == hipSuccess) note_hip_decode_wmma<wmma_kv_form<Policy>, Mode>();
         return status;
     };
-    const unsigned max_rows = wmma.max_window_rows == 0U ? count : wmma.max_window_rows;
     if (!Tile::uses_two_panels(max_rows)) return launch.template operator()<WmmaPanels::one>();
     if constexpr (wmma_contiguous_window<Lanes>) {
         const unsigned tail = 1U + (count - 1U) % Tile::tile_rows;

@@ -8,7 +8,8 @@ namespace strix::attn {
 struct HipDecodeWmma {
     static constexpr unsigned panel_queries = 16U;
     static constexpr unsigned query_pack = 2U * panel_queries;
-    static constexpr auto identity = "attn.hip.decode-wmma-bq32@2";
+    static constexpr auto identity = "attn.hip.decode-wmma-bq32@3";
+    static constexpr unsigned min_decode_keys = 2048U;
 
     bool enabled = false;
     bool independent_rows = false;
@@ -30,10 +31,9 @@ struct HipDecodeWmma {
     // For ordinary one-row decode, reserve the trial for long key spans.
     // Independent queries share no window: each one packs as a single row.
     [[nodiscard]] constexpr HipDecodeWmma for_window(unsigned rows, unsigned visible_keys) const {
-        constexpr unsigned min_decode_keys = 2048U;
         auto result = *this;
-        result.enabled = enabled && (rows > 1U || visible_keys >= min_decode_keys);
         result.max_window_rows = independent_rows ? 1U : rows;
+        result.enabled = enabled && (result.max_window_rows > 1U || visible_keys >= min_decode_keys);
         return result;
     }
 };

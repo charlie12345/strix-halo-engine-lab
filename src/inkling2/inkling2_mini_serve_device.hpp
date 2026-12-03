@@ -484,7 +484,7 @@ inline MiniServeCohort make_mini_device_cohort(
         }
         chunk_rows = admitted.chunk;
         return std::move(admitted.service);
-    });
+    }, arithmetic);
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
     const auto admitted_lane_policy = serve::admit_served_lane_policy(lane_policy, *cohort, packed_decode, resident_block);

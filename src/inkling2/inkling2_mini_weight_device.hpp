@@ -4,6 +4,8 @@
 #include "inkling2_mini_weight_options.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/serve/resident_arithmetic.hpp"
+#include "strix/weight/sp4_split_k_profile.hpp"
 #include "strix/model_content_hash.hpp"
 
 #include <algorithm>
@@ -141,11 +143,13 @@ inline void require_mini_calibrated_cli_slot(const MiniLowBitRows& lowbit, std::
 template <class Load>
 auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, profile::Name tier,
                        const MiniWeightOptions& options, const weight::WeightLoadScope& scope,
-                       weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load) {
+                       weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load,
+                       serve::ResidentArithmeticPolicy served_arithmetic = {}) {
     const bool lowbit = mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage);
     const auto resolution = profile::resolve(kMiniProfile, options.tier);
     const auto arithmetic = core::resident_lowbit_arithmetic(resolution);
-    const bool sp4_split_k = weight::sp4_split_k_enabled(resolution);
+    const bool sp4_split_k = served_arithmetic.allow_width_dependent_trial(weight::sp4_split_k_enabled(resolution),
+        weight::kSp4SplitKLever.env, std::cerr);
     if (sp4_split_k && (plan.storage != weight::kSP4TWeightStorage || scope.backend != weight::Backend::hip))
         throw std::invalid_argument("STRIX_SP4_SPLIT_K requires HIP resident SP4T attention weights");
     const auto group_scale_storage = [](weight::FormatId storage) {

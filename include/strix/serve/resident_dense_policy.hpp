@@ -143,6 +143,12 @@ struct ResidentDensePolicy {
                        router, resident_cuda_controller_band(), receipts, device);
     }
 
+    [[nodiscard]] static ResidentDensePolicy for_resident_width(profile::all_on::Tier tier, bool hip, unsigned rows,
+            std::span<const profile::DecodeWidthBand> receipts = {}, std::string_view device = {}) {
+        const auto minimum = hip ? short_rows + 1U : kCudaControllerMinRows;
+        return rows >= minimum ? from_env(tier, hip, receipts, device) : ResidentDensePolicy{};
+    }
+
     // The HIP tight-row dot and the CUDA FP32 router have their own reduction order.
     [[nodiscard]] constexpr bool prefers_candidate(unsigned rows) const {
         return candidate && (rows > short_rows || (hip && rows == short_rows));

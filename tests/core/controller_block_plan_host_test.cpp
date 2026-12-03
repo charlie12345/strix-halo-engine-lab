@@ -3,6 +3,7 @@
 #include "cuda/core/dense/controller_block_cuda_plan.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 
+#include <sstream>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -90,6 +91,17 @@ void expect(const char* name, bool got, bool want) {
 }  // namespace
 
 int main() {
+    for (const bool hip : {false, true}) {
+        const auto narrow_rows = hip ? serve::ResidentDensePolicy::short_rows : serve::kCudaControllerMinRows - 1U;
+        auto policy = serve::ResidentDensePolicy::for_resident_width(Tier::fast, hip, narrow_rows);
+        std::ostringstream receipts;
+        policy.bind_arithmetic(serve::ResidentArithmeticPolicy::served(strix::profile::Name::fast, hip), receipts);
+        expect("narrow width keeps dense, router and controller bands off",
+               !policy.candidate && policy.cuda_band == DenseBand::off &&
+               policy.cuda_router == RouterBand::off && policy.cuda_controller == ControllerBand::off, true);
+        expect("narrow width still receives the served mixed-round arithmetic",
+               policy.arithmetic.mixed_kind(Kind::decode) == (hip ? Kind::decode : Kind::verify), true);
+    }
     constexpr unsigned width = 2304U, rank = 64U, rows = 8U;
     // 64-byte aligned arena: rows [rows][width] regions, the weights and the scale, all disjoint.
     alignas(64) static unsigned char arena[16U * 1024U * 1024U];

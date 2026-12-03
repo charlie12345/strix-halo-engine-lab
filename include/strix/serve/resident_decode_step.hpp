@@ -164,7 +164,7 @@ struct ResidentDecodeStepPlan {
             return "unknown"sv;
         };
         constexpr std::array controller_bands{"off"sv, "17..128"sv, "17..32"sv, "33..64"sv, "65..128"sv};
-        const auto grouped = members.grouped_moe.active_identity(members.grouped_moe.min_rows);
+        const auto grouped = members.grouped_moe.min_rows == 0U ? "off"sv : members.grouped_moe.identity();
         const auto& tensors = members.tensors;
         const auto head_id = tensors.head == lowprec::TensorWeight::int8_row &&
             tensors.head_activation == lowprec::TensorActivationPolicy::fixed_int8 ? kResidentFixedInt8HeadIdentity :
@@ -180,7 +180,7 @@ struct ResidentDecodeStepPlan {
             {"head_activation", tensors.head == lowprec::TensorWeight::bf16
                 ? "bf16"sv : activation(tensors.head_activation_policy())},
             {"attention_qkvr_weight", image(tensors.qkvr)}, {"attention_o_weight", image(tensors.wo)},
-            {"attention_activation", tensors.attention() ? activation(tensors.attention_activation_policy()) : "bf16"sv},
+            {"attention_activation", tensors.attention() ? activation(tensors.attention_activation) : "bf16"sv},
             {"attention_projection", !tensors.attention() ? "bf16"sv :
                 tensors.attention_policy().retain_bf16() ? "tensor-decode-verify/bf16-prefill"sv : "tensor-all-phases"sv},
             {"attention_scan", members.scan},

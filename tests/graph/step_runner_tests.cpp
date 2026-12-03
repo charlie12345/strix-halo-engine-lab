@@ -152,6 +152,30 @@ void replay_windows() {
     check(!rt.tapes[1] && runner.policy().failed(2), "partially recorded graph was retained");
 }
 
+void replay_cohort_epilogues() {
+    ex::StepGraphRunner<Runtime::Tape*, ex::BasicWidthReplayPolicy<4U>> runner;
+    Runtime rt;
+    Runtime::Tape picks{}, scores{};
+    auto* destination = &picks;
+    auto work = [&] { return destination; };
+    const std::array lanes{ex::CohortLane{0U, 1U, 2U}, ex::CohortLane{1U, 3U, 4U}};
+    const auto full = ex::make_cohort_step(lanes, 2U, 2U, 8U);
+    const auto padded = ex::make_cohort_step(std::span(lanes).first(1U), 2U, 2U, 8U);
+    check(runner.run(rt, 0, true, true, padded, destination, work), "padded picks capture");
+    destination = &scores;
+    check(runner.run(rt, 0, true, true, full, destination, work, 2U), "scored capture");
+    destination = &picks;
+    check(runner.run(rt, 0, true, true, full, destination, work) && picks == Runtime::Tape{3U, 7U},
+          "score entry evicted greedy picks from the bucket");
+    runner.erase(rt, 2U);
+    destination = &scores;
+    check(runner.run(rt, 0, true, true, padded, destination, work, 2U) && rt.records == 2U,
+          "dropping a bucket entry affected its peer");
+    destination = &picks;
+    check(runner.run(rt, 0, true, true, full, destination, work) && rt.records == 3U,
+          "dropped startup entry did not lazily capture again");
+}
+
 void replay_stream_programs() {
     ex::StepGraphRunner<Runtime::Tape*> runner{ex::StreamGraphPrograms{{2U, 1U}}};
     Runtime rt;
@@ -356,6 +380,7 @@ int main() try {
     native_inventory();
     count_submissions();
     replay_windows();
+    replay_cohort_epilogues();
     replay_stream_programs();
     replay_wide_table();
     keyed_widths();

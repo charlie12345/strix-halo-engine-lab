@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <sstream>
 #include <cmath>
 #include <cstdio>
 #include <string_view>
@@ -366,6 +367,16 @@ void resolver() {
             assert(fast.row_split == enabled && turbo.row_split == enabled);
             assert(fast.layout == (enabled ? candidate : PreparedDecodeLanes::four_rows) && turbo.layout == candidate);
             assert(!strix::serve::resolve_resident_cuda_decode_attention(Name::fast, false, both).row_split);
+            assert(strix::serve::resolve_resident_cuda_decode_attention(Name::turbo, false, both).layout == candidate);
+            strix::profile::process_declines().clear();
+            std::ostringstream receipt;
+            for (const auto tier : {Name::fast, Name::turbo}) {
+                const auto declined = strix::serve::resolve_resident_cuda_decode_attention(tier, false, both,
+                                                                                           true, &receipt);
+                assert(!declined.row_split && declined.layout == PreparedDecodeLanes::four_rows);
+            }
+            assert(receipt.str().find("requested=row_split effective=four_rows") != std::string::npos);
+            assert(strix::profile::process_declines().snapshot().size() == 1U);
         }
     }
 }

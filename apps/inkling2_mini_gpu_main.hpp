@@ -380,9 +380,28 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
     if (!options.dflash && tensor_formats.w6_draft_head)
         throw std::invalid_argument("the W6 draft head gate requires --dflash DIR");
+    const auto arithmetic = options.decode_step.enabled
+        ? serve::ResidentArithmeticPolicy::served(options.tier.profile, kMiniHipSchedule) : serve::ResidentArithmeticPolicy{};
+    lowprec::GroupedDecodeCapability step_grouped;
+    if (options.decode_step.enabled) {
+        const auto caps = mini_integer::device_caps();
+        options.decode_step.require_native(caps.device == lowprec::Device::sm_120);
+        // Head / attention arithmetic is the shared served policy (fx_idstab: tensor_formats carries
+        // head_activation / attention_activation); the step only binds the width-dependent trials.
+        tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(
+            tensor_formats.wide_bf16_head, kMiniWideBf16Head, std::cerr);
+        if (mini_wide_grouped_moe(options.tier))
+            step_grouped = arithmetic.bind_grouped_decode(
+                lowprec::grouped_decode_capability(caps, mini_cuda_fixed_grouped_moe(options.tier)),
+                kMiniWideGroupedMoe, std::cerr);
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+        if (step_program) throw std::invalid_argument("the resident decode-step gate requires the resident decoder");
+#endif
+    }
     if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16) {
         const auto* draft = options.tier.find(kMiniTensorDraft);
-        if (tensor_formats.drafter != lowprec::TensorWeight::int8_row || !draft || draft->status != profile::Status::set)
+        if (!options.decode_step.enabled && (tensor_formats.drafter != lowprec::TensorWeight::int8_row ||
+            !draft || draft->status != profile::Status::set))
             throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
         tensor_formats.drafter = lowprec::TensorWeight::bf16;
     }
@@ -423,6 +442,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     const auto max_rows = std::min(options.generation.prefill_chunk, prefix_positions);
     const auto load_start = session::CliClock::now();
     MiniDecoderLevers levers;
+    serve::ResidentDensePolicy step_dense;
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
         bind_startup_expert_image(options, device);
@@ -437,8 +457,13 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             mini_expert_nvfp4_policy(options.tier).value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
             mini_expert_affine4_dir(options.tier, checkpoint), false, false, mini_expert_width_trial(options.tier));
         decoder->set_request_expert_weights(mini_expert_width_trial(options.tier));
+        if (options.decode_step.enabled) {
+            decoder->bind_decode_step(options.decode_step);
+            decoder->set_wide_grouped_decode(step_grouped);
+            decoder->keep_prefill_grouped();
+        }
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
-        decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product);
+        step_dense = decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product, arithmetic);
 #if defined(__HIPCC__)
         if (mini_hip_register_grouped_moe(options.tier)) {
             const auto* bound = device::hip_bound();
@@ -456,16 +481,27 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     });
     auto& decoder = *resident;
 #if !defined(__HIPCC__)
-    const bool contiguous_bf16 = !options.kv_paged && options.kv_host_tail_rows == 0U &&
-                                 mini_kv_form(options.kv) == kv::Form::bf16;
-    const auto attention = serve::resolve_resident_cuda_decode_attention(options.tier.profile, contiguous_bf16,
-                                                                          options.weights.tier.env);
-    if (mode == session::HeadGateMode::decode && attention.row_split) {
+    const auto form = mini_kv_form(options.kv);
+    const bool host_tail = options.kv_host_tail_rows != 0U;
+    const bool row_split = serve::resident_cuda_row_split_kv(form, options.kv_paged, host_tail,
+                                                            options.decode_step.attention);
+    const auto attention = serve::resolve_resident_cuda_decode_attention(options.tier.profile, row_split,
+        options.weights.tier.env, options.decode_step.attention, &std::cerr);
+    if (options.decode_step.enabled || (mode == session::HeadGateMode::decode && attention.row_split)) {
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         if (step_program) throw std::invalid_argument("row-split decode gate requires --step-graph or --no-step-graph");
 #endif
-        decoder.step_program_backend().bind_cuda_decode_attention(attention, contiguous_bf16, 1U, positions);
+        decoder.step_program_backend().bind_cuda_decode_attention(attention, row_split, 1U, positions);
     }
+    const auto* expert_bank = options.tier.find(kMiniExpertsNvfp4);
+    const serve::ResidentDecodeStepMembers step_members{tensor_formats, form, attention.identity(),
+        mini_experts_nvfp4(options.tier) && expert_bank ? std::string_view(expert_bank->value) : "checkpoint",
+        serve::controller_fusion_enabled() ? step_dense.cuda_controller : serve::ResidentCudaControllerBand::off,
+        options.kv_paged, host_tail, options.generation.packed_decode,
+        mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend), step_grouped,
+        decoder.cohort_programs().enabled && decoder.step_program_backend().programs().cohort_step_graphs(),
+        false, options.dflash != nullptr};
+    if (options.decode_step.enabled) options.decode_step.report(std::cerr, step_members, "gate");
 #endif
     if (calibration) {
         serve::capture_expert_windows(decoder, windows, calibration, std::cerr);
@@ -569,6 +605,9 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             routes = cli::gate_null_receipt(std::move(routes), decoder.gate_null_applications(), window.name);
         std::ofstream receipt(log);
         cli::write_gate_receipt(receipt, weights, routes);
+#if !defined(__HIPCC__)
+        if (options.decode_step.enabled) options.decode_step.report(receipt, step_members, "gate");
+#endif
         receipt.close();
         if (!receipt) throw std::runtime_error("could not write gate route receipt: " + log.string());
     }
@@ -812,7 +851,7 @@ int main(int argc, char** argv) {
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
-        const bool needs_resident = block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
+        const bool needs_resident = options.decode_step.enabled || block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
             tensor_formats.target() || (options.gate_manifest && tensor_formats.wide_bf16_head) ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {

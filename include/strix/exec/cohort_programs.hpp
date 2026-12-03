@@ -14,11 +14,23 @@
 #include "strix/serve/forward_graphs.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cassert>
 #include <cstdint>
 #include <string_view>
 
 namespace strix::exec {
+
+struct CohortProgramPreparation {
+    std::array<std::uint32_t, std::bit_width(kCohortTableMaxRows) + 1U> buckets{};
+    unsigned count = 0U;
+    unsigned scalar_captures = 0U;
+    std::uint64_t advance_replays = 0U;
+    std::uint64_t bytes = 0U;
+    double ms = 0.0;
+    const char* decline = nullptr;
+};
 
 struct CohortDecodeCapacity {
     std::uint32_t rows;
@@ -54,6 +66,7 @@ struct CohortProgramPolicy {
     bool capture_output = false;
     bool capture_padded_output = false;
     bool power_of_two_widths = false;
+    bool stable_decode_epilogue = false;
 
     // HIP also offers automatic cohort replay when explicit step replay is off.
     [[nodiscard]] bool capture_enabled(bool step_replay, bool auto_hip_replay) const {
@@ -68,6 +81,28 @@ struct CohortProgramPolicy {
                                                          bool padded_head_admitted) const noexcept {
         return capture_unpadded_output(rows, width) ||
             (capture_output && capture_padded_output && padded_head_admitted && rows != 0U && rows < width);
+    }
+
+    [[nodiscard]] constexpr CohortProgramKey decode_key(std::uint32_t rows, std::uint32_t width,
+        bool padded_head_admitted, bool screened, bool reads_scores, bool lowbit, bool can_advance) const noexcept {
+        if (stable_decode_epilogue) {
+            assert(rows != 0U && rows <= width);
+            // The score consumer selects an entry. Reply transport and live count never change the captured work.
+            const bool output = capture_output && (width == 1U || (capture_padded_output && padded_head_admitted));
+            return {.width = width, .step = CohortStepClass::decode,
+                .epilogue = reads_scores ? CohortEpilogue::scores : CohortEpilogue::picks,
+                .format = static_cast<std::uint64_t>(lowbit), .capture_output = output};
+        }
+        const bool output = capture_decode_output(rows, width, padded_head_admitted);
+        return {.width = width, .step = CohortStepClass::decode,
+            .epilogue = output && screened ? CohortEpilogue::picks : CohortEpilogue::scores,
+            .format = static_cast<std::uint64_t>(lowbit),
+            .profile = static_cast<std::uint64_t>(can_advance && output), .capture_output = output};
+    }
+
+    [[nodiscard]] constexpr std::uint32_t last_warm_bucket(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
+        if (!enabled || !stable_decode_epilogue || lanes == 0U || capacity == 0U) return 0U;
+        return std::min(std::bit_ceil(std::min(lanes, kCohortTableMaxRows)), std::min(capacity, kCohortTableMaxRows));
     }
 
     [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {

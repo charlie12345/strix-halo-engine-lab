@@ -42,6 +42,7 @@ struct Options {
     MiniWeightOptions weights;
     bool gate_order_null{};
     profile::Resolution tier;
+    serve::ResidentDecodeStepPlan decode_step;
     session::kv_precision::Resolution kv;
     std::optional<serve::ResidentKvMode> kv_capacity;
     unsigned kv_host_tail_rows = 0U;
@@ -121,9 +122,18 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (native && !gate && !options.forced_verify_rows && !generation.tokenize_file && !options.weights.tier.profile)
         options.weights.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     if (!generation.tokenize_file) options.weights.tier.backend = backend;
+    if (gate) {
+        options.decode_step = serve::ResidentDecodeStepPlan::resolve(
+            options.weights.tier.profile.value_or(profile::Name::standard), backend == "cuda", options.weights.tier.env);
+        options.weights.tier.env = options.decode_step.bind(std::move(options.weights.tier.env),
+            kMiniDecodeStepSettings, &std::cerr);
+        options.generation.packed_decode = options.decode_step.packed_decode(options.generation.packed_decode);
+    }
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
-    options.kv_paged = !generation.tokenize_file && mini_kv_paged(backend, options.tier.profile, options.kv_host_tail_rows, kv_request);
+    options.kv_paged = !generation.tokenize_file && mini_kv_paged(backend, options.tier.profile,
+        options.kv_host_tail_rows, kv_request, options.decode_step.paged_default(kv_request));
     options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend, options.kv_paged);
+    options.decode_step.bind_kv(options.kv, options.kv_paged);
     if (!gate && !generation.tokenize_file && !options.forced_verify_rows && !options.step_graphs.value_or(false))
         options.kv_capacity = mini_kv_capacity_candidate(backend, options.tier.profile, kv_request);
     require_mini_kv_host_tail(options.kv_host_tail_rows, backend);
@@ -186,7 +196,7 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (register_gate && (backend != "hip" || !generation.packed_decode || mini_route_prune(options.tier) ||
                           mini_integer_selection(options.tier).decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma gate requires packed HIP decode without MoE overrides");
-    mini_cli_decline_served_route(options.tier, register_gate);
+    mini_cli_decline_served_route(options.tier, register_gate, options.decode_step.enabled);
     if (options.gate_order_null && (!gate || options.tier.profile != profile::Name::standard))
         throw std::invalid_argument("--gate-order-null requires an exact gate arm");
     if (!backend.empty()) options.moe_w4a4 = admit_mini_moe_w4a4(options.tier, backend);

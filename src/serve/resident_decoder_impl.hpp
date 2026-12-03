@@ -696,6 +696,113 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
     return window_program_captures() - before;
 }
 
+#if !defined(__HIPCC__)
+namespace {
+struct CohortWarmupCaptureDeclined {};
+}
+#endif
+
+template <class Binding>
+exec::CohortProgramPreparation ResidentDecoder<Binding>::prewarm_cohort_programs(
+    unsigned lanes, const std::function<bool(std::uint64_t)>& budget) {
+#if defined(__HIPCC__)
+    (void)lanes;
+    (void)budget;
+    return {};
+#else
+    exec::CohortProgramPreparation warmed;
+    const auto start = std::chrono::steady_clock::now();
+    const auto last = cohort_policy_.last_warm_bucket(lanes, decode_rows_);
+    if (last == 0U || !backend_.programs().cohort_step_graphs() ||
+        calibrated_decode_ || has_incumbent_weight_timing()) {
+        warmed.decline = "resident route does not admit fixed cohort programs";
+        return warmed;
+    }
+    if (!budget(0U)) {
+        warmed.decline = "resident slot or prefix capacity";
+        return warmed;
+    }
+
+    // Only the startup owner calls this on an unused decoder. No scheduler or prefix store
+    // sees the synthetic token. Rebuild the slot (including its page table) after each launch.
+    const unsigned slot = 0U, token = 0U;
+    const std::span slots(&slot, 1U), ids(&token, 1U);
+    auto& owner = *slots_.front();
+    const auto& state = owner.state();
+    if (state.committed() != 0U || state.staged() || state.poisoned() || staged_window_ || async_decode_.pending())
+        throw std::logic_error("cohort prewarm requires an empty startup slot");
+    synchronize();
+    const auto baseline = device::native::memory_info().free;
+    const auto initial_advance = plain_advance_submitted_;
+    const auto bytes_used = [&] {
+        const auto free = device::native::memory_info().free;
+        return baseline - std::min(baseline, free);
+    };
+    const auto reset = [&] {
+        discard_decode_advance();
+        synchronize();
+        groups_.clear();
+        padded_groups_.clear();
+        pending_scores_ = {};
+        last_logit_rows_ = 0U;
+        reset_slot(slot);
+        synchronize();
+        // Allocation failure during this synthetic attempt must not disable later lazy advance.
+        if (async_decode_.disabled()) async_decode_ = {};
+    };
+    const auto drop = [&](unsigned width) {
+        const auto retained = warmed.count == 0U ? 0U : warmed.buckets[warmed.count - 1U];
+        backend_.programs().drop_warm_cohort_program(width, retained);
+        if (retained == 0U) {
+            async_decode_ = {};
+            warmed.scalar_captures = 0U;
+        }
+    };
+    for (unsigned width = 1U;; width = std::min(2U * width, last)) {
+        unsigned pick;
+        try {
+            auto prepare_next = []() noexcept {};
+            const bool advance = decode_step_.async_output(decode_advance_enabled());
+            if (width == 1U && backend_.programs().step_graphs()) {
+                const auto before = backend_.programs().step_graph().instantiations();
+                DecodeOverlap overlap(prepare_next, advance);
+                with_decode_overlap(overlap, [&] { decode_slots(slots, ids, std::span(&pick, 1U), false); });
+                warmed.scalar_captures = backend_.programs().step_graph().instantiations() - before;
+                reset();
+            }
+            auto& lane_state = owner.state();
+            groups_.push_back({&lane_state, {lane_state.committed(), 1U}});
+            DecodeOverlap overlap(prepare_next, advance);
+            with_decode_overlap(overlap, [&] {
+                decode_cohort(slots, ids, std::span(&pick, 1U), width, false, true);
+            });
+        } catch (const CohortWarmupCaptureDeclined&) {
+            warmed.decline = "could not capture the cohort bucket";
+        } catch (const DeviceAllocationError&) {
+            warmed.decline = "device allocation failed";
+        } catch (const std::bad_alloc&) {
+            warmed.decline = "allocation failed";
+        }
+        reset();
+        if (warmed.decline || !budget(bytes_used())) {
+            if (!warmed.decline) warmed.decline = "resident slot or prefix capacity";
+            drop(width);
+            // Driver allocations can be released at a different granularity than an executable.
+            while (warmed.count != 0U && !budget(bytes_used()))
+                drop(warmed.buckets[--warmed.count]);
+            break;
+        }
+        warmed.buckets[warmed.count++] = width;
+        if (width == last) break;
+    }
+    decode_slot_work_ = {};
+    warmed.bytes = bytes_used();
+    warmed.advance_replays = plain_advance_submitted_ - initial_advance;
+    warmed.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    return warmed;
+#endif
+}
+
 template <class Binding>
 void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
                   bool reads_scores, std::span<const std::uint8_t> score_readers) {
@@ -1241,7 +1348,7 @@ void ResidentDecoder<Binding>::embed_lanes(MutableRows output, unsigned rows, Re
 #if !defined(__HIPCC__)
 template <class Binding>
 void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
-                   std::uint32_t width, bool reads_scores) {
+                   std::uint32_t width, bool reads_scores, bool warming) {
     const auto rows = static_cast<unsigned>(slots.size());
     pending_scores_ = {};  // the cohort rewrites hidden_ and every score row it describes (last_logit_rows_)
     // Verify routing gives each packed row the decode MoE and attention arithmetic.
@@ -1267,15 +1374,17 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
     Forward forward(backend_, workspace());
     const bool can_advance = !reads_scores && reserve_decode_advance(slots, !backend_.lowbit_chunk());
-    const bool padded_tensor_head = decode_step_.head && !lanes_screened && tensor_head_w8a8(rows) && tensor_head_w8a8(width);
-    const bool capture_output = cohort_policy_.capture_decode_output(rows, width, padded_tensor_head);
+    const bool may_screen = screen_ && head_.reason == HeadReason::lever;
+    const bool padded_tensor_head = tensor_head_w8a8(width) &&
+        !(cohort_policy_.stable_decode_epilogue ? may_screen : lanes_screened);
+    // When the head can run in a padded bucket, the live rows must choose the same activation class.
+    assert(warming || !padded_tensor_head || rows == width || !cohort_policy_.stable_decode_epilogue ||
+           !cohort_policy_.capture_padded_output || tensor_head_w8a8(rows));
+    const auto key = cohort_policy_.decode_key(rows, width, padded_tensor_head, lanes_screened, reads_scores,
+                                               backend_.lowbit_chunk(), can_advance);
+    const bool capture_output = key.capture_output;
     const bool device_graph_reply = capture_output && decode_step_.graphs;
-    const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
-                                                         : exec::CohortEpilogue::scores;
-    const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
-        .epilogue = epilogue, .format = static_cast<std::uint64_t>(backend_.lowbit_chunk()),
-        .profile = static_cast<std::uint64_t>(!device_graph_reply && can_advance && capture_output),
-        .capture_output = capture_output};
+    const bool score_variant = cohort_policy_.stable_decode_epilogue && reads_scores;
     const auto enqueue_output = [this, lanes_screened](unsigned rows_to_score, bool readback) {
         if (lanes_screened) {
             greedy_.enqueue_produced_rows(rows_to_score, [&](std::uint32_t* device_tokens) {
@@ -1307,7 +1416,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
             return nullptr;
         };
         const auto captures = graphs.instantiations();
-        const bool had_failed = graphs.policy().failed(width);
+        const bool had_failed = graphs.failed(width, score_variant);
         bool head_due = false;
         AppendState::append_batch(groups_, [&] {
             if (can_advance && (launched || head_due) && !dedicated_reply) {
@@ -1345,9 +1454,10 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
             };
             launched = backend_.programs().try_bound_cohort_graph(graphs, cohort_policy_.enabled, input, [&] {
                 return cohort_lanes(slots.front(), width, table());
-            }, program, key);
+            }, program, key, false, score_variant);
             if (!launched) {
-                if (!had_failed && graphs.policy().failed(width)) {
+                if (warming) throw CohortWarmupCaptureDeclined{};
+                if (!had_failed && graphs.failed(width, score_variant)) {
                     profile::record_decline({"serve-cohort-graph", "capture", "eager", profile::DeclineOrigin::backend,
                         "model=" + std::string(Model::model_id) + " width=" + std::to_string(width),
                         "could not capture the forward program"}, std::cerr);
@@ -1366,7 +1476,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         });
         if (launched) {
             replayed = graphs.instantiations() == captures;
-            graph_nodes = graphs.nodes(width);
+            graph_nodes = graphs.nodes(width, score_variant);
             if constexpr (std::is_same_v<Input, exec::CohortTableSubmission>)
                 descriptor_bytes = input.rows.size_bytes();
             else

@@ -4,6 +4,8 @@
 #include "inkling2_mini_schedule.hpp"
 
 #include "core/gemv_rows.hpp"
+#include "serve/resident_attention_layout.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/startup_phases.hpp"
@@ -13,6 +15,7 @@
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/model_sampling.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
+#include "strix/serve/resident_kv.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
@@ -142,12 +145,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (resolved.backend == "hip" && out.packed_decode_flag && !named_packed) {
         profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
     }
-    out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env), {
-        .grouped_moe = "STRIX_INK_WIDE_GROUPED_MOE", .block_scaled_moe = "STRIX_INK_MOE_BLOCK_SCALED_DECODE",
-        .coda = "STRIX_MOE_EXPERTS_NVFP4", .head = "STRIX_INK_TENSOR_HEAD",
-        .attention = "STRIX_INK_TENSOR_ATTENTION", .drafter = "STRIX_INK_TENSOR_DRAFT",
-        .pack_queries = "STRIX_CUDA_DECODE_LANE_ROWS8", .split_attention = "STRIX_SERVE_CUDA_STEP_ATTN_SPLIT",
-    });
+    out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env),
+        kMiniDecodeStepSettings, &std::cerr);
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
@@ -508,7 +507,29 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
         [backends](const auto& selection, std::ostream& out) {
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
-            opt.decode_step.report(out);
+            if (opt.decode_step.enabled) {
+                const auto tier = resolve_mini_weight_profile(opt.weight_options, opt.weight_options.tier);
+                auto tensors = mini_tensor_weights(tier, false);
+                const auto form = mini_kv_form(opt.kv);
+                const bool tail = opt.kv_host_tail_rows != 0U;
+                const bool row_split = serve::resident_cuda_row_split_kv(form, opt.kv_paged, tail,
+                                                                       opt.decode_step.attention);
+                const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split,
+                    opt.weight_options.tier.env, opt.decode_step.attention, &out);
+                const auto* experts = tier.find(kMiniExpertsNvfp4);
+                const auto controller = serve::controller_fusion_enabled()
+                    ? opt.decode_step.controller_band(serve::resident_cuda_controller_band())
+                    : serve::ResidentCudaControllerBand::off;
+                const bool graphs = opt.decode_step.target_graphs(exec::resolve_cohort_programs().enabled &&
+                    serve::forward_graphs_enabled() && !tail && (!opt.kv_paged || serve::resident_kv_windows_supported(form, true, false)));
+                const bool advance = opt.decode_step.async_output(serve::decode_advance_enabled() && !tail &&
+                    (!opt.kv_paged || serve::extended_decode_advance_enabled()));
+                opt.decode_step.report(out, {tensors, form, attention.identity(), opt.experts_nvfp4 && experts
+                        ? std::string_view(experts->value) : "checkpoint", controller, opt.kv_paged, tail,
+                    opt.packed_decode_flag, opt.block_scaled_moe_decode,
+                    opt.wide_grouped_moe ? lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
+                        opt.cuda_fixed_grouped_moe) : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation}, "config");
+            }
             out << opt.kv.receipt() << '\n';
             out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';
             if (opt.kv_host_tail_rows != 0U)

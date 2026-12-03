@@ -710,6 +710,35 @@ void test_window_prewarm_budget() {
     test(120U, 110U, 0U, 0U, {true, false});
 }
 
+void test_cohort_prewarm_budget() {
+    struct Decoder : GreedyDecoder {
+        strix::exec::CohortProgramPolicy policy{.stable_decode_epilogue = true};
+        unsigned attempts = 0U;
+        std::uint64_t retained = 0U;
+        [[nodiscard]] const auto& cohort_programs() const { return policy; }
+        strix::exec::CohortProgramPreparation prewarm_cohort_programs(
+            unsigned lanes, const std::function<bool(std::uint64_t)>& fits) {
+            check(lanes == 4U, "warm capture ran before slot admission");
+            ++attempts;
+            check(fits(0U) && fits(49U) && !fits(51U), "warm capture did not charge existing verify graphs");
+            retained = 49U;
+            return {.buckets = {1U, 2U}, .count = 2U, .bytes = retained, .ms = 0.1,
+                    .decline = "resident slot or prefix capacity"};
+        }
+    };
+    struct Memory { std::uint64_t free, total; };
+    auto decoder = std::make_unique<Decoder>();
+    auto* raw = decoder.get();
+    FixedKvCohort<Decoder> cohort(std::move(decoder), 64U, 4U, 4U);
+    Memory memory{100U, 1000U};
+    const auto read_memory = [&] { return Memory{100U - raw->retained, 1000U}; };
+    cohort.prepare_cohort_programs({0U, 0U, 4U}, 556U, {100U, 0U}, 50U, memory, read_memory);
+    check(raw->attempts == 1U && memory.free == 51U && cohort.lanes() == 4U, "cohort warm budget shrank the slots");
+    raw->policy.stable_decode_epilogue = false;
+    cohort.prepare_cohort_programs({0U, 0U, 4U}, 556U, {100U, 0U}, 50U, memory, read_memory);
+    check(raw->attempts == 1U, "incumbent decoder tried to warm the opt-in programs");
+}
+
 struct ScoredWindowDecoder : WindowDecoder {
     std::vector<std::uint32_t> window_picks;
     [[nodiscard]] bool final_logits_supported() const { return true; }
@@ -1933,6 +1962,7 @@ int main() {
     test_prompt_group();
     test_verify_windows();
     test_window_prewarm_budget();
+    test_cohort_prewarm_budget();
     test_classic_window_and_companion_scores();
     test_lane_binding();
     test_mixed_switches_default_off();

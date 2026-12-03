@@ -6,6 +6,7 @@
 
 #include <array>
 #include <iostream>
+#include <ostream>
 #include <string_view>
 
 namespace strix::serve {
@@ -33,13 +34,14 @@ inline cuda_core::PreparedDecodeLanes cuda_decode_lane_layout(profile::Name tier
     return entry && entry->value == "1" ? Layout::packed_queries : Layout::four_rows;
 }
 
+inline constexpr std::string_view kResidentRowSplitIdentity = "contiguous-row-block64-split-bf16@2";
 inline constexpr std::string_view kStepAttentionSplit = "attention.contiguous-step-split";
 inline constexpr std::array<profile::Lever, 1> kStepAttentionSplitLevers{{
     {.name = kStepAttentionSplit, .env = attn_core::kDecodeStepSplitEnv, .option = "",
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
      .source = "requires Gate v2 and timing for row-stable contiguous BF16 CUDA decode and verify",
-     .identity = {{{"0", "ordered@1"}, {"1", "contiguous-row-block64-split-bf16@2"}}}},
+     .identity = {{{"0", "ordered@1"}, {"1", kResidentRowSplitIdentity}}}},
 }};
 inline constexpr profile::Engine kStepAttentionSplitProfile{
     "serve-contiguous-step-attention", "", kStepAttentionSplitLevers, false, "serve-contiguous-step-fast-v2",
@@ -58,6 +60,14 @@ inline bool step_attention_split_candidate(profile::Name tier, const profile::Lo
 struct ResidentCudaDecodeAttention {
     cuda_core::PreparedDecodeLanes layout;
     bool row_split;
+
+    [[nodiscard]] constexpr std::string_view identity() const noexcept {
+        if (row_split) return kResidentRowSplitIdentity;
+        using enum cuda_core::PreparedDecodeLanes;
+        if (layout == four_rows) return "ordered-four-rows@1";
+        if (layout == packed_queries) return "decode-gqa3-m16-m32-strided@4";
+        return "ordered-legacy@1";
+    }
 };
 
 [[nodiscard]] constexpr bool resident_cuda_row_split_kv(kv::Form form, bool paged, bool host_tail,
@@ -68,10 +78,17 @@ struct ResidentCudaDecodeAttention {
 }
 
 inline ResidentCudaDecodeAttention resolve_resident_cuda_decode_attention(profile::Name tier, bool supports_row_split,
-                                                                           const profile::Lookup& env) {
+    const profile::Lookup& env, bool require_split = false, std::ostream* receipt = nullptr) {
     using Layout = cuda_core::PreparedDecodeLanes;
     const bool split = supports_row_split && step_attention_split_candidate(tier, env);
     const auto layout = cuda_decode_lane_layout(tier, env);
+    if (require_split && !split) {
+        profile::Decline decline{std::string(kStepAttentionSplit), "row_split", "four_rows",
+            profile::DeclineOrigin::backend, "CUDA resident step",
+            supports_row_split ? "row split was not admitted" : "row split requires supported device-resident KV"};
+        profile::process_declines().record(std::move(decline), receipt);
+        return {Layout::four_rows, false};
+    }
     // In FAST, ROWS8 is placement within the fixed row recipe. The old
     // width-adaptive direct planner remains an explicit TURBO layout.
     if (tier == profile::Name::fast && !split && layout == Layout::packed_queries) {

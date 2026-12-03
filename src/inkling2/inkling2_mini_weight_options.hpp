@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/resident_decode_step.hpp"
+
 #include "strix/lowprec/tensor_projection.hpp"
 
 #include "strix/weight/formats/microscaled_encode.hpp"
@@ -39,6 +41,13 @@
 #include <vector>
 
 namespace strix::inkling2 {
+
+inline constexpr serve::ResidentDecodeStepSettings kMiniDecodeStepSettings{
+    .grouped_moe = "STRIX_INK_WIDE_GROUPED_MOE", .block_scaled_moe = "STRIX_INK_MOE_BLOCK_SCALED_DECODE",
+    .coda = "STRIX_MOE_EXPERTS_NVFP4", .head = "STRIX_INK_TENSOR_HEAD",
+    .attention = "STRIX_INK_TENSOR_ATTENTION", .drafter = "STRIX_INK_TENSOR_DRAFT",
+    .pack_queries = "STRIX_CUDA_DECODE_LANE_ROWS8", .split_attention = "STRIX_SERVE_CUDA_STEP_ATTN_SPLIT",
+};
 
 using MiniTensorWeights = profile::TensorW6Weights;
 
@@ -957,15 +966,16 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
     return tier;
 }
 
-// The command line's resolution never runs the served route lever (its own route is the command line's): an explicit
-// request stays visible as `requested` with the reason, and its effective value is the builtin, so the native summary,
-// qualification and fingerprint carry no server-only setting. The decode gate
-// binds the register WMMA arm to measure its expert arithmetic with route replay.
-inline void mini_cli_decline_served_route(profile::Resolution& tier, bool register_gate = false) {
+// Keep serve-only choices out of the serial receipt. The decode gates consume
+// the same expert recipe as their served candidate, with a route tap.
+inline void mini_cli_decline_served_route(profile::Resolution& tier, bool register_gate = false,
+                                          bool resident_step_gate = false) {
     for (auto& entry : tier.entries) {
         if (!entry.lever || (entry.lever->name != kMiniServedCliRoute && entry.lever->name != kMiniWideGroupedMoe))
             continue;
-        if (entry.lever->name == kMiniWideGroupedMoe && register_gate && entry.value == "wmma") continue;
+        if (entry.lever->name == kMiniWideGroupedMoe &&
+            ((register_gate && entry.value == "wmma") ||
+             (resident_step_gate && entry.value == lowprec::kCudaFixedGroupedBf16Value))) continue;
         if (entry.value == entry.lever->builtin && entry.requested.empty()) continue;
         if (entry.requested.empty()) entry.requested = entry.value;
         entry.value = std::string(entry.lever->builtin);

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "strix/serve/startup_phases.hpp"
+#include "strix/serve/startup_warmup.hpp"
+#include "strix/exec/cohort_programs.hpp"
+#include "strix/profile/decline.hpp"
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <concepts>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -300,6 +304,43 @@ public:
             }
             return prepare(false);
         });
+    }
+
+    template <class Memory, class ReadMemory>
+    void prepare_cohort_programs(ResidentKvBudget budget, std::uint64_t admission_free,
+        ResidentSlotFootprint footprint, std::uint64_t window_bytes, Memory& memory, ReadMemory read_memory) {
+        if constexpr (requires(Decoder& decoder, const std::function<bool(std::uint64_t)>& charge) {
+            decoder.cohort_programs().stable_decode_epilogue;
+            { decoder.prewarm_cohort_programs(1U, charge) } -> std::same_as<exec::CohortProgramPreparation>;
+        }) {
+            if (!decoder_->cohort_programs().stable_decode_epilogue || !startup_cohort_warmup_enabled()) return;
+            budget.slots = lanes_;
+            const auto fits = [&](std::uint64_t bytes) {
+                if (bytes > UINT64_MAX - window_bytes) return false;
+                const auto plan = budget.plan(admission_free, memory.total, footprint, 0U,
+                                              window_bytes + bytes, paged_prefix_budget());
+                return plan.slots == lanes_ && plan.keep_window_programs;
+            };
+            const auto warmed = measure_startup("cohort_graph_warmup", [&] {
+                const exec::RouteCounterScope count(exec::route_counters_enabled() ? &startup_routes_ : nullptr);
+                if (live_decode_weight_routes())
+                    return exec::CohortProgramPreparation{.decline = "live decode weight routes"};
+                return decoder_->prewarm_cohort_programs(lanes_, fits);
+            });
+            memory = read_memory();
+            if (warmed.decline)
+                profile::record_decline({"STRIX_SERVE_COHORT_WARMUP", "all-buckets", warmed.count ? "partial" : "lazy",
+                    profile::DeclineOrigin::load, "lanes=" + std::to_string(lanes_), warmed.decline}, std::cerr);
+            std::cerr << "strix-resident-cohort-prewarm/v1 buckets=";
+            if (warmed.count == 0U) std::cerr << '-';
+            for (unsigned i = 0U; i < warmed.count; ++i) {
+                if (i != 0U) std::cerr << ',';
+                std::cerr << warmed.buckets[i];
+            }
+            std::cerr << " captures=" << warmed.count << " scalar_captures=" << warmed.scalar_captures
+                      << " advance_replays=" << warmed.advance_replays << " ms=" << warmed.ms << " bytes=" << warmed.bytes
+                      << " mib=" << static_cast<double>(warmed.bytes) / (1024.0 * 1024.0) << '\n';
+        }
     }
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,

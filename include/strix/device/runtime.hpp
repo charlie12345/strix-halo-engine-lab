@@ -169,15 +169,7 @@ template <class Descriptor = session::StepDescriptor>
 class BasicStepGraph {
 public:
     BasicStepGraph() = default;
-    ~BasicStepGraph() {
-        discard_exec();
-        if (device_) (void)STRIX_DEVICE_RT(Free)(device_);
-#if defined(__HIPCC__)
-        if (staging_) (void)hipHostFree(staging_);
-#else
-        if (staging_) (void)cudaFreeHost(staging_);
-#endif
-    }
+    ~BasicStepGraph() { release_input(); }
     BasicStepGraph(const BasicStepGraph&) = delete;
     BasicStepGraph& operator=(const BasicStepGraph&) = delete;
 
@@ -208,6 +200,17 @@ public:
     void reset() noexcept {
         invalidate();
         policy_.reset();
+    }
+
+    // The owner fences work before releasing the executable and its descriptor.
+    void release_input() noexcept {
+        reset();
+        if (device_) (void)STRIX_DEVICE_RT(Free)(std::exchange(device_, nullptr));
+#if defined(__HIPCC__)
+        if (staging_) (void)hipHostFree(std::exchange(staging_, nullptr));
+#else
+        if (staging_) (void)cudaFreeHost(std::exchange(staging_, nullptr));
+#endif
     }
 
     // False means none of the captured work ran, so the caller can retry

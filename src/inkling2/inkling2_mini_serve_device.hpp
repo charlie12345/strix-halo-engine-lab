@@ -147,6 +147,9 @@ inline MiniServeCohort make_mini_device_cohort(
     std::function<std::uint64_t()> projected_bias_dispatches;
 #if !defined(__HIPCC__)
     exec::CohortProgramPolicy programs;
+    profile::TensorWeights served_tensors;
+    std::string_view attention_scan;
+    bool served_graphs = false;
 #endif
     auto& drafter = drafters.dspark;
     const bool draft_taps = opt.speculation && !spec_blocked && envcfg::flag("STRIX_INKLING_SERVE_DRAFT_TAPS", true) &&
@@ -274,9 +277,11 @@ inline MiniServeCohort make_mini_device_cohort(
 #if !defined(__HIPCC__)
             const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
                 opt.kv_host_tail_rows != 0U, opt.decode_step.attention);
-            decoder->step_program_backend().bind_cuda_decode_attention(
-                serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv, opt.weight_options.tier.env),
-                row_split_kv, decoder->max_mixed_rows(), opt.context);
+            const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
+                opt.weight_options.tier.env, opt.decode_step.attention, &std::cerr);
+            decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv,
+                decoder->max_mixed_rows(), opt.context);
+            attention_scan = attention.identity();
 #endif
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&
                 decoder->bind_cohort_window_program();
@@ -335,6 +340,8 @@ inline MiniServeCohort make_mini_device_cohort(
             levers.head = decoder->head();
 #if !defined(__HIPCC__)
             programs = decoder->cohort_programs();
+            served_tensors = tensor_formats;
+            served_graphs = programs.enabled && decoder->step_program_backend().programs().cohort_step_graphs();
 #endif
             // The cohort owns the decoder while the server observes its projected-bias dispatches.
             auto* observed = decoder.get();
@@ -497,6 +504,24 @@ inline MiniServeCohort make_mini_device_cohort(
                                           mini_gpu::memory_info)
         : serve::ResidentWindowPreparation{};
     cohort->prepare_round_drafts();
+    cohort->prepare_cohort_programs(slot_budget, admission_free, admitted_footprint,
+        window_programs.decline ? 0U : window_programs.bytes, ready_memory, mini_gpu::memory_info);
+#if !defined(__HIPCC__)
+    if (opt.decode_step.enabled) {
+        const auto tier = resolve_mini_weight_profile(opt.weight_options, opt.weight_options.tier);
+        const auto* experts = tier.find(kMiniExpertsNvfp4);
+        const auto form = mini_kv_form(selected_kv.precision);
+        const bool tail = opt.kv_host_tail_rows != 0U;
+        const bool advance = opt.decode_step.async_output(serve::decode_advance_enabled() && !tail && !draft_taps &&
+            form == kv::Form::bf16 && (!selected_kv.paged || serve::extended_decode_advance_enabled()) &&
+            !cohort->live_decode_weight_routes());
+        opt.decode_step.report(std::cerr, {served_tensors, form, attention_scan, opt.experts_nvfp4 && experts
+                ? std::string_view(experts->value) : "checkpoint",
+            serve::controller_fusion_enabled() ? dense_policy.cuda_controller : serve::ResidentCudaControllerBand::off,
+            selected_kv.paged, tail, packed_decode, opt.block_scaled_moe_decode, wide_grouped_moe,
+            served_graphs, advance, lanes_bound && drafters.block.enabled()}, "load");
+    }
+#endif
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << opt.lane_target
               << " chunk_slot_floor " << chunk_slot_floor

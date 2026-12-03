@@ -183,31 +183,57 @@ public:
     template <class Graphs, class Submission, class MakeLanes, class Work>
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
                                 Work& work, const exec::CohortProgramKey& key,
-                                bool full_step = false) {
+                                bool full_step = false, bool scored = false) {
         const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step :
             key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
-            std::is_same_v<Graphs, exec::CohortTableGraphs> ? exec::GraphRoute::cohort_wide : exec::GraphRoute::cohort);
-        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block,
-            [&] {
-                struct Leave {
-                    std::optional<ResidentCohortLanes>& active;
-                    ~Leave() { active.reset(); }
-                } leave{cohort_lanes_};
-                cohort_lanes_ = make_lanes();
-                model_.clear_flags();
-                work();
-            }, key);
+            std::is_same_v<typename Graphs::DeviceRow, exec::CohortTableRow>
+                ? exec::GraphRoute::cohort_wide : exec::GraphRoute::cohort);
+        const auto capture = [&] {
+            struct Leave {
+                std::optional<ResidentCohortLanes>& active;
+                ~Leave() { active.reset(); }
+            } leave{cohort_lanes_};
+            cohort_lanes_ = make_lanes();
+            model_.clear_flags();
+            work();
+        };
+#if defined(__HIPCC__)
+        (void)scored;
+        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block, capture, key);
+#else
+        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block, capture, key, scored);
+#endif
     }
 
     [[nodiscard]] auto& decode_cohort_graphs() noexcept { return cohort_graphs_; }
 
+#if defined(__HIPCC__)
+    using WideCohortGraphs = exec::CohortTableGraphs;
+#else
+    using WideCohortGraphs = exec::BoundWidthStepGraphs<exec::CohortProgramKey, true, true>;
+#endif
     [[nodiscard]] auto& wide_cohort_graphs(unsigned capacity) {
         if (!wide_cohort_graphs_) {
-            wide_cohort_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+            wide_cohort_graphs_ = std::make_unique<WideCohortGraphs>(capacity);
             if (decode_advance_enabled()) wide_cohort_graphs_->use_external_upload();
         }
         return *wide_cohort_graphs_;
     }
+
+#if !defined(__HIPCC__)
+    void drop_warm_cohort_program(unsigned width, unsigned largest_retained) noexcept {
+        if (width > exec::kStepMaskRows) {
+            if (largest_retained <= exec::kStepMaskRows) wide_cohort_graphs_.reset();
+            else wide_cohort_graphs_->erase(width);
+        } else {
+            cohort_graphs_.erase(width);
+            if (largest_retained == 0U) {
+                cohort_graphs_.release_input();
+                graph_.release_input();
+            }
+        }
+    }
+#endif
 
     [[nodiscard]] const auto* wide_cohort_programs() const noexcept { return wide_cohort_graphs_.get(); }
     [[nodiscard]] const auto* mixed_programs() const noexcept { return mixed_graphs_.get(); }
@@ -542,9 +568,9 @@ private:
 #if defined(__HIPCC__)
     exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
 #else
-    exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
+    exec::BoundWidthStepGraphs<exec::CohortProgramKey, false, true> cohort_graphs_;
 #endif
-    std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
+    std::unique_ptr<WideCohortGraphs> wide_cohort_graphs_;
     std::unique_ptr<exec::CohortTableGraphs> mixed_graphs_;
     std::optional<ResidentCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
     bool speculative_round_lanes_ = false;

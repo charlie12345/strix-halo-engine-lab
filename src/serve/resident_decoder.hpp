@@ -15,6 +15,7 @@
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "serve/resident_head.hpp"
+#include "serve/resident_attention_split.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
 #include "strix/engine_profile.hpp"
 
@@ -944,6 +945,8 @@ public:
     // Capture the supported taped widths on the empty first slot. A budgeted
     // HIP server can also prewarm a bounded set of other empty slot bindings.
     unsigned prewarm_window_programs(bool allow_allocation_fallback = false, bool extra_slots = false);
+    [[nodiscard]] exec::CohortProgramPreparation prewarm_cohort_programs(
+        unsigned lanes, const std::function<bool(std::uint64_t)>& budget);
     [[nodiscard]] bool multi_slot_window_programs() const noexcept {
         return Backend::kBackendHip && slot_windows_ && slots_.size() > 1U &&
                slots_[1]->convolution_tape_data();
@@ -1473,6 +1476,12 @@ public:
     bool set_combine_image(bool selected) { return backend_.set_combine_image(selected); }
 #if !defined(__HIPCC__)  // the CUDA packed paged split (the HIP backends have no such knob)
     void set_packed_paged_attention_split(bool selected) {
+        if (selected && decode_step_.attention) {
+            profile::record_decline({std::string(kPackedPagedAttentionSplit), "packed-paged", "off",
+                profile::DeclineOrigin::conflict, "CUDA resident step", "the resident attention member requires row split"},
+                std::cerr);
+            selected = false;
+        }
         backend_.set_packed_paged_attention_split(selected);
     }
 #endif
@@ -1800,7 +1809,7 @@ private:
     // same transaction runs the incumbent eager forward for the R lanes. Each lane's bits are those of its
     // eager row (lane stages: shared EXACT lane forms; row-wise stages: batch invariant).
     void decode_cohort(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
-                       std::uint32_t width, bool reads_scores);
+                       std::uint32_t width, bool reads_scores, bool warming = false);
 #endif
 
     template <class Transfer>

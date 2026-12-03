@@ -932,6 +932,11 @@ struct CohortConfig {
     // overrides the default at decoder construction. Clock-free rounds
     // use admitted limits, the work prior and acceptance history.
     bool deterministic_mixed_rounds = false;
+    // Prompt admission first (STRIX_SERVE_SCHEDULED_SPECULATION, default off,
+    // never EXACT): while a prompt waits or has prefill left, every draft
+    // path is held and the decoding lanes take plain steps between the
+    // prefill passes. Round drafts bind lazily at their first grant.
+    bool admission_first_drafts = false;
     // Opt into receipt-based admission. An empty table uses the fixed schedule
     // at every width. STRIX_SERVE_QUALIFIED_SCHEDULE=0 disables the table.
     // Nullopt preserves callers that manage calibration themselves.

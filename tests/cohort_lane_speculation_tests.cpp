@@ -1758,7 +1758,9 @@ void test_round_proposer_deterministic(unsigned width) {
               label + ": a warm burst also drafts from its first decode round");
 }
 
-void test_round_proposer_admission(unsigned width, bool overflow) {
+// admission_first: STRIX_SERVE_SCHEDULED_SPECULATION without the deterministic
+// rounds (measured pricing); grouped: the prompts also share group prefill passes.
+void test_round_proposer_admission(unsigned width, bool overflow, bool admission_first = false, bool grouped = false) {
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = engine.mixed_rows = 128U;
@@ -1766,10 +1768,11 @@ void test_round_proposer_admission(unsigned width, bool overflow) {
     engine.draft_round_ms = 57.0;  // traced extra cycle wall while prefill was waiting
     auto config = batch_config(4U);
     config.burst_admission = false;
-    config.prompt_group.mode = PrefillGroupPolicy::Mode::off;
+    config.prompt_group.mode = grouped ? PrefillGroupPolicy::Mode::automatic : PrefillGroupPolicy::Mode::off;
     config.lane_speculation.cost_policy = LaneCostPolicy::measured;
     config.lane_speculation.round_proposer = true;
-    config.deterministic_mixed_rounds = true;
+    config.deterministic_mixed_rounds = !admission_first;
+    config.admission_first_drafts = admission_first;
     CohortDecoder decoder(engine, config);
     decoder.set_fake_clock(0.01);
     engine.measured_decoder = &decoder;
@@ -1784,7 +1787,8 @@ void test_round_proposer_admission(unsigned width, bool overflow) {
         decoder.submit(std::move(r));
     }
 
-    const auto label = "managed admission C" + std::to_string(width);
+    const auto label = std::string(admission_first ? "admission-first" : "managed") + (grouped ? " grouped" : "") +
+        " admission C" + std::to_string(width);
     bool wide_ramp = false, plain_ramp = true;
     for (unsigned step = 0U; prefilled < requests && !decoder.idle() && step < 512U; ++step) {
         const auto verifies = engine.group_rows.size();
@@ -1797,7 +1801,8 @@ void test_round_proposer_admission(unsigned width, bool overflow) {
             plain_ramp &= std::ranges::all_of(groups, [](auto rows) { return rows == 1U; });
         }
     }
-    check(wide_ramp && prefilled == requests, label + ": interleaved wide decode and prefill");
+    check((wide_ramp || grouped) && prefilled == requests, label + ": interleaved wide decode and prefill");
+    if (grouped) check(decoder.prompt_groups() != 0U, label + ": prompts admitted by group passes");
     check(plain_ramp, label + ": only anchors, without draft reservations or proposals, during admission");
 
     const auto drafts_before_queue = engine.native_rounds.size();
@@ -1806,7 +1811,10 @@ void test_round_proposer_admission(unsigned width, bool overflow) {
     check(engine.group_rows.size() > verifies_before_queue, label + ": decode continues beside an external waiter");
     check(engine.native_rounds.size() == drafts_before_queue, label + ": external queue holds the drafts");
     decoder.run();
-    check(engine.native_rounds.size() > drafts_before_queue, label + ": drafts resume after admission");
+    // The overflow prompt decodes last and alone; measured pricing declines
+    // that round with the switch off too, so only the held rounds are checked.
+    if (!admission_first || !overflow)
+        check(engine.native_rounds.size() > drafts_before_queue, label + ": drafts resume after admission");
 
     const auto results = decoder.take_finished();
     check(results.size() == requests, label + ": all requests completed");
@@ -1961,6 +1969,10 @@ int main() {
     test_round_proposer_deterministic(64U);
     test_round_proposer_admission(32U, false);
     test_round_proposer_admission(64U, true);
+    test_round_proposer_admission(32U, false, true);
+    test_round_proposer_admission(64U, true, true);
+    test_round_proposer_admission(32U, false, true, true);
+    test_round_proposer_admission(32U, false, false, true);
     test_round_proposer_survivor();
     test_joint_failure();
     if (failures != 0) {

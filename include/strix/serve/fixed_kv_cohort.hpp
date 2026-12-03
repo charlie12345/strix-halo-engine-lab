@@ -170,6 +170,9 @@ struct ServedLanePolicy {
     bool exact_schedule = false;
     LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
     bool round_proposer = false;
+    // STRIX_SERVE_SCHEDULED_SPECULATION=1 (FAST, default off): admission
+    // first, see CohortConfig::admission_first_drafts.
+    bool admission_first = false;
 
     [[nodiscard]] std::uint32_t limit(bool verify_matches_decode, std::uint32_t slots,
                                       std::uint32_t verify_rows = UINT32_MAX) const noexcept {
@@ -195,13 +198,18 @@ struct ServedLanePolicy {
         envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, EnvFlagMatch::exact);
     const bool automatic_round = automatic || (proposer && !named && sidecar);
     const bool mixed = mixed_rounds_enabled(automatic_round || explicit_round || wide_named);
+    // Admission first also binds the measured round proposer for a named
+    // drafter whose served round was requested explicitly.
+    const bool admission_first = proposer && (automatic_round || explicit_round) &&
+        envcfg::flag("STRIX_SERVE_SCHEDULED_SPECULATION", false, EnvFlagMatch::exact);
     auto cost_policy = LaneCostPolicy::legacy;
-    if (automatic_round) {
+    if (automatic_round || admission_first) {
         const auto requested = envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 1U, 0U, 1U);
         if (requested == 0U) cost_policy = LaneCostPolicy::off;
         else cost_policy = exact_schedule ? LaneCostPolicy::exact : LaneCostPolicy::measured;
     }
-    const bool round_proposer = mixed && proposer && automatic_round && cost_policy == LaneCostPolicy::measured;
+    const bool round_proposer = mixed && proposer && (automatic_round || admission_first) &&
+        cost_policy == LaneCostPolicy::measured;
     const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
     const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, lane_speculation_max_live(candidate));
     // Discovered drafters use the singleton chain until resident block verify
@@ -210,7 +218,7 @@ struct ServedLanePolicy {
     return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
             .native_block_round = live > 1U && (automatic_round || explicit_round), .automatic_block = automatic,
             .wide_named_block = wide_named, .exact_schedule = exact_schedule, .cost_policy = cost_policy,
-            .round_proposer = round_proposer};
+            .round_proposer = round_proposer, .admission_first = admission_first && round_proposer};
 }
 
 [[nodiscard]] inline ServedLanePolicy admit_served_lane_policy(ServedLanePolicy policy, const CohortBackend& backend,
@@ -225,6 +233,7 @@ struct ServedLanePolicy {
     // pass without room for a draft, which the plain decode does cheaper.
     if (policy.exact_schedule && backend.max_round_verify_rows() <= backend.lanes()) policy.max_live = 1U;
     policy.round_proposer = policy.round_proposer && policy.max_live > 1U && backend.proposes_in_round();
+    policy.admission_first = policy.admission_first && policy.round_proposer;
     policy.native_block_round = policy.native_block_round && native && policy.max_live > 1U;
     return policy;
 }

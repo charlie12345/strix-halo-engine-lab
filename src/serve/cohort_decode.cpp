@@ -1309,7 +1309,7 @@ void CohortDecoder::admit() {
         if (l.sampler) backend_.bind_sampler(index, l.sampler);
         l.round_draft_bound = false;
         if (config_.lane_speculation.round_proposer && !config_.deterministic_mixed_rounds &&
-            !step_scratch_->startup_pricing && !step_scratch_->startup_trial && !l.request.selection &&
+            !config_.admission_first_drafts && !step_scratch_->startup_pricing && !step_scratch_->startup_trial && !l.request.selection &&
             (!l.sampler || l.sampled_drafts) && token_limit(l.request) > 1U) {
             backend_.admit_round_draft_lane(index);
             l.speculator = std::make_unique<LaneSpeculator>(
@@ -2279,8 +2279,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // that wins per token may lengthen the turn before the next prefill.
     // Inspect the remaining work after standalone prefill, so a completed
     // burst can draft immediately.
-    const bool hold_round_drafts = round_proposer && config_.deterministic_mixed_rounds &&
-        batch_policy && (external_queued != 0U || !waiting_.empty() ||
+    // Admission first holds every draft path, not only the batched round.
+    const bool admission_first = round_proposer && config_.admission_first_drafts;
+    const bool hold_round_drafts = round_proposer &&
+        (admission_first || (config_.deterministic_mixed_rounds && batch_policy)) && (external_queued != 0U || !waiting_.empty() ||
             std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->prompt_left() != 0U; }));
     const bool adaptive_geometry = !hold_round_drafts && config_.adaptive_draft_depth &&
         !step_scratch_->startup_pricing &&
@@ -2308,7 +2310,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool batch_available = (!any_ride || (config_.unified_token_budget && mixed_windows)) && !plan.decode_lanes.empty() &&
                                  joint_rows > plan.decode_lanes.size();
     if (batch_policy) speculate = speculate && batch_available && !hold_round_drafts;
-    else if (co_forward) speculate = false;
+    else if (co_forward || hold_round_drafts) speculate = false;
     const char* lane_cost_reason = nullptr;
     if (cost_controlled) {
         // Calibrate on idle, greedy decode rounds.
@@ -2416,7 +2418,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (speculate && !batch_policy && !plan.decode_lanes.empty())
         spec_rows = std::min(spec_rows, decode_tokens / static_cast<std::uint32_t>(plan.decode_lanes.size()));
     const bool resident_scope = speculate && !batch_policy && live_lanes == 1U && !any_ride;
-    const bool native_scope = live_lanes == 1U && !any_ride &&
+    const bool native_scope = live_lanes == 1U && !any_ride && !(admission_first && hold_round_drafts) &&
         resolve_decode_route(config_.decode_route, live_lanes) == DecodeRoute::native;
     const auto native_rows = native_scope ? std::min(decode_tokens, backend_.rows_per_forward()) : 0U;
     for (const auto id : plan.decode_lanes) {
@@ -2762,7 +2764,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         draft_cap = batch_speculate
             ? std::min({draft_cap, spec_rows - 1U, joint_rows - static_cast<std::uint32_t>(n)}) : 0U;
     }
-    if (fixed_cohort || (co_forward && !mixed_windows)) draft_cap = 0U;
+    if (fixed_cohort || (co_forward && !mixed_windows) || (admission_first && hold_round_drafts)) draft_cap = 0U;
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
     if (schedule && schedule->draft_cap) draft_cap = std::min(draft_cap, *schedule->draft_cap);
     const auto physical = backend_.max_batch_verify_rows();
@@ -2891,7 +2893,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // A surviving nonzero slot can still use the batched drafter with one
     // decoder left. Bind it at its first grant as in a managed wide round.
     const bool lazy_round_binding = round_proposer &&
-        (config_.deterministic_mixed_rounds || round.startup_pricing || startup_trial) &&
+        (config_.deterministic_mixed_rounds || admission_first || round.startup_pricing || startup_trial) &&
         batch_speculate && (model_round || n == 1U);
     std::size_t lookahead_hits = 0U;
     for (std::size_t k = 0; k < n; ++k) {

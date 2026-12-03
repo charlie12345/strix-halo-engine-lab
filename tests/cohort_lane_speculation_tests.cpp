@@ -1502,6 +1502,58 @@ void test_round_proposer_persistent_width_limit() {
           "a different execution width can still win on the same backend");
 }
 
+// FAST deterministic rounds: inside a busy period the draft geometry is a
+// function of the table published at the last idle cohort and the round
+// state. Two backends whose clocks disagree (drafts win / drafts lose) run
+// the same cold geometry; their prices take effect only after the idle.
+void test_round_proposer_frozen_prices(unsigned width) {
+    auto config = batch_config(4U);
+    config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.round_proposer = true;
+    config.deterministic_mixed_rounds = true;
+    const auto setup = [&](SpecBackend& engine, double premium) {
+        engine.native_drafts = true;
+        engine.physical_rows = engine.mixed_rows = 16U;
+        engine.split_rows = width * 3U;
+        engine.draft_round_ms = 1.0;
+        engine.draft_verify_premium = premium;
+    };
+    const auto label = "frozen round prices C" + std::to_string(width);
+    const auto batch = [&](SpecBackend& engine, double clock_ms) {
+        const auto first = engine.group_rows.size();
+        CohortDecoder decoder(engine, config);
+        decoder.set_fake_clock(clock_ms);
+        engine.measured_decoder = &decoder;
+        for (unsigned lane = 0U; lane < width; ++lane)
+            decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, 96U));
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == width, label + ": every request completed");
+        for (const auto& result : results) {
+            const auto lane = static_cast<unsigned>(result.id - 1U);
+            check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 96U)),
+                  label + ": target-greedy IDs");
+        }
+        engine.measured_decoder = nullptr;
+        return std::vector<std::vector<std::uint32_t>>(
+            engine.group_rows.begin() + static_cast<std::ptrdiff_t>(first), engine.group_rows.end());
+    };
+    SpecBackend wins(width, false, false), loses(width, false, false);
+    setup(wins, 0.0);
+    setup(loses, 100.0);
+    const auto wins_cold = batch(wins, 0.01);
+    const auto loses_cold = batch(loses, 0.37);
+    check(wins_cold == loses_cold, label + ": the first busy period's geometry ignores the clock");
+    check(std::ranges::any_of(wins_cold, [](const auto& rows) {
+              return std::ranges::any_of(rows, [](auto lane_rows) { return lane_rows > 1U; });
+          }), label + ": a cold width drafts on the clock-free probe schedule");
+    const auto wins_warm = batch(wins, 0.01);
+    const auto loses_warm = batch(loses, 0.01);
+    check(wins_warm != loses_warm, label + ": measured prices take effect after the cohort was idle");
+    check(batch(wins, 0.37) != wins_cold, label + ": the published table keeps serving later busy periods");
+}
+
 void test_ragged_tap_batches() {
     check(mixed_verify_tap_rows(4095U, 4U, 4096U) == 1U &&
               mixed_verify_tap_rows(4096U, 4U, 4096U) == 0U &&
@@ -1614,6 +1666,8 @@ int main() {
     test_round_proposer(64U, false);
     test_round_proposer(64U, true);
     test_round_proposer_persistent_width_limit();
+    test_round_proposer_frozen_prices(8U);
+    test_round_proposer_frozen_prices(64U);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

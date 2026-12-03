@@ -38,7 +38,8 @@
 namespace strix::serve {
 
 struct CohortRoundCosts {
-    std::map<std::pair<std::string, std::uint32_t>, spec::MeasuredRoundWidth> widths;
+    explicit CohortRoundCosts(bool frozen) : widths(frozen) {}
+    spec::MeasuredRoundTable<std::pair<std::string, std::uint32_t>> widths;
 };
 
 std::span<const float> CohortBackend::read_final_logits(std::uint32_t) {
@@ -1274,6 +1275,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 std::span(lane->request.prompt).first(static_cast<std::size_t>(lane->prompt_read)));
         }
     }
+    // Measured round prices learned in the last busy period take effect only
+    // between requests (CohortConfig::deterministic_mixed_rounds).
+    if (live() == 0 && backend_.round_costs_) (void)backend_.round_costs_->widths.publish();
     admit();
     const auto admission_ms = millis(stamp() - admission_begin);
     for (auto& lane : lanes_) {
@@ -2505,6 +2509,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     spec::MeasuredRoundWidth* measured_width = nullptr;
     spec::MeasuredRoundDepth* measured_depth = nullptr;
     spec::MeasuredRoundDepth::Choice measured_choice{};
+    std::pair<std::string, std::uint32_t> measured_key;
+    std::size_t measured_bin = 0U;
     std::uint32_t priced_cap = 0U;
     if (adaptive) {
         // One anchor per lane is reserved before buying any drafts. A partial
@@ -2516,10 +2522,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         if (model_round) {
             priced_cap = std::min(draft_cap, spec::round_depth_limit(width, verify_budget, physical));
             if (!any_ride && riders.empty()) {
-                if (!backend_.round_costs_) backend_.round_costs_ = std::make_shared<CohortRoundCosts>();
-                const auto* route = weight_turn_route_ ? weight_turn_route_ : "";
-                measured_width = &backend_.round_costs_->widths[{route, width}];
-                measured_depth = &measured_width->contexts[spec::context_bin(context)];
+                if (!backend_.round_costs_)
+                    backend_.round_costs_ = std::make_shared<CohortRoundCosts>(config_.deterministic_mixed_rounds);
+                measured_key = {weight_turn_route_ ? weight_turn_route_ : "", width};
+                measured_bin = spec::context_bin(context);
+                measured_width = &backend_.round_costs_->widths.decide(measured_key);
+                measured_depth = &measured_width->contexts[measured_bin];
             }
         } else if (priced_depth) {
             priced_cap = std::min(single, spare / width);
@@ -2643,7 +2651,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const double prior_weight = std::max(1.0, config_.accept_weight);
         auto& candidates = round.depth_candidates;
         candidates.clear();
-        if (measured_depth && measured_depth->plain_ms() > 0.0 && (probe || measured_depth->has_draft_prices())) {
+        // A frozen table may open a cold width with a clock-free probe.
+        const bool cold_probe = probe && backend_.round_costs_->widths.frozen();
+        if (measured_depth && (measured_depth->plain_ms() > 0.0 ? probe || measured_depth->has_draft_prices()
+                                                                 : cold_probe)) {
             const auto max_room = *std::ranges::max_element(rooms);
             for (std::uint32_t depth = 1U; depth <= max_room; depth += std::min(depth, max_room - depth)) {
                 spec::MeasuredRoundDepth::Candidate candidate{{}, static_cast<double>(width)};
@@ -2662,7 +2673,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 if (depth == max_room) break;
             }
         }
-        if (measured_depth) measured_choice = measured_depth->choose(width, candidates, probe);
+        if (measured_depth) measured_choice = measured_depth->choose(width, candidates, probe, cold_probe);
         if (measured_choice.probe) measured_width->probes.start();
         draft_cap = measured_choice.shape.depth;
         for (std::size_t k = 0; k < n; ++k) {
@@ -3394,8 +3405,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (measured_depth && !captured_draft && prompt_rows == 0U && riders.empty() &&
         std::ranges::find(keep, 0U) == keep.end()) {
         const double committed = std::accumulate(keep.begin(), keep.end(), 0.0);
-        measured_width->observe(*measured_depth, width, measured_choice, decode_ms, committed, receipt.draft_ms,
-                                captured);
+        auto& learned = backend_.round_costs_->widths.learn(measured_key);
+        learned.observe(learned.contexts[measured_bin], width, measured_choice, decode_ms,
+                        committed, receipt.draft_ms, captured);
     }
     // A settled unpriced depth needs no more observations.
     if (depth_policy && (priced_depth || !depth_policy->settled()) &&

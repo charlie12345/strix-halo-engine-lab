@@ -702,6 +702,14 @@ public:
         return std::uint64_t{c_.layers} * plan_.ring_slots() * plan_.kv_width * 2U * sizeof(std::uint16_t);
     }
 
+    // Serving startup: every slot's draft KV rings, so a wide first batch
+    // admits its lanes without allocating. Admission then only resets them.
+    void reserve_round_lanes() {
+        lane_contexts_.resize(lane_slots_);
+        for (auto& context : lane_contexts_)
+            if (context.rings.empty()) context.rings = make_rings();
+    }
+
     void admit_round_lane(unsigned slot) {
         if (slot >= lane_slots_) throw std::invalid_argument("invalid DFlash draft KV slot");
         lane_contexts_.resize(lane_slots_);

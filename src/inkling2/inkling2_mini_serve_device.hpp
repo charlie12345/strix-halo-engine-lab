@@ -497,6 +497,7 @@ inline MiniServeCohort make_mini_device_cohort(
         ? cohort->prepare_window_programs(slot_budget, admission_free, admitted_footprint, ready_memory,
                                           mini_gpu::memory_info)
         : serve::ResidentWindowPreparation{};
+    cohort->prepare_round_drafts();
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << opt.lane_target
               << " chunk_slot_floor " << chunk_slot_floor

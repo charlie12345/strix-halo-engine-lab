@@ -150,6 +150,13 @@ public:
         (void)lane_context(slot, context_rows);
     }
 
+    // Serving startup: every extra slot's context, unbound; admission binds it.
+    void reserve_round_lanes(unsigned context_rows) {
+        if (lane_slots_ > 1U && slot_contexts_.size() < lane_slots_ - 1U) slot_contexts_.resize(lane_slots_ - 1U);
+        for (auto& context : slot_contexts_)
+            if (!context) context = std::make_unique<Context>(context_rows, weights_);
+    }
+
     bool reserve_round_inputs(std::span<serve::CohortProposal> lanes) {
         if (failed_ || resident_inputs_declined_ || lanes.empty() || lanes.size() > lane_slots_ ||
             std::ranges::any_of(lanes, [&](const auto& lane) { return lane.lane >= lane_slots_; })) return false;

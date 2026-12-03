@@ -133,10 +133,18 @@ public:
     [[nodiscard]] double plain_ms() const { return plain_ms_; }
     [[nodiscard]] bool has_draft_prices() const { return !drafts_.empty(); }
 
-    [[nodiscard]] Choice choose(std::uint32_t width, std::span<const Candidate> candidates, bool probe) const {
+    // cold_probe: a frozen table without a plain price may still try the first
+    // full-width shape on a scheduled probe round. The choice reads no clock.
+    [[nodiscard]] Choice choose(std::uint32_t width, std::span<const Candidate> candidates, bool probe,
+                                bool cold_probe = false) const {
         const double anchors = static_cast<double>(width);
         Choice best{{}, false, plain_ms_, anchors};
-        if (plain_ms_ == 0.0) return best;
+        if (plain_ms_ == 0.0) {
+            if (!probe || !cold_probe) return best;
+            for (const auto& candidate : candidates)
+                if (candidate.shape.draft_lanes == width) return {candidate.shape, true, 0.0, candidate.expected, 0.0};
+            return best;
+        }
         // Use the cheapest full-width geometry as a price for trying more
         // work at the same width. Partial-width grants need their own quote.
         const auto first_layer = drafts_.find({1U, width, width});
@@ -229,12 +237,51 @@ struct MeasuredRoundWidth {
         draft_phase_limited |= phase_limit;
         // The separately timed draft phase finished before verify's capture.
         if (captured_verify) return;
-        if (choice.probe) {
+        // A cold probe ran before any plain price: it records its quote and
+        // leaves the verdict to a probe that can be compared.
+        if (choice.probe && depth.plain_ms() > 0.0) {
             if (!phase_limit && depth.wins(width, ms, committed)) probes.won();
             else probes.lost();
         }
         depth.observe(choice.shape, ms, committed, draft_ms);
     }
+};
+
+// The measured widths of one backend. Unfrozen, a round decides from and
+// learns into the same entry. Frozen (FAST deterministic rounds), decisions
+// read the table published at the last idle cohort and advance only its
+// round counters; timed observations go to a learning copy that is
+// published when no request is live. Geometry inside a busy period is then
+// a function of the published table and the round state, never the clock.
+template <class Key>
+class MeasuredRoundTable {
+public:
+    explicit MeasuredRoundTable(bool frozen) noexcept : frozen_(frozen) {}
+
+    [[nodiscard]] bool frozen() const noexcept { return frozen_; }
+    [[nodiscard]] MeasuredRoundWidth& decide(const Key& key) { return published_[key]; }
+    [[nodiscard]] MeasuredRoundWidth& learn(const Key& key) {
+        if (!frozen_) return published_[key];
+        dirty_ = true;
+        auto [entry, added] = learning_.try_emplace(key);
+        if (added) {
+            const auto published = published_.find(key);
+            if (published != published_.end()) entry->second = published->second;
+        }
+        return entry->second;
+    }
+    // Call only with no live request. Returns true when a new table took effect.
+    bool publish() {
+        if (!frozen_ || !dirty_) return false;
+        published_ = learning_;
+        dirty_ = false;
+        return true;
+    }
+
+private:
+    bool frozen_;
+    bool dirty_ = false;
+    std::map<Key, MeasuredRoundWidth> published_, learning_;
 };
 
 }  // namespace strix::spec

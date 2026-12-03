@@ -145,6 +145,7 @@ struct Args {
     const unsigned* register_selected{};  // CSR verdict for Schedule::histogram.
     const unsigned* descriptor_experts{};
     const core::Nvfp4Bf16ScaleCache* nvfp4_scales{};  // Indexed by expert, optional.
+    const std::uint8_t* nvfp4_pretile{};  // Same expert order, sparse K64/N32 only.
 };
 
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row

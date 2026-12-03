@@ -18,8 +18,11 @@
 
 #if defined(__HIPCC__)
 #include "core/dense_linear.hpp"
+#include "core/hip_block_arrival.hpp"
+#include "moe_core/grouped_microscaled_rows.hpp"
 #include "moe_core/route_wave_grid.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/moe/combine.hpp"
 #include <hip/hip_runtime.h>
@@ -211,29 +214,38 @@ namespace detail {
 struct RouteAfterProjection {
     // The selector uses a wave fence inside the multi-wave projection CTA.
     static constexpr unsigned kWaves = 4U;
-    __device__ static unsigned row(unsigned wave) { return wave; }
+    unsigned first{};
+    __device__ unsigned row(unsigned wave) const { return first + wave; }
 };
 
-template <class Policy, class Math, class Traits>
+template <unsigned Bucket, bool Grouped, class Policy, class Math, class Traits>
 __global__ __launch_bounds__(128) void bf16_route_topk_hip(
     core::dense_linear::View view, const float* input, float* logits, const float* bias,
-    std::uint32_t* ids, float* weights, unsigned* status) {
+    std::uint32_t* ids, float* weights, unsigned* status, unsigned* arrivals, unsigned rows) {
     namespace dense = core::dense_linear;
-    dense::body<1U, 1U, core::weight_decode::Format::bf16, dense::Epilogue::store_tight_rows>(
-        view, view, input, logits, 1U, blockIdx.x);
+    constexpr auto format = core::weight_decode::Format::bf16;
+    // Give each wave one output. This keeps fewer FP32 row accumulators
+    // and weight fragments live in the fused projection/selection kernel.
+    dense::body<Bucket, 1U, format, dense::Epilogue::store_tight_rows>(
+        view, view, input, logits, rows, blockIdx.x);
 
-    // Every logit owner releases its store before its block publishes.
-    // The last arrival acquires the preceding blocks without spinning.
-    __shared__ bool last;
-    if (threadIdx.x % 32U == 0U) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
-    if (threadIdx.x == 0U)
-        last = __hip_atomic_fetch_add(status, 1U, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1U;
-    __syncthreads();
-    if (last && threadIdx.x < 32U) {
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        route_wave_body<Policy::value, Math, Traits, RouteAfterProjection>(
-            logits, bias, ids, weights, status, 1U);
+    if constexpr (!Grouped) {
+        // Keep the packed R1 singleton's publication sequence.
+        __shared__ bool last;
+        if (threadIdx.x % 32U == 0U) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __syncthreads();
+        if (threadIdx.x == 0U)
+            last = __hip_atomic_fetch_add(status, 1U, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1U;
+        __syncthreads();
+        if (last && threadIdx.x < 32U) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            route_wave_body<Policy::value, Math, Traits, RouteAfterProjection>(logits, bias, ids, weights, status, 1U);
+        }
+    } else {
+        if (!core::hip_last_arrival(arrivals, gridDim.x)) return;
+        for (unsigned first = 0U; first < rows; first += RouteAfterProjection::kWaves)
+            route_wave_body<Policy::value, Math, Traits, RouteAfterProjection>(
+                logits, bias, ids, weights, status, rows, {first});
     }
 }
 
@@ -260,10 +272,45 @@ std::optional<hipError_t> try_enqueue_bf16_route_topk(
     const core::dense_linear::View view{reinterpret_cast<const std::uint8_t*>(router), width, experts,
                                         std::size_t{width} * sizeof(*router)};
     constexpr unsigned waves = detail::RouteAfterProjection::kWaves;
-    hipLaunchKernelGGL((detail::bf16_route_topk_hip<Policy, Math, Traits>),
+    hipLaunchKernelGGL((detail::bf16_route_topk_hip<1U, false, Policy, Math, Traits>),
                        dim3(experts / waves), dim3(waves * 32U), 0, stream,
-                       view, input, logits, bias, ids, weights, status);
+                       view, input, logits, bias, ids, weights, status, nullptr, 1U);
     return hipGetLastError();
+}
+
+// Same BF16 dense body and checked selector as the separate launches. The
+// caller supplies a zeroed visit word for arrivals, distinct from router status.
+// The subsequent CSR sets the visit word to its final failure verdict.
+template <class Policy, class Math, class Traits>
+std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
+    grouped_microscaled::Schedule schedule, unsigned rows, unsigned width, const float* input,
+    const std::uint16_t* router, float* logits, const float* bias, std::uint32_t* ids, float* weights,
+    unsigned* status, unsigned* arrivals, hipStream_t stream) {
+    static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_ROUTE_TOPK", false, EnvFlagMatch::exact);
+    if (!enabled || schedule != grouped_microscaled::Schedule::sparse_decode ||
+        rows == 0U || rows > grouped_microscaled::kSparseDecodeRows || width == 0U || width % 16U != 0U ||
+        !input || !router || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U ||
+        reinterpret_cast<std::uintptr_t>(router) % 16U != 0U || !logits || !bias || !ids || !weights ||
+        !status || !arrivals || status == arrivals)
+        return std::nullopt;
+    namespace arch = hip::arch;
+    if (arch::target_from_name(arch::detail::current_device_caps().arch) != arch::Target::Gfx1151)
+        return std::nullopt;
+    constexpr unsigned experts = Policy::value.experts;
+    constexpr unsigned waves = detail::RouteAfterProjection::kWaves;
+    const core::dense_linear::View view{reinterpret_cast<const std::uint8_t*>(router), width, experts,
+                                        std::size_t{width} * sizeof(*router)};
+    const auto launch = [&]<unsigned Bucket>() {
+        hipLaunchKernelGGL((detail::bf16_route_topk_hip<Bucket, true, Policy, Math, Traits>),
+                           dim3((experts - 1U) / waves + 1U), dim3(waves * 32U), 0, stream,
+                           view, input, logits, bias, ids, weights, status, arrivals, rows);
+        return hipGetLastError();
+    };
+    if (rows == 1U) return launch.template operator()<1U>();
+    if (rows == 2U) return launch.template operator()<2U>();
+    if (rows <= 4U) return launch.template operator()<4U>();
+    return launch.template operator()<8U>();
 }
 
 // The four-argument entry (GLM and HY4) keeps its own body; route_wave_body above is the checked trait form of the

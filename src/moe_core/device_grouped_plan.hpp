@@ -53,6 +53,9 @@ struct Args {
     Workspace workspace;
     unsigned register_crossover{};
     unsigned* register_selected{};
+    unsigned* sparse_arrivals{};
+    unsigned sparse_panels{};
+    const float* sparse_token_input{};  // Optional token image produced alongside the CSR.
 };
 
 inline constexpr unsigned kSparseAssignments = 64U;
@@ -184,13 +187,24 @@ __global__ void materialize(Args a) {
 // At most 64 token-major assignments fit in two bit planes. An expert's
 // popcount gives its CSR length, and the popcount below an assignment gives
 // its source-order rank. The expert scan and descriptor writes need one CTA.
-template<unsigned Experts, unsigned TopK>
+template<unsigned Experts, unsigned TopK, bool TokenImage, bool ClearArrivals>
 __global__ __launch_bounds__(Experts < kSparseAssignments ? kSparseAssignments : Experts)
 void materialize_sparse(Args a) {
     using Policy = CsrPolicy<Experts, TopK>;
     constexpr unsigned kWaves = Experts / 32U;
     __shared__ unsigned masks[2][Experts], starts[Experts], totals[2][kWaves], failure;
     const unsigned t = threadIdx.x;
+    if constexpr (TokenImage) {
+        if (blockIdx.x != 0U) {
+            const auto index = std::size_t{blockIdx.x - 1U} * blockDim.x + t;
+            if (index < std::size_t{a.rows} * a.workspace.hidden)
+                a.workspace.bf16[index] = weight::scalar_float::bf16_encode(a.sparse_token_input[index]);
+            return;
+        }
+    }
+    if constexpr (ClearArrivals)
+        for (unsigned panel = t; panel < a.sparse_panels; panel += blockDim.x)
+            a.sparse_arrivals[panel] = 0U;
     if (t < Experts) masks[0][t] = masks[1][t] = 0U;
     if (t == 0U) failure = 0U;
     __syncthreads();
@@ -262,8 +276,21 @@ inline hipError_t enqueue_sparse(const Args& a, hipStream_t stream) {
     if (!fits(a) || a.experts != Experts || a.top_k != TopK || a.register_selected || !fits_sparse_decode(a))
         return hipErrorInvalidValue;
     constexpr unsigned threads = std::max(Experts, kSparseAssignments);
-    hipLaunchKernelGGL((materialize_sparse<Experts, TopK>), dim3(1), dim3(threads), 0, stream, a);
-    return hipGetLastError();
+    if (a.sparse_panels != 0U && !a.sparse_arrivals) return hipErrorInvalidValue;
+    const auto blocks = a.sparse_token_input
+        ? (std::uint64_t{a.rows} * a.workspace.hidden - 1U) / threads + 2U : 1U;
+    if (blocks > std::numeric_limits<unsigned>::max()) return hipErrorInvalidValue;
+    const auto launch = [&]<bool TokenImage, bool ClearArrivals>() {
+        hipLaunchKernelGGL((materialize_sparse<Experts, TopK, TokenImage, ClearArrivals>),
+                           dim3(static_cast<unsigned>(blocks)), dim3(threads), 0, stream, a);
+        return hipGetLastError();
+    };
+    if (a.sparse_token_input) {
+        if (a.sparse_panels != 0U) return launch.template operator()<true, true>();
+        return launch.template operator()<true, false>();
+    }
+    if (a.sparse_panels != 0U) return launch.template operator()<false, true>();
+    return launch.template operator()<false, false>();
 }
 #endif
 

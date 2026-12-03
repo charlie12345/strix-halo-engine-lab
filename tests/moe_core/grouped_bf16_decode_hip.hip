@@ -188,9 +188,52 @@ struct Fixture {
         test(0U, 0U);
     }
 
+    void check_fused_router() const {
+        using Traits = moe::RouteWaveTraits<true, true>;
+        namespace dense = strix::core::dense_linear;
+        constexpr unsigned max_rows = gm::kSparseDecodeRows;
+        Device<std::uint16_t> router(Shape::hidden * Shape::experts);
+        std::vector<std::uint16_t> image(router.span().size());
+        std::mt19937 rng(973U);
+        for (auto& v : image)
+            v = strix::weight::scalar_float::bf16_encode(static_cast<float>(static_cast<int>(rng() % 9U) - 4) / 8.0F);
+        std::copy_n(image.data(), Shape::hidden, image.data() + Shape::hidden);  // tied logits for experts 0/1
+        router.upload(image);
+        const dense::View view{reinterpret_cast<const std::uint8_t*>(router.data()), Shape::hidden, Shape::experts,
+                               Shape::hidden * sizeof(std::uint16_t)};
+        std::vector<float> x(host_input.begin(), host_input.begin() + max_rows * Shape::hidden);
+        x[std::size_t{max_rows - 1U} * Shape::hidden] = std::nanf("");
+        input.upload(x);
+        for (unsigned n : {1U, 2U, 3U, 4U, 5U, max_rows}) {
+            check(dense::enqueue_bf16_tight_rows(view, input.data(), logits.data(), n, nullptr), "reference router logits");
+            check(strix::moe_core::enqueue_route_wave<Route, Math, Traits>(logits.data(), bias.data(), ids.data(),
+                         route_weights.data(), status.data(), n, nullptr), "reference router selection");
+            const auto assignments = std::size_t{n} * Shape::top_k;
+            const auto ref_ids = ids.download(assignments);
+            const auto ref_weights = route_weights.download(assignments);
+            const auto ref_status = status.download(n);
+            const auto ref_logits = logits.download(std::size_t{n} * Shape::experts);
+            for (unsigned rep = 0U; rep < 4U; ++rep) {
+                check(hipMemset(failure.data(), 0, sizeof(unsigned)), "clear router arrival");
+                const auto fused = strix::moe_core::try_enqueue_grouped_bf16_route_topk<Route, Math, Traits>(
+                    gm::Schedule::sparse_decode, n, Shape::hidden, input.data(), router.data(), logits.data(),
+                    bias.data(), ids.data(), route_weights.data(), status.data(), failure.data(), nullptr);
+                if (!fused) return;
+                check(*fused, "fused router launch");
+                const auto actual_weights = route_weights.download(assignments);
+                const auto actual_logits = logits.download(ref_logits.size());
+                require(ref_ids == ids.download(assignments) && ref_status == status.download(n) &&
+                        std::memcmp(ref_weights.data(), actual_weights.data(), ref_weights.size() * sizeof(float)) == 0 &&
+                        std::memcmp(ref_logits.data(), actual_logits.data(), ref_logits.size() * sizeof(float)) == 0,
+                        "fused router logits, picks, weights or status", n, 0U);
+            }
+        }
+        std::puts("fused router PASS");
+    }
+
     template<packed::MatrixFormat Format>
     Result run(std::span<const unsigned> arrival, gm::Schedule schedule = gm::Schedule::automatic,
-               grouped::RegisterScales caches = {}) const {
+               grouped::RegisterScales caches = {}, grouped::SparsePretile pretile = {}) const {
         const auto width = static_cast<unsigned>(arrival.size());
         const auto assignments = std::size_t{width} * Shape::top_k;
         std::vector<float> x(std::size_t{width} * Shape::hidden), scores(std::size_t{width} * Shape::experts);
@@ -219,7 +262,7 @@ struct Fixture {
             {ids.span(), status.span(), scratch.span(), route_weights.span()}, matrices.span(),
             {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
             {weights.data(), combine.data(), gate_up.data(), down.data(), count.data(), failure.data(), kTiles},
-            {bf16.span(), fp32.span(), activation.span(), {}, nan_seen.data(), nullptr, caches}, nullptr,
+            {bf16.span(), fp32.span(), activation.span(), {}, nan_seen.data(), nullptr, caches, pretile}, nullptr,
             grouped::LogitExtent::exact, select, gm::Decode::reference,
             strix::moe_core::grouped_w4a4::Activations::bf16, schedule),
             "enqueue grouped BF16");
@@ -302,18 +345,23 @@ void test(const Fixture& fixture, std::mt19937& rng) {
     const auto& device = strix::hip::arch::detail::current_device_caps();
     const bool native_register = strix::lowprec::hip_register_decode_capability(device.arch).register_wmma;
     std::optional<grouped::RegisterScaleBank> tables;
-    if constexpr (Format == packed::MatrixFormat::nvfp4)
-        if (native_register)
-            tables.emplace(1U, [&](unsigned) { return std::span(experts); }, nullptr);
+    std::optional<grouped::SparsePretileBank> prepacked;
+    if constexpr (Format == packed::MatrixFormat::nvfp4) {
+        const auto source = [&](unsigned) { return std::span(experts); };
+        if (native_register) tables.emplace(1U, source, nullptr);
+        if (native_register && gm::register_wmma::sparse_pretile())
+            prepacked.emplace(1U, source, fixture.matrices.span(), Shape::experts, nullptr);
+    }
     const auto cache = tables ? tables->view(0U) : grouped::RegisterScales{};
+    const auto pretile = prepacked ? prepacked->view(0U) : grouped::SparsePretile{};
 
     std::array<unsigned, Shape::max_rows> ordered{};
     std::iota(ordered.begin(), ordered.end(), 0U);
     // Include a multi-block CSR, a split expert and the transition to the tall schedule.
-    for (unsigned width : {1U, 2U, 7U, 8U, 9U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
+    for (unsigned width : {1U, 2U, 4U, 7U, 8U, 9U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
         const auto rows = std::span(ordered).first(width);
         const auto reference = fixture.run<Format>(rows);
-        compare(reference, fixture.run<Format>(rows, gm::Schedule::sparse_decode), rows);
+        compare(reference, fixture.run<Format>(rows, gm::Schedule::sparse_decode, cache, pretile), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::staged), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::narrow), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::tall), rows);
@@ -325,18 +373,18 @@ void test(const Fixture& fixture, std::mt19937& rng) {
         }
         auto permuted = std::vector<unsigned>(rows.begin(), rows.end());
         std::shuffle(permuted.begin(), permuted.end(), rng);
-        compare(reference, fixture.run<Format>(permuted, gm::Schedule::sparse_decode), permuted);
+        compare(reference, fixture.run<Format>(permuted, gm::Schedule::sparse_decode, cache, pretile), permuted);
         if (native_register)
             compare(reference, fixture.run<Format>(permuted, gm::Schedule::histogram, cache), permuted);
         // Keep the selected rows and replace the rest of the batch.
         for (unsigned row : {0U, width / 2U, width - 1U}) {
             if (width == 1U) break;
             const std::array single{row};
-            compare(reference, fixture.run<Format>(single, gm::Schedule::sparse_decode), single);
+            compare(reference, fixture.run<Format>(single, gm::Schedule::sparse_decode, cache, pretile), single);
         }
         if (width > 8U) {
             const std::span<const unsigned> subset{permuted.data() + width - 8U, 8U};
-            compare(reference, fixture.run<Format>(subset, gm::Schedule::sparse_decode), subset);
+            compare(reference, fixture.run<Format>(subset, gm::Schedule::sparse_decode, cache, pretile), subset);
         }
         std::printf("grouped BF16 %s rows=%u PASS\n",
                     Format == packed::MatrixFormat::nvfp4 ? "NVFP4" : "MXFP8", width);
@@ -348,6 +396,7 @@ void test(const Fixture& fixture, std::mt19937& rng) {
 int main() {
     std::mt19937 rng(20261202U);
     const Fixture fixture;
+    fixture.check_fused_router();
     test<packed::MatrixFormat::nvfp4>(fixture, rng);
     test<packed::MatrixFormat::mxfp8>(fixture, rng);
 }

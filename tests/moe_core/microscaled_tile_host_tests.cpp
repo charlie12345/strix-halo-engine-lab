@@ -1,5 +1,6 @@
 #include "cuda/core/mma_tile.cuh"
 #include "core/microscaled_f16_staging.hpp"
+#include "core/microscaled_pretile.hpp"
 #include "core/nvfp4_bf16_table.hpp"
 #include "inkling2/inkling2_mini_config.hpp"
 #include "moe_core/grouped_dispatch.hpp"
@@ -46,6 +47,40 @@ bool k64_fragments() {
                     if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
                 }
             }
+    }
+    return true;
+}
+
+template<bool Paired>
+bool nvfp4_pretile() {
+    namespace pretile = strix::core::microscaled_pretile;
+    using Operand = pretile::Nvfp4;
+    constexpr unsigned outputs = 96U, inputs = 192U;
+    constexpr std::size_t bytes = pretile::matrix_bytes(inputs, outputs);
+    static_assert(bytes == inputs * outputs * 9U / 16U);
+    static_assert(pretile::matrix_bytes(65U, outputs) == 0U && pretile::matrix_bytes(inputs, 33U) == 0U);
+    alignas(16) std::array<std::uint8_t, bytes> image{};
+    std::array<std::uint8_t, inputs * outputs / 2U> codes{};
+    std::array<std::uint8_t, inputs * outputs / 16U> scales{};
+    std::mt19937 rng(481U);
+    for (auto& code : codes) code = static_cast<std::uint8_t>(rng());
+    for (auto& scale : scales) scale = static_cast<std::uint8_t>(rng());
+    for (const auto order : {packed::RowOrder::contiguous, packed::RowOrder::interleaved_halves}) {
+        const Operand original{{codes.data(), scales.data(), outputs, inputs, 0.125F, order}};
+        const pretile::Operand<Paired> candidate{original, image.data()};
+        for (unsigned column = 0U; column < outputs; ++column)
+            for (unsigned k = 0U; k < inputs; k += pretile::kInputs)
+                pretile::repack_lane<Paired>(original.matrix, image.data(), column, k);
+        for (unsigned column = 0U; column < outputs; ++column) {
+            for (unsigned k = 0U; k < inputs; k += pretile::kInputs) {
+                auto stage = candidate.load_tile64(column, k);
+                for (unsigned j = 0U; j < 4U; ++j) {
+                    const auto a = original.load_tile16(column, k + j * 16U);
+                    const auto b = stage.take_fragment(j);
+                    if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
+                }
+            }
+        }
     }
     return true;
 }
@@ -584,11 +619,11 @@ int main() {
     static_assert(!DecodeHistogram{64U, 16U, 0U, 0U}.use_register(0U));
     static_assert(DecodeHistogram{64U, 16U, 0U, 0U}.use_register(4U));
     if (!k64_fragments<packed::MatrixFormat::nvfp4>() || !k64_fragments<packed::MatrixFormat::mxfp8>() ||
-        !cached_nvfp4_tables()) {
-        std::cerr << "K64 and cached scale operands differ from the K16 reference\n";
+        !cached_nvfp4_tables() || !nvfp4_pretile<false>() || !nvfp4_pretile<true>()) {
+        std::cerr << "K64/N32 packed layout and cached scale operands differ from the K16 reference\n";
         return 1;
     }
-    std::cout << "K64 and cached scale operands: bitwise equal\n";
+    std::cout << "K64/N32 packed layout and cached scale operands: bitwise equal\n";
     if (!wave_panel_coverage()) {
         std::cerr << "WMMA expert row panel coverage failed\n";
         return 1;

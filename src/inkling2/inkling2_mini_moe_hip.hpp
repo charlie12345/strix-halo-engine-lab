@@ -26,14 +26,15 @@ inline hipError_t enqueue_mini_hip_resident_moe_for(
     MiniMoeWorkspace workspace, hipStream_t stream, moe::RouteTap* tap = nullptr,
     moe_core::grouped_iu4a4::Selection iu4 = {},
     moe_core::grouped_integer_projection::Override<Config> integer = {},
-    moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic) {
-    const auto select = [physical, tap](std::span<const float> logits, std::span<const float> selection_bias,
+    moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic,
+    bool route_ready = false) {
+    const auto select = [physical, tap, route_ready](std::span<const float> logits, std::span<const float> selection_bias,
                            MiniMoeResidentRouteBuffers route, unsigned count, hipStream_t route_stream) {
         using Traits = moe::RouteWaveTraits<true, true>;
         static const bool grid = strix::envcfg::flag("STRIX_MOE_ROUTE_WAVE_GRID", false, strix::EnvFlagMatch::exact);
         const auto enqueue = grid ? moe_core::enqueue_route_wave_grid<MiniRoutePolicy, detail::MiniMoeMath, Traits>
                                   : moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, Traits>;
-        const auto status = enqueue(
+        const auto status = route_ready ? hipSuccess : enqueue(
             logits.data(), selection_bias.data(), route.ids.data(), route.weights.data(),
             route.status.data(), count, route_stream);
         if (status == hipSuccess)
@@ -56,9 +57,10 @@ inline hipError_t enqueue_mini_hip_resident_moe(
     MiniMoeWorkspace workspace, hipStream_t stream, moe::RouteTap* tap = nullptr,
     moe_core::grouped_iu4a4::Selection iu4 = {},
     moe_core::grouped_integer_projection::Override<MiniMoeConfig> integer = {},
-    moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic) {
+    moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic,
+    bool route_ready = false) {
     return enqueue_mini_hip_resident_moe_for<MiniMoeConfig>(physical, rows, input, router_logits, bias, output, buffers,
-                                                            matrices, csr, out, workspace, stream, tap, iu4, integer, schedule);
+                                                            matrices, csr, out, workspace, stream, tap, iu4, integer, schedule, route_ready);
 }
 #endif
 

@@ -6,10 +6,13 @@
 // to catch skipped rows. The automatic arm receives the dispatch's max and mean expert row bounds.
 // With --bench: ms per visit (activated gate-up + down, the served form) per arm at rows 1 .. 2048, skewed routes, arms
 // interleaved twice (A B C .. A B C ..), and GB/s over the distinct expert bytes. Exit 1 on a failed check.
-// With --bench-sparse: only the two gfx1151 grouped BF16 sparse schedules, with indirect gate-up and FP32 down.
+// With --bench-sparse: the two gfx1151 sparse WMMA geometries.
+// With --bench-sparse-v4: resident CSR/image, gate/up, down and combine on fixed routes. Use a kernel trace to split
+// each visit's time by stage. The first call of each shape compares complete results to the staged BF16 reference.
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "moe_core/grouped_dispatch.hpp"
 #include "moe_core/grouped_microscaled.hpp"
 #include "moe_core/device_grouped_plan.hpp"
 
@@ -465,8 +468,129 @@ bool bench_sparse(const Experts& experts, const Device& d, std::mt19937& rng) {
     return ok;
 }
 
+namespace dispatch = strix::moe_core::grouped_dispatch;
+namespace csr = strix::moe_core::device_grouped;
+
+struct SparseCaps {
+    static constexpr float gate = kGateCap, up = kUpCap;
+};
+
+template<Format F>
+struct SparseConfig {
+    static constexpr unsigned layers = 1U, experts = kExperts, top_k = kTopK;
+    static constexpr unsigned hidden = kHidden, intermediate = kInter, max_rows = grouped::kSparseDecodeRows;
+    using Activation = dispatch::SoftcappedSwigluBf16<SparseCaps>;
+    using Combine = dispatch::Bf16Combine;
+    static constexpr Format format(unsigned) { return F; }
+};
+
+template<Format F>
+bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt19937& rng) {
+    namespace device = strix::device::native;
+    using C = SparseConfig<F>;
+    using Planner = csr::Planner<kExperts, kTopK>;
+    constexpr unsigned assignments = C::max_rows * kTopK;
+    const auto src = host_copy(d.gu_in, std::size_t{C::max_rows} * kHidden);
+    std::vector<float> input_host(src.size());
+    std::ranges::transform(src, input_host.begin(), [](std::uint16_t bits) { return sf::u2f(std::uint32_t{bits} << 16U); });
+    std::vector<float> weights_host(assignments);
+    for (unsigned i = 0U; i < assignments; ++i)
+        weights_host[i] = static_cast<float>(i % kTopK + 1U) / 64.0F;
+
+    device::Buffer<ExpertWeights> matrices(kExperts);
+    device::Buffer<float> input(src.size()), logits(C::max_rows * kExperts), bias(kExperts), output(src.size()),
+        weights(assignments), assignment_weights(assignments);
+    device::Buffer<unsigned> ids(assignments), status(C::max_rows), scratch(Planner::scratch_bytes(C::max_rows) / sizeof(unsigned)),
+        offsets(kExperts + 1U), touched(kExperts), experts(assignments), begins(assignments + 1U),
+        rows(assignments), slots(assignments), combine(assignments), count(1U), failure(1U);
+    const auto upload = [](const auto& buffer, auto host) {
+        device::copy(buffer.data(), host.data(), host.size_bytes(), device::host_to_device, nullptr);
+        device::synchronize(nullptr);
+    };
+    upload(input, std::span(input_host));
+    upload(weights, std::span(weights_host));
+    upload(matrices, std::span(expert_bank.host));
+    device::clear(status.data(), status.span().size_bytes(), nullptr);
+
+    dispatch::RegisterScales scales{};
+    dispatch::SparsePretile pretile{};
+    std::optional<dispatch::RegisterScaleBank> scale_bank;
+    std::optional<dispatch::SparsePretileBank> prepacked;
+    if constexpr (F == Format::nvfp4) {
+        const auto source = [&](unsigned) { return std::span(expert_bank.host); };
+        if (grouped::register_wmma::sparse_scale_cache()) {
+            scale_bank.emplace(1U, source, nullptr);
+            scales = scale_bank->view(0U);
+        }
+        if (grouped::register_wmma::sparse_pretile()) {
+            prepacked.emplace(1U, source, matrices.span(), kExperts, nullptr);
+            pretile = prepacked->view(0U);
+        }
+    }
+
+    const auto submit = [&](unsigned n, grouped::Schedule schedule) {
+        const auto select = [](std::span<const float>, std::span<const float>, dispatch::RouteBuffers, unsigned,
+                               hipStream_t) { return hipSuccess; };
+        return dispatch::enqueue_resident<C, dispatch::HipBackend>(
+            0U, n, input.span(), logits.span().first(std::size_t{n} * kExperts), bias.span(), output.span(),
+            {ids.span(), status.span(), scratch.span(), weights.span()}, matrices.span(),
+            {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
+            {assignment_weights.data(), combine.data(), d.gu_tiles, d.dn_tiles, count.data(), failure.data(),
+             csr::tile_bound(n, kTopK, kExperts, dispatch::HipBackend::rows_per_tile)},
+            {{d.gu_in, std::size_t{assignments} * kHidden}, {d.gu_out, std::size_t{assignments} * kGate},
+             {d.act, std::size_t{assignments} * kInter}, {}, nullptr, nullptr, scales, pretile},
+            nullptr, dispatch::LogitExtent::exact, select, grouped::Decode::reference,
+            strix::moe_core::grouped_w4a4::Activations::bf16, schedule);
+    };
+    hipEvent_t start{}, stop{};
+    require_hip(hipEventCreate(&start), "resident sparse start");
+    require_hip(hipEventCreate(&stop), "resident sparse stop");
+    bool ok = true;
+    const char* format = F == Format::nvfp4 ? "nvfp4" : "mxfp8";
+    for (unsigned n : {1U, 2U, 4U, C::max_rows}) {
+        for (unsigned variant = 0U; variant < kVariants; ++variant) {
+            const auto route = draw(n, rng, true);
+            upload(ids, std::span(route.ids));
+            require_hip(submit(n, grouped::Schedule::staged), "resident staged");
+            const auto reference = host_copy(output.data(), std::size_t{n} * kHidden);
+            const auto ref_activation = host_copy(d.act, std::size_t{n} * kTopK * kInter);
+            const auto ref_down = host_copy(d.gu_out, std::size_t{n} * kTopK * kHidden);
+            require_hip(hipMemset(output.data(), 0xff, output.span().size_bytes()), "resident sentinel");
+            require_hip(submit(n, grouped::Schedule::sparse_decode), "resident sparse");
+            const auto actual = host_copy(output.data(), reference.size());
+            const auto actual_activation = host_copy(d.act, ref_activation.size());
+            const auto actual_down = host_copy(d.gu_out, ref_down.size());
+            if (host_copy(failure.data(), 1U)[0] != 0U || !finite_f32(actual) || !finite_bf16(actual_activation) ||
+                ref_activation != actual_activation ||
+                std::memcmp(ref_down.data(), actual_down.data(), ref_down.size() * sizeof(float)) != 0 ||
+                std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)) != 0) {
+                std::cerr << "sparse resident identity FAIL " << format << " rows " << n << " draw " << variant << '\n';
+                ok = false;
+                break;
+            }
+            std::vector<float> elapsed;
+            for (unsigned rep = 0U; rep < 4U; ++rep) {
+                require_hip(hipEventRecord(start, nullptr), "resident start");
+                require_hip(submit(n, grouped::Schedule::sparse_decode), "resident timed");
+                require_hip(hipEventRecord(stop, nullptr), "resident stop");
+                require_hip(hipEventSynchronize(stop), "resident timing sync");
+                float ms = 0.0F;
+                require_hip(hipEventElapsedTime(&ms, start, stop), "resident visit time");
+                elapsed.push_back(ms);
+            }
+            std::ranges::sort(elapsed);
+            std::cout << "sparse resident " << format << " rows " << n << " draw " << variant
+                      << " U " << route.distinct << " ms/visit " << (elapsed[1] + elapsed[2]) / 2.0F << '\n';
+        }
+        if (!ok) break;
+    }
+    require_hip(hipEventDestroy(start), "resident destroy start");
+    require_hip(hipEventDestroy(stop), "resident destroy stop");
+    return ok;
+}
+
 template <Format F>
-bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, unsigned assignments) {
+bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, bool resident, unsigned assignments) {
     const auto experts = make_experts(F, rng);
     std::normal_distribution<float> nd(0.0F, 1.0F);
     std::vector<std::uint16_t> xg(std::size_t{assignments} * kHidden), xd(std::size_t{assignments} * kInter);
@@ -474,7 +598,8 @@ bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, uns
     for (auto& v : xd) v = bf16(nd(rng));
     require_hip(hipMemcpy(d.gu_in, xg.data(), xg.size() * 2U, hipMemcpyHostToDevice), "x");
     require_hip(hipMemcpy(d.dn_in, xd.data(), xd.size() * 2U, hipMemcpyHostToDevice), "x");
-    const bool ok = sparse ? bench_sparse<F>(experts, d, rng) : check<F>(experts, d, rng);
+    const bool ok = resident ? bench_sparse_resident<F>(experts, d, rng)
+                             : sparse ? bench_sparse<F>(experts, d, rng) : check<F>(experts, d, rng);
     if (timed) bench<F>(experts, d, rng);
     for (const auto& e : experts.host) {
         for (const auto* m : {&e.gate_up, &e.down}) {
@@ -491,15 +616,16 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     const bool timed = mode == "--bench";
     const bool sparse = mode == "--bench-sparse";
-    if (sparse && !grouped::register_wmma::sparse_device()) {
+    const bool resident = mode == "--bench-sparse-v4";
+    if ((sparse || resident) && !grouped::register_wmma::sparse_device()) {
         std::cerr << "--bench-sparse requires gfx1151\n";
         return 2;
     }
-    const unsigned assignments = sparse ? grouped::kSparseDecodeRows * kTopK : kMaxAssign;
+    const unsigned assignments = sparse || resident ? grouped::kSparseDecodeRows * kTopK : kMaxAssign;
     std::mt19937 rng(20261124U);
     const auto dev = make_device(assignments);
-    bool ok = run_format<Format::nvfp4>(dev, rng, timed, sparse, assignments);
-    ok = run_format<Format::mxfp8>(dev, rng, timed, sparse, assignments) && ok;
+    bool ok = run_format<Format::nvfp4>(dev, rng, timed, sparse, resident, assignments);
+    ok = run_format<Format::mxfp8>(dev, rng, timed, sparse, resident, assignments) && ok;
     std::cout << (ok ? "ALL PASS" : "FAILED") << '\n';
     return ok ? 0 : 1;
 }

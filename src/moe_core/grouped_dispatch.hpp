@@ -47,6 +47,8 @@
 
 #if defined(__HIPCC__)
 #include "strix/device/runtime.hpp"
+
+#include <chrono>
 #endif
 
 namespace strix::moe_core::grouped_dispatch {
@@ -164,6 +166,11 @@ struct RegisterScales {
     const core::Nvfp4Bf16ScaleCache* down{};
 };
 
+struct SparsePretile {
+    const std::uint8_t* gate_up{};
+    const std::uint8_t* down{};
+};
+
 #if defined(__HIPCC__)
 // One immutable image for each resident NVFP4 bank. Source matrices are
 // host-owned descriptors, so no weight reads or device kernels are needed.
@@ -202,6 +209,89 @@ public:
 private:
     std::vector<std::unique_ptr<Buffer>> banks_;
 };
+
+inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
+    using namespace grouped_microscaled::register_wmma;
+    return (caps.register_wmma && crossover() != 0U) ||
+           (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U && sparse_scale_cache() && sparse_device());
+}
+
+inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
+    using namespace grouped_microscaled::register_wmma;
+    return stable_weights && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
+           sparse_pretile() && sparse_device();
+}
+
+// Secondary packed image for the HIP sparse projection. The original owner
+// supplies immutable device matrices for all other arithmetic and schedules.
+class SparsePretileBank {
+    using Buffer = device::native::Buffer<std::uint8_t>;
+    struct Image {
+        std::unique_ptr<Buffer> bytes;
+        std::size_t gate_bytes{};
+    };
+public:
+    template<class Bank>
+    SparsePretileBank(unsigned banks, Bank source, std::span<const ExpertWeights> device_matrices,
+                      unsigned experts, hipStream_t stream) : banks_(banks) {
+        namespace tile = core::microscaled_pretile;
+        if (experts == 0U || banks > device_matrices.size() / experts)
+            throw std::invalid_argument("grouped MoE: incomplete sparse pretile descriptors");
+        const auto start = std::chrono::steady_clock::now();
+        std::size_t resident_bytes = 0U;
+        for (unsigned bank = 0; bank < banks; ++bank) {
+            const auto matrices = source(bank);
+            if (matrices.empty()) continue;
+            const auto& first = matrices.front();
+            const auto gate_bytes = tile::matrix_bytes(first.gate_up.columns, first.gate_up.rows);
+            const auto down_bytes = tile::matrix_bytes(first.down.columns, first.down.rows);
+            if (gate_bytes == 0U || down_bytes == 0U) continue;
+            constexpr auto max = std::numeric_limits<std::size_t>::max();
+            if (matrices.size() != experts || gate_bytes > max - down_bytes ||
+                gate_bytes + down_bytes > (max - resident_bytes) / experts)
+                throw std::invalid_argument("grouped MoE: invalid sparse pretile bank size");
+            for (const auto& matrix : matrices) {
+                if (!fits(matrix.gate_up, first.gate_up) || !fits(matrix.down, first.down))
+                    throw std::invalid_argument("grouped MoE: invalid sparse pretile matrix");
+            }
+            auto& image = banks_[bank];
+            image.gate_bytes = gate_bytes * experts;
+            const auto bytes = image.gate_bytes + down_bytes * experts;
+            image.bytes = std::make_unique<Buffer>(bytes);
+            const auto* device_bank = device_matrices.subspan(std::size_t{bank} * experts, experts).data();
+            device::native::check(tile::enqueue<&ExpertWeights::gate_up, true>(
+                device_bank, experts, image.bytes->data(), static_cast<unsigned>(first.gate_up.columns),
+                static_cast<unsigned>(first.gate_up.rows), stream), "prepack sparse gate/up");
+            device::native::check(tile::enqueue<&ExpertWeights::down, false>(
+                device_bank, experts, image.bytes->data() + image.gate_bytes,
+                static_cast<unsigned>(first.down.columns), static_cast<unsigned>(first.down.rows), stream),
+                "prepack sparse down");
+            resident_bytes += bytes;
+        }
+        device::native::synchronize(stream);
+        const auto millis = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "strix-hip-moe-pretile bytes=%zu load_ms=%.3f\n", resident_bytes, millis);
+    }
+
+    [[nodiscard]] SparsePretile view(unsigned bank) const {
+        const auto& image = banks_[bank];
+        if (!image.bytes) return {};
+        return {image.bytes->data(), image.bytes->data() + image.gate_bytes};
+    }
+
+private:
+    static bool fits(const weight::microscaled::PackedMatrix& matrix,
+                     const weight::microscaled::PackedMatrix& shape) {
+        using weight::microscaled::RowOrder;
+        return matrix.rows == shape.rows && matrix.columns == shape.columns &&
+               matrix.rows <= std::numeric_limits<unsigned>::max() && matrix.columns <= std::numeric_limits<unsigned>::max() &&
+               matrix.codes && reinterpret_cast<std::uintptr_t>(matrix.codes) % 16U == 0U && matrix.block_scales &&
+               (matrix.row_order == RowOrder::contiguous || matrix.row_order == RowOrder::interleaved_halves);
+    }
+
+    std::vector<Image> banks_;
+};
+
 #endif
 
 struct Workspace {
@@ -222,6 +312,7 @@ struct Workspace {
     unsigned* nan_seen{};
     const ExpertCalibration* calibration{};
     RegisterScales register_scales{};
+    SparsePretile sparse_pretile{};
 };
 
 struct WorkspaceElements {
@@ -691,6 +782,8 @@ struct Visit {
     unsigned assignments;
     grouped_microscaled::Args gate_up, down;
     grouped_w4a4::Args mx_gate_up{}, mx_down{};
+    bool token_image_ready = false;
+    unsigned* down_arrivals{};
 };
 
 // Admit the whole visit before any submission. The resident path also does this before routing and planning.
@@ -769,7 +862,8 @@ inline typename Backend::Status enqueue_visit(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
     Workspace workspace, const Visit& visit, typename Backend::Stream stream,
     [[maybe_unused]] const unsigned* offsets = nullptr) {
-    const auto& [need, assignments, gate_up, down, mx_gate_up, mx_down] = visit;
+    const auto& [need, assignments, gate_up, down, mx_gate_up, mx_down, token_image_ready, down_arrivals] = visit;
+    (void)down_arrivals;
     constexpr unsigned gate_width = 2U * Config::intermediate;
     [[maybe_unused]] const auto status_at = [&](const char* stage, typename Backend::Status status) {
         return block_scaled_status<Backend>(plan.block_scaled_decode, plan.physical_layer, plan.rows,
@@ -907,8 +1001,9 @@ inline typename Backend::Status enqueue_visit(
         return project<Config, Backend>(plan.physical_layer, args, stream);
     };
     if constexpr (in_place) {
-        status = Backend::token_rows({input.data(), Config::hidden, nullptr, plan.rows, Config::hidden,
-                                      workspace.bf16.data(), Config::hidden, plan.failure}, stream);
+        status = token_image_ready ? Backend::success :
+            Backend::token_rows({input.data(), Config::hidden, nullptr, plan.rows, Config::hidden,
+                                 workspace.bf16.data(), Config::hidden, plan.failure}, stream);
     } else {
         status = Backend::gather({input.data(), Config::hidden, plan.assignment_rows.data(), assignments,
                                   Config::hidden, workspace.bf16.data(), Config::hidden, plan.failure}, stream);
@@ -951,6 +1046,16 @@ inline typename Backend::Status enqueue_visit(
 #endif
 #if defined(__HIPCC__)
         if constexpr (down_image<Config, Backend>) {
+            if (down_arrivals) {
+                using enum weight::microscaled::MatrixFormat;
+                grouped_microscaled::DownCombineArgs fused{rebased,
+                    {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
+                     plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure},
+                    down_arrivals};
+                return Config::format(plan.physical_layer) == nvfp4
+                    ? grouped_microscaled::launch_down_combine<nvfp4>(fused, stream)
+                    : grouped_microscaled::launch_down_combine<mxfp8>(fused, stream);
+            }
             // The gathered / token rows in workspace.bf16 are dead once gate-up has read them (stream order): down
             // stores the BF16 image of its sums there, at the index of each FP32 sum (down reads workspace.activation).
             // workspace.bf16 holds assignments x max(hidden, intermediate) elements (checked above): every down sum.
@@ -1116,10 +1221,38 @@ inline typename Backend::Status enqueue_resident(
                 visit.gate_up.register_selected = visit.down.register_selected = args.register_selected;
             }
         }
-        if (args.register_selected || schedule == grouped_microscaled::Schedule::register_decode) {
+        using enum weight::microscaled::MatrixFormat;
+        const auto format = Config::format(layer);
+        if (args.register_selected || schedule == grouped_microscaled::Schedule::register_decode ||
+            (sparse_plan && format == nvfp4 && grouped_microscaled::register_wmma::sparse_scale_cache())) {
             visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
             visit.gate_up.nvfp4_scales = workspace.register_scales.gate_up;
             visit.down.nvfp4_scales = workspace.register_scales.down;
+        }
+        if (sparse_plan && (format == nvfp4 || format == mxfp8)) {
+            if constexpr (requires { Backend::token_rows; }) {
+                static const bool csr_image = envcfg::flag("STRIX_HIP_MOE_SPARSE_CSR_IMAGE", false, EnvFlagMatch::exact);
+                if (csr_image) {
+                    args.sparse_token_input = input.data();
+                    visit.token_image_ready = true;
+                }
+            }
+            if constexpr (activation_epilogue<Config, Backend>) {
+                const bool activated = workspace.activation.size() >= visit.need.activation &&
+                    reinterpret_cast<std::uintptr_t>(workspace.activation.data()) % 16U == 0U;
+                if (activated && format == nvfp4 && workspace.sparse_pretile.gate_up && workspace.sparse_pretile.down) {
+                    visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
+                    visit.gate_up.nvfp4_pretile = workspace.sparse_pretile.gate_up;
+                    visit.down.nvfp4_pretile = workspace.sparse_pretile.down;
+                }
+                if constexpr (down_image<Config, Backend>) {
+                    const auto panels = Config::hidden / grouped_microscaled::sparse_output_panel();
+                    if (activated && grouped_microscaled::sparse_down_combine() && route.scratch.size() >= panels) {
+                        args.sparse_panels = panels;
+                        visit.down_arrivals = args.sparse_arrivals = route.scratch.data();
+                    }
+                }
+            }
         }
     }
 #endif

@@ -1,10 +1,13 @@
 #pragma once
 
 #include "core/f16_tile_gemm.hpp"
+#include "core/microscaled_pretile.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
+
+#include <utility>
 
 namespace strix::moe_core::grouped_microscaled::register_wmma {
 
@@ -26,6 +29,21 @@ inline bool sparse_device() {
     return lowprec::hip_register_decode_capability(device.arch).register_wmma;
 }
 
+inline bool sparse_scale_cache() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_SCALE_CACHE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool sparse_pretile() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_PRETILE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool sparse_early_lookahead() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_EARLY_LOOKAHEAD", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 // A zero crossover keeps production on the staged schedule until the
 // workload is calibrated. The flag is the comparison arm at fixed geometry.
 inline unsigned crossover() {
@@ -34,12 +52,12 @@ inline unsigned crossover() {
     return rows >= kMinRegisterRowsPerExpert ? rows : 0U;
 }
 
-template <bool Sparse, class Weights>
+template <bool Cached, class Weights>
 __device__ __forceinline__ ops::Frag weight_fragment(const Weights& weights, const typename Weights::Tile16& tile,
                                                      const core::Nvfp4Bf16ScaleCache* cache) {
     std::uint32_t words[8];
-    if constexpr (Sparse) core::decode_tile_bf16(weights, tile, words);
-    else core::decode_tile_bf16(weights, tile, words, cache);
+    if constexpr (Cached) core::decode_tile_bf16(weights, tile, words, cache);
+    else core::decode_tile_bf16(weights, tile, words);
     return __builtin_bit_cast(ops::Frag, words);
 }
 
@@ -59,10 +77,19 @@ using DecodeStage = gemm::U4[kWavePanelRows][kDecodeStageVectors + 1U];
 // Each decoded B feeds one or both M16 accumulators before it is discarded.
 // For gate/up the two fragments describe matching columns of the two weights,
 // so their original accumulator bits can go straight into the activation.
-template <unsigned RowTiles, unsigned SparseWaves, class Tile>
+template <unsigned RowTiles, unsigned SparseWaves, bool Cached, bool Pretiled, bool Early, class Tile>
 __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch, unsigned first_row,
                                                unsigned lane, unsigned wave, DecodeStage* stages,
-                                               const core::Nvfp4Bf16ScaleCache* cache) {
+                                               const core::Nvfp4Bf16ScaleCache* cache,
+                                               const std::uint8_t* image = nullptr) {
+    const auto weights = [&] {
+        if constexpr (Pretiled) {
+            static_assert(decltype(tile.weights)::kNvfp4);
+            return core::microscaled_pretile::Operand<requires { tile.pair; }>{tile.weights, image};
+        } else {
+            return tile.weights;
+        }
+    }();
     static_assert(decltype(tile.weights)::kStageColumns == kRegisterDecodeStageK);
     constexpr bool paired = requires { tile.pair; };
     constexpr bool sparse = SparseWaves != 0U;
@@ -86,10 +113,11 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
         }
     }
 
-    constexpr bool lookahead = sparse_workgroup && decltype(tile.weights)::kNvfp4;
+    constexpr bool predecode = Pretiled || Early;
+    constexpr bool lookahead = (sparse_workgroup || predecode) && decltype(tile.weights)::kNvfp4;
     const bool upper = lane >= 16U;
     const unsigned weight_column = upper ? second : column;
-    auto ready = tile.weights.load_tile64(weight_column, 0U);
+    auto ready = weights.load_tile64(weight_column, 0U);
     ops::Acc acc0[RowTiles]{}, acc1[RowTiles]{};
     for (unsigned stage_k = 0U; stage_k < shape.K; stage_k += kRegisterDecodeStageK) {
         auto current = ready;
@@ -112,12 +140,20 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
             // the current WMMA need not drain the new B reads.
             gemm::Frag prefetched_a;
             if constexpr (lookahead) prefetched_a = direct_fragment(input[0], stage_k + k);
+            // Start the next run before the first decode in the early
+            // schedule. Its shorter live range can also help the row image.
+            if constexpr (predecode) {
+                if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
+                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+            }
             const auto fragment = current.take_fragment(k / 16U);
-            const auto mine = __builtin_bit_cast(gemm::Frag, weight_fragment<sparse>(tile.weights, fragment, cache));
+            const auto mine = __builtin_bit_cast(gemm::Frag, weight_fragment<Cached>(weights, fragment, cache));
             // Issue the next packed run while the current stage still has
             // lane exchange and WMMA work to retire.
-            if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
-                ready = tile.weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+            if constexpr (!predecode) {
+                if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
+                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+            }
             gemm::Frag peer;
 #pragma unroll
             for (unsigned i = 0; i < 8U; ++i)
@@ -166,7 +202,8 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
         }
 }
 
-template <class Binding, unsigned SparseWaves = 0U>
+template <class Binding, unsigned SparseWaves = 0U, bool Cached = SparseWaves == 0U, bool Pretiled = false,
+          bool Early = false>
 __global__ __launch_bounds__(SparseWaves != 0U ? SparseWaves * kWaveThreads : kThreads)
 void kernel(typename Binding::Args descriptors) {
     const unsigned batch = blockIdx.z;
@@ -174,20 +211,30 @@ void kernel(typename Binding::Args descriptors) {
     const auto tile = Binding::bind(descriptors, batch);
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wave = SparseWaves == 1U ? 0U : threadIdx.x >> 5U;
-    if constexpr (SparseWaves != 0U) {
-        project_decode<1U, SparseWaves>(tile, batch, 0U, lane, wave, nullptr, nullptr);
-    } else {
-        const core::Nvfp4Bf16ScaleCache* cache = nullptr;
-        if constexpr (decltype(tile.weights)::kNvfp4) {
-            if (descriptors.nvfp4_scales)
-                cache = descriptors.nvfp4_scales + descriptors.descriptor_experts[batch];
+    const core::Nvfp4Bf16ScaleCache* cache = nullptr;
+    if constexpr (Cached && decltype(tile.weights)::kNvfp4) {
+        if constexpr (SparseWaves != 0U) {
+            cache = descriptors.nvfp4_scales + descriptors.descriptor_experts[batch];
+        } else if (descriptors.nvfp4_scales) {
+            cache = descriptors.nvfp4_scales + descriptors.descriptor_experts[batch];
         }
+    }
+    if constexpr (SparseWaves != 0U) {
+        const std::uint8_t* image = nullptr;
+        if constexpr (Pretiled)
+            image = descriptors.nvfp4_pretile + descriptors.descriptor_experts[batch] *
+                (std::size_t{descriptors.inputs} / core::microscaled_pretile::kInputs *
+                 (descriptors.outputs / core::microscaled_pretile::kColumns) * core::microscaled_pretile::kPanelBytes);
+        project_decode<1U, SparseWaves, Cached, Pretiled, Early>(tile, batch, 0U, lane, wave, nullptr, cache, image);
+        if constexpr (requires { Binding::template finish<SparseWaves * kWaveThreads>(descriptors); })
+            Binding::template finish<SparseWaves * kWaveThreads>(descriptors);
+    } else {
         __shared__ DecodeStage stages[2];
         for (unsigned first = 0U; first < tile.shape.rows; first += kWavePanelRows) {
             if (wave_row_tiles(tile.shape.rows, first / kWavePanelRows) == 2U)
-                project_decode<2U, 0U>(tile, batch, first, lane, wave, stages, cache);
+                project_decode<2U, 0U, Cached, false, false>(tile, batch, first, lane, wave, stages, cache);
             else
-                project_decode<1U, 0U>(tile, batch, first, lane, wave, stages, cache);
+                project_decode<1U, 0U, Cached, false, false>(tile, batch, first, lane, wave, stages, cache);
             // Both panel forms start by writing half zero. With an odd number
             // of K64 stages it is the half still being read by other waves.
             if (first + kWavePanelRows < tile.shape.rows && (tile.shape.K / kRegisterDecodeStageK) % 2U != 0U)
@@ -197,13 +244,30 @@ void kernel(typename Binding::Args descriptors) {
 }
 
 // One worker handles every live panel for its expert and column slice.
-template <class Binding, unsigned SparseWaves = 0U>
+template <class Binding, unsigned SparseWaves = 0U, bool Cached = SparseWaves == 0U, bool Pretiled = false,
+          bool Early = false>
 inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t stream) {
     constexpr unsigned columns = SparseWaves != 0U ? SparseWaves * kWaveThreads : gemm::kBN;
     constexpr unsigned threads = SparseWaves != 0U ? SparseWaves * kWaveThreads : kThreads;
     const dim3 grid(args.outputs / columns, 1U, args.count);
-    STRIX_HIP_LAUNCH(Rdna3Layout, kernel<Binding, SparseWaves><<<grid, threads, 0, stream>>>(args));
+    STRIX_HIP_LAUNCH(Rdna3Layout, kernel<Binding, SparseWaves, Cached, Pretiled, Early><<<grid, threads, 0, stream>>>(args));
     return hipGetLastError();
+}
+
+template <class Binding, unsigned Waves>
+inline hipError_t launch_sparse(const typename Binding::Args& args, hipStream_t stream) {
+    if constexpr (decltype(std::declval<typename Binding::Tile>().weights)::kNvfp4) {
+        if (args.nvfp4_pretile) {
+            if (args.nvfp4_scales) return launch_decode<Binding, Waves, true, true>(args, stream);
+            return launch_decode<Binding, Waves, false, true>(args, stream);
+        }
+        if (sparse_early_lookahead()) {
+            if (args.nvfp4_scales) return launch_decode<Binding, Waves, true, false, true>(args, stream);
+            return launch_decode<Binding, Waves, false, false, true>(args, stream);
+        }
+        if (args.nvfp4_scales) return launch_decode<Binding, Waves, true>(args, stream);
+    }
+    return launch_decode<Binding, Waves>(args, stream);
 }
 
 }  // namespace strix::moe_core::grouped_microscaled::register_wmma

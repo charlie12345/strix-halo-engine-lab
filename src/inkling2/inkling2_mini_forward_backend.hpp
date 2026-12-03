@@ -580,17 +580,18 @@ public:
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) {
 #if defined(__HIPCC__)
-        if (caps.register_wmma && moe_core::grouped_microscaled::register_wmma::crossover() != 0U &&
-            !register_scales_) {
-            const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
-                const unsigned layer = image % kPhysicalLayers;
-                const bool alternate = image >= kPhysicalLayers;
-                if (weights_.expert_format(layer, alternate) != weight::microscaled::MatrixFormat::nvfp4)
-                    return {};
-                return weights_.experts(layer, alternate);
-            };
-            register_scales_.emplace(kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U), bank, stream_);
-        }
+        const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
+            const unsigned layer = image % kPhysicalLayers;
+            const bool alternate = image >= kPhysicalLayers;
+            if (weights_.expert_format(layer, alternate) != weight::microscaled::MatrixFormat::nvfp4)
+                return {};
+            return weights_.experts(layer, alternate);
+        };
+        const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
+        if (!register_scales_ && mini_grouped::needs_register_scales(caps))
+            register_scales_.emplace(banks, bank, stream_);
+        if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
+            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_);
 #endif
         wide_grouped_decode_ = caps;
         programs_.invalidate_width_graphs();
@@ -1560,6 +1561,7 @@ private:
     bool verify_union_chunk_{};
 #if defined(__HIPCC__)
     std::optional<moe_core::grouped_dispatch::RegisterScaleBank> register_scales_;
+    std::optional<moe_core::grouped_dispatch::SparsePretileBank> sparse_pretile_;
     mini_gpu::Buffer<std::uint16_t> moe_activation_;  // gate-up epilogue activations (grouped_dispatch)
     // grouped_dispatch::Workspace::nan_seen: zeroed once; raised (sticky) by a down that stored a NaN sum.
     // Allocated by set_combine_image; no word, no image route.

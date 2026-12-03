@@ -365,10 +365,12 @@ void grouped_wide_prompt_window() {
     }
 }
 
-void wide_draft_round() {
+void wide_draft_round(bool batched) {
     constexpr std::uint32_t count = 32;
     SlotEngine engine;
     Drafts drafts(engine, count, {16, kArms});
+    drafts.set_round_drafts(batched, true);
+    drafts.set_round_verify_rows(count * 5U);
     std::vector<Lane> lanes(count);
     std::vector<sv::CohortProposal> proposals;
     for (std::uint32_t slot = 0; slot < count; ++slot) {
@@ -383,7 +385,10 @@ void wide_draft_round() {
                              .pending = lane.pending});
     }
     drafts.propose_round(proposals);
-    SB_CHECK(engine.round_passes > 1 && engine.passes == 0, "C32 packed MTP uses multiple native passes");
+    if (batched)
+        SB_CHECK(engine.round_passes > 1 && engine.passes == 0, "C32 packed MTP uses multiple native passes");
+    else
+        SB_CHECK(engine.round_passes == 0 && engine.passes > 0, "OFF runs only the serial MTP passes");
     for (const auto& proposal : proposals) {
         std::vector<std::uint32_t> ids;
         std::vector<double> probability;
@@ -439,7 +444,8 @@ int main() {
     packed_cohort_drafts_equal_lone();
     wide_lone_prompt_window();
     grouped_wide_prompt_window();
-    wide_draft_round();
+    wide_draft_round(false);
+    wide_draft_round(true);
     wide_packed_ids_equal_solo(false);
     wide_packed_ids_equal_solo(true);
     return 0;

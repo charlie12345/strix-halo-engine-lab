@@ -972,6 +972,20 @@ void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_li
 // lane_spec_regime_max_live(). Engines call it only on their regime-default path.
 void apply_lane_spec_regime(CohortConfig& config);
 
+// A service can opt in to mixed verification while keeping its legacy selector when the switch is unset.
+struct ServedMixedRounds {
+    bool enabled = false;
+    bool requested = false;
+    bool price_rows = false;
+    bool batch_proposals = false;
+};
+
+[[nodiscard]] ServedMixedRounds resolve_served_mixed_rounds(const char* family_setting);
+// Binds the shared scheduler and returns whether the executor's native proposal batch was admitted.
+[[nodiscard]] bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, std::uint32_t slots,
+    bool exact, const char* round_refusal = nullptr, const char* proposal_refusal = nullptr);
+
+
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE
 // (a number >= 0) replaces the share (the off switch of a policy's share), STRIX_SERVE_STEP_TRACE=1 sets trace_steps.

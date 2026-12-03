@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <span>
@@ -43,7 +44,10 @@ public:
         : e_(engine), lanes_(lanes), d_(declared), drafts_(lanes) {}
 
     void set_drafting(bool enabled) { drafting_ = enabled; }
-    void set_round_drafts(bool enabled) { round_drafts_ = enabled; }  // false = each lane drafts on its own
+    void set_round_drafts(bool enabled, bool trace = false) {
+        round_drafts_ = enabled;  // false = each lane drafts on its own
+        trace_round_drafts_ = trace;
+    }
     void set_round_verify_rows(std::uint32_t rows) { round_verify_rows_ = rows; }
     [[nodiscard]] bool on() const { return drafting_ && e_.has_mtp(); }
 
@@ -137,6 +141,10 @@ public:
             out_.resize(chains_.size());
             batched = Chain::draft_round(e_, chains_, slots_round_, depth_, out_);
         }
+        if (trace_round_drafts_ && !lanes.empty())
+            std::fprintf(stderr, "strix-mtp-round/v1 requested=%zu ready=%zu batched=%u reason=%s\n",
+                         lanes.size(), chains_.size(), static_cast<unsigned>(batched), batched ? "packed-mtp" :
+                         !round_drafts_ ? "serial-policy" : chains_.size() < 2U ? "insufficient-ready-lanes" : "engine-fallback");
         if (!batched && !bounded) return;
         for (std::size_t i = 0; i < chains_.size(); ++i) {
             const auto slot = slots_round_[i];
@@ -222,7 +230,7 @@ private:
     Rows pending_{};
     std::vector<Staged> staged_;
     std::vector<std::uint32_t> ids_, top_;
-    bool drafting_ = true, round_drafts_ = true;
+    bool drafting_ = true, round_drafts_ = true, trace_round_drafts_ = false;
     std::uint32_t round_verify_rows_ = 0U;
     std::vector<Held> round_;
     std::vector<Chain*> chains_;

@@ -9,6 +9,8 @@
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/greedy_prefix.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
@@ -585,6 +587,48 @@ void apply_lane_spec_regime(CohortConfig& config) {
     if (config.max_draft != 0U) cap_draft_by_live(config.max_draft_by_live, regime, config.max_draft);
 }
 
+ServedMixedRounds resolve_served_mixed_rounds(const char* family_setting) {
+    constexpr auto control = "STRIX_SERVE_MIXED_ROUNDS";
+    const bool incumbent = lane_spec_by_regime(control);
+    const bool requested = !incumbent && lane_spec_switch(control, false);
+    return {.enabled = incumbent ? lane_spec_switch(family_setting, false) : requested,
+            .requested = requested,
+            .price_rows = mixed_row_cost_enabled(),
+            .batch_proposals = envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", false, EnvFlagMatch::exact)};
+}
+
+bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, std::uint32_t slots,
+                              bool exact, const char* round_refusal, const char* proposal_refusal) {
+    constexpr auto mixed_control = "STRIX_SERVE_MIXED_ROUNDS";
+    const auto decline = [&](const char* lever, const char* reason) {
+        profile::record_decline({lever, "1", "0", profile::DeclineOrigin::backend,
+            profile::decline_regime("decode", config.prompt_slice, slots), reason}, std::cerr);
+    };
+    if (policy.requested && round_refusal == nullptr) {
+        if (slots < 2U) round_refusal = "one-slot";
+        else if (!config.lane_speculation.enabled || config.max_draft == 0U) round_refusal = "drafts-disabled";
+    }
+    if (!policy.requested || round_refusal != nullptr) {
+        if (policy.requested) decline(mixed_control, round_refusal);
+        const auto* reason = policy.requested ? round_refusal : "mixed-rounds-off";
+        if (policy.price_rows) decline("STRIX_SERVE_MIXED_ROW_COST", reason);
+        if (policy.batch_proposals) decline("STRIX_SERVE_ROUND_PROPOSER", reason);
+        return false;
+    }
+    config.lane_speculation.max_live = slots;
+    config.lane_speculation.batch_verify = true;
+    apply_lane_spec_regime(config);
+    config.price_mixed_rows = policy.price_rows && !exact;
+    if (policy.price_rows && exact) decline("STRIX_SERVE_MIXED_ROW_COST", "exact-schedule");
+    if (policy.batch_proposals && proposal_refusal != nullptr)
+        decline("STRIX_SERVE_ROUND_PROPOSER", proposal_refusal);
+    const bool batched = policy.batch_proposals && proposal_refusal == nullptr;
+    std::fprintf(stderr, "strix-served-mixed-rounds/v1 max_live=%u max_draft=%u pricing=%u batch_proposals=%u\n",
+                 config.lane_speculation.max_live, config.max_draft, static_cast<unsigned>(config.price_mixed_rows),
+                 static_cast<unsigned>(batched));
+    return batched;
+}
+
 void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_live, std::uint32_t cap) {
     if (max_live == 0U) throw std::invalid_argument("lane speculation regime: max_live must be at least 1");
     if (by_live.empty()) by_live.assign(max_live, cap);
@@ -700,9 +744,13 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", burst_default ? 1U : 0U, 0U, 1U) != 0U;
     const auto group = capacity.for_schedule(config_.prompt_group_one_pass, config_.burst_admission || config_.rolling_prefill,
                                              requested, group_policy.max_rows);
-    if (group_policy.explicit_mode ||
+    if (requested || group_policy.explicit_mode ||
         (group_policy.groups() && (group.members != 1U || group.burst_rows != 0U)))
-        report_prefill_group(group_policy, group, n, config_.burst_admission);
+        report_prefill_group(group_policy, group, n, config_.burst_admission && group.burst_rows != 0U && n > 1U);
+    if (env_flag_default_off("STRIX_SERVE_BURST_ADMISSION") && (group.burst_rows == 0U || n < 2U))
+        profile::record_decline({"STRIX_SERVE_BURST_ADMISSION", "1", "0", profile::DeclineOrigin::backend,
+            profile::decline_regime("prefill", config_.prompt_slice, static_cast<std::uint32_t>(n)),
+            n < 2U ? "one-slot" : group.members < 2U ? group.reason : "no-burst-window"}, std::cerr);
     if (config_.rolling_prefill) {
         const auto pass = group.single_pass();
         const auto arena_rows = n >= 2U ? rolling_arena_rows(pass, group_policy) : 0U;
@@ -2053,7 +2101,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
                     prefill_ms_left, capacity, group, rolling ? kPackingLookahead : 0U);
                 why != nullptr && candidates.size() > 1U && round.reported_group_refusals.emplace(why).second)
-                report_prefill_group_refusal(why);
+                report_prefill_group_refusal(why, config_.prompt_group.requested_grouping());
             // A final member can lack company after packing a burst into physical
             // passes. Finish a whole eligible prompt from the same admitted burst.
             burst_tail = group.size() == 1U && group_window != 0U && cold_burst &&

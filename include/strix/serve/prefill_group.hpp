@@ -1,12 +1,14 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/serve/short_first.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
+#include <iostream>
 #include <span>
 #include <limits>
 #include <stdexcept>
@@ -116,8 +118,11 @@ inline constexpr std::uint32_t kResidentGroupRejected = kGroupSoloShape | kGroup
     return "tight-prefill-rows";
 }
 
-inline void report_prefill_group_refusal(const char* reason) {
+inline void report_prefill_group_refusal(const char* reason, bool requested = false) {
     std::fprintf(stderr, "strix-prefill-group/v1 members=1 reason=%s\n", reason);
+    if (requested)
+        std::cerr << profile::decline_line({"STRIX_SERVE_PREFILL_GROUP", "auto", "solo", profile::DeclineOrigin::request,
+                                            "phase=prefill", reason}) << '\n';
 }
 
 // Physical limits supplied by the execution owner, after resolving its options.
@@ -278,6 +283,14 @@ struct PrefillGroupPolicy {
     [[nodiscard]] constexpr PrefillGroupPolicy sized_to_pass_if_requested(std::uint32_t rows) const noexcept {
         return requested_grouping() ? sized_to_pass(rows) : *this;
     }
+    [[nodiscard]] static PrefillGroupPolicy from_process_env(Mode family_default = Mode::automatic,
+                                                             std::uint32_t short_rows_limit = kDefaultShortRows) {
+        return from_env([](const char* name) {
+            const auto* value = envcfg::text(name);
+            return std::string(value ? value : "");
+        }, family_default, short_rows_limit);
+    }
+
     [[nodiscard]] std::string describe() const {
         return std::string("prefill_group: ") + name() + " (members " + std::to_string(max_members) +
             ", rows " + std::to_string(max_rows) + ", short below " + std::to_string(short_rows) +
@@ -331,14 +344,27 @@ inline void report_prefill_group(const PrefillGroupPolicy& policy, const Prefill
     const auto rows = std::min<std::uint64_t>(capacity.rows, policy.max_rows);
     const char* reason = capacity.reason;
     if (!policy.groups()) reason = "policy-solo";
-    else if (capacity.members >= 2U && slots < 2U) reason = "one-slot";
+    else if (capacity.members != 0U && slots < 2U) reason = "one-slot";
     else if (capacity.members >= 2U && (rows < 2U || capacity.member_rows == 0U)) reason = "group-row-budget";
     const bool grouped = policy.groups() && members >= 2U && rows >= 2U && capacity.member_rows != 0U;
+    if (!grouped && policy.requested_grouping())
+        profile::record_decline({"STRIX_SERVE_PREFILL_GROUP", "auto", "solo", profile::DeclineOrigin::backend,
+                                 "phase=prefill", reason}, std::cerr);
     std::fprintf(stderr,
         "strix-prefill-group/v1 members=%llu rows=%llu passes=%u burst_rows=%u burst=%u reason=%s\n",
         static_cast<unsigned long long>(grouped ? members : std::min<std::uint64_t>(members, 1U)),
         static_cast<unsigned long long>(grouped ? rows : 0U), capacity.passes,
-        grouped ? capacity.burst_rows : 0U, static_cast<unsigned>(burst), reason);
+        grouped ? capacity.burst_rows : 0U, static_cast<unsigned>(grouped && burst), reason);
+}
+
+// Serial service routes have no cohort constructor to publish capability refusals.
+inline void report_serial_prefill_group(const PrefillGroupPolicy& policy, std::uint32_t slots, const char* reason) {
+    const bool burst = env_flag_default_off("STRIX_SERVE_BURST_ADMISSION");
+    if (policy.explicit_mode || policy.requested_grouping() || burst)
+        report_prefill_group(policy, PrefillGroupCapacity::refused(reason), slots);
+    if (burst)
+        profile::record_decline({"STRIX_SERVE_BURST_ADMISSION", "1", "0", profile::DeclineOrigin::backend,
+                                 "phase=prefill", reason}, std::cerr);
 }
 
 // FAST qualification of a family's group pass (the identity fixture "every member of a FAST group == its solo FAST run",

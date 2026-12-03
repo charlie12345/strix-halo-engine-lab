@@ -34,11 +34,6 @@ struct LaneDepthCosts {
     bool startup = false;
 };
 
-struct LaneDepthCalibration {
-    std::uint64_t vocabulary = 0;
-    CostTableKey key;
-};
-
 std::shared_ptr<const LaneDepthCalibration> lane_depth_calibration(
     std::uint64_t vocabulary, std::string_view engine, const device::Visible& device,
     std::span<const std::filesystem::path> assets, std::string_view program) {

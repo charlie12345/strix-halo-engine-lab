@@ -932,6 +932,9 @@ struct CohortConfig {
     // overrides the default at decoder construction. Clock-free rounds
     // use admitted limits, the work prior and acceptance history.
     bool deterministic_mixed_rounds = false;
+    // Use the startup depth calibration's device and program identity for
+    // frozen managed-round prices. Missing prices keep multi-lane decode plain.
+    bool calibrated_round_work = false;
     // Opt into receipt-based admission. An empty table uses the fixed schedule
     // at every width. STRIX_SERVE_QUALIFIED_SCHEDULE=0 disables the table.
     // Nullopt preserves callers that manage calibration themselves.
@@ -993,6 +996,9 @@ public:
     // Passes an engine control message to the backend now, between steps (CohortBackend::control).
     void control(std::span<const std::uint32_t> words);
     [[nodiscard]] bool idle() const noexcept;  // nothing queued or running
+    // Owner thread, before taking the first queued request. Direct callers
+    // can start the decoder with step(), which also performs pending startup work.
+    void calibrate_startup();
     void step(std::uint64_t external_queued = 0U);  // one scheduler step; the outer admission queue may hold work
     void run();                               // steps until idle
     std::vector<CohortResult> take_finished();
@@ -1085,7 +1091,7 @@ private:
     [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
-    void calibrate_startup_rounds();
+    void calibrate_startup_rounds(bool work_pricing = false);
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,

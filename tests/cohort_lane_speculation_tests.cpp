@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -145,6 +146,12 @@ public:
     std::uint32_t rows_per_round() const override { return split_rows == 0U ? physical_rows : split_rows; }
     std::uint32_t max_batch_verify_rows() const override { return mixed_rows; }
     std::uint32_t max_round_verify_rows() const override { return split_rows == 0U ? mixed_rows : split_rows; }
+    CohortVerifyWork verify_work() const override {
+        if (!report_physical_rows || group_rows.empty()) return {};
+        const auto rows = std::accumulate(group_rows.back().begin(), group_rows.back().end(), 0U);
+        const auto bucket = padded_verify_width(rows, mixed_rows);
+        return {.physical_rows = bucket, .passes = 1U, .max_pass_rows = bucket};
+    }
     std::uint32_t limit_verify_rows(std::uint32_t live, std::uint32_t offered) const override {
         return live_tiles.verify_rows(live, offered);
     }
@@ -342,6 +349,7 @@ public:
     LiveCohortTiles live_tiles;
     std::uint32_t split_rows = 0U;
     bool native_drafts = false, native_single = false, managed_proposals = true;
+    bool report_physical_rows = false;
     unsigned resident_passes = 0;
     std::vector<std::uint32_t> draft_admissions;
     std::vector<std::vector<std::uint32_t>> native_rounds, native_rooms;
@@ -1562,11 +1570,49 @@ void test_calibrated_verify_quotes() {
           "published physical padding is charged against both draft depths");
 }
 
+void test_recorded_round_work_prices() {
+    using Price = spec::MeasuredRoundDepth;
+    constexpr std::uint32_t width = 8U, capacity = 32U;
+    constexpr Price::Shape first{1U, width, width}, second{2U, width, 2U * width};
+    constexpr std::array candidates{Price::Candidate{first, 14.2, 1U}, Price::Candidate{second, 20.4, 1U}};
+    auto physical = candidates;
+    for (auto& candidate : physical)
+        candidate.verify_rows = round_verify_physical_rows(width, candidate.shape, capacity, candidate.verify_passes);
+    check(physical[0].verify_rows == 16U && physical[1].verify_rows == 32U,
+          "C8 K2 prices its 32-row bucket before the first offer");
+    static_assert(round_verify_physical_rows(12U, {2U, 12U, 24U}, 32U, 2U) == 40U);
+    static_assert(round_verify_physical_rows(8U, {2U, 7U, 13U}, 8U, 4U) == 32U);
+    constexpr CycleCost legacy;
+    spec::RoundWorkHistory history;
+    const auto old = choose_round_work(history, legacy, width, 1U, candidates, false);
+    check(old.shape == second && old.ms == 228.0, "C8 replay buys K2 at the legacy 228 ms price");
+    const auto bucket_only = choose_round_work(history, legacy, width, 1U, physical, false);
+    check(bucket_only.shape == first && bucket_only.ms == 168.0, "padding alone leaves the losing K1 offer");
+    for (const double real : {378.0, 420.0}) {
+        const std::array quotes{RoundWorkQuote{1U, 16U, 1U, 215.0}, RoundWorkQuote{2U, 32U, 1U, real}};
+        const MeasuredRoundWorkBand prices{116.0, quotes};
+        const auto choice = choose_round_work(history, legacy, width, 1U, physical, false, 0.0, &prices);
+        check(choice.shape.depth == 0U && choice.ms == 116.0, "recorded HIP cycle prices choose plain");
+        const MeasuredRoundWorkBand faster{116.0, std::span(quotes).last(1U)};
+        const std::array perfect{Price::Candidate{second, 24.0, 1U, 32U}};
+        check(choose_round_work(history, legacy, width, 1U, perfect, false, 0.0, &faster).shape.depth == 0U,
+              "K2 loses at the recorded cost even if all draft rows commit");
+    }
+    const std::array fast_quotes{RoundWorkQuote{1U, 16U, 1U, 130.0}, RoundWorkQuote{2U, 24U, 1U, 140.0}};
+    const MeasuredRoundWorkBand fast{116.0, fast_quotes};
+    check(choose_round_work(history, legacy, width, 1U, physical, false, 0.0, &fast).shape == first,
+          "a measured profitable depth wins and a logical-only quote cannot buy the padded shape");
+    history.observe(first, 8U, 1U, 32U);
+    history.publish();
+    check(choose_round_work(history, legacy, width, 1U, physical, false, 0.0, &fast).shape.depth == 0U,
+          "a larger observed physical bucket invalidates a cheaper startup quote");
+}
+
 void test_calibrated_cohort_depth() {
     constexpr char setting[] = "STRIX_SERVE_ROUND_WORK_COST";
     constexpr char bands[] = "8,8,35,0,1.1,0,0:16,16,42,0,3.8,0,0";
     const auto exercise = [&](unsigned width, bool managed, bool exact, const char* cost, double wall, bool reverse,
-                              const char* deterministic = "1") {
+                              const char* deterministic = "1", bool startup_work = false) {
         ScopedLaneLimit limit(width);
         ScopedEnv calibration(setting, cost);
         ScopedEnv mixed_rounds("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", deterministic);
@@ -1581,6 +1627,7 @@ void test_calibrated_cohort_depth() {
         config.lane_speculation.round_proposer = managed;
         config.lane_speculation.cost_policy = managed ? LaneCostPolicy::measured : LaneCostPolicy::legacy;
         config.deterministic_mixed_rounds = !exact;
+        config.calibrated_round_work = startup_work;
         config.exact_schedule = exact;
         CohortDecoder decoder(engine, config);
         decoder.set_fake_clock(wall);
@@ -1622,6 +1669,26 @@ void test_calibrated_cohort_depth() {
               "the deterministic mixed override has no effect on EXACT");
     check(!exercise(16U, false, false, bands, 0.01, false, "0").first.empty(),
           "the off switch restores measured policy instead of the deterministic band");
+    {
+        const ScopedEnv work_prices("STRIX_SERVE_ROUND_WORK_PRICING", nullptr);
+        for (const auto width : {2U, 4U, 8U, 16U, 32U, 64U}) {
+            const auto missing = exercise(width, true, false, "0", 0.01, false, "1", true);
+            check(missing.first.empty() && !missing.second.empty() &&
+                  missing.second.front() == std::vector<std::uint32_t>(width, 1U),
+                  "unpriced deterministic cohorts of every supported width begin plain");
+        }
+        check(exercise(8U, true, false, "0", 0.01, false, "1", true) ==
+              exercise(8U, true, false, "0", 97.0, true, "1", true),
+              "missing startup prices decline identically despite jitter and order");
+        check(exercise(8U, true, true, bands, 0.01, false, "1", true) ==
+              exercise(8U, true, true, bands, 0.01, false), "EXACT bypasses the startup work policy");
+    }
+    {
+        const ScopedEnv work_prices("STRIX_SERVE_ROUND_WORK_PRICING", "0");
+        const auto old = exercise(8U, true, false, "0", 0.01, false);
+        check(!old.first.empty() && old == exercise(8U, true, false, "0", 0.01, false, "1", true),
+              "the work pricing off switch restores the pre-existing grants and verify geometry");
+    }
     for (const char* invalid : {"8,8,35,0,0,0,0", "8,8,35,0,1,0,0:", "8,8,nan,0,1,0,0",
                                 "8,9,35,0,1,0,0:9,10,35,0,1,0,0"}) {
         bool rejected = false;
@@ -1690,6 +1757,86 @@ void test_startup_round_prices() {
     exercise(32U, true, false, "1");
     exercise(64U, false, false, "1");
     exercise(64U, true, false, "plain");
+}
+
+void test_startup_work_price_cache() {
+    const auto directory = std::filesystem::temp_directory_path() / ("strix-round-work-test-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const ScopedEnv cache_dir("STRIX_COST_TABLE_DIR", directory.string().c_str());
+    const ScopedEnv cache_enabled("STRIX_COST_TABLE", "1");
+    const ScopedEnv work_prices("STRIX_SERVE_ROUND_WORK_PRICING", nullptr);
+    const ScopedEnv override_prices("STRIX_SERVE_ROUND_WORK_COST", nullptr);
+    const ScopedEnv deterministic("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", nullptr);
+    const ScopedEnv scalar("STRIX_SERVE_CHAIN_STARTUP_CALIBRATION", "0");
+    const ScopedEnv prompt("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT", "32");
+    const ScopedEnv budget("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", "5000");
+    constexpr std::uint32_t capacity = 8U;
+    const ScopedLaneLimit limit(capacity);
+    auto config = batch_config(2U);
+    config.deterministic_mixed_rounds = true;
+    config.calibrated_round_work = true;
+    config.lane_speculation.max_live = capacity;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.round_proposer = true;
+    auto calibration = std::make_shared<LaneDepthCalibration>();
+    calibration->vocabulary = kVocab;
+    calibration->key.engine = "round-work-test";
+    calibration->key.device = "fake-device-0";
+    calibration->key.model = "fake-target-and-drafter";
+    config.lane_speculation.startup_depth_calibration = calibration;
+    const auto exercise = [&](bool warm_cache, std::uint32_t width, double clock, bool reverse,
+                              bool long_context = false) {
+        const auto input = [&](std::uint64_t id) {
+            auto req = request(id, {3U, static_cast<std::uint32_t>(id - 1U), 1U}, 12U);
+            if (long_context) req.prompt.resize(2048U, 1U);
+            return req;
+        };
+        SpecBackend engine(capacity, false, false);
+        engine.native_drafts = true;
+        engine.physical_rows = engine.mixed_rows = 2U * capacity;
+        engine.report_physical_rows = true;
+        // Change the startup timing policy across starts. A cache hit must
+        // skip the device trial and keep the first published prices.
+        if (warm_cache) engine.startup_draft_delay = std::chrono::milliseconds(15);
+        else engine.startup_plain_delay = std::chrono::milliseconds(15);
+        CohortDecoder decoder(engine, config);
+        check(engine.group_rows.empty(), "work calibration waits for the scheduler's first turn");
+        decoder.calibrate_startup();
+        const auto trials = engine.group_rows.size();
+        decoder.calibrate_startup();
+        check((trials == 0U) == warm_cache && engine.group_rows.size() == trials && decoder.steps() == 0U &&
+              decoder.idle() && decoder.take_finished().empty(),
+              "the cold trial retires its requests and the warm cache skips device work");
+        engine.native_rooms.clear();
+        engine.group_rows.clear();
+        engine.measured_decoder = &decoder;
+        decoder.set_fake_clock(clock);
+        for (std::uint32_t i = 0U; i < width; ++i) {
+            const auto lane = reverse ? width - 1U - i : i;
+            decoder.submit(input(lane + 1U));
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == width, "startup work prices admit the whole real cohort");
+        for (const auto& result : results) {
+            check(result.error.empty() && result.ids == solo(input(result.id)),
+                  "deterministically priced rounds preserve all target IDs");
+        }
+        if (long_context) {
+            check(engine.native_rooms.empty(), "startup quotes cannot buy drafts in an unpriced context band");
+        } else {
+            check(!engine.native_rooms.empty() && engine.native_rooms.front() == std::vector<std::uint32_t>(width, 1U),
+                  "the frozen table still buys profitable K1 at the measured width and inside its band");
+        }
+        return std::pair{std::move(engine.native_rooms), std::move(engine.group_rows)};
+    };
+    const auto cold = exercise(false, capacity, 0.001, false);
+    check(cold == exercise(true, capacity, 97.0, true), "cache reuse reproduces real-round grants and verify geometry");
+    (void)exercise(true, 6U, 0.001, false);
+    (void)exercise(true, capacity, 0.001, false, true);
+    calibration->key.device = "fake-device-1";
+    (void)exercise(false, capacity, 0.001, false);
+    std::filesystem::remove_all(directory);
 }
 
 void test_round_proposer_deterministic(unsigned width) {
@@ -1955,8 +2102,10 @@ int main() {
     test_round_proposer_persistent_width_limit();
     test_round_work_quotes();
     test_calibrated_verify_quotes();
+    test_recorded_round_work_prices();
     test_calibrated_cohort_depth();
     test_startup_round_prices();
+    test_startup_work_price_cache();
     test_round_proposer_deterministic(8U);
     test_round_proposer_deterministic(64U);
     test_round_proposer_admission(32U, false);

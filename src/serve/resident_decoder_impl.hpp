@@ -131,7 +131,9 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
         measure_startup("head_prepare", [&] { prepare_banded_head(); });
 #endif
     cohort_context_ = max_positions;
-    allocate_slots(1U);
+    slots_.resize(1U);
+    if (slot_capacity != 0U && !layout_.paged() && layout_.kv_form() == kv::Form::bf16) ensure_slot(0U);
+    else allocate_slots(1U);
     // A staged verify window records the input rows of every convolution stream, so a partial commit rebuilds
     // the histories by copies instead of replaying the kept rows (session::RowAppendState convolution tape).
     if (tape_rows_ != 0U) slots_.front()->bind_convolution_tape(convolution_tape_.span(), tape_rows_);
@@ -194,18 +196,38 @@ unsigned ResidentDecoder<Binding>::prefill_spliced(std::span<const unsigned> pro
 
 template <class Binding>
 void ResidentDecoder<Binding>::allocate_slots(unsigned slots) {
-    if (slots == 0U || slots > slot_capacity_) throw std::invalid_argument("invalid resident slot count");
-    slots_.reserve(slots);
-    typename Slot::PageCopy copy;
-    if (paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows) {
-        copy = [this](std::span<const std::uint8_t> source, std::span<std::uint8_t> target) {
-            transfer_checkpoint([&] {
-                device::native::copy(target.data(), source.data(), source.size_bytes(),
-                                     device::native::device_to_device, stream_.get());
-            });
-        };
-    }
-    while (slots_.size() < slots) {
+    if (slots == 0U || slots > slot_capacity_ || slots < slots_.size())
+        throw std::invalid_argument("invalid resident slot count");
+    slots_.resize(slots);
+    if (lazy_served_slots_) slot_tapes_.resize(slots - 1U);
+    slot_draft_taps_.resize(std::min(slots, std::max(1U, cohort_draft_slots_)) - 1U);
+    if (cohort_tap_rows_ != 0U) slot_sequences_.resize(slots);
+    const auto initial = lazy_served_slots_ ? 1U : slots;
+    for (unsigned slot = 0U; slot < initial; ++slot) allocate_slot(slot);
+    if (!lazy_served_slots_) bind_eager_slot_tapes();
+    if (!slot_directory_.span().empty()) publish_slot_directory();
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
+    lazy_served_slots_ = Backend::kBackendHip && !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
+        envcfg::flag("STRIX_SERVE_KV_LAZY", true);
+    release_idle_slots_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_RELEASE_IDLE", false);
+    allocate_slots(slots);
+}
+
+template <class Binding>
+bool ResidentDecoder<Binding>::allocate_slot(unsigned slot) {
+    const auto allocated = slots_.ensure(slot, [&] {
+        typename Slot::PageCopy copy;
+        if (paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows) {
+            copy = [this](std::span<const std::uint8_t> source, std::span<std::uint8_t> target) {
+                transfer_checkpoint([&] {
+                    device::native::copy(target.data(), source.data(), source.size_bytes(),
+                                         device::native::device_to_device, stream_.get());
+                });
+            };
+        }
         typename Slot::PageUpload upload;
         if (layout_.paged()) {
             auto staging = std::make_shared<ResidentUpload<std::uintptr_t>>(layout_.page_entries(), stream_.get());
@@ -214,14 +236,137 @@ void ResidentDecoder<Binding>::allocate_slots(unsigned slots) {
                 staging->publish(host, device.data());
             };
         }
-        slots_.push_back(std::make_unique<Slot>(layout_, std::move(upload), copy, resident_prefill_pinned()));
+        auto owner = std::make_unique<Slot>(layout_, std::move(upload), std::move(copy), resident_prefill_pinned());
+        if (slot != 0U) {
+            std::unique_ptr<device::native::Buffer<std::uint16_t>> taps;
+            std::unique_ptr<device::native::Buffer<float>> tape;
+            if (slot < cohort_draft_slots_)
+                taps = std::make_unique<device::native::Buffer<std::uint16_t>>(TapPlan::elements(cohort_tap_rows_));
+            const auto elements = slot_tape_elements();
+            if (lazy_served_slots_ && elements != 0U) {
+                tape = std::make_unique<device::native::Buffer<float>>(session::cache_buffer_elements<float>(elements));
+                owner->bind_convolution_tape(tape->span(), max_verify_rows());
+            }
+            if (taps) slot_draft_taps_.at(slot - 1U) = std::move(taps);
+            if (tape) slot_tapes_.at(slot - 1U) = std::move(tape);
+        }
+        return owner;
+    });
+    if (allocated) {
+        ++resident_slots_;
+        slot_directory_dirty_ = !slot_directory_.span().empty();
     }
-    while (cohort_tap_rows_ != 0U && slot_draft_taps_.size() + 1U < slots_.size())
-        slot_draft_taps_.push_back(std::make_unique<device::native::Buffer<std::uint16_t>>(
-            TapPlan::elements(cohort_tap_rows_)));
-    if (cohort_tap_rows_ != 0U) slot_sequences_.resize(slots_.size());
-    bind_slot_tapes();
-    if (!slot_directory_.span().empty()) publish_slot_directory();
+    return allocated;
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::bind_eager_slot_tapes() {
+    const auto per_slot = session::cache_buffer_elements<float>(slot_tape_elements());
+    if (per_slot == 0U || slots_.size() < 2U) return;
+    if (per_slot > std::numeric_limits<std::size_t>::max() / (slots_.size() - 1U))
+        throw std::invalid_argument("resident slot tape size overflows");
+    const auto needed = per_slot * (slots_.size() - 1U);
+    for (std::size_t slot = 1U; slot < slots_.size(); ++slot)
+        if (const auto* state = slots_[slot]->active_state(); state && state->staged())
+            throw std::logic_error("bind resident slot tapes outside a staged append");
+    std::unique_ptr<device::native::Buffer<float>> replacement;
+    if (!eager_slot_tapes_ || eager_slot_tapes_->span().size() < needed) {
+        replacement = std::make_unique<device::native::Buffer<float>>(needed);
+        backend_.programs().invalidate_window_graphs();
+    }
+    auto& tape = replacement ? *replacement : *eager_slot_tapes_;
+    for (std::size_t slot = 1U; slot < slots_.size(); ++slot)
+        slots_[slot]->bind_convolution_tape(tape.span().subspan((slot - 1U) * per_slot, per_slot),
+                                            max_verify_rows());
+    if (replacement) eager_slot_tapes_ = std::move(replacement);
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
+    if (slot >= slots_.size()) throw std::out_of_range("resident slot outside admitted capacity");
+    bool allocated = false;
+    if (!slots_.get_if(slot)) {
+        const auto memory = device::native::memory_info();
+        const auto free = resident_device_free(memory.free, memory.total, resident_device_budget_);
+        const auto needed = slot_footprint(slot_windows_).bytes_for_slot(slot);
+        if (needed > free - resident_memory_headroom(free)) {
+            profile::record_decline({"STRIX_SERVE_KV_LAZY", "on", "lane-declined", profile::DeclineOrigin::backend,
+                "slot=" + std::to_string(slot), "resident lane needs " + std::to_string(needed) +
+                    " B, free " + std::to_string(free) + " B before headroom"}, std::cerr);
+            throw ResidentKvCapacityError("insufficient free memory for resident lane " + std::to_string(slot));
+        }
+        try {
+            allocated = allocate_slot(slot);
+        } catch (const DeviceAllocationError& error) {
+            profile::record_decline({"STRIX_SERVE_KV_LAZY", "on", "lane-declined", profile::DeclineOrigin::memory,
+                "slot=" + std::to_string(slot), error.what()}, std::cerr);
+            throw;
+        }
+    }
+    if (slot_directory_dirty_) publish_slot_directory();
+    if (allocated && slot != 0U) report_slot_memory("grow", slot);
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::release_slot(unsigned slot) {
+    // Slot zero anchors the singleton decoder, drafter and startup programs.
+    // Other slots may be evicted only after the cohort has settled their work.
+    auto* owner = slots_.get_if(slot);
+    if (!owner) return;
+    if (layout_.paged()) owner->release_pages();
+    if (!release_idle_slots_ || slot == 0U) return;
+    discard_decode_advance();
+    synchronize();
+    backend_.programs().invalidate_width_graphs();
+    speculative_round_graph_.reset();
+    speculative_round_histories_.clear();
+    speculative_round_history_slots_.clear();
+    slots_.evict(slot);
+    slot_tapes_.at(slot - 1U).reset();
+    if (slot < cohort_draft_slots_) slot_draft_taps_.at(slot - 1U).reset();
+    if (slot < mixed_history_.size()) {
+        mixed_history_[slot].reset();
+        mixed_kv_[slot].reset();
+    }
+    --resident_slots_;
+    if (!slot_directory_.span().empty()) {
+        slot_directory_dirty_ = true;
+        publish_slot_directory();
+    }
+    report_slot_memory("idle-release", slot);
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::report_slot_memory(std::string_view event, unsigned slot) const {
+    // Paged KV has its own page and prefix accounting.
+    if (layout_.paged()) return;
+    const auto admitted = slots_.size();
+    const auto draft_slots = std::min<std::size_t>(admitted, cohort_draft_slots_);
+    const auto kv = layout_.device_kv_bytes();
+    const auto history = layout_.convolution_bytes();
+    const auto tape = slot_tape_elements() * sizeof(float);
+    const auto tap = TapPlan::elements(cohort_tap_rows_) * sizeof(std::uint16_t);
+    const auto slot0_tape = convolution_tape_.span().size_bytes() +
+                            (conv_tape_ ? conv_tape_->span().size_bytes() : 0U);
+    const auto tapes = slot0_tape + tape * (resident_slots_ - 1U);
+    const auto committed_taps = draft_taps_.span().size_bytes() +
+        tap * static_cast<std::uint64_t>(std::ranges::count_if(slot_draft_taps_, [](const auto& buf) { return bool(buf); }));
+    const auto rollback = history + Model::kv_checkpoint_elements() * sizeof(std::uint16_t);
+    const auto rollback_backed = static_cast<std::uint64_t>(std::ranges::count_if(mixed_history_,
+        [](const auto& buf) { return bool(buf); })) * history +
+        static_cast<std::uint64_t>(std::ranges::count_if(mixed_kv_, [](const auto& buf) { return bool(buf); })) *
+            Model::kv_checkpoint_elements() * sizeof(std::uint16_t);
+    const auto reserved_tapes = slot0_tape + tape * (admitted - 1U);
+    const auto reserved_taps = draft_taps_.span().size_bytes() + tap * (draft_slots == 0U ? 0U : draft_slots - 1U);
+    std::cerr << "strix-resident-slots/v1 event=" << event << " slot=" << slot
+              << " capacity=" << admitted << " backed=" << resident_slots_ << " draft_slots=" << draft_slots
+              << " lazy=" << lazy_served_slots_ << " idle_release=" << release_idle_slots_
+              << " kv_reserved=" << kv * admitted << " kv_used=" << kv * resident_slots_
+              << " history_reserved=" << history * admitted << " history_used=" << history * resident_slots_
+              << " tape_reserved=" << reserved_tapes << " tape_used=" << tapes
+              << " tap_reserved=" << reserved_taps << " tap_used=" << committed_taps
+              << " rollback_reserved=" << (slot_windows_ ? rollback * admitted : 0U)
+              << " rollback_used=" << rollback_backed << '\n';
 }
 
 template <class Binding>
@@ -564,7 +709,7 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
         window_program_bytes_ = 0U;
     }
 #endif
-    const auto free_before = device::native::memory_info().free;
+    const auto free_before = device::native::memory_info().device_free;
     const auto warm_served_window = [&](unsigned slot, unsigned rows) {
         active_slot = slot;
         active_rows = rows;
@@ -593,14 +738,14 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
             auto remaining = exec::kWidthGraphCacheEntries;
             for (unsigned rows = 2U; rows <= max_rows && remaining != 0U; ++rows) {
                 for (unsigned slot = 1U; slot < slots_.size() && remaining != 0U; ++slot) {
-                    auto& owner = *slots_[slot];
-                    if (!owner.convolution_tape_data()) continue;
-                    if (const auto* bound = owner.active_state();
+                    auto* owner = slots_.get_if(slot);
+                    if (!owner || !owner->convolution_tape_data()) continue;
+                    if (const auto* bound = owner->active_state();
                         bound && (bound->committed() != 0U || bound->staged() || bound->poisoned())) continue;
                     active_slot = slot;
                     active_rows = rows;
-                    if (!owner.active_state()) reset_slot(slot);
-                    if (rows > taped_window_program_limit(owner.state())) continue;
+                    if (!owner->active_state()) reset_slot(slot);
+                    if (rows > taped_window_program_limit(owner->state())) continue;
                     --remaining;
                     warm_served_window(slot, rows);
                 }
@@ -624,9 +769,9 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
         record_failure("unknown exception during device verification");
         throw;
     }
-    const auto free_after = device::native::memory_info().free;
+    const auto free_after = device::native::memory_info().device_free;
     if (free_before > free_after) window_program_bytes_ += free_before - free_after;
-    if (budgeted_hip) backend_.programs().use_prewarmed_window_graphs();
+    if (budgeted_hip && !lazy_served_slots_) backend_.programs().use_prewarmed_window_graphs();
     // No budgeted key was evicted: the two loops are bounded by the cache limits.
     return window_program_captures() - before;
 }
@@ -1200,28 +1345,32 @@ template <class Binding>
 void ResidentDecoder<Binding>::publish_slot_directory() {
     slot_directory_host_.assign(std::size_t{kResidentLaneStates} * slot_capacity_, state::SlotEntry{});
     for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
-        const auto planes = slots_[slot]->planes();
+        auto* const owner = slots_.get_if(slot);
+        if (!owner) continue;
+        const auto planes = owner->planes();
         const auto entry = [&](std::uint32_t lane_state, const void* base, unsigned capacity) {
             slot_directory_host_[std::size_t{lane_state} * slot_capacity_ + slot] = {
                 reinterpret_cast<std::uint64_t>(base), 0U, 0U, capacity, 0U};
         };
         entry(kResidentLaneKeys, key_lane_base(planes), cohort_context_);
         entry(kResidentLaneValues, planes.values.data(), cohort_context_);
-        entry(kResidentLaneHistory, slots_[slot]->history().data(), cohort_context_);
+        entry(kResidentLaneHistory, owner->history().data(), cohort_context_);
         const auto taps = group_draft_taps(static_cast<unsigned>(slot));
         if (!taps.empty())
             entry(kResidentLaneDraftTaps, taps.data(), static_cast<unsigned>(taps.size() / TapPlan::width));
         // The slot's convolution tape (staged windows of a mixed step record their inputs there); 0 = none bound.
-        if (const auto* tape = slots_[slot]->convolution_tape_data()) entry(kResidentLaneTape, tape, cohort_context_);
+        if (const auto* tape = owner->convolution_tape_data()) entry(kResidentLaneTape, tape, cohort_context_);
     }
     if (layout_.paged()) {
         if (!slot_directory_upload_) slot_directory_upload_.emplace(slot_directory_.span().size(), stream_.get());
         slot_directory_upload_->publish(slot_directory_host_, slot_directory_.data());
+        slot_directory_dirty_ = false;
         return;
     }
     device::native::copy(slot_directory_.data(), slot_directory_host_.data(),
                    slot_directory_host_.size() * sizeof(state::SlotEntry), device::native::host_to_device, stream_.get());
     device::native::synchronize(stream_.get());
+    slot_directory_dirty_ = false;
 }
 
 #if !defined(__HIPCC__)
@@ -1963,26 +2112,6 @@ void ResidentDecoder<Binding>::move_visit_state(unsigned visit, std::byte* host,
 }
 
 template <class Binding>
-void ResidentDecoder<Binding>::bind_slot_tapes() {
-    const auto per_slot = static_cast<std::size_t>(slot_tape_elements());
-    if (per_slot == 0U || slots_.size() < 2U) return;
-    const auto needed = per_slot * (slots_.size() - 1U);
-    for (std::size_t slot = 1; slot < slots_.size(); ++slot)
-        if (const auto* state = slots_[slot]->active_state(); state && state->staged())
-            throw std::logic_error("bind resident slot tapes outside a staged append");
-    std::unique_ptr<device::native::Buffer<float>> replacement;
-    if (!slot_tapes_ || slot_tapes_->span().size() < needed) {
-        replacement = std::make_unique<device::native::Buffer<float>>(needed);
-        backend_.programs().invalidate_window_graphs();
-    }
-    auto& tape = replacement ? *replacement : *slot_tapes_;
-    for (std::size_t slot = 1; slot < slots_.size(); ++slot)
-        slots_[slot]->bind_convolution_tape(tape.span().subspan((slot - 1U) * per_slot, per_slot),
-                                            max_verify_rows());
-    if (replacement) slot_tapes_ = std::move(replacement);
-}
-
-template <class Binding>
 void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                 std::span<std::uint32_t> top, [[maybe_unused]] bool reads_scores,
                 std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
@@ -2367,11 +2496,12 @@ bool ResidentDecoder<Binding>::enqueue_mixed_history_repair(
         for (const auto& prefix : prefixes) {
             const auto checkpoint = prefix.state->staged_history_repair(prefix.keep);
             if (checkpoint.empty()) continue;
-            const auto owner = std::ranges::find_if(slots_, [&](const auto& slot) {
-                return slot->active_state() == prefix.state;
-            });
-            if (owner == slots_.end()) throw std::logic_error("mixed prefix has no resident slot");
-            const auto slot = static_cast<unsigned>(owner - slots_.begin());
+            unsigned slot = 0U;
+            for (; slot < slots_.size(); ++slot) {
+                auto* owner = slots_.get_if(slot);
+                if (owner && owner->active_state() == prefix.state) break;
+            }
+            if (slot == slots_.size()) throw std::logic_error("mixed prefix has no resident slot");
             if (!mixed_repair_host_) {
                 mixed_repair_host_.emplace(slot_capacity_);
                 mixed_repair_device_.emplace(slot_capacity_);

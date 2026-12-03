@@ -907,6 +907,38 @@ public:
             round_drafts_->offer_index[slot] = RoundDrafts::kMissing;
     }
 
+    [[nodiscard]] bool has_round_lane(unsigned slot) const {
+        return slot < lane_contexts_.size() && !lane_contexts_[slot].rings.empty();
+    }
+
+    [[nodiscard]] std::uint64_t resident_round_context_bytes() const {
+        if (round_ring_storage_) return round_ring_storage_->span().size_bytes();
+        const auto count = std::ranges::count_if(lane_contexts_, [](const auto& context) {
+            return !context.rings.empty();
+        });
+        return lane_context_bytes() * static_cast<std::uint64_t>(count);
+    }
+
+    void release_round_lane(unsigned slot) {
+        if (!has_round_lane(slot) || round_ring_storage_) return;
+        // The target has settled its speculative reply before retiring the
+        // lane. Clear drafter graphs that captured the old physical rings.
+        device_ops::gpu::synchronize(stream_);
+        lane_graphs_.invalidate();
+        staged_lane_graphs_.clear();
+        last_round_lanes_.clear();
+        if (round_drafts_) {
+            round_drafts_->binding = 0U;
+            round_drafts_->resident_shapes.clear();
+            round_drafts_->pending = false;
+            round_drafts_->foreground = false;
+            round_drafts_->lanes.clear();
+            std::ranges::fill(round_drafts_->offer_index, RoundDrafts::kMissing);
+            for (auto& context : lane_contexts_) context.frontier.reset();
+        }
+        lane_contexts_[slot] = {};
+    }
+
     struct LaneRequest {
         unsigned slot, position, anchor, count;
         std::uint64_t sequence;

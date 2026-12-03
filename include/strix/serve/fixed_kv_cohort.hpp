@@ -7,7 +7,6 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
-#include "strix/serve/row_budget.hpp"
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/row_budget.hpp"
@@ -28,12 +27,13 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace strix::serve {
 
-// Bind a resident decoder with preallocated KV slots to the greedy cohort
+// Bind a resident decoder with fixed logical KV slots to the greedy cohort
 // contract. Its decode_slots callback must execute one forward for all rows
 // and publish the frontiers together, before returning the selected tokens.
 // A decoder that also offers final_logits_supported() / logit_width() /
@@ -129,8 +129,11 @@ public:
     // A served drafter may also supply the ordinary verify planner's round proposals.
     [[nodiscard]] virtual bool round_drafts() const { return false; }
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
-    // Serving startup: reserve every slot's round draft state (admission only resets it).
+    // Reserve the eligible draft lanes for the eager serving policy.
     virtual void prepare_round_drafts(unsigned) {}
+    virtual void release_round_draft_lane(std::uint32_t) {}
+    virtual void set_resident_lane_count(unsigned) {}
+    virtual void report_round_draft_memory(std::string_view) const {}
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
@@ -278,7 +281,7 @@ public:
     // Run after the slot allocation and prefix reservation of the selected
     // service. The pre-slot snapshot prices the full lazy slot promises.
     template <class Memory, class ReadMemory>
-    ResidentWindowPreparation prepare_window_programs(ResidentKvBudget budget, std::uint64_t admission_free,
+    ResidentWindowPreparation prepare_window_programs(ResidentKvBudget budget, const Memory& admission,
         ResidentSlotFootprint footprint, Memory& memory, ReadMemory read_memory) {
         if (!decoder_->window_programs()) {
             // The receipt names the first declining admission term (resident_window_policy.hpp).
@@ -303,7 +306,7 @@ public:
             }();
             const auto bytes = decoder_->window_program_bytes();
             memory = read_memory();
-            const auto plan = budget.plan(admission_free, memory.total, footprint, 0U, bytes, paged_prefix_budget());
+            const auto plan = budget.plan(admission.free, admission.total, footprint, 0U, bytes, paged_prefix_budget());
             if (captures != 0U && plan.slots == lanes_ && plan.keep_window_programs)
                 return {captures, bytes, nullptr};
             decoder_->set_window_programs(false);
@@ -375,7 +378,9 @@ public:
                 [resident] { return resident->prefill_scratch_ready(); });
         }
         window_.reserve(lanes_);
-        decoder_->allocate_slots(lanes_);
+        if constexpr (requires(Decoder& d) { d.configure_served_slots(std::uint32_t{}); })
+            decoder_->configure_served_slots(lanes_);
+        else decoder_->allocate_slots(lanes_);
     }
 
     std::uint32_t lanes() const override { return lanes_; }
@@ -385,6 +390,10 @@ public:
     std::uint32_t max_positions() const override { return context_; }
 
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
+    [[nodiscard]] bool lazy_resident_lanes() const override {
+        if constexpr (requires(const Decoder& d) { d.lazy_served_slots(); }) return decoder_->lazy_served_slots();
+        return false;
+    }
 
     void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false, bool by_width = false) {
         fixed_weight_route_ = nullptr;
@@ -994,13 +1003,23 @@ private:
 
 public:
     // Lone-lane speculation: the bound engine pieces (owned here, destroyed before the decoder they may reference).
-    void bind_lanes(std::unique_ptr<FixedKvLaneBinding> binding) { lanes_binding_ = std::move(binding); }
+    void bind_lanes(std::unique_ptr<FixedKvLaneBinding> binding) {
+        if (binding) binding->set_resident_lane_count(lanes_);
+        lanes_binding_ = std::move(binding);
+    }
     // Called once on the selected service (not on load candidates): the slots'
     // draft state is budgeted per slot, so the first wide batch admits without
     // allocating it.
     void prepare_round_drafts() {
+        if constexpr (requires(const Decoder& d) { d.lazy_served_slots(); })
+            if (decoder_->lazy_served_slots()) return;
         if (lanes_ < 2U || !lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
         measure_startup("round_draft_reserve", [&] { lanes_binding_->prepare_round_drafts(lanes_); });
+    }
+    void report_resident_memory() const {
+        if constexpr (requires(const Decoder& d) { d.report_slot_memory("startup"); })
+            decoder_->report_slot_memory("startup");
+        if (lanes_binding_) lanes_binding_->report_round_draft_memory("startup");
     }
     [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {
@@ -1071,7 +1090,7 @@ public:
             if (w.lane == lane) w.lane = kNoLane;
         if constexpr (kReleases) {
             if (staged_) pending_releases_.push_back(lane);  // released once the stage is resolved
-            else decoder_->release_slot(lane);
+            else release_slot(lane);
         }
     }
 
@@ -1829,13 +1848,25 @@ private:
         throw std::logic_error("fixed KV cohort: final logits requested for a lane outside the pending window");
     }
 
+    void release_slot(std::uint32_t lane) {
+        if constexpr (kReleases) {
+            if constexpr (requires(const Decoder& d) { d.evicts_idle_slot(lane); }) {
+                if (lanes_binding_ && decoder_->evicts_idle_slot(lane)) {
+                    discard_decode_advance();
+                    lanes_binding_->release_round_draft_lane(lane);
+                }
+            }
+            decoder_->release_slot(lane);
+        }
+    }
+
     // Deferred releases (kReleases) reach the decoder once no window is staged.
     void flush_releases() {
         if constexpr (kReleases) {
             if (staged_) return;
             auto lanes = std::move(pending_releases_);
             pending_releases_.clear();
-            for (const auto lane : lanes) decoder_->release_slot(lane);
+            for (const auto lane : lanes) release_slot(lane);
         }
     }
 

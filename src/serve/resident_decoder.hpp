@@ -15,6 +15,7 @@
 #include "serve/resident_forward_programs.hpp"
 #include "serve/resident_upload.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/serve/resident_lane_pool.hpp"
 #include "serve/resident_head.hpp"
 #include "serve/resident_attention_split.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
@@ -362,6 +363,8 @@ public:
         footprint.first_resident += std::min(slot_tape_elements() * sizeof(float), std::uint64_t{tape}) +
                                     std::min(tap_bytes, draft_taps_.span().size_bytes());
         footprint.bytes = slot_bytes();
+        footprint.draft_bytes = tap_bytes + cohort_drafter_bytes_;
+        footprint.draft_slots = cohort_draft_slots_;
         if (mixed)
             footprint.bytes += layout_.convolution_bytes() +
                 Model::kv_checkpoint_elements() * sizeof(std::uint16_t);
@@ -383,6 +386,13 @@ public:
     }
 
     void allocate_slots(unsigned slots);
+    void configure_served_slots(unsigned slots);
+    void set_resident_device_budget(std::uint64_t bytes) noexcept { resident_device_budget_ = bytes; }
+    [[nodiscard]] bool lazy_served_slots() const noexcept { return lazy_served_slots_; }
+    [[nodiscard]] bool evicts_idle_slot(unsigned slot) const noexcept {
+        return release_idle_slots_ && slot != 0U;
+    }
+    void report_slot_memory(std::string_view event, unsigned slot = 0U) const;
 
     [[nodiscard]] unsigned paged_kv_block_rows() const {
         return layout_.paged() ? layout_.page_groups().front().block_rows : 0U;
@@ -419,17 +429,17 @@ public:
             paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows;
     }
 
-    void release_slot(unsigned slot) {
-        // The cohort calls this after retiring any pending window on the slot.
-        if (layout_.paged()) slots_.at(slot)->release_pages();
-    }
+    void release_slot(unsigned slot);
 
-    void set_cohort_draft_taps(unsigned rows, std::uint64_t drafter_bytes = 0U) {
+    void set_cohort_draft_taps(unsigned rows, std::uint64_t drafter_bytes = 0U,
+                               unsigned draft_slots = std::numeric_limits<unsigned>::max()) {
         if (slots_.size() > 1U) throw std::logic_error("set per-slot taps before allocating slots");
         cohort_tap_rows_ = rows;
-        cohort_drafter_bytes_ = drafter_bytes;
+        cohort_drafter_bytes_ = rows == 0U ? 0U : drafter_bytes;
+        cohort_draft_slots_ = rows == 0U ? 0U : std::clamp(draft_slots, 1U, slot_capacity_);
     }
 
+    [[nodiscard]] unsigned cohort_draft_slots() const noexcept { return cohort_draft_slots_; }
     [[nodiscard]] unsigned cohort_draft_tap_rows() const noexcept { return cohort_tap_rows_; }
 
     void bind_speculative_round(serve::SpeculativeRoundDraft* binding) {
@@ -455,25 +465,26 @@ public:
     }
 
     [[nodiscard]] bool cohort_draft_ready(unsigned slot, std::uint64_t position) const {
-        if (cohort_tap_rows_ == 0U || position == 0U || position > cohort_tap_rows_ || slot >= slots_.size())
+        if (cohort_tap_rows_ == 0U || position == 0U || position > cohort_tap_rows_ || slot >= cohort_draft_slots_)
             return false;
-        const auto* state = slots_[slot]->active_state();
+        auto* owner = slots_.get_if(slot);
+        const auto* state = owner ? owner->active_state() : nullptr;
         return state && !state->poisoned() && state->committed() == position &&
                (slot != 0U || slot0_taps_complete());
     }
 
     [[nodiscard]] std::uint64_t slot_prefix_bytes(unsigned slot, std::uint64_t rows) {
-        auto& owner = *slots_.at(slot);
-        const auto* state = owner.active_state();
+        auto* owner = slots_.get_if(slot);
+        const auto* state = owner ? owner->active_state() : nullptr;
         if (layout_.kv_form() != kv::Form::bf16 ||
             ((lowbit_timing_ || calibrated_decode_) && !supports_decode_independent_prompt_kv()) ||
             !state || state->poisoned() || state->staged() || rows == 0U ||
             rows % attn::kv_grouped_rows::prefix_page_rows != 0U || rows != state->committed())
             return 0U;
-        const auto bytes = owner.retained_page_bytes(static_cast<unsigned>(rows));
+        const auto bytes = owner->retained_page_bytes(static_cast<unsigned>(rows));
         if (bytes == 0U) return 0U;
         return session::add_cache_bytes(bytes, session::add_cache_bytes(sizeof(PrefixImage),
-            owner.history().size_bytes() + prefix_taps(slot, static_cast<unsigned>(rows)).size_bytes()));
+            owner->history().size_bytes() + prefix_taps(slot, static_cast<unsigned>(rows)).size_bytes()));
     }
 
     [[nodiscard]] std::unique_ptr<const CohortPrefixImage> capture_slot_prefix(unsigned slot, std::uint64_t rows) {
@@ -498,6 +509,7 @@ public:
     bool restore_slot_prefix(unsigned slot, std::uint64_t rows, const CohortPrefixImage& saved) {
         const auto* image = dynamic_cast<const PrefixImage*>(&saved);
         if (!image || image->owner != this || image->frontier != rows) return false;
+        ensure_slot(slot);
         auto& owner = *slots_.at(slot);
         const auto history = std::as_writable_bytes(owner.history());
         const auto taps = std::as_writable_bytes(prefix_taps(slot, image->frontier, false));
@@ -518,12 +530,12 @@ public:
     }
 
     [[nodiscard]] std::uint64_t slot_checkpoint_bytes(unsigned slot, std::uint64_t rows) {
-        auto& owner = *slots_.at(slot);
-        const auto* state = owner.active_state();
+        auto* owner = slots_.get_if(slot);
+        const auto* state = owner ? owner->active_state() : nullptr;
         if (!state || state->poisoned() || state->staged() || rows == 0U || rows > state->committed())
             return 0U;
         std::uint64_t bytes = 1U;  // slot-0 tap completeness, the tap rows themselves are append-only
-        owner.visit_checkpoint_regions(static_cast<unsigned>(rows), [&](std::span<std::byte> region) {
+        owner->visit_checkpoint_regions(static_cast<unsigned>(rows), [&](std::span<std::byte> region) {
             bytes += region.size();
         });
         return bytes;
@@ -992,7 +1004,7 @@ public:
         unsigned lanes, const std::function<bool(std::uint64_t)>& budget);
     [[nodiscard]] bool multi_slot_window_programs() const noexcept {
         return Backend::kBackendHip && slot_windows_ && slots_.size() > 1U &&
-               slots_[1]->convolution_tape_data();
+               slot_tape_elements() != 0U;
     }
     [[nodiscard]] std::uint64_t window_program_bytes() const noexcept { return window_program_bytes_; }
     [[nodiscard]] unsigned window_program_captures() const noexcept {
@@ -1500,7 +1512,7 @@ public:
     }
 
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
-        backend_.set_wide_grouped_decode(caps, kv_reserve_bytes);
+        backend_.set_wide_grouped_decode(caps, kv_reserve_bytes, resident_device_budget_);
     }
     [[nodiscard]] auto hip_moe_receipt() const { return backend_.hip_moe_receipt(); }
     void enable_block_scaled_moe_decode()
@@ -1912,6 +1924,7 @@ private:
     }
 
     void reset_slot(unsigned slot) {
+        ensure_slot(slot);
         if (slot == 0U) {  // a fresh sequence: its taps are written from row 0
             slot0_taps_stale_ = false;
             ++slot0_sequence_;
@@ -2609,7 +2622,14 @@ private:
     std::array<std::bitset<exec::kCohortTableMaxRows>, kResidentHeadPaths.size()> reported_head_rows_{};
     Backend backend_;
     std::optional<LowBitTiming> lowbit_timing_;
-    std::vector<std::unique_ptr<Slot>> slots_;
+    ResidentLanePool<Slot> slots_;
+    void ensure_slot(unsigned slot);
+    bool allocate_slot(unsigned slot);
+    bool lazy_served_slots_ = false;
+    bool release_idle_slots_ = false;
+    bool slot_directory_dirty_ = false;
+    unsigned resident_slots_ = 0U;
+    std::uint64_t resident_device_budget_ = 0U;
     std::vector<AppendGroup> groups_;
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
@@ -2741,7 +2761,11 @@ private:
         }
     }
 
-    std::unique_ptr<device::native::Buffer<float>> slot_tapes_;
+    // Eager serving keeps the original packed tape. Lazy lanes need their
+    // own owners so a grow never moves an already published tape address.
+    std::unique_ptr<device::native::Buffer<float>> eager_slot_tapes_;
+    std::vector<std::unique_ptr<device::native::Buffer<float>>> slot_tapes_;
+    void bind_eager_slot_tapes();
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {
         const bool taped = verify_rows_ || (verify_limit_ > kMaxVerifyRows && tape_rows_ != 0U);
@@ -2749,8 +2773,6 @@ private:
             ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
     }
 
-    // Under served windows and the verify rows lever, every slot past slot 0 binds its own tape (slot 0: set_verify_rows).
-    void bind_slot_tapes();
     // Head inputs and pitched score rows of the last pick that skipped its scores (materialize_scores).
     struct PendingScores {
         const float* input = nullptr;
@@ -2767,19 +2789,25 @@ private:
 #endif
     PlainRowRoute plain_row_;  // set_plain_row_route: the speculator's one-row steps (empty: this decoder's decode)
     unsigned cohort_tap_rows_ = 0U;
+    unsigned cohort_draft_slots_ = 0U;
     std::uint64_t cohort_drafter_bytes_ = 0U;
     std::vector<std::unique_ptr<device::native::Buffer<std::uint16_t>>> slot_draft_taps_;
     std::vector<std::uint64_t> slot_sequences_;
 
     [[nodiscard]] std::span<std::uint16_t> bound_draft_taps(const AppendState* state) {
         if (state == slots_.front()->active_state()) return draft_taps_.span();
-        for (std::size_t slot = 1U; slot <= slot_draft_taps_.size(); ++slot)
-            if (state == slots_[slot]->active_state()) return slot_draft_taps_[slot - 1U]->span();
+        for (std::size_t slot = 1U; slot <= slot_draft_taps_.size(); ++slot) {
+            auto* owner = slots_.get_if(slot);
+            if (owner && slot_draft_taps_[slot - 1U] && state == owner->active_state())
+                return slot_draft_taps_[slot - 1U]->span();
+        }
         return {};
     }
     [[nodiscard]] std::span<std::uint16_t> group_draft_taps(unsigned slot) {
-        if (cohort_tap_rows_ == 0U) return {};
-        return slot == 0U ? draft_taps_.span() : slot_draft_taps_.at(slot - 1U)->span();
+        if (slot >= cohort_draft_slots_) return {};
+        if (slot == 0U) return draft_taps_.span();
+        const auto& taps = slot_draft_taps_.at(slot - 1U);
+        return taps ? taps->span() : std::span<std::uint16_t>{};
     }
     [[nodiscard]] std::span<const std::uint16_t> cohort_committed_taps(unsigned slot, unsigned position) {
         if (!cohort_draft_ready(slot, position)) return {};

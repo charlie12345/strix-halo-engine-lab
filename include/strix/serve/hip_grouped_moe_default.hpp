@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <iostream>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,7 @@
 
 #include "strix/lowprec/grouped_decode.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/serve/row_budget.hpp"
 
 namespace strix::serve {
 
@@ -76,15 +78,15 @@ struct HipGroupedMoeDecision {
                                                                HipGroupedMoeDecision grouped) {
     grouped.pretile = false;
     if (!grouped.grouped && in.explicit_pretile != 1) return grouped;
+    const auto usable = in.free_bytes - resident_memory_headroom(in.free_bytes);
+    const auto reserve = in.explicit_pretile == 1 ? 0U : in.reserve_bytes;
     if (in.explicit_pretile == 0) {
         grouped.decline = "pretile forced off";
-    } else if (in.explicit_pretile == 1) {
-        grouped.pretile = true;
     } else if (in.pretile_bytes == 0U) {
         grouped.decline = "pretile image not eligible (no NVFP4 expert bank)";
-    } else if (in.free_bytes < in.pretile_bytes || in.free_bytes - in.pretile_bytes < in.reserve_bytes) {
-        grouped.decline = "pretile needs " + std::to_string(in.pretile_bytes) + " B, free " +
-                          std::to_string(in.free_bytes) + " B, KV/slot reserve " + std::to_string(in.reserve_bytes) + " B";
+    } else if (usable < in.pretile_bytes || usable - in.pretile_bytes < reserve) {
+        grouped.decline = "pretile needs " + std::to_string(in.pretile_bytes) + " B, usable " +
+            std::to_string(usable) + " B after headroom, slot reserve " + std::to_string(reserve) + " B";
     } else {
         grouped.pretile = true;
     }
@@ -119,6 +121,35 @@ struct Rebind {
 }
 }  // namespace hip_pretile_load
 
+// A refused image is never allocated, even if an earlier load candidate
+// enabled pretile or the caller requested the arm explicitly. `rebound` carries the process identity: when it is
+// bound on but this candidate's memory verdict is off (on->off), the caller must refuse the candidate as a device
+// allocation failure (the kernels read the bound image); off->on simply declines here.
+struct HipPretileBinding {
+    HipGroupedMoeDecision decision;
+    hip_pretile_load::Rebind rebound;
+    [[nodiscard]] bool bound_image_refused() const { return !rebound.agrees && rebound.bound; }
+};
+[[nodiscard]] inline HipPretileBinding bind_hip_pretile_budget(const HipGroupedMoeInputs& in) {
+    HipPretileBinding out{resolve_hip_pretile(in, {.grouped = true, .identity = "grouped-bf16", .decline = {}}), {}};
+    auto& decision = out.decision;
+    out.rebound = hip_pretile_load::rebind(decision.pretile);
+    if (!out.rebound.agrees) {
+        profile::record_decline({std::string{kHipPretileSwitch}, decision.pretile ? "1" : "0",
+            out.rebound.bound ? "1" : "0", profile::DeclineOrigin::memory, "load",
+            "process-pretile-identity-bound-earlier"}, std::cerr);
+        if (decision.pretile) {
+            decision.pretile = false;
+            decision.identity = "grouped-bf16";
+            decision.decline = "an earlier load candidate declined pretile";
+        }
+    }
+    if (in.explicit_pretile != 0 && !decision.decline.empty())
+        profile::record_decline({std::string{kHipPretileSwitch}, in.explicit_pretile == 1 ? "1" : "auto",
+            "off", profile::DeclineOrigin::memory, "resident MoE memory budget", decision.decline}, std::cerr);
+    return out;
+}
+
 [[nodiscard]] inline int explicit_switch(const char* text) {
     if (text == nullptr || *text == '\0') return -1;
     return std::string_view{text} == "1" ? 1 : 0;  // EnvFlagMatch::exact: only "1" is on
@@ -144,14 +175,16 @@ struct Rebind {
 
 // KV/slot bytes the slot plan still needs after the pretile image: the promise of `slots` slots minus what the free
 // snapshot already holds (slot zero's resident part), capped by an explicit KV budget (`kv_limit`, 0: none).
+[[nodiscard]] inline std::uint64_t hip_pretile_kv_reserve(ResidentSlotFootprint footprint,
+                                                          std::uint32_t slots, std::uint64_t kv_limit) {
+    const auto promise = footprint.reserved_bytes(slots);
+    const auto admitted = kv_limit == 0U ? promise : std::min(promise, kv_limit);
+    return admitted - std::min(admitted, footprint.first_resident);
+}
+
 [[nodiscard]] inline std::uint64_t hip_pretile_kv_reserve(std::uint64_t slot_bytes, std::uint64_t first_resident,
                                                           std::uint32_t slots, std::uint64_t kv_limit) {
-    if (slots == 0U || slot_bytes == 0U) return 0U;
-    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
-    const std::uint64_t promise = slot_bytes > max / slots ? max : slot_bytes * slots;
-    std::uint64_t need = promise - std::min(promise, first_resident);
-    if (kv_limit != 0U) need = std::min(need, kv_limit);
-    return need;
+    return hip_pretile_kv_reserve({slot_bytes, first_resident}, slots, kv_limit);
 }
 
 // What actually runs after the decoder bound its grouped decode: one strict receipt line per load.

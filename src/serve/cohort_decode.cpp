@@ -655,6 +655,8 @@ struct CohortDecoder::StepScratch {
     bool round_work_pricing = false;
     bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false, replay_warmed = false;
     bool pending_depth_table = true;
+    bool deferred_round_work = false;
+    std::uint32_t priced_demand = 1U;
     std::map<std::pair<std::uint32_t, std::size_t>, spec::MeasuredRoundDepth> startup_costs;
     WideVerifyPlan wide_verify;
     StartupWorkTable startup_work_prices;
@@ -1230,8 +1232,12 @@ void CohortDecoder::calibrate_startup() {
     // Captured before any timed trial: a first capture inside a trial would be priced as work.
     warm_speculative_replay();
     calibrate_startup_depth();
-    if (step_scratch_->pending_round_work)
-        measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true); });
+    if (step_scratch_->pending_round_work) {
+        // A lazy-KV backend prices only the singleton now and borrows lanes at idle boundaries (step()).
+        step_scratch_->deferred_round_work = backend_.lazy_resident_lanes();
+        const auto probe_limit = step_scratch_->deferred_round_work ? 0U : UINT32_MAX;
+        measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true, std::nullopt, probe_limit); });
+    }
     if (step_scratch_->pending_wide_work)
         measure_startup("wide_verify_calibration", [&] {
             for (std::size_t length = 0; length < wide_context_seeds.size(); ++length)
@@ -1281,7 +1287,8 @@ bool CohortDecoder::frozen_round_work_table() const {
         !cost_table_executable_identity().empty();
 }
 
-void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<std::size_t> wide_class) {
+void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<std::size_t> wide_class,
+                                             std::uint32_t probe_limit) {
     // Measure the production forward and its commit with synthetic prompts.
     // The sample's acceptance and request state never enter the live owner.
     const bool wide_pricing = wide_class.has_value();
@@ -1356,7 +1363,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
     if (cache) {
         auto saved = read_startup_work_prices(*cache, widths, wide);
         if (!saved.empty()) {
-            work_prices = std::move(saved);
+            work_prices.merge(saved);
             cached = true;
         }
     }
@@ -1371,7 +1378,11 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
                     wide_pricing ? width : 0U, quote.depth, quote.verify_rows,
                     quote.verify_passes, band.plain_ms, quote.ms, prompt_rows, min_samples);
     };
-    if (cached && !warm_ladder) {
+    if (work_pricing && !wide_pricing && probe_limit < 2U) {
+        report_work_prices(work_prices.empty() ? "deferred-for-lazy-kv" : "cache");
+        return;
+    }
+    if (cached && !warm_ladder && probe_limit == UINT32_MAX) {
         report_work_prices("cache");
         return;
     }
@@ -1396,6 +1407,8 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
     for (const auto width : sample_widths) {
         if (warm_ladder) deadline = Clock::time_point::max();
         else if (expired()) break;
+        if (!wide_pricing && width > probe_limit) break;
+        if (work_pricing && !wide_pricing && work_prices.contains(width)) continue;
         const auto cap = depth_cap(width);
         if (work_pricing && cap == 0U) continue;
         const auto key = price_key(width);
@@ -2246,7 +2259,22 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
     }
     // Publish deterministic work and acceptance only at an idle boundary.
-    if (live() == 0 && backend_.round_costs_) backend_.round_costs_->publish();
+    if (live() == 0) {
+        if (backend_.round_costs_) backend_.round_costs_->publish();
+        if (step_scratch_->deferred_round_work) {
+            const auto queued = std::ranges::count_if(waiting_, [](const auto& entry) {
+                return !entry.request.cancelled || !entry.request.cancelled();
+            });
+            const auto demand = static_cast<std::uint32_t>(std::min<std::size_t>(
+                {static_cast<std::size_t>(queued), lanes_.size(), config_.lane_speculation.max_live, max_round_work_width}));
+            // Only borrow lanes that this real queue can use. A cache miss at
+            // server startup or a singleton request commits no wide KV.
+            if (demand > step_scratch_->priced_demand) {
+                step_scratch_->priced_demand = demand;
+                calibrate_startup_rounds(true, std::nullopt, demand);
+            }
+        }
+    }
     admit();
     const auto admission_ms = millis(stamp() - admission_begin);
     if (timing) timing->admission_end = CohortHostStep::now();

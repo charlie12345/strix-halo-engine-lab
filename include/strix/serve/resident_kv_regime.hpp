@@ -1,10 +1,14 @@
 #pragma once
 
 #include "strix/device_allocation_error.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <cstdint>
 #include <exception>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <utility>
@@ -16,13 +20,37 @@ struct ResidentKvMode {
     bool paged = false;
 };
 
+enum class ResidentKvPressure { compact, fewer_slots };
+
+inline constexpr char kServeKvAllowInt8[] = "STRIX_SERVE_KV_ALLOW_INT8";
+
+[[nodiscard]] inline ResidentKvPressure served_kv_pressure() {
+    return envcfg::flag(kServeKvAllowInt8, false, EnvFlagMatch::exact) ? ResidentKvPressure::compact
+                                                                     : ResidentKvPressure::fewer_slots;
+}
+
+inline void record_resident_kv_pressure(std::string effective, std::string reason) {
+    profile::record_decline({kServeKvAllowInt8, "native-capacity", std::move(effective),
+        profile::DeclineOrigin::backend, "resident KV admission", std::move(reason)}, std::cerr);
+}
+
 // Each load uses the same slot/chunk admission and owns its allocations. Destroy
 // the incumbent before loading a candidate so both see the full device budget.
 // The probe may report zero slots. A final load preserves normal load errors.
 template <class Load>
 auto load_resident_kv_regime(ResidentKvMode& selected, const std::optional<ResidentKvMode>& compact,
-                            std::uint32_t requested, std::uint32_t context, Load load) {
+                            std::uint32_t requested, std::uint32_t context, Load load,
+                            ResidentKvPressure pressure = ResidentKvPressure::compact) {
     if (!compact) return load(selected, false);
+    if (pressure == ResidentKvPressure::fewer_slots) {
+        auto native = load(selected, false);
+        if (native.slots < requested) {
+            selected.precision.note = "native KV memory limits slots; INT8 capacity fallback disabled";
+            record_resident_kv_pressure("fewer-slots", selected.precision.note + ", admitted=" +
+                std::to_string(native.slots) + ", requested=" + std::to_string(requested));
+        }
+        return native;
+    }
 
     std::uint32_t native_slots = 0;
     std::exception_ptr native_allocation;
@@ -36,6 +64,8 @@ auto load_resident_kv_regime(ResidentKvMode& selected, const std::optional<Resid
         }
     } catch (const DeviceAllocationError&) {
         native_allocation = std::current_exception();
+    } catch (const ResidentKvCapacityError&) {
+        native_allocation = std::current_exception();
     }
 
     try {
@@ -46,10 +76,13 @@ auto load_resident_kv_regime(ResidentKvMode& selected, const std::optional<Resid
                                                          : "native KV memory limits slots") +
                 std::string(", native_slots=") + std::to_string(native_slots) +
                 " effective_slots=" + std::to_string(candidate.slots) + request;
+            record_resident_kv_pressure("int8", selected.precision.note + "; token IDs may change");
             return candidate;
         }
     } catch (const DeviceAllocationError&) {
         // The compact load may itself exhaust device memory.
+    } catch (const ResidentKvCapacityError&) {
+        // Its own resident memory budget can also refuse the compact load.
     }
     if (native_allocation) std::rethrow_exception(native_allocation);
     auto native = load(selected, false);

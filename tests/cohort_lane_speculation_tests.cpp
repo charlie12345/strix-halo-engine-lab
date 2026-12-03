@@ -142,6 +142,8 @@ public:
           lanes_(lanes), ctx_(lanes), offers_(lanes), chains_(lanes),
           arm_chains_(lanes), chain_on_(chain_on), tuning_{&clock, hybrid} {}
     std::uint32_t lanes() const override { return lanes_; }
+    bool lazy_resident_lanes() const override { return lazy_residency; }
+    bool lazy_residency = false;
     std::uint32_t rows_per_forward() const override { return physical_rows; }
     PrefillGroupCapacity prompt_group_capacity() const override {
         if (mixed_rows == 0U) return CohortBackend::prompt_group_capacity();
@@ -2332,6 +2334,58 @@ void test_startup_work_price_cache() {
     }
 }
 
+void test_lazy_startup_work_prices() {
+    const ScopedEnv deterministic("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", nullptr);
+    const ScopedEnv cache("STRIX_COST_TABLE", "0");
+    const ScopedEnv work_prices("STRIX_SERVE_ROUND_WORK_PRICING", "1");
+    const ScopedEnv override_prices("STRIX_SERVE_ROUND_WORK_COST", nullptr);
+    const ScopedEnv scalar("STRIX_SERVE_CHAIN_STARTUP_CALIBRATION", "0");
+    const ScopedEnv prompt("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT", "32");
+    constexpr std::uint32_t capacity = 64U;
+    const ScopedLaneLimit limit(capacity);
+    auto config = batch_config(2U);
+    config.deterministic_mixed_rounds = true;
+    config.calibrated_round_work = true;
+    config.lane_speculation.max_live = capacity;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.round_proposer = true;
+    auto calibration = std::make_shared<LaneDepthCalibration>();
+    calibration->vocabulary = kVocab;
+    config.lane_speculation.startup_depth_calibration = std::move(calibration);
+
+    SpecBackend engine(capacity, false, false);
+    engine.lazy_residency = true;
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = 2U * capacity;
+    engine.report_physical_rows = true;
+    CohortDecoder decoder(engine, config);
+    decoder.calibrate_startup();
+    check(engine.group_rows.empty(), "cold lazy startup does not allocate synthetic lanes");
+    for (auto lane = 0U; lane < capacity; ++lane) {
+        auto cancelled = request(lane + 1U, {3U, lane, 1U}, 12U);
+        cancelled.cancelled = [] { return true; };
+        decoder.submit(std::move(cancelled));
+    }
+    decoder.run();
+    check(decoder.take_finished().size() == capacity && engine.group_rows.empty(),
+        "a cancelled queue does not grow the lane pool");
+    for (const auto width : {1U, 2U}) {
+        engine.group_rows.clear();
+        for (auto lane = 0U; lane < width; ++lane)
+            decoder.submit(request(lane + 1U, {3U, lane, 1U}, 12U));
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == width &&
+            std::ranges::all_of(engine.group_rows, [=](const auto& groups) { return groups.size() <= width; }),
+            "cold round pricing borrows at most the queued lanes");
+        for (const auto& result : results) {
+            const auto lane = static_cast<std::uint32_t>(result.id - 1U);
+            check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane, 1U}, 12U)),
+                "lazy round pricing preserves target IDs");
+        }
+    }
+}
+
 void test_round_proposer_deterministic(unsigned width) {
     auto config = batch_config(4U);
     config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
@@ -3220,6 +3274,7 @@ int main() {
     test_calibrated_cohort_depth();
     test_startup_round_prices();
     test_startup_work_price_cache();
+    test_lazy_startup_work_prices();
     test_round_proposer_deterministic(8U);
     test_round_proposer_deterministic(64U);
     test_round_proposer_admission(32U, false);

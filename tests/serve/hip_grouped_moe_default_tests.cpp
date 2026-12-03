@@ -67,7 +67,11 @@ int main() {
     require(!p.pretile && p.decline == "pretile forced off", "explicit off wins");
     in.explicit_pretile = 1; in.free_bytes = 0;
     p = resolve_hip_pretile(in, d);
-    require(p.pretile, "explicit on wins");
+    require(!p.pretile && !p.decline.empty(), "explicit on retains physical headroom");
+    in.free_bytes = 24 * GiB;
+    in.reserve_bytes = 60 * GiB;
+    p = resolve_hip_pretile(in, d);
+    require(p.pretile, "explicit on can trade slot capacity for a fitted image");
     in.explicit_pretile = -1; in.pretile_bytes = 0;
     p = resolve_hip_pretile(in, d);
     require(!p.pretile && !p.decline.empty(), "no NVFP4 bank");

@@ -1,4 +1,5 @@
 #include "strix/serve/row_budget.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
@@ -6,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <iostream>
 #include <cstddef>
 #include <limits>
 #include <utility>
@@ -74,6 +77,24 @@ std::uint32_t fixed_kv_slots(std::uint64_t budget, std::uint64_t slot_bytes, std
     return static_cast<std::uint32_t>(cap == 0 ? affordable : std::min<std::uint64_t>(affordable, cap));
 }
 
+void report_resident_budget(const device::MemoryBudgetSnapshot& memory,
+                                   unsigned admitted, unsigned requested, std::uint64_t pretile,
+                                   std::uint64_t window_programs) {
+    constexpr double gib = 1073741824.0;
+    const auto host_gib = memory.host_available ? static_cast<double>(*memory.host_available) / gib : -1.0;
+    const auto headroom = resident_memory_headroom(memory.free);
+    std::fprintf(stderr,
+        "strix-resident-budget/v1 slots=%u requested=%u device_free_gib=%.3f host_available_gib=%.3f "
+        "effective_free_gib=%.3f headroom_gib=%.3f pretile_reserved=%llu pretile_used=%llu "
+        "window_programs_used=%llu\n", admitted, requested, static_cast<double>(memory.device_free) / gib,
+        host_gib, static_cast<double>(memory.free) / gib, static_cast<double>(headroom) / gib,
+        static_cast<unsigned long long>(pretile), static_cast<unsigned long long>(pretile),
+        static_cast<unsigned long long>(window_programs));
+    if (admitted < requested)
+        profile::record_decline({"resident-slots", std::to_string(requested), std::to_string(admitted),
+            profile::DeclineOrigin::backend, "resident memory budget", "available memory after headroom"}, std::cerr);
+}
+
 std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
                                std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
                                bool first_slot_charged) {
@@ -83,7 +104,8 @@ std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::ui
 
 std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
                                std::uint64_t kv_limit, ResidentSlotFootprint slot, std::uint32_t rows) {
-    if (free > total || slot.first_resident > slot.bytes || slot.first_resident > total - free) return 0U;
+    if (free > total || slot.draft_bytes > slot.bytes || slot.first_resident > slot.bytes_for_slot(0U) ||
+        slot.first_resident > total - free) return 0U;
     if (device_limit != 0U && device_limit < total) {
         const auto used = total - free;
         if (used > device_limit) return 0;
@@ -91,8 +113,13 @@ std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::ui
     }
     // Include the first slot in the returned capacity. Its bytes may already
     // be charged in 'used'. The explicit KV cap covers every admitted slot.
-    const auto slot_budget = free - free / 8U + slot.first_resident;
-    return fixed_kv_slots(kv_limit == 0U ? slot_budget : std::min(kv_limit, slot_budget), slot.bytes, rows);
+    const auto slot_budget = free - resident_memory_headroom(free) + slot.first_resident;
+    const auto available = kv_limit == 0U ? slot_budget : std::min(kv_limit, slot_budget);
+    if (slot.draft_bytes == 0U)
+        return fixed_kv_slots(available, slot.bytes, rows);
+    const auto draft = fixed_kv_slots(available, slot.bytes, std::min(rows, slot.draft_slots));
+    if (draft < slot.draft_slots || draft == rows) return draft;
+    return draft + fixed_kv_slots(available - slot.reserved_bytes(draft), slot.bytes - slot.draft_bytes, rows - draft);
 }
 
 PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,

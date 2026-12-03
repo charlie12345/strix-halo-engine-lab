@@ -615,7 +615,8 @@ public:
 
     // Bind resident expert images and resize the shared CSR arena at startup.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U) {
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps,
+        [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U, [[maybe_unused]] std::uint64_t device_budget = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
             const unsigned layer = image % kPhysicalLayers;
@@ -629,6 +630,7 @@ public:
             register_scales_.emplace(banks, bank, stream_);
         // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load. The image is
         // sized for the wide program it is planned for or for the TURBO FP16 trait.
+        bool pretile_budgeted = true;  // false only when this decoder's memory verdict refused the image
         if (caps.min_rows != 0U && !caps.register_wmma) {
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
@@ -637,30 +639,23 @@ public:
                 caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
-            in.free_bytes = memory.free;
-            serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
-            grouped = serve::resolve_hip_pretile(in, grouped);
-            const auto rebound = serve::hip_pretile_load::rebind(grouped.pretile);
-            if (rebound.agrees) {
-                serve::report_hip_moe_default(grouped, serve::kHipPretileSwitch,
-                                              in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
-                                              profile::DeclineOrigin::memory, std::cerr,
-                                              std::string("pretile_wide=") +
-                                                  (moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? "1" : "0") +
-                                                  " short_wmma=" +
-                                                  (moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? "1" : "0"));
-            } else {
-                // The process identity was decided by an earlier candidate; this one's memory verdict differs.
-                profile::record_decline({std::string(serve::kHipPretileSwitch), grouped.pretile ? "1" : "0",
-                    rebound.bound ? "1" : "0", profile::DeclineOrigin::memory, "load",
-                    "process-pretile-identity-bound-earlier"}, std::cerr);
-                // The kernels read the bound image, which no longer fits: refuse this candidate as a device
-                // allocation failure so the chunk ladder tries fewer rows (never run on a stale memory verdict).
-                if (rebound.bound)
-                    throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
-            }
+            in.free_bytes = serve::resident_device_free(memory.free, memory.total, device_budget);
+            const auto binding = serve::bind_hip_pretile_budget(in);
+            // Kept from def3g: the kernels read the bound image, which no longer fits this candidate: refuse it as
+            // a device allocation failure so the chunk ladder tries fewer rows (never a stale memory verdict).
+            if (binding.bound_image_refused())
+                throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
+            const auto& decision = binding.decision;
+            pretile_budgeted = decision.pretile;
+            serve::report_hip_moe_default(decision, serve::kHipPretileSwitch,
+                                          in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
+                                          profile::DeclineOrigin::memory, std::cerr,
+                                          std::string("pretile_wide=") +
+                                              (moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? "1" : "0") +
+                                              " short_wmma=" +
+                                              (moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? "1" : "0"));
         }
-        if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
+        if (pretile_budgeted && !sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));
         caps = mini_grouped::bind_resident_fp16_pretile(caps, sparse_pretile_ ? &*sparse_pretile_ : nullptr,
                                                       banks, std::cerr);

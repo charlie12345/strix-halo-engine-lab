@@ -3,6 +3,9 @@
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #if defined(__HIPCC__)
 #include "strix/hip_check.hpp"
+#if defined(__linux__)
+#include "strix/host_memory.hpp"
+#endif
 #define STRIX_DEVICE_RT(name) hip##name
 #elif defined(__CUDACC__)
 #include <cuda_runtime.h>
@@ -18,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include "strix/device/graph_inspection.hpp"
+#include "strix/device/memory_budget.hpp"
 #include "strix/exec/graph_submission.hpp"
 #include "strix/exec/route_counters.hpp"
 
@@ -98,15 +102,23 @@ inline int current_device() {
 
 inline void select(int device) { check(STRIX_DEVICE_RT(SetDevice)(device), "set device"); }
 
-struct MemoryInfo {
-    std::size_t free;
-    std::size_t total;
-};
+using MemoryInfo = MemoryBudgetSnapshot;
 
 inline MemoryInfo memory_info() {
-    MemoryInfo result{};
-    check(STRIX_DEVICE_RT(MemGetInfo)(&result.free, &result.total), "read free device memory");
-    return result;
+    std::size_t free = 0U, total = 0U;
+    check(STRIX_DEVICE_RT(MemGetInfo)(&free, &total), "read free device memory");
+#if defined(__HIPCC__) && defined(__linux__)
+    int integrated = 0;
+    check(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, current_device()),
+          "query integrated device");
+    if (integrated != 0) {
+        const auto host = host_memory::read_meminfo();
+        if (host.ok)
+            return memory_budget_snapshot(free, total, static_cast<std::size_t>(std::min<std::uint64_t>(
+                host.available, std::numeric_limits<std::size_t>::max())));
+    }
+#endif
+    return memory_budget_snapshot(free, total);
 }
 
 // Optional host-side work accounting for a serial submission scope. The time

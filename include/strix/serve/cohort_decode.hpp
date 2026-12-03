@@ -436,6 +436,7 @@ public:
     // successful restore leaves no staged work and lets prefill resume at rows.
     [[nodiscard]] virtual unsigned paged_kv_block_rows() const { return 0U; }
     [[nodiscard]] virtual std::uint64_t paged_prefix_budget() const { return 0U; }
+    [[nodiscard]] virtual bool lazy_resident_lanes() const { return false; }
     [[nodiscard]] virtual std::uint64_t lane_prefix_bytes(std::uint32_t, std::uint64_t) { return 0U; }
     [[nodiscard]] virtual std::unique_ptr<const CohortPrefixImage> capture_lane_prefix(std::uint32_t, std::uint64_t) {
         return {};
@@ -1186,7 +1187,8 @@ private:
     double now_ms();
     void admit();
     void calibrate_startup_depth();
-    void calibrate_startup_rounds(bool work_pricing = false, std::optional<std::size_t> wide_class = {});
+    void calibrate_startup_rounds(bool work_pricing = false, std::optional<std::size_t> wide_class = {},
+                                  std::uint32_t probe_limit = UINT32_MAX);
     [[nodiscard]] bool frozen_round_work_table() const;
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);

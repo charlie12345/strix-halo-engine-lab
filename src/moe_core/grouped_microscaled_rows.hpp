@@ -89,11 +89,12 @@ inline bool wide_pretile_enabled() {
     return forced >= 0 ? forced == 1 : ::strix::serve::hip_pretile_load::enabled();
 }
 
-// What the image is sized for before the load decision exists: an explicit switch, else the wide program
-// (it runs whenever the image is admitted).
+// Both the wide and short programs use the expanded image. Price either
+// explicit arm before binding the load-time decision.
 inline bool wide_pretile_planned() {
-    const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_WIDE"));
-    return forced >= 0 ? forced == 1 : true;
+    const int wide = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_WIDE"));
+    const int short_arm = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_SHORT_WMMA"));
+    return wide != 0 || short_arm == 1;
 }
 
 // What the image is sized for before the load decision exists: an explicit switch, else the wide program

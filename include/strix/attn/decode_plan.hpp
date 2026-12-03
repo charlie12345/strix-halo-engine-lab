@@ -1,0 +1,132 @@
+#pragma once
+
+#include <cstdint>
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRIX_DECODE_PLAN_HD __host__ __device__
+#else
+#define STRIX_DECODE_PLAN_HD
+#endif
+
+namespace strix::attn {
+
+struct DecodeRequestTile {
+    unsigned first_row = 0;
+    unsigned live_rows = 0;
+};
+
+// A shape is host-known for eager launches and for graphs with a fixed
+// request geometry. A resident single-window graph can supply its maximum
+// extent and publish a shorter prefix in the lane view on replay.
+struct DecodeRequestShape {
+    unsigned num_reqs = 0;
+    unsigned max_q_len = 0;
+    unsigned four_row_tiles = 0;
+
+    static constexpr unsigned fallback_rows = 4;
+    static constexpr unsigned max_packed_rows = 8;
+
+    STRIX_DECODE_PLAN_HD constexpr void add(unsigned rows) {
+        if (rows == 0U) return;
+        ++num_reqs;
+        if (rows > max_q_len) max_q_len = rows;
+        four_row_tiles += 1U + (rows - 1U) / fallback_rows;
+    }
+
+    [[nodiscard]] STRIX_DECODE_PLAN_HD constexpr unsigned partial_rows(unsigned width) const {
+        const auto bound = std::uint64_t{num_reqs} * max_q_len;
+        return bound < width ? static_cast<unsigned>(bound) : width;
+    }
+
+    // Decode graph widths fit in 16 bits. A zero key denotes the
+    // incumbent for empty, singleton-only and larger verify shapes.
+    [[nodiscard]] constexpr std::uint64_t graph_key() const noexcept {
+        if (max_q_len < 2U || max_q_len > max_packed_rows || four_row_tiles > UINT16_MAX) return 0U;
+        return (std::uint64_t{num_reqs} << 32U) | (std::uint64_t{four_row_tiles} << 16U) | max_q_len;
+    }
+};
+
+struct DecodePlan {
+    unsigned matrix_rows = 0; // zero selects one query position per warp
+    unsigned tile_rows = DecodeRequestShape::fallback_rows;
+    unsigned tiles = 0;
+    unsigned splits = 1;
+    unsigned key_block = 32;
+
+    static constexpr unsigned max_splits = 16;
+    static constexpr unsigned keys_per_split = 128;
+
+    STRIX_DECODE_PLAN_HD static constexpr unsigned useful_splits(unsigned visible_keys, unsigned key_block,
+                                                                 unsigned capacity) {
+        const unsigned min_keys = key_block > keys_per_split / 2U ? 2U * key_block : keys_per_split;
+        const unsigned bound = visible_keys / min_keys;
+        return bound == 0U ? 1U : bound < capacity ? bound : capacity;
+    }
+};
+
+[[nodiscard]] constexpr DecodePlan plan_decode(DecodeRequestShape shape, unsigned group,
+                                                unsigned visible_keys, unsigned kv_heads,
+                                                unsigned multiprocessors, unsigned split_capacity = 1,
+                                                unsigned key_block = 32) {
+    DecodePlan fallback{.tiles = shape.four_row_tiles};
+    if (shape.num_reqs == 0U || shape.max_q_len < 2U || shape.max_q_len > DecodeRequestShape::max_packed_rows ||
+        group == 0U || group > 16U || kv_heads == 0U)
+        return fallback;
+    // Keep a GQA group inside one 16-row panel, including for M32.
+    const unsigned panel = 16U / group;
+    if (shape.max_q_len > 2U * panel) return fallback;
+    const auto packed_ctas = std::uint64_t{shape.num_reqs} * kv_heads;
+    const auto fallback_ctas = std::uint64_t{shape.four_row_tiles} * kv_heads;
+    const auto wave = multiprocessors == 0U ? fallback_ctas : std::uint64_t{multiprocessors};
+    const auto target = (wave + packed_ctas - 1U) / packed_ctas;
+    if (split_capacity > DecodePlan::max_splits) split_capacity = DecodePlan::max_splits;
+    if (split_capacity == 0U) split_capacity = 1U;
+    if (target < split_capacity) split_capacity = static_cast<unsigned>(target);
+    // A small KV scan uses the direct epilogue. Leave enough keys per split
+    // to amortize the partial records and merge before filling the wave.
+    const unsigned splits = visible_keys < 4U * DecodePlan::keys_per_split ? 1U :
+        DecodePlan::useful_splits(visible_keys, key_block, split_capacity);
+    if (packed_ctas * splits < (wave < fallback_ctas ? wave : fallback_ctas)) return fallback;
+    const bool two_panels = shape.max_q_len > panel;
+    return {two_panels ? 32U : 16U, two_panels ? 2U * panel : panel, shape.num_reqs, splits, key_block};
+}
+
+// Strided key blocks in the visible union. Bounds stay in logical position
+// space for both linear and ring caches.
+struct DecodeKeyBlocks {
+    unsigned begin;
+    unsigned blocks;
+
+    STRIX_DECODE_PLAN_HD static constexpr DecodeKeyBlocks cover(unsigned first, unsigned end, unsigned key_block) {
+        const unsigned begin = first / key_block * key_block;
+        return {begin, 1U + (end - 1U - begin) / key_block};
+    }
+
+    STRIX_DECODE_PLAN_HD constexpr unsigned for_split(unsigned split, unsigned splits) const {
+        return split < blocks ? 1U + (blocks - 1U - split) / splits : 0U;
+    }
+};
+
+// The writer traverses the lane columns once. Continues(row) joins two
+// writing rows in the same request. The emitted tiles retain lane offsets
+// so the consumers can address output rows across padding holes.
+template <class Writes, class Continues, class Emit>
+STRIX_DECODE_PLAN_HD constexpr unsigned describe_decode_tiles(unsigned width, unsigned tile_rows, Writes writes,
+                                                               Continues continues, Emit emit) {
+    unsigned tiles = 0;
+    for (unsigned first = 0; first < width;) {
+        if (!writes(first)) {
+            ++first;
+            continue;
+        }
+        unsigned rows = 1;
+        while (rows < tile_rows && rows < width - first && continues(first + rows)) ++rows;
+        emit(tiles++, DecodeRequestTile{first, rows});
+        first += rows;
+    }
+    return tiles;
+}
+
+} // namespace strix::attn
+
+#undef STRIX_DECODE_PLAN_HD

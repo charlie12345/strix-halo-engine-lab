@@ -252,6 +252,8 @@
             return body(adapter);
         };
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
+        auto* attended_bf16 = reinterpret_cast<std::uint16_t*>(attended);
+        bool direct_bf16 = false;
         const ResidentCohortLanes* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
         if (cohort && device_position) throw std::logic_error("Inkling 2 Mini: lane mode inside a one-row step capture");
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -281,7 +283,10 @@
                 const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
                     replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U,
                     step_attention_split_.launch()};
-                check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_));
+                const auto planning = step_attention_split_.planning(
+                    replay->attention_requests, replay->attention_full_window, attended_bf16);
+                check(enqueue_mini_cuda_attention_step_lanes(
+                    visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16));
                 return;
             }
             if (const auto paged = bind_paged_lanes(lanes); !paged.host.empty()) {
@@ -466,6 +471,12 @@
             if (tailed) {
                 check(*tailed);
                 attention_tail_ran_ = true;
+            } else
+#else
+            if (direct_bf16) {
+                check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
+                    adapter, rows, weights.projection(MiniAttentionProjection::output), attended_bf16, prep.gate_logits,
+                    gated, output.data(), weights.output_row_bytes));
             } else
 #endif
             check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(

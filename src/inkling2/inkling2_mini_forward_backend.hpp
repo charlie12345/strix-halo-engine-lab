@@ -315,10 +315,10 @@ public:
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
-    void set_cuda_decode_lane_layout(cuda_core::PreparedDecodeLanes layout) { cuda_decode_lanes_ = layout; }
-
-    void set_step_attention_split(bool selected) {
-        step_attention_split_.configure(selected, kQueryHeads, kKvHeads, kHeadWidth);
+    void bind_cuda_decode_attention(cuda_core::PreparedDecodeLanes layout, bool split, bool contiguous_bf16) {
+        cuda_decode_lanes_ = layout;
+        programs_.set_decode_attention_planning(
+            step_attention_split_.configure(contiguous_bf16, split, layout, kQueryHeads, kKvHeads, kHeadWidth));
     }
 #endif
 

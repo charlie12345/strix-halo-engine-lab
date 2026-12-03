@@ -325,6 +325,7 @@ struct SpeculativeForwardBinding {
     unsigned kind;
     unsigned cohort_width;
     unsigned tape_rows;
+    std::uint64_t attention_shape = 0U;
     bool operator==(const SpeculativeForwardBinding&) const = default;
 };
 

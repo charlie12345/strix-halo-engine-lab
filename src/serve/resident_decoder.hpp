@@ -2624,14 +2624,17 @@ private:
         const auto table = exec::fill_cohort_window_table(cohort_table_, mixed_windows_, pass_ids_,
             static_cast<std::uint32_t>(slots_.size()), cohort_context_);
         backend_.prepare_route(width, kind);
+        const auto attention_requests = backend_.programs().attention_request_shape(mixed_windows_);
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = exec::CohortEpilogue::scores,
             .layout = (static_cast<std::uint64_t>(kind) * 2U + unsigned{taped < lanes.size()}) |
                       (static_cast<std::uint64_t>(!store_taps) << 32U),
-            .format = static_cast<std::uint64_t>(backend_.compact_weight_format())};
+            .format = static_cast<std::uint64_t>(backend_.compact_weight_format()),
+            .attention_shape = attention_requests.graph_key()};
         const auto program = [&] { run_mixed_program(forward, width, kind, 0U, graphs.block()); };
         const auto bind = [&] {
             auto view = cohort_lanes(lanes.front().slot, width, graphs.block());
+            view.attention_requests = attention_requests;
             if (taped < lanes.size()) {
                 view.tape_group = taped;
                 view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
@@ -2720,10 +2723,12 @@ private:
         speculative_round_table_.resize(width);
         const auto submission = exec::fill_cohort_window_table(speculative_round_table_, mixed_windows_, ids,
             static_cast<unsigned>(slots_.size()), cohort_context_);
+        const auto attention_requests = backend_.programs().attention_request_shape(mixed_windows_);
         const auto rows = static_cast<unsigned>(ids.size());
         const auto tape_base = records ? reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data()) : 0U;
         const auto enqueue_target = [&](const exec::CohortTableRow* table) {
             auto lane_view = cohort_lanes(lanes.front().slot, width, table);
+            lane_view.attention_requests = attention_requests;
             if (records) {
                 lane_view.tape_group = taped;
                 lane_view.tape_base = tape_base;
@@ -2759,10 +2764,11 @@ private:
             .profile = (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 40U) |
                        (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
-            .arena_epoch = draft_key, .capture_output = true};
+            .arena_epoch = draft_key, .capture_output = true, .attention_shape = attention_requests.graph_key()};
         const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;
         const serve::SpeculativeForwardBinding binding{
-            resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows};
+            resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows,
+            attention_requests.graph_key()};
         // The chained reply stages and repairs its own histories.
         const bool stage_histories = stages_speculative_bucket();
         const auto stage_chain_history = [&] {

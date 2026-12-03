@@ -696,9 +696,9 @@ typename Backend::Status enqueue_prepared_gqa(
     return backend.round(output.sinks, std::size_t{rows} * Shape::kQueryHeads, failure);
 }
 
-template <class Shape, class Backend, class Matrix>
+template <class Shape, class Backend, class Matrix, class Attended>
 typename Backend::Status enqueue_prepared_gqa_output(
-    const Backend& backend, unsigned rows, const Matrix& output_weight, const float* attended,
+    const Backend& backend, unsigned rows, const Matrix& output_weight, const Attended* attended,
     const float* gate_logits, float* gated, float* output, std::size_t output_row_bytes = 0U) {
     if (rows == 0 || rows > Shape::kMaxContext || !attended || !gate_logits || !prepared_gqa_aligned(gated) ||
         !detail::projection_aligned(output_weight) || !prepared_gqa_aligned(output) || gated == output)
@@ -713,7 +713,7 @@ typename Backend::Status enqueue_prepared_gqa_output(
         linear.round_separate = rounded;  // the store of the separate Bf16Round pass (core::RoundStore::separate)
     }
     const std::array projection{linear};
-    if constexpr (detail::PreparedGqaGatedLinear<Backend, decltype(linear)>) {
+    if constexpr (std::is_same_v<Attended, float> && detail::PreparedGqaGatedLinear<Backend, decltype(linear)>) {
         const std::span<const decltype(linear)> call(projection);
         if (backend.gated_linear_admits(Shape::kQueryWidth, rows, call)) {
             if (auto status = backend.gated_linear(attended, gate_logits, Shape::kQueryWidth, rows, call);
@@ -722,7 +722,7 @@ typename Backend::Status enqueue_prepared_gqa_output(
             return backend.round(output, std::size_t{rows} * Shape::kHiddenWidth);
         }
     }
-    if constexpr (detail::PreparedGqaGateImage<Backend, decltype(linear)>) {
+    if constexpr (std::is_same_v<Attended, float> && detail::PreparedGqaGateImage<Backend, decltype(linear)>) {
         const std::span<const decltype(linear)> call(projection);
         if (const auto plan = backend.output_image_plan(Shape::kQueryWidth, rows, call, attended, gate_logits);
             plan.admitted()) {
@@ -919,6 +919,10 @@ struct PreparedGqaRowsDevice {
     auto gate(const float* input, const float* logits, float* output, std::size_t elements) const {
         namespace prep = core::row_transforms;
         return prep::elements(elements, prep::Bf16SigmoidProduct{input, logits, output}, stream);
+    }
+    auto gate(const std::uint16_t* input, const float* logits, float* output, std::size_t elements) const {
+        namespace prep = core::row_transforms;
+        return prep::elements(elements, prep::Bf16SigmoidProductFromImage{input, logits, output}, stream);
     }
 };
 

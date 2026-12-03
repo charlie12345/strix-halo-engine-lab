@@ -317,6 +317,7 @@ struct DecodeLanePartials {
     float* records = nullptr;
     unsigned pitch_rows = 0U;
     unsigned tile_row = 0U;
+    unsigned active_splits = 1U;
 };
 
 bool packed_decode_lanes() {
@@ -333,22 +334,24 @@ template <class LY, bool Prepared, bool Bf16Gate = false, bool Bidirectional = f
           bool Projected = false, bool BiasAhead = false, bool Fp16 = false, bool QueryTwo = false, bool HeadRows = false,
           bool LongestFirst = false, bool RowWindow = false, bool SplitKeys = false, bool DecodeLanes = false,
           bool SplitDecodeLanes = false, unsigned DecodeLaneThreads = paged_decode_lane_threads,
-          unsigned DecodeQueryGroup = 0U>
+          unsigned DecodeQueryGroup = 0U, bool StridedDecodeKeys = false, unsigned DecodeQueryPanels = 2U, bool DirectDecodeBf16 = false>
 __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, GroupedView qv, const float* gate, GroupedView gv,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* kc,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* vc, std::uint32_t pos0,
                                            std::uint32_t rows, float* out, std::uint32_t nqb, std::uint32_t n_full,
                                            std::uint32_t tail_w, const PreparedBf16Flash& prepared, const Keys& keys = {},
                                            const FlashProjection& projection = {}, unsigned char* lane_storage = nullptr,
-                                           DecodeLanePartials lane_partials = {}) {
+                                           DecodeLanePartials lane_partials = {}, std::uint16_t* direct_bf16 = nullptr) {
     static_assert(!SplitDecodeLanes || DecodeLanes);
     static_assert(!DecodeLanes || (Prepared && !HeadRows && !Bidirectional && !Projected && !BiasAhead && !Fp16 &&
                                    !SplitKeys && !Bf16Gate && LY::D == DecodeLaneLayout::D));
     constexpr bool PackDecodeQueries = DecodeQueryGroup != 0U;
     static_assert(!PackDecodeQueries || DecodeLanes);
+    static_assert(!StridedDecodeKeys || (SplitDecodeLanes && PackDecodeQueries));
+    static_assert(!DirectDecodeBf16 || (PackDecodeQueries && !SplitDecodeLanes));
     using QueryPanel = attn_core::DecodeQueryPanel<PackDecodeQueries ? DecodeQueryGroup : 1U, 16U>;
     constexpr unsigned threads = DecodeLanes ? DecodeLaneThreads : 256U;
-    static_assert(!PackDecodeQueries || QueryPanel::positions * 2U >= DecodeLaneTile::rows);
+    static_assert(DecodeQueryPanels == 1U || DecodeQueryPanels == 2U);
     static_assert(!Projected || (Prepared && !Bidirectional && !Keys::step), "projected bias: prompt rows only");
     static_assert(!QueryTwo || Fp16);
     static_assert(!SplitKeys || HeadRows || Bidirectional);
@@ -388,7 +391,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     // mma work shrinks (one row: 1/8). This live-row predicate is prepared-only: the plain prompt flash keeps every warp
     // active, but its pad2 machine code still changed, because every pad2 tile now ends on one unconditional barrier.
     const unsigned panel_first = QueryPanel::row(static_cast<unsigned>(warp), 0U);
-    const bool act = PackDecodeQueries ? panel_first < rows :
+    const bool act = PackDecodeQueries ? panel_first < rows && (DecodeQueryPanels == 2U || warp == 0) :
         DecodeLanes ? static_cast<unsigned>(warp) < rows : SliceValues ? warp < D / VD :
         static_cast<std::uint32_t>(warp) - wlo < wn && (!Prepared || wrow0 < rows);  // warp-uniform
     static_assert(!RowWindow || Bidirectional);
@@ -408,7 +411,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         nkeys = plan.chunk_end(blockIdx.y);
     }
     [[maybe_unused]] unsigned shard = 0U;
-    if constexpr (SplitDecodeLanes) {
+    if constexpr (SplitDecodeLanes && !StridedDecodeKeys) {
         const auto plan = lane_partials.plan;
         shard = plan.shard(first_key) + blockIdx.z;
         if (shard > plan.shard(nkeys - 1U)) return;
@@ -416,8 +419,16 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         const auto end = std::uint64_t{shard + 1U} * plan.keys_per_split;
         if (end < nkeys) nkeys = static_cast<unsigned>(end);
     }
-    const std::uint32_t tile_start = first_key / KT * KT;
-    const std::uint32_t ntiles = (nkeys - tile_start + KT - 1) / KT;
+    std::uint32_t tile_start = first_key / KT * KT;
+    std::uint32_t ntiles = (nkeys - tile_start + KT - 1) / KT;
+    std::uint32_t key_step = KT;
+    if constexpr (StridedDecodeKeys) {
+        const auto key_blocks = attn::DecodeKeyBlocks::cover(first_key, nkeys, KT);
+        shard = blockIdx.z;
+        tile_start = key_blocks.begin + shard * KT;
+        ntiles = key_blocks.for_split(shard, lane_partials.active_splits);
+        key_step = KT * lane_partials.active_splits;
+    }
     const auto* kbase = Prepared ? kc : kc + static_cast<std::size_t>(kvh) * d.max_positions * D;
     const auto* vbase = Prepared ? vc : vc + static_cast<std::size_t>(kvh) * d.max_positions * D;
     const std::uint32_t smem_base = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
@@ -426,7 +437,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
 #pragma unroll
     for (int st = 0; st < LY::STAGES - 1; ++st) {
         if (st < static_cast<int>(ntiles)) {
-            load_kv_tile<LY, Prepared, threads, DecodeLanes>(smem_base + st * LY::STAGE, kbase, vbase, tile_start + st * KT,
+            load_kv_tile<LY, Prepared, threads, DecodeLanes>(smem_base + st * LY::STAGE, kbase, vbase, tile_start + st * key_step,
                                        nkeys, first_key, kvh, d, prepared.wrapped, keys);
         }
         asm volatile("cp.async.commit_group;");
@@ -785,7 +796,26 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
-    if constexpr (SplitDecodeLanes && PackDecodeQueries) {
+    if constexpr (StridedDecodeKeys) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const unsigned row = half == 0 ? qrow0 : qrow1;
+            if (row >= rows) continue;
+            const auto record = std::size_t{shard} * lane_partials.pitch_rows + lane_partials.tile_row + row;
+            auto* part = lane_partials.records + (record * d.heads + (half == 0 ? h0 : h1)) * (D + 2U);
+            const float sum = half == 0 ? l0 : l1;
+            const float inverse = sum != 0.0F ? 1.0F / sum : 0.0F;
+            if (q4 == 0) {
+                part[0] = sum != 0.0F ? (half == 0 ? m0 : m1) + log2f(sum) : attn_core::mask::excluded_score;
+                part[1] = sum != 0.0F ? 1.0F : 0.0F;
+            }
+#pragma unroll
+            for (int nt = 0; nt < D / 8; ++nt)
+                *reinterpret_cast<float2*>(part + 2U + 8U * nt + 2U * q4) =
+                    make_float2(o[nt][2 * half] * inverse, o[nt][2 * half + 1] * inverse);
+        }
+        return;
+    } else if constexpr (SplitDecodeLanes && PackDecodeQueries) {
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const auto row = half == 0 ? qrow0 : qrow1;
@@ -860,6 +890,13 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                 const float2 gt = *reinterpret_cast<const float2*>(gate + static_cast<std::size_t>(r) * gv.rs() + static_cast<std::size_t>(head) * gv.gs() + dd);
                 v0 *= cc_sigmoid(gt.x);
                 v1 *= cc_sigmoid(gt.y);
+            }
+            if constexpr (DirectDecodeBf16) {
+                if (direct_bf16 != nullptr) {
+                    const auto index = (static_cast<std::size_t>(r) * d.heads + output_head) * D + dd;
+                    *reinterpret_cast<std::uint32_t*>(direct_bf16 + index) = pack2(v0, v1);
+                    continue;
+                }
             }
             *reinterpret_cast<float2*>(out + (static_cast<std::size_t>(r) * d.heads + output_head) * D + dd) = make_float2(v0, v1);
         }
@@ -1841,6 +1878,40 @@ flash_prepared_decode_lane_tiles(AttentionDims d, PreparedBf16Flash shape, Prepa
         b.dims, b.prepared, b.q, b.k_cache, b.v_cache, b.pos0, rows, b.out);
 }
 
+struct EagerDecodeTiles {
+    attn::DecodeRequestTile tile[attn::lanes::kMaxPreparedBf16Lanes]{};
+};
+
+template <unsigned Panels>
+__global__ void __launch_bounds__(128, 3)
+flash_planned_eager_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
+                          attn::lanes::LaneBlock block, EagerDecodeTiles tiles) {
+    const auto tile = tiles.tile[blockIdx.y];
+    const auto b = lanes_detail::bind_lane(d, shape, images, block.lane[tile.first_row],
+                                          std::size_t{block.first_row} + tile.first_row);
+    __shared__ __align__(16) unsigned char storage[decode_lane_smem];
+    flash_body<DecodeLaneLayout, true, false, false, ContiguousFlashKeys, false, false, false, false, false, false, false,
+               false, true, false, 128U, packed_decode_query_group, false, Panels>(
+        b.dims, b.q, {tile.live_rows, d.heads, d.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
+        tile.live_rows, b.out, 1U, d.kv_heads, 8U, b.prepared, {}, {}, storage);
+}
+
+attn::DecodeRequestShape eager_request_shape(const attn::lanes::LaneBlock& block, EagerDecodeTiles& tiles) {
+    const auto continues = [&](unsigned i) {
+        const auto& a = block.lane[i];
+        const auto& b = block.lane[i - 1U];
+        return a.keys == b.keys && a.values == b.values && a.cache_slots == b.cache_slots && a.wrapped == b.wrapped &&
+               a.first_position == b.first_position + 1U;
+    };
+    attn::DecodeRequestShape request{};
+    (void)attn::describe_decode_tiles(block.count, block.count, [](unsigned) { return true; }, continues,
+        [&](unsigned index, attn::DecodeRequestTile tile) {
+            tiles.tile[index] = tile;
+            request.add(tile.live_rows);
+        });
+    return request;
+}
+
 template <unsigned TileRows, bool Split, bool Packed = false>
 __global__ void __launch_bounds__((contiguous_decode_threads<TileRows, Packed>), Packed || TileRows != DecodeLaneTile::rows ? 3 : 1)
 flash_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
@@ -1893,6 +1964,82 @@ __global__ void merge_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Lane
     const attn_core::dense::BlockSplitRecords records{record, std::size_t{lanes.lanes} * d.heads * stride, shards};
     images.out[query * d.head_dim + component] = shards == 1U ? record[2U + component] * (1.0F / record[1]) :
         attn_core::dense::merge_block_split_component<BlockSplitMath>(records, component);
+}
+
+template <int KeyBlock, unsigned Panels, bool Split>
+__global__ void __launch_bounds__(128, KeyBlock == 32 ? 2 : 1)
+flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
+                         PreparedBf16StepLanes lanes, PreparedBf16DecodePlanning planning) {
+    using LY = DecodeLaneLayout;
+    const auto tile = planning.one_full_window ? attn::DecodeRequestTile{0U, lanes.lanes.lanes} :
+        planning.tiles.data()[blockIdx.y];
+    if (tile.live_rows == 0U) return;
+    const auto b = lanes_detail::bind_lane(d, shape, images, lanes_detail::resolve_step_lane(lanes, tile.first_row),
+                                          tile.first_row);
+    DecodeLanePartials partials{};
+    if constexpr (Split) {
+        const auto keys = b.pos0 - attn_core::mask::window_lo(b.pos0, shape.window) + tile.live_rows;
+        const auto splits = keys < 4U * attn::DecodePlan::keys_per_split ? 1U :
+            attn::DecodePlan::useful_splits(keys, KeyBlock, gridDim.z);
+        if (blockIdx.z >= splits) return;
+        auto* scratch = lanes.split.workspace.data();
+        const unsigned width = lanes.lanes.lanes;
+        const auto partial_row = planning.one_full_window ? tile.first_row :
+            static_cast<unsigned>(scratch[width + tile.first_row]);
+        partials = {{}, scratch + 2U * width, planning.requests.partial_rows(width), partial_row, splits};
+        if (blockIdx.x == 0U && blockIdx.z == 0U && threadIdx.x < tile.live_rows)
+            scratch[tile.first_row + threadIdx.x] = static_cast<float>(splits);
+    }
+    extern __shared__ __align__(16) unsigned char storage[];
+    flash_body<LY, true, false, false, ContiguousFlashKeys, false, false, false, false, false, false, false, false,
+               true, Split, 128U, packed_decode_query_group, Split, Panels, !Split>(
+        b.dims, b.q, {tile.live_rows, d.heads, d.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
+        tile.live_rows, b.out, 1U, d.kv_heads, 8U, b.prepared, {}, {}, storage, partials,
+        planning.direct_bf16_output ? planning.direct_bf16_output + std::size_t{tile.first_row} * d.heads * d.head_dim : nullptr);
+}
+
+__global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages images,
+                                        state::LaneView lanes, const float* workspace, unsigned partial_rows,
+                                        bool one_full_window) {
+    const unsigned row = blockIdx.y, head = blockIdx.x, component = threadIdx.x;
+    if (!state::lane_writes(lanes, row)) return; // already cleared by the cache store
+    const auto query = std::size_t{row} * d.heads + head;
+    const unsigned stride = d.head_dim + 2U;
+    const unsigned partial_row = one_full_window ? row : static_cast<unsigned>(workspace[lanes.lanes + row]);
+    const auto* record = workspace + 2U * lanes.lanes + (std::size_t{partial_row} * d.heads + head) * stride;
+    const attn_core::dense::BlockSplitRecords records{record, std::size_t{partial_rows} * d.heads * stride,
+                                                    static_cast<unsigned>(workspace[row])};
+    constexpr float log2e = 1.4426950408889634f;
+    const float sink = images.sinks ? images.sinks[query] * log2e : attn_core::mask::excluded_score;
+    images.out[query * d.head_dim + component] =
+        attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
+}
+
+template <int KeyBlock, unsigned Panels>
+cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images, const PreparedBf16StepLanes& lanes,
+                                       const attn::DecodePlan& plan, const PreparedBf16DecodePlanning& planning,
+                                       cudaStream_t stream) {
+    const auto kernel = plan.splits > 1U ? flash_planned_step_tiles<KeyBlock, Panels, true> :
+                                           flash_planned_step_tiles<KeyBlock, Panels, false>;
+    constexpr auto bytes = smem_bytes<DecodeLaneLayout>();
+    if (const auto status = flash_smem::reserve<bytes>(kernel); status != cudaSuccess) return status;
+    kernel<<<dim3(d.kv_heads, plan.tiles, plan.splits), 128U, bytes, stream>>>(d, shape, images, lanes, planning);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess || plan.splits == 1U) return status;
+    merge_planned_step_tiles<<<dim3(d.heads, lanes.lanes.lanes), d.head_dim, 0, stream>>>(
+        d, images, lanes.lanes, lanes.split.workspace.data(), planning.requests.partial_rows(lanes.lanes.lanes),
+        planning.one_full_window);
+    return cudaGetLastError();
+}
+
+template <int KeyBlock>
+cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images, const PreparedBf16StepLanes& lanes,
+                                       const attn::DecodePlan& plan, const PreparedBf16DecodePlanning& planning,
+                                       cudaStream_t stream) {
+    if (plan.matrix_rows == 16U) return launch_planned_step_tiles<KeyBlock, 1U>(d, shape, images, lanes, plan, planning, stream);
+    return launch_planned_step_tiles<KeyBlock, 2U>(d, shape, images, lanes, plan, planning, stream);
 }
 
 // blockIdx.y = lane of the block, blockIdx.x = query head: each block runs the prepared flash body with
@@ -1955,13 +2102,19 @@ cudaError_t launch_flash_prepared_lanes(const AttentionDims& d, const PreparedBf
     if (block.count == 0U) return cudaErrorInvalidValue;
     if (packed_decode_lanes()) {
         const dim3 grid(d.kv_heads, block.count);
-        const auto lanes = std::span(block.lane, block.count);
-        if (packs_contiguous_queries(d, layout) && std::adjacent_find(lanes.begin(), lanes.end(),
-                [](const auto& a, const auto& b) { return a.keys == b.keys; }) != lanes.end()) {
-            constexpr auto rows = DecodeLaneTile::rows;
-            flash_prepared_decode_lane_tiles<rows, true><<<grid, contiguous_decode_threads<rows, true>, 0, stream>>>(
-                d, shape, images, block);
-        } else if (layout == PreparedDecodeLanes::legacy && block.count > DecodeLaneTile::legacy_rows && wide_decode_lane_tiles())
+        if (packs_contiguous_queries(d, layout)) {
+            EagerDecodeTiles tiles{};
+            const auto request = eager_request_shape(block, tiles);
+            // Eager callers own no split scratch. Preserve the useful CTAs of
+            // the four-row fallback whenever packing would coalesce them.
+            const auto plan = attn::plan_decode(request, d.heads / d.kv_heads, 0U, d.kv_heads, 0U);
+            if (plan.matrix_rows != 0U) {
+                const auto kernel = plan.matrix_rows == 16U ? flash_planned_eager_tiles<1U> : flash_planned_eager_tiles<2U>;
+                kernel<<<dim3(d.kv_heads, plan.tiles), 128U, 0U, stream>>>(d, shape, images, block, tiles);
+                return cudaGetLastError();
+            }
+        }
+        if (layout == PreparedDecodeLanes::legacy && block.count > DecodeLaneTile::legacy_rows && wide_decode_lane_tiles())
             flash_prepared_decode_lane_tiles<DecodeLaneTile::rows><<<grid, DecodeLaneTile::rows * 32U, 0, stream>>>(
                 d, shape, images, block);
         else
@@ -2047,8 +2200,6 @@ cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const Prepa
             split.workspace.size() >= Split::workspace_floats(rows, d.heads, d.head_dim, split.grid) &&
             reinterpret_cast<std::uintptr_t>(split.workspace.data()) % alignof(float2) == 0U;
         const unsigned splits = can_split ? Split::grid_for_keys(split.grid, cap, rows) : 1U;
-        if (rows > 1U && packs_contiguous_queries(d, layout))
-            return launch_packed_prepared_step_lanes<DecodeLaneTile::rows, true>(d, shape, images, lanes, splits, stream);
         if (layout == PreparedDecodeLanes::legacy && rows > DecodeLaneTile::legacy_rows && wide_decode_lane_tiles())
             return launch_packed_prepared_step_lanes<DecodeLaneTile::rows>(d, shape, images, lanes, splits, stream);
         return launch_packed_prepared_step_lanes<DecodeLaneTile::legacy_rows>(d, shape, images, lanes, splits, stream);
@@ -2063,10 +2214,41 @@ cudaError_t launch_flash_prepared_step_lanes(const AttentionDims& d, const Prepa
 
 }  // namespace
 
+attn::DecodePlan lanes_detail::plan_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                                               const PreparedBf16StepLanes& lanes,
+                                                               PreparedDecodeLanes layout,
+                                                               const PreparedBf16DecodePlanning& planning) {
+    const auto request = planning.requests;
+    const auto& split = lanes.split;
+    const auto rows = lanes.lanes.lanes;
+    if (!packed_decode_lanes() || !packs_contiguous_queries(d, layout) || request.max_q_len > rows ||
+        request.num_reqs == 0U || request.num_reqs > rows || request.four_row_tiles > rows || request.max_q_len < 2U)
+        return {};
+    if (planning.one_full_window) {
+        if (request.num_reqs != 1U || request.max_q_len != rows) return {};
+    } else if (planning.tiles.size() < request.num_reqs) {
+        return {};
+    }
+    const unsigned keys = shape.window == 0U ? lanes.cache_slots : std::min(shape.window, lanes.cache_slots);
+    unsigned capacity = 1U;
+    if (planning.plan_splits && reinterpret_cast<std::uintptr_t>(split.workspace.data()) % alignof(float2) == 0U &&
+        split.workspace.size() > 2U * rows) {
+        const auto records = std::size_t{request.partial_rows(rows)} * d.heads * (d.head_dim + 2U);
+        const auto fit = (split.workspace.size() - 2U * rows) / records;
+        capacity = static_cast<unsigned>(std::min<std::size_t>(fit, attn::DecodePlan::max_splits));
+    }
+    return attn::plan_decode(request, d.heads / d.kv_heads, keys, d.kv_heads, planning.multiprocessors, capacity);
+}
+
 cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                                 const PreparedBf16LaneImages& images,
                                                                 const PreparedBf16StepLanes& lanes,
-                                                                cudaStream_t stream, FlashPipe pipe, PreparedDecodeLanes layout) {
+                                                                cudaStream_t stream, FlashPipe pipe, PreparedDecodeLanes layout,
+                                                                attn::DecodePlan plan,
+                                                                const PreparedBf16DecodePlanning& planning) {
+    if (plan.matrix_rows != 0U) {
+        return launch_planned_step_tiles<32>(d, shape, images, lanes, plan, planning, stream);
+    }
     return pipe == FlashPipe::swz3 ? launch_flash_prepared_step_lanes<SwzLayoutShape<128>>(d, shape, images, lanes, stream, layout)
                                    : launch_flash_prepared_step_lanes<PadLayoutShape<128>>(d, shape, images, lanes, stream, layout);
 }

@@ -811,6 +811,48 @@ __global__ void kv_store_prepared_step_lanes_kernel(AttentionDims d, PreparedBf1
                         lane.prepared.wrapped);
 }
 
+// The attention launch depends on all cache stores, so one store CTA can
+// also publish the compact descriptors without adding a graph node.
+__global__ void kv_store_planned_step_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
+                                                 PreparedBf16StepLanes lanes, attn::DecodePlan plan, PreparedBf16DecodePlanning planning,
+                                                 bool overlap) {
+    resident_tail::enter_if(overlap);
+    if (blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U) {
+        unsigned partial_row = 0U;
+        const auto count = attn::describe_decode_tiles(lanes.lanes.lanes, plan.tile_rows,
+            [&](unsigned row) { return state::lane_writes(lanes.lanes, row); },
+            [&](unsigned row) { return state::lane_continues_window(lanes.lanes, row); },
+            [&](unsigned index, attn::DecodeRequestTile tile) {
+                if (index >= plan.tiles) return;
+                planning.tiles.data()[index] = tile;
+                if (plan.splits > 1U) {
+                    auto* row_map = lanes.split.workspace.data() + lanes.lanes.lanes;
+                    for (unsigned row = 0U; row < tile.live_rows; ++row)
+                        row_map[tile.first_row + row] = static_cast<float>(partial_row + row);
+                    partial_row += tile.live_rows;
+                }
+            });
+        for (unsigned index = count; index < plan.tiles; ++index) planning.tiles.data()[index] = {};
+    }
+    const unsigned row = blockIdx.y;
+    if (!state::lane_writes(lanes.lanes, row)) {
+        const unsigned group = d.heads / d.kv_heads;
+        const unsigned width = d.head_dim * group;
+        const auto offset = (std::size_t{row} * d.heads + blockIdx.x * group) * d.head_dim;
+        if (planning.direct_bf16_output) {
+            for (unsigned col = threadIdx.x; col < width; col += blockDim.x)
+                planning.direct_bf16_output[offset + col] = 0U;
+        } else {
+            for (unsigned col = threadIdx.x; col < width; col += blockDim.x)
+                images.out[offset + col] = 0.0F;
+        }
+        return;
+    }
+    const auto lane = lanes_detail::bind_lane(d, shape, images, lanes_detail::resolve_step_lane(lanes, row), row);
+    store_kv_head<true>(lane.dims, lane.k, lane.v, lane.k_cache, lane.v_cache, 0U, blockIdx.x, lane.pos0, {},
+                        lane.prepared.wrapped);
+}
+
 template <bool Write>
 __global__ void store_grouped_fp8(AttentionDims dims, const float* k, const float* v,
                                   void* keys, void* values, unsigned first, bool wrapped, unsigned* failure,
@@ -1220,18 +1262,32 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
                                                       const PreparedBf16LaneImages& images,
                                                       const PreparedBf16StepLanes& lanes, cudaStream_t stream,
                                                       FlashPipe pipe, unsigned* failure,
-                                                      PreparedDecodeLanes layout) {
+                                                      PreparedDecodeLanes layout, PreparedBf16DecodePlanning planning,
+                                                      bool* used_bf16_output) {
+    if (used_bf16_output) *used_bf16_output = false;
     if (!can_launch_prepared_bf16_step_lanes(d, shape, images, lanes, pipe)) return cudaErrorInvalidValue;
+    const auto plan = lanes_detail::plan_prepared_bf16_step_lanes(d, shape, lanes, layout, planning);
+    if (!used_bf16_output || plan.matrix_rows == 0U || plan.splits != 1U ||
+        reinterpret_cast<std::uintptr_t>(planning.direct_bf16_output) % alignof(std::uint32_t) != 0U)
+        planning.direct_bf16_output = nullptr;
+
     const auto threads = d.head_dim < 256U ? d.head_dim : 256U;
-    auto status = resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, dim3(d.kv_heads, lanes.lanes.lanes), threads, 0, stream,
-        d, shape, images, lanes);
+    const dim3 grid(d.kv_heads, lanes.lanes.lanes);
+    auto status = plan.matrix_rows != 0U && !planning.one_full_window ?
+        resident_tail::launch_step(kv_store_planned_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes, plan, planning) :
+        resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes);
     if (status == cudaSuccess)
-        status = lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout);
-    if (status != cudaSuccess || !failure) return status;
-    // Element-wise and row independent over the packed rows, as in the host-lane form.
+        status = lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout, plan, planning);
+    if (status != cudaSuccess) return status;
+    if (used_bf16_output) *used_bf16_output = planning.direct_bf16_output != nullptr;
+    if (!failure) return cudaSuccess;
+    // The usual operand check also accepts a packed BF16 result.
+    const attn_core::PreparedGqaAttentionRows operands{images.q, images.k, images.v, images.relative_bias, images.sinks,
+                                                       images.out, 0U, lanes.lanes.lanes};
+    if (planning.direct_bf16_output) return attn_core::enqueue_validate_prepared_bf16_image(
+        operands, d.heads, d.kv_heads, d.head_dim, shape.relative_extent, failure, stream, planning.direct_bf16_output);
     return attn_core::enqueue_validate_prepared_finite(
-        {images.q, images.k, images.v, images.relative_bias, images.sinks, images.out, 0U, lanes.lanes.lanes},
-        d.heads, d.kv_heads, d.head_dim, shape.relative_extent, failure, stream);
+        operands, d.heads, d.kv_heads, d.head_dim, shape.relative_extent, failure, stream);
 }
 
 cudaError_t attention_decode(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate,

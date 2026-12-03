@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace strix::core::row_transforms {
 
@@ -145,12 +146,27 @@ struct Bf16SigmoidProduct {
     float* output;
     // Element i of the gated product, reading the gate logit before the input (the incumbent access order: the
     // standalone and fused consumers keep their machine code).
-    __device__ static float value(const float* input, const float* gate_logits, std::size_t i) {
+    template <class Input>
+    __device__ static float value(const Input* input, const float* gate_logits, std::size_t i) {
         const float gate = bf16_round(gate_logits[i]);
         const float sigmoid = __fdiv_rn(1.0F, __fadd_rn(1.0F, expf(-gate)));
-        return bf16_round(__fmul_rn(bf16_round(input[i]), sigmoid));
+        float rounded;
+        if constexpr (std::is_same_v<Input, float>) {
+            rounded = bf16_round(input[i]);
+        } else {
+            static_assert(std::is_same_v<Input, std::uint16_t>);
+            rounded = weight::scalar_float::u2f(std::uint32_t{input[i]} << 16U);
+        }
+        return bf16_round(__fmul_rn(rounded, sigmoid));
     }
     __device__ void operator()(std::size_t i) const { output[i] = value(input, gate_logits, i); }
+};
+
+struct Bf16SigmoidProductFromImage {
+    const std::uint16_t* input;
+    const float* gate_logits;
+    float* output;
+    __device__ void operator()(std::size_t i) const { output[i] = Bf16SigmoidProduct::value(input, gate_logits, i); }
 };
 
 // The exp of a sigmoid gate: the device libm (default, the incumbent bits) or the declared exp (numeric::declared_exp,

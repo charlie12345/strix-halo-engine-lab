@@ -10,6 +10,7 @@
 // The host admits the geometry (dims, shape, images, plane alignment, width); positions are the step builder's
 // responsibility (exec::make_cohort_step refuses positions at or past the context).
 
+#include "strix/attn/decode_plan.hpp"
 #include "strix/attn/paged_step_lanes.hpp"
 #include "strix/cuda_core/attention.hpp"
 #include "strix/state/lane_view.hpp"
@@ -35,6 +36,20 @@ struct PreparedBf16StepLanes {
     PreparedBf16StepSplit split{};
 };
 
+// Optional FAST planning inputs. Graph replays preserve the request shape
+// while lane positions, slots and the order of the windows can change.
+struct PreparedBf16DecodePlanning {
+    attn::DecodeRequestShape requests{};
+    std::span<attn::DecodeRequestTile> tiles{};
+    unsigned multiprocessors = 0U;
+    bool plan_splits = false;
+    bool one_full_window = false;
+    // Optional [row][head][D] BF16 destination for a planned direct launch.
+    // It may reuse the floating-point output allocation. The host receipt
+    // tells the consumer which type was written.
+    std::uint16_t* direct_bf16_output = nullptr;
+};
+
 [[nodiscard]] bool can_launch_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                        const PreparedBf16LaneImages& images,
                                                        const PreparedBf16StepLanes& lanes, FlashPipe pipe);
@@ -45,7 +60,9 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
                                                       const PreparedBf16LaneImages& images,
                                                       const PreparedBf16StepLanes& lanes, cudaStream_t stream,
                                                       FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr,
-                                                      PreparedDecodeLanes layout = PreparedDecodeLanes::legacy);
+                                                      PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
+                                                      PreparedBf16DecodePlanning planning = {},
+                                                      bool* used_bf16_output = nullptr);
 
 // Paged variant over the same step columns. The owner maps the live pages
 // and publishes their tables on this stream before launching the program.

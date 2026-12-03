@@ -1,8 +1,11 @@
 #include "attn_core/decode_lane_tile.hpp"
+#include "attn_core/dense_flash_keysplit.hpp"
+#include "strix/attn/decode_plan.hpp"
 #include "serve/resident_attention_layout.hpp"
 
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string_view>
 
@@ -51,6 +54,73 @@ void windows() {
     }
 }
 
+void plans() {
+    using namespace strix::attn;
+    DecodeRequestShape eight{};
+    eight.add(8U);
+    assert(eight.partial_rows(512U) == 8U && eight.graph_key() != 0U);
+    const auto full = plan_decode(eight, 3U, 2048U, 8U, 128U, 16U);
+    assert(full.matrix_rows == 32U && full.tile_rows == 10U && full.tiles == 1U && full.splits == 16U);
+    const auto fallback = plan_decode(eight, 3U, 2048U, 8U, 128U);
+    assert(fallback.matrix_rows == 0U && fallback.tile_rows == 4U && fallback.tiles == 2U && fallback.splits == 1U);
+    assert(plan_decode(eight, 3U, 511U, 8U, 128U, 16U).matrix_rows == 0U);
+    assert(plan_decode(eight, 3U, 2048U, 8U, 128U, 16U, 128U).splits == 8U);
+
+    DecodeRequestShape cohort{};
+    for (unsigned i = 0; i < 8U; ++i) cohort.add(i == 7U ? 5U : 3U);
+    const auto narrow = plan_decode(cohort, 3U, 1024U, 8U, 128U, 16U);
+    assert(narrow.matrix_rows == 16U && narrow.tile_rows == 5U && narrow.tiles == 8U && narrow.splits == 2U);
+    const auto saturated = plan_decode(cohort, 3U, 1024U, 8U, 64U, 16U);
+    assert(saturated.matrix_rows == 16U && saturated.splits == 1U);
+    assert(plan_decode(cohort, 2U, 1024U, 8U, 128U, 16U).tile_rows == 8U);
+    assert(plan_decode(cohort, 8U, 1024U, 8U, 128U, 16U).matrix_rows == 0U);
+    assert(DecodeRequestShape{}.graph_key() == 0U);
+    assert(plan_decode({64U, 1U, 64U}, 3U, 65536U, 8U, 128U, 16U).matrix_rows == 0U);
+
+    std::array<DecodeRequestTile, 4> tiles{};
+    const auto count = describe_decode_tiles(16U, 5U,
+        [](unsigned row) { return row != 0U && row != 4U && row < 14U; },
+        [](unsigned row) { return row != 3U && row != 4U && row != 5U && row < 14U; },
+        [&](unsigned i, DecodeRequestTile tile) { tiles.at(i) = tile; });
+    assert(count == 4U);
+    assert(tiles[0].first_row == 1U && tiles[0].live_rows == 2U);
+    assert(tiles[1].first_row == 3U && tiles[1].live_rows == 1U);
+    assert(tiles[2].first_row == 5U && tiles[2].live_rows == 5U);
+    assert(tiles[3].first_row == 10U && tiles[3].live_rows == 4U);
+
+    for (unsigned block : {32U, 64U, 128U}) {
+        for (unsigned begin : {0U, 1U, 127U, 1151U}) {
+            for (unsigned keys : {1U, 129U, 511U, 2048U}) {
+                const auto grid = DecodeKeyBlocks::cover(begin, begin + keys, block);
+                assert(grid.begin <= begin && grid.begin + block > begin);
+                assert(grid.begin + (grid.blocks - 1U) * block < begin + keys);
+                assert(grid.begin + grid.blocks * block >= begin + keys);
+                for (unsigned splits = 1U; splits <= DecodePlan::max_splits; ++splits) {
+                    std::array<unsigned, 65> owners{};
+                    for (unsigned s = 0; s < splits; ++s)
+                        for (unsigned i = 0; i < grid.for_split(s, splits); ++i) ++owners.at(s + i * splits);
+                    for (unsigned i = 0; i < owners.size(); ++i) assert(owners[i] == (i < grid.blocks ? 1U : 0U));
+                }
+            }
+        }
+    }
+}
+
+struct Math {
+    static float exp2(float x) { return std::exp2(x); }
+    static float fma(float a, float b, float c) { return std::fma(a, b, c); }
+};
+
+void split_sink() {
+    using namespace strix::attn_core::dense;
+    // FP32 normalized outputs (4, 8) and log2 masses (2, 1). The third
+    // shard contains no keys for this row. A sink of mass 8 contributes once.
+    const std::array<float, 9> partials{2.0F, 1.0F, 4.0F, 1.0F, 1.0F, 8.0F, 0.0F, 0.0F, 999.0F};
+    const BlockSplitRecords records{partials.data(), 3U, 3U};
+    assert((merge_block_split_component<Math, true>(records, 0U, 3.0F) == 32.0F / 14.0F));
+    assert(merge_block_split_component<Math>(records, 0U) == 32.0F / 6.0F);
+}
+
 void resolver() {
     using strix::cuda_core::PreparedDecodeLanes;
     using strix::profile::Name;
@@ -73,6 +143,8 @@ void resolver() {
 int main() {
     query_panels();
     windows();
+    plans();
+    split_sink();
     resolver();
-    std::puts("decode lane query panels, 2048 window partitions and profile policy PASS");
+    std::puts("decode lane panels, window partitions, plan, strided coverage, sink combine and profile PASS");
 }

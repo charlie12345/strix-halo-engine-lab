@@ -230,7 +230,8 @@ inline cudaError_t enqueue_mini_cuda_paged_step_lanes(
 inline cudaError_t enqueue_mini_cuda_attention_step_lanes(
     LayerVisit visit, const MiniCudaAttentionRows& rows, const cuda_core::PreparedBf16StepLanes& lanes,
     cudaStream_t stream, unsigned* failure = nullptr,
-    cuda_core::PreparedDecodeLanes layout = cuda_core::PreparedDecodeLanes::legacy) {
+    cuda_core::PreparedDecodeLanes layout = cuda_core::PreparedDecodeLanes::legacy,
+    cuda_core::PreparedBf16DecodePlanning planning = {}, bool* used_bf16_output = nullptr) {
     if (!valid_mini_visit(visit) || rows.count != lanes.lanes.lanes || !rows.keys || !rows.values ||
         !rows.relative_logits || !rows.sinks) return cudaErrorInvalidValue;
     const unsigned window = is_full_attention(visit.physical_layer) ? 0U : MiniPreparedGqaShape::kSlidingWindow;
@@ -239,7 +240,7 @@ inline cudaError_t enqueue_mini_cuda_attention_step_lanes(
     const cuda_core::PreparedBf16LaneImages images{rows.queries, rows.keys, rows.values, rows.relative_logits,
                                                   rows.sinks, rows.output};
     return cuda_core::append_attention_prepared_bf16_step_lanes(dims, shape, images, lanes, stream,
-                                                                cuda_core::FlashPipe::pad2, failure, layout);
+                                                                cuda_core::FlashPipe::pad2, failure, layout, planning, used_bf16_output);
 }
 
 inline cudaError_t enqueue_mini_cuda_attention(

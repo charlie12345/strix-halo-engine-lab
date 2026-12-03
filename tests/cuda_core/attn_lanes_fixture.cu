@@ -351,6 +351,7 @@ int main() {
         run(run_sequence_case(pad ? "sequence-sliding-17-pad2" : "sequence-sliding-17-swz3", true, pipe, 3000U, 17U, 24));
     }
     constexpr auto packed = cc::PreparedDecodeLanes::packed_queries;
+    run(run_sequence_case("query-plan-full-4", false, cc::FlashPipe::pad2, 1022U, 4U, 25, packed));
     run(run_sequence_case("query-pack-full-5", false, cc::FlashPipe::pad2, 29U, 5U, 25, packed));
     run(run_sequence_case("query-pack-full-17", false, cc::FlashPipe::pad2, 1023U, 17U, 26, packed));
     run(run_sequence_case("query-pack-sliding-8", true, cc::FlashPipe::pad2, 1085U, 8U, 27, packed));

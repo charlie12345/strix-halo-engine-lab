@@ -55,6 +55,19 @@ public:
     void invalidate_step_graph() noexcept { graph_.invalidate(); }
     [[nodiscard]] const auto& active_cohort_lanes() const noexcept { return cohort_lanes_; }
     [[nodiscard]] const auto* active_window_lanes() const noexcept { return window_lanes_; }
+#if !defined(__HIPCC__)
+    void set_decode_attention_planning(bool enabled) noexcept { decode_attention_planning_ = enabled; }
+#endif
+
+    [[nodiscard]] attn::DecodeRequestShape attention_request_shape(
+        [[maybe_unused]] std::span<const exec::CohortWindow> windows) const noexcept {
+        attn::DecodeRequestShape shape{};
+#if !defined(__HIPCC__)
+        if (decode_attention_planning_)
+            for (const auto& window : windows) shape.add(window.rows);
+#endif
+        return shape.graph_key() != 0U ? shape : attn::DecodeRequestShape{};
+    }
 
     void clear_paged_attention() noexcept { paged_attention_.clear(); }
     [[nodiscard]] auto& paged_attention() noexcept { return paged_attention_; }
@@ -309,6 +322,14 @@ public:
             auto lanes = program.lanes;
             auto* block = window_block();
             lanes.lanes = exec::step_lane_view(block, lanes.lanes.entries, lanes.lanes.slots, chunk.rows);
+#if !defined(__HIPCC__)
+            if (decode_attention_planning_) {
+                lanes.attention_requests.add(chunk.rows);
+                // The device draft may shorten its valid prefix or clear the
+                // entire window while the verify program keeps its width.
+                lanes.attention_full_window = program.resident_block == nullptr;
+            }
+#endif
             struct Leave {
                 const ResidentCohortLanes*& active;
                 ~Leave() { active = nullptr; }
@@ -522,6 +543,9 @@ private:
     bool prewarmed_windows_only_{};
 #if !defined(__HIPCC__)
     device::Profile resident_verify_profile_{};
+#if !defined(__HIPCC__)
+    bool decode_attention_planning_ = false;
+#endif
 #endif
     const ResidentCohortLanes* window_lanes_{};        // set while a verify window program is captured
     const std::uint32_t* window_position_{};       // device position of the window's first row

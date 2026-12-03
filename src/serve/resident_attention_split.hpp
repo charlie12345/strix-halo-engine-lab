@@ -3,6 +3,7 @@
 #include "attn_core/decode_lane_tile.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/exec/cohort_limits.hpp"
 
 #include <array>
 #include <optional>
@@ -88,26 +89,50 @@ inline bool step_attention_split_candidate(profile::Name tier, const profile::Lo
 // same allocation across all step and verify programs owned by this backend.
 class ResidentStepAttentionSplit {
 public:
-    void configure(bool selected, unsigned heads, unsigned kv_heads, unsigned dim) {
-        if (!selected || workspace_) return;
+    [[nodiscard]] bool configure(bool contiguous_bf16, bool selected, cuda_core::PreparedDecodeLanes layout,
+                                 unsigned heads, unsigned kv_heads, unsigned dim) {
+        if (!contiguous_bf16) return false;
+        const bool planning = layout == cuda_core::PreparedDecodeLanes::packed_queries;
+        if (!selected && !planning) return false;
+        if (multiprocessors_ != 0U) return tiles_.has_value();
         int ordinal = 0, sms = 0;
         device::native::check(cudaGetDevice(&ordinal), "read attention device");
         device::native::check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal),
                               "read attention multiprocessor count");
         using Split = attn_core::DecodeStepKeySplit;
-        const unsigned grid = Split::grid(kv_heads, sms > 0 ? static_cast<unsigned>(sms) : 0U);
-        if (grid == 1U) return;
-        workspace_.emplace(Split::workspace_floats(attn_core::DecodeLaneTile::rows, heads, dim, grid));
+        const auto units = sms > 0 ? static_cast<unsigned>(sms) : 0U;
+        const unsigned grid = selected ? Split::grid(kv_heads, units) : 1U;
+        if (planning) tiles_.emplace(exec::kCohortTableMaxRows);
+        if (selected && planning) {
+            // At most 256 row/split pairs. Wide launches can still use the
+            // packed direct epilogue when the complete partial set won't fit.
+            constexpr unsigned row_split_budget = 256U;
+            workspace_.emplace(2U * exec::kCohortTableMaxRows + std::size_t{row_split_budget} * heads * (dim + 2U));
+        } else if (grid > 1U) {
+            workspace_.emplace(Split::workspace_floats(attn_core::DecodeLaneTile::rows, heads, dim, grid));
+        }
         grid_ = grid;
+        multiprocessors_ = units;
+        plan_splits_ = selected && planning;
+        return planning;
     }
 
     [[nodiscard]] cuda_core::PreparedBf16StepSplit launch() const {
         return {workspace_ ? workspace_->span() : std::span<float>{}, grid_};
     }
 
+    [[nodiscard]] cuda_core::PreparedBf16DecodePlanning planning(attn::DecodeRequestShape requests,
+                                                                 bool one_full_window, std::uint16_t* output) const {
+        return {requests, tiles_ ? tiles_->span() : std::span<attn::DecodeRequestTile>{},
+                multiprocessors_, plan_splits_, one_full_window, output};
+    }
+
 private:
     std::optional<device::native::Buffer<float>> workspace_;
+    std::optional<device::native::Buffer<attn::DecodeRequestTile>> tiles_;
     unsigned grid_ = 1U;
+    unsigned multiprocessors_ = 0U;
+    bool plan_splits_ = false;
 };
 #endif
 

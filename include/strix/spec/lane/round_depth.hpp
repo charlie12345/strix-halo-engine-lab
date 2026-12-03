@@ -127,6 +127,7 @@ public:
         Shape shape;
         bool probe = false;
         double ms = 0.0, expected = 0.0, gain = 1.0;
+        bool probe_price_limited = false;
     };
 
     [[nodiscard]] double plain_ms() const { return plain_ms_; }
@@ -136,18 +137,29 @@ public:
         const double anchors = static_cast<double>(width);
         Choice best{{}, false, plain_ms_, anchors};
         if (plain_ms_ == 0.0) return best;
+        // Use the cheapest full-width geometry as a price for trying more
+        // work at the same width. Partial-width grants need their own quote.
+        const auto first_layer = drafts_.find({1U, width, width});
         for (const auto& candidate : candidates) {
             const auto price = drafts_.find(candidate.shape);
             if (price == drafts_.end()) {
-                if (probe) return {candidate.shape, true, 0.0, candidate.expected, 0.0};
-                continue;
+                if (!probe) continue;
+                const double trial_ms = first_layer != drafts_.end() && candidate.shape.draft_lanes == width
+                    ? first_layer->second.ms : 0.0;
+                if (trial_ms != 0.0 && !wins(width, trial_ms, candidate.expected)) {
+                    best.probe_price_limited = true;
+                    continue;
+                }
+                return {candidate.shape, true, trial_ms, candidate.expected, 0.0};
             }
             const auto& measured = price->second;
+            if (measured.draft_ms >= plain_ms_) continue;
             // Current lane histories can discount the yield measured for
             // this shape. They cannot promise more than it has committed.
             const double expected = std::min(candidate.expected, measured.committed);
             const double gain = plain_ms_ * expected / (anchors * measured.ms);
-            if (gain > best.gain) best = {candidate.shape, false, measured.ms, expected, gain};
+            if (gain > best.gain)
+                best = {candidate.shape, false, measured.ms, expected, gain, best.probe_price_limited};
         }
         return best;
     }
@@ -156,7 +168,7 @@ public:
         return plain_ms_ > 0.0 && ms > 0.0 && plain_ms_ * committed > static_cast<double>(width) * ms;
     }
 
-    void observe(const Shape& shape, double ms, double committed) {
+    void observe(const Shape& shape, double ms, double committed, double draft_ms = 0.0) {
         if (!(ms > 0.0) || !std::isfinite(ms)) return;
         if (shape.depth == 0U) {
             update(plain_ms_, ms);
@@ -165,11 +177,12 @@ public:
         auto& price = drafts_[shape];
         update(price.committed, committed);
         update(price.ms, ms);
+        if (draft_ms > 0.0 && draft_ms <= ms) update(price.draft_ms, draft_ms);
     }
 
 private:
     struct Price {
-        double ms = 0.0, committed = 0.0;
+        double ms = 0.0, committed = 0.0, draft_ms = 0.0;
     };
     static void update(double& estimate, double sample) {
         estimate += (estimate > 0.0 ? 0.25 : 1.0) * (sample - estimate);
@@ -178,24 +191,50 @@ private:
     std::map<Shape, Price> drafts_;
 };
 
-// Pace cold shapes across the whole decoder. A run through transient widths
-// shares this budget with steady widths. Charge a trial before submitting it.
+// Pace cold shapes on the eligible decode rounds of this width.
 class RoundProbeBackoff {
 public:
-    [[nodiscard]] bool ready(std::uint64_t step) const { return step >= next_; }
-    void start(std::uint64_t step) {
+    [[nodiscard]] bool ready() const { return step_ >= next_; }
+    void advance() { ++step_; }
+    void start() { next_ = step_ + spacing_; }
+    void lost() {
         spacing_ = std::min(2U * spacing_, 128U);
-        next_ = step + spacing_;
+        start();
     }
-    void won(std::uint64_t step) {
+    void won() {
         spacing_ = kInitialSpacing;
-        next_ = step + spacing_;
+        start();
     }
 
 private:
     static constexpr unsigned kInitialSpacing = 8U;
     unsigned spacing_ = kInitialSpacing;
-    std::uint64_t next_ = 0U;
+    std::uint64_t step_ = 0U, next_ = 0U;
+};
+
+struct MeasuredRoundWidth {
+    std::map<std::size_t, MeasuredRoundDepth> contexts;
+    RoundProbeBackoff probes;
+    // A valid observation can close probing for the width across all request
+    // shapes and context bands. Previously profitable shapes keep their own quote.
+    bool draft_phase_limited = false;
+
+    [[nodiscard]] bool probe_ready() const { return !draft_phase_limited && probes.ready(); }
+
+    void observe(MeasuredRoundDepth& depth, std::uint32_t width, const MeasuredRoundDepth::Choice& choice,
+                 double ms, double committed, double draft_ms, bool captured_verify) {
+        if (!(ms > 0.0) || !std::isfinite(ms)) return;
+        const bool phase_limit = choice.shape.depth != 0U && depth.plain_ms() > 0.0 &&
+            draft_ms >= depth.plain_ms() && draft_ms <= ms;
+        draft_phase_limited |= phase_limit;
+        // The separately timed draft phase finished before verify's capture.
+        if (captured_verify) return;
+        if (choice.probe) {
+            if (!phase_limit && depth.wins(width, ms, committed)) probes.won();
+            else probes.lost();
+        }
+        depth.observe(choice.shape, ms, committed, draft_ms);
+    }
 };
 
 }  // namespace strix::spec

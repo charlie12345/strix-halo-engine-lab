@@ -55,7 +55,25 @@ namespace route_counter_detail {
 inline thread_local RouteCounters* owner = nullptr;
 inline thread_local GraphRoute route = GraphRoute::untracked;
 inline thread_local FusionSiteCounts* recording = nullptr;
+inline thread_local bool* capture_watch = nullptr;
 }  // namespace route_counter_detail
+
+// Calibration can discard a capture sample even with route receipts disabled.
+class GraphCaptureWatch {
+public:
+    GraphCaptureWatch() noexcept : previous_(std::exchange(route_counter_detail::capture_watch, &captured_)) {}
+    ~GraphCaptureWatch() {
+        route_counter_detail::capture_watch = previous_;
+        if (previous_ && captured_) *previous_ = true;
+    }
+    GraphCaptureWatch(const GraphCaptureWatch&) = delete;
+    GraphCaptureWatch& operator=(const GraphCaptureWatch&) = delete;
+    [[nodiscard]] bool captured() const noexcept { return captured_; }
+
+private:
+    bool captured_ = false;
+    bool* previous_;
+};
 
 class RouteCounterScope {
 public:
@@ -109,6 +127,7 @@ inline void record_fusion_site(FusionSite site, std::uint64_t count = 1U) noexce
 class GraphRecording {
 public:
     GraphRecording() noexcept : previous_(route_counter_detail::recording) {
+        if (auto* watch = route_counter_detail::capture_watch) *watch = true;
         if (route_counter_detail::owner) route_counter_detail::recording = &sites_;
     }
     ~GraphRecording() { route_counter_detail::recording = previous_; }

@@ -1345,15 +1345,56 @@ void test_measured_round_prices() {
     tie.observe(shallow, 30.0, 15.0);
     check(tie.choose(8U, candidates, false).shape.depth == 0U, "equal token cost keeps the plain route");
 
+    Price wide_price;
+    constexpr Price::Shape first_layer{1U, 64U, 64U};
+    constexpr std::array too_few_commits{Price::Candidate{wide, 112.64}};
+    wide_price.observe({}, 5.42 * 64.0, 64.0);
+    wide_price.observe(first_layer, 665.9, 88.8, 276.6);
+    const auto price_limited = wide_price.choose(64U, too_few_commits, true);
+    check(price_limited.shape.depth == 0U && price_limited.probe_price_limited,
+          "skip a deeper full-width probe whose expected commits cannot repay the measured starting price");
+    constexpr std::array enough_commits{Price::Candidate{wide, 128.0}};
+    check(wide_price.choose(64U, enough_commits, true).probe,
+          "an affordable unmeasured geometry remains eligible after backoff");
+
+    spec::MeasuredRoundWidth wide_verdict;
+    auto& short_context = wide_verdict.contexts[0U];
+    short_context.observe({}, 250.0, 64.0);
+    const auto slow_probe = short_context.choose(64U, enough_commits, wide_verdict.probe_ready());
+    wide_verdict.observe(short_context, 64U, slow_probe, 665.9, 88.8, 250.0, true);
+    check(!short_context.has_draft_prices(), "a target graph capture leaves the cycle unpriced");
+    auto& long_context = wide_verdict.contexts[1U];
+    long_context.observe({}, 400.0, 64.0);
+    for (unsigned i = 0; i < 256U; ++i) wide_verdict.probes.advance();
+    check(!wide_verdict.probe_ready() && !long_context.choose(64U, enough_commits, wide_verdict.probe_ready()).probe,
+          "draft phase equal to the plain wall closes new probes even in another context band");
+
     spec::RoundProbeBackoff probes;
-    check(probes.ready(0U), "first managed probe may start after the plain reference");
-    probes.start(0U);
-    check(!probes.ready(15U) && probes.ready(16U), "first loss delays probes across widths");
-    probes.start(16U);
-    check(!probes.ready(47U) && probes.ready(48U), "second loss doubles the delay");
-    probes.start(48U);
-    probes.won(48U);
-    check(!probes.ready(55U) && probes.ready(56U), "a winning probe restores the normal spacing");
+    const auto check_spacing = [&](unsigned spacing, const std::string& label) {
+        for (unsigned i = 1U; i < spacing; ++i) probes.advance();
+        const bool early = probes.ready();
+        probes.advance();
+        check(!early && probes.ready(), label);
+    };
+    check(probes.ready(), "first managed probe may start after the plain reference");
+    probes.start();
+    check_spacing(8U, "discarded capture samples pace retry without recording a loss");
+    probes.lost();
+    check_spacing(16U, "first observed loss backs off at this width");
+    probes.lost();
+    check_spacing(32U, "second observed loss doubles the delay");
+    probes.lost();
+    check_spacing(64U, "third observed loss doubles the delay");
+    probes.won();
+    check_spacing(8U, "a winning probe restores the normal spacing");
+
+    strix::exec::GraphCaptureWatch watch;
+    {
+        strix::exec::GraphCaptureWatch nested;
+        const strix::exec::GraphRecording recording;
+        check(nested.captured(), "calibration sees even an uninstalled graph capture without route receipts");
+    }
+    check(watch.captured(), "nested capture observation reaches the outer calibration");
 }
 
 void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
@@ -1416,6 +1457,49 @@ void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
                   return lanes.size() == width - 1U && !lanes.empty() && lanes.front() == 1U;
               }), label + ": the rejecting lane stops drafting while its peers still propose");
     }
+}
+
+void test_round_proposer_persistent_width_limit() {
+    constexpr unsigned width = 64U;
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = 16U;
+    engine.split_rows = width * 3U;
+    engine.draft_round_ms = 276.6;
+    auto config = batch_config(4U);
+    config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.round_proposer = true;
+
+    const auto run_requests = [&](unsigned lanes) {
+        CohortDecoder decoder(engine, config);
+        decoder.set_fake_clock(0.01);
+        engine.measured_decoder = &decoder;
+        std::vector<std::uint32_t> prompt{3U, 1U, 3U};
+        for (unsigned lane = 0U; lane < lanes; ++lane) {
+            prompt.front() = lane % kVocab;
+            decoder.submit(request(lane + 1U, prompt, 96U));
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == lanes, "all requests finish after the width verdict");
+        for (const auto& result : results) {
+            prompt.front() = static_cast<std::uint32_t>(result.id - 1U) % kVocab;
+            check(result.error.empty() && result.ids == solo(request(result.id, prompt, 96U)),
+                  "persistent width policy preserves all greedy IDs");
+        }
+        engine.measured_decoder = nullptr;
+    };
+
+    run_requests(width);
+    check(engine.native_rounds.size() == 1U, "a draft phase slower than a plain round retires C64 probes");
+    run_requests(width);
+    check(engine.native_rounds.size() == 1U, "a new decoder reuses the C64 verdict");
+    engine.draft_round_ms = 1.0;
+    run_requests(8U);
+    check(std::ranges::any_of(std::span(engine.native_rounds).subspan(1U),
+              [](const auto& lanes) { return lanes.size() == 8U; }),
+          "a different execution width can still win on the same backend");
 }
 
 void test_ragged_tap_batches() {
@@ -1529,6 +1613,7 @@ int main() {
     test_round_proposer(8U, false, true);
     test_round_proposer(64U, false);
     test_round_proposer(64U, true);
+    test_round_proposer_persistent_width_limit();
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

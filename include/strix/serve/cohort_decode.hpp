@@ -213,6 +213,8 @@ struct CohortPrefixImage {
     virtual ~CohortPrefixImage() = default;
 };
 
+struct CohortRoundCosts;
+
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
@@ -572,6 +574,12 @@ public:
     // Whether the selected live route uses the incumbent decode image.
     // Called after the route has been applied, before arming decode lookahead.
     [[nodiscard]] virtual bool incumbent_decode_weight_route() const { return false; }
+
+private:
+    friend class CohortDecoder;
+    // The loaded backend owns calibration for the life of the serving process.
+    // Request/decoder turnover reuses it. Different loaded images price locally.
+    std::shared_ptr<CohortRoundCosts> round_costs_;
 };
 
 struct CohortRequest;

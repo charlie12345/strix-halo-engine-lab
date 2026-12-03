@@ -216,7 +216,8 @@ struct Fixture {
             for (unsigned rep = 0U; rep < 4U; ++rep) {
                 check(hipMemset(failure.data(), 0, sizeof(unsigned)), "clear router arrival");
                 const auto fused = strix::moe_core::try_enqueue_grouped_bf16_route_topk<Route, Math, Traits>(
-                    gm::Schedule::sparse_decode, n, Shape::hidden, input.data(), router.data(), logits.data(),
+                    grouped::bind_short_schedule(gm::Schedule::sparse_decode, n, packed::MatrixFormat::mxfp8, {}),
+                    n, Shape::hidden, input.data(), router.data(), logits.data(),
                     bias.data(), ids.data(), route_weights.data(), status.data(), failure.data(), nullptr);
                 if (!fused) return;
                 check(*fused, "fused router launch");
@@ -345,23 +346,34 @@ void test(const Fixture& fixture, std::mt19937& rng) {
     const auto& device = strix::hip::arch::detail::current_device_caps();
     const bool native_register = strix::lowprec::hip_register_decode_capability(device.arch).register_wmma;
     std::optional<grouped::RegisterScaleBank> tables;
-    std::optional<grouped::SparsePretileBank> prepacked;
+    std::optional<grouped::SparsePretileBank> prepacked, wide_prepacked;
     if constexpr (Format == packed::MatrixFormat::nvfp4) {
         const auto source = [&](unsigned) { return std::span(experts); };
         if (native_register) tables.emplace(1U, source, nullptr);
         if (native_register && gm::register_wmma::sparse_pretile())
             prepacked.emplace(1U, source, fixture.matrices.span(), Shape::experts, nullptr);
+        if (native_register && grouped::uses_wide_pretile())
+            wide_prepacked.emplace(1U, source, fixture.matrices.span(), Shape::experts, nullptr, true);
     }
     const auto cache = tables ? tables->view(0U) : grouped::RegisterScales{};
     const auto pretile = prepacked ? prepacked->view(0U) : grouped::SparsePretile{};
 
+    const auto candidate = wide_prepacked ? wide_prepacked->view(0U) : grouped::SparsePretile{};
+    const auto check_short = [&](const Result& reference, std::span<const unsigned> rows) {
+        const auto schedule = grouped::bind_short_schedule(gm::Schedule::sparse_decode,
+            static_cast<unsigned>(rows.size()), Format, candidate);
+        if (schedule == gm::Schedule::short_wmma)
+            compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
+    };
+
     std::array<unsigned, Shape::max_rows> ordered{};
     std::iota(ordered.begin(), ordered.end(), 0U);
     // Include a multi-block CSR, a split expert and the transition to the tall schedule.
-    for (unsigned width : {1U, 2U, 4U, 7U, 8U, 9U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
+    for (unsigned width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
         const auto rows = std::span(ordered).first(width);
         const auto reference = fixture.run<Format>(rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::sparse_decode, cache, pretile), rows);
+        check_short(reference, rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::staged), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::narrow), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::tall), rows);
@@ -374,6 +386,7 @@ void test(const Fixture& fixture, std::mt19937& rng) {
         auto permuted = std::vector<unsigned>(rows.begin(), rows.end());
         std::shuffle(permuted.begin(), permuted.end(), rng);
         compare(reference, fixture.run<Format>(permuted, gm::Schedule::sparse_decode, cache, pretile), permuted);
+        check_short(reference, permuted);
         if (native_register)
             compare(reference, fixture.run<Format>(permuted, gm::Schedule::histogram, cache), permuted);
         // Keep the selected rows and replace the rest of the batch.
@@ -381,19 +394,194 @@ void test(const Fixture& fixture, std::mt19937& rng) {
             if (width == 1U) break;
             const std::array single{row};
             compare(reference, fixture.run<Format>(single, gm::Schedule::sparse_decode, cache, pretile), single);
+            check_short(reference, single);
         }
         if (width > 8U) {
             const std::span<const unsigned> subset{permuted.data() + width - 8U, 8U};
             compare(reference, fixture.run<Format>(subset, gm::Schedule::sparse_decode, cache, pretile), subset);
+            check_short(reference, subset);
         }
         std::printf("grouped BF16 %s rows=%u PASS\n",
                     Format == packed::MatrixFormat::nvfp4 ? "NVFP4" : "MXFP8", width);
     }
 }
 
+template<bool Packed>
+__global__ __launch_bounds__(64) void store_down_image(const float* values, std::uint16_t* image, float* exact,
+                                                       unsigned* nan_seen) {
+    const unsigned row = threadIdx.x / 32U, column = threadIdx.x % 32U;
+    const auto value = values[threadIdx.x];
+    const gm::gemm::Bf16NanExactStore store{image, exact, nan_seen, 32U, 0U};
+    if constexpr (Packed) store.put_adjacent(0U, row, column, value);
+    else store.put(0U, row, column, value);
+}
+
+void test_packed_down_image() {
+    constexpr unsigned size = 64U;
+    constexpr std::array words{0x3f808000U, 0xffc00123U, 0x7f800123U, 0x7f800000U, 0x80000000U, 0x00000001U};
+    std::array<float, size> host{};
+    for (unsigned i = 0U; i < size; ++i)
+        host[i] = __builtin_bit_cast(float, words[i % words.size()]);
+    Device<float> input(size), exact_ref(size), exact_short(size);
+    Device<std::uint16_t> image_ref(size), image_short(size);
+    Device<unsigned> seen_ref(1U), seen_short(1U);
+    input.upload(host);
+    exact_ref.poison();
+    exact_short.poison();
+    check(hipMemset(seen_ref.data(), 0, sizeof(unsigned)), "clear scalar NaN marker");
+    check(hipMemset(seen_short.data(), 0, sizeof(unsigned)), "clear packed NaN marker");
+    hipLaunchKernelGGL((store_down_image<false>), dim3(1U), dim3(size), 0, nullptr,
+                       input.data(), image_ref.data(), exact_ref.data(), seen_ref.data());
+    hipLaunchKernelGGL((store_down_image<true>), dim3(1U), dim3(size), 0, nullptr,
+                       input.data(), image_short.data(), exact_short.data(), seen_short.data());
+    check(hipGetLastError(), "test packed down image");
+    const auto scalar = exact_ref.download(size), packed_values = exact_short.download(size);
+    require(image_ref.download(size) == image_short.download(size) &&
+            std::memcmp(scalar.data(), packed_values.data(), size * sizeof(float)) == 0 &&
+            seen_ref.download(1U)[0] == 1U && seen_short.download(1U)[0] == 1U,
+            "packed BF16 image and NaN side channel", 2U, 0U);
+}
+
+struct Dot2Input {
+    std::uint16_t a[16], b[16];
+    std::uint32_t c;
+};
+
+struct Dot2Result {
+    std::uint32_t wmma, ascending, descending;
+};
+
+__global__ __launch_bounds__(32) void compare_dot2_wmma(const Dot2Input* cases, Dot2Result* results) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    using Bf16 = short __attribute__((ext_vector_type(16)));
+    using Fp32 = float __attribute__((ext_vector_type(8)));
+    const auto test = cases[blockIdx.x];
+    // Replicate the same row of A and column of B in each lane. Each C
+    // element sees the same sequence, so lane 0/result slot 0 is sufficient.
+    const auto a = __builtin_bit_cast(Bf16, test.a);
+    const auto b = __builtin_bit_cast(Bf16, test.b);
+    const float c = __builtin_bit_cast(float, test.c);
+    const Fp32 accum{c, c, c, c, c, c, c, c};
+    const auto matrix = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, accum);
+    const auto dot = [&](unsigned pair, float sum) {
+        const auto i = 2U * pair;
+        const auto ai = std::uint32_t{test.a[i]} | (std::uint32_t{test.a[i + 1U]} << 16U);
+        const auto bi = std::uint32_t{test.b[i]} | (std::uint32_t{test.b[i + 1U]} << 16U);
+        float out;
+        asm volatile("v_dot2_f32_bf16 %0, %1, %2, %3" : "=v"(out) : "v"(ai), "v"(bi), "v"(sum));
+        return out;
+    };
+    float ascending = c, descending = c;
+#pragma unroll
+    for (unsigned i = 0U; i < 8U; ++i) {
+        ascending = dot(i, ascending);
+        descending = dot(7U - i, descending);
+    }
+    if (threadIdx.x == 0U)
+        results[blockIdx.x] = {__builtin_bit_cast(std::uint32_t, matrix[0]),
+                               __builtin_bit_cast(std::uint32_t, ascending),
+                               __builtin_bit_cast(std::uint32_t, descending)};
+#else
+    (void)cases;
+    (void)results;
+#endif
+}
+
+int test_dot2_wmma() {
+    if (!gm::register_wmma::sparse_device()) {
+        std::fputs("DOT2/WMMA fixture requires gfx1151 wave32\n", stderr);
+        return 2;
+    }
+    std::vector<Dot2Input> cases;
+    Dot2Input base{};
+    std::ranges::fill(base.a, 0x3f80U);
+    std::ranges::fill(base.b, 0x3f80U);
+    base.c = 0x3f800000U;
+    cases.push_back(base);
+    // Rotate the cancellation/tie sequence through all K slots so the
+    // observation does not assume an undocumented pair traversal.
+    for (const std::uint32_t c : {0U, 0x3f800000U, 0x4b800000U, 0x00000001U}) {
+        for (unsigned k = 0U; k < 16U; ++k) {
+            Dot2Input test{};
+            std::ranges::fill(test.b, 0x3f80U);
+            test.a[k] = 0x4b80U;
+            test.a[(k + 1U) % 16U] = 0x3f80U;
+            test.a[(k + 2U) % 16U] = 0xcb80U;
+            test.a[(k + 3U) % 16U] = 0x3f80U;
+            test.c = c;
+            cases.push_back(test);
+        }
+    }
+    const auto denorm_start = cases.size();
+    constexpr std::array<std::uint16_t, 9> small{
+        0x0000U, 0x8000U, 0x0001U, 0x007fU, 0x8001U, 0x807fU, 0x0080U, 0x8080U, 0x3f80U};
+    constexpr std::array<std::uint16_t, 6> factor{0x0001U, 0x0080U, 0x3f00U, 0x3f80U, 0xbf80U, 0x4380U};
+    for (auto a : small)
+        for (auto b : factor)
+            for (const std::uint32_t c : {0U, 0x80000000U, 1U, 0x007fffffU, 0x00800000U, 0x807fffffU})
+                for (unsigned k : {0U, 1U, 7U, 14U, 15U}) {
+                    Dot2Input test{};
+                    test.a[k] = a;
+                    test.b[k] = b;
+                    test.c = c;
+                    cases.push_back(test);
+                }
+    const auto random_start = cases.size();
+    std::mt19937 rng(1459U);
+    for (unsigned n = 0U; n < 2048U; ++n) {
+        Dot2Input test{};
+        for (unsigned k = 0U; k < 16U; ++k) {
+            const auto normal = [&] {
+                return static_cast<std::uint16_t>((rng() & 0x807fU) | ((100U + rng() % 54U) << 7U));
+            };
+            test.a[k] = normal();
+            test.b[k] = normal();
+        }
+        test.c = (n % 2U == 0U) ? 0U : 0x3f800000U;
+        cases.push_back(test);
+    }
+    Device<Dot2Input> input(cases.size());
+    Device<Dot2Result> output(cases.size());
+    input.upload(cases);
+    hipLaunchKernelGGL(compare_dot2_wmma, dim3(static_cast<unsigned>(cases.size())), dim3(32U), 0, nullptr,
+                       input.data(), output.data());
+    check(hipGetLastError(), "DOT2/WMMA kernel");
+    const auto actual = output.download(cases.size());
+    constexpr std::uint32_t seventeen = 0x41880000U;
+    require(actual[0].wmma == seventeen && actual[0].ascending == seventeen && actual[0].descending == seventeen,
+            "DOT2/WMMA exact sanity case", 1U, 0U);
+    const auto tally = [&](const char* group, std::size_t first, std::size_t end) {
+        unsigned different[2]{};
+        for (auto i = first; i < end; ++i) {
+            const auto& r = actual[i];
+            different[0] += r.wmma != r.ascending;
+            different[1] += r.wmma != r.descending;
+        }
+        std::printf("DOT2/WMMA %-12s n=%zu ascending_diff=%u descending_diff=%u\n",
+                    group, end - first, different[0], different[1]);
+        for (auto i = first; i < end; ++i) {
+            const auto& r = actual[i];
+            if (r.wmma == r.ascending && r.wmma == r.descending) continue;
+            std::printf("  first case=%zu C=%08x WMMA=%08x asc=%08x desc=%08x\n",
+                        i, cases[i].c, r.wmma, r.ascending, r.descending);
+            for (unsigned k = 0U; k < 16U; ++k)
+                std::printf(" %04x*%04x", static_cast<unsigned>(cases[i].a[k]), static_cast<unsigned>(cases[i].b[k]));
+            std::puts("");
+            break;
+        }
+    };
+    tally("cancellation", 1U, denorm_start);
+    tally("denormal", denorm_start, random_start);
+    tally("finite", random_start, cases.size());
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--wmma-dot2") == 0) return test_dot2_wmma();
+    if (gm::register_wmma::short_policy().enabled && gm::register_wmma::sparse_device())
+        test_packed_down_image();
     std::mt19937 rng(20261202U);
     const Fixture fixture;
     fixture.check_fused_router();

@@ -95,8 +95,10 @@
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
-        const auto schedule = moe_core::grouped_microscaled::hip_target_schedule(
-            grouped_decode, wide_grouped_decode_.register_wmma);
+        if (grouped_decode && sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
+        const auto schedule = mini_grouped::bind_short_schedule(
+            moe_core::grouped_microscaled::hip_target_schedule(grouped_decode, wide_grouped_decode_.register_wmma),
+            rows, format, workspace.sparse_pretile);
         const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<
             MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
             schedule, rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(),
@@ -108,7 +110,6 @@
             dense(input.data(), kHiddenWidth, rows, projection);
         }
         if (grouped_decode && register_scales_) workspace.register_scales = register_scales_->view(image_layer);
-        if (grouped_decode && sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
         if (weights_.sp3_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,

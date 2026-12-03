@@ -591,7 +591,7 @@ public:
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
-            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_);
+            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());
 #endif
         wide_grouped_decode_ = caps;
         programs_.invalidate_width_graphs();

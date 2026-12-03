@@ -522,8 +522,9 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             scale_bank.emplace(1U, source, nullptr);
             scales = scale_bank->view(0U);
         }
-        if (grouped::register_wmma::sparse_pretile()) {
-            prepacked.emplace(1U, source, matrices.span(), kExperts, nullptr);
+        const bool wide = dispatch::uses_wide_pretile();
+        if (wide || grouped::register_wmma::sparse_pretile()) {
+            prepacked.emplace(1U, source, matrices.span(), kExperts, nullptr, wide);
             pretile = prepacked->view(0U);
         }
     }
@@ -547,7 +548,8 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
     require_hip(hipEventCreate(&stop), "resident sparse stop");
     bool ok = true;
     const char* format = F == Format::nvfp4 ? "nvfp4" : "mxfp8";
-    for (unsigned n : {1U, 2U, 4U, C::max_rows}) {
+    for (unsigned n = 1U; n <= C::max_rows; ++n) {
+        const auto schedule = dispatch::bind_short_schedule(grouped::Schedule::sparse_decode, n, F, pretile);
         for (unsigned variant = 0U; variant < kVariants; ++variant) {
             const auto route = draw(n, rng, true);
             upload(ids, std::span(route.ids));
@@ -556,13 +558,22 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             const auto ref_activation = host_copy(d.act, std::size_t{n} * kTopK * kInter);
             const auto ref_down = host_copy(d.gu_out, std::size_t{n} * kTopK * kHidden);
             require_hip(hipMemset(output.data(), 0xff, output.span().size_bytes()), "resident sentinel");
-            require_hip(submit(n, grouped::Schedule::sparse_decode), "resident sparse");
+            require_hip(submit(n, schedule), "resident sparse");
             const auto actual = host_copy(output.data(), reference.size());
             const auto actual_activation = host_copy(d.act, ref_activation.size());
-            const auto actual_down = host_copy(d.gu_out, ref_down.size());
+            const bool compact = schedule == grouped::Schedule::short_wmma &&
+                                 grouped::register_wmma::short_policy().down_image;
+            const auto down_matches = [&] {
+                if (compact) {
+                    const auto image = host_copy(d.gu_in, ref_down.size());
+                    return std::ranges::equal(ref_down, image, {}, sf::bf16_encode);
+                }
+                const auto actual_down = host_copy(d.gu_out, ref_down.size());
+                return std::memcmp(ref_down.data(), actual_down.data(), ref_down.size() * sizeof(float)) == 0;
+            };
             if (host_copy(failure.data(), 1U)[0] != 0U || !finite_f32(actual) || !finite_bf16(actual_activation) ||
                 ref_activation != actual_activation ||
-                std::memcmp(ref_down.data(), actual_down.data(), ref_down.size() * sizeof(float)) != 0 ||
+                !down_matches() ||
                 std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)) != 0) {
                 std::cerr << "sparse resident identity FAIL " << format << " rows " << n << " draw " << variant << '\n';
                 ok = false;
@@ -571,7 +582,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             std::vector<float> elapsed;
             for (unsigned rep = 0U; rep < 4U; ++rep) {
                 require_hip(hipEventRecord(start, nullptr), "resident start");
-                require_hip(submit(n, grouped::Schedule::sparse_decode), "resident timed");
+                require_hip(submit(n, schedule), "resident timed");
                 require_hip(hipEventRecord(stop, nullptr), "resident stop");
                 require_hip(hipEventSynchronize(stop), "resident timing sync");
                 float ms = 0.0F;
@@ -580,6 +591,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             }
             std::ranges::sort(elapsed);
             std::cout << "sparse resident " << format << " rows " << n << " draw " << variant
+                      << " short_wmma " << (schedule == grouped::Schedule::short_wmma)
                       << " U " << route.distinct << " ms/visit " << (elapsed[1] + elapsed[2]) / 2.0F << '\n';
         }
         if (!ok) break;

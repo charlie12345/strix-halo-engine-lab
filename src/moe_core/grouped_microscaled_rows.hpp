@@ -1,6 +1,9 @@
 #pragma once
 
 #include "strix/moe/activation_policy.hpp"
+#if defined(__HIPCC__)
+#include "strix/env_flags.hpp"
+#endif
 
 #include "strix/weight/formats/microscaled.hpp"
 
@@ -50,9 +53,36 @@ enum class Decode : std::uint8_t { reference, shift };
 // histogram: gated register decode, with the staged narrow body below the calibrated crossover.
 // sparse_decode: use the singleton-to-M8 HIP schedule where supported, otherwise automatic. The BF16 K16 chain
 // is identical. The resident dispatcher also uses a one-block CSR for plans in this schedule's sparse regime.
-enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode, histogram, sparse_decode };
+// short_wmma uses the same sparse CSR and BF16 identity with an N128 panel, shared A and interleaved W13.
+enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma };
+
+constexpr bool is_sparse_decode(Schedule schedule) {
+    return schedule == Schedule::sparse_decode || schedule == Schedule::short_wmma;
+}
 
 inline constexpr unsigned kSparseDecodeRows = 8U;
+
+#if defined(__HIPCC__)
+namespace register_wmma {
+struct ShortPolicy {
+    bool enabled, pretile, share_a, lookahead, fuse_router, csr_image, fuse_activation, down_image;
+};
+
+inline const ShortPolicy& short_policy() {
+    static const ShortPolicy policy{
+        envcfg::flag("STRIX_HIP_MOE_SHORT_WMMA", false, EnvFlagMatch::exact),
+        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_PRETILE", false, EnvFlagMatch::exact),
+        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_LDS", false, EnvFlagMatch::exact),
+        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_LOOKAHEAD", false, EnvFlagMatch::exact),
+        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_ROUTER_FUSION", false, EnvFlagMatch::exact),
+        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_CSR_IMAGE", false, EnvFlagMatch::exact),
+        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_ACTIVATION_FUSION", false, EnvFlagMatch::exact),
+        !envcfg::flag("STRIX_HIP_MOE_SHORT_NO_DOWN_IMAGE", false, EnvFlagMatch::exact)};
+    return policy;
+}
+
+}  // namespace register_wmma
+#endif
 
 constexpr Schedule hip_target_schedule(bool grouped, bool histogram) {
     if (!grouped) return Schedule::automatic;
@@ -133,6 +163,8 @@ struct Args {
     // applies it to pair_rows[t].input, where tile t stores its BF16 activations (pair_rows = the down tiles).
     const std::uint16_t* rebase_from{};
     std::uint16_t* rebase_to{};
+    // Short WMMA also uses this pairing to identify interleaved W13
+    // columns when the activation is submitted separately for diagnosis.
     const TileRows* pair_rows{};
     float gate_cap{};
     float up_cap{};
@@ -145,7 +177,7 @@ struct Args {
     const unsigned* register_selected{};  // CSR verdict for Schedule::histogram.
     const unsigned* descriptor_experts{};
     const core::Nvfp4Bf16ScaleCache* nvfp4_scales{};  // Indexed by expert, optional.
-    const std::uint8_t* nvfp4_pretile{};  // Same expert order, sparse K64/N32 only.
+    const std::uint8_t* nvfp4_pretile{};  // Same expert order, K64 and N from the selected schedule.
 };
 
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row

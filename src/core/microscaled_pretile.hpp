@@ -24,8 +24,11 @@ inline constexpr unsigned kVectorBytes = 16U;
 inline constexpr unsigned kScaleBytes = kInputs / Nvfp4::kBlockColumns;
 inline constexpr unsigned kPanelBytes = kColumns * (2U * kVectorBytes + kScaleBytes);
 
-constexpr std::size_t matrix_bytes(std::size_t inputs, std::size_t outputs) {
-    if (inputs == 0U || outputs == 0U || inputs % kInputs != 0U || outputs % kColumns != 0U ||
+inline constexpr unsigned kWideColumns = 128U;
+
+constexpr std::size_t matrix_bytes(std::size_t inputs, std::size_t outputs, unsigned columns = kColumns) {
+    if ((columns != kColumns && columns != kWideColumns) || inputs == 0U || outputs == 0U ||
+        inputs % kInputs != 0U || outputs % columns != 0U ||
         outputs / kColumns > std::numeric_limits<std::size_t>::max() / kPanelBytes / (inputs / kInputs))
         return 0U;
     return outputs / kColumns * (inputs / kInputs) * kPanelBytes;
@@ -104,8 +107,51 @@ STRIX_PRETILE_HD void repack_lane(const packed::PackedMatrix& matrix, std::uint8
     __builtin_memcpy(__builtin_assume_aligned(dst.scales, kScaleBytes), src.scale_code, kScaleBytes);
 }
 
+// N128/K64 stores each row's two K32 vectors next to one another;
+// the scale plane follows the complete matrix of code tiles.
+STRIX_PRETILE_HD constexpr unsigned wide_logical_column(unsigned column, unsigned outputs, bool gate_up) {
+    return gate_up ? column / 2U + (column % 2U) * (outputs / 2U) : column;
+}
+
+template<class Byte>
+STRIX_PRETILE_HD Lane<Byte> wide_address(Byte* image, unsigned inputs, unsigned outputs,
+                                       unsigned column, unsigned k) {
+    const auto offset = ((std::size_t{column / kWideColumns} * (inputs / kInputs) + k / kInputs)
+                         * kWideColumns + column % kWideColumns);
+    auto* codes = image + offset * (2U * kVectorBytes);
+    return {codes, codes + kVectorBytes,
+            image + std::size_t{inputs} * outputs / 2U + offset * kScaleBytes};
+}
+
+struct WideOperand : Nvfp4 {
+    const std::uint8_t* image;
+
+    STRIX_PRETILE_HD Tile64 load_tile64(unsigned physical_column, unsigned k) const {
+        const auto src = wide_address(image, static_cast<unsigned>(matrix.columns),
+                                      static_cast<unsigned>(matrix.rows), physical_column, k);
+        Tile64 tile;
+        auto* codes = reinterpret_cast<std::uint8_t*>(&tile.codes);
+        __builtin_memcpy(codes, __builtin_assume_aligned(src.lo, kVectorBytes), kVectorBytes);
+        __builtin_memcpy(codes + kVectorBytes, __builtin_assume_aligned(src.hi, kVectorBytes), kVectorBytes);
+        __builtin_memcpy(&tile.scales, __builtin_assume_aligned(src.scales, kScaleBytes), kScaleBytes);
+        return tile;
+    }
+};
+
+template<bool Paired>
+STRIX_PRETILE_HD void repack_wide_lane(const packed::PackedMatrix& matrix, std::uint8_t* image,
+                                      unsigned column, unsigned k) {
+    const auto n = static_cast<unsigned>(matrix.rows);
+    const auto inputs = static_cast<unsigned>(matrix.columns);
+    const auto src = Nvfp4{matrix}.tile16_address(wide_logical_column(column, n, Paired), k);
+    const auto dst = wide_address(image, inputs, n, column, k);
+    copy_vector(dst.lo, src.codes);
+    copy_vector(dst.hi, src.codes + kVectorBytes);
+    __builtin_memcpy(__builtin_assume_aligned(dst.scales, kScaleBytes), src.scale_code, kScaleBytes);
+}
+
 #if defined(__HIPCC__)
-template<auto Matrix, bool Paired, class Expert>
+template<auto Matrix, bool Paired, bool Wide, class Expert>
 __global__ __launch_bounds__(256) void repack(const Expert* experts, std::uint8_t* image,
                                              unsigned inputs, unsigned outputs, std::size_t bytes) {
     const unsigned expert = blockIdx.y;
@@ -114,20 +160,24 @@ __global__ __launch_bounds__(256) void repack(const Expert* experts, std::uint8_
     const unsigned stages = inputs / kInputs;
     if (index >= outputs * stages) return;
     // Lanes write adjacent output columns of one K64 stage.
-    const unsigned stage = index / kColumns;
-    const unsigned column = stage / stages * kColumns + index % kColumns;
-    repack_lane<Paired>(matrix, image + std::size_t{expert} * bytes, column, stage % stages * kInputs);
+    constexpr unsigned columns = Wide ? kWideColumns : kColumns;
+    const unsigned stage = index / columns;
+    const unsigned column = stage / stages * columns + index % columns;
+    auto* destination = image + std::size_t{expert} * bytes;
+    const auto k = stage % stages * kInputs;
+    if constexpr (Wide) repack_wide_lane<Paired>(matrix, destination, column, k);
+    else repack_lane<Paired>(matrix, destination, column, k);
 }
 
-template<auto Matrix, bool Paired, class Expert>
+template<auto Matrix, bool Paired, bool Wide = false, class Expert>
 hipError_t enqueue(const Expert* experts, unsigned count, std::uint8_t* image,
                    unsigned inputs, unsigned outputs, hipStream_t stream) {
-    const auto bytes = matrix_bytes(inputs, outputs);
+    const auto bytes = matrix_bytes(inputs, outputs, Wide ? kWideColumns : kColumns);
     if (!experts || !image || count == 0U || count > 65535U || bytes == 0U ||
         outputs > std::numeric_limits<unsigned>::max() / (inputs / kInputs))
         return hipErrorInvalidValue;
     const unsigned work = outputs * (inputs / kInputs);
-    hipLaunchKernelGGL((repack<Matrix, Paired, Expert>), dim3((work - 1U) / 256U + 1U, count), dim3(256U), 0U,
+    hipLaunchKernelGGL((repack<Matrix, Paired, Wide, Expert>), dim3((work - 1U) / 256U + 1U, count), dim3(256U), 0U,
                        stream, experts, image, inputs, outputs, bytes);
     return hipGetLastError();
 }

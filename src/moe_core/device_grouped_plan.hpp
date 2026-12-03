@@ -56,6 +56,7 @@ struct Args {
     unsigned* sparse_arrivals{};
     unsigned sparse_panels{};
     const float* sparse_token_input{};  // Optional token image produced alongside the CSR.
+    unsigned* sparse_nan_seen{};        // Clear in the planner before the compact down store.
 };
 
 inline constexpr unsigned kSparseAssignments = 64U;
@@ -206,7 +207,10 @@ void materialize_sparse(Args a) {
         for (unsigned panel = t; panel < a.sparse_panels; panel += blockDim.x)
             a.sparse_arrivals[panel] = 0U;
     if (t < Experts) masks[0][t] = masks[1][t] = 0U;
-    if (t == 0U) failure = 0U;
+    if (t == 0U) {
+        failure = 0U;
+        if (a.sparse_nan_seen) *a.sparse_nan_seen = 0U;
+    }
     __syncthreads();
 
     const unsigned assignments = a.rows * TopK;

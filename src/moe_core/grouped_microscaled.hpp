@@ -164,6 +164,23 @@ struct ActivationPair {
         output[std::size_t{row} * output_row + column] =
             expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(gate, up, gate_cap, up_cap);
     }
+
+    __device__ __forceinline__ void put_interleaved(unsigned row, unsigned physical_column, float value) const {
+#if defined(__clang__)
+#pragma clang fp contract(off) reassociate(off)
+#endif
+        const float up = hip_wave32_dpp::xor32<1>(value);
+        std::uint32_t mid = 0U;
+        if ((physical_column & 1U) == 0U)
+            mid = expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(
+                value, up, gate_cap, up_cap);
+        const auto next = hip_wave32_dpp::xor32<2>(mid);
+        if ((physical_column & 3U) == 0U) {
+            const auto word = mid | (next << 16U);
+            auto* destination = output + std::size_t{row} * output_row + physical_column / 2U;
+            __builtin_memcpy(__builtin_assume_aligned(destination, alignof(std::uint32_t)), &word, sizeof(word));
+        }
+    }
 };
 
 template <packed::MatrixFormat Format, expert_activation::Form Activation>
@@ -385,6 +402,17 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
         return hipErrorInvalidValue;
     }
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
+    if (args.schedule == Schedule::short_wmma) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
+                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
+            if (k64 && args.outputs % core::microscaled_pretile::kWideColumns == 0U &&
+                args.max_tile_rows != 0U && args.max_tile_rows <= kSparseDecodeRows &&
+                register_wmma::sparse_device())
+                return register_wmma::launch_short<Binding>(args, stream);
+        }
+        return hipErrorInvalidValue;
+    }
     if (args.schedule == Schedule::sparse_decode && k64 && args.max_tile_rows != 0U &&
         args.max_tile_rows <= kSparseDecodeRows && register_wmma::sparse_device()) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
@@ -427,7 +455,8 @@ inline hipError_t launch(const Args& args, hipStream_t stream) {
 template <packed::MatrixFormat Format>
 inline hipError_t launch_image(const DownImageArgs& args, hipStream_t stream) {
     if (!fits(args) || !args.image_from || !args.image || !args.nan_seen ||
-        reinterpret_cast<std::uintptr_t>(args.image) % alignof(std::uint16_t) != 0U)
+        reinterpret_cast<std::uintptr_t>(args.image) %
+            (args.schedule == Schedule::short_wmma ? alignof(std::uint32_t) : alignof(std::uint16_t)) != 0U)
         return hipErrorInvalidValue;
     return launch_tiles<ImageTileBinding<Format>>(args, stream);
 }

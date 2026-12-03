@@ -288,7 +288,9 @@ std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
     unsigned* status, unsigned* arrivals, hipStream_t stream) {
     static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
     static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_ROUTE_TOPK", false, EnvFlagMatch::exact);
-    if (!enabled || schedule != grouped_microscaled::Schedule::sparse_decode ||
+    const bool fused = schedule == grouped_microscaled::Schedule::short_wmma
+        ? grouped_microscaled::register_wmma::short_policy().fuse_router : enabled;
+    if (!fused || !grouped_microscaled::is_sparse_decode(schedule) ||
         rows == 0U || rows > grouped_microscaled::kSparseDecodeRows || width == 0U || width % 16U != 0U ||
         !input || !router || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U ||
         reinterpret_cast<std::uintptr_t>(router) % 16U != 0U || !logits || !bias || !ids || !weights ||

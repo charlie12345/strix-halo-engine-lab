@@ -169,6 +169,7 @@ struct RegisterScales {
 struct SparsePretile {
     const std::uint8_t* gate_up{};
     const std::uint8_t* down{};
+    bool wide{};
 };
 
 #if defined(__HIPCC__)
@@ -216,10 +217,26 @@ inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
            (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U && sparse_scale_cache() && sparse_device());
 }
 
+inline bool uses_wide_pretile() {
+    const auto& policy = grouped_microscaled::register_wmma::short_policy();
+    return policy.enabled && policy.pretile;
+}
+
+inline grouped_microscaled::Schedule bind_short_schedule(grouped_microscaled::Schedule schedule,
+        unsigned rows, weight::microscaled::MatrixFormat format, SparsePretile image) {
+    using namespace grouped_microscaled;
+    using enum weight::microscaled::MatrixFormat;
+    const auto& policy = register_wmma::short_policy();
+    const bool weight_ready = format == mxfp8 ||
+        (format == nvfp4 && (!policy.pretile || (image.wide && image.gate_up && image.down)));
+    return policy.enabled && schedule == Schedule::sparse_decode && rows != 0U && rows <= kSparseDecodeRows &&
+           weight_ready && register_wmma::sparse_device() ? Schedule::short_wmma : schedule;
+}
+
 inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
     using namespace grouped_microscaled::register_wmma;
     return stable_weights && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
-           sparse_pretile() && sparse_device();
+           (uses_wide_pretile() || sparse_pretile()) && sparse_device();
 }
 
 // Secondary packed image for the HIP sparse projection. The original owner
@@ -233,7 +250,7 @@ class SparsePretileBank {
 public:
     template<class Bank>
     SparsePretileBank(unsigned banks, Bank source, std::span<const ExpertWeights> device_matrices,
-                      unsigned experts, hipStream_t stream) : banks_(banks) {
+                      unsigned experts, hipStream_t stream, bool wide = false) : banks_(banks), wide_(wide) {
         namespace tile = core::microscaled_pretile;
         if (experts == 0U || banks > device_matrices.size() / experts)
             throw std::invalid_argument("grouped MoE: incomplete sparse pretile descriptors");
@@ -243,8 +260,9 @@ public:
             const auto matrices = source(bank);
             if (matrices.empty()) continue;
             const auto& first = matrices.front();
-            const auto gate_bytes = tile::matrix_bytes(first.gate_up.columns, first.gate_up.rows);
-            const auto down_bytes = tile::matrix_bytes(first.down.columns, first.down.rows);
+            const unsigned columns = wide ? tile::kWideColumns : tile::kColumns;
+            const auto gate_bytes = tile::matrix_bytes(first.gate_up.columns, first.gate_up.rows, columns);
+            const auto down_bytes = tile::matrix_bytes(first.down.columns, first.down.rows, columns);
             if (gate_bytes == 0U || down_bytes == 0U) continue;
             constexpr auto max = std::numeric_limits<std::size_t>::max();
             if (matrices.size() != experts || gate_bytes > max - down_bytes ||
@@ -259,24 +277,29 @@ public:
             const auto bytes = image.gate_bytes + down_bytes * experts;
             image.bytes = std::make_unique<Buffer>(bytes);
             const auto* device_bank = device_matrices.subspan(std::size_t{bank} * experts, experts).data();
-            device::native::check(tile::enqueue<&ExpertWeights::gate_up, true>(
-                device_bank, experts, image.bytes->data(), static_cast<unsigned>(first.gate_up.columns),
-                static_cast<unsigned>(first.gate_up.rows), stream), "prepack sparse gate/up");
-            device::native::check(tile::enqueue<&ExpertWeights::down, false>(
-                device_bank, experts, image.bytes->data() + image.gate_bytes,
-                static_cast<unsigned>(first.down.columns), static_cast<unsigned>(first.down.rows), stream),
-                "prepack sparse down");
+            const auto pack = [&]<bool Wide>() {
+                device::native::check(tile::enqueue<&ExpertWeights::gate_up, true, Wide>(
+                    device_bank, experts, image.bytes->data(), static_cast<unsigned>(first.gate_up.columns),
+                    static_cast<unsigned>(first.gate_up.rows), stream), "prepack sparse gate/up");
+                device::native::check(tile::enqueue<&ExpertWeights::down, false, Wide>(
+                    device_bank, experts, image.bytes->data() + image.gate_bytes,
+                    static_cast<unsigned>(first.down.columns), static_cast<unsigned>(first.down.rows), stream),
+                    "prepack sparse down");
+            };
+            if (wide) pack.template operator()<true>();
+            else pack.template operator()<false>();
             resident_bytes += bytes;
         }
         device::native::synchronize(stream);
         const auto millis = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        std::fprintf(stderr, "strix-hip-moe-pretile bytes=%zu load_ms=%.3f\n", resident_bytes, millis);
+        std::fprintf(stderr, "strix-hip-moe-pretile bytes=%zu load_ms=%.3f panel=%u\n",
+                     resident_bytes, millis, wide ? tile::kWideColumns : tile::kColumns);
     }
 
     [[nodiscard]] SparsePretile view(unsigned bank) const {
         const auto& image = banks_[bank];
         if (!image.bytes) return {};
-        return {image.bytes->data(), image.bytes->data() + image.gate_bytes};
+        return {image.bytes->data(), image.bytes->data() + image.gate_bytes, wide_};
     }
 
 private:
@@ -290,6 +313,7 @@ private:
     }
 
     std::vector<Image> banks_;
+    bool wide_;
 };
 
 #endif
@@ -1038,8 +1062,20 @@ inline typename Backend::Status enqueue_visit(
         auto rebased = down;
         rebased.rebase_from = workspace.bf16.data();
         rebased.rebase_to = workspace.activation.data();
-        if constexpr (in_place) status = project_activated<Config, Backend>(plan.physical_layer, rows_in_place(activated), stream);
-        else status = project_activated<Config, Backend>(plan.physical_layer, activated, stream);
+#if defined(__HIPCC__)
+        if (gate_up.schedule == grouped_microscaled::Schedule::short_wmma &&
+            !grouped_microscaled::register_wmma::short_policy().fuse_activation) {
+            if constexpr (in_place) status = project<Config, Backend>(plan.physical_layer, rows_in_place(gate_up), stream);
+            else status = project_rows(gate_up);
+            if (status != Backend::success) return status;
+            status = Config::Activation::launch({workspace.fp32.data(), workspace.activation.data(), assignments,
+                                                Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
+        } else
+#endif
+        {
+            if constexpr (in_place) status = project_activated<Config, Backend>(plan.physical_layer, rows_in_place(activated), stream);
+            else status = project_activated<Config, Backend>(plan.physical_layer, activated, stream);
+        }
         if (status != Backend::success) return status;
 #if defined(__CUDACC__) || defined(__HIPCC__)
         capture_down(workspace.activation.data());
@@ -1102,6 +1138,7 @@ template<class Config, class Backend>
 inline typename Backend::Status enqueue(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
     Workspace workspace, typename Backend::Stream stream) {
+    if (plan.schedule == grouped_microscaled::Schedule::short_wmma) return Backend::invalid_value;
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
     return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream);
@@ -1155,7 +1192,8 @@ inline typename Backend::Status enqueue_resident(
     };
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
         if ((schedule == grouped_microscaled::Schedule::register_decode ||
-             schedule == grouped_microscaled::Schedule::histogram) && projection_override)
+             schedule == grouped_microscaled::Schedule::histogram ||
+             schedule == grouped_microscaled::Schedule::short_wmma) && projection_override)
             return Backend::invalid_value;
     if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, small_host_matrices))
         return status_at("small projection bank admission", Backend::invalid_value);
@@ -1205,7 +1243,8 @@ inline typename Backend::Status enqueue_resident(
     [[maybe_unused]] bool sparse_plan = false;
     if constexpr (requires { Backend::register_decode; }) {
         constexpr unsigned k64 = grouped_microscaled::kRegisterDecodeStageK;
-        sparse_plan = schedule == grouped_microscaled::Schedule::sparse_decode &&
+        const bool short_wmma = schedule == grouped_microscaled::Schedule::short_wmma;
+        sparse_plan = grouped_microscaled::is_sparse_decode(schedule) &&
             !iu4.images && !native_mxfp8 && !block_scaled_decode &&
             activations == grouped_w4a4::Activations::bf16 && form == grouped_microscaled::Form::bf16_tile &&
             Config::hidden % k64 == 0U && Config::intermediate % k64 == 0U &&
@@ -1224,15 +1263,21 @@ inline typename Backend::Status enqueue_resident(
         using enum weight::microscaled::MatrixFormat;
         const auto format = Config::format(layer);
         if (args.register_selected || schedule == grouped_microscaled::Schedule::register_decode ||
-            (sparse_plan && format == nvfp4 && grouped_microscaled::register_wmma::sparse_scale_cache())) {
+            (sparse_plan && !short_wmma && format == nvfp4 &&
+             grouped_microscaled::register_wmma::sparse_scale_cache())) {
             visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
             visit.gate_up.nvfp4_scales = workspace.register_scales.gate_up;
             visit.down.nvfp4_scales = workspace.register_scales.down;
         }
+        if (short_wmma && (!sparse_plan || (format != nvfp4 && format != mxfp8) ||
+            visit.gate_up.outputs % core::microscaled_pretile::kWideColumns != 0U ||
+            visit.down.outputs % core::microscaled_pretile::kWideColumns != 0U))
+            return Backend::invalid_value;
         if (sparse_plan && (format == nvfp4 || format == mxfp8)) {
+            const auto& policy = grouped_microscaled::register_wmma::short_policy();
             if constexpr (requires { Backend::token_rows; }) {
                 static const bool csr_image = envcfg::flag("STRIX_HIP_MOE_SPARSE_CSR_IMAGE", false, EnvFlagMatch::exact);
-                if (csr_image) {
+                if (short_wmma ? policy.csr_image : csr_image) {
                     args.sparse_token_input = input.data();
                     visit.token_image_ready = true;
                 }
@@ -1240,18 +1285,32 @@ inline typename Backend::Status enqueue_resident(
             if constexpr (activation_epilogue<Config, Backend>) {
                 const bool activated = workspace.activation.size() >= visit.need.activation &&
                     reinterpret_cast<std::uintptr_t>(workspace.activation.data()) % 16U == 0U;
-                if (activated && format == nvfp4 && workspace.sparse_pretile.gate_up && workspace.sparse_pretile.down) {
+                const auto& image = workspace.sparse_pretile;
+                if (short_wmma) {
+                    if (!activated || (format == nvfp4 && policy.pretile && (!image.wide || !image.gate_up || !image.down)))
+                        return Backend::invalid_value;
+                    visit.gate_up.pair_rows = plan.down.data();
+                }
+                if (activated && format == nvfp4 && image.gate_up && image.down &&
+                    image.wide == short_wmma && (!short_wmma || policy.pretile)) {
                     visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
-                    visit.gate_up.nvfp4_pretile = workspace.sparse_pretile.gate_up;
-                    visit.down.nvfp4_pretile = workspace.sparse_pretile.down;
+                    visit.gate_up.nvfp4_pretile = image.gate_up;
+                    visit.down.nvfp4_pretile = image.down;
                 }
                 if constexpr (down_image<Config, Backend>) {
-                    const auto panels = Config::hidden / grouped_microscaled::sparse_output_panel();
-                    if (activated && grouped_microscaled::sparse_down_combine() && route.scratch.size() >= panels) {
-                        args.sparse_panels = panels;
-                        visit.down_arrivals = args.sparse_arrivals = route.scratch.data();
+                    if (short_wmma) {
+                        workspace.nan_seen = policy.down_image ? route.scratch.data() : nullptr;
+                        args.sparse_nan_seen = workspace.nan_seen;
+                    } else {
+                        const auto panels = Config::hidden / grouped_microscaled::sparse_output_panel();
+                        if (activated && grouped_microscaled::sparse_down_combine() && route.scratch.size() >= panels) {
+                            args.sparse_panels = panels;
+                            visit.down_arrivals = args.sparse_arrivals = route.scratch.data();
+                        }
                     }
                 }
+            } else if (short_wmma) {
+                return Backend::invalid_value;
             }
         }
     }

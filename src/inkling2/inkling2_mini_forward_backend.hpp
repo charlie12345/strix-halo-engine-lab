@@ -10,6 +10,7 @@
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
+#include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "inkling2_mini_row_weights.hpp"
@@ -31,6 +32,7 @@
 #include <array>
 #include <deque>
 #include <cstdio>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -623,12 +625,24 @@ public:
             in.free_bytes = memory.free;
             serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
             grouped = serve::resolve_hip_pretile(in, grouped);
-            if (serve::hip_pretile_load::bind(grouped.pretile))
-                std::fprintf(stderr, "strix-hip-moe-default identity=%s pretile_wide=%d short_wmma=%d%s%s\n",
+            const auto rebound = serve::hip_pretile_load::rebind(grouped.pretile);
+            if (rebound.agrees) {
+                std::fprintf(stderr, "strix-hip-moe-default identity=%s pretile_wide=%d short_wmma=%d%s%s
+",
                              grouped.identity.c_str(),
                              moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? 1 : 0,
                              moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? 1 : 0,
                              grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
+            } else {
+                // The process identity was decided by an earlier candidate; this one's memory verdict differs.
+                profile::record_decline({std::string(serve::kHipPretileSwitch), grouped.pretile ? "1" : "0",
+                    rebound.bound ? "1" : "0", profile::DeclineOrigin::memory, "load",
+                    "process-pretile-identity-bound-earlier"}, std::cerr);
+                // The kernels read the bound image, which no longer fits: refuse this candidate as a device
+                // allocation failure so the chunk ladder tries fewer rows (never run on a stale memory verdict).
+                if (rebound.bound)
+                    throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
+            }
         }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());

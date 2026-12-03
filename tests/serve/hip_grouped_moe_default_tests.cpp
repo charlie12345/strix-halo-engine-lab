@@ -83,6 +83,10 @@ int main() {
     // One load-time identity: first bind wins, a different later value is refused.
     require(hip_pretile_load::bind(true) && hip_pretile_load::enabled(), "first bind");
     require(hip_pretile_load::bind(true) && !hip_pretile_load::bind(false) && hip_pretile_load::enabled(), "frozen");
+    // A retry whose memory verdict differs is reported as disagreeing with the bound identity (never silent).
+    require(hip_pretile_load::rebind(true).agrees && hip_pretile_load::rebind(true).bound, "rebind same agrees");
+    const auto differs = hip_pretile_load::rebind(false);
+    require(!differs.agrees && differs.bound && hip_pretile_load::enabled(), "rebind differing verdict disagrees");
     // One switch for strix-serve and the HIP command line: unset = FAST default through the resolver,
     // explicit 1 = grouped, wmma = the register arm, lever off = packed R1.
     const HipGroupedMoeInputs hip{.backend = "hip", .grouped_device = true, .packed_route = true};

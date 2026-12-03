@@ -949,6 +949,15 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         envcfg::flag("STRIX_SERVE_ROUND_WORK_PRICING", true, EnvFlagMatch::exact);
     step_scratch_->pending_round_work = step_scratch_->round_work_pricing && !live_weights &&
         step_scratch_->round_work_calibration.empty() && lane_spec.startup_depth_calibration != nullptr;
+    // Deterministic rounds take work prices only from the frozen startup cost table (keep_first): the first process
+    // measures once and every later process reads the same quotes. Without a table every process would re-time the
+    // passes and pick depths (verify rows) from its own clock, so the lever declines instead of measuring.
+    if (step_scratch_->pending_round_work && !frozen_round_work_table()) {
+        step_scratch_->round_work_pricing = false;
+        step_scratch_->pending_round_work = false;
+        profile::record_decline({"STRIX_SERVE_ROUND_WORK_PRICING", "1", "0", profile::DeclineOrigin::backend,
+            profile::decline_regime("decode", config_.prompt_slice, n), "no-frozen-cost-table"}, std::cerr);
+    }
     if (bound_mixed_arithmetic) {
         constexpr char startup_setting[] = "STRIX_SERVE_ROUND_STARTUP_CALIBRATION";
         const char* raw = envcfg::text(startup_setting);
@@ -1011,6 +1020,12 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
 
 CohortDecoder::~CohortDecoder() = default;
 
+
+bool CohortDecoder::frozen_round_work_table() const {
+    const auto* input = config_.lane_speculation.startup_depth_calibration.get();
+    return input && !input->key.device.empty() && cost_table_directory_from_env().has_value() &&
+        !cost_table_executable_identity().empty();
+}
 
 void CohortDecoder::calibrate_startup_rounds(bool work_pricing) {
     // Measure the actual production forward and its commit. Use short

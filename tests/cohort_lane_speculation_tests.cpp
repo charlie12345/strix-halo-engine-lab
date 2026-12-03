@@ -9,6 +9,7 @@
 //   4. One of two requests finishes: the survivor starts speculating; ids equal solo.
 //   5. Cancellation while speculating: the request ends cancelled at a step boundary, no window left open, the lane
 //      released.
+#include "strix/profile/decline.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
@@ -1910,6 +1911,23 @@ void test_startup_work_price_cache() {
     calibration->key.device = "fake-device-1";
     (void)exercise(false, capacity, 0.001, false);
     std::filesystem::remove_all(directory);
+    {
+        // No frozen table: the lever declines and nothing is timed (no clock-chosen verify depth at serve).
+        const ScopedEnv no_table("STRIX_COST_TABLE", "0");
+        auto& declines = strix::profile::process_declines();
+        declines.clear();
+        SpecBackend engine(capacity, false, false);
+        engine.native_drafts = true;
+        engine.physical_rows = engine.mixed_rows = 2U * capacity;
+        engine.report_physical_rows = true;
+        CohortDecoder decoder(engine, config);
+        decoder.calibrate_startup();
+        const auto rows = declines.snapshot();
+        check(engine.group_rows.empty() && std::ranges::any_of(rows, [](const auto& row) {
+                  return row.lever == "STRIX_SERVE_ROUND_WORK_PRICING" && row.reason == "no-frozen-cost-table";
+              }), "work pricing without a frozen cost table declines instead of timing startup trials");
+        declines.clear();
+    }
 }
 
 void test_round_proposer_deterministic(unsigned width) {

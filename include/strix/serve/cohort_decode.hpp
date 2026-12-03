@@ -1130,6 +1130,7 @@ private:
     void admit();
     void calibrate_startup_depth();
     void calibrate_startup_rounds(bool work_pricing = false);
+    [[nodiscard]] bool frozen_round_work_table() const;
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,

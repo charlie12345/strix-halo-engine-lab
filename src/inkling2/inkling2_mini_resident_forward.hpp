@@ -157,10 +157,10 @@ public:
     // commits. It receives the enqueue-ordered final hidden rows. The optional
     // validator consumes the completed reply after finish() and before commit.
     template <class Finalize = std::nullptr_t, class Validate = std::nullptr_t,
-              class Prepare = std::nullptr_t, class AfterSubmit = std::nullptr_t>
+              class Prepare = std::nullptr_t, class AfterSubmit = std::nullptr_t, class Submit = std::nullptr_t>
     void append(MiniResidentChunk chunk, MiniConstRows embeddings, MiniMutableRows output,
                 Finalize finalize = nullptr, Validate validate = nullptr,
-                Prepare prepare = nullptr, AfterSubmit after_submit = nullptr, bool stage = false) {
+                Prepare prepare = nullptr, AfterSubmit after_submit = nullptr, bool stage = false, Submit submit = nullptr) {
         if (!session_) throw std::logic_error("Mini contiguous append needs a session");
         session_->require_append(chunk);
         const auto activation_elements = mini_resident_activation_elements(chunk.rows);
@@ -186,14 +186,17 @@ public:
         auto& runtime = append_runtime(backend_);
         session_->append(runtime, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
             if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) prepare();
-            // A captured chunk (the one-row step, a verify window program) stores the DSpark taps at its device position
-            // (MiniForwardBackend::store_draft_tap): it takes the tap plane from position 0, not the capture's row.
-            bool capturing = false;
-            if constexpr (requires { runtime.capture_position(); }) capturing = runtime.capture_position() != nullptr;
-            else if constexpr (requires { runtime.capture_descriptor(); })
-                capturing = runtime.capture_descriptor() != nullptr;
-            ChunkForward<false> forward(*this, chunk, image_elements, capturing ? plane : taps);
-            forward.run(embeddings, output, visit_first_, visit_last_);
+            const auto work = [&] {
+                // A captured chunk with a device position binds the whole tap plane.
+                bool positioned = false;
+                if constexpr (requires { runtime.capture_position(); }) positioned = runtime.capture_position() != nullptr;
+                else if constexpr (requires { runtime.capture_descriptor(); })
+                    positioned = runtime.capture_descriptor() != nullptr;
+                ChunkForward<false> forward(*this, chunk, image_elements, positioned ? plane : taps);
+                forward.run(embeddings, output, visit_first_, visit_last_);
+            };
+            if constexpr (std::is_same_v<Submit, std::nullptr_t>) work();
+            else submit(work);
             if constexpr (!std::is_same_v<Finalize, std::nullptr_t>) finalize(chunk, MiniConstRows(output));
         }, [&] {
             if constexpr (!std::is_same_v<Validate, std::nullptr_t>) validate();

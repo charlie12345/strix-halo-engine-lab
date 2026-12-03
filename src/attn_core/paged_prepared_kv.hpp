@@ -281,7 +281,7 @@ Error enqueue_lanes(Append a, const Lanes& block, Stream stream);
 
 template <kv::Form Form>
 Error enqueue(Append a, Stream stream, const std::uint32_t* device_position = nullptr) {
-    if (!valid(a) || (device_position && a.count != 1U)) return invalid;
+    if (!valid(a)) return invalid;
     return enqueue_lanes<Form>(a, AppendRows{a.pages, a.first, device_position, 0U, a.count}, stream);
 }
 

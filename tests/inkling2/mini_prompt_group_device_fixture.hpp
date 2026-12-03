@@ -8,7 +8,7 @@
 // carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
-//       [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--taps | --slot0-taps | --dflash PATH]
+//       [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
@@ -20,6 +20,7 @@
 #include "inkling2/inkling2_mini_serve_options.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/resident_plan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -133,6 +134,23 @@ inline std::string difference(const MemberImage& a, const MemberImage& b) {
     return {};
 }
 
+inline std::uint64_t prefill_digest(const MemberImage& image) {
+    auto digest = serve::resident::kFnv64Offset;
+    const auto add = [&](auto values) {
+        const auto bytes = std::as_bytes(values);
+        if (!bytes.empty())
+            digest = serve::resident::fnv1a64({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, digest);
+    };
+    add(std::span(&image.top, 1U));
+    add(std::span(&image.committed, 1U));
+    add(std::span(image.scores));
+    add(std::span(image.kv));
+    add(std::span(image.history));
+    add(std::span(image.taps));
+    add(std::span(image.draft));
+    return digest;
+}
+
 inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
     std::vector<unsigned> rows;
     unsigned value = 0;
@@ -228,9 +246,11 @@ inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder&
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
                          bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
                          const std::string& dflash, ExpertImage expert_image, bool iu4_fallback, bool tensor_attention,
-                         bool phase_programs) {
+                         bool phase_programs, bool prefill_replay) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
+    if (prefill_replay && !serve::resident_prefill_graph())
+        throw std::invalid_argument("--prefill-replay requires STRIX_RESIDENT_PREFILL_GRAPH=1");
     chunk = std::min(chunk, context);
 #if defined(__HIPCC__)
     constexpr bool hip = true;
@@ -337,6 +357,10 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         return image;
     };
 
+    std::vector<std::vector<unsigned>> capture_prompts;
+    if (prefill_replay)
+        for (unsigned i = 0; i < n; ++i) capture_prompts.push_back(group_prompt(i + n, lengths[i]));
+
     // Solo arm: every prompt alone through the adapter.
     std::vector<MemberImage> solo(n);
     for (unsigned i = 0; i < n; ++i) {
@@ -346,6 +370,16 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
             if (const auto why = difference(bf16[i], solo[i]); !why.empty())
                 throw std::runtime_error("E4M3 attention changed prefill rows " + std::to_string(lengths[i]) + ": " + why);
         }
+        if (!prefill_replay) continue;
+        const auto before = decoder.prefill_graph_replays();
+        cohort.prefill(i, capture_prompts[i], true);
+        cohort.prefill(i, prompts[i], true);
+        const auto replays = decoder.prefill_graph_replays() - before;
+        if (lengths[i] > 1U && lengths[i] <= serve::kResidentPrefillGraphMaxRows && replays == 0U)
+            throw std::runtime_error("no singleton prefill graph replay for rows " + std::to_string(lengths[i]));
+        if (const auto why = difference(solo[i], read_member(i)); !why.empty())
+            throw std::runtime_error("singleton prefill replay differs in " + why);
+        std::cout << "prefill graph solo rows " << lengths[i] << " replays " << replays << ": identical\n";
     }
     std::vector<std::uint16_t> solo0;
     if (slot0_taps) {
@@ -396,6 +430,20 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     cohort.prefill_group(members);
     std::vector<MemberImage> group(n);
     for (const auto id : grouped) group[id] = read_member(static_cast<unsigned>(n + id));
+    if (prefill_replay) {
+        std::vector<serve::CohortPrompt> capture_members;
+        for (const auto id : grouped)
+            capture_members.push_back({static_cast<std::uint32_t>(n + id), capture_prompts[id], true});
+        const auto before = decoder.prefill_graph_replays();
+        cohort.prefill_group(capture_members);
+        cohort.prefill_group(members);
+        const auto replays = decoder.prefill_graph_replays() - before;
+        if (replays == 0U) throw std::runtime_error("no grouped prefill graph replay");
+        for (const auto id : grouped)
+            if (const auto why = difference(group[id], read_member(static_cast<unsigned>(n + id))); !why.empty())
+                throw std::runtime_error("grouped prefill replay differs in " + why);
+        std::cout << "prefill graph grouped members " << members.size() << " replays " << replays << ": identical\n";
+    }
     // The refused prompts run alone on the group arm's slots (the scheduler's solo prefill).
     for (unsigned i = 0; i < n; ++i) {
         if (std::ranges::find(grouped, i) != grouped.end()) continue;
@@ -471,7 +519,42 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         std::cout << "slot-zero-only capture: identical tap bytes\n";
     }
 
+    if (prefill_replay && paged && serve::resident_prefill_live_positions()) {
+        constexpr unsigned continuation_rows = 192U;
+        if (context < 256U || chunk < continuation_rows)
+            throw std::invalid_argument("the live-position fixture needs at least 256 context and a 192-row chunk");
+        const auto continuation = [&](unsigned slot, unsigned prefix_rows, unsigned variant) {
+            const auto prefix = group_prompt(variant, prefix_rows);
+            const auto suffix = group_prompt(variant + 1U, continuation_rows);
+            (void)decoder.prefill_slot_piece(slot, prefix, true, false);
+            MemberImage image;
+            image.top = decoder.prefill_slot_piece(slot, suffix, false, true);
+            image.scores.resize(decoder.logit_width());
+            decoder.read_slot_logits(0U, image.scores);
+            copy_image(decoder, slot, image);
+            if (lane_taps) image.taps = copy_taps(decoder, target.lane_taps(slot, image.committed), image.committed);
+            return image;
+        };
+        // The shape repeats while the device's live position and IDs change.
+        // Another slot runs the same split through a cold, eager binding.
+        const auto reference = continuation(n, 37U, n);
+        (void)continuation(0U, 11U, n + 1U);
+        (void)continuation(0U, 23U, n + 2U);
+        const auto before = decoder.prefill_graph_replays();
+        const auto replay = continuation(0U, 37U, n);
+        if (decoder.prefill_graph_replays() == before)
+            throw std::runtime_error("no replay across changed absolute prefill positions");
+        if (const auto why = difference(reference, replay); !why.empty())
+            throw std::runtime_error("live-position paged prefill differs in " + why);
+        std::cout << "prefill graph paged continuation at a changed position: identical\n";
+    }
+
     if (failures != 0) return 1;
+    for (unsigned i = 0; i < n; ++i) {
+        std::cout << "prefill graph identity member " << i << " rows " << lengths[i] << " top " << solo[i].top
+                  << " next " << solo_steps[0].top[i] << ' ' << solo_steps[1].top[i]
+                  << " digest " << std::hex << prefill_digest(solo[i]) << std::dec << '\n';
+    }
     std::cout << "prompt-group members " << grouped.size() << ": identical (first ids, last-row scores, K/V rows, "
               << "histories; " << n << " prompts, " << (n - grouped.size()) << " refused into solo)\n";
     return 0;
@@ -484,11 +567,11 @@ int main(int argc, char** argv) {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
                                         " [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
-                                        " [--taps | --slot0-taps | --dflash PATH]");
+                                        " [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
         bool screened = false, sliced = false, tensor_attention = false, phase_programs = false;
-        bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false;
+        bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false, prefill_replay = false;
         using strix::inkling2::test::ExpertImage;
         auto image = ExpertImage::checkpoint;
         std::string dflash;
@@ -506,6 +589,7 @@ int main(int argc, char** argv) {
                 image = option == "--nvfp4" ? ExpertImage::nvfp4 : ExpertImage::coda;
             }
             else if (option == "--iu4-fallback") iu4_fallback = true;
+            else if (option == "--prefill-replay") prefill_replay = true;
             else if (option == "--taps") lane_taps = true;
             else if (option == "--slot0-taps") slot0_taps = true;
             else if (option == "--dflash" && i + 1 < argc) { dflash = argv[++i]; lane_taps = true; }
@@ -516,7 +600,7 @@ int main(int argc, char** argv) {
         if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
         return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
                                                   paged, lane_taps, slot0_taps, dflash, image, iu4_fallback, tensor_attention,
-                                                  phase_programs);
+                                                  phase_programs, prefill_replay);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

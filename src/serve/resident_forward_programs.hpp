@@ -2,6 +2,7 @@
 
 #include "core/resident_row_plan.hpp"
 #include "serve/paged_attention_device.hpp"
+#include "serve/resident_prefill_programs.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
@@ -77,7 +78,8 @@ public:
     template <class Group>
     void prepare_paged_attention(std::span<const Group> groups, ResidentAppendKind kind, bool one_row_body,
                                  unsigned rows, unsigned capacity) {
-        if (groups.empty() || !groups.front().state->plan().paged() || capture_position() || cohort_capturing()
+        if (groups.empty() || !groups.front().state->plan().paged() ||
+            (!prefill_.capturing() && capture_position()) || cohort_capturing()
 #if !defined(__HIPCC__)
             || cohort_lanes_
 #endif
@@ -90,7 +92,41 @@ public:
                            kind == ResidentAppendKind::verify ? verify : decode;
         const bool pack = rows > 1U && (one_row_body ||
             std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows == 1U; }));
+        if (prefill_.capturing()) {
+            // Inline lane images may upload or bind current page allocations.
+            // The multi-row path below uses the physical slot's live device
+            // directory, with no affine run tied to an allocator generation.
+            if (pack) throw std::logic_error("packed page metadata in resident prefill capture");
+            clear_paged_attention();
+            return;
+        }
         paged_attention_.prepare(groups, phase, pack, capacity, stream_);
+    }
+
+    [[nodiscard]] ResidentPrefillPrograms::Pass prefill_pass(unsigned rows, unsigned members,
+                                                           const char* model, bool active = true,
+                                                           const char* segment = "forward") {
+        return {prefill_, stream_, rows, members, model, active &&
+            (resident_prefill_graph() || resident_prefill_pinned() ||
+             resident_prefill_receipt() || resident_prefill_events()), segment};
+    }
+
+    [[nodiscard]] bool prefill_active() const noexcept { return prefill_.active(); }
+    [[nodiscard]] std::uint64_t prefill_graph_replays() const noexcept { return prefill_.replays(); }
+
+    [[nodiscard]] std::optional<unsigned> prefill_program_format() const noexcept {
+        if (!prefill_.active() || !resident_prefill_graph() || !model_.host_taps_off() || !model_.stable_weights())
+            return std::nullopt;
+        return model_.prefill_program_format();
+    }
+
+    template <class Work>
+    void run_prefill_body(const ResidentPrefillProgramKey* key, const std::uint32_t* positions, Work&& work) {
+        prefill_.run(stream_, key, positions, std::forward<Work>(work));
+    }
+
+    [[nodiscard]] const std::uint32_t* prefill_capture_position(unsigned offset = 0U) const noexcept {
+        return prefill_.capture_position(offset);
     }
 
     void set_step_token(std::optional<unsigned> token) { step_token_ = token; }
@@ -252,7 +288,7 @@ public:
     [[nodiscard]] const std::uint32_t* capture_position() const noexcept {
         if (const auto* step = graph_.capture_descriptor()) return &step->position;
         if (window_lanes_) return window_position_;
-        return nullptr;
+        return prefill_capture_position();
     }
 
     // Verify window program: the K rows of one staged verify window of one sequence (StepBlock row r = the window's row r:
@@ -525,13 +561,25 @@ public:
                 [&](auto staging, auto copy) {
                     copy(staging.first(active), status.data());
                     if (auxiliary) copy(staging.last(1U), auxiliary);
-                }, head);
+                }, head, [&] { prefill_.mark_status(); });
             decode_overlap_->prepare_next();
             const auto reply = decode_readback_.receive();
             model_.validate_finish(reply.first(active), auxiliary ? reply.back() : 0U);
             return;
         }
         head();
+        if (prefill_.active() && resident_prefill_pinned()) {
+            const auto* auxiliary = model_.auxiliary_status();
+            if (decode_readback_.reserve(model_.status_capacity() + 1U)) {
+                decode_readback_.submit(stream_, active + (auxiliary != nullptr), [&](auto staging, auto copy) {
+                    copy(staging.first(active), status.data());
+                    if (auxiliary) copy(staging.last(1U), auxiliary);
+                }, DeviceDecodeReadback::NoMainWork{}, [&] { prefill_.mark_status(); });
+                const auto reply = decode_readback_.receive();
+                model_.validate_finish(reply.first(active), auxiliary ? reply.back() : 0U);
+                return;
+            }
+        }
         std::array<unsigned, Model::inline_status_words> storage{};
         if (active > storage.size() && host_flags_.size() < active) host_flags_.resize(active);
         const auto flags = active > storage.size() ? std::span<unsigned>(host_flags_).first(active) : std::span<unsigned>(storage).first(active);
@@ -540,6 +588,7 @@ public:
         if (const auto* auxiliary = model_.auxiliary_status())
             device::native::copy(&auxiliary_failure, auxiliary, sizeof(auxiliary_failure),
                                  device::native::device_to_host, stream_);
+        prefill_.mark_status();
         device::native::synchronize(stream_);
         model_.validate_finish(flags, auxiliary_failure);
     }
@@ -562,6 +611,7 @@ private:
     std::optional<unsigned> step_token_;
     std::vector<unsigned> host_flags_;
     DeviceDecodeReadback decode_readback_;
+    ResidentPrefillPrograms prefill_;
     ResidentPagedAttention paged_attention_;
     DecodeOverlap* decode_overlap_ = nullptr;
     const Advance* step_advance_ = nullptr;

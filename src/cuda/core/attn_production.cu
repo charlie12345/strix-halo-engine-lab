@@ -1044,7 +1044,7 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& d, const Prepar
                                            const std::uint32_t* device_position, PreparedPagedRowSplit row_split, bool kv_written) {
     namespace pk = attn_core::paged_kv;
     const pk::Append append{pages, k, v, first, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped, failure};
-    if (!pk::valid(append) || prepared.bidirectional || (device_position && rows != 1U) ||
+    if (!pk::valid(append) || prepared.bidirectional ||
         !admits_paged_row_split(d, prepared, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, prepared, q, first, rows, out, FlashPipe::pad2))
         return cudaErrorInvalidValue;

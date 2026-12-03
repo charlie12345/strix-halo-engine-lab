@@ -1682,6 +1682,21 @@ private:
     friend Programs;
     static constexpr std::size_t inline_status_words = (1U + kMiniMaxVerifyRows) * kLogicalVisits;
     static constexpr const char* name = "inkling2";
+    // Bind only the resident incumbent images. Request-scoped alternate
+    // projections keep their own eager launch and arithmetic selection.
+    [[nodiscard]] std::optional<unsigned> prefill_program_format() const noexcept {
+        if (lowbit_chunk() || integer_prefill() || moe_w4a4_bound() || dense_a4w4_selected() ||
+            weights_.has_alternate_experts() || route_prune_) return std::nullopt;
+#if defined(__HIPCC__)
+        const bool extra_image = moe_nan_seen_.has_value();
+#else
+        if (prompt_fp8_chunk()) return std::nullopt;
+        const bool extra_image = attention_projected_bias_;
+#endif
+        return unsigned{grouped_prefill_} | (unsigned{prepared_round_fold_} << 1U) |
+               (unsigned{wide_served_rows_} << 2U) | (unsigned{packed_prompt_projections_} << 3U) |
+               (unsigned{extra_image} << 4U);
+    }
     [[nodiscard]] bool stable_weights() const noexcept { return !cold_load_; }
     [[nodiscard]] bool admits_window_rows([[maybe_unused]] unsigned rows, bool taped) const noexcept {
 #if defined(__HIPCC__)

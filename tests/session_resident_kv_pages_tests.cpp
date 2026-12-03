@@ -208,7 +208,7 @@ struct HostBuffer {
     std::vector<T> values;
 };
 
-void shared_page_directory() {
+void shared_page_directory(bool coalesce) {
     namespace paged = strix::attn::kv_grouped_rows;
     constexpr auto block_rows = paged::prefix_page_rows;
     struct Plan {
@@ -220,8 +220,10 @@ void shared_page_directory() {
     Plan plan;
     using Directory = ResidentRowPages<Plan, HostBuffer>;
     bool fail_upload = false;
+    std::vector<std::size_t> upload_sizes;
     const auto upload = [&](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
         if (fail_upload) throw std::runtime_error("upload");
+        upload_sizes.push_back(host.size());
         std::ranges::copy(host, device.begin());
     };
     unsigned copies = 0U;
@@ -229,11 +231,12 @@ void shared_page_directory() {
         ++copies;
         std::ranges::copy(source, target.begin());
     };
-    Directory producer(plan, upload, copy), consumer(plan, upload, copy);
+    Directory producer(plan, upload, copy, coalesce), consumer(plan, upload, copy, coalesce);
     auto view = [](Directory& owner, std::size_t group) {
         return paged::Pages{owner.planes().page_table + group, 0U, 32U, {}, paged::prefix_page_rows};
     };
     producer.ensure(0U, 32U);
+    assert(upload_sizes == (coalesce ? std::vector<std::size_t>{6U} : std::vector<std::size_t>{2U, 2U}));
     for (unsigned row = 0; row < 32U; ++row)
         *view(producer, 0U).row(row, false, 2U) = static_cast<std::uint8_t>(row + 1U);
     *view(producer, 4U).row(8U, true, 2U) = 91U;
@@ -276,6 +279,24 @@ void shared_page_directory() {
     assert(*view(consumer, 0U).row(31U, false, 2U) == 32U);
 }
 
+void sparse_dirty_directory() {
+    struct Plan {
+        std::array<RowPageGroup, 2> groups{{{1024U, 0U, 64U, 16U}, {32U, 64U, 64U, 16U}}};
+        [[nodiscard]] auto page_groups() const { return std::span(groups); }
+        [[nodiscard]] std::size_t page_entries() const { return 66U; }
+    };
+    const Plan plan;
+    std::vector<std::size_t> sizes;
+    ResidentRowPages<Plan, HostBuffer> pages(plan, [&](auto host, auto device) {
+        sizes.push_back(host.size());
+        std::ranges::copy(host, device.begin());
+    }, {}, true);
+    pages.ensure(0U, 16U);
+    assert((sizes == std::vector<std::size_t>{1U, 1U}));
+    const auto table = pages.planes().page_table;
+    assert(table[0] != 0U && table[64] != 0U && table[1] == 0U && table[65] == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -283,7 +304,9 @@ int main() {
     sliding_admission_and_concurrency();
     logical_masks_and_split();
     step_metadata();
-    shared_page_directory();
+    shared_page_directory(false);
+    shared_page_directory(true);
+    sparse_dirty_directory();
     using strix::serve::resident_prefix_budget;
     assert(resident_prefix_budget(true, 16U, 256U, 256U, 0U, 0U, 32U, 4U, 0U) == 12U);
     assert(resident_prefix_budget(true, 16U, 256U, 256U, 0U, 132U, 32U, 4U, 0U) == 4U);

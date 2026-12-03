@@ -12,6 +12,7 @@
 #include "strix/numeric/bf16_bits.hpp"
 
 #include <chrono>
+#include <numeric>
 
 namespace strix::serve {
 
@@ -69,8 +70,11 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       draft_taps_(capture_draft_taps ? TapPlan::elements(max_positions) : 0U),
       tape_rows_(std::min(verify_limit_, verify_rows) > 1U ? std::min(verify_limit_, verify_rows) : 0U),
       convolution_tape_(std::size_t{tape_rows_} * layout_.convolution_row_elements()),
-#if !defined(__HIPCC__)
-      token_ids_(max_rows_),
+#if defined(__HIPCC__)
+      token_ids_(resident_prefill_pinned() ? max_rows_ : 0U),
+#else
+      token_ids_(max_rows_ + (layout_.paged() && resident_prefill_live_positions() ?
+                              std::min(max_rows_, kResidentPrefillGraphMaxRows) : 0U)),
 #endif
       weights_(measure_startup("weights_upload", [&] {
           return weight_storage_.upload(stream_.get(), controller_one_plane, lowbit,
@@ -210,7 +214,7 @@ void ResidentDecoder<Binding>::allocate_slots(unsigned slots) {
                 staging->publish(host, device.data());
             };
         }
-        slots_.push_back(std::make_unique<Slot>(layout_, std::move(upload), copy));
+        slots_.push_back(std::make_unique<Slot>(layout_, std::move(upload), copy, resident_prefill_pinned()));
     }
     while (cohort_tap_rows_ != 0U && slot_draft_taps_.size() + 1U < slots_.size())
         slot_draft_taps_.push_back(std::make_unique<device::native::Buffer<std::uint16_t>>(
@@ -408,14 +412,14 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
     split_score_rows_ = 0U;
 #endif
     pending_scores_ = {};  // every forward below rewrites hidden_ (a lone prefill drops it the same way)
-    if (scored != 0U && !group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * Model::hidden_width);
     backend_.programs().set_step_token(std::nullopt);
     // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
     const auto heads = static_cast<unsigned>(scored);
     const bool screened = screen_matches(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
         resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U), true, false, false);
-    const bool batch_screened = whole_group && sliced_prefill_group_ && screened && head_policy().screen_matches(heads) &&
-        scored <= screen_->max_lanes();
+    const bool pinned = resident_prefill_pinned();
+    const bool batch_screened = whole_group && (sliced_prefill_group_ || pinned) && screened &&
+        head_policy().screen_matches(heads) && scored <= screen_->max_lanes();
 #if defined(__HIPCC__)
     // Collect each prompt's final activation, then project the full W6 head over the group.
     const bool batch_full = whole_group && !batch_screened && has_w6_head() &&
@@ -425,6 +429,8 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
     const bool batch_full = tensor_head_preferred(heads) &&
         (policy.retain_bf16() || (heads > 1U && policy.fixed_int8()));
 #endif
+    const bool batch_reply = pinned && whole_group && !screened && !batch_full;
+    if (scored != 0U && !batch_reply && !group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * Model::hidden_width);
     std::size_t shared_passes = 0U, slices = 0U;
     for (const auto& pass : passes) {
         shared_passes += pass.size() > 1U ? 1U : 0U;
@@ -441,14 +447,17 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
         }
         const auto embeddings = embeddings_.span().first(std::size_t{total} * Model::hidden_width);
         const auto hidden = hidden_.span().first(embeddings.size());
+        auto scope = backend_.programs().prefill_pass(total, static_cast<unsigned>(pass.size()), Model::model_id);
         backend_.set_packed_prompt_projections(sliced_prefill_group_);
         try {
             // A whole-prompt pass shares one expert CSR across the concatenated
             // rows. Each stateful stage still receives the member's own chunk.
             Forward forward(backend_, workspace(nullptr, GroupTapCapture::prefill));
-            forward.append_batch(groups_, total, embeddings, hidden, [&] {
-                embed(pass_ids_, embeddings, total, ResidentAppendKind::prefill);
-            }, [](ConstRows) {}, [] {});
+            forward.append_batch(groups_, total, embeddings, hidden, [] {}, [](ConstRows) {}, [] {},
+                [&](const auto& work) {
+                    embed(pass_ids_, embeddings, total, ResidentAppendKind::prefill);
+                    run_prefill_body(groups_, total, true, nullptr, work);
+                });
         } catch (...) {
             backend_.set_packed_prompt_projections(false);
             backend_.programs().abandon_capture();
@@ -462,8 +471,9 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
             if (!chunks[member].final || slice.offset + slice.rows != rows[member]) continue;
             const auto m = score_rows[member];
             const float* input = hidden_.data() + (at - 1U) * Model::hidden_width;
-            device::native::copy(group_heads_->data() + m * Model::hidden_width, input, std::size_t{Model::hidden_width} * sizeof(float),
-                           device::native::device_to_device, stream_.get());
+            if (!batch_reply)
+                device::native::copy(group_heads_->data() + m * Model::hidden_width, input, std::size_t{Model::hidden_width} * sizeof(float),
+                                     device::native::device_to_device, stream_.get());
             if (batch_screened || batch_full) continue;
             if (screened) {
 #if defined(__HIPCC__)
@@ -481,30 +491,38 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
                 const auto row_scores = logits_.span().subspan(
                     ::strix::head::logit_row_offset(static_cast<unsigned>(m), kLogitPitch), Model::output_vocabulary);
                 project_head(input, row_scores, true);
+                if (batch_reply) continue;
                 greedy_.enqueue(row_scores, stream_.get());
             }
             device::native::synchronize(stream_.get());
             tops[m] = checked_token(greedy_, 0U);
         }
     }
-    if (batch_screened || batch_full) {
+    if (batch_screened || batch_full || batch_reply) {
+        auto scope = backend_.programs().prefill_pass(heads, heads, Model::model_id, true, "group-head");
+        scope.mark(ResidentPrefillEvents::forward_end);
+        if (batch_reply) {
+            greedy_.enqueue_rows(logits_.span(), heads, kLogitPitch, stream_.get());
+        } else {
 #if defined(__HIPCC__)
-        if (batch_screened) {
-            enqueue_screened_rows(group_heads_->data(), heads, greedy_);
-        } else {
-            const auto scores = logits_.span().first(std::size_t{heads} * kLogitPitch);
-            project_head_rows(group_heads_->data(), heads, scores);
-            greedy_.enqueue_rows(scores, heads, kLogitPitch, stream_.get());
-        }
+            if (batch_screened) {
+                enqueue_screened_rows(group_heads_->data(), heads, greedy_);
+            } else {
+                const auto scores = logits_.span().first(std::size_t{heads} * kLogitPitch);
+                project_head_rows(group_heads_->data(), heads, scores);
+                greedy_.enqueue_rows(scores, heads, kLogitPitch, stream_.get());
+            }
 #else
-        if (batch_screened) {
-            enqueue_screened_rows(group_heads_->data(), heads, greedy_);
-        } else {
-            const auto scores = logits_.span().first(std::size_t{heads} * kLogitPitch);
-            project_cuda_cohort_scores(group_heads_->data(), heads, scores, true);
-            greedy_.enqueue_rows(scores, heads, kLogitPitch, stream_.get());
-        }
+            if (batch_screened) {
+                enqueue_screened_rows(group_heads_->data(), heads, greedy_);
+            } else {
+                const auto scores = logits_.span().first(std::size_t{heads} * kLogitPitch);
+                project_cuda_cohort_scores(group_heads_->data(), heads, scores, true);
+                greedy_.enqueue_rows(scores, heads, kLogitPitch, stream_.get());
+            }
 #endif
+        }
+        scope.mark(ResidentPrefillEvents::status_end);
         device::native::synchronize(stream_.get());
         for (std::size_t m = 0; m < members; ++m) {
             tops[m] = checked_token(greedy_, m);
@@ -1438,12 +1456,34 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
 
 template <class Binding>
 void ResidentDecoder<Binding>::embed(std::span<const unsigned> ids, MutableRows output, unsigned rows, ResidentAppendKind kind,
-           unsigned decode_cohort_width) {
+           unsigned decode_cohort_width, std::optional<unsigned> prefill_position) {
     const auto table = Model::embed(weights_);
     const auto gain = Model::embed_norm(weights_);
     // During a step-graph capture the token comes from the device descriptor.
     const auto* step = backend_.programs().capture_descriptor();
     backend_.start_chunk(rows, kind, decode_cohort_width);
+    bool staged_ids = false;
+    if (kind == ResidentAppendKind::prefill && backend_.programs().prefill_active() && resident_prefill_pinned()) {
+        if (!std::exchange(prefill_token_upload_attempted_, true)) {
+            try {
+                prefill_token_upload_.emplace(token_ids_.span().size(), stream_.get());
+            } catch (const std::runtime_error&) {
+                // Allocation refusal leaves the usual embedding submission available.
+                (void)device::native::take_last_error();
+            }
+        }
+        if (prefill_position) {
+            prefill_input_.resize(ids.size() * 2U);
+            std::ranges::copy(ids, prefill_input_.begin());
+            auto positions = std::span(prefill_input_).subspan(ids.size());
+            std::iota(positions.begin(), positions.end(), *prefill_position);
+            ids = prefill_input_;
+        }
+        if (prefill_token_upload_) {
+            prefill_token_upload_->publish(ids, token_ids_.data());
+            staged_ids = true;
+        }
+    }
 #if defined(__HIPCC__)
     if (const auto* row_table = backend_.programs().captured_cohort_table()) {
         backend_.check(core::enqueue_hip_bf16_embedding_step<Model::hidden_width>(table.data(), row_table, output.data(),
@@ -1455,6 +1495,9 @@ void ResidentDecoder<Binding>::embed(std::span<const unsigned> ids, MutableRows 
     } else if (step) {
         core::enqueue_hip_bf16_embedding_device_row(table, Model::vocabulary, Model::hidden_width, &step->token,
                                                     output, stream_.get());
+    } else if (staged_ids) {
+        backend_.check(core::enqueue_hip_bf16_embedding_device_rows<Model::hidden_width>(
+            table.data(), token_ids_.data(), output.data(), rows, stream_.get()));
     } else {
         Model::embed_hip(table, ids, output, stream_.get());
     }
@@ -1469,7 +1512,7 @@ void ResidentDecoder<Binding>::embed(std::span<const unsigned> ids, MutableRows 
                                                     stream_.get()));
         return;
     }
-    if (!step) {
+    if (!step && !staged_ids) {
         // The caller's token span can be pageable.
         device::native::copy(token_ids_.data(), ids.data(), ids.size_bytes(), device::native::host_to_device, stream_.get());
     }
@@ -1651,6 +1694,10 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                               bool scores_read, std::span<float> gate_head_scores) {
     static_assert(std::is_same_v<unsigned, std::uint32_t>);
     const auto rows = static_cast<unsigned>(ids.size());
+    const bool prefill = kind == ResidentAppendKind::prefill;
+    auto prefill_scope = backend_.programs().prefill_pass(rows, 1U, Model::model_id, prefill);
+    const bool live_positions = prefill && layout_.paged() && !splice &&
+        rows > 1U && rows <= kResidentPrefillGraphMaxRows && resident_prefill_live_positions();
     const auto elements = ids.size() * Model::hidden_width;
     const auto embeddings = embeddings_.span().first(elements);
     reserve_staged_logits(host_logits.size());
@@ -1824,7 +1871,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 else for (std::size_t row = 0; row < verify_top.size(); ++row)
                     verify_top[row] = checked_token(greedy, row);
             }, [&] {
-                embed(ids, embeddings, rows, kind);
+                const auto position = live_positions ? std::optional{state.committed()} : std::nullopt;
+                embed(ids, embeddings, rows, kind, 0U, position);
                 if (splice && !splice->empty()) splice_rows(*splice, embeddings);
             }, [&] {
                 // The optional host reply buffer can grow between calls.
@@ -1837,7 +1885,15 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                                    std::size_t{Model::output_vocabulary} * sizeof(float),
                                    device::native::device_to_host, stream_.get());
                 }
-            }, !verify_top.empty());
+            }, !verify_top.empty(), [&](const auto& work) {
+                if (!prefill || (splice && !splice->empty())) {
+                    work();
+                    return;
+                }
+                const AppendGroup group{&state, {state.committed(), rows}};
+                const auto* positions = live_positions ? token_ids_.data() + rows : nullptr;
+                run_prefill_body(std::span(&group, 1U), rows, false, positions, work);
+            });
     } catch (...) {
         backend_.programs().abandon_capture();
         state.drain_or_poison([&] { device::native::synchronize(stream_.get()); });

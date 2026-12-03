@@ -69,8 +69,9 @@ public:
 
     [[nodiscard]] DeviceSideStream& side_stream() noexcept { return side_; }
 
-    template <class Enqueue, class MainWork>
-    void submit(device::native::Stream stream, std::size_t words, Enqueue enqueue, MainWork main_work) {
+    template <class Enqueue, class MainWork, class BeforeFence = NoMainWork>
+    void submit(device::native::Stream stream, std::size_t words, Enqueue enqueue, MainWork main_work,
+                BeforeFence before_fence = {}) {
         if (pending_ || !storage_ || words > words_) throw std::logic_error("decode readback: invalid submission");
         stream_ = stream;
         pending_ = true;
@@ -88,6 +89,7 @@ public:
                 main_work();
                 transfer(stream);
             }
+            before_fence();
             device::native::check(STRIX_SERVE_RT(EventRecord)(event_, stream), "record decode reply");
         } catch (...) {
             drain_on_error();
@@ -100,6 +102,7 @@ public:
         try {
             // Wait for this reply, including mapped picks, even when compute
             // has already been submitted beyond the recorded event.
+            const device::native::TransferWait wait;
             device::native::check(STRIX_SERVE_RT(EventSynchronize)(event_), "wait for decode reply");
         } catch (...) {
             drain_on_error();

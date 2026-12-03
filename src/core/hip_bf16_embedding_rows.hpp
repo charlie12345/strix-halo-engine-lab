@@ -50,6 +50,14 @@ static __global__ void bf16_embedding_device_rows_kernel(const std::uint16_t* ta
     for (unsigned c = 0; c < Streams; ++c) out[(static_cast<std::size_t>(r) * Streams + c) * Width + d] = value;
 }
 
+template <unsigned Width>
+hipError_t enqueue_hip_bf16_embedding_device_rows(const std::uint16_t* table, const std::uint32_t* ids,
+                                                 float* output, unsigned rows, hipStream_t stream) {
+    bf16_embedding_device_rows_kernel<Width, 1U><<<dim3((Width + 255U) / 256U, rows), dim3(256U), 0, stream>>>(
+        table, ids, output);
+    return hipGetLastError();
+}
+
 template <unsigned Width, class Input>
 static __global__ void bf16_embedding_step_kernel(const std::uint16_t* table, const Input* input, float* out) {
     const unsigned row = blockIdx.y, column = blockIdx.x * 256U + threadIdx.x;

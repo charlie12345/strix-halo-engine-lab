@@ -277,9 +277,10 @@
         }
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto launch = [&](const auto& window) {
+                const auto* position = programs_.prefill_capture_position(window.first_position - group.chunk.first_position);
                 return enqueue_mini_cuda_attention(visit, window, group.state.kv, stream_,
-                                                   cuda_core::FlashPipe::pad2, failure, device_position, kv_write.written,
-                                                   paged_split);
+                                                   cuda_core::FlashPipe::pad2, failure, position ? position : device_position,
+                                                   kv_write.written, paged_split);
             };
             return attn_core::for_each_prepared_gqa_window<MiniPreparedGqaShape>(
                 image_of(group, base), route_.attention_rows, adapter.success, launch);

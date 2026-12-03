@@ -9,7 +9,10 @@
 #define STRIX_DEVICE_RT(name) cuda##name
 #endif
 
+#include <array>
+#include <chrono>
 #include <cstddef>
+#include <utility>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -85,6 +88,8 @@ inline void check_device_allocation(Status status, const char* operation) {
                           out_of_memory, RuntimeOperation::device_allocation);
 }
 
+inline Status take_last_error() noexcept { return STRIX_DEVICE_RT(GetLastError)(); }
+
 inline int current_device() {
     int device{};
     check(STRIX_DEVICE_RT(GetDevice)(&device), "get device");
@@ -104,9 +109,67 @@ inline MemoryInfo memory_info() {
     return result;
 }
 
+// Optional host-side work accounting for a serial submission scope. The time
+// inside MemcpyAsync includes any implicit blocking done by the runtime.
+struct TransferStats {
+    using Clock = std::chrono::steady_clock;
+    enum Direction : unsigned { upload, download, local, other, directions };
+    struct Copies {
+        std::size_t calls{};
+        std::size_t bytes{};
+        Clock::duration host_time{};
+    };
+    std::array<Copies, directions> copies{};
+    std::size_t waits{};
+    Clock::duration wait_time{};
+};
+
+namespace transfer_detail {
+inline thread_local TransferStats* current{};
+}
+
+class TransferScope {
+public:
+    explicit TransferScope(TransferStats* stats) noexcept
+        : previous_(std::exchange(transfer_detail::current, stats)) {}
+    ~TransferScope() { transfer_detail::current = previous_; }
+    TransferScope(const TransferScope&) = delete;
+    TransferScope& operator=(const TransferScope&) = delete;
+private:
+    TransferStats* previous_;
+};
+
+class TransferWait {
+public:
+    TransferWait() noexcept : stats_(transfer_detail::current) {
+        if (stats_) start_ = TransferStats::Clock::now();
+    }
+    ~TransferWait() {
+        if (!stats_) return;
+        ++stats_->waits;
+        stats_->wait_time += TransferStats::Clock::now() - start_;
+    }
+private:
+    TransferStats* stats_;
+    TransferStats::Clock::time_point start_{};
+};
+
 inline void copy(void* destination, const void* source, std::size_t bytes, CopyKind kind, Stream stream) {
-    if (bytes != 0U)
-        check(STRIX_DEVICE_RT(MemcpyAsync)(destination, source, bytes, kind, stream), "device copy");
+    if (bytes == 0U) return;
+    if (auto* stats = transfer_detail::current) {
+        const auto start = TransferStats::Clock::now();
+        const auto status = STRIX_DEVICE_RT(MemcpyAsync)(destination, source, bytes, kind, stream);
+        const auto direction = kind == host_to_device ? TransferStats::upload :
+            kind == device_to_host ? TransferStats::download :
+            kind == device_to_device ? TransferStats::local : TransferStats::other;
+        auto& copy = stats->copies[direction];
+        ++copy.calls;
+        copy.bytes += bytes;
+        copy.host_time += TransferStats::Clock::now() - start;
+        check(status, "device copy");
+        return;
+    }
+    check(STRIX_DEVICE_RT(MemcpyAsync)(destination, source, bytes, kind, stream), "device copy");
 }
 
 inline void clear(void* destination, std::size_t bytes, Stream stream) {
@@ -124,7 +187,10 @@ private:
     Stream stream_{};
 };
 
-inline void synchronize(Stream stream) { check(STRIX_DEVICE_RT(StreamSynchronize)(stream), "synchronize stream"); }
+inline void synchronize(Stream stream) {
+    const TransferWait wait;
+    check(STRIX_DEVICE_RT(StreamSynchronize)(stream), "synchronize stream");
+}
 
 // Record without submitting. A declined recording always exits capture mode and destroys
 // its unfinished graph before the serial owner may enter the eager path.
@@ -251,6 +317,9 @@ public:
         return try_launch_bound(stream, rows, Descriptor{}, work, StepDescriptorUpload::resident, row_limit);
     }
 
+    void count_node_kinds() noexcept { count_kinds_ = true; }
+    [[nodiscard]] const GraphNodeCounts& node_kinds() const noexcept { return node_kinds_; }
+
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
     [[nodiscard]] const exec::StepGraphSubmissions& submissions() const noexcept { return submissions_; }
 
@@ -351,7 +420,8 @@ private:
         const auto graph = record_step_graph(stream, capturing_, capture);
         if (!graph) return false;
         std::size_t count{};
-        const bool instantiated = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident) &&
+        const bool instantiated = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident,
+                                                          count_kinds_ ? &node_kinds_ : nullptr) &&
                                   instantiate(graph, rows);
         (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
         if (instantiated) {
@@ -372,6 +442,7 @@ private:
         if (exec_) (void)STRIX_DEVICE_RT(GraphExecDestroy)(exec_);
         exec_ = nullptr;
         nodes_ = 0;
+        node_kinds_ = {};
     }
 
     session::StepReplayPolicy policy_;
@@ -382,6 +453,8 @@ private:
     bool capturing_{};
     unsigned instantiations_{};
     std::size_t nodes_{};
+    GraphNodeCounts node_kinds_;
+    bool count_kinds_{};
     exec::StepGraphSubmissions submissions_;
     exec::GraphRouteCounter route_counter_;
 };

@@ -256,6 +256,8 @@ struct PreparedPagedRowSplit {
     bool pack_queries{};
 };
 
+// A device position supplies the first live row of this fixed-width page
+// append. The owner must validate that the entire live range is mapped.
 cudaError_t append_attention_prepared_paged(const AttentionDims& dims, const PreparedBf16Flash& prepared,
                                            const float* q, const float* k, const float* v,
                                            attn::kv_grouped_rows::Pages pages, kv::Form form,

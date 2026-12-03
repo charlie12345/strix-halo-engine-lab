@@ -13,6 +13,7 @@
 #include "strix/serve/resident_decode_step.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
+#include "serve/resident_upload.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "serve/resident_head.hpp"
 #include "serve/resident_attention_split.hpp"
@@ -809,6 +810,10 @@ public:
 
     void prefill_group_chunks(std::span<const serve::CohortPrompt> chunks, std::span<unsigned> tops,
                               bool whole_group = false);
+
+    [[nodiscard]] std::uint64_t prefill_graph_replays() const noexcept {
+        return backend_.programs().prefill_graph_replays();
+    }
 
     // Grouped emits-first prefill (serve::FixedKvCohort::prefill_group, serve::plan_prefill_group): whole waiting prompts
     // run their layers as ONE work, so every dense matrix and routed expert is read once for all members' rows.
@@ -2053,8 +2058,32 @@ private:
         return true;
     }
 
+    template <class Work>
+    void run_prefill_body(std::span<const AppendGroup> groups, unsigned rows, bool grouped,
+                          const std::uint32_t* positions, Work&& work) {
+        auto& programs = backend_.programs();
+        const auto format = programs.prefill_program_format();
+        if (!format || rows < 2U || rows > kResidentPrefillGraphMaxRows ||
+            groups.size() > kResidentPrefillGraphMaxMembers || layout_.host_kv_elements_per_plane() != 0U) {
+            programs.run_prefill_body(nullptr, nullptr, std::forward<Work>(work));
+            return;
+        }
+        ResidentPrefillProgramKey key{
+            .rows = rows, .members = static_cast<unsigned>(groups.size()),
+            .kv_form = static_cast<unsigned>(layout_.kv_form()),
+            .first_visit = grouped ? 0U : visit_first_, .last_visit = grouped ? Model::visits : visit_last_,
+            .format = *format, .grouped = grouped, .live_positions = positions != nullptr};
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            const auto taps = bound_draft_taps(group.state);
+            key.lanes[i] = {group.state, taps.data(), taps.size(),
+                            positions ? 0U : group.chunk.first_position, group.chunk.rows};
+        }
+        programs.run_prefill_body(&key, positions, std::forward<Work>(work));
+    }
+
     void embed(std::span<const unsigned> ids, MutableRows output, unsigned rows, ResidentAppendKind kind,
-               unsigned decode_cohort_width = 0U);
+               unsigned decode_cohort_width = 0U, std::optional<unsigned> prefill_position = {});
 
     // Provided rows of one chunk: staged on the device, widened over the looked-up rows, then normalized with
     // the embed_norm gain (the same RMS launch the HIP token rows take). Prefill only: never inside a capture.
@@ -2452,9 +2481,10 @@ private:
     std::optional<device::native::Buffer<float>> tap_row_, tap_logits_;
     unsigned tape_rows_;
     device::native::Buffer<float> convolution_tape_;
-#if !defined(__HIPCC__)
     device::native::Buffer<std::uint32_t> token_ids_;
-#endif
+    std::optional<ResidentUpload<std::uint32_t>> prefill_token_upload_;
+    std::vector<std::uint32_t> prefill_input_;
+    bool prefill_token_upload_attempted_{};
     Weights weights_;
 #if defined(__HIPCC__)
     // One immutable target image for consumers of the raw proposal head.

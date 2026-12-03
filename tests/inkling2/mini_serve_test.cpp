@@ -1461,6 +1461,26 @@ void profile_parity() {
             }
         }
     }
+    // Compare the entry-point resolvers after startup, with a 64-slot server
+    // and a one-lane CLI using different extents inside the same pack band.
+    for (const char* setting : {"0", "sp4t-attn"}) {
+        set_env("STRIX_INK_LOWBIT_HEAD", setting);
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+                               "--context", "8192", "--slots", "64"};
+        loaded.reset();
+        require(factory->create(selection) && loaded, "64-slot HIP server for CLI decode parity");
+        auto cli = parse_cli("fast", "hip", {"1", "--generate", "256", "--speculation", "off"}).weights;
+        auto server = loaded->weight_options;
+        const mini::MiniPromptExecution run{"gfx1151 test product", 8192U, 128U, "hip"};
+        const auto cli_cell = mini::mini_request_lowbit_head(cli, "gfx1151", run, 1U, 257U, true);
+        const auto server_cell = mini::mini_serve_decode_weights(server, "gfx1151", {8192U, 64U}, run, true);
+        const strix::weight::WeightLoadScope scope{strix::weight::Backend::hip, "gfx1151", {}, {}, {}, {}};
+        const auto cli_load = mini::resolve_mini_resident_weight_load(strix::profile::Name::fast, cli, scope, {257U, 1U});
+        const auto server_load = mini::resolve_mini_resident_weight_load(strix::profile::Name::fast, server, scope, {8192U, 64U});
+        require(cli_cell.value == server_cell.value && cli_load.storage == server_load.storage &&
+                    cli_load.head_storage == server_load.head_storage && cli_load.gate_storage == server_load.gate_storage,
+                "CLI and 64-slot server bind identical decode weight roles for the explicit arm");
+    }
     set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     set_env("STRIX_HIP_SP4_BATCH_DENSE", "1");
     for (const auto* tier : {"exact", "fast", "turbo"}) {

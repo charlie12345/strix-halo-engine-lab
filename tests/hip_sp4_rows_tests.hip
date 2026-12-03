@@ -160,6 +160,27 @@ void check_rows(std::mt19937& rng) {
     dy1.download(row);
     if (std::memcmp(got.data(), row.data(), n * sizeof(float)) != 0)
         throw std::runtime_error("SP4 softcap head differs from softcap(rows)");
+    // Move the same head row across launches, with zero, large and random neighbours.
+    std::vector<float> batch_input(x.size());
+    for (const unsigned rows : {1U, 2U, 7U, 8U, 9U, 15U, 16U, 17U, 31U, 32U, 33U, 64U}) {
+        for (unsigned position = 0U; position < rows; ++position) {
+            if (rows == 64U && position != 0U && position != 15U && position != 16U &&
+                position != 31U && position != 32U && position != rows - 1U) continue;
+            for (unsigned r = 0U; r < rows; ++r) {
+                auto input = std::span(batch_input).subspan(r * k, k);
+                if (r == position) std::ranges::copy(std::span(x).first(k), input.begin());
+                else if (r % 3U == 0U) std::ranges::fill(input, 0.0F);
+                else if (r % 3U == 1U) std::ranges::fill(input, 512.0F);
+                else std::ranges::copy(std::span(x).subspan(r * k, k), input.begin());
+            }
+            dx.upload(std::span(batch_input).first(rows * k));
+            hip_check(core::enqueue_resident_q8_softcap_head_rows(v, n, n, dx.data, rows,
+                std::span(dy.data, rows * n), cap, nullptr, core::LowBitArithmetic::f16_group_scale), "sp4 pitched head");
+            dy.download(std::span(got).first(rows * n));
+            if (std::memcmp(got.data() + position * n, row.data(), n * sizeof(float)) != 0)
+                throw std::runtime_error("SP4 head bytes depend on width, row position or neighbours");
+        }
+    }
     std::cout << "sp4 rows check PASS (n " << n << ", k " << k << ", base " << int{m.header.base}
               << ", worst err/bound " << worst << ", rows 1..17, 32 and 33 bitwise per row)\n";
 }

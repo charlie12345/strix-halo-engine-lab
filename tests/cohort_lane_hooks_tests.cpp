@@ -413,17 +413,22 @@ void test_calibrated_lane_depth() {
 
 void test_work_priced_lane_arms() {
     constexpr std::array<std::uint32_t, 3> prompt{1U, 5U, 3U};
+    constexpr std::array sidecar_prior{0.78, 0.60, 0.48, 0.31, 0.20, 0.13, 0.10};
+    constexpr std::array flash_prior{0.85, 0.80, 0.76, 0.65, 0.45, 0.30, 0.20};
     using Pass = std::array<std::uint32_t, 4>;
-    const auto run = [&](double sidecar_ms, double flash_ms) {
+    const auto run = [&](double sidecar_ms, double flash_ms, bool steady) {
         double clock = 0.0;
         CohortConfig config;
         config.lane_speculation.arm_selector.clock_ms = [&] { return clock; };
         config.lane_speculation.arm_selector.price_follower_wall = true;
+        if (steady) config.lane_speculation.arm_selector.steady_probe_tokens = 32U;
         bind_lane_depth_costs(config.lane_speculation, true, &config.prior);
         HookBackend backend(1U, 8U);
         backend.verify_clock = &clock;
         CalibratedChain sidecar(prompt, &clock, sidecar_ms, 1U), flash(prompt, &clock, flash_ms, 3U);
         backend.chain_arms = {{&sidecar, "dspark"}, {&flash, "dflash2"}};
+        backend.chain_arms[0].position_prior = sidecar_prior;
+        backend.chain_arms[1].position_prior = flash_prior;
         backend.prefill(0U, std::span(prompt).first(2), true);
         LaneSpeculator lane(backend, 0U, config.lane_speculation, 8U);
         lane.start(prompt.back(), prompt);
@@ -433,6 +438,8 @@ void test_work_priced_lane_arms() {
             check(false, "C1 work pricing binds the auto selector");
             return passes;
         }
+        const auto start_prior = selector->drafter(1U).arbiter().survival(strix::spec::Source::model, 0U, 1U);
+        check(start_prior == (steady ? flash_prior[0] : 0.5), "the lane binds priors only to the steady policy");
         std::vector<std::uint32_t> ids;
         while (ids.size() < 128U) {
             const auto flash_before = selector->stats(1U).passes;
@@ -447,14 +454,24 @@ void test_work_priced_lane_arms() {
             }
             passes.push_back({selector->stats(1U).passes != flash_before, record.rows, record.proposed, record.accepted});
         }
-        check(selector->switches() > 0U && selector->active() == 1U, "C1 adapts to the arm with more committed tokens");
+        check(selector->switches() > 0U && selector->stats(1U).tokens > selector->stats(0U).tokens,
+              "C1 favors the arm with more committed tokens");
+        if (!steady) check(selector->active() == 1U, "the legacy policy keeps the winning arm");
+        if (steady && !passes.empty()) {
+            check(passes.front()[0] == 1U && passes.front()[2] >= 3U, "C1 starts at the profitable prior depth");
+            check(selector->stats(0U).probe_passes != 0U, "C1 revisits a losing candidate by committed tokens");
+            check(selector->drafter(1U).arbiter().survival(strix::spec::Source::model, 0U, 1U) > start_prior,
+                  "C1 refines its drafter's prior from verified tokens");
+        }
         CohortRequest plain;
         plain.prompt.assign(prompt.begin(), prompt.end());
         plain.max_tokens = 128U;
         check(ids == solo(plain), "C1 work pricing preserves the plain target IDs");
         return passes;
     };
-    check(run(12.0, 42.0) == run(42.0, 12.0), "C1 arm, depth and acceptance sequence ignores reversed walls");
+    for (const bool steady : {false, true})
+        check(run(12.0, 42.0, steady) == run(42.0, 12.0, steady),
+              "C1 arm, depth and acceptance sequence ignores reversed walls");
 }
 
 CohortRequest request(std::uint64_t id, std::uint32_t len, std::uint32_t max_tokens, std::uint32_t seed) {

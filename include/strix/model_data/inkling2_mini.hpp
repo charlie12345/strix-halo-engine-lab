@@ -60,6 +60,14 @@ inline constexpr bool probe_drafts = true;
 namespace probe_loss {
 inline constexpr double cuda = 0x1.eb851eb851eb8p-7 /* 0.015 */;
 } // namespace probe_loss
+namespace served_hip_acceptance {
+inline constexpr double dflash2[] = {0x1.a3d70a3d70a3dp-1 /* 0.82 */, 0x1.8f5c28f5c28f6p-1 /* 0.78 */,
+    0x1.8p-1 /* 0.75 */, 0x1.6666666666666p-1 /* 0.7 */, 0x1.4cccccccccccdp-1 /* 0.65 */,
+    0x1.3333333333333p-1 /* 0.6 */, 0x1.199999999999ap-1 /* 0.55 */};
+inline constexpr double dspark[] = {0x1.999999999999ap-1 /* 0.8 */, 0x1.70a3d70a3d70ap-1 /* 0.72 */,
+    0x1.4cccccccccccdp-1 /* 0.65 */, 0x1.199999999999ap-1 /* 0.55 */, 0x1.f5c28f5c28f5cp-2 /* 0.49 */,
+    0x1.ae147ae147ae1p-2 /* 0.42 */, 0x1.70a3d70a3d70ap-2 /* 0.36 */};
+} // namespace served_hip_acceptance
 namespace verify_bytes {
 inline constexpr double expert_gb = 0x1.39eb22113bab7p-8 /* 0.004790016 */;
 inline constexpr double fixed_gb = 0x1.2cccccccccccdp+1 /* 2.35 */;

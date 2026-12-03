@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -126,6 +127,9 @@ struct ArmSelectorConfig {
     // For timed synchronous block passes, charge idle-arm follow to the arm
     // that ran the pass. Callers with an explicit duration own their boundary.
     bool price_follower_wall = false;
+    // Frozen-price singleton policy. A challenger is sampled at its best
+    // depth after this many committed tokens without an offer.
+    std::uint32_t steady_probe_tokens = 0;
 };
 
 [[nodiscard]] bool continuous_draft_probes_enabled();
@@ -195,6 +199,11 @@ public:
     // The arm that drafts the next pass at `context` committed positions with up to `rows` verify rows (may open a probe
     // episode). Arm 0 must stay available (it is the fallback when no arm reports room).
     [[nodiscard]] std::size_t begin_pass(std::uint64_t context = 0, std::uint32_t rows = ~0U);
+    struct SteadyPass {
+        std::size_t arm;
+        BlockDrafter::Plan plan;
+    };
+    [[nodiscard]] std::optional<SteadyPass> begin_steady_pass(const StepParams& params);
     // After the pass of `arm`: emitted = accepted drafts + next token, pass_ms = its whole wall (draft, verify, commit);
     // a positive modeled_ms prices the selector while pass_ms still feeds telemetry.
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
@@ -243,6 +252,8 @@ private:
         std::uint32_t exits = 0;              // fast exits of this arm
         bool cold_backoff = false;
         bool retired = false;
+        std::optional<std::uint64_t> last_offer;
+        std::uint32_t empty_retry_tokens = 0;
         Retired on_retired;
         Expired expired;
         ArmStats stats;
@@ -255,12 +266,18 @@ private:
     void validate_pass(std::size_t arm) const;
     void follow_pass(std::size_t arm, std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path);
     void account_pass(std::size_t arm, std::size_t emitted, double wall_ms, bool proposed, double modeled_ms);
+    void expire_arms(std::uint64_t context);
+    [[nodiscard]] bool available(std::size_t arm, std::uint64_t context, std::uint32_t rows) const;
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;
     std::uint64_t pass_ = 0, switches_ = 0, fallbacks_ = 0, exits_ = 0, retirements_ = 0;
     std::uint32_t ep_n_ = 0;
     double ep_net_ = 0.0, run_ms_ = 0.0, ledger_ = 0.0;
+    std::vector<BlockDrafter::Plan> steady_plans_;
+    std::optional<std::uint64_t> steady_start_;
+    std::uint64_t steady_context_ = 0;
+    std::optional<Decision> steady_offer_;
 };
 
 // "strix-speculation-selector/v1 arms N | NAME passes P tokens T probes Q ms M ...[ | active NAME]": the selector's

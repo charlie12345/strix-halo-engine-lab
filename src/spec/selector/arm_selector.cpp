@@ -53,6 +53,8 @@ void bind_served_chain_arm_pricing(ArmSelectorConfig& config, bool admitted, boo
         config.probe_drafts = probe_drafts;
         config.price_follower_wall = true;
     }
+    if (admitted && envcfg::flag("STRIX_SERVE_CHAIN_STEADY_ARMS", true, EnvFlagMatch::exact))
+        config.steady_probe_tokens = 128U;
 }
 
 ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
@@ -177,13 +179,91 @@ void ArmSelector::set_probing(std::size_t arm) {
     mark(true);
 }
 
-std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
+void ArmSelector::expire_arms(std::uint64_t context) {
     if (arms_.empty()) throw std::logic_error("ArmSelector: no arms");
     for (std::size_t j = 0; j < arms_.size(); ++j)
         if (j != base_ && !arms_[j].retired && arms_[j].expired && arms_[j].expired(context)) retire(j);
-    const auto room = [&](std::size_t j) {
-        return !arms_[j].retired && (!arms_[j].available || arms_[j].available(context, rows));
+}
+
+bool ArmSelector::available(std::size_t arm, std::uint64_t context, std::uint32_t rows) const {
+    const auto& candidate = arms_[arm];
+    return !candidate.retired && (!candidate.available || candidate.available(context, rows));
+}
+
+std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const StepParams& params) {
+    if (cfg_.steady_probe_tokens == 0U || arms_.size() < 2U || params.live_lanes != 1U || params.tree_rows != 0U ||
+        std::ranges::any_of(arms_, [](const Arm& arm) {
+            return !arm.drafter || arm.drafter->arbiter().config().fixed_verify_ms.empty();
+        }))
+        return std::nullopt;
+
+    expire_arms(params.context);
+    set_probing(kNone);
+    if (!steady_start_) steady_start_ = params.context;
+    const auto age = [&](const Arm& arm) {
+        const auto last = arm.last_offer.value_or(*steady_start_);
+        return params.context >= last ? params.context - last : 0U;
     };
+    const auto room = std::min(params.max_rows, params.remaining);
+    const auto plain_ms = drafter(base_).arbiter().seeded_verify_ms(1U, params.context);
+    BlockDrafter::Plan plain;
+    plain.block.decision.expected_ms = plain_ms;
+    auto best = kNone;
+    double best_rate = 1.0 / plain_ms;
+    steady_plans_.resize(arms_.size());
+    // Evaluate the incumbent first so equal modeled rates retain it. Every
+    // plan is host-only. Execute the chosen plan at the same priced depth.
+    for (std::size_t offset = 0; offset < arms_.size(); ++offset) {
+        const auto index = (active_ + offset) % arms_.size();
+        auto& plan = steady_plans_[index];
+        plan = {};
+        const auto& arm = arms_[index];
+        if (room < 2U || !available(index, params.context, room) ||
+            (arm.empty_retry_tokens != 0U && age(arm) < arm.empty_retry_tokens)) continue;
+        plan = arm.drafter->plan(params, true);
+        const auto& decision = plan.block.decision;
+        if (decision.k == 0U) continue;
+        const auto score = decision.expected_tokens / decision.expected_ms;
+        if (arm.empty_retry_tokens == 0U && score > best_rate) {
+            best_rate = score;
+            best = index;
+        }
+    }
+
+    auto probe = kNone;
+    std::uint64_t oldest = 0;
+    const auto incumbent_tokens = best == kNone ? 1.0 : steady_plans_[best].block.decision.expected_tokens;
+    for (std::size_t index = 0; index < arms_.size(); ++index) {
+        if (index == best || steady_plans_[index].block.decision.k == 0U) continue;
+        const auto& arm = arms_[index];
+        if (incumbent_tokens < arm.min_tokens || incumbent_tokens > arm.max_tokens) continue;
+        const auto elapsed = age(arm);
+        const auto budget = arm.empty_retry_tokens == 0U ? cfg_.steady_probe_tokens : arm.empty_retry_tokens;
+        if (elapsed >= budget && elapsed > oldest) {
+            probe = index;
+            oldest = elapsed;
+        }
+    }
+    const auto incumbent = best == kNone ? base_ : best;
+    if (incumbent != active_) {
+        active_ = incumbent;
+        ++switches_;
+        ++arms_[active_].stats.wins;
+    }
+    if (probe != kNone) {
+        probing_ = probe;
+        ++arms_[probe].stats.probes;
+    }
+    const auto selected = probe == kNone ? incumbent : probe;
+    auto plan = best == kNone && probe == kNone ? std::move(plain) : std::move(steady_plans_[selected]);
+    steady_context_ = params.context;
+    steady_offer_ = plan.block.decision;
+    return SteadyPass{selected, std::move(plan)};
+}
+
+std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
+    expire_arms(context);
+    const auto room = [&](std::size_t j) { return available(j, context, rows); };
     if (probing_ != kNone) {
         if (room(probing_)) return probing_;
         set_probing(kNone);  // the episode ends without a decision (its arm ran out of room)
@@ -247,7 +327,8 @@ void ArmSelector::follow_pass(std::size_t arm, std::span<const std::uint32_t> em
     validate_pass(arm);
     for (std::size_t j = 0; j < arms_.size(); ++j) {
         auto& other = arms_[j];
-        if (j != arm && other.drafter && !(cfg_.quiesce_retired && other.retired)) other.drafter->follow(emitted, path);
+        if (j != arm && other.drafter && !(cfg_.quiesce_retired && other.retired))
+            other.drafter->follow(emitted, path, steady_offer_.has_value());
     }
 }
 
@@ -266,18 +347,40 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     const double pass_ms = modeled_ms > 0.0 ? modeled_ms : wall_ms;
     const auto n = static_cast<double>(emitted);
     ++pass_;
-    run_ms_ += pass_ms;
     auto& x = arms_[arm];
     const bool warm_sample = x.stats.passes >= cfg_.warmup_passes;
+    x.last = pass_;
+    ++x.stats.passes;
+    x.stats.tokens += emitted;
+    x.stats.ms += wall_ms;
+    if (steady_offer_) {
+        if (steady_offer_->k != 0U) {
+            x.last_offer = steady_context_ + emitted;
+            if (proposed) {
+                x.empty_retry_tokens = 0U;
+            } else {
+                ++exits_;
+                // A dry incumbent gives up the next pass but may recover as the
+                // text advances. A losing challenger spends its regular budget.
+                auto& retry = x.empty_retry_tokens;
+                if (retry == 0U) retry = arm == probing_ ? cfg_.steady_probe_tokens : 1U;
+                else retry += std::min(retry, cfg_.steady_probe_tokens - retry);
+            }
+        }
+        x.tok = proposed ? steady_offer_->expected_tokens : 1.0;
+        x.ms = proposed ? steady_offer_->expected_ms : drafter(arm).arbiter().seeded_verify_ms(1U, steady_context_);
+        x.n = 1.0;
+        if (arm == probing_) ++x.stats.probe_passes;
+        probing_ = kNone;
+        steady_offer_.reset();
+        return;
+    }
+    run_ms_ += pass_ms;
     if (warm_sample) {
         x.tok = x.tok * cfg_.decay + n;
         x.ms = x.ms * cfg_.decay + pass_ms;
         x.n = x.n * cfg_.decay + 1.0;
     }
-    x.last = pass_;
-    ++x.stats.passes;
-    x.stats.tokens += emitted;
-    x.stats.ms += wall_ms;
     x.dry = emitted <= 1U ? x.dry + 1U : 0U;
     if (proposed) x.plain = 0U;
     else if (x.plain < cfg_.reprobe_plain_every) ++x.plain;

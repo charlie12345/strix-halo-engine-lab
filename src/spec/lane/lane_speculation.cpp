@@ -305,11 +305,12 @@ spec::BlockSetup lane_setup(const CohortBackend& backend, const CohortConfig::La
     return setup;
 }
 
-void bind_depth_costs(spec::BlockSetup& setup, const LaneDepthCosts& costs, std::string_view name) {
+void bind_depth_costs(spec::BlockSetup& setup, const LaneDepthCosts& costs, std::string_view name,
+                      bool steady_arm = false, std::span<const double> prior = {}, bool separate_lookup = false) {
     const auto found = costs.drafts.find(name);
     const auto* draft = found == costs.drafts.end() ? nullptr : &found->second;
     setup.max_rows = std::min(setup.max_rows, static_cast<std::uint32_t>(costs.verify.size()));
-    setup.prices = [&costs, draft](spec::BlockConfig& c, spec::ChainDrafter*) {
+    setup.prices = [&costs, draft, steady_arm, prior, separate_lookup](spec::BlockConfig& c, spec::ChainDrafter* chain) {
         c.fixed_costs = true;
         c.frozen_prices = true;
         c.hybrid = false;  // draft costs apply to proposals from the anchor
@@ -322,6 +323,12 @@ void bind_depth_costs(spec::BlockSetup& setup, const LaneDepthCosts& costs, std:
             c.arbiter.model_position_prior = draft->acceptance;
         } else if (!costs.use_draft_seeds) {
             c.chain = false;  // a series is required to price this model's drafts
+        }
+        if (steady_arm && chain) {
+            if (c.arbiter.model_position_prior.empty())
+                c.arbiter.model_position_prior.assign(prior.begin(), prior.end());
+            c.arbiter.separate_model_positions = true;
+            if (separate_lookup) c.copy = false;
         }
     };
 }
@@ -385,6 +392,9 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
     backend_.tune_lane_speculation(tuned);
     auto policy = config_.arm_selector;
     if (tuned.clock_ms) policy.clock_ms = tuned.clock_ms;
+    if (!config_.depth_costs || offered.size() < 2U) policy.steady_probe_tokens = 0U;
+    const bool steady = policy.steady_probe_tokens != 0U;
+    const bool separate_lookup = std::ranges::any_of(offered, [](const auto& arm) { return !arm.chain && arm.copy; });
     selector_.emplace(std::move(policy));
     for (const auto& offer : offered) {
         auto& arm = *arms_.emplace_back(std::make_unique<Arm>());
@@ -394,7 +404,8 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         auto* const chain = arm.has_chain ? &arm.chain : nullptr;
         auto setup = lane_setup(backend_, config_, max_rows_, chain);
         spec::bind_chain_arm(setup, offer, chain);
-        if (config_.depth_costs) bind_depth_costs(setup, *config_.depth_costs, arm.name);
+        if (config_.depth_costs)
+            bind_depth_costs(setup, *config_.depth_costs, arm.name, steady, offer.position_prior, separate_lookup);
         (void)spec::make_block_drafter(arm.drafter, setup);
         const auto index = selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, offer.available,
                                           offer.wins_ties, offer.probe_max_tokens);

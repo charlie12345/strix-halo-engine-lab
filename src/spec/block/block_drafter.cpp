@@ -139,7 +139,7 @@ static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
     return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
 }
 
-BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
+BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft_arm) {
     Plan plan;
     auto& b = plan.block;
     if (params.remaining == 0 || params.max_rows == 0) {
@@ -151,7 +151,7 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
     else proposal_.tokens.clear();
     StepInput in;
     in.lookup = config_.copy ? &proposal_ : nullptr;
-    const bool use_chain = chain_ && config_.chain && !chain_->defer_draft();
+    const bool use_chain = chain_ && config_.chain && (price_draft_arm || !chain_->defer_draft());
     in.model_max_k = use_chain ? std::min(config_.chain_max_k, config_.max_block - 1) : 0;
     if (in.model_max_k > 0) {
         model_ms_.resize(in.model_max_k);
@@ -164,6 +164,7 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
     in.force_lookup = config_.force_lookup;
     in.live_lanes = params.live_lanes;
     in.content = params.content;
+    in.price_draft_arm = price_draft_arm;
     b.decision = arbiter_.decide(in);
     const auto& d = b.decision;
     b.source = d.source;
@@ -250,7 +251,10 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
 }
 
 Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
-    auto proposed = plan(params);
+    return run(plan(params), params, launch);
+}
+
+Block BlockDrafter::run(Plan&& proposed, const StepParams& params, const PrelaunchFn* launch) {
     if (proposed.chain_depth != 0U) {
         const double t0 = now_ms();
         if (sampled_) chain_->set_first_position(params.context + 1U);
@@ -527,8 +531,10 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     }
 }
 
-void BlockDrafter::follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path) {
-    arbiter_.reset_pending();
+void BlockDrafter::follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path,
+                          bool price_draft_arm) {
+    if (price_draft_arm) arbiter_.follow_committed(emitted);
+    else arbiter_.reset_pending();
     commit(emitted);
     if (chain_) {
         if (path.empty()) chain_->accept(emitted);
@@ -663,9 +669,13 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         static const bool enabled = envcfg::flag("STRIX_SPEC_ARM_TRACE", false, EnvFlagMatch::exact);
         return enabled;
     }();
-    // Several arms: pick this pass's drafter and measure the synchronous block.
-    const auto arm = select(p);
-    const double pass_t0 = arms_ ? arms_->now_ms() : 0.0;
+    // Include host planning in the fixed-price route's wall receipt.
+    const bool price_arms = arms_ && arms_->config().steady_probe_tokens != 0U && !sampled && !wide_copy_;
+    const double planning_t0 = price_arms ? arms_->now_ms() : 0.0;
+    auto steady = price_arms ? arms_->begin_steady_pass(p) : std::nullopt;
+    const auto arm = steady ? steady->arm : select(p);
+    if (steady) drafter_ = &arms_->drafter(arm);
+    const double pass_t0 = steady ? planning_t0 : arms_ ? arms_->now_ms() : 0.0;
     // Verify pre-launch: the target enqueues the verify of [anchor, host prefix, device drafts] inside the chain call,
     // before the drafted ids are read back (the host launch overlaps the GPU draft). launched_rows = its row count.
     // A tree target (p.tree_rows > 0) is not pre-launched: the drafter places sibling rows only after the chain ids are
@@ -697,8 +707,10 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
             (void)wide_copy_->begin_cycle_view(anchor_, {}, 0, sampled ? 0 : MtpContextDraftConfig{}.max_rows, acceptance);
             wide_copy_->discard_selection();
         }
-        if (!serial_sampled)
-            block = drafter_->next(p, (prelaunch_ && !sampled && p.tree_rows == 0) ? &launch : nullptr);
+        if (!serial_sampled) {
+            const auto* feed = (prelaunch_ && !sampled && p.tree_rows == 0) ? &launch : nullptr;
+            block = steady ? drafter_->run(std::move(steady->plan), p, feed) : drafter_->next(p, feed);
+        }
     }
     if (block.decision.rows == 0) {
         if (launched_rows != 0) throw std::logic_error("block speculator: verify pre-launched for an empty block");
@@ -717,12 +729,16 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         const auto modeled_ms = drafter_->modeled_pass_ms(block, p.context);
         arms_->end_timed_pass(arm, emitted, pass_t0, path, !block.drafts.empty(), modeled_ms);
         if (trace_arms) {
+            const auto expected = steady && block.drafts.empty() ? 1.0 : block.decision.expected_tokens;
+            const auto price = steady && block.drafts.empty() ? drafter_->arbiter().seeded_verify_ms(1U, p.context)
+                                                               : block.decision.expected_ms;
             std::fprintf(stderr, "strix-chained-arm-pass/v1 arm=%s context=%llu room=%u rows=%u proposed=%zu "
                 "accepted=%u emitted=%zu probe=%u source=%u draft_wall_ms=%.4f verify_commit_wall_ms=%.4f wall_ms=%.4f "
-                "offered=%u modeled_ms=%.4f\n",
+                "offered=%u modeled_ms=%.4f steady=%u expected_tokens=%.4f price_ms=%.4f\n",
                 arms_->stats(arm).name.c_str(), static_cast<unsigned long long>(p.context), p.max_rows, block.rows(),
                 block.drafts.size(), accepted, emitted.size(), probe ? 1U : 0U, static_cast<unsigned>(block.source),
-                block.draft_ms, verify_ms, arms_->now_ms() - pass_t0, block.decision.k, modeled_ms);
+                block.draft_ms, verify_ms, arms_->now_ms() - pass_t0, block.decision.k, modeled_ms,
+                steady ? 1U : 0U, expected, price);
         }
     };
     if (block.siblings == 0) {  // linear block: the original rows and commit, bitwise

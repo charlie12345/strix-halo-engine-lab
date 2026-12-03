@@ -272,20 +272,22 @@ public:
         std::vector<std::uint32_t> chain_ids;
         double chain_wall_ms = 0.0;
     };
-    [[nodiscard]] Plan plan(const StepParams& params);
+    [[nodiscard]] Plan plan(const StepParams& params, bool price_draft_arm = false);
     [[nodiscard]] ChainDrafter& prepare_chain(const Plan& plan, const StepParams& params);
     [[nodiscard]] Block complete(Plan&& plan, const StepParams& params, bool trim_stop = true);
     [[nodiscard]] double survival(const Block& block, std::uint32_t depth) const;
     // launch (optional): handed to ChainDrafter::draft_prelaunch for every chain call of this block.
     [[nodiscard]] Block next(const StepParams& params, const PrelaunchFn* launch = nullptr);
+    [[nodiscard]] Block run(Plan&& plan, const StepParams& params, const PrelaunchFn* launch);
     // After the pass. verify_ms = wall of verify + commit (without drafting). emitted = accepted drafts + next token.
     // path: verify rows of a tree's accepted path (empty: rows 0..emitted.size()-1 of a linear block).
     void observe(const Block& block, std::uint32_t accepted, double verify_ms, std::span<const std::uint32_t> emitted,
                  std::uint64_t context, std::span<const std::uint32_t> path = {});
     // An idle arm of an ArmSelector: another drafter ran the pass that emitted `emitted` (path: its accepted tree rows,
-    // empty = linear). Keeps the copy stream and the chain in step (accept / accept_path) and drops unresolved copy
-    // proposals; learns nothing (no acceptance, no wall) from a pass it did not draft.
-    void follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path = {});
+    // empty = linear). An evaluated fixed-price arm can use the committed
+    // stream to age its evidence and resolve any pending copy proposal.
+    void follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path = {},
+                bool price_draft_arm = false);
     // An ArmSelector probe episode of this arm (ArmSelectorConfig::probe_drafts, Arbiter::set_probe).
     void set_probe(bool on) noexcept { arbiter_.set_probe(on); }
     [[nodiscard]] const Arbiter& arbiter() const { return arbiter_; }

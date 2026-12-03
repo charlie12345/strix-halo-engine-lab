@@ -6,6 +6,8 @@
 #include "inkling2_mini_verify_cost.hpp"
 #include "serve/round_proposer.hpp"
 
+#include <span>
+
 namespace strix::inkling2 {
 
 struct MiniServeDraftBinding {
@@ -23,7 +25,16 @@ struct MiniServeDraftBinding {
 
     static std::vector<spec::ChainArm> chain_arms(spec::ChainDrafter* sidecar, spec::ChainDrafter* block,
                                                   bool block_wins_ties) {
-        return mini_draft_arms(sidecar, block, block_wins_ties, backend == "hip");
+        auto arms = mini_draft_arms(sidecar, block, block_wins_ties, backend == "hip");
+        if constexpr (backend == "hip") {
+            namespace prior = model_data::inkling2_mini::drafter::policy::served_hip_acceptance;
+            for (auto& arm : arms) {
+                if (arm.chain == nullptr) continue;
+                arm.position_prior = arm.chain == block ? std::span<const double>(prior::dflash2)
+                                                         : std::span<const double>(prior::dspark);
+            }
+        }
+        return arms;
     }
 };
 

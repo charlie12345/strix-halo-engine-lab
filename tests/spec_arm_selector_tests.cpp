@@ -991,9 +991,90 @@ void test_calibrated_padded_depths() {
              "learn one accept and the first rejection, with later positions censored and time ignored");
 }
 
+void test_steady_arm_reprobe() {
+    const World world{};
+    Chain sidecar(world, 1.0, 1.0, 0U, 0.0, 0.0), block(world, 1.0, 1.0, 0U, 0.0, 0.0);
+    sp::BlockConfig bc;
+    bc.max_block = 5U;
+    bc.copy = false;
+    bc.fixed_costs = true;
+    bc.chain_max_k = 4U;
+    bc.arbiter.windows = {1U, 2U, 3U, 4U, 5U};
+    bc.arbiter.fixed_verify_ms = {25.0, 30.0, 35.0, 40.0, 45.0};
+    bc.fixed_chain_ms = {5.0, 5.0, 5.0, 5.0};
+    bc.arbiter.model_position_prior = {0.8, 0.65, 0.05, 0.05};
+    sp::BlockDrafter bundled(bc, &sidecar);
+    bc.arbiter.model_position_prior = {0.91, 0.90, 0.85, 0.80};
+    sp::BlockDrafter parallel(bc, &block);
+    bc.copy = true;
+    sp::BlockDrafter lookup(bc);
+    sp::ArmSelectorConfig config;
+    config.steady_probe_tokens = 9U;
+    sp::ArmSelector selector(config);
+    selector.add(bundled, "bundled");
+    selector.add(parallel, "block");
+    selector.add(lookup, "lookup");
+    sp::StepParams params;
+    params.context = 4000U;
+    params.remaining = params.max_rows = 5U;
+    const std::array<std::uint32_t, 4> ids{11, 12, 13, 14};
+
+    params.live_lanes = 2U;
+    AS_CHECK(!selector.begin_steady_pass(params), "a wide decode keeps its existing arm scheduler");
+    params.live_lanes = 1U;
+    params.tree_rows = 5U;
+    AS_CHECK(!selector.begin_steady_pass(params), "a tree decode keeps its existing arm scheduler");
+    params.tree_rows = 0U;
+    auto turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 1U && turn->plan.chain_depth == 4U && selector.probing() == sp::ArmSelector::kNone,
+             "start at the best prior and its optimal depth, regardless of registration order");
+    selector.end_pass(turn->arm, std::span(ids).first(1U), 9999.0, {}, false);
+    ++params.context;
+    AS_CHECK(selector.exits() == 1U && selector.rate(1U) == 1.0 / 25.0,
+             "an empty draft immediately takes the plain price");
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 0U && turn->plan.chain_depth == 2U && selector.probing() == sp::ArmSelector::kNone,
+             "an empty offer hands the next pass to the other drafter");
+    selector.end_pass(turn->arm, std::span(ids).first(3U), 0.1);
+    params.context += 3U;
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 1U && turn->plan.chain_depth == 4U && selector.probing() == 1U,
+             "a previously profitable drafter can recover after a transient empty offer");
+    selector.end_pass(turn->arm, ids, 300.0);
+    params.context += ids.size();
+    for (unsigned pass = 0U; pass < 2U; ++pass) {
+        turn = selector.begin_steady_pass(params);
+        AS_CHECK(turn && turn->arm == 1U && selector.probing() == sp::ArmSelector::kNone,
+                 "wait for the losing arm's nine-token budget");
+        selector.end_pass(turn->arm, ids, 9999.0);
+        params.context += ids.size();
+    }
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 0U && turn->plan.chain_depth == 2U && selector.probing() == 0U,
+             "revisit the losing arm at its modeled optimum after crossing nine committed tokens");
+    selector.end_pass(turn->arm, std::span(ids).first(3U), 0.1);
+    AS_CHECK(selector.stats(0U).probe_passes == 1U && selector.stats(1U).probe_passes == 1U &&
+             selector.stats(2U).passes == 0U, "two explicit probes with no pass wasted on empty lookup");
+}
+
+void test_steady_position_evidence() {
+    sp::ArbiterConfig config;
+    config.separate_model_positions = true;
+    config.model_position_prior.assign(12U, 0.5);
+    sp::Arbiter arbiter(config);
+    std::array<std::uint32_t, 9> ids{};
+    arbiter.observe({sp::Source::model, 0U, 12U, 8U, 13U, 0.0, 0.0}, ids);
+    AS_CHECK(arbiter.survival(sp::Source::model, 0U, 8U) > 0.5 &&
+             arbiter.survival(sp::Source::model, 0U, 9U) < 0.5 &&
+             arbiter.survival(sp::Source::model, 0U, 10U) == 0.5,
+             "a verified rejection updates only its position past the shallow depth classes");
+}
+
 int main() {
     test_calibrated_arm_selection();
     test_calibrated_padded_depths();
+    test_steady_arm_reprobe();
+    test_steady_position_evidence();
     test_plain_skip_schedule();
     test_config_refused();
     test_external_window_selection();

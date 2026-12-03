@@ -26,6 +26,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -2300,6 +2301,131 @@ void test_grouped_burst_before_decode() {
     }
 }
 
+
+// Release waves at scheduler boundaries, including arrivals during a cold pass
+// and a sustained backlog after decode resumes. Each backend call records its
+// actual rows so the assertions also cover the one-pass and token-grant limits.
+void test_rolling_prefill() {
+    class Backend final : public GroupCountBackend {
+    public:
+        using GroupCountBackend::GroupCountBackend;
+        bool prefill_emits_first() const override { return true; }
+        std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_[lane], vocab_); }
+        PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
+        PrefillGroupCapacity prompt_group_capacity() const override {
+            return {.members = lanes_, .rows = 4096U, .member_rows = 4096U,
+                    .burst_rows = 4096U, .burst_requires_admission = true};
+        }
+        void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+            passes.push_back(tokens.size());
+            FakeBackend::prefill(lane, tokens, first);
+        }
+        void prefill_group(std::span<const CohortPrompt> members) override {
+            std::size_t rows = 0;
+            for (const auto& member : members) {
+                rows += member.tokens.size();
+                FakeBackend::prefill(member.lane, member.tokens, member.first);
+            }
+            passes.push_back(rows);
+        }
+        std::vector<std::size_t> passes;
+    };
+    struct Replay {
+        std::uint32_t lanes;
+        std::array<std::uint32_t, 3> waves;
+        std::string_view prompts;
+        std::size_t legacy_passes = 0;
+        std::size_t rolling_passes = 0;
+    };
+    const auto run = [](Replay replay, bool rolling, double clock, std::uint32_t token_cap, bool group = true) {
+        Backend backend(replay.lanes, replay.lanes, 23U, 8192U);
+        CohortConfig cfg;
+        cfg.burst_admission = true;
+        cfg.rolling_prefill = rolling;
+        cfg.forward_prompts = false;
+        cfg.context_draft = false;
+        cfg.prompt_share = 0.0;
+        cfg.prompt_slice = 4096U;
+        cfg.prompt_slice_decoding = 1024U;
+        cfg.prompt_group.max_rows = 4096U;
+        cfg.prompt_group.short_rows = 2049U;
+        cfg.max_num_batched_tokens = token_cap;
+        if (!group) cfg.prompt_group.mode = PrefillGroupPolicy::Mode::off;
+        CohortDecoder decoder(backend, cfg);
+        decoder.set_fake_clock(clock);
+        std::vector<CohortRequest> requests;
+        std::size_t prefill_since_decode = 0;
+        std::size_t passes_since_decode = 0;
+        std::size_t decode_before_last_prefill = 0;
+        for (std::size_t step = 0; step < 256; ++step) {
+            if (step < replay.waves.size()) {
+                for (std::uint32_t i = 0; i < replay.waves[step]; ++i) {
+                    const auto id = static_cast<std::uint32_t>(requests.size() + 1U);
+                    const char shape = replay.prompts.at(id - 1U);
+                    const auto rows = shape == 'x' ? 3300U : shape == 'l' ? 934U : 398U;
+                    requests.push_back({id, std::vector<std::uint32_t>(rows, id + 29U), 96U, {}});
+                    decoder.submit(requests.back());
+                }
+            } else if (decoder.idle()) {
+                break;
+            }
+            const auto passes = backend.passes.size();
+            const auto rounds = backend.widths.size();
+            decoder.step();
+            if (backend.passes.size() != passes) {
+                check(backend.passes.size() == passes + 1U, "rolling prefill: at most one dispatch per turn");
+                prefill_since_decode += backend.passes.back();
+                ++passes_since_decode;
+                decode_before_last_prefill = rounds;
+            }
+            if (rolling && (passes != backend.passes.size() || backend.widths.size() != rounds))
+                check(passes_since_decode <= 2U, "rolling prefill: consecutive prefill dispatches are bounded");
+            if (step == 0U && !group) prefill_since_decode = 0U;  // no cold grouped iteration to carry
+            if (backend.widths.size() != rounds) {
+                if (rolling)
+                    check(prefill_since_decode + backend.widths.back() <= token_cap,
+                          "rolling prefill: anchors and chunks share the iteration cap");
+                prefill_since_decode = passes_since_decode = 0U;
+            }
+        }
+        const auto done = decoder.take_finished();
+        check(decoder.idle() && done.size() == replay.lanes, "rolling prefill: all requests make progress");
+        for (const auto& result : done)
+            check(result.error.empty() && result.ids == solo(requests.at(result.id - 1U), 23U),
+                  "rolling prefill: ids equal solo per request");
+        return std::pair{std::move(backend.passes), decode_before_last_prefill};
+    };
+    for (const auto& replay : {
+        Replay{8, {8, 0, 0}, "slslslsl", 2, 2},
+        Replay{32, {1, 13, 18}, "s" "sssssllllllll" "ssssssssssllllllll", 17, 7},
+        Replay{64, {1, 3, 60}, "s" "sll" "sssssssssllsllslsllllssllsllllllll"
+                             "ssssssssslssslssslllllllll", 51, 13}}) {
+        const auto [legacy, legacy_rounds] = run(replay, false, 0.1, 8192U);
+        const auto [rolling, rolling_rounds] = run(replay, true, 0.1, 8192U);
+        const auto [slower, slower_rounds] = run(replay, true, 11.0, 8192U);
+        check(rolling == slower && rolling_rounds == slower_rounds, "rolling prefill: timing does not change the schedule");
+        check(std::ranges::all_of(rolling, [](auto rows) { return rows <= 4096U; }),
+              "rolling prefill: one certified arena per dispatch");
+        check(legacy.size() == replay.legacy_passes && rolling.size() == replay.rolling_passes,
+              "rolling prefill: replay pass counts");
+        std::cout << "rolling prefill C" << replay.lanes << ": " << legacy.size() << " -> " << rolling.size()
+                  << " passes, " << legacy_rounds << " -> " << rolling_rounds << " decode turns before last prefill\n";
+    }
+    const auto [thin, thin_rounds] = run({3, {1, 0, 2}, "sss"}, true, 0.1, 8192U);
+    check(thin == std::vector<std::size_t>{398U, 796U} && thin_rounds == 1U,
+          "rolling prefill: a small residual queue keeps its slice");
+    const auto [limited, limited_rounds] = run({3, {1, 2, 0}, "sss"}, true, 0.1, 1000U);
+    check(limited == std::vector<std::size_t>{398U, 398U, 398U} && limited_rounds == 1U,
+          "rolling prefill: a carried cold pass reduces the next grant");
+    const auto [wide_piece, wide_rounds] = run({2, {1, 0, 1}, "sx"}, true, 0.1, 8192U);
+    check(wide_piece == std::vector<std::size_t>{398U, 3300U} && wide_rounds == 1U,
+          "rolling prefill: long prompt uses a certified piece and a decode round");
+    const auto [chunked, chunked_rounds] = run({2, {1, 1, 0}, "sx"}, true, 0.1, 600U, false);
+    check(chunked.size() == 7U && chunked_rounds == 5U &&
+              std::ranges::all_of(chunked, [](auto rows) { return rows <= 599U; }),
+          "rolling prefill: safe chunks leave room for the decode anchor");
+}
+
 void test_sliced_integer_prompts_run_solo() {
     class SlicedBackend final : public GroupCountBackend {
     public:
@@ -3009,6 +3135,7 @@ int main() {
     test_step_trace_changes_nothing();
     test_burst_admission();
     test_grouped_burst_before_decode();
+    test_rolling_prefill();
     test_sliced_integer_prompts_run_solo();
     test_gap_debt();
     test_gap_row_cost_floor();

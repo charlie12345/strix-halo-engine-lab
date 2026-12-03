@@ -748,6 +748,10 @@ struct CohortConfig {
     // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
     // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
     bool burst_admission = false;
+    // Opt-in row-budget scheduling (STRIX_SERVE_ROLLING_PREFILL). A certified
+    // one-pass arena may absorb backlog and the cold start can span admission
+    // turns. Decode anchors always have room before another hold is allowed.
+    bool rolling_prefill = false;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
     // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
     // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
@@ -759,8 +763,9 @@ struct CohortConfig {
     std::uint32_t burst_prefix_align = 0;
     std::uint64_t short_first_rows = 2048;
     PromptOrder prompt_order = PromptOrder::short_class;
-    // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
-    // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
+    // Grouped prompts share the backend's admitted capacity. Beside decode
+    // the ordinary policy uses one prompt slice. Rolling prefill can use the
+    // certified one-pass arena when the prompt backlog exceeds that slice.
     PrefillGroupPolicy prompt_group{};
     bool prompt_group_one_pass = false;  // deliver first ids between physical prefill passes
     // Prompt rows inside the decode forward (default on; false = the off switch): while a lane decodes, prompts within

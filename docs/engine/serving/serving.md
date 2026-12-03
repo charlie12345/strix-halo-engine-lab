@@ -129,6 +129,23 @@ precedence over the compatibility alias `STRIX_INKLING_GROUP_TAPS_REFUSE`.
 Integer prefill projections run solo, including when
 `STRIX_INK_PREFILL_BATCH=1` requests sliced groups.
 
+`STRIX_SERVE_ROLLING_PREFILL=1` opts into a shared iteration budget
+(`STRIX_SERVE_MAX_NUM_BATCHED_TOKENS`, 8192 by default for this policy).
+The scheduler reserves decode anchors and spends the remaining rows on prompt
+work and optional speculative verification. Above the configured decoding slice,
+waiting prompt work can use one certified group pass or bit-safe chunk up to
+the group arena limit.
+An explicit decode gap target keeps the configured decoding slice. With burst
+admission enabled, a cold iteration can carry one completed prompt pass across
+an admission boundary so later arrivals can share the next pass. After that pass,
+ready decoders run. A bit-safe piece that cannot share a fresh iteration can run
+alone and is followed by decode. Row grants use queue order and capacity.
+Step tracing records the pass rows, waiting rows, budget and selection reason.
+
+`STRIX_SERVE_ARRIVAL_GATHER_MS` sets the idle cohort's initial wait in milliseconds.
+The window closes when the slots fill or the deadline elapses. Queue control
+wakeups leave the deadline in effect.
+
 ## Replica routing
 
 Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5 Bolt E4B declare the

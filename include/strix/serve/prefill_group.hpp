@@ -134,8 +134,8 @@ struct PrefillGroupCapacity {
     // together); beside a decoding lane the group stays within one slice unit (and the priced gap). The owner splits the
     // members into its sub-passes; `rows` still bounds the whole group.
     std::uint32_t passes = 1;
-    // An independent group window can exceed the solo slice during burst admission.
-    // Once a lane has run decode, the ordinary decode-side prompt budget applies.
+    // A certified one-pass arena may exceed the solo slice. Cold bursts and
+    // rolling prefill use this limit without assuming the full group is one pass.
     std::uint32_t burst_rows = 0;
     // A provisional one-pass window uses the existing burst admission switch.
     bool burst_requires_admission = false;

@@ -331,13 +331,11 @@ void CohortSession::turn(SessionRuntime& owner) {
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
-    bool wait = cohort_.idle() && !owner_.idle;
     const bool from_idle = cohort_.idle();
-    std::size_t admitted = 0;
+    bool wait = from_idle && !owner_.idle;
     const auto admit = [&] {
         while (owner.live() < slots_ && owner.reserve_ordered(wait, queue_selection_, queue_max_wait_ms_)) {
             wait = false;
-            ++admitted;
             const auto& job = owner.reservation()->job;
             CohortRequest request{++next_request_, job.prompt, job.max_tokens, job.stop_tokens};
             request.sampling = job_sampling_policy(job.sampling);
@@ -372,15 +370,13 @@ void CohortSession::turn(SessionRuntime& owner) {
         }
     };
     admit();
-    // Arrival gather (CohortSessionHooks::arrival_gather): a burst reaching an idle cohort starts as one prompt group.
-    if (from_idle && admitted > 0U && owner_.arrival_gather.count() > 0) {
-        auto deadline = std::chrono::steady_clock::now() + owner_.arrival_gather;
-        while (owner.live() < slots_ && std::chrono::steady_clock::now() < deadline) {
+    // A control wakeup or a refused request can leave every free slot
+    // unchanged. Keep collecting until the original deadline or capacity.
+    if (from_idle && !cohort_.idle() && owner_.arrival_gather.count() > 0) {
+        const auto deadline = std::chrono::steady_clock::now() + owner_.arrival_gather;
+        while (owner.live() < slots_ && !owner.stopping() && std::chrono::steady_clock::now() < deadline) {
             queue_.wait_for_work_until(deadline);
-            const auto before = admitted;
             admit();
-            if (admitted == before) break;  // the deadline, a blocked head or control work: start now
-            deadline = std::chrono::steady_clock::now() + owner_.arrival_gather;
         }
     }
     if (!cohort_.idle()) {

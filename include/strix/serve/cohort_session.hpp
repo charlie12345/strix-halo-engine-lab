@@ -47,12 +47,10 @@ struct CohortSessionHooks {
     // Bind the authenticated scheduler route and shared request/Prometheus metrics when selected by the server.
     bool scheduler_admin = false;
     bool scheduler_metrics = false;
-    // Arrival gather (kArrivalGather, the shared default of every engine on this session; 0 = off): when requests reach
-    // an idle cohort, the owner keeps admitting arrivals until none came for this long (at most one extension per free
-    // slot) before the first step, so a burst whose requests land a few ms apart starts as one prompt group instead of
-    // a lone whole prompt the others wait behind. Costs at most this wait per idle start (none with one slot); no
-    // effect while the cohort runs (arrivals join at step boundaries). STRIX_SERVE_ARRIVAL_GATHER_MS=N (0..1000)
-    // replaces it on any engine (the A/B switch; 0 = off). Scheduling only: a member's ids are its solo ids.
+    // When the first request reaches an idle cohort, collect more arrivals
+    // until this duration elapses or all slots fill. Active cohorts admit at
+    // step boundaries. STRIX_SERVE_ARRIVAL_GATHER_MS=N (0..1000) overrides
+    // the configured duration, including 0 to start immediately.
     static constexpr std::chrono::microseconds kArrivalGather{15000};
     std::chrono::microseconds arrival_gather{kArrivalGather};
     // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking

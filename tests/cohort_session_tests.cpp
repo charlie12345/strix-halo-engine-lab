@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -834,6 +835,35 @@ void exercise_arrival_gather() {
         drain_owner(session.runtime(), queue);
         check(drain(a) == solo(a_job) && drain(b) == solo(b_job), "arrival gather changed a request's ids");
     }
+    {   // An owner-control wakeup carries no generation work.
+        Backend backend;
+        backend.group_prefill = true;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_slice = 32;
+        config.context_draft = false;
+        sv::CohortSessionHooks hooks;
+        hooks.arrival_gather = std::chrono::milliseconds(400);
+        sv::CohortSession session(queue, backend, config, hooks);
+        const auto first = job({11, 12, 13}, 3), second = job({21, 22}, 3);
+        const auto a = queue.submit(first);
+        std::shared_ptr<sv::GenerationTicket> b;
+        std::promise<void> control_seen;
+        auto after_control = control_seen.get_future();
+        queue.set_idle_control([&] { control_seen.set_value(); });
+        queue.wake_control();
+        std::thread late([&] {
+            after_control.wait_for(std::chrono::seconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            b = queue.submit(second);
+        });
+        session.runtime().step(false);
+        late.join();
+        check(backend.group_calls == 1U, "a control-only wake ended the gather before the next request");
+        drain_owner(session.runtime(), queue);
+        check(drain(a) == solo(first) && drain(b) == solo(second), "control wake changed gathered request ids");
+    }
+
     {   // every slot taken: the turn starts at once
         Backend backend;
         sv::GenerationQueue queue;

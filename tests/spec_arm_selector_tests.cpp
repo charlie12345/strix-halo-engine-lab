@@ -941,7 +941,59 @@ void test_declared_probe_prices() {
     AS_CHECK(choose(true, true, 100.0, 2U) == 1U, "the affordable shallow width opens when the incumbent slows");
 }
 
+void test_calibrated_arm_selection() {
+    const auto run = [](std::array<double, 2> wall) {
+        sp::ArmSelectorConfig cfg;
+        cfg.first_probe = 1U;
+        cfg.probe_passes = cfg.probe_passes_max = 2U;
+        sp::ArmSelector selector(cfg);
+        selector.add("base");
+        selector.add("challenger");
+        std::vector<std::size_t> arms;
+        const std::uint32_t tokens[] = {7U, 8U};
+        for (auto pass = 0U; pass < 10U; ++pass) {
+            const auto arm = selector.begin_pass();
+            arms.push_back(arm);
+            selector.end_pass(arm, tokens, wall[arm], {}, true, arm == 0U ? 24.0 : 20.0);
+        }
+        AS_CHECK(selector.active() == 1U, "calibrated challenger wins");
+        AS_CHECK(selector.stats(1U).ms == wall[1U] * static_cast<double>(selector.stats(1U).passes),
+                 "telemetry still records the actual wall");
+        return arms;
+    };
+    AS_CHECK(run({1.0, 1000.0}) == run({1000.0, 1.0}), "wall noise cannot steer calibrated arms");
+}
+
+void test_calibrated_padded_depths() {
+    sp::ArbiterConfig cfg;
+    cfg.windows = {1U, 4U, 8U};
+    cfg.fixed_verify_ms = {25.0, 26.0, 28.0, 30.0, 45.0, 46.0, 47.0, 48.0};
+    cfg.model_position_prior = {0.92, 0.1, 0.1};
+    sp::Arbiter arbiter(cfg);
+    arbiter.set_probe(true);
+    const std::array draft{2.0, 20.0, 33.0};
+    sp::StepInput input;
+    input.model_max_k = 3U;
+    input.model_draft_ms = draft;
+    auto decision = arbiter.decide(input);
+    AS_CHECK(decision.k == 1U && decision.rows == 4U && decision.expected_ms == 32.0 && !decision.probe,
+             "all draft depths in a shared physical bucket compete at their own draft price");
+    const std::array unaffordable{40.0, 45.0, 50.0};
+    input.model_draft_ms = unaffordable;
+    decision = arbiter.decide(input);
+    AS_CHECK(decision.source == sp::Source::serial && decision.rows == 1U,
+             "a probe cannot force a calibrated model depth below the serial return");
+    const std::uint32_t emitted[] = {7U, 8U};
+    arbiter.observe({sp::Source::model, 0U, 3U, 1U, 4U, 1234.0, 5678.0}, emitted);
+    AS_CHECK(arbiter.survival(sp::Source::model, 0U, 1U) > 0.92 &&
+             arbiter.survival(sp::Source::model, 0U, 2U) < 0.1 &&
+             arbiter.survival(sp::Source::model, 0U, 3U) == 0.1 && arbiter.verify_ms(4U) == 30.0,
+             "learn one accept and the first rejection, with later positions censored and time ignored");
+}
+
 int main() {
+    test_calibrated_arm_selection();
+    test_calibrated_padded_depths();
     test_plain_skip_schedule();
     test_config_refused();
     test_external_window_selection();

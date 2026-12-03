@@ -159,6 +159,7 @@ struct BlockConfig {
     // never chosen again): measured on CUDA dense 27B, three identical Japanese runs gave 80 / 115 / 99 tok/s and k = 15 /
     // k = 1 / k = 1 where k = 3 was the optimum. false = the previous learned form.
     bool fixed_costs = false;
+    std::vector<double> fixed_chain_ms{};  // absolute draft costs at depths 1..chain_max_k
     // true: the prices were frozen from a persisted table (fixed_costs with every window and a chain depth priced). The
     // table has no tree price, so no sibling row is bought (place_siblings prices them from this run's walls and rate).
     // Linear blocks are unchanged; token ids never depend on it (scheduling only). Off: every existing route as before.
@@ -246,6 +247,9 @@ public:
     void commit(std::span<const std::uint32_t> tokens) { if (proposer_) proposer_->commit(tokens); }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
+    // Accountant for calibrated linear passes: charge the verify rows actually used and
+    // the offered draft work, even if a stop or a short reply cut the verified prefix.
+    [[nodiscard]] double modeled_pass_ms(const Block& block, std::uint64_t context) const;
     void seed_verify_shape(std::vector<double> shape) { arbiter_.seed_verify_shape(std::move(shape)); }
     // A dense declared prior starts at one verify row, with entries ordered by row count.
     template <class Cost, std::size_t Extent>
@@ -288,6 +292,7 @@ public:
     [[nodiscard]] const SpecStats& stats() const { return stats_; }
     [[nodiscard]] double now_ms() const;
     [[nodiscard]] double chain_cost_ms(std::uint32_t steps) const { return chain_ms(steps); }
+    [[nodiscard]] std::uint32_t chain_max_k() const { return chain_ && config_.chain ? config_.chain_max_k : 0U; }
     // Warm chain wall for `steps` chain rows measured by an earlier run (spec::seed_draft_costs). With fixed_costs the
     // seeded depths price the chain (the nearest seeded depth extends the others) instead of flush + step x (k - 1), so a
     // run started from a complete table decides from the table alone; without fixed_costs a seed is a first sample.

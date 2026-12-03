@@ -21,7 +21,9 @@ bool model_probe_pays(const BlockDrafter& drafter, std::uint64_t context, std::u
     const auto& windows = arbiter.config().windows;
     const auto end = std::ranges::upper_bound(windows, rows);
     if (end == windows.begin() || *std::prev(end) == 1U) return false;
-    const auto max_k = *std::prev(end) - 1U;
+    const auto available = *std::prev(end) - 1U;
+    const auto max_k = arbiter.config().fixed_verify_ms.empty() ? available : std::min(available, drafter.chain_max_k());
+    if (max_k == 0U) return false;
     std::array<double, max_proposal + 1U> tokens{};
     if (!arbiter.model_probe_prefix(std::span(tokens).first(max_k + 1U))) return true;
 
@@ -31,7 +33,7 @@ bool model_probe_pays(const BlockDrafter& drafter, std::uint64_t context, std::u
     for (auto width = std::next(windows.begin()); width != end; ++width) {
         const auto verify = arbiter.seeded_verify_ms(*width, context);
         if (!(verify > 0.0) || !std::isfinite(verify)) return true;
-        for (; k < *width; ++k) {
+        for (; k < *width && k <= max_k; ++k) {
             const auto draft = drafter.chain_cost_ms(k);
             if (!(draft >= 0.0) || !std::isfinite(draft) || tokens[k] > incumbent_rate * (verify + draft))
                 return true;
@@ -225,19 +227,19 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
 }
 
 void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
-                           std::span<const std::uint32_t> path, bool proposed) {
+                           std::span<const std::uint32_t> path, bool proposed, double modeled_ms) {
     follow_pass(arm, emitted, path);
-    account_pass(arm, emitted.size(), pass_ms, proposed);
+    account_pass(arm, emitted.size(), pass_ms, proposed, modeled_ms);
 }
 
 void ArmSelector::end_timed_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double started_ms,
-                                 std::span<const std::uint32_t> path, bool proposed) {
+                                 std::span<const std::uint32_t> path, bool proposed, double modeled_ms) {
     if (!cfg_.price_follower_wall) {
-        end_pass(arm, emitted, now_ms() - started_ms, path, proposed);
+        end_pass(arm, emitted, now_ms() - started_ms, path, proposed, modeled_ms);
         return;
     }
     follow_pass(arm, emitted, path);
-    account_pass(arm, emitted.size(), now_ms() - started_ms, proposed);
+    account_pass(arm, emitted.size(), now_ms() - started_ms, proposed, modeled_ms);
 }
 
 void ArmSelector::follow_pass(std::size_t arm, std::span<const std::uint32_t> emitted,
@@ -259,8 +261,9 @@ void ArmSelector::validate_pass(std::size_t arm) const {
     if (arm != active_ && arm != probing_) throw std::logic_error("ArmSelector: pass of an arm that was not picked");
 }
 
-void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed) {
-    pass_ms = std::max(pass_ms, 0.0);
+void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall_ms, bool proposed, double modeled_ms) {
+    wall_ms = std::max(wall_ms, 0.0);
+    const double pass_ms = modeled_ms > 0.0 ? modeled_ms : wall_ms;
     const auto n = static_cast<double>(emitted);
     ++pass_;
     run_ms_ += pass_ms;
@@ -274,7 +277,7 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double pass
     x.last = pass_;
     ++x.stats.passes;
     x.stats.tokens += emitted;
-    x.stats.ms += pass_ms;
+    x.stats.ms += wall_ms;
     x.dry = emitted <= 1U ? x.dry + 1U : 0U;
     if (proposed) x.plain = 0U;
     else if (x.plain < cfg_.reprobe_plain_every) ++x.plain;

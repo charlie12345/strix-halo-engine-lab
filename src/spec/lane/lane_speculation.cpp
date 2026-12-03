@@ -1,14 +1,80 @@
 // Lone-lane speculation of the shared cohort decoder (strix/serve/lane_speculation.hpp).
 #include "strix/spec/lane/lane_speculation.hpp"
 
+#include "strix/env_flags.hpp"
 #include "strix/spec/selector/block_setup.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <locale>
+#include <map>
+#include <sstream>
 #include <stdexcept>
 
 namespace strix::serve {
+
+struct LaneDepthCosts {
+    struct Draft {
+        std::vector<double> ms;
+        std::vector<double> acceptance;
+    };
+    std::vector<double> verify;
+    std::map<std::string, Draft, std::less<>> drafts;
+};
+
+std::shared_ptr<const LaneDepthCosts> read_lane_depth_costs(std::istream& in) {
+    auto costs = std::make_shared<LaneDepthCosts>();
+    std::string line;
+    if (!std::getline(in, line) || (line != "strix-lane-depth-cost/v1" && line != "strix-lane-depth-cost/v1\r"))
+        throw std::invalid_argument("lane depth calibration: expected strix-lane-depth-cost/v1");
+    const auto append = [](std::vector<double>& series, std::size_t row, double ms, std::size_t cap) {
+        if (row != series.size() + 1U || row > cap || !std::isfinite(ms) || ms <= 0.0)
+            throw std::invalid_argument("lane depth calibration: expected contiguous rows and positive finite costs");
+        series.push_back(ms);
+    };
+    while (std::getline(in, line)) {
+        if (const auto comment = line.find('#'); comment != std::string::npos) line.resize(comment);
+        std::istringstream row(line);
+        row.imbue(std::locale::classic());
+        std::string kind;
+        if (!(row >> kind)) continue;
+        std::size_t depth = 0;
+        double ms = 0.0;
+        if (kind == "verify" && row >> depth >> ms) {
+            append(costs->verify, depth, ms, spec::max_proposal + 1U);
+        } else if (kind == "draft") {
+            std::string name;
+            double acceptance = 0.0;
+            if (!(row >> name >> depth >> ms >> acceptance) || !(acceptance >= 0.0 && acceptance <= 1.0))
+                throw std::invalid_argument("lane depth calibration: expected draft <arm> <depth> <ms> <acceptance>");
+            auto& draft = costs->drafts[name];
+            append(draft.ms, depth, ms, spec::max_proposal);
+            draft.acceptance.push_back(acceptance);
+        } else {
+            throw std::invalid_argument("lane depth calibration: expected verify <rows> <ms> or a draft row");
+        }
+        std::string extra;
+        if (row >> extra) throw std::invalid_argument("lane depth calibration: unexpected field");
+    }
+    if (!in.eof() || costs->verify.empty())
+        throw std::invalid_argument("lane depth calibration: could not read verify costs");
+    return costs;
+}
+
+void bind_lane_depth_costs(CohortConfig::LaneSpeculation& config, bool admitted) {
+    if (!admitted) return;
+    const char* path = envcfg::text("STRIX_SERVE_CHAIN_DEPTH_COSTS");
+    if (!path || !*path || std::string_view(path) == "0") return;
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("STRIX_SERVE_CHAIN_DEPTH_COSTS: cannot open calibration");
+    config.depth_costs = read_lane_depth_costs(in);
+    std::fprintf(stderr, "strix-lane-depth-cost/v1 verify_rows=%zu calibrated_drafters=%zu\n",
+                 config.depth_costs->verify.size(), config.depth_costs->drafts.size());
+}
 
 LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
     : selector_([&] {
@@ -222,6 +288,27 @@ spec::BlockSetup lane_setup(const CohortBackend& backend, const CohortConfig::La
     setup.seed = [&backend](spec::BlockDrafter& d) { backend.seed_lane_speculation(d); };
     return setup;
 }
+
+void bind_depth_costs(spec::BlockSetup& setup, const LaneDepthCosts& costs, std::string_view name) {
+    const auto found = costs.drafts.find(name);
+    const auto* draft = found == costs.drafts.end() ? nullptr : &found->second;
+    setup.max_rows = std::min(setup.max_rows, static_cast<std::uint32_t>(costs.verify.size()));
+    setup.prices = [&costs, draft](spec::BlockConfig& c, spec::ChainDrafter*) {
+        c.fixed_costs = true;
+        c.frozen_prices = true;
+        c.hybrid = false;  // the measured draft curve applies to proposals from the anchor
+        c.arbiter.fixed_verify_ms = costs.verify;
+        std::erase_if(c.arbiter.windows, [&](auto rows) { return rows > costs.verify.size(); });
+        c.max_block = std::min(c.max_block, c.arbiter.windows.back());
+        if (draft) {
+            c.chain_max_k = std::min(c.chain_max_k, static_cast<std::uint32_t>(draft->ms.size()));
+            c.fixed_chain_ms = draft->ms;
+            c.arbiter.model_position_prior = draft->acceptance;
+        } else {
+            c.chain = false;  // a series is required to price this model's drafts
+        }
+    };
+}
 }  // namespace
 
 std::uint32_t validate_lane_speculation(const CohortBackend& backend, const CohortConfig::LaneSpeculation& config) {
@@ -237,7 +324,9 @@ LaneSpeculator::LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const
                                std::uint32_t max_rows, TokenSampler* sampler)
     : backend_(backend), lane_(lane), config_(config), max_rows_(max_rows),
       row_rule_(sampler ? spec::RowRule(sampler->policy(), sampler->options().request_identity) : spec::RowRule{}),
-      target_(backend, lane, sampler) {}
+      target_(backend, lane, sampler) {
+    if (sampler) config_.depth_costs.reset();
+}
 
 bool LaneSpeculator::chained() const noexcept {
     if (selector_) return std::ranges::any_of(arms_, [](const auto& arm) { return arm->chain.engine() != nullptr; });
@@ -267,7 +356,9 @@ void LaneSpeculator::reset() {
 
 void LaneSpeculator::build(bool with_chain) {
     reset();
-    (void)spec::make_block_drafter(drafter_, lane_setup(backend_, config_, max_rows_, with_chain ? &chain_ : nullptr));
+    auto setup = lane_setup(backend_, config_, max_rows_, with_chain ? &chain_ : nullptr);
+    if (config_.depth_costs) bind_depth_costs(setup, *config_.depth_costs, {});
+    (void)spec::make_block_drafter(drafter_, setup);
     speculator_.emplace(*drafter_, target_, row_rule_);
 }
 
@@ -287,6 +378,7 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         auto* const chain = arm.has_chain ? &arm.chain : nullptr;
         auto setup = lane_setup(backend_, config_, max_rows_, chain);
         spec::bind_chain_arm(setup, offer, chain);
+        if (config_.depth_costs) bind_depth_costs(setup, *config_.depth_costs, arm.name);
         (void)spec::make_block_drafter(arm.drafter, setup);
         const auto index = selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, offer.available,
                                           offer.wins_ties, offer.probe_max_tokens);
@@ -325,7 +417,7 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
         }
         // Two or more arms: the shared selector (the command line's rule: fewer arms = the single drafter).
         auto offered = lookup_only_ ? std::vector<spec::ChainArm>{} : backend_.lane_chain_arms(lane_, anchor, position);
-        if (offered.size() >= 2U) {
+        if (offered.size() >= 2U || (config_.depth_costs && !offered.empty())) {
             build_arms(offered);
             ++chain_starts_;
         } else {

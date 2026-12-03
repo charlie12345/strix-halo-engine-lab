@@ -12,6 +12,7 @@
 #include "strix/serve/inkling2_chat.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/model_sampling.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
@@ -316,6 +317,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     spec::bind_served_chain_arm_pricing(config.lane_speculation.arm_selector,
         hip && windows && (opt.tier == profile::Name::fast || opt.tier == profile::Name::turbo), kMiniProbeDrafts);
     config.lane_speculation.batch_verify = mixed_rounds;
+    serve::bind_lane_depth_costs(config.lane_speculation,
+        windows && opt.tier == profile::Name::fast && (!mixed_rounds || native_drafts));
     config.lane_speculation.verify_pass = serve::mixed_verify_pass(
         hip && !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots) && !native_block_round,
         serve::cheap_mixed_verify(opt.tier));

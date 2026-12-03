@@ -201,6 +201,12 @@ struct ArbiterConfig {
     // context bin and solo/cohort execution. Verify costs still use the measured curve.
     bool regime_acceptance = false;
     DraftContent default_content = DraftContent::general;
+    // Absolute calibration for a linear verify program, indexed by physical rows minus one.
+    // When present, choose the cheapest expected cycle from these prices without wall-driven probes.
+    std::vector<double> fixed_verify_ms{};
+    // A drafter's conditional acceptance probabilities, indexed by draft position minus one.
+    // Each entry has the same prior weight as model_prior; verified prefix outcomes update it.
+    std::vector<double> model_position_prior{};
 };
 
 struct StepInput {
@@ -277,6 +283,8 @@ public:
     // Outer arm probes require an absolute price at this width. An unseeded
     // estimate can be in relative units and cannot price the incumbent's wall.
     [[nodiscard]] double seeded_verify_ms(std::uint32_t rows, std::uint64_t context) const {
+        if (!config_.fixed_verify_ms.empty())
+            return rows > 0U && rows <= config_.fixed_verify_ms.size() ? config_.fixed_verify_ms[rows - 1U] : 0.0;
         const auto& seed = cost_[context_bin(context)].seed;
         if (config_.learn_costs || config_.mode != ArbiterMode::Adaptive ||
             rows >= seed.size() || !(seed[rows] > 0.0)) return 0.0;
@@ -287,7 +295,7 @@ public:
     [[nodiscard]] bool model_probe_prefix(std::span<double> prefix) const {
         if (config_.regime_acceptance || prefix.size() < 2U || prefix.size() > max_proposal + 1U) return false;
         const auto max_k = static_cast<std::uint32_t>(prefix.size() - 1U);
-        for (std::uint32_t k = 1U; k <= max_k; ++k) {
+        for (auto k = static_cast<std::uint32_t>(config_.model_position_prior.size()) + 1U; k <= max_k; ++k) {
             const auto& beta = model_table()[depth_class(k)];
             if (!(beta.a + beta.b > 0.0)) return false;
         }

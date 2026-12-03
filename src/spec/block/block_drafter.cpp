@@ -31,6 +31,10 @@ BlockDrafter::BlockDrafter(BlockConfig config, ChainDrafter* chain)
         throw std::invalid_argument("block drafter: max_block must be within the arbiter windows");
     if (config_.chain_max_k < 1 || config_.chain_max_k > ext_.size())
         throw std::invalid_argument("block drafter: chain_max_k in 1..16");
+    if (!config_.fixed_chain_ms.empty() &&
+        (!config_.fixed_costs || config_.fixed_chain_ms.size() < config_.chain_max_k ||
+         std::ranges::any_of(config_.fixed_chain_ms, [](double ms) { return !std::isfinite(ms) || ms <= 0.0; })))
+        throw std::invalid_argument("block drafter: fixed chain prices must cover all draft depths");
     if (config_.copy) proposer_.emplace(config_.proposer);
     if (!config_.clock_ms) config_.clock_ms = [] {
         using clock = std::chrono::steady_clock;
@@ -73,6 +77,7 @@ void BlockDrafter::set_row_rule(const RowRule& rule) {
 
 double BlockDrafter::chain_ms(std::uint32_t steps) const {
     steps = std::clamp<std::uint32_t>(steps, 1, chain_steps_cap);
+    if (steps <= config_.fixed_chain_ms.size()) return config_.fixed_chain_ms[steps - 1U];
     if (config_.fixed_costs && !chain_seeded_)
         return config_.chain_seed_flush_ms + config_.chain_seed_step_ms * double(steps - 1);
     if (chain_w_[steps] > 0.0) return chain_ms_[steps];
@@ -207,6 +212,13 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
 ChainDrafter& BlockDrafter::prepare_chain(const Plan& plan, const StepParams& params) {
     chain_->price_verify(arbiter_, params.context, chain_ms(plan.chain_depth));
     return *chain_;
+}
+
+double BlockDrafter::modeled_pass_ms(const Block& block, std::uint64_t context) const {
+    if (arbiter_.config().fixed_verify_ms.empty()) return 0.0;
+    const auto verify = arbiter_.verify_ms(block.rows(), context);
+    const auto extra = block.decision.expected_ms - arbiter_.verify_ms(block.decision.rows, context);
+    return verify + std::max(0.0, extra);
 }
 
 Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_stop) {
@@ -634,7 +646,8 @@ StepRecord BlockSpeculator::settle(const Offer& offer, Block&& block, std::span<
     const auto emitted = greedy.first(keep);
     ++steps_;
     drafter_->observe(block, keep - 1U, verify_ms, emitted, offer.params.context);
-    if (arms_) arms_->end_pass(offer.arm, emitted, block.draft_ms + verify_ms, {}, !block.drafts.empty());
+    if (arms_) arms_->end_pass(offer.arm, emitted, block.draft_ms + verify_ms, {}, !block.drafts.empty(),
+                              drafter_->modeled_pass_ms(block, offer.params.context));
     return record(block, offer.params.context, keep - 1U, verify_ms, greedy, emitted);
 }
 
@@ -701,13 +714,15 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     const auto finish_arm = [&](std::span<const std::uint32_t> path) {
         if (!arms_) return;
         const bool probe = trace_arms && arms_->probing() == arm;
-        arms_->end_timed_pass(arm, emitted, pass_t0, path, !block.drafts.empty());
+        const auto modeled_ms = drafter_->modeled_pass_ms(block, p.context);
+        arms_->end_timed_pass(arm, emitted, pass_t0, path, !block.drafts.empty(), modeled_ms);
         if (trace_arms) {
             std::fprintf(stderr, "strix-chained-arm-pass/v1 arm=%s context=%llu room=%u rows=%u proposed=%zu "
-                "accepted=%u emitted=%zu probe=%u source=%u draft_wall_ms=%.4f verify_commit_wall_ms=%.4f wall_ms=%.4f\n",
+                "accepted=%u emitted=%zu probe=%u source=%u draft_wall_ms=%.4f verify_commit_wall_ms=%.4f wall_ms=%.4f "
+                "offered=%u modeled_ms=%.4f\n",
                 arms_->stats(arm).name.c_str(), static_cast<unsigned long long>(p.context), p.max_rows, block.rows(),
                 block.drafts.size(), accepted, emitted.size(), probe ? 1U : 0U, static_cast<unsigned>(block.source),
-                block.draft_ms, verify_ms, arms_->now_ms() - pass_t0);
+                block.draft_ms, verify_ms, arms_->now_ms() - pass_t0, block.decision.k, modeled_ms);
         }
     };
     if (block.siblings == 0) {  // linear block: the original rows and commit, bitwise

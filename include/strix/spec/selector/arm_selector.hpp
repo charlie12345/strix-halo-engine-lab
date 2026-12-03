@@ -196,13 +196,14 @@ public:
     // episode). Arm 0 must stay available (it is the fallback when no arm reports room).
     [[nodiscard]] std::size_t begin_pass(std::uint64_t context = 0, std::uint32_t rows = ~0U);
     // After the pass of `arm`: emitted = accepted drafts + next token, pass_ms = its whole wall (draft, verify, commit);
+    // a positive modeled_ms prices the selector while pass_ms still feeds telemetry.
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
-                  std::span<const std::uint32_t> path = {}, bool proposed = true);
+                  std::span<const std::uint32_t> path = {}, bool proposed = true, double modeled_ms = 0.0);
     // Externally scheduled arms have no drafter to follow the stream.
     void end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms);
     void end_timed_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double started_ms,
-                        std::span<const std::uint32_t> path, bool proposed);
+                        std::span<const std::uint32_t> path, bool proposed, double modeled_ms = 0.0);
     void end_resident_pass(std::size_t arm, const ResidentArmRegime&, const ResidentArmWindow&,
                            std::span<const std::uint32_t> emitted);
     [[nodiscard]] const ResidentArmWindowStats* resident_window_stats(
@@ -215,7 +216,7 @@ public:
     [[nodiscard]] std::size_t probing() const { return probing_; }
     [[nodiscard]] double now_ms() const;
     [[nodiscard]] const ArmStats& stats(std::size_t arm) const { return arms_.at(arm).stats; }
-    // Decayed rate of an arm (tokens per ms; 0 = not measured).
+    // Decayed rate of an arm (tokens per measured or modeled ms; 0 = no sample).
     [[nodiscard]] double rate(std::size_t arm) const;
     [[nodiscard]] std::uint64_t switches() const { return switches_; }
     [[nodiscard]] std::uint64_t fallbacks() const { return fallbacks_; }
@@ -253,7 +254,7 @@ private:
     void set_probing(std::size_t arm);  // probing_ = arm (kNone: no episode), with ArmSelectorConfig::probe_drafts
     void validate_pass(std::size_t arm) const;
     void follow_pass(std::size_t arm, std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path);
-    void account_pass(std::size_t arm, std::size_t emitted, double pass_ms, bool proposed);
+    void account_pass(std::size_t arm, std::size_t emitted, double wall_ms, bool proposed, double modeled_ms);
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;

@@ -2,6 +2,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
+#include "strix/spec/window_rate.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -99,6 +100,16 @@ Arbiter::Arbiter(ArbiterConfig config) : config_(std::move(config)) {
                                     "row_kv_ms_per_kpos in [0, 10], cost_fit_condition 0 or >= 1");
     if (!(config_.probe_loss >= 0.0 && config_.probe_loss < 1.0))
         throw std::invalid_argument("arbiter: probe_loss in [0, 1)");
+    if (!config_.fixed_verify_ms.empty()) {
+        if (config_.mode != ArbiterMode::Adaptive || config_.fixed_verify_ms.size() < w.back() ||
+            std::ranges::any_of(config_.fixed_verify_ms, [](double ms) { return !std::isfinite(ms) || ms <= 0.0; }))
+            throw std::invalid_argument("arbiter: fixed verify prices must cover all adaptive windows");
+        config_.learn_costs = false;
+        config_.cost_fit = false;
+    }
+    if (config_.model_position_prior.size() > max_proposal ||
+        std::ranges::any_of(config_.model_position_prior, [](double p) { return !(p >= 0.0 && p <= 1.0); }))
+        throw std::invalid_argument("arbiter: invalid conditional acceptance prior");
     if (config_.mode == ArbiterMode::ChanceWindow) {
         config_.chance_window.validate(w.back());
     } else {
@@ -240,6 +251,7 @@ void Arbiter::select_model_regime(const StepInput& input) {
 // model), and the decode attention re-reads the K/V once per verify row. Learned walls already include their context
 // bin, so the context cost prices seeds only. Monotone in rows: the table is, and the added per-row slope is >= 0.
 double Arbiter::verify_ms(std::uint32_t rows, std::uint64_t context) const {
+    if (!config_.fixed_verify_ms.empty()) return seeded_verify_ms(rows, context);
     if (config_.mode == ArbiterMode::ChanceWindow) {
         const auto& table = config_.chance_window.verify_ms;
         if (rows == 0 || rows > table.size())
@@ -452,6 +464,10 @@ double Arbiter::survival(Source source, std::uint32_t bucket, std::uint32_t dept
     const auto& table = source == Source::lookup ? lookup_[std::min(bucket, lookup_buckets - 1)] : model_table();
     const auto& prior = source == Source::lookup ? config_.lookup_prior : config_.model_prior;
     const auto& beta = table[source == Source::lookup ? lookup_class(bucket, depth) : depth_class(depth)];
+    if (source == Source::model && depth > 0U && depth <= config_.model_position_prior.size()) {
+        const auto weight = prior[0] + prior[1];
+        return (beta.a + weight * config_.model_position_prior[depth - 1U]) / (beta.a + beta.b + weight);
+    }
     return (beta.a + prior[0]) / (beta.a + beta.b + prior[0] + prior[1]);
 }
 
@@ -460,6 +476,15 @@ double Arbiter::survival(Source source, std::uint32_t bucket, std::uint32_t dept
 // depth j, and B_j is non-increasing. Bounding every factor separately compounds prior and SD per depth (a perfect
 // 15-candidate bucket would predict ~4.4 of 8 tokens); a depth no proposal has reached adds nothing.
 double Arbiter::expected(Source source, std::uint32_t bucket, std::uint32_t k, std::span<double> prefix) const {
+    if (source == Source::model && !config_.model_position_prior.empty()) {
+        WindowExpectation<double> expected;
+        if (!prefix.empty()) prefix[0] = expected.tokens;
+        for (std::uint32_t j = 1U; j <= k; ++j) {
+            expected.extend(survival(source, bucket, j));
+            if (!prefix.empty()) prefix[j] = expected.tokens;
+        }
+        return expected.tokens;
+    }
     const auto& table = source == Source::lookup ? lookup_[std::min(bucket, lookup_buckets - 1)] : model_table();
     const auto& prior = source == Source::lookup ? config_.lookup_prior : config_.model_prior;
     const double z = source == Source::lookup ? config_.lookup_sd : config_.model_sd;
@@ -594,7 +619,9 @@ Decision Arbiter::decide(const StepInput& step) {
     // only at a frozen price. A black-box drafter's pass wall is live (the engine's estimate), so it prices the arm only
     // when the caller declares it frozen (StepInput::model_pass_frozen); otherwise the arm is scored from the per-depth
     // frozen draft prices, and without those it is not offered (a live wall would make the purchase clock-driven).
-    const bool priced_rules = !config_.learn_costs && (config_.cycle_half_life_tokens > 0.0 || config_.priced_exploration);
+    const bool fixed_linear = !config_.fixed_verify_ms.empty();
+    const bool priced_rules = fixed_linear ||
+        (!config_.learn_costs && (config_.cycle_half_life_tokens > 0.0 || config_.priced_exploration));
     const bool live_pass = input.model_max_k > 0 && input.model_pass_ms > 0.0;
     const bool black_box = live_pass && (!priced_rules || input.model_pass_frozen);
     const std::uint32_t model_max_k = priced_rules && live_pass && !black_box && input.model_draft_ms.empty() ? 0U : input.model_max_k;
@@ -656,11 +683,17 @@ Decision Arbiter::decide(const StepInput& step) {
     if (model_n > 0 && !black_box) {
         const auto n = std::min(model_n, config_.windows.back() - 1U);
         (void)expected(Source::model, 0, n, std::span(model_expected).first(n + 1U));
-        for (const auto w : config_.windows)
-            if (w >= 2 && w <= input.max_rows) {
-                const auto k = std::min(w - 1, model_n);
+        if (fixed_linear) {
+            // Two depths can use the same physical bucket while paying different draft costs.
+            for (std::uint32_t k = 1U; k <= n; ++k)
                 consider(Source::model, k, model_expected[k], draft_ms(k));
-            }
+        } else {
+            for (const auto w : config_.windows)
+                if (w >= 2 && w <= input.max_rows) {
+                    const auto k = std::min(w - 1, model_n);
+                    consider(Source::model, k, model_expected[k], draft_ms(k));
+                }
+        }
     }
     // ArbiterConfig::priced_exploration (seeded / frozen prices only): a depth is measured once its decayed evidence
     // outweighs the prior.
@@ -680,6 +713,14 @@ Decision Arbiter::decide(const StepInput& step) {
     std::size_t pick = 0;
     for (std::size_t s = 1; s < source_count; ++s)
         if (best[s].score > best[pick].score) pick = s;
+    if (fixed_linear) {
+        for (std::size_t s = 0; s < source_count; ++s) {
+            arm_scores_[s] = best[s].score;
+            arms_[s] = best[s].d;
+        }
+        last_ = best[pick].d.source;
+        return best[pick].d;
+    }
     // Hysteresis between arms, but never staying on an arm that is below serial.
     const auto current = std::size_t(last_);
     if (pick != current && best[current].score >= best[0].score &&

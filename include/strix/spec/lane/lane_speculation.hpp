@@ -5,6 +5,7 @@
 #include "strix/spec/block/block_drafter.hpp"
 
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +20,13 @@
 // (CohortBackend::lane_chain_arms) runs them under the shared per-regime selector (spec::ArmSelector, default policy,
 // one BlockDrafter per arm), as the command line does with SerialGenerationDecoder::chain_arms. Pure host code.
 namespace strix::serve {
+
+// Read one immutable C1 calibration for this target program and its named drafters.
+// The v1 text format starts with "strix-lane-depth-cost/v1". Subsequent lines are
+// "verify <rows> <ms>" and "draft <arm> <depth> <ms> <conditional acceptance>".
+// Each series starts at 1 and is contiguous. A shorter series caps the available rows.
+[[nodiscard]] std::shared_ptr<const LaneDepthCosts> read_lane_depth_costs(std::istream&);
+void bind_lane_depth_costs(CohortConfig::LaneSpeculation&, bool admitted);
 
 // One lane of a CohortBackend as a spec::VerifyTarget: verify(tokens) is backend.verify of ONE group (the lane, all
 // tokens) using the lane's target selection rule; commit(k) is

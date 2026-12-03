@@ -686,6 +686,7 @@ struct CohortTimelineEvent {
 };
 
 struct CohortConfig;
+struct LaneDepthCosts;
 // The draft rows a lane may carry while `live` lanes hold a request (CohortConfig::max_draft_by_live).
 [[nodiscard]] std::uint32_t max_draft_for_live(const CohortConfig& config, std::uint32_t live) noexcept;
 
@@ -848,6 +849,7 @@ struct CohortConfig {
         bool select_by_live = false;
         spec::ArmSelectorConfig selector{};
         spec::ArmSelectorConfig arm_selector{};  // policy between drafters of one request
+        std::shared_ptr<const LaneDepthCosts> depth_costs{};  // optional frozen scalar calibration
         // Put the lanes' greedy offers in one physical verify when the backend
         // advertises mixed windows. The ordinary arm keeps one row per lane.
         bool batch_verify = false;

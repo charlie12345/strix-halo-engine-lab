@@ -361,8 +361,8 @@ void test_prefill_splits(const Fixture& fixture, std::span<const unsigned> rows,
     constexpr strix::lowprec::GroupedDecodeCapability caps{strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true};
     const auto run = [&](std::span<const unsigned> member) {
         const auto width = static_cast<unsigned>(member.size());
-        const auto schedule = grouped::bind_pretile_schedule<Config<Format>>(gm::Schedule::automatic, width, Format, image,
-                                                              caps, true, false);
+        const auto schedule = grouped::bind_pretile_schedule<Config<Format>>(gm::Schedule::automatic, width, Format,
+            {.bf16 = {}, .fp32 = {}, .activation = fixture.activation.span(), .sparse_pretile = image}, caps, true, false);
         return fixture.run<Format>(member, schedule, {}, image);
     };
     const auto full = run(rows);

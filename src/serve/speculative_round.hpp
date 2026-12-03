@@ -533,7 +533,7 @@ public:
         }
         if (indirect) {
             const SpeculativeContinuationBinding key{binding, *continuation_binding};
-            indirect_continuations_.reset(epoch);
+            indirect_continuations_.reset(serve::launch_epoch());  // the epoch forward_bucket() just applied
             const exec::GraphRouteScope route(exec::GraphRoute::speculative_continuation);
             const auto result = indirect_continuations_.submit(*continuation_binding, [&](auto& graph) {
                 return graph.try_launch_resident(stream_, width, [&] { complete(graph.capturing()); }, capacity);

@@ -561,8 +561,9 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             const auto full_ids = std::span(routes.ids).first(n * kTopK);
             const bool prefill = n == C::max_rows;
             const auto schedule = grouped::pretile_schedule(n, prefill);
-            const auto program = dispatch::bind_pretile_program(
-                prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F, pretile,
+            const auto program = dispatch::bind_pretile_program<C>(
+                prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
+                {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
                 {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true, true}, prefill, false);
             if (!program.fp16() || program.schedule != schedule) {
                 std::cerr << "FP16 pretile admission failed at " << n << " rows\n";

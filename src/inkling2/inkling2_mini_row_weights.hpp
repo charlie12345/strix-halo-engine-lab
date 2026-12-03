@@ -57,7 +57,7 @@ public:
         std::size_t packed_bytes = 0U, source_bytes = 0U;
         const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k,
                               unsigned projection_rows, lowprec::TensorSchedule schedule, bool activation8,
-                              bool attention_candidate, bool fixed_a16,
+                              bool attention_candidate, lowprec::TensorActivationPolicy activation_policy,
                               tensor_projection::WorkspaceShape& workspace_shape) {
             const auto full_name = std::string(kMiniTextTensorPrefix) + std::string(name);
             const auto* tensor = source.find(full_name);
@@ -71,7 +71,7 @@ public:
             const auto packed = format == lowprec::TensorWeight::w6_group32
                 ? w6_pack.find(full_name, *tensor, n, k) : std::nullopt;
             auto image = Image::load(format, device, rows, n, k, stream, activation8, schedule, packed,
-                                     attention_candidate, fixed_a16);
+                                     attention_candidate, activation_policy);
             image->include_workspace(workspace_shape, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
@@ -82,7 +82,7 @@ public:
             head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth,
                         formats.head_policy().workspace_rows(head_rows),
                         formats.w6_head ? w6_decode : incumbent, formats.head_activation8(),
-                        false, formats.fixed_cuda_a16, scratch.head);
+                        false, formats.head_activation_policy(), scratch.head);
         const auto attention_policy = formats.attention_policy();
         bool native_fp8_attention = false;
 #if !defined(__HIPCC__)
@@ -101,7 +101,9 @@ public:
                         formats.w6_attention && role == MiniAttentionProjection::output ? w6_attention_output : attention;
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
                                        spec.output_width, spec.input_width, max_rows, schedule, formats.activation8,
-                                       formats.attention_native_candidate(), formats.attention_fixed_a16(),
+                                       formats.attention_native_candidate(), formats.attention_fixed_a16()
+                                           ? lowprec::TensorActivationPolicy::fixed_bf16
+                                           : lowprec::TensorActivationPolicy::by_rows,
                                        scratch.attention);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
 #if !defined(__HIPCC__)
@@ -143,7 +145,8 @@ public:
         if (attention_policy.retain_bf16())
             std::cerr << " attention_prefill bf16 attention_decode " << lowprec::kTensorCudaW8AttentionIdentity;
         if (formats.head_policy().fixed_int8())
-            std::cerr << " head_identity " << serve::kResidentCudaFixedA16HeadIdentity;
+            std::cerr << " head_identity " << (formats.fixed_cuda_w8a8_head
+                ? serve::kResidentFixedInt8HeadIdentity : serve::kResidentCudaFixedA16HeadIdentity);
 #endif
         std::cerr << '\n';
     }

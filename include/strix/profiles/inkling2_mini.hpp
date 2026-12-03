@@ -535,12 +535,13 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
     {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {}, .builtin = "0",
      .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true},
      .target = "1", .off = "0",
-     .source = "Grouped BF16 expert tiles. HIP uses grouped BF16 at every supported target width; "
+     .source = "Grouped BF16 expert tiles. all selects CUDA SM120 decode and verify from one row; HIP uses grouped BF16 at every supported target width; "
                "wmma requests histogram-based scheduling on gfx1151; "
                "register selection requires a calibrated crossover, and defaults require Gate v2 and speed receipts",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kHipGroupedBf16DecodeIdentity},
-                   {"wmma", lowprec::kHipGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
+                   {"wmma", lowprec::kHipGroupedBf16DecodeIdentity},
+                   {lowprec::kCudaFixedGroupedBf16Value, lowprec::kCudaFixedGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),
@@ -550,8 +551,8 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
      .source = "explicit HIP prefill measurement; awaits versioned quality and timing evidence",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"all", "v1"}}},
      .omit_builtin_ladder = true},
-    profile::tensor_weight_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD", serve::kResidentInt8HeadIdentity,
-                                kMiniTensorFormatBands),
+    profile::tensor_head_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD", serve::kResidentInt8HeadIdentity,
+                               serve::kResidentFixedInt8HeadIdentity, kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniWideBf16Head, "STRIX_RESIDENT_CUDA_HEAD_MMA3", serve::kResidentWideBf16HeadIdentity,
                                 kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION", lowprec::kTensorCudaW8AttentionIdentity,
@@ -729,10 +730,15 @@ inline constexpr auto kMiniSp3Profile = [] {
 inline bool mini_wide_grouped_moe(const profile::Resolution& tier) {
     const auto* entry = tier.find(kMiniWideGroupedMoe);
     if (!entry || entry->value == "0") return false;
-    if ((entry->value != "1" && entry->value != "wmma") ||
+    if ((entry->value != "1" && entry->value != "wmma" && entry->value != lowprec::kCudaFixedGroupedBf16Value) ||
         (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo))
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE accepts 0, or 1/wmma with --profile fast or turbo");
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE accepts 0, or 1/all/wmma with --profile fast or turbo");
     return true;
+}
+
+inline bool mini_cuda_fixed_grouped_moe(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniWideGroupedMoe);
+    return entry && entry->value == lowprec::kCudaFixedGroupedBf16Value && mini_wide_grouped_moe(tier);
 }
 
 inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {

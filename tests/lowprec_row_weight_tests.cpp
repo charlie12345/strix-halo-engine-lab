@@ -216,6 +216,11 @@ void tensor_projection_capabilities() {
     require(lp::tensor_projection_activation(f8, 0U, true) == small &&
             lp::tensor_projection_activation(f8, 1U, true) == f8 &&
             lp::tensor_projection_activation(f8, 64U, true) == f8, "native FP8 attention uses one A format across M");
+    for (const auto rows : {1U, 16U, 17U, 32U, 33U, 64U, 65U, lp::kTensorW8A8MaxRows + 1U}) {
+        require(lp::tensor_projection_activation(i8, rows, false, lp::TensorActivationPolicy::fixed_int8) == i8 &&
+                lp::tensor_projection_activation(i8, rows, false, lp::TensorActivationPolicy::fixed_bf16) == small,
+                "resident activation policies bind one operand type across all widths");
+    }
     require(lp::tensor_projection_splits(200058, 2304, 188, 32) == 1U &&
             lp::tensor_projection_splits(2304, 2304, 188, 32) == 8U &&
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");

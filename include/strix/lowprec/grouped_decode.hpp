@@ -12,6 +12,8 @@ namespace strix::lowprec {
 // candidate keeps the expert weight storage and uses the existing BF16 tile.
 inline constexpr std::string_view kGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v1";
 inline constexpr std::string_view kHipGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v2";
+inline constexpr std::string_view kCudaFixedGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-cuda-all-target@1";
+inline constexpr std::string_view kCudaFixedGroupedBf16Value = "all";
 
 struct GroupedDecodeCapability {
     MatrixClass activation = MatrixClass::none;
@@ -19,8 +21,9 @@ struct GroupedDecodeCapability {
     unsigned max_rows = 0;
     bool register_wmma = false;
     bool includes_verify = false;
+    bool cuda_fixed = false;
 
-    // The HIP target uses its grouped arithmetic even for singleton decode.
+    // A unified pass uses prefill arithmetic even for target rows.
     [[nodiscard]] constexpr bool shares_prefill_program() const noexcept { return !includes_verify; }
 
     [[nodiscard]] constexpr bool uses_target_phase(bool decode, bool prefill) const noexcept {
@@ -28,6 +31,7 @@ struct GroupedDecodeCapability {
     }
 
     [[nodiscard]] constexpr std::string_view identity() const noexcept {
+        if (cuda_fixed) return kCudaFixedGroupedBf16DecodeIdentity;
         return includes_verify ? kHipGroupedBf16DecodeIdentity : kGroupedBf16DecodeIdentity;
     }
 
@@ -43,13 +47,21 @@ struct GroupedDecodeCapability {
     [[nodiscard]] constexpr bool admits_target(unsigned rows, bool decode, bool prefill) const noexcept {
         return uses_target_phase(decode, prefill) && admits_rows(rows);
     }
+
+    [[nodiscard]] constexpr bool admits_target(unsigned rows, weight::microscaled::MatrixFormat weights,
+                                                bool decode, bool prefill) const noexcept {
+        return uses_target_phase(decode, prefill) && admits(rows, weights);
+    }
 };
 
 // Implementation availability. Per-profile defaults additionally require a
 // model, device and workload receipt for this identity.
-[[nodiscard]] constexpr GroupedDecodeCapability grouped_decode_capability(DeviceCaps caps) noexcept {
+[[nodiscard]] constexpr GroupedDecodeCapability grouped_decode_capability(DeviceCaps caps,
+                                                                           bool fixed_cuda = false) noexcept {
     if (!caps.supports(MatrixClass::bf16)) return {};
-    if (caps.device == Device::sm_120) return {MatrixClass::bf16, 33U, exec::kCohortTableMaxRows};
+    if (caps.device == Device::sm_120)
+        return {MatrixClass::bf16, fixed_cuda ? 1U : 33U, exec::kCohortTableMaxRows, false, fixed_cuda, fixed_cuda};
+    if (fixed_cuda) return {};
     if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
         return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, false, true};
     return {};

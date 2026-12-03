@@ -6,14 +6,18 @@
 
 namespace strix::inkling2::test {
 
-enum class CudaCohortGate { grouped_moe, controller, router, wide_dense };
+enum class CudaCohortGate { grouped_moe, fixed_grouped_moe, controller, router, wide_dense };
 
 // The first lane supplies the scored rows. The other lanes teacher-force held-out
 // windows as well, so route replay includes the actual wide expert assignment mix.
 inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem::path& manifest,
     const std::filesystem::path& output, std::string_view arm, unsigned scored_rows,
     unsigned width = 64U, CudaCohortGate lever = CudaCohortGate::grouped_moe) {
-    if (lever == CudaCohortGate::wide_dense) {
+    const bool fixed_grouped = lever == CudaCohortGate::fixed_grouped_moe;
+    if (fixed_grouped) {
+        if (width != 1U && width != 32U && width != 64U)
+            throw std::invalid_argument("fixed grouped CUDA MoE gate expects 1, 32 or 64 lanes");
+    } else if (lever == CudaCohortGate::wide_dense) {
         if (width <= serve::ResidentDensePolicy::short_rows || width > serve::ResidentDensePolicy::wide_rows)
             throw std::invalid_argument("wide dense gate expects 33..1024 lanes");
     } else if (width < serve::kCudaControllerMinRows || width > serve::kCudaControllerMaxRows) {
@@ -33,7 +37,7 @@ inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem
             throw std::invalid_argument("wide dense gate requires STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE=0");
         std::cerr << "wide dense gate rows=" << width << " gemm="
                   << (candidate ? serve::ResidentDensePolicy::cuda_candidate_identity : "off") << '\n';
-    } else if (lever != CudaCohortGate::grouped_moe) {
+    } else if (!fixed_grouped && lever != CudaCohortGate::grouped_moe) {
         const auto policy = decoder.bind_dense_profile(candidate ? profile::Name::fast : profile::Name::standard);
         const bool router = policy.prefers_cuda_router(width);
         const bool controller = serve::controller_fusion_enabled() &&
@@ -47,9 +51,10 @@ inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem
         mini_gpu::check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "read CUDA SM major");
         mini_gpu::check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device), "read CUDA SM minor");
         const auto caps = lowprec::grouped_decode_capability(lowprec::capabilities(
-            lowprec::device_for_sm(static_cast<unsigned>(major), static_cast<unsigned>(minor))));
+            lowprec::device_for_sm(static_cast<unsigned>(major), static_cast<unsigned>(minor))), fixed_grouped);
         if (caps.min_rows == 0U) throw std::invalid_argument("grouped decode gate requires an SM120 device");
         decoder.set_wide_grouped_decode(caps);
+        std::cerr << "Inkling grouped MoE " << caps.active_identity(width) << " rows=" << width << '\n';
     }
     return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
 }

@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <memory>
 #include <numeric>
@@ -32,12 +33,14 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                                       bool activation8 = false,
                                       lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
                                       unsigned k = 1152U, bool candidate = false, bool local_split = false,
-                                      bool fixed_cuda_a16 = false) {
+                                      lowprec::TensorActivationPolicy policy = lowprec::TensorActivationPolicy::by_rows) {
     namespace lp = lowprec;
     namespace rp = lp::resident_projection;
     namespace gpu = device::native;
+    const bool fixed_bf16 = policy == lp::TensorActivationPolicy::fixed_bf16;
+    const bool fixed_int8 = policy == lp::TensorActivationPolicy::fixed_int8;
     constexpr unsigned n = 71U, pitch = 76U;
-    const unsigned m = activation8 ? lp::kTensorW8A8MaxRows + 1U : 65U;
+    const unsigned m = activation8 || fixed_int8 ? lp::kTensorW8A8MaxRows + 1U : 65U;
     constexpr float canary = -999.0F, cap = 4.0F;
     const auto weight_for_row = [](unsigned col) {
         return static_cast<float>(static_cast<int>(col % 3U) - 1) *
@@ -75,12 +78,12 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
-                                 std::nullopt, candidate, fixed_cuda_a16);
+                                 std::nullopt, candidate, policy);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
-    const bool native = !fixed_cuda_a16 && candidate && a8 == lp::TensorActivation::e4m3_row;
-    const bool automatic_fp8 = !fixed_cuda_a16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
-    const bool wide_a8 = native || automatic_fp8 || (activation8 && !fixed_cuda_a16);
-    if (image->activation(16U) != (native ? a8 : lp::TensorActivation::bf16) ||
+    const bool native = !fixed_bf16 && candidate && a8 == lp::TensorActivation::e4m3_row;
+    const bool automatic_fp8 = !fixed_bf16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
+    const bool wide_a8 = native || fixed_int8 || automatic_fp8 || (activation8 && !fixed_bf16);
+    if (image->activation(16U) != (native || fixed_int8 ? a8 : lp::TensorActivation::bf16) ||
         image->activation(17U) != (wide_a8 ? a8 : lp::TensorActivation::bf16))
         throw std::runtime_error("tensor projection selected the wrong activation format");
     if (schedule == lp::TensorSchedule::w6_attention_output) {
@@ -180,7 +183,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             }
         }
     }
-    if (!candidate && !automatic_fp8 && !tiled_candidate && !fixed_cuda_a16) return;
+    if (policy == lp::TensorActivationPolicy::by_rows && !candidate && !automatic_fp8 && !tiled_candidate) return;
     // Exercise the arithmetic order with cancellation and values that do not
     // lie on the BF16 or E4M3 grids. Reuse the same workspace across widths.
     std::uint32_t seed = 0xffc2472cU;
@@ -212,7 +215,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             })) throw std::runtime_error("attention projection replay changed bits with M");
         }
     }
-    if (fixed_cuda_a16) {
+    if (fixed_bf16) {
         for (const auto row : {7U, 16U, 31U, 32U, 63U}) {
             gpu::check(image->project(x.data() + std::size_t{row} * k, 1U, y.data(), pitch,
                                       lp::TensorEpilogue::raw, work, stream), "project the same activation alone");
@@ -223,6 +226,27 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                 return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
             })) throw std::runtime_error("fixed CUDA A16 changed bits with row position");
         }
+    }
+
+    if (fixed_int8) {
+        if (shape.activations != 0U || shape.partials != 0U || shape.a8_scales != lp::kTensorW8A8MaxRows ||
+            image->activation(1U) != lp::TensorActivation::int8_row)
+            throw std::runtime_error("fixed W8A8 must use the same narrow-only workspace at every width");
+        for (const auto epilogue : {lp::TensorEpilogue::raw, lp::TensorEpilogue::bf16_softcap}) {
+            gpu::check(image->project(x.data(), m, y.data(), pitch, epilogue, work, stream, cap),
+                       "run fixed W8A8 across tiles and chunk tail");
+            gpu::copy(output.data(), y.data(), output.size() * sizeof(float), gpu::device_to_host, stream);
+            gpu::synchronize(stream);
+            for (const auto row : {0U, 15U, 16U, 31U, 32U, 63U, 64U, m - 2U, m - 1U}) {
+                gpu::check(image->project(x.data() + std::size_t{row} * k, 1U, y.data(), n,
+                                          epilogue, work, stream, cap), "run fixed W8A8 singleton head");
+                gpu::copy(raw_output.data(), y.data(), n * sizeof(float), gpu::device_to_host, stream);
+                gpu::synchronize(stream);
+                if (std::memcmp(output.data() + std::size_t{row} * pitch, raw_output.data(), n * sizeof(float)) != 0)
+                    throw std::runtime_error("fixed W8A8 changed bits between singleton and co-batched head rows");
+            }
+        }
+        return;
     }
 
     constexpr unsigned batch_rows = 8U;

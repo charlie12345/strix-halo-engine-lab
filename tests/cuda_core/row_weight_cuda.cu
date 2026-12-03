@@ -338,9 +338,11 @@ int main(int argc, char** argv) try {
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true,
-            lp::TensorSchedule::incumbent, 2304U, false, false, true);
+            lp::TensorSchedule::incumbent, 2304U, false, false, lp::TensorActivationPolicy::fixed_bf16);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true,
+            lp::TensorSchedule::incumbent, 2304U, false, false, lp::TensorActivationPolicy::fixed_int8);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,
-            lp::TensorSchedule::attention, 2304U, true, true, true);
+            lp::TensorSchedule::attention, 2304U, true, true, lp::TensorActivationPolicy::fixed_bf16);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
                                                lp::TensorSchedule::w6_attention_output);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,

@@ -17,9 +17,20 @@ struct TensorWeights {
     bool cuda_head_all_rows{};
     bool cuda_attention{};
     bool fixed_cuda_a16{};
+    bool fixed_cuda_w8a8_head{};
+
+    [[nodiscard]] constexpr lowprec::TensorActivationPolicy attention_activation_policy() const noexcept {
+        using enum lowprec::TensorActivationPolicy;
+        return fixed_cuda_a16 ? fixed_bf16 : by_rows;
+    }
+
+    [[nodiscard]] constexpr lowprec::TensorActivationPolicy head_activation_policy() const noexcept {
+        return fixed_cuda_w8a8_head ? lowprec::TensorActivationPolicy::fixed_int8 : attention_activation_policy();
+    }
 
     [[nodiscard]] constexpr serve::ResidentHeadPolicy head_policy(bool image_bound = true) const noexcept {
-        return {image_bound ? head : lowprec::TensorWeight::bf16, cuda_head_activation8, cuda_head_all_rows, fixed_cuda_a16};
+        return {image_bound ? head : lowprec::TensorWeight::bf16, cuda_head_activation8, cuda_head_all_rows,
+                head_activation_policy()};
     }
 
     [[nodiscard]] constexpr bool banded_cuda_head() const noexcept {
@@ -30,7 +41,7 @@ struct TensorWeights {
         return head_policy().retain_bf16();
     }
     [[nodiscard]] bool head_activation8() const noexcept {
-        return activation8 || banded_cuda_head();
+        return fixed_cuda_w8a8_head || (activation8 && !fixed_cuda_a16) || banded_cuda_head();
     }
 
     [[nodiscard]] constexpr bool attention() const noexcept {
@@ -99,6 +110,15 @@ struct TensorWeightLevers {
             .omit_builtin_ladder = true};
 }
 
+inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
+
+[[nodiscard]] constexpr Lever tensor_head_lever(std::string_view name, std::string_view env,
+    std::string_view identity, std::string_view fixed_int8_identity, std::span<const LadderRow> bands) {
+    auto lever = tensor_weight_lever(name, env, identity, bands);
+    lever.identity[2] = {kFixedInt8HeadValue, fixed_int8_identity};
+    return lever;
+}
+
 [[nodiscard]] inline TensorWeights resolve_tensor_weights(const Resolution& tier, TensorWeightLevers levers,
     TensorWeights formats, bool hip) {
     using enum lowprec::TensorWeight;
@@ -112,7 +132,11 @@ struct TensorWeightLevers {
     };
     TensorWeights out;
     out.fixed_cuda_a16 = !hip && tier.profile == Name::fast;
-    if (selected(levers.head)) out.head = formats.head;
+    const auto* head = tier.find(levers.head);
+    out.fixed_cuda_w8a8_head = head && head->value == kFixedInt8HeadValue;
+    if (out.fixed_cuda_w8a8_head && (hip || !lossy || formats.head != int8_row))
+        throw std::invalid_argument("the fixed W8A8 head requires CUDA INT8 weights under FAST or TURBO");
+    if (out.fixed_cuda_w8a8_head || selected(levers.head)) out.head = formats.head;
     if (selected(levers.attention)) {
         out.qkvr = formats.qkvr;
         out.wo = formats.wo;

@@ -123,21 +123,26 @@ public:
     [[nodiscard]] static std::unique_ptr<Image> load(TensorWeight format, Device device,
         const weight::Slice& source, unsigned outputs, unsigned inputs, gpu::Stream stream, bool activation8 = false,
         TensorSchedule schedule = TensorSchedule::incumbent, const std::optional<weight::Slice>& packed_w6 = std::nullopt,
-        bool try_attention_candidate = false, bool fixed_cuda_a16 = false) {
+        bool try_attention_candidate = false, TensorActivationPolicy policy = TensorActivationPolicy::by_rows) {
+        const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
+        const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);
         const bool candidate = try_attention_candidate && tensor_attention_schedule(schedule) &&
             (format == TensorWeight::w6_group32 || format == TensorWeight::e4m3_row);
         const auto a8 = tensor_w8a8_activation(format, device.caps, inputs);
-        const bool native_fp8_attention = !fixed_cuda_a16 && candidate &&
+        const bool native_fp8_attention = !fixed_bf16 && candidate &&
             a8 == TensorActivation::e4m3_row && inputs % 32U == 0U;
         const bool cuda_fp8_attention = tensor_cuda_fp8_attention(format, schedule, device.caps, inputs);
-        const auto wide = !fixed_cuda_a16 && (activation8 || native_fp8_attention || cuda_fp8_attention)
+        const auto wide = !fixed_bf16 && (fixed_int8 || activation8 || native_fp8_attention || cuda_fp8_attention)
             ? a8 : TensorActivation::bf16;
+        if (fixed_int8 && (a8 != TensorActivation::int8_row ||
+            device.caps.family != InstructionFamily::nv_blackwell || schedule != TensorSchedule::incumbent))
+            throw std::invalid_argument("fixed W8A8 requires a CUDA INT8 projection");
         const auto source_row = std::uint64_t{inputs} * sizeof(std::uint16_t);
         if (!cap || !source.source || outputs == 0U || source.range.bytes / source_row != outputs ||
             source.range.bytes % source_row != 0U)
             throw std::invalid_argument("unsupported tensor projection source or device");
-        if (activation8 && !fixed_cuda_a16 && wide == TensorActivation::bf16)
+        if (activation8 && !fixed_bf16 && wide == TensorActivation::bf16)
             throw std::invalid_argument("unsupported W8A8 tensor projection shape or device");
 
         const bool group6 = format == TensorWeight::w6_group32;
@@ -180,7 +185,11 @@ public:
         const auto plan = row_weight_plan(1, outputs, inputs, image->splits(1U));
         const auto reuse = reuse_row_weights() ? (candidate ? 1U : 2U) * device.units : 0U;
         const auto local_min_blocks = candidate ? device.units : 0U;
-        if (group6) {
+        if (fixed_int8) {
+            gpu::check(body::prepare_row_weight_a8(operand, inputs, cap->pdl, image->wide_launch_),
+                       "bind fixed W8A8 tensor projection body");
+            image->stage_row_weight(operand, layout, source, stream);
+        } else if (group6) {
             gpu::check(body::prepare_q6p_row_weight(plan, device.caps, cap->pdl, image->launch_, reuse,
                            false, local_min_blocks),
                        "bind W6 tensor projection body");
@@ -216,11 +225,12 @@ public:
         }
 #endif
         image->wide_activation_ = wide;
+        image->activation_policy_ = policy;
         return image;
     }
 
     [[nodiscard]] TensorActivation activation(unsigned rows) const noexcept {
-        return tensor_projection_activation(wide_activation_, rows, native_fp8_attention_);
+        return tensor_projection_activation(wide_activation_, rows, native_fp8_attention_, activation_policy_);
     }
 
     [[nodiscard]] bool fused_w8a16() const noexcept {
@@ -282,6 +292,13 @@ public:
         const auto format = activation(max_rows);
         const auto rows = std::min(max_rows, tensor_projection_chunk_rows(format));
         const bool wide = format != TensorActivation::bf16;
+        if (wide) {
+            shape.a8_codes = std::max(shape.a8_codes, std::size_t{rows} * inputs_);
+            shape.a8_scales = std::max<std::size_t>(shape.a8_scales, rows);
+        }
+        // The fixed INT8 path uses only row codes and scales. Both tile shapes
+        // accumulate full K in INT32, so no BF16 image or split scratch is needed.
+        if (activation_policy_ == TensorActivationPolicy::fixed_int8) return;
         const auto a16_rows = native_fp8_attention_ ? 0U : wide ? kTensorW8A16MaxRows : rows;
         const auto split_rows = schedule_ == TensorSchedule::w6_attention_output && !attention_candidate_
             ? std::min(a16_rows, kTensorW6SmallRows) : a16_rows;
@@ -290,10 +307,6 @@ public:
         if (!plan) throw std::invalid_argument("invalid tensor projection workspace");
         shape.activations = std::max(shape.activations, std::size_t{a16_rows} * inputs_);
         shape.partials = std::max(shape.partials, plan.scratch_bytes / sizeof(float));
-        if (wide) {
-            shape.a8_codes = std::max(shape.a8_codes, std::size_t{rows} * inputs_);
-            shape.a8_scales = std::max<std::size_t>(shape.a8_scales, rows);
-        }
     }
 
 #if defined(__HIPCC__)
@@ -335,7 +348,8 @@ public:
         const bool wide = activation_format != TensorActivation::bf16;
         if (wide ? activation_format != wide_activation_ || rows > work.a8_codes.span().size() / inputs_ ||
                        rows > work.a8_scales.span().size()
-                 : native_fp8_attention_ || rows > work.activations.span().size() / inputs_)
+                 : native_fp8_attention_ || activation_policy_ == TensorActivationPolicy::fixed_int8 ||
+                       rows > work.activations.span().size() / inputs_)
             return core::row_transforms::invalid;
 #if defined(__HIPCC__)
         const body::detail::PackedProjection projection{
@@ -622,6 +636,7 @@ private:
 #endif
     OperandView packed_{};
     TensorActivation wide_activation_{};
+    TensorActivationPolicy activation_policy_{};
     TensorWeight format_;
     TensorSchedule schedule_;
     bool attention_candidate_, native_fp8_attention_;

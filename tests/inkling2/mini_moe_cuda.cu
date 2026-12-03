@@ -90,7 +90,7 @@ bool tile_forms(Cuda::Stream stream) {
     }
     const packed::PackedMatrix matrix{codes.data, scales.data, width, width, 0.625F,
                                       packed::RowOrder::interleaved_halves};
-    for (const unsigned rows : {1U, 16U, 17U, 64U, max_rows}) {
+    for (const unsigned rows : {1U, 16U, 17U, 32U, 33U, 64U, 65U, max_rows}) {
         std::ranges::fill(small.span(), sentinel);
         std::ranges::fill(wide.span(), sentinel);
         std::ranges::fill(shift_small.span(), sentinel);
@@ -143,6 +143,17 @@ bool tile_forms(Cuda::Stream stream) {
                       << (Operand::kNvfp4 ? " nvfp4\n" : " mxfp8\n");
             return false;
         }
+        for (const auto row : {0U, rows / 2U, rows - 1U}) {
+            const auto offset = std::size_t{row} * width;
+            small_tiles.data[0] = {matrix, input.data + offset, small.data, width, width, 1U};
+            Cuda::require(mma::launch<Format>(
+                {small_tiles.data, 1U, width, width, nullptr, nullptr, 1U}, stream));
+            Cuda::sync(stream);
+            if (std::memcmp(small.data, wide.data + offset, width * sizeof(float)) != 0) {
+                std::cerr << "microscaled singleton differs at M=" << rows << " row=" << row << '\n';
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -162,6 +173,7 @@ int main() {
                         tile_forms<packed::MatrixFormat::mxfp8>(stream);
     Cuda::destroy_stream(stream);
     if (!passed) return 1;
-    std::cout << "microscaled tile forms bitwise: PASS rows=1,16,17,64,200 nvfp4+mxfp8 (reference and shift decode; staged and tall)\n";
+    std::cout << "microscaled singleton and tile forms bitwise: PASS rows=1,16,17,32,33,64,65,200 "
+                 "nvfp4+mxfp8 (reference and shift decode; staged and tall)\n";
     return 0;
 }

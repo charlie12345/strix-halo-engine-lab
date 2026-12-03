@@ -46,9 +46,7 @@ inline MiniServeCohort make_mini_device_cohort(
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
     const auto arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, kServeHip);
-    if (!arithmetic.allow_width_dependent_trial(wide_grouped_moe.min_rows != 0U,
-                                               kMiniWideGroupedMoe, std::cerr))
-        wide_grouped_moe = {};
+    wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
     const auto& budget = device_binding.budget;
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =

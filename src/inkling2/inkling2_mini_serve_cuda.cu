@@ -14,7 +14,7 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     if (cold_layers) std::cerr << "Inkling cold expert layers " << cold_layers << '\n';
     const auto& arch = bound->visible.arch;
     const auto device = arch == "sm_120" || arch == "sm_121" ? lowprec::Device::sm_120 : lowprec::Device::unknown;
-    const auto grouped = lowprec::grouped_decode_capability(lowprec::capabilities(device));
+    const auto grouped = lowprec::grouped_decode_capability(lowprec::capabilities(device), opt.cuda_fixed_grouped_moe);
     if (opt.wide_grouped_moe && grouped.min_rows == 0U)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires a CUDA SM120 device");
     return make_mini_device_cohort(opt, *bound, "CUDA", cold_layers,

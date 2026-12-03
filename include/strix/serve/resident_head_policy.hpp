@@ -14,6 +14,8 @@ inline constexpr std::string_view kResidentInt8HeadIdentity = "resident-int8-hea
 
 inline constexpr std::string_view kResidentCudaFixedA16HeadIdentity = "resident-int8-head-cuda-fixed-a16@1";
 
+inline constexpr std::string_view kResidentFixedInt8HeadIdentity = "resident-int8-head-cuda-fixed-w8a8@1";
+
 enum class ResidentHeadChoice { incumbent, tensor, w8a16, w8a8 };
 
 // One choice for the live score rows of an epilogue. Forward padding and
@@ -22,14 +24,14 @@ struct ResidentHeadPolicy {
     lowprec::TensorWeight weight{};
     bool cuda_int8{};
     bool all_rows{};
-    bool fixed_cuda_a16{};
+    lowprec::TensorActivationPolicy activation{};
 
     [[nodiscard]] constexpr bool fixed_int8() const noexcept {
-        return cuda_int8 && weight == lowprec::TensorWeight::int8_row && fixed_cuda_a16;
+        return weight == lowprec::TensorWeight::int8_row && activation != lowprec::TensorActivationPolicy::by_rows;
     }
 
     [[nodiscard]] constexpr bool banded_cuda() const noexcept {
-        return cuda_int8 && weight == lowprec::TensorWeight::int8_row && !fixed_cuda_a16;
+        return cuda_int8 && weight == lowprec::TensorWeight::int8_row && !fixed_int8();
     }
 
     [[nodiscard]] constexpr bool retain_bf16() const noexcept {
@@ -49,7 +51,7 @@ struct ResidentHeadPolicy {
     [[nodiscard]] constexpr ResidentHeadChoice choose(unsigned rows) const noexcept {
         using enum ResidentHeadChoice;
         if (rows == 0U || weight == lowprec::TensorWeight::bf16) return incumbent;
-        if (fixed_int8()) return w8a16;
+        if (fixed_int8()) return activation == lowprec::TensorActivationPolicy::fixed_int8 ? w8a8 : w8a16;
         if (!banded_cuda()) return tensor;
         switch (lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head, rows, all_rows)) {
             case lowprec::CudaRowWeightRoute::w8a16: return w8a16;

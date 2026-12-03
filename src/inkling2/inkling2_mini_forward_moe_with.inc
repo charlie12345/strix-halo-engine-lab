@@ -65,8 +65,7 @@
         const bool decode = integer_kind_ == MiniAppendKind::decode;
         const bool prefill_phase = chunk_kind_ == MiniAppendKind::prefill;
         const bool grouped_decode = block_scaled_decode ||
-            (wide_grouped_decode_.uses_target_phase(decode, prefill_phase) &&
-             wide_grouped_decode_.admits(rows, format));
+            wide_grouped_decode_.admits_target(rows, format, decode, prefill_phase);
 #if defined(__HIPCC__)
         wide_grouped_width_receipt_.observe(wide_grouped_decode_, rows, decode, prefill_phase,
                                             route_.packed_moe, grouped_decode);

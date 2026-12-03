@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/lowprec/grouped_decode.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 
 #include <optional>
@@ -28,6 +29,13 @@ struct ResidentArithmeticPolicy {
         profile::record_decline({std::string(setting), "on", "off", profile::DeclineOrigin::backend,
             "serve CUDA FAST", "the width-dependent arithmetic requires TURBO"}, out);
         return false;
+    }
+
+    [[nodiscard]] lowprec::GroupedDecodeCapability bind_grouped_decode(lowprec::GroupedDecodeCapability capability,
+        std::string_view setting, std::ostream& out) const {
+        if (capability.includes_verify) return capability;
+        return allow_width_dependent_trial(capability.min_rows != 0U, setting, out)
+            ? capability : lowprec::GroupedDecodeCapability{};
     }
 
     // Keep repeated prompt-profile lookups on the same admitted setting.

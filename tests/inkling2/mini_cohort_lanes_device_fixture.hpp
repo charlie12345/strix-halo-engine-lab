@@ -1012,22 +1012,35 @@ inline int greedy_prefix_probe() {
 inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide, bool fast) {
     constexpr unsigned context = 256U;
     const unsigned slots = wide ? 64U : 8U, physical = wide ? 128U : 16U;
+    MiniTensorWeights formats;
 #if defined(__HIPCC__)
     if (wide) throw std::invalid_argument("wide mixed windows require the CUDA row table");
     if (fast) throw std::invalid_argument("--fast-target requires CUDA");
-#endif
-    constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
-    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
-        MiniForwardBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
-        MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical);
-    auto& decoder = *owned;
-#if !defined(__HIPCC__)
+#else
+    profile::Resolution tier;
     if (fast) {
         MiniWeightOptions options;
         options.tier.profile = profile::Name::fast;
         options.tier.backend = "cuda";
-        const auto tier = resolve_mini_profile(options, true);
+        tier = resolve_mini_profile(options, true);
+        formats = mini_tensor_weights(tier, false);
+        formats.fixed_cuda_a16 = true;
+    }
+#endif
+    constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
+    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
+        MiniForwardBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
+        MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical, false, formats);
+    auto& decoder = *owned;
+#if !defined(__HIPCC__)
+    if (fast) {
         decoder.bind_dense_profile(tier.profile, {}, {}, serve::ResidentArithmeticPolicy::served(tier.profile, false));
+        decoder.bind_mixed_verify_profile(tier.profile);
+        if (mini_cuda_fixed_grouped_moe(tier)) {
+            const auto caps = lowprec::grouped_decode_capability(
+                lowprec::capabilities(lowprec::Device::sm_120), true);
+            decoder.set_wide_grouped_decode(caps);
+        }
         if (mini_block_scaled_moe_decode(tier, "cuda")) decoder.enable_block_scaled_moe_decode();
     }
 #endif
@@ -1192,6 +1205,13 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("expected MODEL --wide-gate MANIFEST OUT ARM ROWS");
             return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
                                                             session::head_gate_u32(argv[6]));
+        }
+        if (argc > 2 && std::string_view(argv[2]) == "--fixed-grouped-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --fixed-grouped-gate MANIFEST OUT ARM ROWS LANES");
+            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]),
+                inkling2::test::CudaCohortGate::fixed_grouped_moe);
         }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-dense-gate") {
             if (argc != 8)

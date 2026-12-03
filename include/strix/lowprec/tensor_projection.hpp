@@ -54,6 +54,7 @@ constexpr bool tensor_weight_row_scaled(TensorWeight weight) noexcept {
 }
 
 enum class TensorActivation : std::uint8_t { bf16, int8_row, e4m3_row };
+enum class TensorActivationPolicy : std::uint8_t { by_rows, fixed_bf16, fixed_int8 };
 inline constexpr std::string_view kTensorW8A8Identity = "tensor-row-w8a8@1";
 inline constexpr std::string_view kTensorCudaW8AttentionIdentity = "tensor-attention-e4m3-row@5";
 using exec::CudaRowWeightRole;
@@ -90,9 +91,11 @@ inline constexpr unsigned kTensorInt8DotMaxK =
 }
 
 [[nodiscard]] constexpr TensorActivation tensor_projection_activation(
-    TensorActivation wide, unsigned rows, bool native_fp8_attention = false) noexcept {
-    return tensor_cuda_row_weight_route(CudaRowWeightRole::dense, rows) == CudaRowWeightRoute::w8a8 ||
-        (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
+    TensorActivation wide, unsigned rows, bool native_fp8_attention = false,
+    TensorActivationPolicy policy = TensorActivationPolicy::by_rows) noexcept {
+    if (rows == 0U || policy == TensorActivationPolicy::fixed_bf16) return TensorActivation::bf16;
+    if (policy == TensorActivationPolicy::fixed_int8) return TensorActivation::int8_row;
+    return tensor_cuda_row_weight_route(CudaRowWeightRole::dense, rows) == CudaRowWeightRoute::w8a8 || native_fp8_attention ? wide : TensorActivation::bf16;
 }
 
 struct TensorProjectionCapability {

@@ -158,6 +158,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
+    out.cuda_fixed_grouped_moe = mini_cuda_fixed_grouped_moe(resolution);
+    if (out.cuda_fixed_grouped_moe && resolved.backend != "cuda")
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=all requires CUDA SM120");
     out.hip_register_moe = mini_hip_register_grouped_moe(resolution);
     if (out.hip_register_moe && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");

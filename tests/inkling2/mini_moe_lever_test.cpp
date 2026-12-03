@@ -1,3 +1,4 @@
+#include "strix/serve/resident_arithmetic.hpp"
 #include "strix/serve/resident_expert_route.hpp"
 #include "moe_core/grouped_decode_plan.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
@@ -160,6 +161,20 @@ void test_wide_grouped_decode() {
     require(capability.uses_target_phase(true, false) && !capability.uses_target_phase(false, false) &&
             capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity,
             "CUDA retains its existing candidate phase and identity");
+    const auto cuda = lp::capabilities(lp::Device::sm_120);
+    const auto fixed = lp::grouped_decode_capability(cuda, true);
+    for (const auto rows : {1U, 17U, 32U, 33U, 64U, 65U, strix::exec::kCohortTableMaxRows})
+        require(fixed.admits(rows, nvfp4) && fixed.admits(rows, mxfp8), "fixed grouped MoE covers decode and verify widths");
+    require(fixed.identity() == lp::kCudaFixedGroupedBf16DecodeIdentity && !fixed.shares_prefill_program() &&
+            fixed.admits_target(1U, nvfp4, true, false) && fixed.admits_target(64U, mxfp8, false, false) &&
+            !fixed.admits_target(32U, nvfp4, true, true) && !fixed.admits(0U, nvfp4) && !fixed.admits(64U, sp3) &&
+            !lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151), true).admits(64U, mxfp8),
+            "fixed grouped MoE never selects prompt or a foreign backend");
+    std::ostringstream diagnostics;
+    const auto fast = strix::serve::ResidentArithmeticPolicy::served(profile::Name::fast, false);
+    require(fast.bind_grouped_decode(capability, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 0U &&
+            fast.bind_grouped_decode(fixed, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 1U,
+            "CUDA FAST admits the all-target policy and still declines the width-dependent trial");
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
     const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
@@ -196,6 +211,16 @@ void test_wide_grouped_decode() {
             require(name == profile::Name::standard, "FAST and TURBO expose register WMMA for qualification");
         }
         require(register_admitted == (name != profile::Name::standard), "EXACT excludes register WMMA");
+        args.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "all" : nullptr;
+        };
+        bool fixed_admitted = false;
+        try {
+            fixed_admitted = mini::mini_cuda_fixed_grouped_moe(profile::resolve(mini::kMiniProfile, args));
+        } catch (const std::invalid_argument&) {
+            require(name == profile::Name::standard, "FAST and TURBO expose fixed grouped CUDA MoE");
+        }
+        require(fixed_admitted == (name != profile::Name::standard), "EXACT excludes fixed grouped CUDA MoE");
     }
 }
 
@@ -1561,6 +1586,32 @@ void test_w6_draft_head() {
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto fixed = inputs(name);
+        fixed.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_INK_TENSOR_HEAD" ? "w8a8" : nullptr;
+        };
+        bool fixed_refused = false;
+        try {
+            const auto resolved = profile::resolve(mini::kMiniProfile, fixed);
+            auto formats = mini::mini_tensor_weights(resolved, false);
+            formats.fixed_cuda_a16 = true; // Orthogonal attention policy in a served CUDA FAST instance.
+            using enum strix::lowprec::TensorActivationPolicy;
+            require(formats.head == TensorWeight::int8_row && formats.head_activation8() &&
+                    formats.head_activation_policy() == fixed_int8 &&
+                    formats.attention_activation_policy() == fixed_bf16,
+                    "the fixed INT8 head overrides the A16 trial clamp only for its own role");
+        } catch (const std::invalid_argument&) {
+            fixed_refused = true;
+        }
+        require(fixed_refused == (name == profile::Name::standard), "fixed W8A8 preserves EXACT");
+        bool hip_refused = false;
+        try {
+            (void)mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, fixed), true);
+        } catch (const std::invalid_argument&) {
+            hip_refused = true;
+        }
+        require(hip_refused, "fixed W8A8 head is CUDA-only");
+
         auto alone = inputs(name);
         alone.env = [](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_INK_TENSOR_W8A8" ? "1" : nullptr;

@@ -1000,7 +1000,7 @@ __device__ __forceinline__ void flash_decode_lane_tile(AttentionDims d, Prepared
 }
 
 template <class Lanes>
-__device__ __forceinline__ bool decode_lane_writes(const Lanes& block, unsigned row) {
+__host__ __device__ __forceinline__ bool decode_lane_writes(const Lanes& block, unsigned row) {
     if constexpr (requires { block.writes(row); }) return block.writes(row);
     return true;
 }
@@ -2067,8 +2067,9 @@ __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages
 }
 
 // The shared tile planner is host/device, so its continuation must be too.
+template <class Lanes>
 struct RowSplitContinuation {
-    const lanes_detail::RowSplitLanes& lanes;
+    const Lanes& lanes;
     attn::DecodeRowSplit plan;
     unsigned first;
     unsigned window;
@@ -2088,12 +2089,12 @@ struct PagedCanonicalLanes {
     Block block;
     const unsigned* failure;
 
-    __device__ bool writes(unsigned row) const { return decode_lane_writes(block, row); }
-    __device__ unsigned position(unsigned row) const { return block[row].position; }
+    __host__ __device__ bool writes(unsigned row) const { return decode_lane_writes(block, row); }
+    __host__ __device__ unsigned position(unsigned row) const { return block[row].position; }
     __device__ unsigned image_row(unsigned row) const { return block.first_row + row; }
     __device__ auto pages(unsigned row) const { return block[row].pages; }
 
-    __device__ bool continues(unsigned row) const {
+    __host__ __device__ bool continues(unsigned row) const {
         if (row == 0U || !writes(row - 1U) || !writes(row)) return false;
         const auto current = block[row];
         const auto previous = block[row - 1U];
@@ -2117,7 +2118,7 @@ flash_row_split_decode_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedB
     }
     const auto plan = Row::at(lanes.position(row), shape.window);
     if (blockIdx.z >= plan.splits) return;
-    const RowSplitContinuation continues{lanes, plan, first, shape.window};
+    const RowSplitContinuation<Lanes> continues{lanes, plan, first, shape.window};
     const unsigned rows = attn::row_split_tile_rows(blockIdx.y, width, pack, continues);
     if (rows == 0U) return;
     const DecodeLanePartials partials{{}, records, width, blockIdx.y, plan.splits};

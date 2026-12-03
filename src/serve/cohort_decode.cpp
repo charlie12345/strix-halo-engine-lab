@@ -1,4 +1,5 @@
 // Shared multi-request decoder (strix/serve/cohort_decode.hpp).
+#include "strix/profile/decline.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
@@ -637,10 +638,20 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         config_.prompt_group.route_lookahead, 0U, 64U);
     // Each running lane holds one certain row in the logical round.
     config_.unified_token_budget = unified_token_budget_enabled(config_.unified_token_budget);
-    config_.rolling_prefill = config_.unified_token_budget &&
-        envcfg::flag("STRIX_SERVE_ROLLING_PREFILL", config_.rolling_prefill, EnvFlagMatch::exact);
-    if (config_.rolling_prefill)
-        config_.rolling_prefill_cost = resolve_rolling_prefill_cost(config_.rolling_prefill_cost);
+    if (config_.unified_token_budget) {
+        constexpr auto rolling_option = "STRIX_SERVE_ROLLING_PREFILL";
+        const char* requested = envcfg::lookup_unrecorded(rolling_option);
+        config_.rolling_prefill = envcfg::parse_flag(requested, config_.rolling_prefill, EnvFlagMatch::exact);
+        if (config_.rolling_prefill) {
+            config_.rolling_prefill_cost = resolve_rolling_prefill_cost(config_.rolling_prefill_cost);
+            if (!config_.rolling_prefill_cost && !envcfg::parse_flag(requested, false, EnvFlagMatch::exact)) {
+                profile::record_decline({rolling_option, "on", "off", profile::DeclineOrigin::load, {},
+                                         "default rolling prefill requires frozen costs"}, std::cerr);
+                config_.rolling_prefill = false;
+            }
+        }
+        envcfg::record(rolling_option, requested, config_.rolling_prefill ? "1" : "0");
+    } else config_.rolling_prefill = false;
     if (config_.rolling_prefill && config_.max_num_batched_tokens == 0U)
         config_.max_num_batched_tokens = 8192U;
     mixed_prompt_admission_ = config_.unified_token_budget &&

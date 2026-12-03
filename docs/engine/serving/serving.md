@@ -179,8 +179,9 @@ The implicit gap buys an admitted prefill pass and a full decode round. Before
 dispatching standalone prefill the scheduler charges time since the oldest
 ready lane's last token delivery and reserves the planned decode round. An
 explicit decode gap overrides the implicit target and uses priced prompt
-slices. Without calibration, explicit gap pricing uses the existing observed
-cost and rolling uses ordinary slices beside decode.
+slices. A configured rolling default requires frozen costs. An explicit
+`STRIX_SERVE_ROLLING_PREFILL=1` also admits an uncalibrated run, using ordinary
+slices beside decode and observed costs when an explicit gap is set.
 
 With burst admission and calibration, a cold iteration can carry one completed
 pass across an admission boundary. The next prefill still has to fit the

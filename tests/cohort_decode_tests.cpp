@@ -1,3 +1,4 @@
+#include "strix/profile/decline.hpp"
 // Host-only tests for the shared multi-request decoder (strix/serve/cohort_decode.hpp) over a fake engine.
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
 #include "strix/serve/cohort_decode.hpp"
@@ -15,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -1501,7 +1503,28 @@ private:
     std::vector<std::pair<std::uint32_t, std::uint32_t>> window_;
 };
 
+class RollingPrefillTestOverride {
+public:
+    explicit RollingPrefillTestOverride(const char* setting) {
+        if (const char* prior = std::getenv("STRIX_SERVE_ROLLING_PREFILL")) previous_ = prior;
+        set(setting);
+    }
+    ~RollingPrefillTestOverride() { set(previous_ ? previous_->c_str() : nullptr); }
+
+private:
+    static void set(const char* value) {
+#ifdef _WIN32
+        _putenv_s("STRIX_SERVE_ROLLING_PREFILL", value ? value : "");
+#else
+        if (value) setenv("STRIX_SERVE_ROLLING_PREFILL", value, 1);
+        else unsetenv("STRIX_SERVE_ROLLING_PREFILL");
+#endif
+    }
+    std::optional<std::string> previous_;
+};
+
 void test_group_gap_room(bool rolling) {
+    const RollingPrefillTestOverride setting(rolling ? "1" : "0");
     for (const double gap : {46.0, 100.0}) {
         const std::string at = " (target " + std::to_string(gap) + " ms)";
         GroupGapBackend be;
@@ -2536,6 +2559,52 @@ PrefillReplayResult replay_prefill(std::span<const TimedPrompt> arrivals, const 
     return stats;
 }
 
+void test_rolling_prefill_defaults_and_tail() {
+    const RollingPrefillTestOverride unset(nullptr);
+    RollingPrefillBackend backend(3U, 3U, 23U);
+    backend.model = {{60.0, 0.06, 19.0}, 17.0, 1.5};
+    CohortConfig cfg;
+    cfg.rolling_prefill = true;
+    cfg.unified_token_budget = cfg.burst_admission = true;
+    cfg.forward_prompts = cfg.context_draft = false;
+    cfg.prompt_slice = 4096U;
+    cfg.prompt_slice_decoding = 1024U;
+    cfg.prompt_group.max_rows = 4096U;
+    cfg.prompt_group.short_rows = 2049U;
+    {
+        strix::profile::process_declines().clear();
+        CohortDecoder unpriced(backend, cfg);
+        const auto declines = strix::profile::process_declines().snapshot();
+        check(std::ranges::any_of(declines, [](const auto& entry) {
+            return entry.lever == "STRIX_SERVE_ROLLING_PREFILL" && entry.effective == "off";
+        }), "unpriced configured rolling default has a refusal receipt");
+    }
+    cfg.rolling_prefill_cost = backend.model;
+    CohortDecoder decoder(backend, cfg);
+    decoder.set_fake_clock(1e-6);
+    backend.clock = &decoder;
+    const auto request = [](std::uint32_t id) {
+        return CohortRequest{id, std::vector<std::uint32_t>(398U, id + 29U), 8U, {}};
+    };
+    decoder.submit(request(1U));
+    decoder.submit(request(2U));
+    decoder.step();
+    check(backend.passes == std::vector<std::size_t>{796U} && backend.widths.empty(),
+          "a cold group carries its pass across the next boundary");
+    decoder.submit(request(3U));
+    backend.advance(450.0);
+    decoder.step();
+    check(backend.passes.size() == 1U && backend.widths == std::vector<std::size_t>{2U},
+          "an overdue singleton tail yields to the two waiting anchors");
+    decoder.run();
+    const auto done = decoder.take_finished();
+    check(done.size() == 3U && backend.passes == std::vector<std::size_t>{796U, 398U},
+          "the deferred tail gets its pass on a refreshed deadline");
+    for (const auto& result : done)
+        check(result.error.empty() && result.ids == solo(request(static_cast<std::uint32_t>(result.id)), 23U),
+              "tail deferral keeps the complete solo continuation");
+}
+
 void test_rolling_prefill_deadline() {
     const RollingPrefillCost cost{{60.0, 0.06, 19.0}, 17.0, 1.5};
     const TimedPrompt arrivals[] = {{0.0, 398U}, {140.0, 398U}};
@@ -3449,6 +3518,7 @@ int main(int argc, char** argv) {
     test_grouped_burst_before_decode();
     test_rolling_prefill();
     test_rolling_prefill_deadline();
+    test_rolling_prefill_defaults_and_tail();
     test_rolling_prefill_packing();
     test_sliced_integer_prompts_run_solo();
     test_gap_debt();

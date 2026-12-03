@@ -350,7 +350,7 @@ void ArmSelector::follow_pass(std::size_t arm, std::span<const std::uint32_t> em
 
 void ArmSelector::end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms) {
     validate_pass(arm);
-    account_pass(arm, emitted, pass_ms, true);
+    account_pass(arm, emitted, pass_ms, true, 0.0);
 }
 
 void ArmSelector::validate_pass(std::size_t arm) const {

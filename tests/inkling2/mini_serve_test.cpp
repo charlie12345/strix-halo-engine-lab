@@ -2172,6 +2172,56 @@ void hip_refuses(const char* root, W4a4 selected) {
                 error.str().find("CUDA only") != std::string::npos,
             "HIP refusal does not name the W4A4 class");
 }
+// Zero-flag served FAST on HIP: the options strix-serve hands to the HIP cohort carry no grouped MoE (the startup row
+// cannot match before the device is bound); the load-time binding with the bound device (mini_bind_hip_startup_device,
+// as make_mini_hip_cohort and the HIP command line call it) turns on the grouped MoE FAST default on gfx1151, keeps it
+// off on another device and in EXACT, and an explicit route/MoE override declines it with the strix-decline/v1 line.
+void served_zero_flag_grouped_moe(const char* root) {
+    for (const char* tier : {"fast", "turbo", "exact"}) {
+        sv::ServiceFactories factories;
+        std::optional<mini::MiniServeOptions> served;
+        mini::MiniServeBackends backends;
+        backends.hip = [&](const mini::MiniServeOptions& options) -> mini::MiniServeCohort {
+            served = options;
+            throw std::runtime_error("zero-flag served options captured");
+        };
+        mini::install_mini_service(factories, std::move(backends),
+            [](const std::string&) { return sv::BpeTokenizer::from_parts({"a", "b"}, {1, 1}, {}, "o200k"); },
+            [](const sv::Json&, const sv::Json&, const sv::Json&) { return std::string("a"); });
+        std::vector<std::string> strings{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
+                                         "--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier};
+        std::vector<char*> argv;
+        for (auto& arg : strings) argv.push_back(arg.data());
+        std::ostringstream out, error;
+        (void)sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, {});
+        require(served.has_value(), (std::string("zero-flag HIP serve did not reach the cohort factory: ") + error.str()).c_str());
+        require(!served->wide_grouped_moe, "the front-end resolution cannot bind a startup row before the device");
+        const bool lossy = std::string_view(tier) != "exact";
+        auto bound = *served;
+        std::ostringstream log;
+        const auto resolution = mini::mini_bind_hip_startup_device(bound, "gfx1151", log);
+        require(bound.wide_grouped_moe == lossy,
+                (std::string("zero-flag served HIP gfx1151 grouped MoE default at load: ") + tier).c_str());
+        const auto* entry = resolution.find(mini::kMiniWideGroupedMoe);
+        require(entry != nullptr && (entry->value == "1") == lossy, "load resolution names the grouped MoE cell");
+        std::printf("strix-served-zero-flag %s gfx1151 wide_grouped_moe=%d%s", tier, bound.wide_grouped_moe ? 1 : 0, "\n");
+        auto other = *served;
+        (void)mini::mini_bind_hip_startup_device(other, "gfx1150", log);
+        require(!other.wide_grouped_moe, "another HIP device keeps packed R1");
+        if (!lossy) continue;
+        auto overridden = *served;
+        overridden.route_prune = true;
+        std::ostringstream declined;
+        (void)mini::mini_bind_hip_startup_device(overridden, "gfx1151", declined);
+        require(!overridden.wide_grouped_moe && declined.str().find("strix-decline/v1") != std::string::npos,
+                "an explicit override declines the grouped MoE default with a printed line");
+        // The pretile half then runs on the same decision (resolve_hip_grouped_switch with the profile default).
+        const auto decision = strix::serve::resolve_hip_grouped_switch(bound.wide_grouped_moe, nullptr,
+            {.backend = "hip", .grouped_device = true, .packed_route = true});
+        require(decision.grouped && decision.identity == "grouped-bf16", "served default reaches the grouped switch");
+    }
+}
+
 void test_packed_head_role_arbitration() {
     namespace profile = strix::profile;
     using strix::lowprec::TensorWeight;
@@ -2276,6 +2326,8 @@ int main(int argc, char** argv) try {
         wiring(argv[1], "cuda", false, false, expected);
         hip_refuses(argv[1], expected);
     }
+    set_w4a4_env(nullptr);
+    served_zero_flag_grouped_moe(argv[1]);
     set_w4a4_env("0");
     wiring(argv[1], "hip", false);  // the off switch still serves HIP
     set_w4a4_env(nullptr);

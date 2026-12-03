@@ -11,8 +11,8 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
     const auto& bound = serve::measure_startup("hip_device_gate", [&]() -> const device::Bound& {
         return device::bind_hip(mini_serve_device_request(opt), opt.devices_path);
     });
-    if (!opt.hip_explicit_tall_chunk) opt.weight_options.tier.startup_device = bound.visible.arch;
-    const auto tier = resolve_mini_weight_profile(opt.weight_options, opt.weight_options.tier);
+    // The startup ladder rows (grouped MoE FAST default, expert image) decide here, with the device named.
+    const auto tier = mini_bind_hip_startup_device(opt, bound.visible.arch, std::cerr);
     const auto expert_image = mini_expert_nvfp4_policy(tier);
     opt.experts_nvfp4 = expert_image.has_value();
     if (expert_image) opt.expert_nvfp4_policy = *expert_image;

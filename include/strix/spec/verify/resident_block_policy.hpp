@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/exec/draft_graph.hpp"
+#include "strix/spec/drafter_source.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
@@ -20,6 +21,33 @@ namespace strix::spec {
 [[nodiscard]] inline bool served_block_verify_enabled(bool bound_block) {
     return bound_block && exec::resident_draft_verify_requested(true) &&
         envcfg::flag("STRIX_SERVE_BLOCK_VERIFY", true, EnvFlagMatch::exact);
+}
+
+struct BlockRoutePolicy {
+    bool resident = false;
+    bool model_only = false;
+    bool measured_cohort = false;
+    bool legacy_named = false;
+
+    bool operator==(const BlockRoutePolicy&) const = default;
+};
+
+// FAST and TURBO use the bound backend schedule for either source.
+// Sampled windows use the shared resident admission above.
+[[nodiscard]] inline BlockRoutePolicy resolve_block_route(const ResolvedDrafter& block, bool production_tier,
+                                                           bool resident_by_default) {
+    if (!block.enabled()) return {};
+    if (!production_tier) {
+        const bool named = block.source == DrafterSource::explicit_file;
+        const bool resident = served_block_verify_enabled(named);
+        return {resident, resident && named, false, named};
+    }
+    const auto* setting = envcfg::text("STRIX_SERVE_BLOCK_ROUTE");
+    const std::string_view mode = setting ? setting : "";
+    if (!mode.empty() && mode != "auto" && mode != "chain" && mode != "resident")
+        throw std::invalid_argument("STRIX_SERVE_BLOCK_ROUTE requires auto, chain or resident");
+    const bool resident = served_block_verify_enabled(mode == "resident" || (mode != "chain" && resident_by_default));
+    return {resident, resident, true, false};
 }
 
 // The cohort scheduler admits adaptive depth for wide decode batches. A

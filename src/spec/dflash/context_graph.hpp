@@ -30,6 +30,21 @@ struct SoloContextGraphKey {
         tensor.ends_with(kLayerLinearNames[static_cast<std::size_t>(LayerLinear::v)]);
 }
 
+[[nodiscard]] constexpr bool is_context_kv(LayerLinear role) noexcept {
+    return role == LayerLinear::k || role == LayerLinear::v;
+}
+
+[[nodiscard]] constexpr std::uint64_t context_kv_weight_bytes(
+    unsigned layers, unsigned kv_width, unsigned hidden) noexcept {
+    return std::uint64_t{layers} * kv_width * hidden * 2U * sizeof(std::uint16_t);
+}
+
+// The off arm keeps the existing key. BF16 context K/V uses a distinct
+// key while preserving the original graph width and launch epoch.
+[[nodiscard]] constexpr std::uint64_t context_graph_identity(std::uint64_t target, bool bf16_kv) noexcept {
+    return bf16_kv ? target ^ 0x9ca5c37dade546bbULL : target;
+}
+
 struct ContextGraphTail {
     unsigned eager_end;
     bool clear_in_graph;

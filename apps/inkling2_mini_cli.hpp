@@ -60,13 +60,13 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                 return true;
             if (argument == "--dspark") {
                 const char* file = value();
-                options.dspark_off = std::string_view(file) == "off";
+                options.dspark_off = spec::drafter_option_off(argument, file);
                 options.dspark = options.dspark_off ? nullptr : file;
                 return true;
             }
             if (argument == "--dflash" && native) {
                 const char* dir = value();
-                options.dflash_off = std::string_view(dir) == "off";
+                options.dflash_off = spec::drafter_option_off(argument, dir);
                 options.dflash = options.dflash_off ? nullptr : dir;
                 return true;
             }

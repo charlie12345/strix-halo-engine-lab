@@ -2590,7 +2590,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     continue;
                 }
             }
-            if (use_native || native.keep != 0U || (!lane_speculation.model_only && (greedy || coupled_window))) {
+            // The production resident policy governs the preferred path. A
+            // refused transaction may still use the validated chain or lookup.
+            const bool chain_fallback = (greedy || coupled_window) &&
+                (!lane_speculation.model_only || (!config_.exact_schedule && room > 1U));
+            if (use_native || native.keep != 0U || chain_fallback) {
                 spec::StepRecord record{};
                 std::vector<std::uint32_t> legacy_ids;
                 std::span<const std::uint32_t> out;

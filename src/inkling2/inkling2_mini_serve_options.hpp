@@ -92,8 +92,8 @@ struct MiniServeOptions {
     // Speculation (kMiniSpeculation, or an explicit --speculation off|auto): requested, and admitted. An admitted
     // speculation runs the shared lone-lane speculator on either backend (mini_served_lane_speculation: the command
     // line's speculator step while one lane is live, the model's DSpark sidecar on slot 0's taps).
-    // An explicit --dflash DIR selects only that block drafter for the served lane.
-    std::string dflash;
+    std::string dflash, dspark;
+    bool dflash_off = false, dspark_off = false;
     bool speculation_requested = false;
     bool speculation = false;
     // The resolved backend's [drafter.policy.probe_loss] row (mini_probe_loss), the command line's value for that backend.

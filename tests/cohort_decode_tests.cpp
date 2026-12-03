@@ -572,6 +572,7 @@ void test_named_block_lane() {
         config.context_draft = true;
         config.lane_speculation.enabled = true;
         config.lane_speculation.model_only = true;
+        config.exact_schedule = true;
         CohortDecoder decoder(backend, config);
         decoder.submit(request);
         decoder.run();

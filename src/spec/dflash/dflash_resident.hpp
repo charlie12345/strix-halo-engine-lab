@@ -454,6 +454,16 @@ lowprec::TensorSchedule draft_tensor_schedule(const Target& target, profile::Nam
     return lowprec::TensorSchedule::incumbent;
 }
 
+[[nodiscard]] inline bool context_bf16_requested(profile::Name tier) {
+#if defined(__HIPCC__)
+    constexpr bool enabled_by_default = false;
+#else
+    constexpr bool enabled_by_default = true;
+#endif
+    return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
+        envcfg::flag("STRIX_DFLASH_CONTEXT_BF16", enabled_by_default, EnvFlagMatch::exact);
+}
+
 // The drafter's config.json + model.safetensors, with optional packed layer linears.
 class ResidentWeights {
 private:
@@ -466,7 +476,8 @@ private:
     };
 
     static TensorLayers pack_tensor_layers(const Config& config, const weight::TensorLookup& lookup,
-        device_ops::gpu::Stream stream, lowprec::TensorWeight format, lowprec::TensorSchedule schedule) {
+        device_ops::gpu::Stream stream, lowprec::TensorWeight format, lowprec::TensorSchedule schedule,
+        bool keep_context_kv) {
         if (format == lowprec::TensorWeight::bf16) return {};
         const auto device = tensor_projection::Device::current();
         TensorLayers packed;
@@ -491,7 +502,8 @@ private:
                     ++packed.split_k4;
                 packed.bytes += image->bytes();
                 packed.linears[layer][i] = std::move(image);
-                packed.replaced.push_back(std::move(name));
+                if (!keep_context_kv || !is_context_kv(static_cast<LayerLinear>(i)))
+                    packed.replaced.push_back(std::move(name));
             }
 #if defined(__HIPCC__)
             const auto image = [&](LayerLinear role) {
@@ -515,7 +527,7 @@ private:
     };
 
     static PackedLayers pack_layers(const Config& config, const weight::TensorLookup& lookup,
-                                    device_ops::gpu::Stream stream, bool requested) {
+                                    device_ops::gpu::Stream stream, bool requested, bool keep_context_kv) {
         if (!requested || !lowprec::w6::rows_admitted(config.block) || !device_ops::w6::available()) return {};
         PackedLayers packed;
         packed.linears.resize(config.layers);
@@ -529,7 +541,8 @@ private:
                     static_cast<unsigned>(tensor->shape.dims[0]), static_cast<unsigned>(tensor->shape.dims[1]), stream);
                 if (!image) return {};
                 packed.linears[layer][index] = std::move(image);
-                packed.replaced.push_back(std::move(name));
+                if (!keep_context_kv || !is_context_kv(static_cast<LayerLinear>(index)))
+                    packed.replaced.push_back(std::move(name));
             }
         }
         return packed;
@@ -539,17 +552,19 @@ private:
 public:
     ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6,
                     lowprec::TensorWeight format = lowprec::TensorWeight::bf16,
-                    lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent)
+                    lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
+                    bool keep_context_kv = false)
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
-          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule)),
+          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule, keep_context_kv)),
           tensor_workspace_(tensor_.scratch),
 #if defined(__HIPCC__)
-          packed_(pack_layers(config_, lookup_, stream, layer_w6 && tensor_.replaced.empty())),
-          plan_(resident_plan(config_, lookup_, 256U, tensor_.replaced.empty() ? packed_.replaced : tensor_.replaced)),
+          packed_(pack_layers(config_, lookup_, stream, layer_w6 && !tensor_bound(), keep_context_kv)),
+          plan_(resident_plan(config_, lookup_, 256U, tensor_bound() ? tensor_.replaced : packed_.replaced)),
 #else
           plan_(resident_plan(config_, lookup_, 256U, tensor_.replaced)),
 #endif
-          storage_(plan_.bytes()), tensors_(weight::ResidentSlices::bind(plan_, storage_.span())) {
+          storage_(plan_.bytes()), tensors_(weight::ResidentSlices::bind(plan_, storage_.span())),
+          bf16_context_kv_(keep_context_kv && packed_layer_weights()) {
 #if defined(__HIPCC__)
         core::HipWeightUploader uploader;
 #else
@@ -559,12 +574,20 @@ public:
         core::WeightSliceLoader loader(uploader, {});
         loader.load_resident(plan_, storage_.span());
         device_ops::gpu::synchronize(stream);
+        if (keep_context_kv || packed_layer_weights()) {
+            const auto bytes = bf16_context_kv_ ? context_kv_weight_bytes(
+                config_.layers, config_.kv_heads * config_.head_dim, config_.hidden) : 0U;
+            const auto format_name = bf16_context_kv_ || !packed_layer_weights() ? "bf16" : "packed";
+            std::fprintf(stderr, "strix-dflash-context-kv/v1 weights=%s extra_bytes=%llu\n",
+                         format_name, static_cast<unsigned long long>(bytes));
+        }
         if (tensor_bound()) {
             std::fprintf(stderr, "strix-tensor-draft/v1 format %u packed_bytes %zu replaced %zu\n",
                          static_cast<unsigned>(format), tensor_.bytes, tensor_.replaced.size());
             if (schedule == lowprec::TensorSchedule::w6_draft_split_k4)
                 std::fprintf(stderr, "strix-tensor-draft-schedule/v1 %s split_k4 %zu/%zu workspace_bytes %zu\n",
-                             lowprec::kW6DraftSplitK4Identity.data(), tensor_.split_k4, tensor_.replaced.size(),
+                             lowprec::kW6DraftSplitK4Identity.data(), tensor_.split_k4,
+                             tensor_.linears.size() * kLayerLinearNames.size(),
                              tensor_.scratch.bytes());
         }
     }
@@ -576,6 +599,7 @@ public:
     }
 #endif
     [[nodiscard]] bool tensor_bound() const noexcept { return !tensor_.linears.empty(); }
+    [[nodiscard]] bool bf16_context_kv() const noexcept { return bf16_context_kv_; }
 
     template <class Projection, std::size_t Count>
     void tensor_project(unsigned layer, unsigned width, const float* input, unsigned rows,
@@ -603,6 +627,14 @@ public:
     }
 
 private:
+    [[nodiscard]] bool packed_layer_weights() const noexcept {
+#if defined(__HIPCC__)
+        return tensor_bound() || w6_bound();
+#else
+        return tensor_bound();
+#endif
+    }
+
     Config config_;
     weight::TensorLookup lookup_;
     TensorLayers tensor_;
@@ -613,6 +645,7 @@ private:
     weight::ResidentSlicePlan plan_;
     device_ops::gpu::Buffer<std::uint8_t> storage_;
     weight::ResidentSlices tensors_;
+    bool bf16_context_kv_;
 };
 
 // Measurement and gate-v2 evidence for one device and window regime.
@@ -674,7 +707,7 @@ private:
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
           w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
-                   draft_tensor_schedule(target_, tier)), c_(weights_.config()),
+                   draft_tensor_schedule(target_, tier), context_bf16_requested(tier)), c_(weights_.config()),
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
@@ -757,6 +790,9 @@ public:
     }
 
     [[nodiscard]] const Config& config() const noexcept { return c_; }
+    [[nodiscard]] std::uint64_t context_identity(std::uint64_t target) const noexcept {
+        return context_graph_identity(target, weights_.bf16_context_kv());
+    }
     [[nodiscard]] unsigned max_drafts() const noexcept { return plan_.max_drafts(); }
     [[nodiscard]] unsigned projected_tap_frontier() const noexcept { return projected_; }
     [[nodiscard]] unsigned batch_lanes() const noexcept { return batch_lanes_; }
@@ -1701,7 +1737,14 @@ private:
         for (unsigned l = 0; l < c_.layers; ++l) {
             const std::array kv{LayerProjection{LayerLinear::k, plan_.kv_width, ck_.data()},
                                 LayerProjection{LayerLinear::v, plan_.kv_width, cv_.data()}};
-            layer_dense(fused_.data(), c_.hidden, rows, l, kv);
+            if (weights_.bf16_context_kv()) {
+                const std::array context_kv{
+                    Projection{weights_.get(layer_linear_name(l, LayerLinear::k)), plan_.kv_width, ck_.data(), true},
+                    Projection{weights_.get(layer_linear_name(l, LayerLinear::v)), plan_.kv_width, cv_.data(), true}};
+                target_.dense(fused_.data(), c_.hidden, rows, context_kv, stream_);
+            } else {
+                layer_dense(fused_.data(), c_.hidden, rows, l, kv);
+            }
             store(l, weights_.layer(l, "self_attn.k_norm.weight"));
         }
     }
@@ -2147,7 +2190,7 @@ private:
         if constexpr (requires(const Target& target) { target.graph_identity(); }) {
             if (!lane_graph_eligible(lanes.size())) return false;
             LaneGraphInputs input{};
-            LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, target_.graph_identity()};
+            LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, context_identity(target_.graph_identity())};
             for (std::size_t lane = 0U; lane < lanes.size(); ++lane) {
                 key.slots[lane] = lanes[lane].slot;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
@@ -2181,7 +2224,7 @@ private:
                     return false;
                 }
             }
-            LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, target_.graph_identity()};
+            LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, context_identity(target_.graph_identity())};
 #if !defined(__HIPCC__)
             key.weights = row_weight_graph_identity();
 #endif
@@ -2351,7 +2394,8 @@ private:
 #endif
             if (!exact_width && !supports_captured_context()) return false;
             const auto metadata = stage_context(anchor, token, true, exact_width);
-            const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block, target_.graph_identity(),
+            const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block,
+                                                    context_identity(target_.graph_identity()),
                                                     row_weights, exact_width ? serve::launch_epoch() : 0U);
             const exec::GraphRouteScope route(exec::GraphRoute::draft);
             const auto capture = [&](const exec::DraftGraphInput* input) {

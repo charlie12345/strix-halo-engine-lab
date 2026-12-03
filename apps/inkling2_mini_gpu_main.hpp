@@ -110,7 +110,7 @@ public:
                      MiniTensorWeights tensor_formats = {},
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
-                     bool block_scaled_moe_decode = false, bool named_block_verify = false,
+                     bool block_scaled_moe_decode = false, bool served_block_verify = false,
                      bool expert_width_route = false, std::string_view cost_device = {},
                      CliGroupedMoeRequest grouped_moe = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
@@ -120,7 +120,7 @@ public:
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
                    narrow_policy, affine_dir, false, false, expert_width_route),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),
-          named_block_verify_(named_block_verify), tier_(tier) {
+          served_block_verify_(served_block_verify), tier_(tier) {
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
@@ -148,8 +148,6 @@ public:
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
-            if (auto problem = mini_dflash_asset_problem(dflash); !problem.empty())
-                throw std::invalid_argument("--dflash " + std::string(dflash) + ": " + problem);
             dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash, tier);
             std::cerr << "inkling2 drafter dflash block " << dflash_->config().block << " layers "
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
@@ -284,7 +282,7 @@ public:
 
     [[nodiscard]] bool admits_resident_speculation(const TokenSampler* sampler) const override {
         if ((!dflash_ && !drafter_) || !spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_),
-                                                                           named_block_verify_ && can_resident_dflash()))
+                                                                           served_block_verify_ && can_resident_dflash()))
             return false;
         const bool admitted = (can_resident_dflash() || (drafter_ && !drafter_->failed())) &&
                               decoder_.admits_resident_draft_verify();
@@ -297,7 +295,7 @@ public:
         std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
         if (can_resident_dflash())
             return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler,
-                                        named_block_verify_);
+                                        served_block_verify_);
         return resident_owner_.step(decoder_, *drafter_, anchor, first, room, std::span(&eos, 1U), sampler);
     }
 
@@ -399,7 +397,7 @@ private:
     std::vector<std::uint32_t> prompt_ids_;
     bool projected_bias_ = false;
     bool block_wins_ties_ = false;
-    bool named_block_verify_ = false;
+    bool served_block_verify_ = false;
     profile::Name tier_;
 };
 
@@ -694,7 +692,7 @@ int main(int argc, char** argv) {
     constexpr bool packed_decode_default = kMiniPackedDecodeDefault;
     if (argc < 3) {
         std::cerr << "usage: " << executable
-                  << " MODEL.safetensors (TOKEN [TOKEN ...] | --prompt TEXT | --messages FILE) [--tokenizer FILE]"
+                  << " MODEL_FILE_OR_DIR (TOKEN [TOKEN ...] | --prompt TEXT | --messages FILE) [--tokenizer FILE]"
                      " [--prefill-chunk N] [--packed-decode | --grouped-decode] [--generate N] [--logits FILE]"
                      " [--speculation off|auto|verify|lookup] [--dspark FILE|off] [--dflash DIR|off]"
                      " [--step-graph | --no-step-graph"
@@ -720,12 +718,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        const auto checkpoint = strix::weight::resolve_local_checkpoint(argv[1], kMiniCheckpointLayout).string();
         if (argc == 3 && std::string_view(argv[2]) == "--prepare-expert-nvfp4-cache") {
             const char* directory = strix::envcfg::text("STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR");
             if (!directory || !*directory)
                 throw std::invalid_argument("--prepare-expert-nvfp4-cache requires STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR");
             MiniTextWeights source;
-            if (const auto status = source.open(argv[1]); !status) throw std::runtime_error(status.detail);
+            if (const auto status = source.open(checkpoint.c_str()); !status) throw std::runtime_error(status.detail);
             const auto plan = MiniResidentWeightPlan::make(source, {}, {}, true, nullptr, false,
                                                           strix::weight::microscaled::Nvfp4ScaleSearch::mse_optimal21);
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
@@ -791,7 +790,7 @@ int main(int argc, char** argv) {
 #if !defined(__HIPCC__)
         if (options.forced_verify_rows) {
             if (integer.active()) throw std::invalid_argument("integer projection measurement uses --gate-mode decode");
-            cli::run_forced_verify(argv[1], options);
+            cli::run_forced_verify(checkpoint.c_str(), options);
             return 0;
         }
 #endif
@@ -822,7 +821,7 @@ int main(int argc, char** argv) {
         }
         if (speculation_policy.requested && !speculation_policy.admitted)
             options.generation.speculation = serve::CliSpeculation::off;
-        const auto resolve_weights = [&options, &weight_options, model = std::string(argv[1])](strix::weight::WeightLoadExtent extent) {
+        const auto resolve_weights = [&options, &weight_options, model = checkpoint](strix::weight::WeightLoadExtent extent) {
             auto scope = mini_weight_scope(model, options.tier.profile, weight_options, extent);
             const auto plan = resolve_mini_resident_weight_load(options.tier.profile, weight_options, scope.view(), extent);
             return ResolvedWeights{std::move(scope), plan};
@@ -871,21 +870,7 @@ int main(int argc, char** argv) {
         plain_program = route.plain_program;
         options.generation.speculation = route.speculation;
 #endif
-        // The resident route's drafter (strix/spec/drafter_source.hpp), resolved after the CUDA step route (which may
-        // turn speculation off) and alive for the whole run: --dspark FILE|off, else the model's MTP block beside the
-        // checkpoint when this run speculates (auto, greedy). A sidecar found beside the model is validated against the
-        // MTP block schema before anything is reserved for it: a file the loader would refuse is declined with its
-        // reason and the run keeps its context drafts (source absent / rejected = context drafts only); an explicit
-        // --dspark file is never declined (its loader error stands).
-        // The block-diffusion drafter first (--dflash DIR|off, else the registry's directory beside the checkpoint,
-        // models/inkling2-mini.toml [drafter.policy].block_drafter, validated against this target before anything is
-        // reserved for it; a directory it refuses is declined with its reason). When both bind, both run under the
-        // shared per-regime selector (DeviceCliDecoder::chain_arms). An explicit --dspark FILE / off excludes the
-        // registry's block drafter; --dflash off keeps the MTP sidecar alone, --dflash DIR --dspark off the block alone.
-        // The block drafter beside the checkpoint binds by default in the tiers of the model data, each with its own
-        // tie declaration (mini_block_arm, models/inkling2-mini.toml [drafter.policy.block_by_default] / block_wins_ties):
-        // on HIP, and on CUDA through its [drafter.policy.block_lead] row (the block arm leads there; mini_block_by_default).
-        // A backend without either binds the block drafter only when named, and --dflash DIR alone runs it alone.
+        // Resolve the same local drafter assets and route as the service.
         const auto block_arm = mini_block_arm(options.tier.profile);
         const bool block_by_default = mini_block_by_default(options.tier.profile, kMiniBuildBackend == "hip");
         const bool may_draft = options.generation.speculation == serve::CliSpeculation::automatic &&
@@ -898,16 +883,23 @@ int main(int argc, char** argv) {
              .dspark = options.dspark ? std::string_view(options.dspark) : std::string_view{},
              .dspark_off = options.dspark_off,
              .speculating = may_draft,
-             .block_by_default = block_by_default},
-            argv[1], strix::inkling2::mini_dflash_asset_problem,
+             .block_by_default = block_by_default,
+             .resident_block_by_default = mini_resident_block_default(cli::kMiniHipSchedule),
+             .production_tier = mini_resident_sampling_tier(options.tier.profile),
+             .sidecar_for_scl = options.generation.scl.on && !options.generation.tokenize_file &&
+                 !options.gate_manifest && !token_sampling_enabled(options.generation.sampling)},
+            checkpoint, strix::inkling2::mini_dflash_asset_problem,
             [](const std::filesystem::path& file) {
                 return strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(file.string());
             });
         const auto& block_drafter = drafters.block;
         const auto& drafter = drafters.dspark;
-        const bool named_block_verify = strix::spec::served_block_verify_enabled(options.dflash && block_drafter.enabled());
+        const bool served_block_verify = drafters.route.resident;
+        if (mini_resident_sampling_tier(options.tier.profile))
+            if (const auto warning = strix::spec::missing_block_drafter_warning(block_drafter); !warning.empty())
+                std::cerr << warning << '\n';
         const bool resident_candidate = resident_sampling ||
-            (auto_speculation && strix::exec::resident_draft_verify_requested(named_block_verify));
+            (auto_speculation && strix::exec::resident_draft_verify_requested(served_block_verify));
         family.sampled_speculation = resident_sampling && (block_drafter.enabled() || drafter.enabled());
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
@@ -948,7 +940,7 @@ int main(int argc, char** argv) {
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, &emit_kv, &drafter, &block_drafter, plain_program,
-                       block_arm, integer, resident_candidate, named_block_verify, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, resident_candidate, served_block_verify, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
@@ -988,7 +980,7 @@ int main(int argc, char** argv) {
                                                      load.prompt_tokens, load.positions));
             const auto draft_verify_rows = strix::spec::served_block_verify_rows(
                 verify_rows, cli::kMiniHipSchedule && resident_candidate && (dflash || dspark),
-                named_block_verify, options.tier.profile != strix::profile::Name::standard);
+                served_block_verify, options.tier.profile != strix::profile::Name::standard);
             serve::ResidentKvMode effective{options.kv, options.kv_paged};
             auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
@@ -1007,7 +999,7 @@ int main(int argc, char** argv) {
                             mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                             mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                             mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                            block_scaled_moe_decode, named_block_verify, expert_width_route,
+                            block_scaled_moe_decode, served_block_verify, expert_width_route,
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, loaded->scope.device_class));
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
@@ -1058,6 +1050,9 @@ int main(int argc, char** argv) {
             if (options.generation.speculation != serve::CliSpeculation::off) {
                 std::cerr << strix::spec::drafter_receipt("resident", drafter) << '\n';
                 std::cerr << strix::spec::drafter_receipt("resident-block", block_drafter) << '\n';
+                if (block_drafter.enabled())
+                    std::cerr << "DFlash singleton route "
+                              << (resident_candidate ? "resident" : "chain") << '\n';
             }
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
             if (!route.speculation_reason.empty())
@@ -1077,7 +1072,7 @@ int main(int argc, char** argv) {
                 std::cerr << strix::weight::weight_load_scope_receipt(scope.view()) << '\n';
         };
         if (options.gate_manifest) {
-            cli::run_gate(argv[1], options, gate_windows, gate_extent, weights, early.scope.view(), early.scope.device_class,
+            cli::run_gate(checkpoint.c_str(), options, gate_windows, gate_extent, weights, early.scope.view(), early.scope.device_class,
                           early.scope.cost_device
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                           , step_program, program_options.epilogue_fusion, program_options.latency_forms
@@ -1087,7 +1082,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (options.generation.tokenize_file) cli::write_profile(options.tier, std::cerr, true);
-        serve::run_serial_generation(argv[1], std::move(options.generation), family, std::cout, write_profile);
+        serve::run_serial_generation(checkpoint.c_str(), std::move(options.generation), family, std::cout, write_profile);
     } catch (const std::exception& error) {
         std::cerr << "Inkling 2 Mini " << backend << ": " << error.what() << '\n';
         return 1;

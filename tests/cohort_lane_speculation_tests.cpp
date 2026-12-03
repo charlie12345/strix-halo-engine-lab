@@ -12,6 +12,7 @@
 #include "strix/serial_request.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/proposal_depth.hpp"
@@ -29,6 +30,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -169,6 +171,8 @@ public:
     strix::exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops,
         strix::TokenSampler*) override {
+        ++resident_attempts;
+        if (decline_resident) return {};
         check(ctx_.at(lane).size() == position, "resident pass starts at the committed frontier");
         const auto proposals = room - 1U;
         std::array<std::uint32_t, kRows> tokens{}, top{};
@@ -197,6 +201,7 @@ public:
             output.frontier = static_cast<std::uint32_t>(position + keep);
             std::ranges::copy(decisions.first(keep), output.ids);
             ++resident_passes;
+            resident_proposed += output.proposed;
             return output;
         }, [&] { window_.clear(); });
     }
@@ -350,7 +355,9 @@ public:
     std::uint32_t split_rows = 0U;
     bool native_drafts = false, native_single = false, managed_proposals = true;
     bool report_physical_rows = false;
-    unsigned resident_passes = 0;
+    unsigned resident_passes = 0, resident_attempts = 0;
+    std::uint64_t resident_proposed = 0;
+    bool decline_resident = false;
     std::vector<std::uint32_t> draft_admissions;
     std::vector<std::vector<std::uint32_t>> native_rounds, native_rooms;
     std::vector<std::size_t> batch_sizes;
@@ -1654,6 +1661,10 @@ void test_calibrated_cohort_depth() {
               "the priced C8 prefix is the one verified");
         check(cheap == exercise(8U, managed, false, bands, 97.0, true),
               "the same C8 grants survive opposite clock costs and request order");
+        const auto c8_expensive = exercise(8U, managed, false, "8,8,35,0,60,0,0", 0.01, false);
+        check(c8_expensive.first.empty() && !c8_expensive.second.empty() &&
+              c8_expensive.second.front() == std::vector<std::uint32_t>(8U, 1U),
+              "C8 proposes zero rows when the price loses to plain");
         const auto expensive = exercise(16U, managed, false, bands, 0.01, false);
         check(expensive.first.empty() && !expensive.second.empty() &&
               expensive.second.front() == std::vector<std::uint32_t>(16U, 1U),
@@ -1964,6 +1975,94 @@ void test_round_proposer_admission(unsigned width, bool overflow) {
     }
 }
 
+void test_resolved_resident_singleton() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("strix-resident-singleton-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto block = root / "dflash2";
+    fs::create_directories(block);
+    std::ofstream(root / "model.safetensors").put('x');
+    std::ofstream(block / "config.json") << "{}";
+    std::ofstream(block / "model.safetensors").put('x');
+    const ScopedEnv route("STRIX_SERVE_BLOCK_ROUTE", nullptr);
+    const ScopedEnv proposer("STRIX_SERVE_ROUND_PROPOSER", "1");
+    const ScopedEnv costs("STRIX_SERVE_LANE_COST_GATE", "1");
+    const ScopedEnv mixed("STRIX_SERVE_MIXED_ROUNDS", "1");
+    const auto exercise = [&](bool named, bool drain, bool admit_resident, bool decline_resident) {
+        const auto drafter = spec::resolve_drafter_dir(
+            {.file = named ? block.string() : std::string{}, .speculating = true},
+            root / "model.safetensors", "dflash2");
+        check(drafter.path == block.string() &&
+              drafter.source == (named ? spec::DrafterSource::explicit_file : spec::DrafterSource::beside_model),
+              "installed DFlash binds with and without --dflash");
+        SpecBackend engine(8U, true, false);
+        engine.native_drafts = true;
+        engine.native_single = admit_resident;
+        engine.decline_resident = decline_resident;
+        engine.physical_rows = engine.mixed_rows = 32U;
+        const auto route_policy = spec::resolve_block_route(drafter, true, true);
+        const auto policy = admit_served_lane_policy(
+            resolve_served_lane_policy(false, drafter, route_policy, engine.lanes(), false, false, false),
+            engine, true, admit_resident);
+        check(policy.served_block == admit_resident && policy.model_only == admit_resident &&
+              policy.cost_policy == LaneCostPolicy::measured && policy.round_proposer && policy.max_live == engine.lanes(),
+              "resident admission releases a declined model-only policy and keeps measured batching");
+        auto config = batch_config(kRows);
+        config.lane_speculation.model_only = policy.model_only;
+        config.lane_speculation.cost_policy = policy.cost_policy;
+        config.lane_speculation.round_proposer = policy.round_proposer;
+        config.lane_speculation.max_live = policy.max_live;
+        config.deterministic_mixed_rounds = true;
+        config.qualified_schedules.emplace();
+        CohortDecoder decoder(engine, config);
+        const auto long_request = request(1U, {3U, 1U, 2U}, 48U);
+        decoder.submit(long_request);
+        unsigned resident_before_drain = 0U;
+        std::uint64_t proposed_before_drain = 0U;
+        if (drain) {
+            for (std::uint32_t lane = 1U; lane < 8U; ++lane)
+                decoder.submit(request(lane + 1U, {3U, 1U, 2U}, 8U));
+            decoder.step();
+            check(decoder.live() == 8U, "eight requests are live before drain");
+            for (unsigned step = 0U; decoder.live() > 1U && step < 48U; ++step) decoder.step();
+            check(decoder.live() == 1U && engine.shared_rounds > 0U, "the long request survives C8");
+            resident_before_drain = engine.resident_passes;
+            proposed_before_drain = engine.resident_proposed;
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        const auto survivor = std::ranges::find(results, long_request.id, &CohortResult::id);
+        check(survivor != results.end() && survivor->error.empty() && survivor->ids == solo(long_request),
+              "resident or fallback preserves all target ids");
+        if (survivor == results.end()) return std::array<std::uint64_t, 5>{};
+        if (admit_resident && !decline_resident) {
+            check(engine.resident_passes > resident_before_drain && engine.chain_starts.front() == 0U,
+                  "the ready singleton uses resident verification at live 1");
+        } else {
+            check(engine.resident_attempts > 0U || !admit_resident, "the fixture reaches the runtime refusal");
+            check(engine.resident_passes == 0U && engine.chain_starts.front() > 0U,
+                  "resident refusal leaves scalar model drafting available");
+        }
+        check(survivor->drafted > 0U && survivor->accepted > 0U, "the singleton actually drafted and accepted");
+        return std::array<std::uint64_t, 5>{survivor->steps, survivor->drafted, survivor->accepted,
+            engine.resident_passes - resident_before_drain, engine.resident_proposed - proposed_before_drain};
+    };
+    for (const bool drain : {false, true}) {
+        const auto discovered = exercise(false, drain, true, false);
+        check(discovered == exercise(true, drain, true, false),
+              "named and discovered match steps and proposal counts at live 1");
+        std::cout << "resident-singleton drain=" << drain << " steps=" << discovered[0] << " proposed=" << discovered[1]
+                  << " accepted=" << discovered[2] << " resident_passes=" << discovered[3]
+                  << " resident_proposed_at_live1=" << discovered[4] << '\n';
+    }
+    const auto declined = exercise(false, false, false, false);
+    check(declined == exercise(true, false, true, true),
+          "startup admission refusal and runtime refusal reach the same scalar fallback");
+    std::cout << "resident-decline steps=" << declined[0] << " proposed=" << declined[1]
+              << " accepted=" << declined[2] << '\n';
+    fs::remove_all(root);
+}
+
 void test_round_proposer_survivor() {
     SpecBackend engine(2U, false, false);
     engine.native_drafts = true;
@@ -2115,6 +2214,7 @@ int main() {
     test_round_proposer_admission(32U, false);
     test_round_proposer_admission(64U, true);
     test_round_proposer_survivor();
+    test_resolved_resident_singleton();
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

@@ -12,6 +12,7 @@
 #include <string_view>
 
 #if !defined(__HIPCC__)
+#include "serve/resident_attention_layout.hpp"
 #include "strix/cuda_core/attention_step_lanes.hpp"
 #endif
 
@@ -64,86 +65,55 @@ private:
 };
 
 #if !defined(__HIPCC__)
-inline constexpr std::string_view kStepAttentionSplit = "attention.contiguous-step-split";
-inline constexpr std::array<profile::Lever, 1> kStepAttentionSplitLevers{{
-    {.name = kStepAttentionSplit, .env = attn_core::kDecodeStepSplitEnv, .option = "",
-     .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
-     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
-     .source = "requires Gate v2 and timing for contiguous BF16 CUDA decode and verify",
-     .identity = {{{"0", "ordered@1"}, {"1", "contiguous-step-sharded-bf16@1"}}}},
-}};
-inline constexpr profile::Engine kStepAttentionSplitProfile{
-    "serve-contiguous-step-attention", "", kStepAttentionSplitLevers, false, "serve-contiguous-step-fast-v1",
-};
-
-inline bool step_attention_split_candidate(profile::Name tier, const profile::Lookup& env) {
-    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
-    profile::Inputs inputs;
-    inputs.profile = tier;
-    inputs.env = [&env](const char* key) { return profile::environment(env, key); };
-    const auto resolved = profile::resolve(kStepAttentionSplitProfile, inputs);
-    const auto* entry = resolved.find(kStepAttentionSplit);
-    return entry && entry->value == "1";
-}
-
 // Set up before capture. The resident stream serializes visits and reuses the
 // same allocation across all step and verify programs owned by this backend.
 class ResidentStepAttentionSplit {
 public:
     [[nodiscard]] bool configure(bool contiguous_bf16, bool selected, cuda_core::PreparedDecodeLanes layout,
-                                 unsigned heads, unsigned kv_heads, unsigned dim, unsigned mixed_rows, unsigned context) {
+                                 unsigned heads, unsigned dim, unsigned mixed_rows, unsigned context) {
         if (!contiguous_bf16) return false;
-        const bool planning = layout == cuda_core::PreparedDecodeLanes::packed_queries;
-        if (!selected && !planning) return false;
-        if (multiprocessors_ != 0U) return tiles_.has_value();
+        if (selected) {
+            using Row = attn::DecodeRowSplit;
+            // Scratch size controls how many rows the launch covers at once.
+            // The context only bounds the allocation. Replays use row positions.
+            const unsigned rows = std::clamp(mixed_rows, 64U, 128U);
+            workspace_.emplace(Row::workspace_floats(rows, Row::capacity(context), heads, dim));
+            return false;
+        }
+        if (layout != cuda_core::PreparedDecodeLanes::packed_queries) return false;
+        if (tiles_) return true;
         int ordinal = 0, sms = 0;
         device::native::check(cudaGetDevice(&ordinal), "read attention device");
         device::native::check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal),
                               "read attention multiprocessor count");
-        using Split = attn_core::DecodeStepKeySplit;
-        const auto units = sms > 0 ? static_cast<unsigned>(sms) : 0U;
-        // Only the standalone split route owns a fixed grid. The packed
-        // planner chooses its grid from live windows and available scratch.
-        const unsigned grid = selected && !planning ? Split::grid(kv_heads, units) : 1U;
-        if (planning) {
-            tiles_.emplace(exec::kCohortTableMaxRows);
-            int bytes = 0;
-            device::native::check(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, ordinal),
-                                  "read attention shared-memory capacity");
-            max_shared_bytes_ = bytes > 0 ? static_cast<unsigned>(bytes) : 0U;
-        }
-        if (selected && planning) {
-            // Reserve enough partials for the long-context split floor at the admitted verify width.
-            const auto row_split_budget =
-                attn::DecodePlan::workspace_row_pairs(std::min(mixed_rows, exec::kCohortTableMaxRows), context);
-            workspace_.emplace(2U * exec::kCohortTableMaxRows + row_split_budget * heads * (dim + 2U));
-        } else if (grid > 1U) {
-            workspace_.emplace(Split::workspace_floats(attn_core::DecodeLaneTile::rows, heads, dim, grid));
-        }
-        grid_ = grid;
-        multiprocessors_ = units;
-        plan_splits_ = selected && planning;
-        return planning;
+        multiprocessors_ = sms > 0 ? static_cast<unsigned>(sms) : 0U;
+        tiles_.emplace(exec::kCohortTableMaxRows);
+        int bytes = 0;
+        device::native::check(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, ordinal),
+                              "read attention shared-memory capacity");
+        max_shared_bytes_ = bytes > 0 ? static_cast<unsigned>(bytes) : 0U;
+        return true;
     }
 
+    [[nodiscard]] bool row_split() const noexcept { return workspace_.has_value(); }
+
     [[nodiscard]] cuda_core::PreparedBf16StepSplit launch() const {
-        return {workspace_ ? workspace_->span() : std::span<float>{}, grid_};
+        return {workspace_ ? workspace_->span() : std::span<float>{}, 1U};
     }
 
     [[nodiscard]] unsigned multiprocessors() const noexcept { return multiprocessors_; }
 
     [[nodiscard]] cuda_core::PreparedBf16DecodePlanning planning(attn::DecodeRequestShape requests,
-                                                                 bool one_full_window, std::uint16_t* output) const {
+                                                                 bool one_full_window, std::uint16_t* output,
+                                                                 bool row_split) const {
         return {requests, tiles_ ? tiles_->span() : std::span<attn::DecodeRequestTile>{},
-                multiprocessors_, max_shared_bytes_, plan_splits_, one_full_window, output};
+                multiprocessors_, max_shared_bytes_, false, one_full_window, output, row_split};
     }
 
 private:
     std::optional<device::native::Buffer<float>> workspace_;
     std::optional<device::native::Buffer<attn::DecodeRequestTile>> tiles_;
-    unsigned grid_ = 1U;
     unsigned multiprocessors_ = 0U;
-    bool plan_splits_ = false;
     unsigned max_shared_bytes_ = 0U;
 };
 #endif

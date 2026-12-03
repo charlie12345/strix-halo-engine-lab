@@ -3,7 +3,9 @@
 #include "strix/attn/decode_plan.hpp"
 #include "serve/resident_attention_layout.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -250,6 +252,94 @@ void split_sink() {
     assert(merge_block_split_component<Math>(records, 0U) == 32.0F / 6.0F);
 }
 
+// Exercise the real record fold with nonuniform terms and a sink. The
+// simulated producer walks the exact blocks that a packed CTA would visit.
+float split_image(strix::attn::DecodeRowSplit scan, unsigned position, unsigned window) {
+    using Row = strix::attn::DecodeRowSplit;
+    std::array<float, 3U * Row::max_splits> records{};
+    const unsigned first = strix::attn_core::mask::window_lo(position, window);
+    unsigned visited = 0U;
+    for (unsigned shard = 0; shard < scan.splits; ++shard) {
+        const auto offset = scan.block_offset(shard);
+        assert(scan.keys.for_split(offset, scan.splits) != 0U);
+        float value = 0.0F, mass = 0.0F;
+        for (unsigned block = offset; block < scan.keys.blocks; block += scan.splits) {
+            const unsigned key0 = scan.keys.begin + block * Row::key_block;
+            assert((key0 / Row::key_block) % scan.splits == shard);
+            for (unsigned key = std::max(first, key0); key <= position && key < key0 + Row::key_block; ++key) {
+                ++visited;
+                const float weight = 1.0F / static_cast<float>(1U + key % 71U);
+                value = std::fma(weight, static_cast<float>(static_cast<int>(key % 19U) - 9), value);
+                mass += weight;
+            }
+        }
+        assert(mass != 0.0F);
+        records[3U * shard] = std::log2(mass);
+        records[3U * shard + 1U] = 1.0F;
+        records[3U * shard + 2U] = value / mass;
+    }
+    assert(visited == position - first + 1U);
+    return strix::attn_core::dense::merge_block_split_component<Math, true>(
+        {records.data(), 3U, scan.splits}, 0U, 0.625F);
+}
+
+void row_stable_splits() {
+    using namespace strix::attn;
+    for (unsigned window : {0U, 1024U, 1031U}) {
+        for (unsigned position : {0U, 507U, 509U, 1020U, 1085U, 2044U, 16381U, 32765U}) {
+            std::array<std::uint32_t, DecodeRowSplit::packed_rows> solo{};
+            for (unsigned row = 0U; row < solo.size(); ++row)
+                solo[row] = std::bit_cast<std::uint32_t>(split_image(DecodeRowSplit::at(position + row, window),
+                                                                    position + row, window));
+            for (unsigned width = 1U; width <= 64U; ++width) {
+                for (unsigned slot = 0U; slot < width; ++slot) {
+                    const unsigned length = std::min({DecodeRowSplit::packed_rows, width - slot, 1U + slot % 8U});
+                    const auto continues = [&](unsigned row) {
+                        if (row <= slot || row >= slot + length) return false;
+                        const unsigned current = position + row - slot;
+                        return DecodeRowSplit::at(current, window).shares_key_scan(DecodeRowSplit::at(current - 1U, window));
+                    };
+                    for (bool pack : {false, true}) {
+                        unsigned visited = 0U;
+                        for (unsigned row = slot; row < slot + length; ++row) {
+                            const unsigned rows = row_split_tile_rows(row, width, pack, continues);
+                            if (rows == 0U) continue;
+                            assert(row == slot + visited);
+                            visited += rows;
+                            const auto plan = DecodeRowSplit::at(position + row - slot, window);
+                            for (unsigned i = 0U; i < rows; ++i)
+                                assert(plan.shares_key_scan(DecodeRowSplit::at(position + row - slot + i, window)));
+                        }
+                        assert(visited == length);
+                    }
+                }
+            }
+            for (unsigned length = 1U; length <= solo.size(); ++length) {
+                for (unsigned row = 0U; row < length;) {
+                    const auto continues = [&](unsigned next) {
+                        return DecodeRowSplit::at(position + next, window).shares_key_scan(
+                            DecodeRowSplit::at(position + next - 1U, window));
+                    };
+                    const unsigned rows = row_split_tile_rows(row, length, true, continues);
+                    const auto scan = DecodeRowSplit::at(position + row, window);
+                    for (unsigned i = 0U; i < rows; ++i)
+                        assert(std::bit_cast<std::uint32_t>(split_image(scan, position + row + i, window)) == solo[row + i]);
+                    row += rows;
+                }
+            }
+        }
+    }
+    assert(DecodeRowSplit::at(510U, 0U).splits == 1U);
+    assert(DecodeRowSplit::at(511U, 0U).splits == 4U);
+    assert(DecodeRowSplit::at(2047U, 0U).splits == 16U);
+    assert(DecodeRowSplit::at(32768U, 1024U).splits == 8U);
+    const auto runs_together = [](unsigned row) {
+        return DecodeRowSplit::at(2080U + row, 0U).shares_key_scan(DecodeRowSplit::at(2079U + row, 0U));
+    };
+    assert(row_split_tile_rows(0U, 8U, true, runs_together) == 8U);
+    assert(row_split_tile_rows(5U, 8U, true, runs_together) == 0U);
+}
+
 void resolver() {
     using strix::cuda_core::PreparedDecodeLanes;
     using strix::profile::Name;
@@ -264,6 +354,19 @@ void resolver() {
             ? PreparedDecodeLanes::packed_queries : PreparedDecodeLanes::four_rows;
         assert(cuda_decode_lane_layout(Name::fast, env) == candidate);
         assert(cuda_decode_lane_layout(Name::turbo, env) == candidate);
+        for (const char* split : std::array<const char*, 3>{nullptr, "0", "1"}) {
+            const auto both = [&](const char* key) {
+                return std::string_view(key) == strix::attn_core::kDecodeStepSplitEnv ? split : env(key);
+            };
+            const auto exact = strix::serve::resolve_resident_cuda_decode_attention(Name::quality, true, both);
+            const auto fast = strix::serve::resolve_resident_cuda_decode_attention(Name::fast, true, both);
+            const auto turbo = strix::serve::resolve_resident_cuda_decode_attention(Name::turbo, true, both);
+            const bool enabled = split && std::string_view(split) == "1";
+            assert(!exact.row_split && exact.layout == PreparedDecodeLanes::legacy);
+            assert(fast.row_split == enabled && turbo.row_split == enabled);
+            assert(fast.layout == (enabled ? candidate : PreparedDecodeLanes::four_rows) && turbo.layout == candidate);
+            assert(!strix::serve::resolve_resident_cuda_decode_attention(Name::fast, false, both).row_split);
+        }
     }
 }
 
@@ -276,6 +379,7 @@ int main() {
     plans();
     mixed_length_eager_visit();
     split_sink();
+    row_stable_splits();
     resolver();
-    std::puts("decode lane panels, sliding shards, window partitions, plan, strided coverage, sink combine and profile PASS");
+    std::puts("decode lane panels, sliding shards, window partitions, plan, strided coverage, row-stable split/fold and profile PASS");
 }

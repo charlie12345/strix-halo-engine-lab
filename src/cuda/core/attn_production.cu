@@ -1227,25 +1227,48 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
                                                  const PreparedBf16LaneImages& images,
                                                  std::span<const attn::lanes::PreparedBf16Lane> lanes,
                                                  cudaStream_t stream, FlashPipe pipe, unsigned* failure,
-                                                 PreparedDecodeLanes layout, unsigned multiprocessors) {
+                                                 PreparedDecodeLanes layout, unsigned multiprocessors,
+                                                 PreparedBf16EagerRowSplit row_split) {
     // Admit every lane before the first store (the one-lane call admits its own row the same way).
     if (!can_launch_prepared_bf16_lanes(d, shape, images, lanes, pipe)) return cudaErrorInvalidValue;
+    const bool stable_split = !row_split.workspace.empty();
+    if (row_split.position && (!stable_split || lanes.size() != 1U ||
+        reinterpret_cast<std::uintptr_t>(row_split.position) % alignof(unsigned) != 0U))
+        return cudaErrorInvalidValue;
+    unsigned split_bound = 1U;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const auto lane = lanes_detail::bind_lane(d, shape, images, lanes[row], row);
         if (!prepared_store_admits(lane.dims, lane.k, lane.v, lane.k_cache, lane.v_cache, lane.pos0, 1U,
                                    lane.prepared.wrapped))
             return cudaErrorInvalidValue;
+        if (stable_split) {
+            const unsigned keys = row_split.position ? lane.dims.max_positions : lane.pos0 + 1U;
+            split_bound = std::max(split_bound, lanes_detail::row_split_capacity(keys, shape.window));
+        }
     }
+    if (stable_split && lanes_detail::row_split_slice_rows(d, row_split.workspace, split_bound) == 0U)
+        return cudaErrorInvalidValue;
     const auto threads = d.head_dim < 256U ? d.head_dim : 256U;
-    const auto plan = layout == PreparedDecodeLanes::packed_queries ?
+    const auto plan = !stable_split && layout == PreparedDecodeLanes::packed_queries ?
         lanes_detail::plan_prepared_bf16_lanes(d, shape, lanes, layout, multiprocessors) : attn::DecodePlan{};
     const auto launches = attn::lanes::launch_count(lanes.size());
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
-        auto status = resident_tail::launch_step(kv_store_prepared_lanes_kernel, dim3(d.kv_heads, block.count), threads, 0, stream,
-            d, shape, images, block);
-        if (status == cudaSuccess)
-            status = lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe, layout, plan);
+        const dim3 grid(d.kv_heads, block.count);
+        auto status = cudaSuccess;
+        if (row_split.position) {
+            const auto b = lanes_detail::bind_lane(d, shape, images, block.lane[0], 0U);
+            status = resident_tail::launch_step(kv_store_prepared_step_kernel, grid, threads, 0, stream,
+                b.dims, b.k, b.v, b.k_cache, b.v_cache, row_split.position, b.prepared.wrapped);
+        } else {
+            status = resident_tail::launch_step(kv_store_prepared_lanes_kernel, grid, threads, 0, stream,
+                d, shape, images, block);
+        }
+        if (status != cudaSuccess) return status;
+        status = stable_split ? lanes_detail::launch_prepared_bf16_row_split(d, shape, images,
+                {.eager = block, .device_position = row_split.position}, row_split.workspace, split_bound,
+                layout == PreparedDecodeLanes::packed_queries, stream)
+            : lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe, layout, plan);
         if (status != cudaSuccess) return status;
     }
     if (!failure) return cudaSuccess;
@@ -1286,7 +1309,11 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
                                                       bool* used_bf16_output) {
     if (used_bf16_output) *used_bf16_output = false;
     if (!can_launch_prepared_bf16_step_lanes(d, shape, images, lanes, pipe)) return cudaErrorInvalidValue;
-    const auto plan = lanes_detail::plan_prepared_bf16_step_lanes(d, shape, lanes, layout, planning);
+    const unsigned split_bound = lanes_detail::row_split_capacity(lanes.cache_slots, shape.window);
+    if (planning.row_split && lanes_detail::row_split_slice_rows(d, lanes.split.workspace, split_bound) == 0U)
+        return cudaErrorInvalidValue;
+    const auto plan = planning.row_split ? attn::DecodePlan{} :
+        lanes_detail::plan_prepared_bf16_step_lanes(d, shape, lanes, layout, planning);
     if (!used_bf16_output || plan.matrix_rows == 0U || plan.splits != 1U ||
         reinterpret_cast<std::uintptr_t>(planning.direct_bf16_output) % alignof(std::uint32_t) != 0U)
         planning.direct_bf16_output = nullptr;
@@ -1298,8 +1325,11 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
         resident_tail::launch_step(kv_store_planned_step_lanes_kernel, grid, threads, 0, stream,
             d, shape, images, lanes, plan, planning.tiles.data(), row_map, planning.direct_bf16_output) :
         resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes);
-    if (status == cudaSuccess)
-        status = lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout, plan, planning);
+    if (status == cudaSuccess) {
+        status = planning.row_split ? lanes_detail::launch_prepared_bf16_row_split(d, shape, images,
+                {.step = lanes}, lanes.split.workspace, split_bound, layout == PreparedDecodeLanes::packed_queries, stream)
+            : lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout, plan, planning);
+    }
     if (status != cudaSuccess) return status;
     if (used_bf16_output) *used_bf16_output = planning.direct_bf16_output != nullptr;
     if (!failure) return cudaSuccess;

@@ -32,4 +32,40 @@ inline cuda_core::PreparedDecodeLanes cuda_decode_lane_layout(profile::Name tier
     return entry && entry->value == "1" ? Layout::packed_queries : Layout::four_rows;
 }
 
+inline constexpr std::string_view kStepAttentionSplit = "attention.contiguous-step-split";
+inline constexpr std::array<profile::Lever, 1> kStepAttentionSplitLevers{{
+    {.name = kStepAttentionSplit, .env = attn_core::kDecodeStepSplitEnv, .option = "",
+     .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "requires Gate v2 and timing for row-stable contiguous BF16 CUDA decode and verify",
+     .identity = {{{"0", "ordered@1"}, {"1", "contiguous-row-block64-split-bf16@2"}}}},
+}};
+inline constexpr profile::Engine kStepAttentionSplitProfile{
+    "serve-contiguous-step-attention", "", kStepAttentionSplitLevers, false, "serve-contiguous-step-fast-v2",
+};
+
+inline bool step_attention_split_candidate(profile::Name tier, const profile::Lookup& env) {
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    profile::Inputs inputs;
+    inputs.profile = tier;
+    inputs.env = [&env](const char* key) { return profile::environment(env, key); };
+    const auto resolved = profile::resolve(kStepAttentionSplitProfile, inputs);
+    const auto* entry = resolved.find(kStepAttentionSplit);
+    return entry && entry->value == "1";
+}
+
+struct ResidentCudaDecodeAttention {
+    cuda_core::PreparedDecodeLanes layout;
+    bool row_split;
+};
+
+inline ResidentCudaDecodeAttention resolve_resident_cuda_decode_attention(profile::Name tier, bool contiguous_bf16,
+                                                                           const profile::Lookup& env) {
+    using Layout = cuda_core::PreparedDecodeLanes;
+    const bool split = contiguous_bf16 && step_attention_split_candidate(tier, env);
+    // In FAST, ROWS8 is placement within the fixed row recipe. The old
+    // width-adaptive direct planner remains an explicit TURBO layout.
+    return {tier == profile::Name::fast && !split ? Layout::four_rows : cuda_decode_lane_layout(tier, env), split};
+}
+
 }  // namespace strix::serve

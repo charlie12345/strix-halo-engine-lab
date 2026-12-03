@@ -46,8 +46,13 @@
         const auto integer_dense = integer_ ? integer_->dense(integer_kind_, visit.physical_layer) : MiniIntegerDenseBinding{};
         const auto* tensor_layer = attention_weights_.use_tensor() ? &tensor_weights_->layers[visit.physical_layer] : nullptr;
         auto* tensor_workspace = tensor_layer ? &tensor_weights_->workspaces->attention : nullptr;
+#if defined(__HIPCC__)
+        constexpr bool row_split = false;
+#else
+        const bool row_split = step_attention_split_.row_split() && chunk_kind_ != MiniAppendKind::prefill;
+#endif
         auto kv_write = attn_core::bind_prepared_kv_write(visits.front().state.kv, chunk_kind_,
-            rows, visits.front().chunk.first_position, failure, !single || single->kv_pages ||
+            rows, visits.front().chunk.first_position, failure, row_split || !single || single->kv_pages ||
                 programs_.active_cohort_lanes() || programs_.active_window_lanes());
         const auto image_of = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             return attn_core::PreparedGqaAttentionRows{
@@ -284,7 +289,7 @@
                     replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U,
                     step_attention_split_.launch()};
                 const auto planning = step_attention_split_.planning(
-                    replay->attention_requests, replay->attention_full_window, attended_bf16);
+                    replay->attention_requests, replay->attention_full_window, attended_bf16, row_split);
                 check(enqueue_mini_cuda_attention_step_lanes(
                     visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16));
                 return;
@@ -309,7 +314,7 @@
             std::size_t base = 0;
             for (const auto& group : lanes) {
                 check(attn_core::for_each_prepared_gqa_window<MiniPreparedGqaShape>(
-                    image_of(group, base), route_.attention_rows, adapter.success, [&](const auto& window) {
+                    image_of(group, base), row_split ? 1U : route_.attention_rows, adapter.success, [&](const auto& window) {
                         one_row = one_row && window.count == 1U;
                         const auto& kv = group.state.kv;
                         lane_scratch_.push_back({kv.keys, kv.values, window.first_position, kv.slots,
@@ -318,7 +323,7 @@
                     }));
                 base += group.chunk.rows;
             }
-            if (!one_row || lane_scratch_.size() < 2U) {
+            if (!row_split && (!one_row || lane_scratch_.size() < 2U)) {
                 base = 0;
                 for (const auto& group : lanes) {
                     check(launch_group(group, base));
@@ -329,7 +334,9 @@
             auto packed = image_of(lanes.front(), 0U);
             packed.count = static_cast<unsigned>(base);
             check(enqueue_mini_cuda_attention_lanes(
-                visit, packed, lane_scratch_, stream_, failure, cuda_decode_lanes_, step_attention_split_.multiprocessors()));
+                visit, packed, lane_scratch_, stream_, failure, cuda_decode_lanes_, step_attention_split_.multiprocessors(),
+                row_split ? cuda_core::PreparedBf16EagerRowSplit{step_attention_split_.launch().workspace, device_position}
+                          : cuda_core::PreparedBf16EagerRowSplit{}));
         };
 #endif
         prep_groups_.clear();
@@ -417,7 +424,7 @@
             // preparation of q / k / v, with no second admission.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            bool projected_route = attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !adapter.null_applications &&
+            bool projected_route = !row_split && attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !adapter.null_applications &&
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {

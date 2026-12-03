@@ -174,6 +174,60 @@ struct DecodeKeyBlocks {
     }
 };
 
+// Served FAST arithmetic. Key blocks are addressed in logical positions,
+// including for rings. The split rank is absolute_block % splits, and the
+// merge visits ranks in ascending order. None of these inputs describes a CTA.
+struct DecodeRowSplit {
+    static constexpr unsigned key_block = 64U;
+    static constexpr unsigned max_splits = DecodePlan::max_splits;
+    static constexpr unsigned packed_rows = DecodeRequestShape::max_packed_rows;
+
+    DecodeKeyBlocks keys;
+    unsigned splits;
+
+    STRIX_DECODE_PLAN_HD static constexpr unsigned capacity(unsigned visible_keys) {
+        if (visible_keys < kDecodeSplitMinKeys) return 1U;
+        if (visible_keys < 1024U) return 4U;
+        if (visible_keys < 2048U) return 8U;
+        return max_splits;
+    }
+
+    STRIX_DECODE_PLAN_HD static constexpr DecodeRowSplit at(unsigned position, unsigned window) {
+        const unsigned end = position + 1U;
+        const unsigned first = window != 0U && window < end ? end - window : 0U;
+        return {DecodeKeyBlocks::cover(first, end, key_block), capacity(end - first)};
+    }
+
+    STRIX_DECODE_PLAN_HD constexpr unsigned block_offset(unsigned shard) const {
+        // The power-of-two bands let both the absolute phase and its inverse
+        // use an unsigned mask in the inner launch.
+        return (shard - keys.begin / key_block) & (splits - 1U);
+    }
+
+    STRIX_DECODE_PLAN_HD constexpr bool shares_key_scan(DecodeRowSplit other) const {
+        return keys.begin == other.keys.begin && keys.blocks == other.keys.blocks && splits == other.splits;
+    }
+
+    static constexpr std::size_t workspace_floats(unsigned rows, unsigned splits, unsigned heads, unsigned dim) {
+        return std::size_t{rows} * splits * heads * (dim + 2U);
+    }
+};
+
+// Only rows of one request with the same block scan can share a query panel.
+// A launch slice can start or end anywhere in that run: the tile affects
+// addresses and panel placement only. `continues` is false at row zero.
+template <class Continues>
+STRIX_DECODE_PLAN_HD constexpr unsigned row_split_tile_rows(unsigned first, unsigned width, bool pack,
+                                                            Continues continues) {
+    if (!pack) return 1U;
+    unsigned head = first;
+    while (head != 0U && continues(head)) --head;
+    if ((first - head) % DecodeRowSplit::packed_rows != 0U) return 0U;
+    unsigned rows = 1U;
+    while (rows < DecodeRowSplit::packed_rows && rows < width - first && continues(first + rows)) ++rows;
+    return rows;
+}
+
 // The writer traverses the lane columns once. Continues(row) joins two
 // writing rows in the same request. The emitted tiles retain lane offsets
 // so the consumers can address output rows across padding holes.

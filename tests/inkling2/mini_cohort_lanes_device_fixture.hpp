@@ -1010,13 +1010,20 @@ inline int greedy_prefix_probe() {
 }
 
 inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide, bool fast) {
-    constexpr unsigned context = 256U;
     const unsigned slots = wide ? 64U : 8U, physical = wide ? 128U : 16U;
     MiniTensorWeights formats;
 #if defined(__HIPCC__)
     if (wide) throw std::invalid_argument("wide mixed windows require the CUDA row table");
     if (fast) throw std::invalid_argument("--fast-target requires CUDA");
+    constexpr bool row_split = false;
 #else
+    const auto attention = serve::resolve_resident_cuda_decode_attention(
+        fast ? profile::Name::fast : profile::Name::standard, true, {});
+    const bool row_split = attention.row_split;
+#endif
+    const unsigned context = row_split ? 768U : 256U;
+    const auto frontier = [row_split](unsigned slot) { return row_split && slot == 0U ? 510U : 19U + slot; };
+#if !defined(__HIPCC__)
     profile::Resolution tier;
     if (fast) {
         MiniWeightOptions options;
@@ -1045,6 +1052,9 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
     }
 #endif
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
+#if !defined(__HIPCC__)
+    if (row_split) decoder.step_program_backend().bind_cuda_decode_attention(attention, true, physical, context);
+#endif
     const auto round_rows = decoder.max_mixed_round_rows();
     MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, round_rows);
     std::vector<serve::CohortGroup> groups(slots);
@@ -1057,13 +1067,13 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
         keep[slot] = slot % (count + 1U);
         offsets[slot] = input.size();
         for (unsigned row = 0; row < count; ++row)
-            input.push_back(cohort_token(slot, 19U + slot + row));
+            input.push_back(cohort_token(slot, frontier(slot) + row));
     }
     expected.resize(input.size());
     actual.resize(input.size());
 
     const auto prefill = [&](unsigned slot) {
-        std::vector<unsigned> prompt(19U + slot);
+        std::vector<unsigned> prompt(frontier(slot));
         for (unsigned row = 0; row < prompt.size(); ++row) prompt[row] = cohort_token(slot, row);
         cohort.prefill(slot, prompt, true);
     };
@@ -1072,7 +1082,7 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
     const auto observe = [&](unsigned slot) {
         LaneStep step;
         digest_state(decoder, slot, step, kv_row, history);
-        if (step.position + 1U != 19U + slot + keep[slot]) throw std::logic_error("mixed fixture frontier");
+        if (step.position + 1U != frontier(slot) + keep[slot]) throw std::logic_error("mixed fixture frontier");
         const serve::CohortGroup group{slot, 1U, true};
         const auto token = cohort_token(slot, step.position + 1U);
         cohort.verify(std::span(&group, 1U), std::span(&token, 1U), std::span(&step.top, 1U));

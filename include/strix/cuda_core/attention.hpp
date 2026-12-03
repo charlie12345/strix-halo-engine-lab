@@ -429,6 +429,14 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
                                            std::uint32_t rows, float* out, cudaStream_t stream,
                                            FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr);
 
+// A resident FAST split image, exclusive to this stream. An empty span
+// selects the caller's incumbent arithmetic. The optional device position
+// replaces the host placeholder for a captured one-row append.
+struct PreparedBf16EagerRowSplit {
+    std::span<float> workspace{};
+    const std::uint32_t* position = nullptr;
+};
+
 // Contiguous BF16 decode/verify schedule. The default retains the historical
 // per-position MMA layout and its environment-controlled 4/8-row CTA.
 enum class PreparedDecodeLanes { legacy, four_rows, packed_queries };
@@ -476,7 +484,8 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
                                                  cudaStream_t stream, FlashPipe pipe = FlashPipe::pad2,
                                                  unsigned* failure = nullptr,
                                                  PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
-                                                 unsigned multiprocessors = 0U);
+                                                 unsigned multiprocessors = 0U,
+                                                 PreparedBf16EagerRowSplit row_split = {});
 // Unsplit bidirectional blocks with one width and an independent prepared
 // ring per lane. The caller enqueues each block's K/V store before the flash.
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,

@@ -53,6 +53,47 @@ __host__ __device__ inline attn::lanes::PreparedBf16Lane resolve_step_lane(const
             state::lane_position(step.lanes, lane), step.cache_slots, step.wrapped};
 }
 
+// Both replay slot columns and eager cache addresses feed one split kernel.
+struct RowSplitLanes {
+    PreparedBf16StepLanes step{};
+    attn::lanes::LaneBlock eager{};
+    const unsigned* device_position = nullptr;
+
+    [[nodiscard]] __host__ __device__ bool indirect() const { return step.lanes.lanes != 0U; }
+    [[nodiscard]] __device__ bool writes(unsigned row) const {
+        return !indirect() || state::lane_writes(step.lanes, row);
+    }
+    [[nodiscard]] __device__ unsigned position(unsigned row) const {
+        if (indirect()) return state::lane_position(step.lanes, row);
+        return device_position ? *device_position : eager.lane[row].first_position;
+    }
+    [[nodiscard]] __device__ attn::lanes::PreparedBf16Lane read(unsigned row) const {
+        if (indirect()) return resolve_step_lane(step, row);
+        auto lane = eager.lane[row];
+        lane.first_position = position(row);
+        return lane;
+    }
+    [[nodiscard]] __device__ bool continues(unsigned row) const {
+        if (indirect()) return state::lane_continues_window(step.lanes, row);
+        const auto& a = eager.lane[row];
+        const auto& b = eager.lane[row - 1U];
+        return a.keys == b.keys && a.values == b.values && a.first_position == b.first_position + 1U;
+    }
+    [[nodiscard]] __host__ __device__ unsigned image_row(unsigned row) const {
+        return eager.first_row + row;
+    }
+};
+
+[[nodiscard]] inline unsigned row_split_capacity(unsigned key_bound, unsigned window) {
+    return attn::DecodeRowSplit::capacity(window != 0U && window < key_bound ? window : key_bound);
+}
+
+[[nodiscard]] unsigned row_split_slice_rows(const AttentionDims& d, std::span<float> workspace, unsigned splits);
+cudaError_t launch_prepared_bf16_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                          const PreparedBf16LaneImages& images, RowSplitLanes lanes,
+                                          std::span<float> workspace, unsigned split_bound, bool pack,
+                                          cudaStream_t stream);
+
 [[nodiscard]] attn::DecodePlan plan_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                              const PreparedBf16StepLanes& lanes,
                                                              PreparedDecodeLanes layout,

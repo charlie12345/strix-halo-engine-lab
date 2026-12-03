@@ -22,6 +22,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -919,7 +920,230 @@ bool eager_decode_band() {
     return ok;
 }
 
+// A moving probe with independent short neighbours. The reference cache is
+// preseeded at the probe's append positions so a packed verify and a series of
+// solo appends both read the same prefix. All other cache rows are nonuniform.
+class RowSplitProbe {
+public:
+    static constexpr unsigned max_width = 64U, context = 32784U;
+    static constexpr unsigned heads = 3U, dim = 128U, extent = 128U;
+    static constexpr unsigned query_width = heads * dim;
+    static constexpr std::array positions{0U, 507U, 509U, 1019U, 2044U, 2080U, 16381U, 32765U, 1085U};
+    using Lane = strix::attn::lanes::PreparedBf16Lane;
+
+    explicit RowSplitProbe(unsigned window)
+        : window_(window), slots_(window != 0U ? 1088U : context), dir_(2U, max_width),
+          q_(repeat(heads * dim, 11U, 0.8F)), k_(repeat(dim, 12U, 0.8F)), v_(repeat(dim, 13U, 1.0F)),
+          bias_(repeat(heads * extent, 14U, 0.4F)), sinks_(repeat(heads, 15U, 2.0F)),
+          output_(max_width * query_width), scratch_(scratch_size + 4U), failure_(1U), scalar_position_(1U) {
+        check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "row-split create stream");
+        Values values(329U);
+        const auto key = Values(12U).make<__nv_bfloat16>(dim, 0.8F);
+        const auto val = Values(13U).make<__nv_bfloat16>(dim, 1.0F);
+        for (unsigned slot = 0U; slot < max_width; ++slot) {
+            keys_[slot] = std::make_unique<Device<__nv_bfloat16>>(std::size_t{slots_} * dim);
+            values_[slot] = std::make_unique<Device<__nv_bfloat16>>(std::size_t{slots_} * dim);
+            const unsigned rows = slot == 0U ? slots_ : 96U;
+            auto seed = [&](auto* dst, const auto& append_value) {
+                auto cache = values.make<__nv_bfloat16>(rows * dim, 0.9F);
+                if (slot == 0U) {
+                    for (unsigned start : positions)
+                        for (unsigned row = 0U; row < 8U; ++row)
+                            std::copy(append_value.begin(), append_value.end(), cache.data() + ((start + row) % slots_) * dim);
+                }
+                check(cudaMemcpy(dst, cache.data(), cache.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "row-split seed cache");
+            };
+            seed(keys_[slot]->data(), key);
+            seed(values_[slot]->data(), val);
+        }
+        scratch_.upload(std::vector<float>(scratch_size + 4U, -1234.0F));
+        failure_.upload({0U});
+    }
+
+    ~RowSplitProbe() { (void)cudaStreamDestroy(stream_); }
+
+    bool run(bool smoke) {
+        using Layout = cc::PreparedDecodeLanes;
+        constexpr std::array layouts{Layout::four_rows, Layout::packed_queries};
+        const cc::AttentionDims dims{heads, 1U, dim, 0.09F, slots_};
+        const cc::PreparedBf16Flash shape{nullptr, nullptr, extent, window_, window_ != 0U};
+        const cc::PreparedBf16LaneImages images{q_.data(), k_.data(), v_.data(), bias_.data(), sinks_.data(), output_.data()};
+        const std::span<float> workspace{scratch_.data() + 2U, scratch_size};
+        const auto poison = [&] {
+            check(cudaMemsetAsync(workspace.data(), 0xff, workspace.size_bytes(), stream_), "row-split poison records");
+            check(cudaMemsetAsync(images.out, 0xff, max_width * query_width * sizeof(float), stream_), "row-split poison output");
+        };
+        const auto eager = [&](std::span<const Lane> lanes, Layout layout, const unsigned* device_position = nullptr) {
+            poison();
+            check(cc::append_attention_prepared_bf16_lanes(dims, shape, images, lanes, stream_, cc::FlashPipe::pad2,
+                failure_.data(), layout, 0U, {workspace, device_position}), "row-split eager");
+        };
+        const auto finish = [&] {
+            check(cudaStreamSynchronize(stream_), "row-split finish");
+            return output_.download();
+        };
+        const auto capture = [&](const auto& work) {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t executable = nullptr;
+            check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "row-split begin capture");
+            work();
+            check(cudaStreamEndCapture(stream_, &graph), "row-split end capture");
+            check(cudaGraphInstantiate(&executable, graph, 0U), "row-split instantiate");
+            check(cudaGraphDestroy(graph), "row-split destroy capture");
+            return executable;
+        };
+        std::array<std::array<std::vector<float>, 8>, positions.size()> solo;
+        bool ok = true;
+        for (unsigned p = 0U; p < positions.size(); ++p) {
+            for (unsigned row = 0U; row < solo[p].size(); ++row) {
+                const auto lane = cache_lane(0U, positions[p] + row);
+                eager(std::span(&lane, 1U), layouts.front());
+                auto ref = finish();
+                ref.resize(query_width);
+                auto ordered = shape;
+                ordered.relative_bias = images.relative_bias;
+                ordered.sinks = images.sinks;
+                check(cc::append_attention_prepared_bf16(dims, ordered, images.q, images.k, images.v,
+                    keys_[0]->data(), values_[0]->data(), lane.first_position, 1U, images.out, stream_,
+                    cc::FlashPipe::pad2, failure_.data()), "row-split ordered reference");
+                const auto exact = finish();
+                for (unsigned i = 0; i < query_width; ++i)
+                    if (!std::isfinite(ref[i]) || !std::isfinite(exact[i]) || std::abs(ref[i] - exact[i]) > 0.004F) ok = false;
+                solo[p][row] = std::move(ref);
+            }
+        }
+        if (!ok) std::fprintf(stderr, "row-split ordered reference tolerance failed window=%u\n", window_);
+        const auto check_probe = [&](const std::vector<float>& result, unsigned width, unsigned first, unsigned p,
+                                     unsigned rows, const char* path) {
+            for (unsigned i = 0U; i < rows; ++i) {
+                const auto* got = result.data() + (first + i) * query_width;
+                const auto& expected = solo[p][i];
+                if (std::memcmp(got, expected.data(), query_width * sizeof(float)) == 0) continue;
+                const auto [a, b] = std::mismatch(got, got + query_width, expected.data(), [](float x, float y) {
+                    return std::memcmp(&x, &y, sizeof(float)) == 0;
+                });
+                std::fprintf(stderr, "row-split %s width=%u slot=%u window=%u position=%u rows=%u col=%td got=%a expected=%a\n",
+                             path, width, first, window_, positions[p] + i, rows, a - got, *a, *b);
+                ok = false;
+                break;
+            }
+        };
+        const auto placeholder = cache_lane(0U, 0U);
+        const auto scalar = capture([&] { eager(std::span(&placeholder, 1U), layouts.back(), scalar_position_.data()); });
+        for (unsigned p = 0U; p < positions.size(); ++p) {
+            scalar_position_.upload({positions[p]});
+            check(cudaGraphLaunch(scalar, stream_), "row-split replay scalar position");
+            check_probe(finish(), 1U, 0U, p, 1U, "scalar-replay");
+        }
+        check(cudaGraphExecDestroy(scalar), "row-split destroy scalar graph");
+
+        unsigned cases = 0U;
+        for (unsigned width = 1U; width <= max_width && ok; ++width) {
+            if (smoke && width != 1U && width != 8U && width != 64U) continue;
+            const cc::PreparedBf16StepLanes step{dir_.lanes(width), {0U, 0U}, {1U, 0U}, slots_, window_ != 0U,
+                                                 {workspace, 1U}};
+            const auto graph = [&](Layout layout) {
+                return capture([&] {
+                    check(cc::append_attention_prepared_bf16_step_lanes(dims, shape, images, step, stream_,
+                        cc::FlashPipe::pad2, failure_.data(), layout, {.row_split = true}), "row-split graph");
+                });
+            };
+            const std::array graphs{graph(layouts[0]), graph(layouts[1])};
+            const auto compare = [&](unsigned first, unsigned p, unsigned rows, unsigned active) {
+                // Move both the packed row and the live slot, including replays at a different frontier.
+                for (unsigned slot = 0U; slot < max_width; ++slot) {
+                    const unsigned cache = slot == first ? 0U : slot == 0U ? first : slot;
+                    dir_.set(0U, slot, keys_[cache]->data());
+                    dir_.set(1U, slot, values_[cache]->data());
+                }
+                dir_.publish();
+                std::vector<ex::CohortWindow> windows;
+                std::vector<Lane> lanes;
+                for (unsigned row = 0U, slot = 0U; row < active; ++slot) {
+                    const bool probe = row == first;
+                    const unsigned cursor = probe ? positions[p] : 43U + slot % 31U;
+                    const unsigned count = probe ? rows : 1U;
+                    // Before the probe, row and slot have the same index.
+                    windows.push_back({slot, cursor, count, false});
+                    for (unsigned i = 0U; i < count; ++i)
+                        lanes.push_back(cache_lane(probe ? 0U : slot == 0U ? first : slot, cursor + i));
+                    row += count;
+                }
+                const std::vector<unsigned> tokens(active, 7U);
+                dir_.upload_step(ex::make_cohort_window_step(windows, tokens, width, max_width, context));
+                for (unsigned layout = 0U; layout < layouts.size(); ++layout) {
+                    eager(lanes, layouts[layout]);
+                    check_probe(finish(), width, first, p, rows, layout ? "eager-packed" : "eager-single");
+                    poison();
+                    check(cudaGraphLaunch(graphs[layout], stream_), "row-split replay lanes");
+                    const auto result = finish();
+                    check_probe(result, width, first, p, rows, layout ? "graph-packed" : "graph-single");
+                    for (unsigned i = active * query_width; i < width * query_width; ++i)
+                        if (result[i] != 0.0F) ok = false;
+                }
+                ++cases;
+            };
+            // Every slot of every width receives the same singleton row. Also
+            // rotate boundary positions, and exercise each verify depth at
+            // every anchor, with the window beginning at both edges of the pass.
+            for (unsigned first = 0U; first < width && ok; ++first) {
+                if (smoke && first != 0U && first != width - 1U) continue;
+                compare(first, 4U, 1U, width);
+                compare(first, (first + width) % static_cast<unsigned>(positions.size()), 1U, width);
+            }
+            if (width == 1U || width == 8U || width == 16U || width == 32U || width == 64U) {
+                for (unsigned rows = 1U; rows <= std::min(width, 8U) && ok; ++rows) {
+                    for (unsigned p = 0U; p < positions.size() && ok; ++p) {
+                        compare(0U, p, rows, rows);        // shortened replay, including padding
+                        compare(width - rows, p, rows, width);
+                        if (width >= 32U) compare(width / 2U - 1U, p, rows, width);
+                    }
+                }
+            }
+            for (auto exec : graphs) check(cudaGraphExecDestroy(exec), "row-split destroy lane graph");
+        }
+        const auto scratch = scratch_.download();
+        ok = ok && scratch[0] == -1234.0F && scratch[1] == -1234.0F && scratch[scratch_size + 2U] == -1234.0F &&
+             scratch[scratch_size + 3U] == -1234.0F && failure_.download()[0] == 0U;
+        std::printf("step-lanes row-split %s window=%u matrix=%s cases=%u\n", ok ? "PASS" : "FAIL", window_,
+                    smoke ? "smoke" : "all-widths", cases);
+        return ok;
+    }
+
+private:
+    static constexpr auto scratch_size = strix::attn::DecodeRowSplit::workspace_floats(13U, 16U, heads, dim);
+
+    static std::vector<float> repeat(unsigned cols, unsigned seed, float scale) {
+        const auto row = Values(seed).make<float>(cols, scale);
+        std::vector<float> image;
+        image.reserve(cols * max_width);
+        for (unsigned i = 0U; i < max_width; ++i) image.insert(image.end(), row.begin(), row.end());
+        return image;
+    }
+    [[nodiscard]] Lane cache_lane(unsigned slot, unsigned position) const {
+        return {reinterpret_cast<std::uint16_t*>(keys_[slot]->data()), reinterpret_cast<std::uint16_t*>(values_[slot]->data()),
+                position, slots_, unsigned{window_ != 0U}};
+    }
+
+    unsigned window_, slots_;
+    Directory dir_;
+    std::array<std::unique_ptr<Device<__nv_bfloat16>>, max_width> keys_, values_;
+    Device<float> q_, k_, v_, bias_, sinks_, output_, scratch_;
+    Device<unsigned> failure_, scalar_position_;
+    cudaStream_t stream_ = nullptr;
+};
+
+bool row_split_probe(bool smoke) {
+    const bool linear = RowSplitProbe(0U).run(smoke);
+    const bool ring = RowSplitProbe(1024U).run(smoke);
+    return linear && ring;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--row-split") == 0)
+        return row_split_probe(false) ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1], "--row-split-smoke") == 0)
+        return row_split_probe(true) ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--decode-eager-band") == 0)
         return eager_decode_band() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--decode-plan-on") == 0)

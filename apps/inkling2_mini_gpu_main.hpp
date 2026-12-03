@@ -455,6 +455,18 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         return decoder;
     });
     auto& decoder = *resident;
+#if !defined(__HIPCC__)
+    const bool contiguous_bf16 = !options.kv_paged && options.kv_host_tail_rows == 0U &&
+                                 mini_kv_form(options.kv) == kv::Form::bf16;
+    const auto attention = serve::resolve_resident_cuda_decode_attention(options.tier.profile, contiguous_bf16,
+                                                                          options.weights.tier.env);
+    if (mode == session::HeadGateMode::decode && attention.row_split) {
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+        if (step_program) throw std::invalid_argument("row-split decode gate requires --step-graph or --no-step-graph");
+#endif
+        decoder.step_program_backend().bind_cuda_decode_attention(attention, contiguous_bf16, 1U, positions);
+    }
+#endif
     if (calibration) {
         serve::capture_expert_windows(decoder, windows, calibration, std::cerr);
         return;

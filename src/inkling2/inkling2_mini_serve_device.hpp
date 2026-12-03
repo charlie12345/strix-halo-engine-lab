@@ -271,12 +271,9 @@ inline MiniServeCohort make_mini_device_cohort(
                 });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
 #if !defined(__HIPCC__)
-            const bool contiguous_bf16 = !mode.paged && kv_form == kv::Form::bf16;
+            const bool contiguous_bf16 = !mode.paged && opt.kv_host_tail_rows == 0U && kv_form == kv::Form::bf16;
             decoder->step_program_backend().bind_cuda_decode_attention(
-                serve::cuda_decode_lane_layout(opt.tier, opt.weight_options.tier.env),
-                arithmetic.allow_width_dependent_trial(
-                    contiguous_bf16 && serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
-                    serve::kStepAttentionSplit, std::cerr),
+                serve::resolve_resident_cuda_decode_attention(opt.tier, contiguous_bf16, opt.weight_options.tier.env),
                 contiguous_bf16, decoder->max_mixed_rows(), opt.context);
 #endif
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&

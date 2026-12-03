@@ -49,6 +49,7 @@ struct PreparedBf16DecodePlanning {
     // It may reuse the floating-point output allocation. The host receipt
     // tells the consumer which type was written.
     std::uint16_t* direct_bf16_output = nullptr;
+    bool row_split = false;  // fixed per-position arithmetic, using step.split.workspace
 };
 
 [[nodiscard]] bool can_launch_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,

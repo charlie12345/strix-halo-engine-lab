@@ -490,15 +490,20 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
     weight::kLowBitFoldedScaleLever,
     weight::kLowBitRowsSelectLever,
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
-     .value = {"", "sp4t-attn", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
-     .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
-     .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder rows (one lane, 175..32,832 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
+     .value = {"", "sp4t", "", "sp4t-attn"}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t", .off = "0",
+     .source = "Tier rule (main 2026-12-03 22:51: FAST must pass gate v2): FAST = \"sp4t\" (SP4 head alone, gate v2 "
+               "FAST PASS 0/72 windows, kMiniSp4HeadGate; one load-time instance image, no live-width routing); TURBO = "
+               "\"sp4t-attn\" (SP4 attention fails gate v2 FAST on 3/72 windows, passes TURBO); explicit sp4t-attn stays "
+               "available in FAST. Both in the decode regimes of their kMiniLadder rows (one lane, 175..32,832 resident "
+               "positions; elsewhere the tier below), HIP gfx1151 only, from the governed pack beside the model. "
+               "History of sp4t-attn: SP4 fixed-table attention projections + head, decode-only "
                "(BF16 image prefills), governed pack beside the model (kMiniSp4AttnPackFile, pinned identity). Device "
                "gate v2 decode 2026-11-26, 39 held-out windows / 2457 rows, 8K / 32K / 64K: FAST PASS (KL 0.00207, "
                "top-1 0.981, dNLL -0.00014; 0 windows FAIL). CLI B=1 FAST with speculation, same binary, 6 prompts "
                "2026-11-27: 1.19x tok/s geometric mean (0.95x .. 1.37x; one code prompt slower: its SP4 text takes 2.71 "
                "tokens per pass against 4.40), plain decode 1.18x (code and prose); served 8 / 16 slots 1.05x / 1.04x "
-               "(one sample). \"sp4t\" (head alone) stays explicit: its gate fails 1/39 FAST windows. v2 (2026-12-01): "
+               "(one sample). \"sp4t\" (head alone) v1 failed 1/39 FAST windows; v2 passes (kMiniSp4HeadGate). v2 (2026-12-01): "
                "the score rows of every SP4 head arm take the exact BF16 rows of their top 256 scores from the resident "
                "BF16 head (core::hip_screened_head::ResidentRescore, STRIX_HEAD_RESCORE=0 = v1 scores); greedy picks "
                "already ran the EXACT screened BF16 head. See kMiniSp4AttnGate",
@@ -635,6 +640,16 @@ inline constexpr std::string_view kMiniSp4AttnGate =
     "2026-12-01, gate v2 decode on the 36 held-out windows / 2,268 rows at 2K / 8K that failed v1 on 3 windows "
     "(dNLL noise at KL 0.0036): FAST PASS replay KL 0.00190, top-1 0.981, dNLL -0.00114, 0 windows FAIL; "
     "free-running KL 0.00489, 0 windows FAIL.";
+// FAST decode band of the SP4 head alone (STRIX_INK_LOWBIT_HEAD=sp4t, sp4t-head-v2, main decision 2026-12-03 22:51).
+inline constexpr std::string_view kMiniSp4HeadGate =
+    "Gate v2 decode 2026-12-03 (tk_runner37 SPH, 36 held-out windows w8+w2, pack 008a79f5 calibrated, head rescore k 256, "
+    "policy weights.head.sp4t@1): FAST PASS strict and null-floor, replay KL 0.00135, top-1 0.9913, dNLL +0.00069; "
+    "free-running KL 0.00146, top-1 0.9902, dNLL +0.00048; route flips cand/null 0.03; 4/4 classes PASS; 0/72 windows FAIL.";
+inline constexpr std::string_view kMiniSp4HeadDecodeReceipt =
+    "PROVISIONAL timing (decision row): the head arm of the measured sp4t-attention-head band (kMiniSp4AttnDecodeReceipt, "
+    "lowest arm 1.04x). Head-only served timing (tk_runner37 SPH, S4 set, AB+BA, weight_routing instance): C1 49.1 tok/s "
+    "vs sp4t-attn live-width 50.7 (-3.2 %), C8/C32/C64 -0.8/-3.3/-3.8 %. Head-only vs BF16 head not yet measured: ticket "
+    "integ37def3 (tk_runner40 FAST zero-flag vs STRIX_INK_LOWBIT_HEAD=0); without a gain the row goes.";
 // FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
 // inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
 // one lane, FAST, speculation off; regime context = the instance's resident positions (prompt + generated), the value
@@ -651,8 +666,12 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
 inline constexpr auto kMiniLadder = [] {
-    constexpr std::array<profile::LadderRow, 3> rows{{
-    {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
+    constexpr std::array<profile::LadderRow, 4> rows{{
+    {.lever = kMiniLowBitHead, .value = "sp4t", .tier = profile::Name::fast, .phase = profile::Phase::decode,
+     .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
+     .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4HeadDecodeReceipt, .identity = "sp4t-head-v2",
+     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4HeadGate}},
+    {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::turbo, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v2",
      .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},

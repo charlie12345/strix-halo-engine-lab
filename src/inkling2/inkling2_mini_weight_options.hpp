@@ -64,7 +64,10 @@ struct MiniWeightOptions {
     const weight::WeightLoadPolicy* qualify{};
     bool qualify_decode_only{};
     bool require_decode_pack{};  // explicit --qualify-decode-weights, never a profile default
-    bool governed_sp4{};  // automatic SP4 arm, whose gate applies to one pack identity
+    bool governed_sp4{};  // automatic SP4 attention + head arm (live-width routed), gated on one pack identity
+    // Automatic SP4 head arm (the FAST column, sp4t): the head copy of the same governed pack beside the model, one
+    // load-time instance image (no live-width routing).
+    bool governed_head{};
     bool lowbit_turbo{};  // resolved from the shared profile lever
 };
 
@@ -202,9 +205,9 @@ inline bool mini_lowbit_turbo(const profile::Resolution& tier) {
 // STRIX_INK_LOWBIT_HEAD, in FAST or TURBO: "sp4t" selects the SP4 head arm (kMiniSp4HeadPolicy); "sp4t-attn" the SP4
 // attention projections + head arm (weights.attention_head.sp4t@1, the arm of --qualify-decode-weights); "sp4t-attn-gate"
 // the same arm plus the attention output gate (weights.attention_gate_head.sp4t@1, explicit: STRIX_LOWBIT_PACK); "0" (builtin)
-// leaves the weights as they are. nullptr: no arm. The FAST column (TURBO inherits it) selects "sp4t-attn" on the backend
-// its receipts were taken on (HIP gfx1151): a column value on another backend selects nothing; an explicit setting keeps
-// its own admission (the server refuses a non-HIP backend with its reason).
+// leaves the weights as they are. nullptr: no arm. The FAST column selects "sp4t" (head alone, gate v2 FAST PASS) and the
+// TURBO column "sp4t-attn" on the backend their receipts were taken on (HIP gfx1151): a column value on another backend
+// selects nothing; an explicit setting keeps its own admission (the server refuses a non-HIP backend with its reason).
 inline bool mini_lowbit_head_explicit(const profile::Entry& entry) {
     return entry.status == profile::Status::explicit_env || entry.status == profile::Status::explicit_cli;
 }
@@ -251,6 +254,7 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     options.qualify = policy;
     options.qualify_decode_only = true;
     options.governed_sp4 = !explicit_arm && policy == &weight::kAttentionHeadSP4TPolicy;
+    options.governed_head = !explicit_arm && policy == &kMiniSp4HeadPolicy;
 }
 
 inline bool mini_may_load_lowbit_row(profile::Name tier, const MiniWeightOptions& options,
@@ -321,12 +325,14 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
         options.qualify_decode_only = false;
         options.require_decode_pack = false;
         options.governed_sp4 = false;
+        options.governed_head = false;
         options.qualify_q8 = true;
         options.qualify = &weight::kAttentionHeadQ8Policy;
     } else if (native && (argument == "--qualify-weights" || argument == "--qualify-decode-weights")) {
         options.qualify_decode_only = argument == "--qualify-decode-weights";
         options.require_decode_pack = options.qualify_decode_only;
         options.governed_sp4 = false;
+        options.governed_head = false;
         const std::string_view key(value());
         options.qualify = weight::find_weight_load_policy(key, kMiniQualifiablePolicies);
         const bool strixpack = options.qualify && weight::is_strixpack_storage(options.qualify->target);
@@ -1354,13 +1360,13 @@ inline MiniLowBitPackSource mini_lowbit_pack_source(const std::string& model, co
     const bool measured = !options.qualify && !options.qualify_q8;
     if (supplied && *supplied) {
         const auto* identity = measured ? &kMiniLowBitPackIdentity :
-                               options.governed_sp4 ? &kMiniSp4AttnPackIdentity : nullptr;
+                               options.governed_sp4 || options.governed_head ? &kMiniSp4AttnPackIdentity : nullptr;
         return {supplied, identity};
     }
     const auto dir = std::filesystem::path(model).parent_path();
     if (measured) return {(dir / kMiniLowBitPackFile).string(), &kMiniLowBitPackIdentity};
     if (options.qualify_decode_only && options.qualify != nullptr &&
-        weight::same_id(options.qualify->id, weight::kAttentionHeadSP4TPolicy.id))
+        (weight::same_id(options.qualify->id, weight::kAttentionHeadSP4TPolicy.id) || options.governed_head))
         return {(dir / kMiniSp4AttnPackFile).string(), &kMiniSp4AttnPackIdentity};
     return {};
 }
@@ -1373,8 +1379,8 @@ inline weight::WeightLoadPlan mini_plain_weight_fallback(profile::Name tier, con
     incumbent.qualify_q8 = false;
     incumbent.qualify_decode_only = false;
     incumbent.governed_sp4 = false;
+    incumbent.governed_head = false;
     incumbent.require_decode_pack = false;
-    incumbent.governed_sp4 = false;
     incumbent.lowbit_turbo = false;
     auto plan = resolve_mini_resident_weight_load(tier, incumbent, scope, extent);
     plan.reason = reason;
@@ -1409,7 +1415,7 @@ auto load_mini_weight_pack(weight::WeightLoadPlan& plan, profile::Name tier, con
     try {
         if (path.empty()) throw std::runtime_error("--qualify-decode-weights requires STRIX_LOWBIT_PACK");
         auto rows = open_mini_weight_pack(path, incumbent_scope.checkpoint, decode_only, measured);
-        rows.inherited_pack = options.governed_sp4;
+        rows.inherited_pack = options.governed_sp4 || options.governed_head;
         auto loaded = load(rows);
         if (const auto checked = rows.admitted->verify_identity(); !checked) throw std::runtime_error(checked.detail);
         return loaded;

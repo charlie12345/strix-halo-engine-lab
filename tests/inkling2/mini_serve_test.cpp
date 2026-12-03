@@ -1302,7 +1302,7 @@ void profile_parity() {
     // command line (FAST and TURBO), and refuses it on CUDA.
     for (const auto* tier : {"exact", "fast", "turbo"}) {
         selection.arguments.back() = tier;
-        for (const auto* value : {static_cast<const char*>(nullptr), "0", "sp4t", "sp4t-attn"}) {
+        for (const auto* value : {static_cast<const char*>(nullptr), "0", "sp4t", "sp4t-attn", "sp4t-attn-gate"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", value);
             loaded.reset();
             const auto cli = parse_cli(tier, "hip");
@@ -1349,6 +1349,8 @@ void profile_parity() {
             {{32833U, 1U}, "gfx1151", true, false}, {{16384U, 16U}, "gfx1151", true, false},
             {{915U, 1U}, "gfx1151", true, true},   {{916U, 1U}, "gfx1151", true, true},
             {{2141U, 1U}, "gfx1151", true, true},  {{2142U, 1U}, "gfx1151", true, true},
+            {{2285U, 1U}, "gfx1151", true, true},  {{2286U, 1U}, "gfx1151", true, true},
+            {{8230U, 1U}, "gfx1151", true, true},  {{8231U, 1U}, "gfx1151", true, true},
             {{8320U, 1U}, "gfx1151", true, true},
             {{1500U, 8U}, "gfx1151", true, false}, {{1500U, 0U}, "gfx1151", true, false},
             {{1500U, 1U}, "sm_120", true, false},  {{1500U, 1U}, "", true, false},
@@ -1363,8 +1365,12 @@ void profile_parity() {
                 const auto entry = mini::mini_decode_lowbit_head(options, c.device, c.extent,
                     mini::MiniPromptExecution{"gfx1151 test product", c.extent.context, 128U}, c.hip);
                 const bool expected = std::string_view(tier) != "exact" && c.band && c.hip;
+                const bool turbo = std::string_view(tier) == "turbo";
+                const bool gate = expected && turbo && c.extent.context >= 2286U && c.extent.context <= 8230U;
+                const auto* expected_policy = gate ? &strix::weight::kAttentionGateHeadSP4TPolicy
+                                                   : &strix::weight::kAttentionHeadSP4TPolicy;
                 require(options.qualify_decode_only == expected &&
-                            (options.qualify == &strix::weight::kAttentionHeadSP4TPolicy) == expected &&
+                            (options.qualify == expected_policy) == expected &&
                             (options.qualify == nullptr) == !expected,
                         "the SP4 attention + head arm loads exactly in the measured decode band");
                 if (!c.hip) {
@@ -1372,8 +1378,9 @@ void profile_parity() {
                             "CUDA has its own SP4 receipt and cannot take the HIP band");
                     continue;
                 }
+                const auto requested = turbo ? "sp4t-attn-gate" : "sp4t-attn";
                 if (std::string_view(tier) != "exact")
-                    require(entry.value == (c.band ? "sp4t-attn" : "0"),
+                    require(entry.value == (gate ? "sp4t-attn-gate" : c.band ? "sp4t-attn" : "0"),
                             ("the decode regime's cell is the one the band row decides: " + std::string(tier) + " ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " -> " + entry.value + " |" + entry.ladder).c_str());
@@ -1387,22 +1394,23 @@ void profile_parity() {
                 require(decline.has_value() == strix::profile::entry_declined(entry),
                         "every declined SP4 head cell is a recorded decline");
                 if (std::string_view(tier) != "exact")
-                    require(decline.has_value() == (entry.value != "sp4t-attn"),
+                    require(decline.has_value() == (entry.value != requested),
                             "the SP4 head column declines exactly outside its decode band");
                 if (decline) {
-                    require(decline->origin == strix::profile::DeclineOrigin::load && decline->requested == "sp4t-attn" &&
-                                decline->effective == "0" && !decline->reason.empty() &&
+                    require(decline->origin == strix::profile::DeclineOrigin::load && decline->requested == requested &&
+                                decline->effective == entry.value && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
-                    const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
-                    require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
+                    const bool resident = c.device == "gfx1151" && c.extent.context >= (turbo ? 2286U : 175U);
+                    require((decline->reason.find(turbo ? " resident: requests in 2286..8230 x 1..1"
+                                                        : " resident: requests in 175..32832 x 1..1") != std::string::npos) ==
                                 resident,
                             ("residency is decided over the extent, not by the extent's own regime: ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " | " + decline->reason).c_str());
-                    require(strix::profile::decline_line(*decline).rfind(
-                                "strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=sp4t-attn effective=0 "
-                                "origin=load regime=\"phase=decode", 0) == 0U,
+                    require(strix::profile::decline_line(*decline).starts_with(
+                                std::string("strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=") + requested +
+                                " effective=" + entry.value + " origin=load regime=\"phase=decode"),
                             "the decline prints its one strix-decline/v1 line");
                 }
                 strix::profile::Resolution receipt = cli.tier;

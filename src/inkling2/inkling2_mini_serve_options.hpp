@@ -155,7 +155,7 @@ inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions&
 inline profile::Entry mini_serve_decode_weights(MiniWeightOptions& options, std::string_view device,
                                                 weight::WeightLoadExtent extent, const MiniPromptExecution& run,
                                                 bool hip) {
-    auto cell = mini_decode_lowbit_head(options, device, extent, run, hip, kMiniProfile, hip);
+    auto cell = mini_decode_lowbit_head(options, device, extent, run, hip, kMiniProfileWithoutSerialGate, hip);
     if (hip && options.qualify == &weight::kAttentionHeadSP4TPolicy &&
         !serve::admit_resident_sp4_capacity(cell, kMiniLadder, device, extent.context)) {
         options.qualify = nullptr;

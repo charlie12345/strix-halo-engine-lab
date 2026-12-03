@@ -170,6 +170,10 @@ inline constexpr std::string_view cuda_arithmetic = "sp4t-bf16-mma1-v1";
 inline constexpr std::string_view file = "inkling2-mini-sp4t-attn.lowbit-pack";
 inline constexpr std::string_view identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef";
 } // namespace sp4_decode
+namespace sp4_gate_decode {
+inline constexpr std::string_view file = "inkling2-mini-sp4t-attn-gate.lowbit-pack";
+inline constexpr std::string_view identity = "dbcf04aac796533562976d3551e775c8e920654b49ef0e49c7374c3e31ae7786";
+} // namespace sp4_gate_decode
 namespace tensor_formats {
 namespace cuda {
 inline constexpr std::string_view drafter = "int8-row";

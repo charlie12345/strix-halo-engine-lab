@@ -574,7 +574,13 @@ public:
     [[nodiscard]] serve::ResidentCompactWeights compact_weight_format(MiniAppendKind kind, unsigned rows,
         unsigned decode_cohort_width = 0U) const noexcept {
         static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
-        const bool fixed_sp4 = kBackendHip ? sp4_decode_bound() : cuda_sp4_decode_bound();
+        bool fixed_sp4 = kBackendHip ? sp4_decode_bound() : cuda_sp4_decode_bound();
+        if (kBackendHip && weights_.compact() && weights_.bf16_bound()) {
+            // The SP4 gate pack keeps the fixed SP4 accumulator for every row count.
+            const auto& gate = weights_.compact_attention(0U).matrix[static_cast<unsigned>(MiniAttentionProjection::output_gate)];
+            const auto* compact = std::get_if<weight::ResidentMatrixView>(&gate);
+            if (compact && compact->storage == weight::kSP4TWeightStorage) fixed_sp4 = true;
+        }
         return serve::resident_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(),
             weights_.bf16_bound(), serve::ResidentCompactWeights::all, fixed_sp4, kind, rows,
             decode_cohort_width, kMiniLowBitStepBand);

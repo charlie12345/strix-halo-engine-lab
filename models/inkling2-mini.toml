@@ -75,6 +75,10 @@ file = "inkling2-mini-sp4t-attn.lowbit-pack"
 identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef"
 cuda_arithmetic = "sp4t-bf16-mma1-v1"
 
+[weights.sp4_gate_decode]
+file = "inkling2-mini-sp4t-attn-gate.lowbit-pack"
+identity = "dbcf04aac796533562976d3551e775c8e920654b49ef0e49c7374c3e31ae7786"
+
 [fusion]
 groups = ["qkv", "conv4.clip.kv_append"]
 

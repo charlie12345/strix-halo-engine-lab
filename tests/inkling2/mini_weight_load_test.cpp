@@ -7,6 +7,7 @@
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 #include "strix/weight/host_q8.hpp"
 #include "strix/weight/resident_slices.hpp"
 
@@ -488,16 +489,20 @@ void test_pack_admission() {
     const auto checkpoint = digest(7);
     require(static_cast<bool>(weight::LowbitPackWriter(checkpoint).write(path.string())), "write mock pack");
     std::shared_ptr<const weight::LowbitPack> pack;
-    require(mini::admit_mini_lowbit_pack(path.string(), checkpoint, pack).empty() && pack != nullptr,
+    require(weight::admit_calibrated_pack({path.string()}, checkpoint, pack).empty() && pack != nullptr,
             "open checkpoint-bound pack");
     const auto identity = pack->identity();
-    require(mini::admit_mini_lowbit_pack(path.string(), checkpoint, pack, &identity).empty() && pack != nullptr,
+    require(weight::admit_calibrated_pack({path.string(), &identity}, checkpoint, pack).empty() && pack != nullptr,
             "open measured pack");
-    require(!mini::admit_mini_lowbit_pack(path.string(), digest(8), pack).empty() && pack == nullptr,
+    require(!weight::admit_calibrated_pack({path.string()}, digest(8), pack).empty() && pack == nullptr,
             "refuse another checkpoint");
     const auto wrong_identity = digest(9);
-    require(!mini::admit_mini_lowbit_pack(path.string(), checkpoint, pack, &wrong_identity).empty() && pack == nullptr,
+    require(!weight::admit_calibrated_pack({path.string(), &wrong_identity}, checkpoint, pack).empty() && pack == nullptr,
             "refuse changed pack content");
+    const weight::Digest256 unknown_identity{};
+    require(weight::admit_calibrated_pack({path.string(), &unknown_identity}, checkpoint, pack).find("no pinned") !=
+                std::string::npos && pack == nullptr,
+            "a missing receipt digest never admits a governed pack");
 
     mini::MiniWeightOptions automatic;
     automatic.tier.profile = profile::Name::fast;
@@ -537,8 +542,50 @@ void test_pack_admission() {
     require(explicit_sp4.qualify == automatic.qualify && !explicit_sp4.governed_sp4 &&
                 qualification.identity == nullptr && qualification.path == named.path,
             "an explicitly selected qualification arm can still open packs with a new identity");
+
+    mini::MiniWeightOptions gate;
+    gate.tier.profile = profile::Name::turbo;
+    gate.tier.env = automatic.tier.env;
+    const weight::WeightLoadExtent gate_extent{8230U, 1U};
+    const auto selected = mini::mini_request_lowbit_head(gate, "gfx1151", run, 7974U, gate_extent.context, true);
+    auto gate_plan = mini::resolve_mini_resident_weight_load(profile::Name::turbo, gate, scope, gate_extent);
+    require(selected.value == "sp4t-attn-gate" && gate.governed_sp4 &&
+                gate_plan.gate_storage == weight::kSP4TWeightStorage,
+            "the TURBO gate arm resolves the shared compact gate role");
+    const auto gate_adjacent = mini::mini_lowbit_pack_source(model, gate, nullptr);
+    const auto gate_named = mini::mini_lowbit_pack_source(model, gate, path.string().c_str());
+    require(std::filesystem::path(gate_adjacent.path) == path.parent_path() / mini::kMiniSp4GatePackFile &&
+                gate_adjacent.identity == &mini::kMiniSp4GatePackIdentity && gate_named.identity == gate_adjacent.identity &&
+                gate_named.path == path.string() && gate_named.identity != named.identity,
+            "the gate arm selects its own pinned sidecar and pins relocated files");
+    std::ostringstream gate_receipt;
+    const bool loaded_fast = mini::load_mini_weight_pack(gate_plan, profile::Name::turbo, gate, scope, gate_extent,
+        path.string(), &wrong_identity, gate_receipt, [&](const mini::MiniLowBitRows& rows) {
+            return rows.admitted && rows.decode_only && rows.inherited_pack &&
+                   gate_plan.head_storage == weight::kSP4TWeightStorage && gate_plan.gate_storage == weight::kBf16WeightStorage;
+        }, {path.string(), &identity});
+    require(loaded_fast && gate_plan.policy == weight::kAttentionHeadSP4TPolicy.id &&
+                gate_receipt.str().find("retrying the FAST SP4 pack") != std::string::npos,
+            "a rejected gate pack retries the pinned lower image");
+    auto gate_resolution = mini::resolve_mini_profile(gate, true);
+    mini::mini_record_loaded_decode_entry(gate_resolution, selected, gate, gate_plan);
+    const auto* lowered = gate_resolution.find(mini::kMiniLowBitHead);
+    require(lowered && lowered->value == "sp4t-attn" && lowered->requested == "sp4t-attn-gate" &&
+                profile::entry_declined(*lowered),
+            "the decode receipt reports the pack that survived admission");
+
+    using Format = strix::serve::ResidentCompactWeights;
+    using Kind = strix::serve::ResidentAppendKind;
+    for (const unsigned rows : {1U, 16U, 32U, 64U}) {
+        require(strix::serve::resident_compact_weight_pass(true, true, Format::all, true, Kind::decode, rows, rows, 16) ==
+                    Format::all &&
+                strix::serve::resident_compact_weight_pass(true, true, Format::all, true, Kind::prefill, rows, rows, 16) ==
+                    Format::incumbent,
+                "fixed pack selection is independent of the physical width and preserves BF16 prefill");
+    }
+
     std::filesystem::remove(path);
-    require(!mini::admit_mini_lowbit_pack(path.string(), checkpoint, pack).empty() && pack == nullptr,
+    require(!weight::admit_calibrated_pack({path.string()}, checkpoint, pack).empty() && pack == nullptr,
             "refuse missing pack");
     mini::MiniWeightOptions arm;
     arm.qualify = &weight::kHeadQ4Policy;

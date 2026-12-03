@@ -148,6 +148,9 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
     const auto arithmetic = core::resident_lowbit_arithmetic(resolution);
     const bool sp4_split_k = served_arithmetic.allow_width_dependent_trial(weight::sp4_split_k_enabled(resolution),
         weight::kSp4SplitKLever.env, std::cerr);
+    const bool sp4_gate = plan.gate_storage == weight::kSP4TWeightStorage;
+    if (sp4_split_k && sp4_gate)
+        throw std::invalid_argument("the SP4 gate pack requires the fixed SP4 row reduction");
     if (sp4_split_k && (plan.storage != weight::kSP4TWeightStorage || scope.backend != weight::Backend::hip))
         throw std::invalid_argument("STRIX_SP4_SPLIT_K requires HIP resident SP4T attention weights");
     const auto group_scale_storage = [](weight::FormatId storage) {
@@ -215,6 +218,8 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
     };
     bind_mini_lowbit_device(plan);
     const auto source = mini_lowbit_pack_source(model, options, envcfg::text("STRIX_LOWBIT_PACK"));
+    const auto lower = sp4_gate && options.governed_sp4 ? kMiniSp4AttnPack.source(model)
+                                                        : weight::CalibratedPackSource{};
     auto incumbent_scope = scope;
     incumbent_scope.regime = {};
 #if defined(__HIPCC__)
@@ -226,7 +231,7 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
     incumbent_scope.build = weight::implementation_identity(core::kResidentQ8ArithmeticCuda);
 #endif
     return load_mini_weight_pack(plan, tier, options, incumbent_scope, extent, source.path,
-                                 source.identity, std::cerr, load_with_arithmetic);
+                                 source.identity, std::cerr, load_with_arithmetic, lower);
 }
 
 } // namespace strix::inkling2

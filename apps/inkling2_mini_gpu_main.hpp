@@ -962,10 +962,7 @@ int main(int argc, char** argv) {
                                         loaded->plan.roles(), lowbit, mini_expert_nvfp4_policy(options.tier),
                                         mini_prompt_fp8_attention(options.tier));
                 });
-                const bool pack_declined = weight_options.governed_sp4 &&
-                    loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
-                mini_record_decode_entry(options.tier, selected,
-                                         pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+                mini_record_loaded_decode_entry(options.tier, selected, weight_options, loaded->plan);
                 return decoder;
             };
         else
@@ -994,8 +991,11 @@ int main(int argc, char** argv) {
             const auto promotion = strix::profile::promotion_scope(kMiniBuildBackend == "cuda"
                 ? mini_promotion_key_wanted() : mini_tensor_promotion_key_wanted(), product, load.checkpoint, "cli", 1U);
             const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
+            const bool serial_greedy = load.speculation == serve::CliSpeculation::off && !load.scl &&
+                !token_sampling_enabled(options.generation.sampling);
             const auto lowbit_head = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
-                load.positions, kMiniWeightBackend == strix::weight::Backend::hip);
+                load.positions, kMiniWeightBackend == strix::weight::Backend::hip,
+                serial_greedy ? kMiniProfile : kMiniProfileWithoutSerialGate);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
             const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
             if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
@@ -1038,10 +1038,7 @@ int main(int argc, char** argv) {
                 return std::move(admitted.service);
             });
             if (options.kv_capacity) emit_kv(effective);
-            const bool pack_declined = weight_options.governed_sp4 &&
-                                       loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
-            mini_record_decode_entry(options.tier, lowbit_head,
-                                     pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+            mini_record_loaded_decode_entry(options.tier, lowbit_head, weight_options, loaded->plan);
             return decoder;
         };
         // The rows the decoder was loaded with once the shared load fell back (strix-prefill-chunk line): a second load

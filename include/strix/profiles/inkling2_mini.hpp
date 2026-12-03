@@ -135,15 +135,19 @@ inline constexpr std::string_view kMiniLowBitTurbo = "inkling2-mini-lowbit-turbo
 inline constexpr std::string_view kMiniLowBitPackFile = "inkling2-mini-q4.lowbit-pack";
 // Head in Strix pack SP4 (fixed table) from an explicit calibrated pack (STRIX_LOWBIT_PACK, strix-lowbit-calib-pack
 // --storage unembed.weight=sp4 --table fixed): the decode-only head arm (BF16 image kept for prefill, verify and the
-// widths outside the band). The FAST column (TURBO inherits it) targets the attention projections + head arm ("sp4t-attn")
-// with the governed pack below in the decode regimes of its kMiniLadder rows (mini_decode_lowbit_head: the command line
-// and the server resolve it with their instance's decode regime); the head-alone arm ("sp4t") stays explicit.
+// widths outside the band). FAST selects the attention projections and head pack in its measured regime.
+// TURBO can also select the gate pack for the measured serial plain-decode workload.
 inline constexpr std::string_view kMiniLowBitHead = "inkling2-mini-lowbit-head@1";
 // The SP4 attention + head pack the FAST column was gated and timed with (strix-lowbit-calib-pack, technique both,
 // damp 0.1, 97 matrices: q/k/v/o x 24 + head), read beside the model unless STRIX_LOWBIT_PACK names another one.
 inline constexpr std::string_view kMiniSp4AttnPackFile = model_data::inkling2_mini::weights::sp4_decode::file;
 inline constexpr weight::Digest256 kMiniSp4AttnPackIdentity =
     weight::digest_from_hex(model_data::inkling2_mini::weights::sp4_decode::identity);
+inline constexpr std::string_view kMiniSp4GatePackFile = model_data::inkling2_mini::weights::sp4_gate_decode::file;
+inline constexpr weight::Digest256 kMiniSp4GatePackIdentity =
+    weight::digest_from_hex(model_data::inkling2_mini::weights::sp4_gate_decode::identity);
+static_assert(kMiniSp4GatePackIdentity.bytes != weight::Digest256{}.bytes &&
+              kMiniSp4GatePackIdentity.bytes != kMiniSp4AttnPackIdentity.bytes);
 inline constexpr std::string_view kMiniCudaSp4 = "inkling2-mini-cuda-sp4@1";
 inline constexpr std::string_view kMiniCudaSp4Identity = model_data::inkling2_mini::weights::sp4_decode::cuda_arithmetic;
 // A sealed CUDA gate v2 and timing band goes here after qualification. The HIP receipt prices other arithmetic.
@@ -478,10 +482,12 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
     weight::kLowBitFoldedScaleLever,
     weight::kLowBitRowsSelectLever,
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
-     .value = {"", "sp4t-attn", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .value = {"", "sp4t-attn", "", "sp4t-attn-gate"}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
      .source = "FAST (TURBO inherits) in the serial decode regimes of its kMiniLadder rows (175..32,832 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
-               "(BF16 image prefills), governed pack beside the model (kMiniSp4AttnPackFile, pinned identity). Device "
+               "(BF16 image prefills), governed pack beside the model (kMiniSp4AttnPackFile, pinned identity). "
+               "TURBO adds the attention output gate for serial plain decode at 2,286..8,230 resident positions "
+               "(serving resolves without the serial gate row: kMiniProfileWithoutSerialGate). Device "
                "gate v2 decode 2026-11-26, 39 held-out windows / 2457 rows, 8K / 32K / 64K: FAST PASS (KL 0.00207, "
                "top-1 0.981, dNLL -0.00014; 0 windows FAIL). CLI B=1 FAST with speculation, same binary, 6 prompts "
                "2026-11-27: 1.19x tok/s geometric mean (0.95x .. 1.37x; one code prompt slower: its SP4 text takes 2.71 "
@@ -627,6 +633,19 @@ inline constexpr std::string_view kMiniSp4AttnGate =
     "2026-12-01, gate v2 decode on the 36 held-out windows / 2,268 rows at 2K / 8K that failed v1 on 3 windows "
     "(dNLL noise at KL 0.0036): FAST PASS replay KL 0.00190, top-1 0.981, dNLL -0.00114, 0 windows FAIL; "
     "free-running KL 0.00489, 0 windows FAIL.";
+inline constexpr profile::LadderRow kMiniSp4GateDecodeBand{
+    .lever = kMiniLowBitHead, .value = "sp4t-attn-gate", .tier = profile::Name::turbo, .phase = profile::Phase::decode,
+    .device = "gfx1151", .min_context = 2286, .max_context = 8230, .min_lanes = 1, .max_lanes = 1,
+    .speedup = 1.079, .noise = 0.03,
+    .receipt = "2026-12-01 gfx1151 serial greedy, speculation off, 256 tokens, ABC/CBA. "
+               "2,030 / 7,974 prompt tokens. SP4 attention+head 36.31 / 35.18 tok/s; "
+               "SP4 attention+gate+head 39.73 / 37.97 tok/s.",
+    .identity = "sp4t-attention-gate-head-v2", .band_bound = true,
+    .band_evidence = {{2286, 8230}, {2048, 8192},
+        "2026-12-01 Gate v2 TURBO PASS, FG and FGN replay and free-running, 36 held-out windows / 2,268 rows "
+        "partitioned by 2K / 8K prompt band. FG replay KL 0.00362, top-1 0.9815, dNLL +0.00570. "
+        "Greedy already uses the BF16 screened head; v2 rescoring of materialized scores awaits the FAST rerun."},
+};
 // FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
 // inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
 // one lane, FAST, speculation off; regime context = the instance's resident positions (prompt + generated), the value
@@ -642,7 +661,7 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // 0.9940, dNLL +0.0015; free-running KL 0.0041, top-1 0.9732, dNLL -0.0035, route flips x1.08 of the null. ABBA on the
 // gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
-inline constexpr auto kMiniLadder = [] {
+inline constexpr auto kMiniLadderWithoutSerialGate = [] {
     constexpr std::array<profile::LadderRow, 3> rows{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
@@ -657,6 +676,11 @@ inline constexpr auto kMiniLadder = [] {
     const auto next = std::ranges::copy(kMiniCudaSp4Bands, first).out;
     const auto tensor = std::ranges::copy(kMiniTensorFormatBands, next).out;
     std::ranges::copy(kMiniStartupLadder, tensor);
+    return ladder;
+}();
+inline constexpr auto kMiniLadder = [] {
+    std::array<profile::LadderRow, kMiniLadderWithoutSerialGate.size() + 1U> ladder{};
+    *std::ranges::copy(kMiniLadderWithoutSerialGate, ladder.begin()).out = kMiniSp4GateDecodeBand;
     return ladder;
 }();
 
@@ -680,6 +704,13 @@ static_assert(profile::valid_variants(kMiniVariants, kMiniLevers));
 inline constexpr profile::Engine kMiniProfile{
     "inkling2-mini", "", kMiniLevers, false, "inkling2-mini-turbo-v1", {}, kMiniVariants, kMiniLadder,
 };
+// The gate receipt is for serial greedy with speculation off. The remaining
+// workloads keep the existing FAST SP4 band, including request-routed serving.
+inline constexpr profile::Engine kMiniProfileWithoutSerialGate = [] {
+    auto engine = kMiniProfile;
+    engine.ladder = kMiniLadderWithoutSerialGate;
+    return engine;
+}();
 // The mixed forward changes the arithmetic shared by resident prefill and decode. Its serving
 // row is independent of the text weight profile and needs a mixed-workload receipt.
 inline constexpr std::string_view kMiniCoForward = "serve.chunked-prefill";

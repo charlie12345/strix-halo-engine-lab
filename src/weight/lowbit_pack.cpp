@@ -15,6 +15,25 @@
 #include <set>
 
 namespace strix::weight {
+
+CalibratedPackSource CalibratedPackBinding::source(std::string_view checkpoint, const char* supplied,
+                                                  bool pin_override) const {
+    if (supplied && *supplied) return {supplied, pin_override ? identity : nullptr};
+    if (file.empty()) return {};
+    return {(std::filesystem::path(checkpoint).parent_path() / file).string(), identity};
+}
+
+std::string admit_calibrated_pack(const CalibratedPackSource& source, const Digest256& checkpoint,
+                                  std::shared_ptr<const LowbitPack>& admitted) {
+    admitted.reset();
+    if (source.path.empty()) return "decode qualification requires STRIX_LOWBIT_PACK";
+    if (source.identity && *source.identity == Digest256{}) return "the receipt has no pinned pack identity";
+    auto pack = std::make_shared<LowbitPack>();
+    if (const auto opened = LowbitPack::open(source.path, checkpoint, *pack); !opened) return opened.detail;
+    if (source.identity && pack->identity() != *source.identity) return "pack content does not match the receipt";
+    admitted = std::move(pack);
+    return {};
+}
 namespace {
 
 constexpr std::uint64_t kAlign = 4096;

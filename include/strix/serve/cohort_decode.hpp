@@ -694,6 +694,7 @@ struct QualifiedCohortSchedule {
     std::optional<bool> speculate{};
     std::optional<std::uint32_t> draft_cap{};
     std::optional<CycleCost> mixed_cost{};  // any measured_verify_ms storage must outlive the decoder
+    std::string id;  // stable schedule identity from the qualification receipt
 };
 
 // Startup-only opt-in for collecting new prices and running probe schedules.
@@ -913,7 +914,8 @@ struct CohortConfig {
     // history, independently of measured round times and timing experiments.
     bool deterministic_mixed_rounds = false;
     // Opt into receipt-based admission. An empty table uses the fixed schedule
-    // at every width. Nullopt preserves callers that manage calibration themselves.
+    // at every width. STRIX_SERVE_QUALIFIED_SCHEDULE=0 disables the table.
+    // Nullopt preserves callers that manage calibration themselves.
     std::optional<std::vector<QualifiedCohortSchedule>> qualified_schedules{};
 };
 
@@ -1080,6 +1082,15 @@ private:
 
     CohortBackend& backend_;
     CohortConfig config_;
+    struct ScheduleReceipt {
+        const QualifiedCohortSchedule* plan = nullptr;
+        std::string_view reason;
+        bool lane_speculation = false;
+        bool operator==(const ScheduleReceipt&) const = default;
+    };
+    std::vector<ScheduleReceipt> schedule_receipts_;  // last choice at each pure decode width
+    bool use_qualified_schedules_ = false;
+    bool calibrate_schedules_ = false;
     bool mixed_prompt_admission_ = false;
     std::unique_ptr<ConversationLaneCache> paged_prefix_home_;
     enum class KvReplay { none, prompt, full };

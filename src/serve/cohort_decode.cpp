@@ -625,40 +625,36 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         config_.uniform_verify_windows ? 1U : 0U, 0U, 1U);
     config_.uniform_verify_windows = uniform_verify != 0U && backend_.max_batch_verify_rows() > 1U;
     config_.adaptive_draft_depth = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth);
-    if (config_.deterministic_mixed_rounds) {
-        // A wall-clock choice can change the physical target pass and thereby
-        // the next ID. Keep the admitted draft arm and price rows from the
-        // fixed prior. Acceptance can still adjust each lane's draft depth.
+    calibrate_schedules_ = config_.qualified_schedules && !config_.deterministic_mixed_rounds &&
+        cohort_schedule_calibration_enabled(config_.exact_schedule);
+    if (config_.qualified_schedules) {
+        use_qualified_schedules_ = envcfg::flag("STRIX_SERVE_QUALIFIED_SCHEDULE", true, EnvFlagMatch::exact);
+        auto& schedules = *config_.qualified_schedules;
+        if (config_.exact_schedule || calibrate_schedules_ || !use_qualified_schedules_) schedules.clear();
+        std::erase_if(schedules, [n](const QualifiedCohortSchedule& s) {
+            return s.lanes < 2U || s.lanes > n || s.verify_rows < s.lanes || s.physical_rows == 0U ||
+                s.id.empty() || s.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@")
+                    != std::string::npos || !(s.speculate || s.draft_cap || s.mixed_cost) ||
+                !std::isfinite(s.ab_gain) || !std::isfinite(s.ba_gain) || !(s.ab_gain > 1.0 && s.ba_gain > 1.0);
+        });
+        std::ranges::stable_sort(schedules, [](const auto& a, const auto& b) {
+            if (a.lanes != b.lanes) return a.lanes < b.lanes;
+            const auto worst_a = std::min(a.ab_gain, a.ba_gain), worst_b = std::min(b.ab_gain, b.ba_gain);
+            if (worst_a != worst_b) return worst_a > worst_b;
+            const auto best_a = std::max(a.ab_gain, a.ba_gain), best_b = std::max(b.ab_gain, b.ba_gain);
+            return best_a == best_b ? a.id < b.id : best_a > best_b;
+        });
+        schedule_receipts_.resize(static_cast<std::size_t>(n) + 1U);
+    }
+    if (config_.exact_schedule || config_.deterministic_mixed_rounds ||
+        (config_.qualified_schedules && !calibrate_schedules_)) {
+        // Measured choices may change the physical target pass. Freeze them
+        // before any round runs. Acceptance can still set each lane's depth.
         config_.lane_speculation.select_by_live = false;
         config_.adaptive_draft_depth = false;
         config_.price_mixed_rows = false;
-    }
-    if (config_.exact_schedule || config_.deterministic_mixed_rounds) {
         config_.round_arms.enabled = false;
         config_.learn_cost = false;
-    }
-    const bool calibration = config_.qualified_schedules && cohort_schedule_calibration_enabled(config_.exact_schedule);
-    if (config_.qualified_schedules) {
-        auto& schedules = *config_.qualified_schedules;
-        std::erase_if(schedules, [&](const QualifiedCohortSchedule& s) {
-            return config_.exact_schedule || calibration || s.lanes < 2U || s.lanes > n ||
-                s.verify_rows < s.lanes || !std::isfinite(s.ab_gain) || !std::isfinite(s.ba_gain) ||
-                !(s.ab_gain > 1.0 && s.ba_gain > 1.0) ||
-                !(s.speculate || s.draft_cap || s.mixed_cost) ||
-                (s.speculate && !config_.lane_speculation.select_by_live) ||
-                (s.draft_cap && !config_.adaptive_draft_depth) || (s.mixed_cost && !config_.price_mixed_rows);
-        });
-        std::ranges::sort(schedules, [](const auto& a, const auto& b) {
-            if (a.lanes != b.lanes) return a.lanes < b.lanes;
-            return std::min(a.ab_gain, a.ba_gain) > std::min(b.ab_gain, b.ba_gain);
-        });
-        std::fprintf(stderr, "cohort schedule mode=%s qualified=%zu\n",
-                     calibration ? "calibration" : schedules.empty() ? "fixed" : "qualified", schedules.size());
-    }
-    if (config_.exact_schedule || (config_.qualified_schedules && !calibration)) {
-        config_.lane_speculation.select_by_live = false;
-        config_.adaptive_draft_depth = false;
-        config_.price_mixed_rows = false;
     }
     config_.dynamic_draft_depth = dynamic_draft_depth_enabled(config_.dynamic_draft_depth);
     config_.resident_drafts_with_lookup = config_.resident_drafts_with_lookup &&
@@ -2012,9 +2008,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const auto& lane = *lanes_[id];
         return !lane.sampler && !lane.request.selection;
     };
+    const bool pure_decode = prompt_rows == 0U && !any_ride && live_lanes == plan.decode_lanes.size() && live_lanes != 0U;
     const auto* schedule = [&]() -> const QualifiedCohortSchedule* {
-        if (!config_.qualified_schedules || config_.qualified_schedules->empty() || prompt_rows != 0U || any_ride ||
-            live_lanes != plan.decode_lanes.size()) return nullptr;
+        if (!config_.qualified_schedules || config_.qualified_schedules->empty() || !pure_decode ||
+            lane_speculation.cost_policy != LaneCostPolicy::legacy) return nullptr;
         const auto entries = std::ranges::equal_range(*config_.qualified_schedules, live_lanes, {},
                                                       &QualifiedCohortSchedule::lanes);
         if (entries.empty() || !std::ranges::all_of(plan.decode_lanes, greedy_lane)) return nullptr;
@@ -2076,10 +2073,29 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         speculate = speculate && lane_cost_reason == nullptr;
     }
     if (schedule && schedule->speculate) speculate = speculate && *schedule->speculate;
-    if (config_.trace_steps && config_.qualified_schedules && !plan.decode_lanes.empty()) {
-        const bool measuring = config_.adaptive_draft_depth || config_.price_mixed_rows || lane_speculation.select_by_live;
-        std::fprintf(stderr, "cohort schedule live=%u decode=%zu choice=%s\n", live_lanes, plan.decode_lanes.size(),
-                     schedule ? "qualified" : measuring ? "calibration" : "fixed");
+    if (!schedule_receipts_.empty() && pure_decode) {
+        const bool measuring = live_lanes > 1U && (calibrate_schedules_ ||
+            (cost_controlled && lane_speculation.cost_policy == LaneCostPolicy::measured));
+        const auto* reason = schedule ? "offline-ab-ba-win"
+            : config_.exact_schedule ? "exact"
+            : live_lanes == 1U ? "singleton"
+            : measuring ? "explicit-calibration"
+            : !use_qualified_schedules_ ? "table-off"
+            : lane_cost_reason ? lane_cost_reason
+            : config_.qualified_schedules->empty() ? "no-qualified-receipt" : "no-matching-regime";
+        const ScheduleReceipt selected{schedule, reason, speculate};
+        auto& last = schedule_receipts_[live_lanes];
+        if (last != selected || config_.trace_steps) {
+            last = selected;
+            std::fprintf(stderr,
+                         "strix-cohort-schedule/v1 width=%u mode=%s plan=%s reason=%s lane_speculation=%s "
+                         "verify_rows=%u physical_rows=%u\n",
+                         live_lanes, schedule ? "qualified" : measuring ? "calibration" : "fixed",
+                         schedule ? schedule->id.c_str() : measuring ? "live-cost" : "incumbent", reason,
+                         speculate ? "allowed" : "plain",
+                         std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(), decode_tokens}),
+                         backend_.max_batch_verify_rows());
+        }
     }
     // Batched arms compare the same decoding width. Prompt-only slots still
     // count against admission but do not change the target's row geometry.

@@ -1193,29 +1193,39 @@ void test_lane_cost_gate(unsigned width, unsigned physical, unsigned expected_de
 
 void test_qualified_schedule(unsigned width) {
     const ScopedLaneLimit limit(width);
-    constexpr auto calibrate = "STRIX_SERVE_SCHEDULE_CALIBRATION";
     auto config = batch_config(4U);
     config.lane_speculation.max_live = width;
     config.dynamic_draft_depth = false;
-    config.round_arms.enabled = false;
-    config.qualified_schedules = {{QualifiedCohortSchedule{
-        .lanes = width, .verify_rows = width * 2U, .physical_rows = width * 2U,
-        .ab_gain = 1.10, .ba_gain = width == 32U ? 1.08 : 0.97, .speculate = false, .draft_cap = 0U,
-        .mixed_cost = CycleCost{.fixed_ms = 100.0, .row_ms = 0.01}}}};
+    auto& table = config.qualified_schedules.emplace();
+    const auto add = [&](unsigned lanes, double ab, double ba, unsigned depth, std::string id) {
+        table.push_back({.lanes = lanes, .verify_rows = lanes * 3U, .physical_rows = lanes * 3U,
+                         .ab_gain = ab, .ba_gain = ba, .speculate = depth != 0U, .draft_cap = depth,
+                         .id = std::move(id)});
+    };
+    add(1U, 1.30, 1.30, 0U, "no-singleton-plan");
+    add(8U, 1.30, 0.99, 0U, "loses-ba");
+    add(32U, 1.50, 1.03, 1U, "weaker-worst-order");
+    add(32U, 1.14, 1.10, 0U, "c32-plain");
+    add(64U, 1.10, 1.14, 0U, "c64-tied-plain");
+    add(64U, 1.14, 1.10, 1U, "c64-one-draft");
 
-    const auto run = [&](bool exact, bool enabled, bool calibration, bool wrong_budget = false) {
-        const ScopedEnv lane("STRIX_SERVE_LANE_SELECT_BY_LIVE", enabled ? "1" : "0");
-        const ScopedEnv depth("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", enabled ? "1" : "0");
-        const ScopedEnv mode(calibrate, calibration ? "1" : "0");
+    const auto run = [&](bool exact, bool enabled, bool wrong_budget = false, bool reverse = false) {
+        const ScopedEnv lane("STRIX_SERVE_LANE_SELECT_BY_LIVE", "1");
+        const ScopedEnv depth("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", "1");
+        const ScopedEnv mode("STRIX_SERVE_SCHEDULE_CALIBRATION", exact ? "1" : "0");
+        const ScopedEnv table_mode("STRIX_SERVE_QUALIFIED_SCHEDULE", enabled ? "1" : "0");
         SpecBackend engine(width, false, false);
         engine.native_drafts = true;
         engine.native_single = width == 1U;
-        engine.physical_rows = engine.mixed_rows = width * 2U + (wrong_budget ? 2U : 0U);
+        engine.physical_rows = engine.mixed_rows = width * 3U + (wrong_budget ? 2U : 0U);
+        engine.proposal_ms = reverse ? 10000.0 : 0.0;
         auto bound = config;
         bound.exact_schedule = exact;
-        bound.price_mixed_rows = enabled;
+        bound.deterministic_mixed_rounds = reverse;
+        bound.price_mixed_rows = true;
+        if (reverse) std::ranges::reverse(*bound.qualified_schedules);
         CohortDecoder decoder(engine, bound);
-        decoder.set_fake_clock(0.01);
+        decoder.set_fake_clock(reverse ? 9.0 : 0.01);
         engine.measured_decoder = &decoder;
         for (unsigned i = 0; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 24U));
         decoder.run();
@@ -1226,16 +1236,20 @@ void test_qualified_schedule(unsigned width) {
                   static_cast<std::uint32_t>(result.id - 1U), 1U}, 24U)), "qualified schedule commits solo IDs");
         check(decoder.lane_select_steps(0) == 0 && decoder.lane_select_steps(1) == 0 &&
               decoder.lane_select_receipt(width).empty(), "qualified and fixed schedules never start a live probe");
+        for (auto arm : {0U, 1U, 2U})
+            check(decoder.round_arm_rounds(arm) == 0U, "qualified and fixed schedules never select a measured round arm");
         return std::pair{std::move(engine.group_rows), std::move(engine.retired_contexts)};
     };
-    const auto fixed = run(false, false, false);
-    check(fixed == run(true, true, true), "EXACT ignores all selector overrides at C" + std::to_string(width));
-    const auto guarded = run(false, true, false);
-    if (width == 32U) {
-        check(!guarded.first.empty() && guarded.first.front() == std::vector<std::uint32_t>(width, 1U) &&
-              guarded.first != fixed.first, "two winning orders admit the measured schedule at C32");
+    const auto fixed = run(false, false);
+    check(fixed == run(true, true), "EXACT ignores the table and all selector overrides at C" + std::to_string(width));
+    const auto guarded = run(false, true);
+    check(guarded == run(false, true, false, true), "table order and live timings cannot change a qualified choice");
+    if (width >= 32U) {
+        const auto expected = width == 32U ? 1U : 2U;
+        check(!guarded.first.empty() && guarded.first.front() == std::vector<std::uint32_t>(width, expected) &&
+              guarded.first != fixed.first, "pick the qualified per-width plan at C" + std::to_string(width));
         check(guarded.second == fixed.second, "a qualified geometry still commits identical context");
-        check(run(false, true, false, true) == run(false, false, false, true), "a changed budget uses the fixed schedule");
+        check(run(false, true, true) == run(false, false, true), "a changed budget uses the fixed schedule");
     } else {
         check(guarded == fixed, "a single-lane or losing receipt keeps fixed passes and state at C" + std::to_string(width));
     }

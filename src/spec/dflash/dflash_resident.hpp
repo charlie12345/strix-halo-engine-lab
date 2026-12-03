@@ -784,6 +784,9 @@ public:
             }
         }
         if (pending_lanes_ != 0U) discard_lane_drafts();
+        if (indirect_lane_graphs_.counts().submissions() != 0U)
+            serve::print_speculative_replay_receipt("draft_staged_lanes:final", indirect_lane_graphs_.counts(),
+                                                    replay_ladder_, indirect_lane_graphs_.limit());
         if (!graph_trace_) return;
         std::fprintf(stderr, "dflash solo readback pinned_replies=%llu pageable_replies=%llu\n",
                      static_cast<unsigned long long>(pinned_replies_),
@@ -2344,8 +2347,11 @@ private:
         if constexpr (requires(const Target& target) { target.graph_identity(); target.draft_projection_binding(); }) {
             // This is the same batched, unsplit attention route as the eager
             // path, with each position supplied by its staged input.
+            // The indirect replay graph runs the batched lanes kernels for any
+            // lane count, so a lane alone takes the same route as in a batch.
             return staged_graph_enabled_ && graph_enabled_ && !staged_graph_allocation_failed_ &&
-                lanes > 1U && lanes <= exec::kCohortTableMaxRows / c_.block && split_workspace_.span().empty();
+                (lanes > 1U || indirect_replay_ || wide_round_) && lanes <= exec::kCohortTableMaxRows / c_.block &&
+                split_workspace_.span().empty();
         }
         return false;
     }
@@ -2387,14 +2393,39 @@ private:
                     trace_staged_replay(key, lanes, "eager:directory-allocation");
                     return false;
                 }
+                const auto capacity = replay_lane_capacity();
+                const auto live = static_cast<unsigned>(lanes.size());
+                const auto rung = serve::replay_lane_rung(live, capacity);
+                if (rung == 0U) {
+                    trace_staged_replay(key, lanes, "eager:width-limit");
+                    return false;
+                }
+                bind_replay_ladder(capacity);
                 indirect_lane_graphs_.reset(key.launch);
+                if (indirect_replay_ && serve::speculative_replay_warm() && replay_warmed_epoch_ != key.launch)
+                    warm_replay_ladder(key, lanes, inputs, sampled, capacity);
+                // The rung names the executable. Filler lanes repeat live lane 0
+                // (slot and position) with store_rows 0: they read its rings but
+                // never store their block rows there; their other writes are
+                // row-local and the replies below consume the live lanes only.
+                key.blocks = rung;
+                const auto padded = pad_replay_lanes(lanes, rung);
+                const char* cause = "none";
                 const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
                     publish();
-                    return graph.try_launch_resident(stream_, key.blocks * c_.block, [&] {
-                        forward_lane_blocks(lanes, depth, nullptr, false, staged, sampled, true, true);
+                    fill_replay_lanes(live, rung);
+                    const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
+                        forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
                     }, exec::kCohortTableMaxRows);
+                    if (!ran) cause = graph.capture_failure();
+                    return ran;
                 });
+                indirect_lane_graphs_.count_lanes(live, rung);
+                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, live, cause);
                 trace_staged_replay(key, lanes, serve::speculative_replay_result(result));
+                if (indirect_lane_graphs_.receipt_due())
+                    serve::print_speculative_replay_receipt("draft_staged_lanes", indirect_lane_graphs_.counts(),
+                        replay_ladder_, indirect_lane_graphs_.limit());
                 replay_captures_ += result == serve::SpeculativeReplayResult::capture ? 1U : 0U;
                 if (serve::speculative_replay_launched(result)) {
                     ++replay_runs_;
@@ -2430,14 +2461,130 @@ private:
         const auto& proj = key.projection;
         const auto& native = key.native_projection;
         std::fprintf(stderr,
-            "strix-speculative-replay/v1 route=draft_staged_lanes indirect=%u blocks=%u depth=%u target=%llx weights=%llx "
+            "strix-speculative-replay/v1 route=draft_staged_lanes indirect=%u blocks=%u live=%zu depth=%u target=%llx weights=%llx "
             "epoch=%llu sampled=%u projection=%u/%u/%u/%u/%u dense=%u/%u/%u/%u/%u slots=%llx positions=%llx result=%s\n",
-            unsigned{indirect_replay_ || wide_round_}, key.blocks, key.depth, static_cast<unsigned long long>(key.target),
+            unsigned{indirect_replay_ || wide_round_}, key.blocks, lanes.size(), key.depth, static_cast<unsigned long long>(key.target),
             static_cast<unsigned long long>(key.weights), static_cast<unsigned long long>(key.launch),
             unsigned{key.sampled}, static_cast<unsigned>(proj.kind), proj.rows,
             unsigned{proj.packed}, unsigned{proj.wide}, unsigned{proj.force_wide}, native.dense,
             unsigned{native.packed}, unsigned{native.wide}, unsigned{native.forced}, unsigned{native.packed_window},
             static_cast<unsigned long long>(slots), static_cast<unsigned long long>(positions), result);
+    }
+
+    [[nodiscard]] unsigned replay_lane_capacity() const noexcept {
+        return std::min<unsigned>(batch_lanes_, static_cast<unsigned>(exec::kCohortTableMaxRows / c_.block));
+    }
+
+    // The key also names the dense projection binding (0 or 2) and greedy
+    // or sampled drafting: up to four bindings of every (rung, depth). The
+    // limit holds all of them unless the compile-time ceiling cuts it, which
+    // the ladder line reports (capacity misses are then possible).
+    static constexpr unsigned kReplayBindings = 4U;
+    void bind_replay_ladder(unsigned capacity) {
+        if (replay_ladder_ != 0U) return;
+        replay_ladder_ = serve::replay_draft_ladder(capacity, max_drafts());
+        indirect_lane_graphs_.bound(kReplayBindings * replay_ladder_);
+        std::fprintf(stderr,
+            "strix-speculative-replay-ladder/v1 route=draft_staged_lanes lane_capacity=%u rungs=%u max_depth=%u "
+            "ladder=%zu bindings=%u limit=%zu capacity_misses_possible=%u warm=%u\n", capacity,
+            serve::replay_lane_rungs(capacity), max_drafts(), replay_ladder_, kReplayBindings,
+            indirect_lane_graphs_.limit(), unsigned{indirect_lane_graphs_.limit() < kReplayBindings * replay_ladder_},
+            unsigned{indirect_replay_ && serve::speculative_replay_warm()});
+    }
+
+    // One line per failed capture (at most two per key: one retry).
+    void report_capture_failure(const serve::StagedDraftReplayKey& key, unsigned live, const char* cause) const {
+        std::fprintf(stderr, "strix-speculative-replay-capture-failed/v1 route=draft_staged_lanes blocks=%u live=%u "
+            "depth=%u sampled=%u dense=%u cause=%s failed_total=%llu\n", key.blocks, live, key.depth,
+            unsigned{key.sampled}, key.native_projection.dense, cause,
+            static_cast<unsigned long long>(indirect_lane_graphs_.counts().failed));
+    }
+
+    struct MaskReplayLanes {
+        device_ops::LaneInput* inputs;
+        __device__ void operator()(std::size_t i) const { inputs[i].store_rows = 0U; }
+    };
+
+    // Live lanes first, then copies of live lane 0 up to the rung (host view).
+    [[nodiscard]] std::span<const LaneRequest> pad_replay_lanes(std::span<const LaneRequest> lanes, unsigned rung) {
+        const auto live = std::min<std::size_t>(lanes.size(), rung);
+        replay_lanes_.assign(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(live));
+        replay_lanes_.resize(rung, lanes.front());
+        return replay_lanes_;
+    }
+
+    // Device view: entries [live, rung) of the staged input repeat entry 0,
+    // written by doubling copies after the live inputs were published.
+    void fill_replay_lanes(unsigned live, unsigned rung) {
+        auto* staged = staged_graph_input_->data();
+        if (live < rung)
+            device_ops::gpu::copy(staged + live, staged, sizeof(*staged), device_ops::gpu::device_to_device, stream_);
+        for (unsigned filled = live + 1U; filled < rung;) {
+            const auto count = std::min(filled - live, rung - filled);
+            device_ops::gpu::copy(staged + filled, staged + live, count * sizeof(*staged),
+                                  device_ops::gpu::device_to_device, stream_);
+            filled += count;
+        }
+        if (live < rung)
+            device_ops::transform(rung - live, MaskReplayLanes{staged + live}, stream_, "mask replay filler lanes");
+    }
+
+    // Records every rung and depth of the ladder for the current binding on
+    // the first eligible pass of a launch epoch. The warm launches run filler
+    // work into row-local scratch that the live pass overwrites afterwards.
+    void warm_replay_ladder(serve::StagedDraftReplayKey key, std::span<const LaneRequest> lanes,
+                            const device_ops::LaneInput* inputs, bool sampled, unsigned capacity) {
+        replay_warmed_epoch_ = key.launch;
+        const auto started = std::chrono::steady_clock::now();
+        const auto free_before = device_ops::gpu::memory_info().free;
+        const auto counts_before = indirect_lane_graphs_.counts();
+        // The pending failure word (context projection of this pass) survives
+        // the warm: saved here, restored after the filler launches.
+        if (!warm_failure_) warm_failure_.emplace(1U);
+        device_ops::gpu::copy(warm_failure_->data(), failure_.data(), sizeof(unsigned),
+                              device_ops::gpu::device_to_device, stream_);
+        auto* staged = staged_graph_input_->data();
+        const auto live = static_cast<unsigned>(std::min<std::size_t>(lanes.size(), capacity));
+        device_ops::gpu::copy(staged, inputs, live * sizeof(*inputs), device_ops::gpu::device_to_device, stream_);
+        fill_replay_lanes(live, capacity);
+        // Warm output is discarded: no warm lane stores into a ring.
+        device_ops::transform(live, MaskReplayLanes{staged}, stream_, "mask warm replay lanes");
+        for (unsigned count = 1U, last = 0U; count <= capacity; ++count) {
+            const auto rung = serve::replay_lane_rung(count, capacity);
+            if (rung == last) continue;
+            last = rung;
+            const auto padded = pad_replay_lanes(lanes, rung);
+            for (unsigned depth = 1U; depth <= max_drafts(); ++depth) {
+                key.blocks = rung;
+                key.depth = depth;
+                if (indirect_lane_graphs_.contains(key) || indirect_lane_graphs_.size() >= indirect_lane_graphs_.limit())
+                    continue;
+                const char* cause = "none";
+                const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
+                    const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
+                        forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
+                    }, exec::kCohortTableMaxRows);
+                    if (!ran) cause = graph.capture_failure();
+                    return ran;
+                });
+                replay_captures_ += result == serve::SpeculativeReplayResult::capture ? 1U : 0U;
+                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, rung, cause);
+            }
+        }
+        // Filler work may raise the shared failure flag; the live pass
+        // resumes with the word it had before the warm.
+        device_ops::gpu::copy(failure_.data(), warm_failure_->data(), sizeof(unsigned),
+                              device_ops::gpu::device_to_device, stream_);
+        serve::print_speculative_replay_receipt("draft_staged_lanes:warm", indirect_lane_graphs_.counts(),
+                                                replay_ladder_, indirect_lane_graphs_.limit());
+        const auto free_after = device_ops::gpu::memory_info().free;
+        const auto& counts = indirect_lane_graphs_.counts();
+        std::fprintf(stderr, "strix-speculative-replay-warm/v1 route=draft_staged_lanes live=%u host_ms=%.1f "
+            "graph_mib=%.1f captures=%llu failed=%llu startup=%u\n", live,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
+            static_cast<double>(free_before > free_after ? free_before - free_after : 0U) / (1024.0 * 1024.0),
+            static_cast<unsigned long long>(counts.capture - counts_before.capture),
+            static_cast<unsigned long long>(counts.failed - counts_before.failed), unsigned{serve::speculative_replay_startup()});
     }
 
     // inputs points at the batched proposal image for the pass.
@@ -2453,7 +2600,7 @@ private:
         const bool graphed = inputs ? staged_lane_graph_eligible(lanes.size())
                                     : can_reuse_staging && lane_graph_eligible(lanes.size());
         if (inputs && !graphed && serve::speculative_replay_trace()) {
-            const char* reason = lanes.size() <= 1U ? "eager:single-lane" :
+            const char* reason = lanes.size() <= 1U && !indirect_replay_ ? "eager:single-lane" :
                 !staged_graph_enabled_ || !graph_enabled_ ? "eager:disabled" :
                 staged_graph_allocation_failed_ ? "eager:input-unavailable" :
                 !split_workspace_.span().empty() ? "eager:split-kv" :
@@ -2794,8 +2941,14 @@ private:
     bool replay_directory_failed_ = false;
     std::optional<device_ops::gpu::Buffer<device_ops::LaneInput>> staged_graph_input_;
     serve::ForwardGraphs<LaneGraphKey, exec::kWidthGraphCacheEntries> staged_lane_graphs_;
-    serve::SpeculativeReplayCache<serve::StagedDraftReplayKey, device::native::StepGraph, exec::kWidthGraphCacheEntries>
+    // Bounded at first use to the (rung, depth) ladder (bind_replay_ladder).
+    serve::SpeculativeReplayCache<serve::StagedDraftReplayKey, device::native::StepGraph,
+        serve::kSpeculativeReplayLadderCeiling>
         indirect_lane_graphs_;
+    std::size_t replay_ladder_ = 0U;
+    std::optional<std::uint64_t> replay_warmed_epoch_;
+    std::optional<device_ops::gpu::Buffer<unsigned>> warm_failure_;
+    std::vector<LaneRequest> replay_lanes_;
     unsigned replay_captures_ = 0U;
     std::uint64_t replay_runs_ = 0U;
     bool staged_graph_allocation_failed_ = false;

@@ -596,7 +596,7 @@ struct CohortDecoder::StepScratch {
     StartupRoundTrial* startup_trial = nullptr;
     bool startup_pricing = false;
     bool round_work_pricing = false;
-    bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false;
+    bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false, replay_warmed = false;
     bool pending_depth_table = true;
     std::map<std::pair<std::uint32_t, std::size_t>, spec::MeasuredRoundDepth> startup_costs;
     WideVerifyPlan wide_verify;
@@ -1031,8 +1031,45 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     }
     if (!defer_startup_calibration) {
         if (step_scratch_->pending_wide_work) calibrate_startup();
-        else calibrate_startup_depth();
+        else {
+            calibrate_startup_depth();
+            warm_speculative_replay();
+        }
     }
+}
+
+void CohortDecoder::warm_speculative_replay() {
+    // Trial decoders run with round_calibration_vocabulary 0 and skip this.
+    const auto vocabulary = config_.round_calibration_vocabulary;
+    if (vocabulary == 0U || config_.exact_schedule || !backend_.device_drafts() || !idle() ||
+        !speculative_replay_requested() || !speculative_replay_warm() ||
+        std::exchange(step_scratch_->replay_warmed, true)) return;
+    measure_startup("speculative_replay_warm", [&] {
+        auto scratch_config = config_;
+        scratch_config.round_calibration_vocabulary = 0U;
+        scratch_config.calibrated_round_work = false;
+        scratch_config.wide_verify_calibration.reset();
+        scratch_config.lane_speculation.startup_depth_calibration.reset();
+        CohortDecoder trial(backend_, scratch_config);
+        CohortRequest request;
+        request.id = 1U;
+        request.prompt = startup_warmup_prompt(16U, vocabulary, 0U);
+        request.max_tokens = 2U + 2U * (1U + WideVerifyPlan::max_drafts);
+        request.retain = request.reuse = false;
+        request.retain_resident_reply = false;
+        trial.submit(std::move(request));
+        speculative_replay_startup_flag() = true;
+        try {
+            trial.run();
+        } catch (...) {
+            speculative_replay_startup_flag() = false;
+            throw;
+        }
+        speculative_replay_startup_flag() = false;
+        const auto results = trial.take_finished();
+        std::fprintf(stderr, "strix-speculative-replay-startup/v1 requests=%zu error=%s\n", results.size(),
+                     results.empty() ? "unfinished" : results.front().error.empty() ? "none" : "request");
+    });
 }
 
 void CohortDecoder::calibrate_startup_depth() {
@@ -1056,6 +1093,7 @@ void CohortDecoder::calibrate_startup() {
         });
     config_.lane_speculation.startup_depth_calibration.reset();
     config_.wide_verify_calibration.reset();
+    warm_speculative_replay();
 }
 
 void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, std::uint64_t slice_first_chunk) {

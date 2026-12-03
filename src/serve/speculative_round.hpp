@@ -586,6 +586,10 @@ public:
                 return graph.try_launch_resident(stream_, width, [&] { complete(graph.capturing()); }, capacity);
             });
             trace_continuation("speculative_continuation", key, speculative_replay_result(result));
+            // ladder=0: this key names live target geometry, not a bounded ladder.
+            if (indirect_continuations_.receipt_due())
+                print_speculative_replay_receipt("speculative_continuation", indirect_continuations_.counts(), 0U,
+                                                 indirect_continuations_.limit());
             if (speculative_replay_launched(result)) {
                 submit_native_reply();
                 return {true, target.graph.instantiations() != captures, !compatible,

@@ -1036,6 +1036,9 @@ public:
 
     // Publishes startup prices on the idle owner before it admits requests.
     void calibrate_startup();
+    // One single-lane startup request so the draft replay ladder is recorded
+    // before the listener opens (STRIX_SERVE_SPECULATIVE_REPLAY_WARM).
+    void warm_speculative_replay();
     void submit(CohortRequest request);       // queued; joins at the next step boundary
     // Passes an engine control message to the backend now, between steps (CohortBackend::control).
     void control(std::span<const std::uint32_t> words);

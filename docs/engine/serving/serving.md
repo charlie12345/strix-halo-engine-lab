@@ -203,6 +203,20 @@ the slot footprint and the free memory observed at admission. Enable
 per multi-lane decode turn, including turns that also served prompt rows.
 The replay gate uses all eligible service turns and excludes startup trials.
 
+`STRIX_SERVE_SPECULATIVE_REPLAY=1` (FAST or TURBO, default off) replays the
+staged draft pass from a bounded ladder: live lanes pad to a rung of the
+verify-row ladder with copies of the first live lane that read its draft
+rings but never store into them. With `STRIX_SERVE_SPECULATIVE_REPLAY_WARM`
+(default on) the owner runs one short single-lane request before listening,
+which records every (rung, depth) of the first binding;
+`strix-speculative-replay-warm/v1` reports its host time, device MiB,
+captures and failures, and `startup=1`. Other dense or sampled bindings
+record on first use. A failed capture prints
+`strix-speculative-replay-capture-failed/v1` with its cause and is retried
+once. The ladder line states whether the cache limit can miss on capacity;
+a final counter receipt prints when the drafter closes. The continuation
+draft at eight or more lanes is captured only through the wide verify route.
+
 
 ## Grouped prompt prefill
 

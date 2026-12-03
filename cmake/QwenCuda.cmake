@@ -123,7 +123,7 @@ foreach(arm IN ITEMS 0 1)
 endforeach()
 include("${CMAKE_CURRENT_LIST_DIR}/StrixSpec.cmake")
 add_executable(strix-cuda-qwen-serve apps/cuda_qwen_serve_main.cu
-    src/serve/cohort_decode.cpp src/spec/lane/lane_speculation.cpp src/serve/step_planner.cpp)
+    src/serve/cohort_decode.cpp src/spec/lane/lane_speculation.cpp src/spec/cost/cost_table_cache.cpp src/serve/step_planner.cpp)
 # Shared MTP window controllers (also linked by the HIP engine): measured-cost depth/rows policy and its host adapter.
 add_library(strix_mtp_depth STATIC src/spec/mtp/mtp_window_controller.cpp src/spec/mtp/mtp_depth_window_controller.cpp src/serve/row_budget.cpp
             src/spec/lookup/mtp_context_draft.cpp)
@@ -137,7 +137,7 @@ add_test(NAME qwen_mtp_draft_split COMMAND qwen_mtp_draft_split_test)
 add_executable(qwen_spec_commit_tail_test tests/spec_commit_tail_tests.cpp)
 target_link_libraries(qwen_spec_commit_tail_test PRIVATE strix_mtp_depth)
 add_test(NAME qwen_spec_commit_tail COMMAND qwen_spec_commit_tail_test)
-target_link_libraries(strix-cuda-qwen-serve PRIVATE strix_qwen_cuda strix_serve_win strix_mtp_depth strix_spec)
+target_link_libraries(strix-cuda-qwen-serve PRIVATE strix_qwen_cuda strix_serve_win strix_mtp_depth strix_spec strix_state_cache)
 target_compile_definitions(strix-cuda-qwen-serve PRIVATE STRIX_CUDA_QWEN_HOST_SAMPLING=1)
 if(MSVC)
     target_compile_options(strix-cuda-qwen-serve PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)

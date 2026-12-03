@@ -27,14 +27,16 @@ struct AccumulatorTap {
 // the values the image was encoded from. No K16 tail form.
 template <bool kHalfTail, unsigned Capacity, bool kGated = false, bool kA16 = false,
           RoundStore Round = RoundStore::incumbent, class Tap = AccumulatorTap, bool Compact = false,
-          bool FewRows = false>
+          bool FewRows = false, bool ShortRows = false>
 __device__ __forceinline__ void core(const Args& p,
-                                     std::conditional_t<FewRows, Bf16FewRowsStorage,
-                                                        std::conditional_t<Compact, Bf16CompactStorage, Storage>>& lds,
+                                     std::conditional_t<ShortRows, Bf16ShortRowsStorage,
+                                         std::conditional_t<FewRows, Bf16FewRowsStorage,
+                                             std::conditional_t<Compact, Bf16CompactStorage, Storage>>>& lds,
                                      const Bf16ProjectionGroup<Capacity>& group,
                                      const ControllerRows& gate = {}) {
     static_assert(!(kA16 && (kHalfTail || kGated)));
     static_assert(!(Compact || FewRows) || (!kA16 && !kGated));
+    static_assert(!ShortRows || (!kA16 && !kGated && !Compact && !FewRows));
     constexpr Layout L = Layout::NK;
 #elif defined(STRIX_F16_TILE_Q8)
 // Staging: the Q8_0 block decoder, or a low-bit storage decoder of the same interface (core/lowbit_f16_staging.hpp,
@@ -55,24 +57,26 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, wm = wave % kWM, wn = wave / kWM;
 #else
 #if !defined(STRIX_F16_TILE_PLAIN_BF16)
-    constexpr bool Compact = false, FewRows = false;
+    constexpr bool Compact = false, FewRows = false, ShortRows = false;
 #endif
-    using Shape = Bf16TileShape<Compact, FewRows>;
+    using Shape = std::conditional_t<ShortRows, Bf16ShortRowsShape, Bf16TileShape<Compact, FewRows>>;
     constexpr unsigned row_tiles = Shape::row_tiles, col_tiles = Shape::col_tiles;
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U;
-    const unsigned wm = Compact || FewRows ? wave : wave & 3U, wn = Compact || FewRows ? 0U : wave >> 2U;
+    const unsigned wm = ShortRows ? 0U : Compact || FewRows ? wave : wave & 3U;
+    const unsigned wn = ShortRows ? wave : Compact || FewRows ? 0U : wave >> 2U;
 #endif
 #if defined(STRIX_F16_TILE_PROJECTIONS)
     constexpr unsigned b = 0U;
     const unsigned r0 = blockIdx.y * Shape::rows;
     // The incumbent (non-compact) statement order: the projection reference before col0 keeps its machine code.
     [[maybe_unused]] const unsigned panel =
-        Compact ? 0U : FewRows ? blockIdx.x : group.count == 1U ? 2U * blockIdx.x + wn : blockIdx.x + wn * gridDim.x;
+        Compact ? 0U : FewRows || ShortRows ? blockIdx.x :
+            group.count == 1U ? 2U * blockIdx.x + wn : blockIdx.x + wn * gridDim.x;
     unsigned index = Compact ? blockIdx.x : 0U;
     if constexpr (!Compact)
         while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
     const auto& projection = group.projections[index];
-    const unsigned col0 = Compact ? 0U : (panel - group.first_panel[index]) * kProjectionPanel;
+    const unsigned col0 = Compact ? 0U : (panel - group.first_panel[index]) * (ShortRows ? Shape::panel : kProjectionPanel);
 #if defined(STRIX_F16_TILE_Q8)
     const unsigned left = panel < group.first_panel[index + 1U] ? projection.outputs - col0 : 0U;
 #else
@@ -252,7 +256,8 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
         if constexpr (kHalfTail) {
             if (ak != 0U && p.K - k0 == 16U) {
 #pragma unroll
-                for (unsigned i = 0; i < 4U; ++i) ra[i] = *reinterpret_cast<const Float4*>(ap + k0 - ak + 4U * i);
+                for (unsigned i = 0; i < 4U; ++i)
+                    if (!ShortRows || ar < Shape::rows) ra[i] = *reinterpret_cast<const Float4*>(ap + k0 - ak + 4U * i);
                 rb[0] = *reinterpret_cast<const U4*>(wp + k0 - ak);
                 rb[1] = *reinterpret_cast<const U4*>(wp + k0 - ak + 8U);
                 return;
@@ -264,7 +269,8 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
             ra16[1] = *reinterpret_cast<const U4*>(ap16 + k0 + 8U);
         } else {
 #pragma unroll
-            for (unsigned i = 0; i < 4U; ++i) ra[i] = *reinterpret_cast<const Float4*>(ap + k0 + 4U * i);
+            for (unsigned i = 0; i < 4U; ++i)
+                if (!ShortRows || ar < Shape::rows) ra[i] = *reinterpret_cast<const Float4*>(ap + k0 + 4U * i);
         }
 #if defined(STRIX_F16_TILE_PACKED_OPERANDS)
         packed_rb = weights.template load_tile16<true>(wcol, k0 + ak);
@@ -277,27 +283,29 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
 #endif
     };
     const auto publish = [&]() __attribute__((always_inline)) {
-        U4 h0, h1;
-        if constexpr (kA16) {
-            h0 = ra16[0];
-            h1 = ra16[1];
-        } else {
+        if (!ShortRows || ar < Shape::rows) {
+            U4 h0, h1;
+            if constexpr (kA16) {
+                h0 = ra16[0];
+                h1 = ra16[1];
+            } else {
 #pragma unroll
-            for (unsigned i = 0; i < 4U; ++i) {
-                const Float4 f = ra[i];
+                for (unsigned i = 0; i < 4U; ++i) {
+                    const Float4 f = ra[i];
 #if defined(STRIX_F16_TILE_PLAIN_BF16)
-                namespace ops = strix::attn_core::tile;
-                const std::uint32_t lo = ops::pack2<ops::Operand::bf16>(f[0], f[1]);
-                const std::uint32_t hi = ops::pack2<ops::Operand::bf16>(f[2], f[3]);
+                    namespace ops = strix::attn_core::tile;
+                    const std::uint32_t lo = ops::pack2<ops::Operand::bf16>(f[0], f[1]);
+                    const std::uint32_t hi = ops::pack2<ops::Operand::bf16>(f[2], f[3]);
 #else
-                const std::uint32_t lo = detail::pack(f[0], f[1]), hi = detail::pack(f[2], f[3]);
+                    const std::uint32_t lo = detail::pack(f[0], f[1]), hi = detail::pack(f[2], f[3]);
 #endif
-                if (i < 2U) { h0[2U * i] = lo; h0[2U * i + 1U] = hi; }
-                else { h1[2U * (i - 2U)] = lo; h1[2U * (i - 2U) + 1U] = hi; }
+                    if (i < 2U) { h0[2U * i] = lo; h0[2U * i + 1U] = hi; }
+                    else { h1[2U * (i - 2U)] = lo; h1[2U * (i - 2U) + 1U] = hi; }
+                }
             }
+            *reinterpret_cast<U4*>(&lds.a[ar][ak / 2U]) = h0;
+            *reinterpret_cast<U4*>(&lds.a[ar][ak / 2U + 4U]) = h1;
         }
-        *reinterpret_cast<U4*>(&lds.a[ar][ak / 2U]) = h0;
-        *reinterpret_cast<U4*>(&lds.a[ar][ak / 2U + 4U]) = h1;
 #if defined(STRIX_F16_TILE_PACKED_OPERANDS)
         std::uint32_t words[8];
         ::strix::core::decode_tile_bf16(weights, packed_rb, words);
@@ -490,7 +498,7 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
 #endif
 #if defined(STRIX_F16_TILE_PROJECTIONS)
                 for (unsigned t = 0; t < col_tiles; ++t) {
-                    const unsigned col = 16U * t + c;
+                    const unsigned col = (ShortRows ? 16U * wn : 0U) + 16U * t + c;
 #if defined(STRIX_F16_TILE_Q8)
                     if constexpr (kRoundBf16) {
                         if (col < left) store.put(b, r, col, round_stored<RoundStore::incumbent>(acc[m][t][j]));

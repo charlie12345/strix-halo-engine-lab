@@ -96,8 +96,9 @@ int main() {
         auto policy = serve::ResidentDensePolicy::for_resident_width(Tier::fast, hip, narrow_rows);
         std::ostringstream receipts;
         policy.bind_arithmetic(serve::ResidentArithmeticPolicy::served(strix::profile::Name::fast, hip), receipts);
-        expect("narrow width keeps dense, router and controller bands off",
-               !policy.candidate && policy.cuda_band == DenseBand::off &&
+        expect("narrow width preserves the bound HIP candidate and keeps CUDA bands off",
+               policy.candidate == (hip && serve::ResidentDensePolicy::from_env(Tier::fast, true).candidate) &&
+               policy.cuda_band == DenseBand::off &&
                policy.cuda_router == RouterBand::off && policy.cuda_controller == ControllerBand::off, true);
         expect("narrow width still receives the served mixed-round arithmetic",
                policy.arithmetic.mixed_kind(Kind::decode) == (hip ? Kind::decode : Kind::verify), true);

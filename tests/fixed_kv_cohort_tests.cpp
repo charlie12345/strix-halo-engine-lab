@@ -18,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -2027,6 +2028,18 @@ void test_optional_slot_hooks() {
     cohort.propose(0U, 1U, drafts, probability);
     check(raw->discarded == 2U, "propose discards an unresolved staged window first");
     check(throws([&] { cohort.commit(keep_window); }), "no commit after the window was discarded");
+
+    // Reading the already-bound weight identity preserves tentative state.
+    cohort.bind_fixed_request_weights("sp4t");
+    cohort.verify(window, window_tokens, window_top);
+    check(std::string_view(cohort.request_weight_route(1U, 1U)) == "sp4t" && raw->discarded == 2U,
+          "fixed weight route reports its image without discarding the staged window");
+    cohort.commit(keep_window);
+
+    cohort.bind_request_weights([](auto&, const auto&) { return "live"; }, true);
+    cohort.verify(window, window_tokens, window_top);
+    check(std::string_view(cohort.request_weight_route(1U, 1U)) == "live" && raw->discarded == 3U,
+          "mutable weight route still retires the staged window before rebinding");
 
     // Emits-first: the group pass is not offered.
     FixedKvCohort<EmitsGroupDecoder> emits(std::make_unique<EmitsGroupDecoder>(), 64U, 4U, 2U);

@@ -725,7 +725,8 @@ public:
 
     [[nodiscard]] serve::ResidentDraftLaunchBinding draft_launch_binding() const noexcept {
 #if defined(__HIPCC__)
-        return {.packed = route_.packed_moe,
+        return {.dense = static_cast<unsigned>(dense_policy_.hip_fixed_wmma()),
+                .packed = route_.packed_moe,
                 .wide = dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_),
                 .forced = force_wide_verify_, .packed_window = programs_.packs_resident_verify_dense()};
 #else
@@ -764,14 +765,9 @@ public:
                mini_gpu::Stream stream) {
 #if defined(__HIPCC__)
         const bool wide_decode = dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_);
-        const auto plan = core::fma_rows::plan_wide_bf16_verify(
-            input, width, rows, projections, kVocabulary, route_.packed_moe, wide_decode, force_wide_verify_,
-            dense_policy_.prefers_candidate(rows));
-        using enum core::fma_rows::WideBf16Verify;
-        if (plan == refused)
-            throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
-        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight,
-                                         programs_.packs_resident_verify_dense()));
+        check(serve::enqueue_resident_hip_dense(dense_policy_, input, width, rows, projections, kVocabulary, stream,
+                                               route_.packed_moe, wide_decode, force_wide_verify_,
+                                               programs_.packs_resident_verify_dense()));
 #else
         const auto route = cuda_dense_rows();
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream,
@@ -796,7 +792,7 @@ public:
 
     // Projections on a BF16 operand image (the shared tile's image rows: same bits as dense on the FP32 rows).
     bool admits_dense_bf16_image(unsigned width, unsigned rows, std::span<const Projection> projections) const {
-        return controller_rows().allow_tiled(rows) &&
+        return controller_rows().allow_tiled() &&
                core::fma_rows::admits_bf16_image_projections(width, rows, projections, kVocabulary);
     }
     void dense_bf16_image(const std::uint16_t* input, unsigned width, unsigned rows,
@@ -807,7 +803,7 @@ public:
     // Low-rank controller gate pair with the controller as the shared tile's epilogue; false = not admitted.
     bool dense_controller(const float* input, unsigned width, unsigned rows, std::span<const Projection> gates,
                           const core::residual_mix::ControllerArgs& control) {
-        if (!controller_rows().allow_tiled(rows)) return false;
+        if (!controller_rows().allow_tiled()) return false;
         const auto status = core::fma_rows::enqueue_bf16_controller_rows(input, width, rows, gates, control.current,
                                                                          control.message, control.output, stream_);
         if (status == hipErrorNotSupported) return false;
@@ -819,7 +815,7 @@ public:
     // launch writing the normalized rows to control.output; false = not admitted (the caller keeps the launches).
     bool dense_controller_rms(const float* input, unsigned width, unsigned rows, std::span<const Projection> gates,
                               const core::residual_mix::ControllerArgs& control, const std::uint16_t* scale) {
-        if (rows > kMaxContext || !controller_rows().allow_tiled(rows)) return false;
+        if (rows > kMaxContext || !controller_rows().allow_tiled()) return false;
         const auto status = core::fma_rows::enqueue_bf16_controller_rms_rows(
             input, width, rows, gates, control.current, control.message, scale, kMiniHipRmsEpsilon, control.output,
             stream_);
@@ -836,7 +832,7 @@ public:
         if (!serve::controller_fusion_enabled()) return false;
 #if defined(__HIPCC__)
         args.norm_epsilon = kMiniHipRmsEpsilon;
-        const auto row_limit = controller_rows().fused_row_limit(args.rows);
+        const auto row_limit = controller_rows().fused_row_limit();
         if (!core::controller_block::admits(args, row_limit)) return false;
         check(core::controller_block::enqueue(args, stream_, row_limit));
 #else

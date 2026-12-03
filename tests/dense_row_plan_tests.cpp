@@ -888,7 +888,7 @@ static bool check_resident_arithmetic() {
         !turbo.allow_width_dependent_trial(true, "fixture", receipt) || !receipt.str().empty())
         return false;
     for (const auto* setting : {"STRIX_MOE_EXPERTS_NVFP4", "STRIX_SP4_SPLIT_K",
-             "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE", "resident-lowbit-timing", "serve.chunked-prefill",
+             "resident-lowbit-timing", "serve.chunked-prefill",
              "inkling2-mini-prompt-batch@1", "STRIX_HIP_DECODE_WMMA"}) {
         if (fast_hip.allow_width_dependent_trial(true, setting, receipt) ||
             !fast_trial.allow_width_dependent_trial(true, setting, receipt)) return false;
@@ -925,7 +925,7 @@ static bool check_resident_dense_rows() {
     constexpr auto cuda64 = ResidentDensePolicy::resolve(Tier::fast, false, true, false, ResidentCudaDenseBand::rows33_to64);
     constexpr auto cuda_wide = ResidentDensePolicy::resolve(Tier::turbo, false, true, false, ResidentCudaDenseBand::wide);
     constexpr auto exact_hip = ResidentDensePolicy::resolve(Tier::exact, true, true, true);
-    constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::turbo, true, true, true);
+    constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::fast, true, true, true);
     static constexpr std::array receipts{
         strix::profile::DecodeWidthBand{ResidentDensePolicy::cuda_candidate_identity, "fixture", 64U, 128U, true},
         strix::profile::DecodeWidthBand{ResidentDensePolicy::cuda_candidate_identity, "fixture", 256U, 512U, false},
@@ -970,10 +970,11 @@ static bool check_resident_dense_rows() {
     static_assert(fast_cuda.graph_width(1U, 64U) == 1U && fast_cuda.graph_width(32U, 64U) == 64U);
     static_assert(fast_cuda.graph_width(1U, 0U) == 0U && fast_cuda.graph_width(8U, 16U) == 16U);
     static_assert(fast_cuda.graph_width(33U, 64U) == 64U && fast_hip.graph_width(32U, 64U) == 64U);
-    static_assert(fast_hip.graph_width(31U, 32U) == 31U);
+    static_assert(fast_hip.graph_width(31U, 32U) == 32U);
     static_assert(!exact.prefers_candidate(64U) && !off.prefers_candidate(64U) && fast_cuda.prefers_candidate(64U));
     static_assert(!exact_hip.prefers_candidate(32U) && !exact_hip.prefers_candidate(64U));
-    static_assert(!fast_hip.prefers_candidate(31U) && fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
+    static_assert(fast_hip.prefers_candidate(1U) && fast_hip.prefers_candidate(31U) &&
+                  fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
     static_assert(!exact.cuda_candidate() && !fast_hip.cuda_candidate());
     static_assert(!fast_cuda.prefers_cuda_router(31U) && fast_cuda.prefers_cuda_router(32U));
     static_assert(fast_cuda.prefers_cuda_router(64U) && !fast_cuda.prefers_cuda_router(65U));
@@ -992,8 +993,8 @@ static bool check_resident_dense_rows() {
     using strix::core::Bf16RowProjection;
     using strix::core::fma_rows::plan_wide_bf16_verify;
     using strix::core::fma_rows::WideBf16Verify;
-    const auto plan = [&](const auto& group, unsigned rows, bool candidate) {
-        return plan_wide_bf16_verify(input.data(), 64U, rows, group, 32U, true, true, false, candidate);
+    const auto plan = [&](const auto& group, unsigned rows) {
+        return plan_wide_bf16_verify(input.data(), 64U, rows, group, 32U, true, true, false);
     };
     const std::array valid{Bf16RowProjection{weights.data(), 32U, output.data()}};
     const std::array scalar{Bf16RowProjection{weights.data() + 1U, 32U, output.data()}};
@@ -1003,11 +1004,23 @@ static bool check_resident_dense_rows() {
         fused_bf16_rows_admitted({input.data(), 64U, valid}, 1025U) ||
         fused_bf16_rows_admitted({input.data(), 64U, scalar}, 1024U) ||
         fused_bf16_rows_admitted({input.data(), 64U, alias}, 1024U)) return false;
-    return plan(valid, 32U, false) == WideBf16Verify::tight &&
-        plan(valid, 32U, fast_hip.prefers_candidate(32U)) == WideBf16Verify::automatic &&
-        plan(valid, 64U, fast_hip.prefers_candidate(64U)) == WideBf16Verify::automatic &&
-        plan(scalar, 64U, true) == WideBf16Verify::tight &&
-        plan(alias, 64U, true) == WideBf16Verify::refused;
+    auto bound = fast_hip;
+    std::ostringstream receipt;
+    bound.bind_arithmetic(strix::serve::ResidentArithmeticPolicy::served(strix::profile::Name::fast, true), receipt);
+    if (!bound.hip_fixed_wmma() || !receipt.str().empty() || bound.candidate_name() !=
+        std::string_view{"resident-hip-dense-gemm-candidate@3"}) return false;
+    using strix::core::fma_rows::bf16_fixed_wmma_group_admitted;
+    for (unsigned rows = 1U; rows <= 64U; ++rows) {
+        if (bound.graph_width(rows, 64U) != 64U || !bound.prefers_candidate(rows) ||
+            !bf16_fixed_wmma_group_admitted(input.data(), 64U, rows, valid, 32U) ||
+            bf16_fixed_wmma_group_admitted(input.data() + 1U, 64U, rows, valid, 32U) ||
+            bf16_fixed_wmma_group_admitted(input.data(), 64U, rows, scalar, 32U) ||
+            bf16_fixed_wmma_group_admitted(input.data(), 64U, rows, alias, 32U))
+            return false;
+    }
+    return plan(valid, 1U) == WideBf16Verify::automatic &&
+        plan(valid, 32U) == WideBf16Verify::tight && plan(scalar, 64U) == WideBf16Verify::tight &&
+        plan(alias, 64U) == WideBf16Verify::refused;
 }
 
 int main() {

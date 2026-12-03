@@ -174,8 +174,11 @@ inline MiniServeCohort make_mini_device_cohort(
         selected_kv = {opt.kv, opt.kv_paged};
         const bool calibrated = lowbit.admitted != nullptr;
         const bool decode_only_pack = lowbit.decode_only;
-        const bool sp4_attention_head = kServeHip && calibrated && decode_only_pack &&
-            weights.storage == weight::kSP4TWeightStorage && weights.head_storage == weight::kSP4TWeightStorage;
+        const bool hip_sp4_head = kServeHip && calibrated && decode_only_pack &&
+            weights.head_storage == weight::kSP4TWeightStorage;
+        const bool sp4_attention_head = hip_sp4_head && weights.storage == weight::kSP4TWeightStorage;
+        const bool hip_sp4_head_only = hip_sp4_head && weights.storage == weight::kBf16WeightStorage &&
+            weights.gate_storage == weight::kBf16WeightStorage;
         const bool governed_sp4 = sp4_attention_head && weight_options.governed_sp4;
         const bool automatic_weights = governed_sp4 && geometry.chunk_slot_floor != 0U;
         using Cohort = serve::FixedKvCohort<MiniResidentDecoder>;
@@ -220,6 +223,9 @@ inline MiniServeCohort make_mini_device_cohort(
                                                                                    kMiniWideBf16Head, std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
+            const bool decode_only_weights = kServeHip && (live_experts || hip_sp4_head) &&
+                opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
+                !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention();
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
                 packed_decode, step_graphs,
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
@@ -234,6 +240,8 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_mixed_verify_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
+            if (decode_only_weights && hip_sp4_head_only && !live_experts)
+                decoder->bind_fixed_decode_weight_image();
 #if defined(__HIPCC__)
             auto& forward = decoder->step_program_backend();
             forward.bind_hip_attention_profile(opt.tier, arithmetic);
@@ -421,11 +429,8 @@ inline MiniServeCohort make_mini_device_cohort(
                                                 decoder->max_mixed_rows()});
             const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             const auto round_rows = row_plan.round_rows(offered_round);
-            // Both decode-only images can retain the ordinary BF16 prompt state.
-            if (kServeHip && (live_experts || sp4_attention_head) &&
-                opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
-                !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
-                decoder->bind_decode_only_weight_routes();
+            // These decode-only images can retain the ordinary BF16 prompt state.
+            if (decode_only_weights) decoder->bind_decode_only_weight_routes();
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
@@ -441,26 +446,27 @@ inline MiniServeCohort make_mini_device_cohort(
                 candidate->bind_decode_round_trace(trace);
             }
 #endif
-            candidate->bind_request_weights(
-                [live_experts, tier = opt.tier, calibrated, lanes,
-                 cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options),
-                 sp4_head = decode_only_pack && weights.head_storage == weight::kSP4TWeightStorage,
-                 sp4_attention = weights.storage == weight::kSP4TWeightStorage,
-                 sp4_gate = weights.gate_storage == weight::kSP4TWeightStorage, device = scope.device_class](
-                   MiniResidentDecoder& resident, const serve::CohortPrefillScope& request) {
-                    if (live_experts) {
+            if (live_experts) {
+                candidate->bind_request_weights(
+                    [tier = opt.tier, device = scope.device_class](
+                        MiniResidentDecoder& resident, const serve::CohortPrefillScope& request) {
                         const bool coda = kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
                         resident.set_request_expert_weights(coda);
                         return coda ? "nvfp4-coda" : "incumbent";
-                    }
-                    if (!calibrated) return "incumbent";
-                    if (cuda_sp4) return kMiniCudaSp4Identity.data();
-                    if (sp4_head) {
-                        if (sp4_gate) return "sp4t-attn-gate";
-                        return sp4_attention ? "sp4t-attn" : "sp4t";
-                    }
-                    return lanes == 1U ? "resident-pack" : "resident-pack-by-width";
-                }, live_experts);
+                    }, true);
+            } else {
+                const char* image = "incumbent";
+                if (calibrated) {
+                    if (!kServeHip && mini_cuda_sp4_qualification(weight_options)) image = kMiniCudaSp4Identity.data();
+                    else if (decode_only_pack && weights.head_storage == weight::kSP4TWeightStorage) {
+                        if (weights.gate_storage == weight::kSP4TWeightStorage) image = "sp4t-attn-gate";
+                        else image = weights.storage == weight::kSP4TWeightStorage ? "sp4t-attn" : "sp4t";
+                    } else image = lanes == 1U ? "resident-pack" : "resident-pack-by-width";
+                }
+                if (hip_sp4_head_only) candidate->bind_fixed_request_weights(image);
+                else candidate->bind_request_weights(
+                    [image](MiniResidentDecoder&, const serve::CohortPrefillScope&) { return image; });
+            }
             lanes_bound = binding != nullptr;
             resident_block = lanes_bound && resident_draft;
             if (binding) lanes_name = binding->drafters_name();

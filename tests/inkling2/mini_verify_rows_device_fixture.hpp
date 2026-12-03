@@ -27,7 +27,7 @@ namespace strix::inkling2::test {
 // restores from the convolution tape the same BF16-rounded K/V history the replayed rows would leave.
 inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool packed, unsigned level = 0U,
                         bool round_fold = false, bool wide = false, bool served_window = false,
-                        bool graph_replays = false) {
+                        bool graph_replays = false, bool fixed_dense = false) {
     // Cross a local KV ring wrap and global attention key tile boundaries.
     constexpr unsigned prefix_rows = 2047U;
     constexpr unsigned prefill_chunk = 128U;
@@ -45,6 +45,13 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
     MiniResidentDecoder decoder(checkpoint, static_cast<unsigned>(ids.size()), prefill_chunk,
                                  packed, MiniForwardBackend::resolve_step_graphs(), storage, served_graphs ? 0U : max_width,
                                  false, served_graphs ? graph_slots : 1U, 0U, false, false, false, {}, 0U, wide);
+    if (fixed_dense) {
+        const auto tier = profile::Name::fast;
+        const auto policy = decoder.bind_dense_profile(tier, {}, {},
+            serve::ResidentArithmeticPolicy::served(tier, MiniForwardBackend::kBackendHip));
+        if (!policy.hip_fixed_wmma())
+            throw std::invalid_argument("--fixed-dense requires gfx1151 and STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE=1");
+    }
     if (decoder.max_verify_rows() != max_width) throw std::logic_error("verify width was declined");
     const bool folded = round_fold && decoder.set_prepared_round_fold(true);
     const auto admitted = decoder.set_verify_rows(level);
@@ -130,7 +137,8 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
     unsigned cursor = 0U;
     const auto storage_name = storage == weight::kQ8WeightStorage ? "q8_0" : "bf16";
     const auto moe = std::string(packed ? "packed" : "grouped") +
-                     (admitted == 2U ? " lanes-pick" : admitted != 0U ? " verify-rows" : "") + (folded ? " round-fold" : "");
+        (admitted == 2U ? " lanes-pick" : admitted != 0U ? " verify-rows" : "") + (folded ? " round-fold" : "") +
+        (fixed_dense ? " fixed-dense-wmma" : "");
     unsigned lanes_windows = 0U, declined_windows = 0U;
     const auto test_window = [&](unsigned width, unsigned keep) {
         if (served_window) {
@@ -238,10 +246,10 @@ int main(int argc, char** argv) {
 #endif
         if (argc < 2)
             throw std::invalid_argument(
-                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays]");
+                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays] [--fixed-dense]");
         auto storage = weight::kBf16WeightStorage;
         bool packed = true, round_fold = false, wide = false, served_window = false;
-        bool graph_replays = false;
+        bool graph_replays = false, fixed_dense = false;
         unsigned level = 0U;
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
@@ -253,11 +261,12 @@ int main(int argc, char** argv) {
             else if (option == "--wide") wide = true;
             else if (option == "--served-window") served_window = true;
             else if (option == "--graph-replays") graph_replays = true;
+            else if (option == "--fixed-dense") fixed_dense = true;
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
         if (graph_replays && served_window && !inkling2::MiniForwardBackend::kBackendHip)
             throw std::invalid_argument("--served-window --graph-replays requires HIP");
-        inkling2::test::verify_rows(argv[1], storage, packed, level, round_fold, wide, served_window, graph_replays);
+        inkling2::test::verify_rows(argv[1], storage, packed, level, round_fold, wide, served_window, graph_replays, fixed_dense);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini verify rows: " << error.what() << '\n';

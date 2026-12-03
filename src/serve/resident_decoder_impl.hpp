@@ -421,9 +421,10 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
     const bool batch_screened = whole_group && (sliced_prefill_group_ || pinned) && screened &&
         head_policy().screen_matches(heads) && scored <= screen_->max_lanes();
 #if defined(__HIPCC__)
-    // Collect each prompt's final activation, then project the full W6 head over the group.
-    const bool batch_full = whole_group && !batch_screened && has_w6_head() &&
-                            heads > packed_head_screen_capacity(heads, packed_head_screen_lane_limit());
+    // Collect the final activations for a full head pass over the group.
+    const bool fixed_bf16 = heads > 1U && dense_policy_.hip_fixed_wmma() && !tensor_head_preferred(heads);
+    const bool batch_full = whole_group && !batch_screened && (fixed_bf16 ||
+        (has_w6_head() && heads > packed_head_screen_capacity(heads, packed_head_screen_lane_limit())));
 #else
     const auto policy = head_policy();
     const bool batch_full = tensor_head_preferred(heads) &&
@@ -1561,16 +1562,19 @@ void ResidentDecoder<Binding>::project_head_rows(const float* input, unsigned ro
     }
     if (rows > 1U) {
         const auto matrix = Model::unembed(weights_);
+        const bool fixed_wmma = dense_policy_.hip_fixed_wmma();
         const bool wide = resident_batched_head_enabled() &&
                           rows > kLegacyResidentScreenRows && rows <= exec::kCohortTableMaxRows;
-        const unsigned batch = wide ? rows : core::gemv_rows::max_rows;
+        const unsigned batch = fixed_wmma ? exec::kCohortTableMaxRows : wide ? rows : core::gemv_rows::max_rows;
         backend_.check(core::enqueue_bf16_softcap_head_rows(
             rows, batch, {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
             static_cast<unsigned>(kLogitPitch), matrix, scores, stream_.get(),
             [&](unsigned first, unsigned launch, std::span<const DenseProjection> projections) {
-                // The wide verify geometry keeps the tight-row reduction for each activation.
-                return Model::dense_rows_hip(input + std::size_t{first} * Model::hidden_width, Model::hidden_width, launch,
-                                             projections, stream_.get(), wide);
+                const auto* first_input = input + std::size_t{first} * Model::hidden_width;
+                if (fixed_wmma)
+                    return enqueue_resident_hip_dense(dense_policy_, first_input, Model::hidden_width, launch,
+                        projections, Model::vocabulary, stream_.get(), true, true);
+                return Model::dense_rows_hip(first_input, Model::hidden_width, launch, projections, stream_.get(), wide);
             }));
         note_resident_head(ResidentHeadPath::bf16, rows, resident_head_batches(rows, batch));
         return;
@@ -1676,14 +1680,27 @@ void ResidentDecoder<Binding>::project_head(const float* input, std::span<float>
     if (!softcap) {
         const std::array project{core::Bf16RowProjection{matrix.data(), Model::output_vocabulary, row_scores.data()}};
 #if defined(__HIPCC__)
-        backend_.check(Model::dense_rows_hip(input, Model::hidden_width, rows, project, stream));
+        if (dense_policy_.hip_fixed_wmma())
+            backend_.check(enqueue_resident_hip_dense(dense_policy_, input, Model::hidden_width, rows,
+                project, Model::vocabulary, stream));
+        else
+            backend_.check(Model::dense_rows_hip(input, Model::hidden_width, rows, project, stream));
 #else
         backend_.check(Model::dense_rows_cuda(input, Model::hidden_width, rows, project, stream));
 #endif
         return;
     }
 #if defined(__HIPCC__)
-    backend_.check(Model::head_hip(input, 1U, matrix, row_scores, stream));
+    if (dense_policy_.hip_fixed_wmma()) {
+        backend_.check(core::enqueue_bf16_softcap_head(1U,
+            {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
+            matrix, row_scores, stream, [&](std::span<const DenseProjection> projections) {
+                return enqueue_resident_hip_dense(dense_policy_, input, Model::hidden_width, 1U,
+                    projections, Model::vocabulary, stream);
+            }));
+    } else {
+        backend_.check(Model::head_hip(input, 1U, matrix, row_scores, stream));
+    }
 #else
     backend_.check(Model::logits_cuda(matrix.data(), input, row_scores.data(), 1U, stream));
     note_resident_head(ResidentHeadPath::bf16, 1U, 1U);

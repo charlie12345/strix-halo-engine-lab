@@ -34,15 +34,19 @@ inline LowBitRowPlan current_lowbit_row_plan(bool allow_profile) {
     int dev = 0;
     return hipGetDevice(&dev) == hipSuccess ? bound_lowbit_row_plan(dev, allow_profile) : LowBitRowPlan{};
 }
+inline bool sp4_m32_requested() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_SP4_BATCH_M32", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 inline bool sp4_wide_block(unsigned live_rows, unsigned panels, bool batched = false) {
     if (live_rows <= 16U) return false;
     if (lowbit_wide_block(live_rows, panels, current_lowbit_row_plan(false))) return true;
-    static const bool enabled = envcfg::flag("STRIX_HIP_SP4_BATCH_M32", false, EnvFlagMatch::exact);
     static const bool automatic = [] {
         const auto* value = envcfg::lookup_unrecorded("STRIX_HIP_SP4_BATCH_M32");
         return value == nullptr || *value == '\0';
     }();
-    if (!(enabled || (batched && automatic)) || live_rows > rows::kWideVerifyRows) return false;
+    if (!(sp4_m32_requested() || (batched && automatic)) || live_rows > rows::kWideVerifyRows) return false;
     namespace arch = ::strix::hip::arch;
     const auto& device = arch::detail::current_device_caps();
     return sp4_m32_rows(live_rows, panels, arch::compute_units_from(device.arch, device.compute_units));
@@ -373,11 +377,20 @@ inline constexpr unsigned kResidentQ8RowBitsRows = gemv_rows::max_rows;
 inline constexpr unsigned kResidentQ8RowBitsRows = 1U;
 #endif
 
+#if defined(__HIPCC__)
+inline unsigned resident_sp4_head_launch_limit(weight::FormatId storage, unsigned pitch, unsigned rows) {
+    const unsigned wide = std::min(rows, rows::kWideVerifyRows);
+    if (storage == weight::kSP4TWeightStorage && wide > kResidentQ8RowBitsRows && detail::sp4_m32_requested() &&
+        ::strix::hip::arch::current_device_arch_name() == "gfx1151" &&
+        detail::sp4_wide_block(wide, sp4_projection_panels(pitch))) return wide;
+    return kResidentQ8RowBitsRows;
+}
+#endif
+
 // Softcapped score rows of a compact Q8_0 head at a row pitch (cohort lanes, verify windows), the Q8_0 form of
 // enqueue_bf16_softcap_head_rows: row r lands at head::logit_row_offset(r, pitch). Each launch projects `pitch`
 // outputs per row (the live outputs plus stored pad rows nobody reads; live <= pitch <= stored head rows) for at most
-// kResidentQ8RowBitsRows rows, so the head is read once per launch instead of once per row and every live score keeps
-// the bits of the one-row head.
+// kResidentQ8RowBitsRows rows. The opt-in SP4 M32 geometry can take a full wide pass with the same K group chain.
 inline row_transforms::Status enqueue_resident_q8_softcap_head_rows(
     const weight::ResidentMatrixView& matrix, unsigned live_outputs, unsigned pitch, const float* input,
     unsigned rows, std::span<float> logits, float cap, row_transforms::Stream stream,
@@ -387,11 +400,13 @@ inline row_transforms::Status enqueue_resident_q8_softcap_head_rows(
         return row_transforms::invalid;
 #if defined(__HIPCC__)
     constexpr auto success = hipSuccess;
+    const unsigned launch_limit = resident_sp4_head_launch_limit(matrix.storage, pitch, rows);
 #else
     constexpr auto success = cudaSuccess;
+    constexpr unsigned launch_limit = kResidentQ8RowBitsRows;
 #endif
     for (unsigned first = 0; first < rows;) {
-        const auto launch = static_cast<unsigned>(head::logit_rows_launch(rows, first, kResidentQ8RowBitsRows).rows);
+        const auto launch = static_cast<unsigned>(head::logit_rows_launch(rows, first, launch_limit).rows);
         const auto status = enqueue_resident_q8_softcap_head(
             matrix, pitch, input + std::size_t{first} * matrix.columns, launch,
             logits.subspan(head::logit_row_offset(first, pitch), std::size_t{launch} * pitch), cap, stream, arithmetic);

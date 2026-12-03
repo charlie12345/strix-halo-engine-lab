@@ -22,7 +22,7 @@ namespace strix::core::fma_rows {
 enum class Bf16RowsPath : unsigned char { refused, tight_rows, wmma, fma };
 enum class Bf16RowsSchedule : unsigned char { legacy, compact_narrow };
 // Verify uses the decode reduction even when it contains several physical row buckets.
-enum class Bf16RowsPurpose : unsigned char { automatic, verify };
+enum class Bf16RowsPurpose : unsigned char { automatic, verify, fixed_wmma };
 
 // Select only inside the incumbent WMMA path. Pitched weights stay on its pitched kernel.
 constexpr bool admits_bf16_compact_projection(unsigned width, unsigned rows, const Bf16RowProjection& projection) {
@@ -52,7 +52,8 @@ inline Bf16RowsPath bf16_rows_path(unsigned input_width, unsigned rows, std::spa
                                    Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic) noexcept {
     constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(float);
     if (purpose == Bf16RowsPurpose::verify && rows > exec::kCohortTableMaxRows) return Bf16RowsPath::refused;
-    const bool tight = rows <= gemv_rows::max_rows || purpose == Bf16RowsPurpose::verify;
+    const bool fixed = purpose == Bf16RowsPurpose::fixed_wmma;
+    const bool tight = !fixed && (rows <= gemv_rows::max_rows || purpose == Bf16RowsPurpose::verify);
     const auto group_limit = tight ? dense_linear::kTightGroupMax : kGroupMax;
     if (rows > std::numeric_limits<unsigned>::max() - 128U || rows == 0U || input_width == 0U || input_width % 16U != 0U ||
         input_width > max_elements / rows || projections.empty() || projections.size() > group_limit)
@@ -88,7 +89,7 @@ inline Bf16RowsPath bf16_rows_path(unsigned input_width, unsigned rows, std::spa
     }
     // Preserve existing admission for callers whose weights cannot use vector
     // loads or whose row grid exceeds the WMMA launch limit.
-    return std::ranges::all_of(projections, [&](const Bf16RowProjection& projection) {
+    return !fixed && std::ranges::all_of(projections, [&](const Bf16RowProjection& projection) {
                return projection.contiguous(input_width);
            }) ? Bf16RowsPath::fma : Bf16RowsPath::refused;
 }
@@ -124,26 +125,32 @@ inline bool wide_bf16_verify_candidate(profile::all_on::Tier tier) {
 
 enum class WideBf16Verify { automatic, tight, refused };
 
-[[nodiscard]] inline bool bf16_wide_gemm_admitted(
+[[nodiscard]] inline bool bf16_fixed_wmma_group_admitted(
+    const float* input, unsigned width, unsigned rows, std::span<const Bf16RowProjection> projections,
+    unsigned max_outputs) {
+    return bf16_rows_input_aligned(input) &&
+        bf16_rows_path(width, rows, projections, max_outputs, Bf16RowsPurpose::fixed_wmma) == Bf16RowsPath::wmma &&
+        image_routes_order_free(input, width, rows, projections, true);
+}
+
+[[nodiscard]] inline bool bf16_fixed_wmma_admitted(
     const float* input, unsigned width, unsigned rows, std::span<const Bf16RowProjection> projections,
     unsigned max_outputs) {
     return !projections.empty() && bf16_rows_input_aligned(input) &&
         for_each_bf16_projection_group<kGroupMax>(projections, true, [&](auto group) {
-            return bf16_rows_path(width, rows, group, max_outputs) == Bf16RowsPath::wmma;
+            return bf16_rows_path(width, rows, group, max_outputs, Bf16RowsPurpose::fixed_wmma) == Bf16RowsPath::wmma;
         }) && image_routes_order_free(input, width, rows, projections, true);
 }
 
 [[nodiscard]] inline WideBf16Verify plan_wide_bf16_verify(
     const float* input, unsigned width, unsigned rows, std::span<const Bf16RowProjection> projections,
-    unsigned max_outputs, bool packed, bool wide_decode, bool force_verify, bool prefer_gemm = false) noexcept {
+    unsigned max_outputs, bool packed, bool wide_decode, bool force_verify) noexcept {
     using enum WideBf16Verify;
     if (!packed || rows <= gemv_rows::max_rows ||
         (!wide_decode && (!force_verify || rows > rows::kWideVerifyRows))) return automatic;
     if (bf16_rows_input_aligned(input) &&
         bf16_rows_path(width, rows, projections, max_outputs, Bf16RowsPurpose::verify) == Bf16RowsPath::tight_rows &&
         image_routes_order_free(input, width, rows, projections, true)) {
-        if (prefer_gemm && bf16_rows_path(width, rows, projections, max_outputs) == Bf16RowsPath::wmma)
-            return automatic;
         return tight;
     }
     return wide_decode ? refused : automatic;

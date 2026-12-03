@@ -6,6 +6,8 @@
 #include "core/controller_block_plan.hpp"
 #include "core/fma_bf16_rows.hpp"
 
+#include <stdexcept>
+
 namespace strix::serve {
 
 // The short controller uses a wave FP32 dot. Its prefill-only image and
@@ -14,12 +16,14 @@ struct ResidentHipControllerRows {
     ResidentDensePolicy policy;
     bool packed_decode;
 
-    [[nodiscard]] bool allow_tiled(unsigned rows) const noexcept {
-        return !packed_decode || policy.prefers_candidate(rows);
+    [[nodiscard]] bool allow_tiled() const noexcept {
+        return !packed_decode || policy.hip_fixed_wmma();
     }
 
-    [[nodiscard]] unsigned fused_row_limit(unsigned rows) const noexcept {
-        return allow_tiled(rows) ? core::controller_block::kMaxRows : exec::kCohortTableMaxRows;
+    [[nodiscard]] unsigned fused_row_limit() const noexcept {
+        // The fused controller uses tight-row projections internally.
+        if (policy.hip_fixed_wmma()) return 0U;
+        return allow_tiled() ? core::controller_block::kMaxRows : exec::kCohortTableMaxRows;
     }
 };
 
@@ -30,8 +34,10 @@ struct ResidentHipDenseRows {
     bool tight_groups;
     bool packed_window = false;
 
-    [[nodiscard]] bool preserves_decode_rows(unsigned rows) const noexcept {
-        return verify && !policy.prefers_candidate(rows);
+    [[nodiscard]] bool preserves_decode_rows(unsigned) const noexcept { return verify; }
+
+    [[nodiscard]] bool uses_fixed_short_tile(unsigned rows) const noexcept {
+        return policy.hip_fixed_wmma() && rows <= core::f16_tile_gemm::Bf16FewRowsShape::rows;
     }
 
     [[nodiscard]] bool admits(const float* input, unsigned width, unsigned rows,
@@ -52,7 +58,8 @@ struct ResidentHipDenseRows {
                        std::span<const core::Bf16RowProjection> projections, hipStream_t stream) const {
         using namespace core::fma_rows;
         const bool gemm = admits_gemm(input, width, rows, projections);
-        const auto purpose = verify && !gemm ? Bf16RowsPurpose::verify : Bf16RowsPurpose::automatic;
+        const auto purpose = gemm ? Bf16RowsPurpose::fixed_wmma :
+            verify ? Bf16RowsPurpose::verify : Bf16RowsPurpose::automatic;
         const auto launch = [&](std::span<const core::Bf16RowProjection> group) {
             return enqueue_bf16_rows(input, width, rows, group, max_outputs, stream, nullptr, purpose, packed_window);
         };
@@ -64,10 +71,24 @@ struct ResidentHipDenseRows {
 private:
     [[nodiscard]] bool admits_gemm(const float* input, unsigned width, unsigned rows,
                                    std::span<const core::Bf16RowProjection> projections) const {
-        return verify && policy.prefers_candidate(rows) &&
-            core::fma_rows::bf16_wide_gemm_admitted(input, width, rows, projections, max_outputs);
+        return policy.hip_fixed_wmma() &&
+            core::fma_rows::bf16_fixed_wmma_admitted(input, width, rows, projections, max_outputs);
     }
 };
+
+inline hipError_t enqueue_resident_hip_dense(const ResidentDensePolicy& policy, const float* input, unsigned width,
+    unsigned rows, std::span<const core::Bf16RowProjection> projections, unsigned max_outputs, hipStream_t stream,
+    bool packed = false, bool wide = false, bool force_verify = false, bool packed_window = false) {
+    using namespace core::fma_rows;
+    if (policy.hip_fixed_wmma() && bf16_fixed_wmma_group_admitted(input, width, rows, projections, max_outputs))
+        return enqueue_bf16_rows(input, width, rows, projections, max_outputs, stream, nullptr,
+                                 Bf16RowsPurpose::fixed_wmma);
+    const auto plan = plan_wide_bf16_verify(input, width, rows, projections, max_outputs, packed, wide, force_verify);
+    if (plan == WideBf16Verify::refused)
+        throw std::invalid_argument("resident HIP packed decode: wide dense rows require disjoint projections");
+    const auto purpose = plan == WideBf16Verify::tight ? Bf16RowsPurpose::verify : Bf16RowsPurpose::automatic;
+    return enqueue_bf16_rows(input, width, rows, projections, max_outputs, stream, nullptr, purpose, packed_window);
+}
 
 }  // namespace strix::serve
 

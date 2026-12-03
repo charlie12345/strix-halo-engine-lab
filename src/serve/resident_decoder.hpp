@@ -35,6 +35,7 @@
 #include "core/hip_screened_head.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #include "moe_core/microscaled_r1.hpp"
+#include "serve/resident_dense_rows.hpp"
 #include "strix/serve/packed_head_width.hpp"
 #else
 #include "cuda/core/head_argmax.cuh"
@@ -395,6 +396,16 @@ public:
     // The calibrated image is used only for the admitted decode regime.
     // Ordinary prompt pieces and incumbent wide decode can use their own KV paths.
     void bind_decode_only_weight_routes() noexcept { decode_only_weight_routes_ = true; }
+
+    // The loader identifies a compact image that supports only the group-scale
+    // reduction. Its timing lookup cannot select a different eligible form.
+    void bind_fixed_decode_weight_image() {
+        fixed_decode_weight_image_ = calibrated_decode_ &&
+            backend_.lowbit_arithmetic() == core::LowBitArithmetic::f16_group_scale &&
+            backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
+            backend_.lowbit_applies(ResidentAppendKind::verify, max_verify_rows());
+        if (fixed_decode_weight_image_) lowbit_timing_.reset();
+    }
 
     [[nodiscard]] bool incumbent_decode_weight_route() const {
         return decode_only_weight_routes_ && !backend_.lowbit_applies(ResidentAppendKind::decode, 1U);
@@ -1461,6 +1472,17 @@ public:
                                            ResidentArithmeticPolicy arithmetic = {}) {
         dense_policy_ = ResidentDensePolicy::for_resident_width(Model::integer_tier(tier), Backend::kBackendHip,
             std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}), cuda_bands, device);
+#if defined(__HIPCC__)
+        if (dense_policy_.hip_fixed_wmma() && !core::fma_rows::bf16_rows_gfx1151()) {
+            profile::record_decline({ResidentDensePolicy::candidate_control, "on", "off", profile::DeclineOrigin::backend,
+                "HIP", "the fixed BF16 row schedule requires gfx1151"}, std::cerr);
+            dense_policy_.candidate = false;
+        }
+        if (dense_policy_.hip_fixed_wmma() && !uses_packed_screen_weights()) {
+            screen_.reset();
+            head_ = {false, HeadReason::hip_binding};
+        }
+#endif
         dense_policy_.cuda_controller = decode_step_.controller_band(dense_policy_.cuda_controller);
         dense_policy_.bind_arithmetic(arithmetic, std::cerr);
         backend_.bind_dense_policy(dense_policy_);
@@ -1934,7 +1956,8 @@ private:
         const bool cuda_paged = decode_step_.async && !Backend::kBackendHip && layout_.paged() &&
             form == kv::Form::bf16 && replayable_kv();
         const bool extended = passes > 1U || hip_paged;
-        const bool stable_image = decode_only_weight_routes_ ? incumbent : !calibrated_decode_;
+        const bool stable_image = fixed_decode_weight_image_ ||
+            (decode_only_weight_routes_ ? incumbent : !calibrated_decode_);
         if (!decode_step_.async_output(backend_.programs().advances_greedy()) ||
             (!preview_kv_is_preallocated() && !hip_paged && !cuda_paged) ||
             (extended && !extended_decode_advance_enabled()) ||
@@ -2157,6 +2180,8 @@ private:
     }
 
     [[nodiscard]] bool screen_matches(ResidentAppendKind kind, unsigned rows) const noexcept {
+        // The BF16 screen rescores candidates with the tight-row reduction.
+        if (dense_policy_.hip_fixed_wmma() && !uses_packed_screen_weights()) return false;
         return head_screen_policy_.screen_matches(screen_replaced_by_compact(kind, rows), tensor_head_preferred(rows),
                                            uses_packed_screen_weights());
     }
@@ -2227,8 +2252,11 @@ private:
 
     bool try_project_batched_head(const float* input, unsigned rows, std::span<float> scores) {
 #if defined(__HIPCC__)
-        // The established HIP cohort paths already project pitched rows. Switch only the wide per-row callers.
-        if (rows <= kCohortPassRows || !resident_batched_head_enabled()) return false;
+        if (dense_policy_.hip_fixed_wmma() && !tensor_head_preferred(rows)) {
+            if (rows <= 1U) return false;
+        } else if (rows <= kCohortPassRows || !resident_batched_head_enabled()) {
+            return false;
+        }
         project_head_rows(input, rows, scores);
 #else
         if (rows <= 1U || !resident_batched_head_enabled()) return false;
@@ -2537,6 +2565,7 @@ private:
     bool sliced_prefill_group_ = false;
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
+    bool fixed_decode_weight_image_ = false;
     core::ResidentGreedy greedy_;
     CohortVerifyWork decode_advance_work_{};
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;

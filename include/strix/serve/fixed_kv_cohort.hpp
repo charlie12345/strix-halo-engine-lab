@@ -378,9 +378,15 @@ public:
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
 
     void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false, bool by_width = false) {
+        fixed_weight_route_ = nullptr;
         request_weight_policy_ = std::move(policy);
         live_decode_weights_ = live_decode;
         live_decode_weight_widths_ = by_width;
+    }
+    // The string describes the image already bound to this instance.
+    void bind_fixed_request_weights(const char* route) {
+        bind_request_weights({});
+        fixed_weight_route_ = route;
     }
     [[nodiscard]] bool live_decode_weight_routes() const override { return live_decode_weights_; }
     [[nodiscard]] bool live_decode_weight_widths() const override { return live_decode_weight_widths_; }
@@ -398,7 +404,7 @@ public:
         return request_weight_route_scoped(lane, {0U, positions});
     }
     const char* request_weight_route_scoped(std::uint32_t, const CohortPrefillScope& scope) override {
-        if (!request_weight_policy_) return nullptr;
+        if (!request_weight_policy_) return fixed_weight_route_;
         require_prefill_idle();
         // A tentative successor owns state and may still reference the old image.
         discard_staged();
@@ -1998,6 +2004,7 @@ private:
     std::uint32_t context_, rows_, lanes_, round_rows_;
     PrefillPolicy prefill_policy_;
     RequestWeightPolicy request_weight_policy_;
+    const char* fixed_weight_route_ = nullptr;
     bool live_decode_weights_ = false;
     bool live_decode_weight_widths_ = false;
     struct SlotGeneration {

@@ -751,6 +751,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         profile::record_decline({"STRIX_SERVE_BURST_ADMISSION", "1", "0", profile::DeclineOrigin::backend,
             profile::decline_regime("prefill", config_.prompt_slice, static_cast<std::uint32_t>(n)),
             n < 2U ? "one-slot" : group.members < 2U ? group.reason : "no-burst-window"}, std::cerr);
+    if (const char* why = capacity.burst_refusal(config_.burst_admission, requested, group_policy.max_rows))
+        report_prefill_group_refusal(why);
     if (config_.rolling_prefill) {
         const auto pass = group.single_pass();
         const auto arena_rows = n >= 2U ? rolling_arena_rows(pass, group_policy) : 0U;
@@ -2044,8 +2046,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool head_first = wide || group_window != 0U;
         // A whole-prompt group cannot capture a state at an intermediate boundary. Let the ordinary slice stop there
         // so requests already waiting for the checkpoint can restore it in the next admission round.
-        if (capacity.members >= 2U && (config_.group_sampled_prompts || !h.sampler) && !h.needs_prefix_checkpoint() && h.prompt_start == 0 && h.prompt_read == 0 &&
-            h.prompt_left() <= head_rows && (!token_limited || h.prompt_left() <= want) && whole_piece(h)) {
+        const char* head_refusal = nullptr;
+        if (capacity.members < 2U) head_refusal = capacity.reason ? capacity.reason : "backend-has-no-group-pass";
+        else if (!config_.group_sampled_prompts && h.sampler) head_refusal = "sampled-prefill-group";
+        else if (h.needs_prefix_checkpoint()) head_refusal = "prefill-prefix-checkpoint";
+        else if (h.prompt_start != 0U || h.prompt_read != 0U) head_refusal = "non-cold-prefill";
+        else if (h.prompt_left() > head_rows || (token_limited && h.prompt_left() > want))
+            head_refusal = h.prompt_left() >= config_.prompt_group.short_rows ? "short-row-limit" : "group-head-row-budget";
+        else if (!whole_piece(h)) head_refusal = "partial-prefill-piece";
+        if (head_refusal == nullptr) {
             auto& others = round.others;
             others.clear();
             for (std::size_t i = 0; i < lanes_.size(); ++i) {
@@ -2121,6 +2130,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                         ++lanes_[id]->overtakes;
                 }
             }
+        } else if (capacity.members >= 2U && config_.prompt_group.requested_grouping() &&
+                   !round.reported_group_refusals.contains(head_refusal) &&
+                   std::ranges::any_of(lanes_, [&](const auto& lane) {
+                       return lane && lane.get() != &h && lane->prompt_left() != 0U;
+                   })) {
+            round.reported_group_refusals.emplace(head_refusal);
+            report_prefill_group_refusal(head_refusal);
         }
     }
     if (injected && group.size() <= 1U && !burst_tail) plan.prompt.clear();
@@ -3464,6 +3480,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         groups[k].rows = rows;
         if (timing && groups[k].reads_scores) ++timing->score_lanes;
         groups[k].offset = static_cast<std::uint32_t>(tokens.size());
+        groups[k].live_lanes = config_.bind_verify_live_lanes ? live_lanes : 0U;
         if (receipt_on)
             for (std::uint32_t depth = 1; depth < rows; ++depth) receipt.add_draft_depth(depth);
         tokens.push_back(run[k]->pending);

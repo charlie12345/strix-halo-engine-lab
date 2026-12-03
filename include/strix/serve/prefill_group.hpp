@@ -200,6 +200,16 @@ struct PrefillGroupCapacity {
         return capacity;
     }
 
+    // Explicit one-pass burst bindings can fall back to their regular group
+    // window. Record why the larger cold window was declined.
+    [[nodiscard]] constexpr const char* burst_refusal(bool admit_burst, bool requested_grouping,
+                                                       std::uint32_t policy_rows) const noexcept {
+        if (!burst_requires_group_request || !requested_grouping) return nullptr;
+        if (!admit_burst) return "burst-admission-off";
+        if (std::min(burst_rows, policy_rows) < 2U) return "burst-row-budget";
+        return nullptr;
+    }
+
     [[nodiscard]] const char* candidate_refusal(std::uint32_t route) const noexcept {
         if (members < 2U || window_rows == 0U) return reason != nullptr ? reason : "backend-has-no-group-pass";
         if ((route & rejected_class_mask) != 0U)

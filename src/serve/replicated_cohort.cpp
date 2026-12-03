@@ -335,7 +335,10 @@ void ReplicatedCohort::verify(std::span<const CohortGroup> groups, std::span<con
     // greedy lane with no score consumer may take a pick-only or windowed route on both). Finish any group allocation
     // before rank 1 can start.
     read_groups_.assign(groups.begin(), groups.end());
-    send(kOpVerify, words_of(groups.size(), "groups"), 0U, body_);
+    const auto live = groups.empty() ? 0U : groups.front().live_lanes;
+    if (live != 0U && (live < groups.size() || live > local_.lanes()))
+        throw std::invalid_argument("cohort replica: invalid verify live width");
+    send(kOpVerify, words_of(groups.size(), "groups"), live, body_);
     try {
         local_.verify(read_groups_, tokens, top);
     } catch (const std::exception& error) {
@@ -756,10 +759,14 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             if (op == kOpVerify) {
                 const std::uint64_t n = in[kWArg];
                 if (2U * n > body.size()) throw pair::ProtocolError("cohort replica: truncated groups");
+                const auto live = in[kWFlag];
+                if (live != 0U && (live < n || live > local.lanes()))
+                    throw pair::ProtocolError("cohort replica: invalid verify live width");
                 std::uint64_t rows = 0;
                 for (std::uint64_t g = 0; g < n; ++g) {
                     const std::uint32_t word = body[2U * g + 1U];
-                    groups.push_back({body[2U * g], word & ~kGroupRead, (word & kGroupRead) != 0U});  // as rank 0
+                    groups.push_back({.lane = body[2U * g], .rows = word & ~kGroupRead,
+                                      .reads_scores = (word & kGroupRead) != 0U, .live_lanes = live});  // as rank 0
                     rows += word & ~kGroupRead;
                 }
                 tokens = body.subspan(2U * n);

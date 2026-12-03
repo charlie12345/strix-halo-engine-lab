@@ -652,6 +652,8 @@ public:
         discard_staged(true);
         withdraw();
         validate_decode_groups(groups, tokens, top);
+        if constexpr (requires(Decoder& d) { d.set_verify_live_lanes(std::uint32_t{}); })
+            decoder_->set_verify_live_lanes(groups.empty() ? 0U : groups.front().live_lanes);
         if constexpr (kMixed) {
             // A lone window (one group) keeps the decoder's window path when it has one (its window programs); any
             // verify of several lanes with a window takes the mixed pass.

@@ -87,6 +87,7 @@ struct CohortGroup {
     std::uint64_t position = 0;    // committed position before the pending input
     std::uint32_t offset = 0;      // first row in the flat token/output spans
     CohortOutput output = CohortOutput::scores;
+    std::uint32_t live_lanes = 0;  // optional scheduler width for a standalone verify; 0 = unavailable
 };
 
 // One member of a grouped prompt pass: `tokens` appended to `lane` as prefill(lane, tokens, first) would.
@@ -922,6 +923,7 @@ struct CohortConfig {
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
     bool group_sampled_prompts = true; // group must expose each member's final scores and bootstrap state
+    bool bind_verify_live_lanes = false;  // send admission width to width-sensitive standalone verify policies
     // Price each lane's proposal before asking its model drafter for work.
     // Applies to ragged greedy and position-coupled verify windows.
     bool dynamic_draft_depth = true;

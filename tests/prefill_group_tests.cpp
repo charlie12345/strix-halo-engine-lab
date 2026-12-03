@@ -97,6 +97,10 @@ void resident_refusals() {
     constexpr auto burst_capacity = PrefillGroupCapacity{.members = 4U, .rows = 512U}.with_opt_in_burst(384U);
     static_assert(burst_capacity.for_schedule(true, true, false).burst_rows == 0U);
     static_assert(burst_capacity.for_schedule(true, true, true, 256U).burst_rows == 256U);
+    static_assert(burst_capacity.burst_refusal(true, false, 256U) == nullptr);
+    static_assert(burst_capacity.burst_refusal(true, true, 256U) == nullptr);
+    static_assert(std::string_view(burst_capacity.burst_refusal(false, true, 256U)) == "burst-admission-off");
+    static_assert(std::string_view(burst_capacity.burst_refusal(true, true, 1U)) == "burst-row-budget");
 }
 
 void qwen_cuda_group_rules() {

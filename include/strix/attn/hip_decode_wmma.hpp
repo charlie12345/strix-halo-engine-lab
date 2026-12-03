@@ -8,7 +8,7 @@ namespace strix::attn {
 struct HipDecodeWmma {
     static constexpr unsigned panel_queries = 16U;
     static constexpr unsigned query_pack = 2U * panel_queries;
-    static constexpr auto identity = "attn.hip.decode-wmma-bq32@3";
+    static constexpr auto identity = "attn.hip.decode-wmma-bq32@4";
     static constexpr unsigned min_decode_keys = 2048U;
 
     bool enabled = false;

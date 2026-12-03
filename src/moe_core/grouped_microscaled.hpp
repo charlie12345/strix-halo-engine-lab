@@ -360,8 +360,11 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
         args.max_tile_rows <= kSparseDecodeRows && register_wmma::sparse_device()) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
         if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
-                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>)
-            return register_wmma::launch_decode<Binding, true>(args, stream);
+                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
+            if (register_wmma::sparse_workgroup())
+                return register_wmma::launch_decode<Binding, register_wmma::kSparseWorkgroupWaves>(args, stream);
+            return register_wmma::launch_decode<Binding, 1U>(args, stream);
+        }
     }
     const auto requested = args.schedule == Schedule::histogram || args.schedule == Schedule::sparse_decode
         ? Schedule::automatic : args.schedule;

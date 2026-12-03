@@ -6,6 +6,7 @@
 // to catch skipped rows. The automatic arm receives the dispatch's max and mean expert row bounds.
 // With --bench: ms per visit (activated gate-up + down, the served form) per arm at rows 1 .. 2048, skewed routes, arms
 // interleaved twice (A B C .. A B C ..), and GB/s over the distinct expert bytes. Exit 1 on a failed check.
+// With --bench-sparse: only the two gfx1151 grouped BF16 sparse schedules, with indirect gate-up and FP32 down.
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -21,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -139,13 +141,13 @@ struct Device {
     grouped::TileRows *gu_tiles{}, *dn_tiles{};
 };
 
-Device make_device() {
+Device make_device(unsigned assignments) {
     Device d;
-    require_hip(hipMalloc(&d.gu_in, std::size_t{kMaxAssign} * kHidden * 2U), "m");
-    require_hip(hipMalloc(&d.dn_in, std::size_t{kMaxAssign} * kInter * 2U), "m");
-    require_hip(hipMalloc(&d.act, std::size_t{kMaxAssign} * kInter * 2U), "m");
-    require_hip(hipMalloc(&d.gu_out, std::size_t{kMaxAssign} * kGate * 4U), "m");
-    require_hip(hipMalloc(&d.dn_out, std::size_t{kMaxAssign} * kHidden * 4U), "m");
+    require_hip(hipMalloc(&d.gu_in, std::size_t{assignments} * kHidden * 2U), "m");
+    require_hip(hipMalloc(&d.dn_in, std::size_t{assignments} * kInter * 2U), "m");
+    require_hip(hipMalloc(&d.act, std::size_t{assignments} * kInter * 2U), "m");
+    require_hip(hipMalloc(&d.gu_out, std::size_t{assignments} * kGate * 4U), "m");
+    require_hip(hipMalloc(&d.dn_out, std::size_t{assignments} * kHidden * 4U), "m");
     require_hip(hipMalloc(&d.gu_tiles, kMaxTiles * sizeof(grouped::TileRows)), "m");
     require_hip(hipMalloc(&d.dn_tiles, kMaxTiles * sizeof(grouped::TileRows)), "m");
     return d;
@@ -154,16 +156,22 @@ Device make_device() {
 // Expert-major tiles of one route draw over gathered rows.
 struct Plan {
     std::vector<grouped::TileRows> gu, dn;
+    std::vector<std::uint32_t> gather;
     unsigned max_rows{}, mean_rows{}, distinct{};  // mean_rows: ceil(assignments / experts), as the dispatch
 };
 
-Plan plan_of(const Experts& F, const Routes& r, unsigned rows, const Device& d) {
+Plan plan_of(const Experts& F, const Routes& r, unsigned rows, const Device& d, bool indirect = false) {
     Plan p;
     unsigned first = 0U;
     for (unsigned e = 0; e < kExperts; ++e) {
         unsigned n = 0U;
-        for (unsigned row = 0; row < rows; ++row)
-            for (unsigned k = 0; k < kTopK; ++k) n += r.ids[row * kTopK + k] == e ? 1U : 0U;
+        for (unsigned row = 0; row < rows; ++row) {
+            for (unsigned k = 0; k < kTopK; ++k) {
+                if (r.ids[row * kTopK + k] != e) continue;
+                ++n;
+                if (indirect) p.gather.push_back(row);
+            }
+        }
         if (n == 0U) continue;
         for (unsigned left = n; left != 0U;) {  // expert-major tiles of at most kRowsPerTile rows
             const unsigned t = std::min(left, grouped::kRowsPerTile);
@@ -368,16 +376,105 @@ void bench(const Experts& Fm, const Device& d, std::mt19937& rng) {
     }
 }
 
+template <Format F, unsigned Waves>
+void sparse_visit(const Plan& plan, const Device& d, const std::uint32_t* gather) {
+    using Gate = grouped::IndirectRows<grouped::ActivatedTileBinding<
+        F, strix::moe_core::expert_activation::Form::softcapped_swiglu>>;
+    grouped::IndirectArgs gate{activated_args(plan, d), gather, d.gu_in};
+    require_hip(grouped::register_wmma::launch_decode<Gate, Waves>(gate, nullptr), "sparse gate/up");
+    require_hip(grouped::register_wmma::launch_decode<grouped::TileBinding<F>, Waves>(down_args(plan, d), nullptr),
+                "sparse down");
+}
+
 template <Format F>
-bool run_format(const Device& d, std::mt19937& rng, bool timed) {
+bool bench_sparse(const Experts& experts, const Device& d, std::mt19937& rng) {
+    constexpr unsigned max_rows = grouped::kSparseDecodeRows;
+    const char* format = F == Format::nvfp4 ? "nvfp4" : "mxfp8";
+    std::uint32_t* gather = nullptr;
+    hipEvent_t start, finish;
+    require_hip(hipMalloc(&gather, max_rows * kTopK * sizeof(*gather)), "sparse gather");
+    require_hip(hipEventCreate(&start), "sparse start event");
+    require_hip(hipEventCreate(&finish), "sparse finish event");
+    using Submit = void (*)(const Plan&, const Device&, const std::uint32_t*);
+    const Submit submit[] = {sparse_visit<F, 1U>, sparse_visit<F, grouped::register_wmma::kSparseWorkgroupWaves>};
+    const auto upload = [&](const Plan& p) {
+        upload_plan(p, d);
+        require_hip(hipMemcpy(gather, p.gather.data(), p.gather.size() * sizeof(*gather), hipMemcpyHostToDevice),
+                    "sparse gather map");
+    };
+    bool ok = true;
+    for (const unsigned rows : {1U, 2U, 4U, 7U, max_rows}) {
+        const auto assignments = std::size_t{rows} * kTopK;
+        std::vector<Plan> plans;
+        double distinct = 0.0;
+        for (unsigned variant = 0; variant < kVariants; ++variant) {
+            auto& p = plans.emplace_back(plan_of(experts, draw(rows, rng, true), rows, d, true));
+            distinct += p.distinct;
+            upload(p);
+            const auto capture = [&](Submit launch) {
+                require_hip(hipMemset(d.act, 0xff, assignments * kInter * sizeof(*d.act)), "sparse activation sentinel");
+                require_hip(hipMemset(d.dn_out, 0xff, assignments * kHidden * sizeof(*d.dn_out)), "sparse output sentinel");
+                launch(p, d, gather);
+                return std::pair(host_copy(d.act, assignments * kInter), host_copy(d.dn_out, assignments * kHidden));
+            };
+            const auto reference = capture(submit[0]);
+            const auto candidate = capture(submit[1]);
+            const bool down_equal = std::memcmp(reference.second.data(), candidate.second.data(),
+                                                assignments * kHidden * sizeof(float)) == 0;
+            if (reference.first != candidate.first || !down_equal ||
+                !finite_bf16(candidate.first) || !finite_f32(candidate.second)) {
+                std::cerr << "sparse identity FAIL " << format << " rows " << rows << " route " << variant << '\n';
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+        distinct /= kVariants;
+        std::cout << "sparse identity PASS " << format << " rows " << rows << " mean_distinct " << distinct << '\n';
+        std::vector<float> ms[2][2];  // [arm][order]
+        for (unsigned rep = 0; rep < 4U; ++rep) {
+            for (const auto& p : plans) {
+                upload(p);
+                const unsigned order = rep % 2U;
+                for (unsigned i = 0; i < 2U; ++i) {
+                    const unsigned arm = i ^ order;
+                    require_hip(hipEventRecord(start, nullptr), "sparse visit start");
+                    submit[arm](p, d, gather);
+                    require_hip(hipEventRecord(finish, nullptr), "sparse visit end");
+                    require_hip(hipEventSynchronize(finish), "sparse event sync");
+                    float elapsed = 0.0F;
+                    require_hip(hipEventElapsedTime(&elapsed, start, finish), "sparse visit elapsed");
+                    ms[arm][order].push_back(elapsed);
+                }
+            }
+        }
+        for (unsigned arm = 0; arm < 2U; ++arm) {
+            const auto median = [](std::vector<float>& values) {
+                std::ranges::sort(values);
+                return values[values.size() / 2U];
+            };
+            const auto ab = median(ms[arm][0]), ba = median(ms[arm][1]);
+            std::cout << "sparse bench " << format << " rows " << rows << " " << (arm == 0U ? "A" : "B")
+                      << " ms/visit AB " << ab << " BA " << ba << " payload GB/s "
+                      << 2e-6 * distinct * experts.expert_bytes / (double(ab) + double(ba)) << '\n';
+        }
+    }
+    require_hip(hipEventDestroy(start), "destroy sparse start event");
+    require_hip(hipEventDestroy(finish), "destroy sparse finish event");
+    require_hip(hipFree(gather), "free sparse gather map");
+    return ok;
+}
+
+template <Format F>
+bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, unsigned assignments) {
     const auto experts = make_experts(F, rng);
     std::normal_distribution<float> nd(0.0F, 1.0F);
-    std::vector<std::uint16_t> xg(std::size_t{kMaxAssign} * kHidden), xd(std::size_t{kMaxAssign} * kInter);
+    std::vector<std::uint16_t> xg(std::size_t{assignments} * kHidden), xd(std::size_t{assignments} * kInter);
     for (auto& v : xg) v = bf16(nd(rng));
     for (auto& v : xd) v = bf16(nd(rng));
     require_hip(hipMemcpy(d.gu_in, xg.data(), xg.size() * 2U, hipMemcpyHostToDevice), "x");
     require_hip(hipMemcpy(d.dn_in, xd.data(), xd.size() * 2U, hipMemcpyHostToDevice), "x");
-    const bool ok = check<F>(experts, d, rng);
+    const bool ok = sparse ? bench_sparse<F>(experts, d, rng) : check<F>(experts, d, rng);
     if (timed) bench<F>(experts, d, rng);
     for (const auto& e : experts.host) {
         for (const auto* m : {&e.gate_up, &e.down}) {
@@ -391,11 +488,18 @@ bool run_format(const Device& d, std::mt19937& rng, bool timed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool timed = argc > 1 && std::string(argv[1]) == "--bench";
+    const std::string mode = argc > 1 ? argv[1] : "";
+    const bool timed = mode == "--bench";
+    const bool sparse = mode == "--bench-sparse";
+    if (sparse && !grouped::register_wmma::sparse_device()) {
+        std::cerr << "--bench-sparse requires gfx1151\n";
+        return 2;
+    }
+    const unsigned assignments = sparse ? grouped::kSparseDecodeRows * kTopK : kMaxAssign;
     std::mt19937 rng(20261124U);
-    const auto dev = make_device();
-    bool ok = run_format<Format::nvfp4>(dev, rng, timed);
-    ok = run_format<Format::mxfp8>(dev, rng, timed) && ok;
+    const auto dev = make_device(assignments);
+    bool ok = run_format<Format::nvfp4>(dev, rng, timed, sparse, assignments);
+    ok = run_format<Format::mxfp8>(dev, rng, timed, sparse, assignments) && ok;
     std::cout << (ok ? "ALL PASS" : "FAILED") << '\n';
     return ok ? 0 : 1;
 }

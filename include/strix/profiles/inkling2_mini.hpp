@@ -532,12 +532,13 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
      .source = "awaits a sealed CUDA gate v2 and decode timing band for the SP4 attention and head image",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"mma1", kMiniCudaSp4Identity}}},
      .omit_builtin_ladder = true},
-    {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {}, .builtin = "0",
-     .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true},
-     .target = "1", .off = "0",
-     .source = "Grouped BF16 expert tiles. HIP uses grouped BF16 at every supported target width; "
-               "wmma requests histogram-based scheduling on gfx1151; "
-               "register selection requires a calibrated crossover, and defaults require Gate v2 and speed receipts",
+    {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {"", "1", "", ""},
+     .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {false, true, false, false},
+     .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "Grouped BF16 expert tiles. FAST default (HIP only, serve::resolve_hip_grouped_moe): gate v2 WM "
+               "grouped-bf16-expert-decode-v2 FAST PASS strict, replay+free, 36 windows 0 failing (tk34); sparse "
+               "pretile image ids == grouped (B2 rows) admitted by memory at load; CUDA and non-RDNA3 decline to "
+               "packed R1; wmma requests histogram scheduling on gfx1151 (explicit only)",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kHipGroupedBf16DecodeIdentity},
                    {"wmma", lowprec::kHipGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},

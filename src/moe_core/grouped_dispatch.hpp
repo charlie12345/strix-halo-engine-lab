@@ -262,6 +262,22 @@ class SparsePretileBank {
         std::size_t gate_bytes{};
     };
 public:
+    // Bytes the image would hold, before allocating it (load-time memory admission).
+    template<class Bank>
+    [[nodiscard]] static std::size_t resident_bytes(unsigned banks, Bank source, unsigned experts, bool wide = false) {
+        namespace tile = core::microscaled_pretile;
+        std::size_t total = 0U;
+        for (unsigned bank = 0; bank < banks; ++bank) {
+            const auto matrices = source(bank);
+            if (matrices.empty() || matrices.size() != experts) continue;
+            const auto& first = matrices.front();
+            const unsigned columns = wide ? tile::kWideColumns : tile::kColumns;
+            total += (tile::matrix_bytes(first.gate_up.columns, first.gate_up.rows, columns) +
+                      tile::matrix_bytes(first.down.columns, first.down.rows, columns)) * experts;
+        }
+        return total;
+    }
+
     template<class Bank>
     SparsePretileBank(unsigned banks, Bank source, std::span<const ExpertWeights> device_matrices,
                       unsigned experts, hipStream_t stream, bool wide = false) : banks_(banks), wide_(wide) {

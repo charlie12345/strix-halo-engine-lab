@@ -637,8 +637,9 @@ public:
             serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
             grouped = serve::resolve_hip_pretile(in, grouped);
             if (serve::hip_pretile_load::bind(grouped.pretile))
-                std::fprintf(stderr, "strix-hip-moe-default identity=%s%s%s\n", grouped.identity.c_str(),
-                             grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
+                serve::report_hip_moe_default(grouped, serve::kHipPretileSwitch,
+                                              in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
+                                              profile::DeclineOrigin::memory, std::cerr);
         }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));

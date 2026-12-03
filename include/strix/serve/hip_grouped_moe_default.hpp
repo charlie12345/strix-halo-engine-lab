@@ -17,9 +17,12 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include "strix/profile/decline.hpp"
 
 namespace strix::serve {
 
@@ -161,6 +164,21 @@ struct HipGroupedMoeReceipt {
     if (explicit_pretile == 1 && !r.bank_active()) refuse("STRIX_HIP_MOE_SPARSE_PRETILE=1");
     if (explicit_pretile == 0 && r.bank_active()) refuse("STRIX_HIP_MOE_SPARSE_PRETILE=0");
     return r.line();
+}
+
+// The load-time receipt line of a grouped/pretile decision ("strix-hip-moe-default identity=..."); a declined default is
+// also recorded in the strix-decline/v1 form (process log, /v1/capabilities). `lever`: the switch the decision gates;
+// `requested`: what asked for it (the FAST column or the explicit setting text).
+inline void report_hip_moe_default(const HipGroupedMoeDecision& d, std::string_view lever, std::string_view requested,
+                                   profile::DeclineOrigin origin, std::ostream& out) {
+    out << "strix-hip-moe-default identity=" << d.identity;
+    if (!d.decline.empty()) out << " decline=" << d.decline;
+    out << '
+';
+    if (!d.decline.empty())
+        profile::record_decline({.lever = std::string(lever), .requested = std::string(requested),
+                                 .effective = d.identity, .origin = origin, .regime = {}, .reason = d.decline},
+                                out);
 }
 
 }  // namespace strix::serve

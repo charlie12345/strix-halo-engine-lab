@@ -28,7 +28,8 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
         envcfg::text(serve::kHipWideGroupedSwitch.data()),
         {.backend = "hip", .grouped_device = grouped.min_rows != 0U, .packed_route = packed});
     if (opt.wide_grouped_moe && !decision.grouped)
-        std::cerr << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline << '\n';
+        serve::report_hip_moe_default(decision, serve::kHipWideGroupedSwitch, "fast-default",
+                                      profile::DeclineOrigin::backend, std::cerr);
     const bool wide = decision.grouped;
     if (wide && grouped.min_rows == 0U)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");

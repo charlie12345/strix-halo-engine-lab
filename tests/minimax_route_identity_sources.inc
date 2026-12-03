@@ -298,7 +298,7 @@
 {"src/moe_core/grouped_w4a4.hpp", 0x4ac6c94454e8a1ecULL},
 {"src/moe_core/hip_ds41_prefill_grouped.inc", 0xd87c74df11d1aa81ULL},
 {"src/moe_core/hip_ds41_prefill_variants.inc", 0x163937d290f8e346ULL},
-{"src/moe_core/hip_grouped_round_receipt.hpp", 0x6ea9d944a3aaffeeULL},
+{"src/moe_core/hip_grouped_round_receipt.hpp", 0xcd61e4a4116515a1ULL},
 {"src/moe_core/hip_microscaled_wmma.hpp", 0x187d740d2f7d828aULL},
 {"src/moe_core/hip_moe_da16_down_body.inc", 0x40da10934c91c2a6ULL},
 {"src/moe_core/hip_moe_da16_lds_epilogue.inc", 0xfbec15443bfb8050ULL},

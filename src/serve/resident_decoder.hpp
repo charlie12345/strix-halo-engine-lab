@@ -1611,7 +1611,7 @@ private:
                     else
                         return plain_lanes(width);
                 };
-                const auto submit = [&](bool whole, bool capture_head) {
+                const auto submit = [&](bool whole, bool capture_head) -> std::optional<exec::CohortProgramKey> {
                     // The head reads only the live prefix of the resident hidden buffer.
                     const auto score_layout = capture_head ? std::uint64_t{head->score_row} << 32U : 0U;
                     const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
@@ -1624,30 +1624,28 @@ private:
                                    static_cast<std::uint64_t>(capture_head && head->device_only),
                         .capture_output = capture_head};
                     const auto program = [&] { work(width, capture_head); };
-                    return backend_.programs().try_bound_cohort_graph(graphs, true, input, bind, program, key, whole);
+                    if (!backend_.programs().try_bound_cohort_graph(graphs, true, input, bind, program, key, whole))
+                        return std::nullopt;
+                    return key;
                 };
-                bool capture_head = incumbent_head;
+                auto submitted = full_step ? submit(true, true) : std::nullopt;
                 if (full_step) {
-                    ran = submit(true, true);
-                    if (ran) {
-                        capture_head = true;
-                        if (graphs.instantiations() != before)
-                            HipFullStepReceipt::capture("cohort", width, rows, graphs.nodes(width));
-                    } else {
+                    if (!submitted) {
                         decode_full_step_receipt_.decline("cohort", exec::FullStepDecline::capture_unavailable, width);
+                    } else if (graphs.instantiations() != before) {
+                        HipFullStepReceipt::capture("cohort", width, rows, graphs.nodes(width));
                     }
                 }
                 // The narrow cache keeps a distinct key for the incumbent
                 // fallback. The wide cache retains one binding per width.
-                if (!ran && (!full_step || width <= exec::kStepMaskRows)) {
-                    if (full_step) capture_head = false;
-                    ran = submit(false, capture_head);
-                }
-                if (ran) {
+                if (!submitted && (!full_step || width <= exec::kStepMaskRows))
+                    submitted = submit(false, !full_step && incumbent_head);
+                if (submitted) {
+                    ran = true;
                     if (graphs.instantiations() != before) ++decode_slot_work_.captures;
                     else ++decode_slot_work_.replays;
                     if constexpr (!std::is_same_v<BindReplay, std::nullptr_t>)
-                        bind_replay(graphs, width, capture_head, key);
+                        bind_replay(graphs, width, submitted->capture_output, *submitted);
                 }
             };
             if (width > exec::kStepMaskRows) {

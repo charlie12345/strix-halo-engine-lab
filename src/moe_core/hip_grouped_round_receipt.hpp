@@ -42,7 +42,7 @@ public:
                      static_cast<unsigned long long>(round), passes, mean_rows, work.passes,
                      work.physical_rows, work.max_pass_rows, solo_passes, solo_rows, choice.name, choice.decline);
         if (choice.refused)
-            profile::record_decline({lowprec::kHipRegisterDecodeIdentity.data(), "wmma", choice.name,
+            profile::record_decline({capability_.identity().data(), "grouped-bf16", choice.name,
                                      profile::DeclineOrigin::backend, {}, choice.decline}, std::cerr);
     }
 
@@ -56,13 +56,14 @@ private:
     Schedule schedule(const serve::CohortVerifyWork& work, std::size_t solo_passes, unsigned solo_rows) const {
         if (capability_.min_rows == 0U) return {incumbent_, "disabled"};
         if (work.passes == 0U && solo_passes == 0U) return {"unreported", "target-pass-unreported"};
-        if (!capability_.register_wmma) return {"legacy-grouped-policy", "register-decode-disabled"};
         if (!supported_) return {incumbent_, "weight-format", true};
         if (work.max_pass_rows > capability_.max_rows ||
             (solo_passes == 1U && solo_rows > capability_.max_rows))
             return {"mixed-or-incumbent", "row-limit", true};
-        if (unsupported_) return {"mixed-register-decode", "weight-format", true};
-        return {lowprec::kHipRegisterDecodeIdentity.data(), "none"};
+        if (unsupported_) return {"mixed-grouped-decode", "weight-format", true};
+        // Register scheduling uses the device-side expert histogram. Pass
+        // geometry alone identifies the arithmetic, but cannot resolve that schedule.
+        return {capability_.identity().data(), "none"};
     }
 
     lowprec::GroupedDecodeCapability capability_;

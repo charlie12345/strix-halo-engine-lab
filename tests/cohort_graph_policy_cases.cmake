@@ -119,7 +119,8 @@ function(check_hip_full_step name requested enabled scalar)
 endfunction()
 
 # Without scalar run-ahead (integ35) BF16 scalar replay follows the forward-graph switch.
-check_hip_full_step(hip-full-step-default off off on)
+# STRIX_HIP_FULL_STEP_GRAPH is on by default (integ37 levers: exact-safe, neutral); =0 turns it off.
+check_hip_full_step(hip-full-step-default on on on)
 check_hip_full_step(hip-full-step-on on on on STRIX_HIP_FULL_STEP_GRAPH=1)
 check_hip_full_step(hip-full-step-off off off on STRIX_HIP_FULL_STEP_GRAPH=0)
 check_hip_full_step(hip-full-step-forward-off on off off STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_HIP_FULL_STEP_GRAPH=1)

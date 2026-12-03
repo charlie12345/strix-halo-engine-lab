@@ -64,7 +64,7 @@ public:
         attn::DecodeRequestShape shape{};
 #if !defined(__HIPCC__)
         if (decode_attention_planning_)
-            for (const auto& window : windows) shape.add(window.rows);
+            for (const auto& window : windows) shape.add(window.rows, window.position);
 #endif
         return shape.graph_key() != 0U ? shape : attn::DecodeRequestShape{};
     }
@@ -250,6 +250,9 @@ public:
         ResidentCompactWeights compact{};
         core::LowBitArithmetic arithmetic{};
         bool alternate_experts{};
+#if !defined(__HIPCC__)
+        unsigned attention_context_band{};
+#endif
         bool operator==(const WindowBinding&) const = default;
     };
     [[nodiscard]] bool admits_resident_window() const noexcept {
@@ -318,13 +321,22 @@ public:
 #endif
         // The host route of the replayed window (finish reads its flags); the capture's start_chunk sets the same one.
         model_.prepare_route(chunk.rows, ResidentAppendKind::verify);
+#if !defined(__HIPCC__)
+        attn::DecodeRequestShape attention_requests{};
+        if (decode_attention_planning_) {
+            // An external draft graph owns its capture key. Size that plan to
+            // the registered cache extent and let the device trim the splits.
+            if (program.resident_submit) attention_requests.add(chunk.rows);
+            else attention_requests.add(chunk.rows, chunk.first_position);
+        }
+#endif
         const auto enqueue = [&] {
             auto lanes = program.lanes;
             auto* block = window_block();
             lanes.lanes = exec::step_lane_view(block, lanes.lanes.entries, lanes.lanes.slots, chunk.rows);
 #if !defined(__HIPCC__)
             if (decode_attention_planning_) {
-                lanes.attention_requests.add(chunk.rows);
+                lanes.attention_requests = attention_requests;
                 // The device draft may shorten its valid prefix or clear the
                 // entire window while the verify program keeps its width.
                 lanes.attention_full_window = program.resident_block == nullptr;
@@ -347,6 +359,9 @@ public:
         auto binding = program.binding;
         binding.taped = taped;
         binding.alternate_experts = alternate_experts_;
+#if !defined(__HIPCC__)
+        if (attention_requests.graph_key() != 0U) binding.attention_context_band = attention_requests.context_band();
+#endif
         const exec::GraphRouteScope route(exec::GraphRoute::window);
 #if defined(__HIPCC__)
         binding.compact = model_.compact_weight_format();

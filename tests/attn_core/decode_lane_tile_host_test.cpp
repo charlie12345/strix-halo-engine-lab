@@ -57,25 +57,65 @@ void windows() {
 void plans() {
     using namespace strix::attn;
     DecodeRequestShape eight{};
-    eight.add(8U);
+    eight.add(8U, 2016U);
     assert(eight.partial_rows(512U) == 8U && eight.graph_key() != 0U);
     const auto full = plan_decode(eight, 3U, 2048U, 8U, 128U, 16U);
     assert(full.matrix_rows == 32U && full.tile_rows == 10U && full.tiles == 1U && full.splits == 16U);
+    assert(full.key_block == 32U && full.reason == DecodePlanReason::packed);
     const auto fallback = plan_decode(eight, 3U, 2048U, 8U, 128U);
     assert(fallback.matrix_rows == 0U && fallback.tile_rows == 4U && fallback.tiles == 2U && fallback.splits == 1U);
+    assert(fallback.reason == DecodePlanReason::cta_supply);
     assert(plan_decode(eight, 3U, 511U, 8U, 128U, 16U).matrix_rows == 0U);
     assert(plan_decode(eight, 3U, 2048U, 8U, 128U, 16U, 128U).splits == 8U);
+    assert(plan_decode(eight, 3U, 16384U, 8U, 128U, 16U).key_block == 64U);
+    assert(plan_decode(eight, 3U, 32768U, 8U, 128U, 16U).key_block == 128U);
+    assert(plan_decode(eight, 3U, 32768U, 8U, 128U, 16U, 0U, 64U).key_block == 64U);
+    assert(plan_decode(eight, 3U, 32768U, 8U, 128U, 16U, 32U).key_block == 32U);
+    assert(plan_decode(eight, 3U, 16384U, 8U, 128U, 3U).splits == 3U);
 
     DecodeRequestShape cohort{};
-    for (unsigned i = 0; i < 8U; ++i) cohort.add(i == 7U ? 5U : 3U);
-    const auto narrow = plan_decode(cohort, 3U, 1024U, 8U, 128U, 16U);
-    assert(narrow.matrix_rows == 16U && narrow.tile_rows == 5U && narrow.tiles == 8U && narrow.splits == 2U);
-    const auto saturated = plan_decode(cohort, 3U, 1024U, 8U, 64U, 16U);
-    assert(saturated.matrix_rows == 16U && saturated.splits == 1U);
-    assert(plan_decode(cohort, 2U, 1024U, 8U, 128U, 16U).tile_rows == 8U);
-    assert(plan_decode(cohort, 8U, 1024U, 8U, 128U, 16U).matrix_rows == 0U);
+    for (unsigned i = 0; i < 7U; ++i) cohort.add(3U);
+    assert(plan_decode(cohort, 3U, 2048U, 8U, 128U, 16U).matrix_rows == 16U);
+    cohort.add(3U);
+    assert(plan_decode(cohort, 3U, 2048U, 8U, 128U, 16U).reason == DecodePlanReason::width_band);
+    const auto long_c8 = plan_decode(cohort, 3U, 16384U, 8U, 128U, 16U);
+    assert(long_c8.matrix_rows == 16U && long_c8.splits == 2U && long_c8.key_block == 64U);
+    const auto saturated = plan_decode(cohort, 3U, 32768U, 8U, 64U, 16U, 128U);
+    assert(saturated.reason == DecodePlanReason::full_wave && saturated.matrix_rows == 0U && saturated.splits == 1U);
+    assert(plan_decode(cohort, 2U, 16384U, 8U, 128U, 16U).tile_rows == 8U);
+    assert(plan_decode(cohort, 16U, 16384U, 8U, 128U, 16U).matrix_rows == 0U);
+    for (unsigned requests : {8U, 32U, 64U}) {
+        DecodeRequestShape wide{};
+        for (unsigned i = 0; i < requests; ++i) wide.add(8U);
+        const auto plan = plan_decode(wide, 3U, 2048U, 8U, 188U, 16U);
+        assert(plan.matrix_rows == 0U && plan.splits == 1U && plan.tiles == requests * 2U);
+        assert(plan.reason == (requests == 8U ? DecodePlanReason::width_band : DecodePlanReason::full_wave));
+    }
     assert(DecodeRequestShape{}.graph_key() == 0U);
     assert(plan_decode({64U, 1U, 64U}, 3U, 65536U, 8U, 128U, 16U).matrix_rows == 0U);
+
+    DecodeRequestShape replay{};
+    replay.add(8U, 2040U);
+    assert(replay.graph_key() == eight.graph_key());
+    replay.last_key = 2049U;
+    assert(replay.graph_key() != eight.graph_key() && replay.key_bound(65536U, 0U) == kDecodeShortMaxKeys);
+    replay.last_key = 16384U;
+    assert(replay.key_bound(65536U, 0U) == kDecodeMediumMaxKeys);
+    assert(replay.key_bound(16384U, 0U) == 16384U);
+    assert(replay.key_bound(65536U, 1024U) == 1031U);
+    replay.last_key = 32768U;
+    assert(replay.key_bound(65536U, 0U) == 65536U);
+    replay.last_key = 128U;
+    assert(replay.key_bound(65536U, 0U) < kDecodeSplitMinKeys);
+
+    using namespace strix::exec;
+    for (unsigned rows : {1U, 7U, 8U, 16U, 17U, 32U, 33U, UINT32_MAX}) {
+        assert((tensor_cuda_row_weight_route(CudaRowWeightRole::attention, rows) == CudaRowWeightRoute::w8a16) ==
+               (rows <= 16U));
+        assert((tensor_cuda_row_weight_route(CudaRowWeightRole::head, rows) == CudaRowWeightRoute::w8a8) ==
+               (rows >= 17U && rows <= 32U));
+        assert(cuda_width_band(rows).short_decode_packing == (rows < 8U));
+    }
 
     std::array<DecodeRequestTile, 4> tiles{};
     const auto count = describe_decode_tiles(16U, 5U,

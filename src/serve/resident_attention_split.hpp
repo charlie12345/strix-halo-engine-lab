@@ -101,7 +101,9 @@ public:
                               "read attention multiprocessor count");
         using Split = attn_core::DecodeStepKeySplit;
         const auto units = sms > 0 ? static_cast<unsigned>(sms) : 0U;
-        const unsigned grid = selected ? Split::grid(kv_heads, units) : 1U;
+        // Only the standalone split route owns a fixed grid. The packed
+        // planner chooses its grid from live windows and available scratch.
+        const unsigned grid = selected && !planning ? Split::grid(kv_heads, units) : 1U;
         if (planning) {
             tiles_.emplace(exec::kCohortTableMaxRows);
             int bytes = 0;

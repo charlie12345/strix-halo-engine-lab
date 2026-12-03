@@ -8,25 +8,28 @@ namespace strix::exec {
 
 enum class CudaRowWeightRole : std::uint8_t { dense, head, attention };
 enum class CudaRowWeightRoute : std::uint8_t { incumbent, w8a16, w8a8 };
+enum class CudaDecodeRoute : std::uint8_t { incumbent, underfilled, long_context };
 
 inline constexpr unsigned kTensorW8A16MaxRows = 16U;
 inline constexpr unsigned kTensorCudaHeadW8A8MaxRows = 32U;
+inline constexpr unsigned kCudaDecodeShortMaxKeys = 8191U;
+inline constexpr unsigned kCudaDecodeMediumMaxKeys = 24575U;
 
 struct CudaWidthBand {
     unsigned last;
     CudaRowWeightRoute dense, head, attention;
-    bool short_decode_packing;
+    CudaDecodeRoute short_decode;
 };
 
 inline constexpr std::array kCudaWidthBands{
-    CudaWidthBand{7U,
-        CudaRowWeightRoute::w8a16, CudaRowWeightRoute::incumbent, CudaRowWeightRoute::w8a16, true},
+    CudaWidthBand{1U,
+        CudaRowWeightRoute::w8a16, CudaRowWeightRoute::incumbent, CudaRowWeightRoute::w8a16, CudaDecodeRoute::underfilled},
     CudaWidthBand{kTensorW8A16MaxRows,
-        CudaRowWeightRoute::w8a16, CudaRowWeightRoute::incumbent, CudaRowWeightRoute::w8a16, false},
+        CudaRowWeightRoute::w8a16, CudaRowWeightRoute::incumbent, CudaRowWeightRoute::w8a16, CudaDecodeRoute::incumbent},
     CudaWidthBand{kTensorCudaHeadW8A8MaxRows,
-        CudaRowWeightRoute::w8a8, CudaRowWeightRoute::w8a8, CudaRowWeightRoute::incumbent, false},
+        CudaRowWeightRoute::w8a8, CudaRowWeightRoute::w8a8, CudaRowWeightRoute::incumbent, CudaDecodeRoute::incumbent},
     CudaWidthBand{std::numeric_limits<unsigned>::max(),
-        CudaRowWeightRoute::w8a8, CudaRowWeightRoute::incumbent, CudaRowWeightRoute::incumbent, false},
+        CudaRowWeightRoute::w8a8, CudaRowWeightRoute::incumbent, CudaRowWeightRoute::incumbent, CudaDecodeRoute::incumbent},
 };
 
 // Weight routes count live rows of their own operation. Decode packing
@@ -35,6 +38,32 @@ inline constexpr std::array kCudaWidthBands{
     for (const auto& band : kCudaWidthBands)
         if (width <= band.last) return band;
     return kCudaWidthBands.back();
+}
+
+struct CudaDecodeContextBand {
+    unsigned last;
+    unsigned key_block;
+    bool use_short_width;
+};
+
+inline constexpr std::array kCudaDecodeContextBands{
+    CudaDecodeContextBand{kCudaDecodeShortMaxKeys, 32U, true},
+    CudaDecodeContextBand{kCudaDecodeMediumMaxKeys, 64U, false},
+    CudaDecodeContextBand{std::numeric_limits<unsigned>::max(), 128U, false},
+};
+
+struct CudaDecodeBand {
+    CudaDecodeRoute route;
+    unsigned key_block;
+};
+
+[[nodiscard]] constexpr CudaDecodeBand cuda_width_band(unsigned requests, unsigned visible_keys) noexcept {
+    for (const auto& context : kCudaDecodeContextBands) {
+        if (visible_keys > context.last) continue;
+        const auto route = context.use_short_width ? cuda_width_band(requests).short_decode : CudaDecodeRoute::long_context;
+        return {route, context.key_block};
+    }
+    return {CudaDecodeRoute::incumbent, 32U};
 }
 
 [[nodiscard]] constexpr CudaRowWeightRoute tensor_cuda_row_weight_route(

@@ -183,7 +183,7 @@ inline cudaError_t enqueue_mini_cuda_attention_projected(
 inline cudaError_t enqueue_mini_cuda_attention_lanes(
     LayerVisit visit, const MiniCudaAttentionRows& rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,
     cudaStream_t stream, unsigned* failure = nullptr,
-    cuda_core::PreparedDecodeLanes layout = cuda_core::PreparedDecodeLanes::legacy) {
+    cuda_core::PreparedDecodeLanes layout = cuda_core::PreparedDecodeLanes::legacy, unsigned multiprocessors = 0U) {
     if (!valid_mini_visit(visit) || lanes.empty() || rows.count != lanes.size() || !rows.keys || !rows.values ||
         !rows.relative_logits || !rows.sinks) return cudaErrorInvalidValue;
     for (const auto& lane : lanes)
@@ -194,7 +194,7 @@ inline cudaError_t enqueue_mini_cuda_attention_lanes(
     const cuda_core::PreparedBf16LaneImages images{rows.queries, rows.keys, rows.values, rows.relative_logits,
                                                   rows.sinks, rows.output};
     return cuda_core::append_attention_prepared_bf16_lanes(dims, shape, images, lanes, stream,
-                                                           cuda_core::FlashPipe::pad2, failure, layout);
+                                                           cuda_core::FlashPipe::pad2, failure, layout, multiprocessors);
 }
 
 inline cudaError_t enqueue_mini_cuda_paged_lanes(

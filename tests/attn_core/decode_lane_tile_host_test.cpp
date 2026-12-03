@@ -56,12 +56,21 @@ void windows() {
 
 void plans() {
     using namespace strix::attn;
+    static_assert(DecodePlan::workspace_row_pairs(512U, 4096U) == 256U);
+    static_assert(DecodePlan::workspace_row_pairs(512U, 16384U) == 1024U);
+    static_assert(DecodePlan::workspace_row_pairs(1024U, 32768U) == 2048U);
     DecodeRequestShape eight{};
     eight.add(8U, 2016U);
     assert(eight.partial_rows(512U) == 8U && eight.graph_key() != 0U);
     const auto full = plan_decode(eight, 3U, 2048U, 8U, 128U, 16U);
     assert(full.matrix_rows == 32U && full.tile_rows == 10U && full.tiles == 1U && full.splits == 16U);
     assert(full.key_block == 32U && full.reason == DecodePlanReason::packed);
+    assert(full.key_bound == 2048U);
+    assert(plan_decode(eight, 3U, 2048U, 8U, 16U, 16U).reason == DecodePlanReason::full_wave);
+    assert(plan_decode(eight, 3U, 2048U, 8U, 17U, 16U).splits == 3U);
+    assert(plan_decode(eight, 3U, kDecodeShortMaxKeys, 8U, 16U, 16U).matrix_rows == 0U);
+    const auto crossover = plan_decode(eight, 3U, kDecodeShortMaxKeys + 1U, 8U, 16U, 16U);
+    assert(crossover.matrix_rows == 32U && crossover.splits == 2U && crossover.key_block == 64U);
     const auto fallback = plan_decode(eight, 3U, 2048U, 8U, 128U);
     assert(fallback.matrix_rows == 0U && fallback.tile_rows == 4U && fallback.tiles == 2U && fallback.splits == 1U);
     assert(fallback.reason == DecodePlanReason::cta_supply);
@@ -75,21 +84,32 @@ void plans() {
 
     DecodeRequestShape cohort{};
     for (unsigned i = 0; i < 7U; ++i) cohort.add(3U);
-    assert(plan_decode(cohort, 3U, 2048U, 8U, 128U, 16U).matrix_rows == 16U);
+    assert(plan_decode(cohort, 3U, 2048U, 8U, 128U, 16U).reason == DecodePlanReason::width_band);
     cohort.add(3U);
     assert(plan_decode(cohort, 3U, 2048U, 8U, 128U, 16U).reason == DecodePlanReason::width_band);
     const auto long_c8 = plan_decode(cohort, 3U, 16384U, 8U, 128U, 16U);
     assert(long_c8.matrix_rows == 16U && long_c8.splits == 2U && long_c8.key_block == 64U);
     const auto saturated = plan_decode(cohort, 3U, 32768U, 8U, 64U, 16U, 128U);
-    assert(saturated.reason == DecodePlanReason::full_wave && saturated.matrix_rows == 0U && saturated.splits == 1U);
+    assert(saturated.reason == DecodePlanReason::long_context && saturated.matrix_rows == 16U && saturated.splits == 2U);
     assert(plan_decode(cohort, 2U, 16384U, 8U, 128U, 16U).tile_rows == 8U);
     assert(plan_decode(cohort, 16U, 16384U, 8U, 128U, 16U).matrix_rows == 0U);
-    for (unsigned requests : {8U, 32U, 64U}) {
+    for (unsigned requests : {1U, 8U, 32U, 64U}) {
         DecodeRequestShape wide{};
         for (unsigned i = 0; i < requests; ++i) wide.add(8U);
         const auto plan = plan_decode(wide, 3U, 2048U, 8U, 188U, 16U);
-        assert(plan.matrix_rows == 0U && plan.splits == 1U && plan.tiles == requests * 2U);
-        assert(plan.reason == (requests == 8U ? DecodePlanReason::width_band : DecodePlanReason::full_wave));
+        if (requests == 1U) {
+            assert(plan.matrix_rows == 32U && plan.splits == 16U && plan.tiles == 1U);
+        } else {
+            assert(plan.matrix_rows == 0U && plan.splits == 1U && plan.tiles == requests * 2U);
+            assert(plan.reason == (requests == 8U ? DecodePlanReason::width_band : DecodePlanReason::full_wave));
+        }
+        for (unsigned keys : {16384U, 32768U}) {
+            const auto planned = plan_decode(wide, 3U, keys, 8U, 188U, 16U);
+            assert(planned.matrix_rows == 32U && planned.splits >= 2U && planned.tiles == requests);
+            assert(planned.reason == DecodePlanReason::long_context && planned.key_block == (keys == 16384U ? 64U : 128U));
+            const auto no_scratch = plan_decode(wide, 3U, keys, 8U, 188U);
+            assert(no_scratch.reason == DecodePlanReason::cta_supply && no_scratch.splits == 1U);
+        }
     }
     assert(DecodeRequestShape{}.graph_key() == 0U);
     assert(plan_decode({64U, 1U, 64U}, 3U, 65536U, 8U, 128U, 16U).matrix_rows == 0U);
@@ -109,12 +129,14 @@ void plans() {
     assert(replay.key_bound(65536U, 0U) < kDecodeSplitMinKeys);
 
     using namespace strix::exec;
-    for (unsigned rows : {1U, 7U, 8U, 16U, 17U, 32U, 33U, UINT32_MAX}) {
+    for (unsigned rows : {1U, 2U, 7U, 8U, 16U, 17U, 32U, 33U, UINT32_MAX}) {
         assert((tensor_cuda_row_weight_route(CudaRowWeightRole::attention, rows) == CudaRowWeightRoute::w8a16) ==
                (rows <= 16U));
         assert((tensor_cuda_row_weight_route(CudaRowWeightRole::head, rows) == CudaRowWeightRoute::w8a8) ==
                (rows >= 17U && rows <= 32U));
-        assert(cuda_width_band(rows).short_decode_packing == (rows < 8U));
+        assert(cuda_width_band(rows, 2048U).route ==
+               (rows == 1U ? CudaDecodeRoute::underfilled : CudaDecodeRoute::incumbent));
+        assert(cuda_width_band(rows, 16384U).route == CudaDecodeRoute::long_context);
     }
 
     std::array<DecodeRequestTile, 4> tiles{};

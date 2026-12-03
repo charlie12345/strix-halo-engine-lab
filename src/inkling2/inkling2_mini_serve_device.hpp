@@ -269,6 +269,15 @@ inline MiniServeCohort make_mini_device_cohort(
                         block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block);
                 });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
+#if !defined(__HIPCC__)
+            const bool contiguous_bf16 = !mode.paged && kv_form == kv::Form::bf16;
+            decoder->step_program_backend().bind_cuda_decode_attention(
+                serve::cuda_decode_lane_layout(opt.tier, opt.weight_options.tier.env),
+                arithmetic.allow_width_dependent_trial(
+                    contiguous_bf16 && serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
+                    serve::kStepAttentionSplit, std::cerr),
+                contiguous_bf16, decoder->max_mixed_rows(), opt.context);
+#endif
             auto memory = mini_gpu::memory_info();
             const auto footprint = [&] {
                 if (wide) return decoder->slot_footprint(windows && packed_decode);
@@ -369,13 +378,6 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->set_packed_paged_attention_split(arithmetic.allow_width_dependent_trial(mode.paged &&
                 serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
                 serve::kPackedPagedAttentionSplit, std::cerr));
-            const bool contiguous_bf16 = !mode.paged && kv_form == kv::Form::bf16;
-            decoder->step_program_backend().bind_cuda_decode_attention(
-                serve::cuda_decode_lane_layout(opt.tier, opt.weight_options.tier.env),
-                arithmetic.allow_width_dependent_trial(
-                    contiguous_bf16 && serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
-                    serve::kStepAttentionSplit, std::cerr),
-                contiguous_bf16);
 #endif
             const bool co_forward = arithmetic.allow_width_dependent_trial(
                 mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,

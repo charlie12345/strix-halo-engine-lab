@@ -5,6 +5,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/exec/cohort_limits.hpp"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
@@ -90,7 +91,7 @@ inline bool step_attention_split_candidate(profile::Name tier, const profile::Lo
 class ResidentStepAttentionSplit {
 public:
     [[nodiscard]] bool configure(bool contiguous_bf16, bool selected, cuda_core::PreparedDecodeLanes layout,
-                                 unsigned heads, unsigned kv_heads, unsigned dim) {
+                                 unsigned heads, unsigned kv_heads, unsigned dim, unsigned mixed_rows, unsigned context) {
         if (!contiguous_bf16) return false;
         const bool planning = layout == cuda_core::PreparedDecodeLanes::packed_queries;
         if (!selected && !planning) return false;
@@ -112,10 +113,10 @@ public:
             max_shared_bytes_ = bytes > 0 ? static_cast<unsigned>(bytes) : 0U;
         }
         if (selected && planning) {
-            // At most 256 row/split pairs. Wide launches can still use the
-            // packed direct epilogue when the complete partial set won't fit.
-            constexpr unsigned row_split_budget = 256U;
-            workspace_.emplace(2U * exec::kCohortTableMaxRows + std::size_t{row_split_budget} * heads * (dim + 2U));
+            // Reserve enough partials for the long-context split floor at the admitted verify width.
+            const auto row_split_budget =
+                attn::DecodePlan::workspace_row_pairs(std::min(mixed_rows, exec::kCohortTableMaxRows), context);
+            workspace_.emplace(2U * exec::kCohortTableMaxRows + row_split_budget * heads * (dim + 2U));
         } else if (grid > 1U) {
             workspace_.emplace(Split::workspace_floats(attn_core::DecodeLaneTile::rows, heads, dim, grid));
         }
@@ -128,6 +129,8 @@ public:
     [[nodiscard]] cuda_core::PreparedBf16StepSplit launch() const {
         return {workspace_ ? workspace_->span() : std::span<float>{}, grid_};
     }
+
+    [[nodiscard]] unsigned multiprocessors() const noexcept { return multiprocessors_; }
 
     [[nodiscard]] cuda_core::PreparedBf16DecodePlanning planning(attn::DecodeRequestShape requests,
                                                                  bool one_full_window, std::uint16_t* output) const {

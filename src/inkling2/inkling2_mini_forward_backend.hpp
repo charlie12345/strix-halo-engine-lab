@@ -315,10 +315,12 @@ public:
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
-    void bind_cuda_decode_attention(cuda_core::PreparedDecodeLanes layout, bool split, bool contiguous_bf16) {
+    void bind_cuda_decode_attention(cuda_core::PreparedDecodeLanes layout, bool split, bool contiguous_bf16,
+                                    unsigned mixed_rows, unsigned context) {
         cuda_decode_lanes_ = layout;
         programs_.set_decode_attention_planning(
-            step_attention_split_.configure(contiguous_bf16, split, layout, kQueryHeads, kKvHeads, kHeadWidth));
+            step_attention_split_.configure(contiguous_bf16, split, layout, kQueryHeads, kKvHeads, kHeadWidth,
+                                             mixed_rows, context));
     }
 #endif
 

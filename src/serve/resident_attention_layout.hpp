@@ -15,7 +15,7 @@ inline constexpr std::array<profile::Lever, 1> kDecodeQueryPackingLevers{{
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
      .source = "requires Gate v2 and timing for contiguous BF16 GQA3 CUDA decode and verify",
-     .identity = {{{"0", "decode-lanes4@1"}, {"1", "decode-gqa3-m16-m32-strided@3"}}}},
+     .identity = {{{"0", "decode-lanes4@1"}, {"1", "decode-gqa3-m16-m32-strided@4"}}}},
 }};
 inline constexpr profile::Engine kDecodeQueryPackingProfile{
     "serve-contiguous-decode-query-pack", "", kDecodeQueryPackingLevers, false, "serve-decode-query-pack-v1",

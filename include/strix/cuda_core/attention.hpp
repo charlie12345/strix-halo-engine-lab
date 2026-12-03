@@ -475,7 +475,8 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
                                                  std::span<const attn::lanes::PreparedBf16Lane> lanes,
                                                  cudaStream_t stream, FlashPipe pipe = FlashPipe::pad2,
                                                  unsigned* failure = nullptr,
-                                                 PreparedDecodeLanes layout = PreparedDecodeLanes::legacy);
+                                                 PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
+                                                 unsigned multiprocessors = 0U);
 // Unsplit bidirectional blocks with one width and an independent prepared
 // ring per lane. The caller enqueues each block's K/V store before the flash.
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,

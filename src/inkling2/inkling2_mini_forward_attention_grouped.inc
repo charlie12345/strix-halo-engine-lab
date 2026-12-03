@@ -328,7 +328,8 @@
             }
             auto packed = image_of(lanes.front(), 0U);
             packed.count = static_cast<unsigned>(base);
-            check(enqueue_mini_cuda_attention_lanes(visit, packed, lane_scratch_, stream_, failure, cuda_decode_lanes_));
+            check(enqueue_mini_cuda_attention_lanes(
+                visit, packed, lane_scratch_, stream_, failure, cuda_decode_lanes_, step_attention_split_.multiprocessors()));
         };
 #endif
         prep_groups_.clear();

@@ -13,6 +13,7 @@
 #include "core/row_transforms.hpp"
 #include "core/short_convolution.hpp"
 #include "attn_core/decode_lane_tile.hpp"
+#include "cuda/core/attn_lanes.cuh"
 #include "strix/cuda_core/attention_step_lanes.hpp"
 #include "strix/exec/width_graphs.hpp"
 #include "strix/exec/step_lanes.hpp"
@@ -389,8 +390,9 @@ enum class DecodeGraphPlan { incumbent, compact, full_window, four_rows };
 bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const std::vector<Request>& steps,
                 std::uint32_t seed, unsigned splits = 1U,
                 cc::PreparedDecodeLanes layout = cc::PreparedDecodeLanes::legacy, bool sliding = false,
-                DecodeGraphPlan planned = DecodeGraphPlan::incumbent, unsigned multiprocessors = 128U) {
-    constexpr std::uint32_t kSlots = 8, max_position = 4096U;
+                DecodeGraphPlan planned = DecodeGraphPlan::incumbent, unsigned multiprocessors = 128U,
+                unsigned max_position = 4096U) {
+    constexpr std::uint32_t kSlots = 8U;
     const unsigned cache_slots = sliding ? kWindow + 64U : max_position;
     const strix::core::ShortConvolution plan{kKvHeads * kDim, 4, 0U, 1.0F, 2.0F};
     const std::size_t history_floats = (plan.taps - 1) * plan.channels;
@@ -682,6 +684,13 @@ bool decode_plan_cases(cc::PreparedDecodeLanes layout) {
         {{0, 2, 2, 2}, {104, 1086, 1087, 1088}, {{0, 104, 1, false}, {2, 1086, 3, false}}},
         {{3, 3, 3, 1}, {2046, 2047, 2048, 131}, {{3, 2046, 3, false}, {1, 131, 1, false}}},
     };
+    const std::vector<Request> direct_window{
+        {{2, 2, 2}, {1086, 1087, 1088}, {{2, 1086, 3, false}}},
+        {{3, 3, 3}, {2046, 2047, 2048}, {{3, 2046, 3, false}}},
+    };
+    const std::vector<Request> long_full_wave{
+        {{0, 2, 2, 2}, {104, 8194, 8195, 8196}, {{0, 104, 1, false}, {2, 8194, 3, false}}},
+    };
     std::vector<Request> eight(2U);
     for (unsigned step = 0U; step < eight.size(); ++step) {
         for (unsigned req = 0U; req < 8U; ++req) {
@@ -695,22 +704,53 @@ bool decode_plan_cases(cc::PreparedDecodeLanes layout) {
         }
     }
     const auto pipe = cc::FlashPipe::pad2;
-    const bool c1 = graph_case("decode-plan-C1", pipe, 8U, full_window, 81U, 16U, layout, false,
+    const unsigned splits = layout == cc::PreparedDecodeLanes::packed_queries ? 16U : 1U;
+    const bool c1 = graph_case("decode-plan-C1", pipe, 8U, full_window, 81U, splits, layout, false,
                                DecodeGraphPlan::full_window);
-    const bool shortened_c1 = graph_case("decode-plan-C1-shortened", pipe, 8U, shortened, 82U, 16U, layout, false,
+    const bool shortened_c1 = graph_case("decode-plan-C1-shortened", pipe, 8U, shortened, 82U, splits, layout, false,
                                          DecodeGraphPlan::compact);
-    const bool c8 = graph_case("decode-plan-C8", pipe, 32U, eight, 17U, 16U, layout, false,
+    const bool c8 = graph_case("decode-plan-C8", pipe, 32U, eight, 17U, splits, layout, false,
                                DecodeGraphPlan::four_rows);
-    const bool direct = graph_case("decode-plan-direct-bf16", pipe, 8U, compact, 73U, 1U, layout, true,
+    const bool direct = graph_case("decode-plan-direct-bf16", pipe, 8U, direct_window, 73U, 1U, layout, true,
                                    DecodeGraphPlan::compact);
     const bool full_wave = layout != cc::PreparedDecodeLanes::packed_queries ||
         graph_case("decode-plan-full-wave", pipe, 8U, compact, 73U, 16U, layout, true, DecodeGraphPlan::four_rows, 16U);
-    return c1 && shortened_c1 && c8 && direct && full_wave;
+    const bool long_split = layout != cc::PreparedDecodeLanes::packed_queries ||
+        graph_case("decode-plan-long-full-wave", pipe, 8U, long_full_wave, 74U, 2U, layout, false,
+                   DecodeGraphPlan::compact, 16U, 8256U);
+    return c1 && shortened_c1 && c8 && direct && full_wave && long_split;
+}
+
+// Nine requests cross the eager argument block's 16 rows. Its one-request
+// tail must use the same short-context band as the full visit.
+bool eager_decode_band() {
+    using strix::attn::DecodePlanReason;
+    using strix::attn::lanes::PreparedBf16Lane;
+    constexpr unsigned requests = 9U;
+    std::uint16_t keys[requests]{}, values[requests]{};
+    PreparedBf16Lane lanes[2U * requests]{};
+    for (unsigned i = 0U; i < requests; ++i) {
+        lanes[2U * i] = {&keys[i], &values[i], 2048U, 32768U, 0U};
+        lanes[2U * i + 1U] = {&keys[i], &values[i], 2049U, 32768U, 0U};
+    }
+    const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F, 32768U};
+    const cc::PreparedBf16Flash shape{nullptr, nullptr, kExtent, 0U, false};
+    constexpr auto packed = cc::PreparedDecodeLanes::packed_queries;
+    const auto visit = cc::lanes_detail::plan_prepared_bf16_lanes(dims, shape, lanes, packed, 188U);
+    const auto tail = cc::lanes_detail::plan_prepared_bf16_lanes(dims, shape, {lanes + 16U, 2U}, packed, 188U);
+    const auto full_wave = cc::lanes_detail::plan_prepared_bf16_lanes(dims, shape, lanes, packed, 72U);
+    const bool ok = visit.reason == DecodePlanReason::width_band && visit.tiles == requests && visit.matrix_rows == 0U &&
+                    tail.reason == DecodePlanReason::packed && tail.splits == 1U && tail.matrix_rows == 16U &&
+                    full_wave.reason == DecodePlanReason::full_wave && full_wave.matrix_rows == 0U;
+    std::printf("step-lanes eager-decode-band %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--decode-eager-band") == 0)
+        return eager_decode_band() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--decode-plan-on") == 0)
-        return decode_plan_cases(cc::PreparedDecodeLanes::packed_queries) ? 0 : 1;
+        return eager_decode_band() && decode_plan_cases(cc::PreparedDecodeLanes::packed_queries) ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--decode-plan-off") == 0)
         return decode_plan_cases(cc::PreparedDecodeLanes::four_rows) ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--query-pack-off") == 0)

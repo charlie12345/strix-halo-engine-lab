@@ -2,6 +2,7 @@
 
 #include "strix/exec/cuda_width_band.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -20,8 +21,8 @@ struct DecodeRequestTile {
 // Each band has a stable upper bound for launches cached on a graph. The
 // split kernel still uses each replayed window's actual visible key count.
 inline constexpr unsigned kDecodeSplitMinKeys = 512U;
-inline constexpr unsigned kDecodeShortMaxKeys = 8191U;
-inline constexpr unsigned kDecodeMediumMaxKeys = 24575U;
+inline constexpr unsigned kDecodeShortMaxKeys = exec::kCudaDecodeShortMaxKeys;
+inline constexpr unsigned kDecodeMediumMaxKeys = exec::kCudaDecodeMediumMaxKeys;
 
 struct DecodeRequestShape {
     unsigned num_reqs = 0;
@@ -62,6 +63,10 @@ struct DecodeRequestShape {
         constexpr unsigned upper[] = {UINT32_MAX, kDecodeSplitMinKeys - 1U, 2048U,
                                       kDecodeShortMaxKeys, kDecodeMediumMaxKeys, UINT32_MAX};
         const auto end = upper[band] < cache_slots ? upper[band] : cache_slots;
+        return visible_keys(end, window);
+    }
+
+    [[nodiscard]] constexpr unsigned visible_keys(unsigned end, unsigned window) const noexcept {
         // Adjacent queries share the union of their sliding windows.
         const auto union_keys = std::uint64_t{window} + (max_q_len ? max_q_len - 1U : 0U);
         return window != 0U && union_keys < end ? static_cast<unsigned>(union_keys) : end;
@@ -76,7 +81,7 @@ struct DecodeRequestShape {
     }
 };
 
-enum class DecodePlanReason : unsigned { unavailable, shape, full_wave, width_band, cta_supply, packed };
+enum class DecodePlanReason : unsigned { unavailable, shape, full_wave, width_band, cta_supply, packed, long_context };
 
 struct DecodePlan {
     unsigned matrix_rows = 0; // zero selects one query position per warp
@@ -85,9 +90,17 @@ struct DecodePlan {
     unsigned splits = 1;
     unsigned key_block = 32;
     DecodePlanReason reason = DecodePlanReason::unavailable;
+    unsigned key_bound = 0U;
 
     static constexpr unsigned max_splits = 16;
+    static constexpr unsigned min_long_splits = 2;
     static constexpr unsigned keys_per_split = 128;
+
+    static constexpr std::size_t workspace_row_pairs(unsigned mixed_rows, unsigned context) {
+        constexpr unsigned base_pairs = 256U;
+        const auto long_pairs = std::size_t{mixed_rows} * min_long_splits;
+        return context > kDecodeShortMaxKeys && long_pairs > base_pairs ? long_pairs : base_pairs;
+    }
 
     STRIX_DECODE_PLAN_HD static constexpr unsigned useful_splits(unsigned visible_keys, unsigned key_block,
                                                                  unsigned capacity) {
@@ -103,7 +116,7 @@ struct DecodePlan {
                                                 unsigned multiprocessors, unsigned split_capacity = 1,
                                                 unsigned requested_key_block = 0,
                                                 unsigned max_key_block = 128) {
-    DecodePlan fallback{.tiles = shape.four_row_tiles, .reason = DecodePlanReason::shape};
+    DecodePlan fallback{.tiles = shape.four_row_tiles, .reason = DecodePlanReason::shape, .key_bound = visible_keys};
     if (shape.num_reqs == 0U || shape.max_q_len < 2U || shape.max_q_len > DecodeRequestShape::max_packed_rows ||
         group == 0U || group > 16U || kv_heads == 0U)
         return fallback;
@@ -111,21 +124,25 @@ struct DecodePlan {
     const unsigned panel = 16U / group;
     if (shape.max_q_len > 2U * panel) return fallback;
 
+    using exec::CudaDecodeRoute;
+    const auto band = exec::cuda_width_band(shape.num_reqs, visible_keys);
     const auto fallback_ctas = std::uint64_t{shape.four_row_tiles} * kv_heads;
-    if (multiprocessors != 0U && fallback_ctas >= multiprocessors) {
+    if (band.route != CudaDecodeRoute::long_context && multiprocessors != 0U && fallback_ctas >= multiprocessors) {
         fallback.reason = DecodePlanReason::full_wave;
         return fallback;
     }
-    if (visible_keys <= kDecodeShortMaxKeys && !exec::cuda_width_band(shape.num_reqs).short_decode_packing) {
+    if (band.route == CudaDecodeRoute::incumbent) {
         fallback.reason = DecodePlanReason::width_band;
         return fallback;
     }
 
-    const unsigned preferred = requested_key_block != 0U ? requested_key_block :
-        visible_keys <= kDecodeShortMaxKeys ? 32U : visible_keys <= kDecodeMediumMaxKeys ? 64U : 128U;
+    const unsigned preferred = requested_key_block != 0U ? requested_key_block : band.key_block;
     const unsigned key_block = preferred <= max_key_block ? preferred : max_key_block;
     const auto packed_ctas = std::uint64_t{shape.num_reqs} * kv_heads;
-    const auto target = multiprocessors == 0U ? 1U : (multiprocessors + packed_ctas - 1U) / packed_ctas;
+    auto target = multiprocessors == 0U ? 1U : 1U + (multiprocessors - 1U) / packed_ctas;
+    // At long context, shorten each CTA's serial key scan even for a full grid.
+    if (band.route == CudaDecodeRoute::long_context && target < DecodePlan::min_long_splits)
+        target = DecodePlan::min_long_splits;
     if (split_capacity > DecodePlan::max_splits) split_capacity = DecodePlan::max_splits;
     if (target < split_capacity) split_capacity = static_cast<unsigned>(target);
     const unsigned splits = DecodePlan::useful_splits(visible_keys, key_block, split_capacity);
@@ -134,8 +151,10 @@ struct DecodePlan {
         return fallback;
     }
     const bool two_panels = shape.max_q_len > panel;
+    const auto reason = band.route == CudaDecodeRoute::long_context ? DecodePlanReason::long_context :
+                                                                      DecodePlanReason::packed;
     return {two_panels ? 32U : 16U, two_panels ? 2U * panel : panel, shape.num_reqs, splits,
-            key_block, DecodePlanReason::packed};
+            key_block, reason, visible_keys};
 }
 
 // Strided key blocks in the visible union. Bounds stay in logical position

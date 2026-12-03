@@ -227,7 +227,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, kv_form, opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, mode.paged, tensor_formats, opt.expert_nvfp4_policy,
-                opt.expert_affine4_dir, resident_draft, wide, live_experts);
+                opt.expert_affine4_dir, resident_draft, wide, live_experts,
+                serve::ResidentHeadScreenPolicy::served(opt.tier, kServeHip));
             decoder->bind_decode_step(opt.decode_step);
             decoder->set_sampling_profile(opt.tier);
             decoder->bind_mixed_verify_profile(opt.tier);

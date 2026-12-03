@@ -189,7 +189,8 @@ public:
                         TensorFormats tensor_formats = {},
                         weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                         const std::filesystem::path& affine_dir = {}, bool resident_draft_window = false,
-                        bool wide_serve = false, bool keep_checkpoint_experts = false);
+                        bool wide_serve = false, bool keep_checkpoint_experts = false,
+                        ResidentHeadScreenPolicy head_screen_policy = {});
 
     ~ResidentDecoder();
 
@@ -2108,6 +2109,11 @@ private:
             backend_.compact_weight_format(kind, forward_rows) == ResidentCompactWeights::all;
     }
 
+    [[nodiscard]] bool screen_matches(ResidentAppendKind kind, unsigned rows) const noexcept {
+        return head_screen_policy_.screen_matches(screen_replaced_by_compact(kind, rows), tensor_head_preferred(rows),
+                                           uses_packed_screen_weights());
+    }
+
     [[nodiscard]] bool tensor_head_w8a8(unsigned rows) const noexcept {
         const auto choice = head_policy().choose(rows);
         return choice == ResidentHeadChoice::w8a8 ||
@@ -2462,6 +2468,7 @@ private:
     // One immutable target image for consumers of the raw proposal head.
     std::unique_ptr<lowprec::hip_backend::w6::ResidentImage> selector_w6_head_;
 #endif
+    ResidentHeadScreenPolicy head_screen_policy_;
     TensorFormats tensor_formats_{};
     std::unique_ptr<TargetTensorWeights> tensor_weights_;
     std::array<std::bitset<exec::kCohortTableMaxRows>, kResidentHeadPaths.size()> reported_head_rows_{};

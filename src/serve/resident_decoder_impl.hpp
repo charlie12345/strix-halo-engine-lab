@@ -35,7 +35,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
                     TensorFormats tensor_formats,
                     weight::microscaled::Nvfp4ScaleSearch narrow_policy,
                     const std::filesystem::path& affine_dir, bool resident_draft_window,
-                    bool wide_serve, bool keep_checkpoint_experts)
+                    bool wide_serve, bool keep_checkpoint_experts, ResidentHeadScreenPolicy head_screen_policy)
     : prefill_rows_(Backend::checked_chunk_rows(max_chunk_rows)),
       tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
           prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -76,7 +76,7 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
           return weight_storage_.upload(stream_.get(), controller_one_plane, lowbit,
               tensor_formats.attention_policy().replaces_bf16());
       })),
-      tensor_formats_(tensor_formats),
+      head_screen_policy_(head_screen_policy), tensor_formats_(tensor_formats),
       tensor_weights_(tensor_formats.target() ? measure_startup("weights_projection_images", [&] {
           return std::make_unique<TargetTensorWeights>(checkpoint, tensor_formats, head_policy_,
                                                        lowprec::kTensorProjectionMaxRows, max_rows_, stream_.get());
@@ -100,8 +100,15 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
 #if defined(__HIPCC__)
     const bool screenable = has_tensor_head() ? admit_packed_candidate_head() :
         (!weights_.compact_head_bound() || weights_.bf16_bound());
-    if (screenable && core::hip_screened_head::enabled())
-        build_screen(1U);
+    if (screenable && core::hip_screened_head::enabled()) {
+        if (head_screen_policy_.require_matching_screen && has_tensor_head() &&
+            !screen_matches(ResidentAppendKind::decode, 1U)) {
+            profile::record_decline({"STRIX_RESIDENT_PACKED_HEAD_SCREEN", "on", "off", profile::DeclineOrigin::load,
+                "served HIP head", "screen rescore and tensor head use different reductions"}, std::cerr);
+        } else {
+            build_screen(1U);
+        }
+    }
     head_ = {screen_.has_value(), HeadReason::hip_binding};
     // FAST: the decode-only low-bit head keeps its BF16 rows resident, so its score rows take the exact BF16 rows
     // of their largest scores (core::hip_screened_head::ResidentRescore; STRIX_HEAD_RESCORE=0: the SP4 scores).
@@ -497,7 +504,7 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     backend_.programs().set_step_token(std::nullopt);
     // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
     const auto heads = static_cast<unsigned>(members);
-    const bool screened = !screen_replaced_by_compact(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
+    const bool screened = screen_matches(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
         resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U), true, false, false);
     const bool batch_screened = sliced_prefill_group_ && screened && head_policy().screen_matches(heads) &&
         members <= screen_->max_lanes();
@@ -879,7 +886,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     // on a read all the same (materialize_scores): the lanes' head inputs stay in hidden_.
 #if defined(__HIPCC__)
     // Cohort weights follow decode admission even when the packed kernels use verify geometry.
-    const bool lanes_screened = !screen_replaced_by_compact(ResidentAppendKind::decode, rows) &&
+    const bool lanes_screened = screen_matches(ResidentAppendKind::decode, rows) &&
                                 head_policy().screen_matches(rows) && verify_lanes_pick_ && !any_reader && rows > 1U && rows <= verify_screen_lanes();
 #endif
     select_lowbit_cohort(groups_, {.live_lanes = rows, .physical_rows = rows});
@@ -1022,7 +1029,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         // Head (Model::served_pass_screened): a one-pass cohort whose scores nobody reads picks through the lanes
         // form of the EXACT screened head; its score rows are recomputed on a read (pending_scores_ below).
         screened = Model::served_pass_screened(served_lanes_pick_ && head_policy().screen_matches(rows), reads_scores,
-                                             screen_replaced_by_compact(ResidentAppendKind::decode, rows), rows, lanes,
+                                             !screen_matches(ResidentAppendKind::decode, rows), rows, lanes,
                                              screen_ ? screen_->max_lanes() : 0U);
         Forward forward(backend_, workspace());
         auto physical_rows = rows;
@@ -1756,14 +1763,14 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool decode_step = kind == ResidentAppendKind::decode && rows == 1U && &state == slots_.front()->active_state();
     // A calibrated decode uses its admitted head for both single and lanes picks.
     const bool lowbit = backend_.lowbit_applies(kind, rows);
-    const bool compact_head = screen_replaced_by_compact(kind, rows);
+    const bool matching_screen = screen_matches(kind, rows);
     // A captured step graph replays its bound head. A change of head drops the graph for recapture.
 #if defined(__HIPCC__)
     bool need_scores = !host_logits.empty() || (tensor_head_preferred(head_rows) && scores_read);
     // Level 2 keeps the full single-row head for announced score reads and screens unread verify windows in lanes.
     need_scores = need_scores || (verify_lanes_pick_ && scores_read);
     const bool lanes_screened = resident_screened_rows(
-        !compact_head && verify_lanes_pick_ && pick_next && multi_pick && head_policy().screen_matches(head_rows),
+        matching_screen && verify_lanes_pick_ && pick_next && multi_pick && head_policy().screen_matches(head_rows),
         need_scores, static_cast<unsigned>(verify_top.size()), verify_screen_lanes());
 #else
     // A CUDA verify window whose scores nobody reads (no host rows, no announced read) picks every row through the
@@ -1773,11 +1780,11 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool need_scores = !host_logits.empty() ||
         (scores_read && (tensor_head_preferred(head_rows) || kind == ResidentAppendKind::verify));
     const bool lanes_screened = resident_screened_rows(
-        !compact_head && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever &&
+        matching_screen && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever &&
             head_policy().screen_matches(head_rows),
         need_scores || scores_read, head_rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
-    const bool screened = resident_screened_pick(!compact_head && screen_ && head_policy().screen_matches(head_rows),
+    const bool screened = resident_screened_pick(matching_screen && screen_ && head_policy().screen_matches(head_rows),
                                                  pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
@@ -2084,7 +2091,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     pass_ids_.assign(ids.begin(), ids.end());
 #if defined(__HIPCC__)
     const bool lanes_screened = Model::served_pass_screened(served_lanes_pick_ && head_policy().screen_matches(rows), reads_scores,
-        screen_replaced_by_compact(ResidentAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
+        !screen_matches(ResidentAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
 #else
     const bool lanes_screened = resident_screened_rows(
         mixed_screened_head_enabled() && screen_ && head_.reason == HeadReason::lever &&

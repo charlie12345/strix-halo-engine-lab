@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/core/rows.hpp"
+#include "strix/engine_profile.hpp"
 #include "strix/logit_rows.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 
@@ -73,6 +74,20 @@ struct ResidentHeadPolicy {
 
     [[nodiscard]] constexpr bool screen_matches(unsigned rows) const noexcept {
         return rows != 0U && !fixed_int8() && packed_screen() == (choose(rows) != ResidentHeadChoice::incumbent);
+    }
+};
+
+// A served screen may choose a pick only when its rescore uses the head's
+// reduction. Packed candidate screens currently rescore with a scalar wave dot.
+struct ResidentHeadScreenPolicy {
+    bool require_matching_screen = false;
+
+    [[nodiscard]] static constexpr ResidentHeadScreenPolicy served(profile::Name tier, bool hip) noexcept {
+        return {hip && (tier == profile::Name::fast || tier == profile::Name::turbo)};
+    }
+
+    [[nodiscard]] constexpr bool screen_matches(bool compact, bool tensor, bool packed_screen) const noexcept {
+        return !compact && (!require_matching_screen || (!tensor && !packed_screen));
     }
 };
 

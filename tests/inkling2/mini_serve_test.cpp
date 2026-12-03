@@ -2127,6 +2127,25 @@ void hip_refuses(const char* root, W4a4 selected) {
                 error.str().find("CUDA only") != std::string::npos,
             "HIP refusal does not name the W4A4 class");
 }
+void test_resident_screen_identity() {
+    using strix::serve::ResidentHeadScreenPolicy;
+    constexpr ResidentHeadScreenPolicy policy{.require_matching_screen = true};
+    static_assert(policy.screen_matches(false, false, false));
+    static_assert(!policy.screen_matches(true, false, false));
+    static_assert(!policy.screen_matches(false, true, true));
+    static_assert(!policy.screen_matches(false, true, false));
+    static_assert(ResidentHeadScreenPolicy{}.screen_matches(false, true, true));
+    for (unsigned width = 1U; width <= 64U; ++width) {
+        for (const bool sampled_neighbor : {false, true}) {
+            const bool tensor = mini::mini_served_pass_screened(true, sampled_neighbor,
+                !policy.screen_matches(false, true, true), width, width, 64U);
+            const bool bf16 = mini::mini_served_pass_screened(true, sampled_neighbor,
+                !policy.screen_matches(false, false, false), width, width, 64U);
+            require(!tensor && bf16 == (width > 1U && !sampled_neighbor), "served screens keep one head reduction");
+        }
+    }
+}
+
 void test_packed_head_role_arbitration() {
     namespace profile = strix::profile;
     using strix::lowprec::TensorWeight;
@@ -2173,6 +2192,7 @@ void test_packed_head_role_arbitration() {
 } // namespace
 
 int main(int argc, char** argv) try {
+    test_resident_screen_identity();
     test_packed_head_role_arbitration();
     if (argc == 3 && std::string_view(argv[2]) == "--profile-parity") {
         profile_parity();

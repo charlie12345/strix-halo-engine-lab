@@ -1,7 +1,7 @@
 #pragma once
 
 #include "attn_core/decode_lane_tile.hpp"
-#include "strix/cuda_core/attention.hpp"
+#include "strix/cuda_core/attention_policy.hpp"
 #include "strix/engine_profile.hpp"
 
 #include <array>

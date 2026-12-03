@@ -4,6 +4,7 @@
 #include "core/bf16_lm_head.hpp"
 #include "cuda/core/dense/bf16_prefill_projection.cuh"
 #include "cuda/core/prepared_kv_write.hpp"
+#include "cuda/core/prepared_gqa_glue.cuh"
 #include "inkling2_mini_attention_prepare_device.hpp"
 #include "inkling2_mini_attention_operands.hpp"
 #include "inkling2_mini_dense_cuda.hpp"
@@ -57,6 +58,12 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
         if (operand != core::Bf16Operand::bf16_exact || arithmetic != cuda_core::DenseArith::mma3)
             return exact(views);
         return cuda_core::enqueue_bf16_prefill_projection(e4m3, input, width, rows, views, stream, exact);
+    }
+
+    std::optional<Status> try_prologue(const attn_core::PreparedGqaGlueArgs& glue, unsigned rows,
+        std::span<const attn_core::PreparedGqaGroup> groups, const attn_core::PreparedGqaStepLanes* lanes,
+        attn_core::PreparedKvWrite* write) const {
+        return cuda_core::try_prepared_gqa_prologue<MiniPreparedGqaShape>(glue, rows, groups, lanes, write, stream);
     }
 
     Status decode_kv_write(const attn_core::PreparedGqaGlueArgs& glue) const {

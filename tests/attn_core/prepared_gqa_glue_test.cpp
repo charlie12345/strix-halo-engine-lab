@@ -157,6 +157,59 @@ void incumbent_count(bool projected_bias) {
     check(Plan::launches_saved(!projected_bias) == probe.stage_launches - Plan::kLaunches, "launches saved");
 }
 
+void cache_window_geometry() {
+    using ac::prepared_gqa_cache_window_admits;
+    check(prepared_gqa_cache_window_admits(12U, true, 5U, 11U, 8U, false), "wrapped prefill with retained prefix");
+    check(!prepared_gqa_cache_window_admits(11U, true, 5U, 11U, 8U, false), "cannot evict a live prefix row");
+    check(prepared_gqa_cache_window_admits(8U, true, 5U, 3U, 8U, false), "short retained prefix");
+    check(!prepared_gqa_cache_window_admits(8U, true, 5U, 3U, 0U, false), "full context cannot roll");
+    check(prepared_gqa_cache_window_admits(8U, true, 1U, 0U, 8U, true), "replay bounds the full window");
+    check(!prepared_gqa_cache_window_admits(7U, true, 1U, 0U, 8U, true), "replay cannot use the host prefix size");
+    check(!prepared_gqa_cache_window_admits(16U, false, 5U, 0U, 0U, true), "single device position only");
+    check(prepared_gqa_cache_window_admits(16U, false, 5U, 11U, 0U, false), "last linear rows fit");
+    check(!prepared_gqa_cache_window_admits(16U, false, 5U, 12U, 0U, false), "linear rows exceed capacity");
+}
+
+struct PrologueProbe : Probe {
+    std::optional<bool> result;
+    mutable bool published = false;
+    mutable unsigned calls = 0U;
+    bool finish_projections() const { return published = true; }
+
+    std::optional<bool> try_prologue(const ac::PreparedGqaGlueArgs& args, unsigned rows,
+        std::span<const ac::PreparedGqaGroup> groups, const ac::PreparedGqaStepLanes* lanes,
+        ac::PreparedKvWrite* write) const {
+        check(published && stage_launches == 0U, "prologue consumes published projections");
+        check(lanes == nullptr && groups.size() == 2U && rows == 5U && groups[0].rows == 2U &&
+              groups[1].first_position == 13U, "preserve packed windows");
+        check(!args.relative_image && args.device_position == nullptr, "projected flash and host group positions");
+        ++calls;
+        if (result.value_or(false) && write) write->prologue_prepared = true;
+        return result;
+    }
+};
+
+void grouped_prologue() {
+    for (const auto outcome : {std::optional<bool>{true}, std::optional<bool>{false}, std::optional<bool>{}}) {
+        Buffers b;
+        PrologueProbe probe;
+        probe.result = outcome;
+        probe.projected_bias = true;
+        const std::uint32_t position = 15U;
+        const std::array groups{
+            ac::PreparedGqaGroup{1U, 2U, b.a[8], b.a[9]},
+            ac::PreparedGqaGroup{13U, 3U, b.a[21], b.a[22]},
+        };
+        ac::PreparedKvWrite write{};
+        write.prologue_prepared = true;
+        const auto status = ac::enqueue_prepared_gqa<Shape>(probe, true, 0U, 5U, b.in, b.weights, b.work, b.out,
+            nullptr, &position, groups, nullptr, &write);
+        check(status == outcome.value_or(true) && probe.calls == 1U, "propagate submission or use the incumbent");
+        check(write.prologue_prepared == outcome.value_or(false) && !write.written, "publish only submitted work");
+        check(probe.glue.empty() && (probe.stage_launches != 0U) == !outcome.has_value(), "fallback only on decline");
+    }
+}
+
 void plan_covers_every_block_once() {
     using Plan = ac::PreparedGqaGluePlan<Shape>;
     std::array<unsigned, 4> heads_seen{};
@@ -180,6 +233,8 @@ int main() {
     try {
         plan_covers_every_block_once();
         standalone_kv();
+        cache_window_geometry();
+        grouped_prologue();
         for (const bool projected : {false, true}) incumbent_count(projected);
         for (const bool full : {false, true}) {
             run(full, Variant::glue);

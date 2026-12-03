@@ -6,7 +6,9 @@
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
 #include "strix/serve/resident_append_kind.hpp"
+#include "strix/serve/resident_lanes.hpp"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace strix::attn_core {
@@ -30,12 +32,86 @@ struct PreparedPagedKvDestination {
     [[nodiscard]] explicit operator bool() const noexcept { return bool(pages); }
 };
 
+// A window whose complete range can be stored before its attention reads.
+struct PreparedGqaCache {
+    PreparedKvDestination destination{};
+    attn::kv_grouped_rows::Pages pages{};
+    kv::Form form = kv::Form::bf16;
+
+    explicit operator bool() const noexcept { return destination.keys || bool(pages); }
+};
+
+struct PreparedGqaCacheLanes {
+    state::LanePlane keys{};
+    state::LanePlane values{};
+    attn::kv_grouped_rows::Pages pages{};
+    state::LanePlane table{state::kNoLanePlane, 0U};
+    unsigned slots{};
+    bool wrapped{};
+    unsigned* failure{};
+    kv::Form form = kv::Form::bf16;
+};
+
+inline bool prepared_gqa_prologue_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_PREPARED_GQA_PROLOGUE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool prepared_gqa_paged_store_admits(attn::kv_grouped_rows::Pages pages, kv::Form form,
+                                             const unsigned* failure) {
+    return failure && pages.block_rows == attn::kv_grouped_rows::page_rows_for(form) &&
+        (form == kv::Form::bf16 || (paged_kv::can_fuse_store(form) && paged_kv::fused_store_enabled()));
+}
+
+// The store is ahead of the flash. Retain the earliest query's oldest
+// visible row even when later queries in the same pass wrap the ring.
+[[nodiscard]] constexpr bool prepared_gqa_cache_window_admits(unsigned slots, bool wrapped, unsigned rows,
+    unsigned position, unsigned window, bool device_position) {
+    if (rows == 0U || rows > slots || (device_position && rows != 1U)) return false;
+    if (!wrapped) return position <= slots - rows;
+    return window != 0U &&
+        (device_position ? window - 1U : std::min(position, window - 1U)) <= slots - rows;
+}
+
+template <class VisitCache>
+[[nodiscard]] PreparedGqaCache bind_prepared_gqa_cache(const VisitCache& cache, unsigned rows,
+    unsigned position, unsigned window, unsigned* failure, bool device_position) {
+    if (!prepared_gqa_prologue_enabled() || cache.host_keys ||
+        !prepared_gqa_cache_window_admits(cache.slots, cache.wrapped, rows, position, window, device_position))
+        return {};
+    const PreparedKvDestination destination{cache.keys, cache.values, cache.slots, cache.wrapped, failure};
+    if (cache.pages) {
+        if (!prepared_gqa_paged_store_admits(cache.pages, cache.form, failure)) return {};
+        return {destination, cache.pages, cache.form};
+    }
+    return cache.form == kv::Form::bf16 && destination.admits(position) ? PreparedGqaCache{destination}
+                                                                       : PreparedGqaCache{};
+}
+
+template <class VisitCache>
+[[nodiscard]] PreparedGqaCacheLanes bind_prepared_gqa_cache_lanes(const VisitCache& cache,
+    const serve::ResidentCohortLanes& replay, unsigned* failure) {
+    if (!prepared_gqa_prologue_enabled() || cache.host_keys || cache.slots == 0U)
+        return {};
+    if (cache.pages) {
+        if (!prepared_gqa_paged_store_admits(cache.pages, cache.form, failure)) return {};
+        return {{}, {}, cache.pages, replay.plane(serve::kResidentLaneKeys, cache.pages.blocks),
+            cache.slots, cache.wrapped, failure, cache.form};
+    }
+    if (cache.form != kv::Form::bf16 || !cache.keys || !cache.values || cache.keys == cache.values) return {};
+    return {replay.plane(serve::kResidentLaneKeys, cache.keys), replay.plane(serve::kResidentLaneValues, cache.values),
+        {}, {state::kNoLanePlane, 0U}, cache.slots, cache.wrapped, nullptr};
+}
+
 // Owned by the caller of prepare and consumed by the corresponding append on
 // the same stream. A declined producer leaves the regular KV store in place.
 struct PreparedKvWrite {
     PreparedKvDestination destination{};
     bool written{};
     PreparedPagedKvDestination paged{};
+    PreparedGqaCache prologue_cache{};
+    PreparedGqaCacheLanes prologue_lanes{};
+    bool prologue_prepared{};
 };
 
 template <class VisitCache>

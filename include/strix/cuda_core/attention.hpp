@@ -261,7 +261,7 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& dims, const Pre
                                            attn::kv_grouped_rows::Pages pages, kv::Form form,
                                            std::uint32_t first, std::uint32_t rows, float* out,
                                            cudaStream_t stream, unsigned* failure, const std::uint32_t* device_position = nullptr,
-                                           PreparedPagedRowSplit row_split = {});
+                                           PreparedPagedRowSplit row_split = {}, bool kv_written = false);
 
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.
@@ -399,7 +399,7 @@ private:
                                                     const float*, __nv_bfloat16*, __nv_bfloat16*, std::uint32_t,
                                                     std::uint32_t, float*, FlashPipe, unsigned*,
                                                     PreparedProjectedAppend&, bool&);
-    friend cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend&, cudaStream_t);
+    friend cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend&, cudaStream_t, bool);
     PreparedProjectedLaunch launch_;
     AttentionDims dims_{};
     const float* q_ = nullptr;
@@ -422,7 +422,8 @@ private:
                                                        __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
                                                        float* out, FlashPipe pipe, unsigned* failure,
                                                        PreparedProjectedAppend& append, bool& declined);
-cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, cudaStream_t stream);
+cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, cudaStream_t stream,
+                                         bool kv_written = false);
 cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                             const PreparedBf16Projection& projection, const float* q,
                                             const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
@@ -466,7 +467,7 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& dims, con
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                                  cudaStream_t stream, unsigned* failure,
                                                  attn::kv_grouped_rows::DeviceLaneBlock metadata = {},
-                                                 std::span<float> split_records = {}, PreparedPagedRowSplit row_split = {});
+                                                 std::span<float> split_records = {}, PreparedPagedRowSplit row_split = {}, bool kv_written = false);
 
 // Lane-batched prepared append + attend: for every lane, the result of append_attention_prepared_bf16
 // on that lane's row alone (rows = 1 at its first_position, its cache_slots and wrapped), issued as one
@@ -491,7 +492,7 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
                                                  unsigned* failure = nullptr,
                                                  PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
                                                  unsigned multiprocessors = 0U,
-                                                 PreparedBf16EagerRowSplit row_split = {});
+                                                 PreparedBf16EagerRowSplit row_split = {}, bool kv_written = false);
 // Unsplit bidirectional blocks with one width and an independent prepared
 // ring per lane. The caller enqueues each block's K/V store before the flash.
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,

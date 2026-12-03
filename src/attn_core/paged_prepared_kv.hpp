@@ -39,6 +39,13 @@ struct AppendRows {
 
 inline constexpr unsigned kBf16Block = 128U;
 
+__device__ __forceinline__ bool store_bf16_channel(float x, std::uint16_t& dst) {
+    namespace cr = attn::cache_rows;
+    const auto bits = cr::encode(x);
+    dst = bits;
+    return cr::finite(x) && cr::finite(bits);
+}
+
 // Match the linear BF16 writer's geometry and finite check. A work-group writes
 // one whole row of one plane and resolves its destination once.
 template <class Lanes>
@@ -53,22 +60,16 @@ __global__ __launch_bounds__(kBf16Block) void store_bf16(Append a, Lanes lanes, 
     const auto* src = (value ? a.values : a.keys) + (std::size_t{first_row} + index) * width;
     auto* dst = reinterpret_cast<std::uint16_t*>(
         lane.write(a.wrapped ? a.slots : 0U, value, std::size_t{width} * sizeof(std::uint16_t)));
-    namespace cr = attn::cache_rows;
     bool finite = true;
-    for (unsigned col = threadIdx.x; col < width; col += kBf16Block) {
-        const float x = src[col];
-        const auto bits = cr::encode(x);
-        finite = finite && cr::finite(x) && cr::finite(bits);
-        dst[col] = bits;
-    }
+    for (unsigned col = threadIdx.x; col < width; col += kBf16Block)
+        finite = store_bf16_channel(src[col], dst[col]) && finite;
     if (!finite) atomicOr(a.failure, 1U);
 }
 
 enum class StorePass { validate, write, fused, hip_fused_4bit };
 
 template <kv::Form Form>
-inline constexpr bool can_fuse = Form == kv::Form::int8_token || Form == kv::Form::int4_g16 ||
-                                 Form == kv::Form::nvfp4_g16_paged;
+inline constexpr bool can_fuse = can_fuse_store(Form);
 
 struct Bf16Source {
     const float* data;
@@ -191,6 +192,39 @@ __device__ __forceinline__ void store_hip_head128(Bf16Source source, std::uint8_
 }
 #endif
 
+// A fused store is transactional at the visit owner. Validate this head before
+// touching its cache row, with the same checks from the standalone pack.
+template <kv::Form Form, bool HipFast = false, class LaneOf>
+__device__ __forceinline__ void store_fused_head(Bf16Source source, LaneOf lane, unsigned ring,
+    bool value, unsigned heads, unsigned head, unsigned dim, unsigned* failure) {
+    static_assert(can_fuse<Form>);
+    if (failed_append(failure)) return;
+    if constexpr (Form != kv::Form::int8_token && !HipFast) {
+        namespace codec = kv_pack::codec;
+        namespace cs = attn::cache_shadow;
+        const auto maximum = kv_pack::head_max(source, dim);
+        bool valid = codec::finite(maximum);
+        if constexpr (Form == kv::Form::int4_g16)
+            valid = valid && !cs::half_special(cs::Int4G16::scale_bits(codec::sf::u2f(maximum << 16U)));
+        if (!valid) {
+            if (threadIdx.x == 0U) atomicOr(failure, 1U);
+            return;
+        }
+    }
+    const rows::Row<Form> layout{heads, dim};
+    auto* row = lane().write(ring, value, layout.bytes());
+#if defined(__HIPCC__)
+    if constexpr (HipFast || Form == kv::Form::int8_token) {
+        if (HipFast || dim == 128U) {
+            store_hip_head128<Form>(source, layout.codes(row, head), layout.scales(row, head), failure);
+            return;
+        }
+    }
+#endif
+    kv_pack::pack_head<Form, true>(source, dim, layout.codes(row, head), layout.scales(row, head),
+                                  layout.outer(row, head), failure);
+}
+
 template <kv::Form Form, StorePass Pass, class Lanes>
 __global__ void store_lanes(Append a, Lanes block) {
     if constexpr (requires { block.writes(blockIdx.y); }) {
@@ -203,38 +237,13 @@ __global__ void store_lanes(Append a, Lanes block) {
     const Bf16Source source{(value ? a.values : a.keys) + offset};
     if constexpr (Pass == StorePass::validate) {
         kv_pack::pack_head<Form, false>(source, a.dim, nullptr, nullptr, nullptr, a.failure);
+    } else if constexpr (Pass == StorePass::fused || Pass == StorePass::hip_fused_4bit) {
+        store_fused_head<Form, Pass == StorePass::hip_fused_4bit>(source, [&] { return block[blockIdx.y]; },
+            a.wrapped ? a.slots : 0U, value, a.heads, head, a.dim, a.failure);
     } else {
-        if constexpr (Pass == StorePass::fused || Pass == StorePass::hip_fused_4bit) {
-            static_assert(can_fuse<Form>);
-            if (failed_append(a.failure)) return;
-            if constexpr (Form != kv::Form::int8_token && Pass != StorePass::hip_fused_4bit) {
-                namespace codec = kv_pack::codec;
-                namespace cs = attn::cache_shadow;
-                const auto maximum = kv_pack::head_max(source, a.dim);
-                bool valid = codec::finite(maximum);
-                if constexpr (Form == kv::Form::int4_g16) {
-                    // The largest group maximum bounds every group's FP16 scale.
-                    valid = valid && !cs::half_special(cs::Int4G16::scale_bits(codec::sf::u2f(maximum << 16U)));
-                }
-                if (!valid) {
-                    if (threadIdx.x == 0U) atomicOr(a.failure, 1U);
-                    return;
-                }
-            }
-        } else {
-            if (*a.failure != 0U) return;
-        }
+        if (*a.failure != 0U) return;
         const rows::Row<Form> layout{a.heads, a.dim};
         auto* row = block[blockIdx.y].write(a.wrapped ? a.slots : 0U, value, layout.bytes());
-#if defined(__HIPCC__)
-        if constexpr (Pass == StorePass::hip_fused_4bit ||
-                      (Form == kv::Form::int8_token && Pass == StorePass::fused)) {
-            if (Pass == StorePass::hip_fused_4bit || a.dim == 128U) {
-                store_hip_head128<Form>(source, layout.codes(row, head), layout.scales(row, head), a.failure);
-                return;
-            }
-        }
-#endif
         kv_pack::pack_head<Form, true>(source, a.dim, layout.codes(row, head), layout.scales(row, head),
                                       layout.outer(row, head), a.failure);
     }

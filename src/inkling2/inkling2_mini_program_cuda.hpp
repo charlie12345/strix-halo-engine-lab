@@ -6,6 +6,9 @@
 #include "exec/cuda_decode_lowering.hpp"
 #include "exec/cuda_decode_transition.hpp"
 #include "exec/cuda_expert_prefetch.hpp"
+#if defined(__CUDACC__)
+#include "exec/cuda_gqa_prologue.hpp"
+#endif
 #include "inkling2_mini_attention_prepare_device.hpp"
 #include "inkling2_mini_controller_device.hpp"
 #include "inkling2_mini_expert_layout.hpp"
@@ -700,6 +703,16 @@ private:
             lower.add_leaf(exec::cuda_decode::Bf16Round{row, elements});
             return success;
         }
+#if defined(__CUDACC__)
+        std::optional<bool> try_prologue(const attn_core::PreparedGqaGlueArgs& glue, unsigned rows,
+            std::span<const attn_core::PreparedGqaGroup> groups, const attn_core::PreparedGqaStepLanes* lanes,
+            attn_core::PreparedKvWrite* write) const {
+            auto binding = exec::cuda_decode::try_bind_prepared_gqa_prologue<Shape>(glue, rows, groups, lanes, write);
+            if (!binding) return std::nullopt;
+            lower.recipe_.native_kernel(std::move(*binding), false);
+            return success;
+        }
+#endif
         bool decode_kv_write(const attn_core::PreparedGqaGlueArgs& glue) const {
             lower.add_leaf(cuda_core::bind_prepared_kv_convolution<Shape>(glue, false));
             return success;

@@ -230,30 +230,6 @@ struct PreparedGqaWorkspace {
     float* value_tape = nullptr;
 };
 
-// Row intervals follow packed input order. Each interval has its own stream
-// position and convolution history. Dense projections cover the packed rows.
-struct PreparedGqaGroup {
-    unsigned first_position, rows;
-    float* key_history;
-    float* value_history;
-    float* key_tape = nullptr;  // optional, as in PreparedGqaWorkspace
-    float* value_tape = nullptr;
-};
-
-// Lanes of a replayed multi-request decode step (strix/state/lane_view.hpp): packed row l is ONE decode row
-// of lane l, whose position and convolution histories the device resolves from the lane columns and the slot
-// directory. The per-group stateful stages (K/V convolutions, position-scaled clips) become one launch over
-// every lane with the arithmetic of the one-row group (EXACT, batch invariant); padded lanes write no state.
-struct PreparedGqaStepLanes {
-    state::LaneView lanes;
-    state::LanePlane key_history;    // float [ConvTaps - 1][KvWidth] of this visit inside a slot
-    state::LanePlane value_history;
-    // Tapes of the raw K / V rows of this visit inside a slot ([window row][KvWidth]; state::kNoLanePlane = none):
-    // rows flagged state::kLaneTape record them (a staged window's partial commit, session::RowAppendState).
-    state::LanePlane key_tape{state::kNoLanePlane, 0U};
-    state::LanePlane value_tape{state::kNoLanePlane, 0U};
-};
-
 struct PreparedGqaRows {
     float* query;            // [row][QueryWidth]
     float* key;              // [row][KvWidth]
@@ -446,7 +422,10 @@ typename Backend::Status enqueue_prepared_gqa(
     const std::uint32_t* device_position = nullptr, std::span<const PreparedGqaGroup> groups = {},
     const PreparedGqaStepLanes* step_lanes = nullptr, PreparedKvWrite* kv_write = nullptr) {
     using Role = PreparedGqaProjection;
-    if (kv_write) kv_write->written = false;
+    if (kv_write) {
+        kv_write->written = false;
+        kv_write->prologue_prepared = false;
+    }
     const PreparedGqaGroup single{first_position, rows, work.key_history, work.value_history, work.key_tape,
                                   work.value_tape};
     if (groups.empty()) groups = {&single, 1U};
@@ -543,7 +522,7 @@ typename Backend::Status enqueue_prepared_gqa(
         glue.full = full;
         glue.relative_image = image;
         glue.position = groups[0].first_position;
-        glue.device_position = device_position;
+        glue.device_position = groups.size() == 1U ? device_position : nullptr;
         glue.query = output.query;
         glue.query_gain = weights.query_gain;
         glue.raw_keys = work.raw_keys;
@@ -566,6 +545,17 @@ typename Backend::Status enqueue_prepared_gqa(
         if (write_kv) glue.kv = kv_write->destination;
         return glue;
     };
+
+    if constexpr (requires(const PreparedGqaGlueArgs& glue) {
+        backend.try_prologue(glue, rows, groups, step_lanes, kv_write);
+    }) {
+        bool image = true;
+        if constexpr (requires { { backend.relative_bias_in_attention(rows) } -> std::convertible_to<bool>; })
+            image = !backend.relative_bias_in_attention(rows);
+        if (const auto status = backend.try_prologue(bind_glue(image, Shape::kAttentionEpsilon), rows, groups,
+                                                     step_lanes, kv_write))
+            return *status;
+    }
 
     // The full preparation glue owns the cache store when it can write the
     // slot itself. If this path declines, keep the same per-stage preparation.

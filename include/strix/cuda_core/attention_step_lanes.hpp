@@ -66,7 +66,7 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
                                                       FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr,
                                                       PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
                                                       PreparedBf16DecodePlanning planning = {},
-                                                      bool* used_bf16_output = nullptr);
+                                                      bool* used_bf16_output = nullptr, bool kv_written = false);
 
 // Paged variant over the same step columns. The owner maps the live pages
 // and publishes their tables on this stream before launching the program.
@@ -75,6 +75,6 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
                                                         const PreparedBf16LaneImages& images,
                                                         const attn::PagedStepLanes& lanes, kv::Form form,
                                                         cudaStream_t stream, unsigned* failure,
-                                                        PreparedPagedRowSplit row_split = {});
+                                                        PreparedPagedRowSplit row_split = {}, bool kv_written = false);
 
 }  // namespace strix::cuda_core

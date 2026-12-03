@@ -259,7 +259,8 @@ __device__ __forceinline__ void commit_channel(const ShortConvolution& plan, con
 // One channel of `convolve`: the rows row_first, row_first + row_step, ... below args.rows, then (Decode) the history
 // commit. One definition for the kernel below and for fused consumers that convolve channels they own in a block of
 // their own shape.
-template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false, class Ops = IncumbentOps>
+template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false, class Ops = IncumbentOps,
+          bool AllowNullHistory = false>
 __device__ __forceinline__ void convolve_channel(const ShortConvolution& plan, const Args& args, std::size_t group_width,
                                                  std::size_t channel, std::size_t row_first, std::size_t row_step) {
 #if defined(__clang__)
@@ -271,8 +272,11 @@ __device__ __forceinline__ void convolve_channel(const ShortConvolution& plan, c
         const float* projected_taps = nullptr;
         if constexpr (Dynamic) projected_taps = args.dynamic_weights + (row * plan.dynamic_groups + group) * plan.taps;
         const auto sample = [&](std::size_t lag) {
-            return lag <= row ? input_value<RoundInput>(args.input[(row - lag) * plan.channels + channel])
-                : args.history[(plan.taps - 1 - (lag - row)) * plan.channels + channel];
+            if (lag <= row) return input_value<RoundInput>(args.input[(row - lag) * plan.channels + channel]);
+            if constexpr (AllowNullHistory) {
+                if (!args.history) return 0.0F;  // padded lanes have no prior state
+            }
+            return args.history[(plan.taps - 1 - (lag - row)) * plan.channels + channel];
         };
         const auto weight = [&](std::size_t lag) {
             const float value = args.static_weights[lag * plan.channels + channel];
@@ -500,7 +504,7 @@ __device__ __forceinline__ void convolve_lane_rows(const ShortConvolution& plan,
         if (tapes) tape = args.history.tape_of(lane);
     }
     const bool writes = args.history.writes(lane);
-    float* history = args.history(lane);
+    float* history = writes ? args.history(lane) : nullptr;
     const std::size_t first_channel = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t channel_stride = std::size_t(gridDim.x) * blockDim.x;
     const float* input = args.input + std::size_t{lane} * plan.channels;

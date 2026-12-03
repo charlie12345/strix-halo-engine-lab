@@ -1,5 +1,7 @@
 #include "core/row_transforms.hpp"
+#include "attn_core/prepared_gqa.hpp"
 #include "cuda/core/prepared_kv_write.hpp"
+#include "cuda/core/prepared_gqa_glue.cuh"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/cuda_core/attention.hpp"
 #include "strix/cuda_core/norms.hpp"
@@ -202,6 +204,303 @@ void check_fused_convolution_store() {
     }
 }
 
+// These are the post-projection images. The fixture varies physical width,
+// partition and padding without changing the arithmetic producer in either arm.
+struct PrologueShape {
+    static constexpr unsigned kQueryHeads = 4U, kKvHeads = 2U, kHeadWidth = 128U;
+    static constexpr unsigned kQueryWidth = kQueryHeads * kHeadWidth, kKvWidth = kKvHeads * kHeadWidth;
+    static constexpr unsigned kRelativeWidth = 16U, kRelativeExtent = 1024U, kConvTaps = 5U;
+    static constexpr unsigned kPositionFloor = 8192U;
+    static constexpr float kPositionAlpha = 0.1F, kAttentionEpsilon = 1e-6F;
+    static constexpr float kQkClip = 0.125F, kRelativeClip = 0.25F;
+    static constexpr float kFullConvDivisor = 3.0F, kLocalConvDivisor = 2.2360679774997898F;
+};
+
+std::vector<std::uint32_t> prologue_images(bool fused, unsigned rows, bool full, bool lane_mode,
+                                          bool relative_image, bool wrapped, bool paged = false,
+                                          strix::kv::Form form = strix::kv::Form::bf16) {
+    namespace gqa = strix::attn_core;
+    namespace pk = gqa::paged_kv;
+    namespace grouped = strix::attn::kv_grouped_rows;
+    namespace state = strix::state;
+    using Shape = PrologueShape;
+    using Backend = gqa::PreparedGqaRowsDevice<Shape, cudaStream_t>;
+    constexpr unsigned qh = Shape::kQueryHeads, kh = Shape::kKvHeads, d = Shape::kHeadWidth;
+    constexpr unsigned kw = Shape::kKvWidth, rw = Shape::kRelativeWidth, re = Shape::kRelativeExtent;
+    constexpr unsigned taps = Shape::kConvTaps, history_size = (taps - 1U) * kw;
+    constexpr unsigned slots = 67U;
+    const unsigned position = full ? (rows == 1U ? 8193U : 8189U) : 63U;
+    const bool device_position = !lane_mode && rows == 1U;
+    const unsigned capacity = wrapped ? slots : position + rows;
+    constexpr unsigned stride = 2U;
+    const unsigned owners = lane_mode ? rows : 2U;
+    const unsigned block_rows = grouped::page_rows_for(form);
+    const unsigned blocks = (capacity + block_rows - 1U) / block_rows;
+    const auto row_bytes = grouped::dispatch(form, [&]<strix::kv::Form Form>() {
+        return grouped::Row<Form>{kh, d}.bytes();
+    }, std::size_t{0U});
+    const auto plane_bytes = block_rows * row_bytes;
+    const auto block_bytes = 2U * plane_bytes;
+    const std::size_t cache_size = std::size_t{owners} * capacity * kw;
+    if (lane_mode && !wrapped) throw std::logic_error("fixture lane store requires the ring");
+    device::Buffer<float> q(rows * qh * d), k(rows * kw), v(rows * kw), rk(rows * kw), rv(rows * kw);
+    device::Buffer<float> r(rows * qh * rw), logits(rows * qh * re), sinks(rows * qh);
+    device::Buffer<float> lk(taps * kw), lv(taps * kw), dk(rows * kh * taps), dv(rows * kh * taps);
+    device::Buffer<float> hk(owners * history_size), hv(owners * history_size), tk(rows * kw), tv(rows * kw);
+    device::Buffer<std::uint16_t> kg(qh * d), rg(qh * rw), rb(rw * re);
+    device::Buffer<std::uint16_t> kc(paged ? 0U : cache_size), vc(paged ? 0U : cache_size);
+    device::Buffer<std::uint8_t> pool(paged ? owners * blocks * block_bytes : 0U);
+    device::Buffer<std::uintptr_t> tables(paged ? owners * blocks : 0U);
+    device::Buffer<unsigned> failure(1), positions(rows * stride), indices(rows * stride), flags(rows * stride);
+    device::Buffer<state::SlotEntry> entries(6U * owners);
+    const auto write = []<class T>(const std::vector<T>& src, const device::Buffer<T>& dst) {
+        device::check(cudaMemcpy(dst.data(), src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+    };
+    const auto clear = [](const auto& buf, int byte) {
+        device::check(cudaMemset(buf.data(), byte, buf.span().size_bytes()), "seed");
+    };
+    const auto bf16_image = [&](const auto& buf, unsigned salt) {
+        std::vector<std::uint16_t> bits;
+        for (const float x : make_image(buf.span().size(), salt)) bits.push_back(sf::bf16_encode(x));
+        write(bits, buf);
+    };
+    bf16_image(kg, 23U);
+    bf16_image(rg, 25U);
+    bf16_image(rb, 31U);
+    unsigned salt = 33U;
+    for (const auto* buf : {&q, &rk, &rv, &r, &sinks, &lk, &lv, &dk, &dv, &hk, &hv}) {
+        auto image = make_image(buf->span().size(), salt += 7U);
+        for (auto& x : image) x *= 1.013625F;  // include FP32 bits below the BF16 boundary
+        upload(image, *buf);
+    }
+    for (const auto* buf : {&logits, &tk, &tv}) clear(*buf, 0x37);
+    if (paged) {
+        clear(pool, 0x37);
+        std::vector<std::uintptr_t> page_ptrs(tables.span().size());
+        for (std::size_t i = 0U; i < page_ptrs.size(); ++i)
+            page_ptrs[i] = reinterpret_cast<std::uintptr_t>(pool.data() + i * block_bytes);
+        write(page_ptrs, tables);
+    } else {
+        clear(kc, 0x37);
+        clear(vc, 0x37);
+    }
+    clear(failure, 0);
+    std::vector<unsigned> hp(rows * stride), hi(rows * stride), hf(rows * stride);
+    std::vector<state::SlotEntry> directory(6U * owners);
+    std::vector<gqa::PreparedGqaGroup> groups;
+    const auto pages = [&](unsigned owner) {
+        return paged ? grouped::Pages{tables.data() + std::size_t{owner} * blocks, 0U, plane_bytes, {}, block_rows}
+                     : grouped::Pages{};
+    };
+    const auto cache = [&](unsigned owner) -> gqa::PreparedGqaCache {
+        if (paged) return {{nullptr, nullptr, capacity, wrapped, failure.data()}, pages(owner), form};
+        return {{kc.data() + std::size_t{owner} * capacity * kw, vc.data() + std::size_t{owner} * capacity * kw,
+                 capacity, wrapped, nullptr}};
+    };
+    const auto group = [&](unsigned owner, unsigned first, unsigned count, unsigned base) {
+        groups.push_back({first, count, hk.data() + owner * history_size, hv.data() + owner * history_size,
+                          tk.data() + base * kw, tv.data() + base * kw, cache(owner)});
+    };
+    if (lane_mode) {
+        for (unsigned row = 0U; row < rows; ++row) {
+            // Slot zero stays isolated at every physical width. The next
+            // three rows form a taped window. Later requests use reverse
+            // slots, and the final padded lane carries a poison slot index.
+            hp[row * stride] = (full && row == 0U) ? 8193U : position + (row < 4U ? row : row * 3U);
+            hi[row * stride] = row == 0U ? 0U : row < 4U ? 1U : rows - row + 1U;
+            hf[row * stride] = state::kLaneWrites | (row == 1U ? state::kLaneTape : 0U);
+            if (rows > 4U && row == rows - 1U) {
+                hi[row * stride] = UINT32_MAX;
+                hf[row * stride] = 0U;
+            }
+        }
+        for (unsigned slot = 0U; slot < owners; ++slot) {
+            directory[slot].base = reinterpret_cast<std::uintptr_t>(hk.data() + slot * history_size);
+            directory[owners + slot].base = reinterpret_cast<std::uintptr_t>(hv.data() + slot * history_size);
+            directory[2U * owners + slot].base = reinterpret_cast<std::uintptr_t>(
+                paged ? static_cast<const void*>(pages(slot).blocks) : cache(slot).destination.keys);
+            directory[3U * owners + slot].base = reinterpret_cast<std::uintptr_t>(cache(slot).destination.values);
+            directory[4U * owners + slot].base = reinterpret_cast<std::uintptr_t>(tk.data());
+            directory[5U * owners + slot].base = reinterpret_cast<std::uintptr_t>(tv.data());
+        }
+        write(hp, positions);
+        write(hi, indices);
+        write(hf, flags);
+        write(directory, entries);
+    } else {
+        const unsigned first_rows = rows > 7U && rows < 129U ? rows / 2U : rows;
+        group(0U, device_position ? 0U : position, first_rows, 0U);
+        if (rows != first_rows) group(1U, position + 1U, rows - first_rows, first_rows);
+        if (device_position) {
+            hp[0] = position;
+            write(hp, positions);
+        }
+    }
+    const state::LaneView view{positions.data(), indices.data(), flags.data(), entries.data(), stride, owners, rows};
+    const gqa::PreparedGqaStepLanes lanes{view, {0U, 0U}, {1U, 0U}, {4U, 0U}, {5U, 0U}};
+    const auto* lane_ptr = lane_mode ? &lanes : nullptr;
+    gqa::PreparedGqaGlueArgs a{};
+    a.full = full;
+    a.relative_image = relative_image;
+    a.device_position = device_position ? positions.data() : nullptr;
+    a.query = q.data();
+    a.query_gain = kg.data();
+    a.raw_keys = rk.data();
+    a.raw_values = rv.data();
+    a.dynamic_keys = full ? dk.data() : nullptr;
+    a.dynamic_values = full ? dv.data() : nullptr;
+    a.key_convolution = lk.data();
+    a.value_convolution = lv.data();
+    a.key = k.data();
+    a.value = v.data();
+    a.relative_features = r.data();
+    a.relative_gain = rg.data();
+    a.relative_bias = rb.data();
+    a.relative_logits = logits.data();
+    a.sinks = sinks.data();
+    a.failure = failure.data();
+    a.value_rms_epsilon = Shape::kAttentionEpsilon;
+    const gqa::PreparedGqaCacheLanes lane_cache{{2U, 0U}, {3U, 0U}, pages(0U),
+        {paged ? 2U : state::kNoLanePlane, 0U}, capacity, wrapped, failure.data(), form};
+    if (fused) {
+        device::check(cuda::enqueue_prepared_gqa_glue<Shape>(a, rows, groups, lane_ptr, true, lane_cache, nullptr), "fused prologue");
+    } else {
+        const Backend backend{nullptr};
+        const strix::core::ShortConvolution plan{kw, taps, full ? kh : 0U, 1.0F,
+            full ? Shape::kFullConvDivisor : Shape::kLocalConvDivisor};
+        const auto conv = [&](float* raw, float* dynamic, const float* lag, float* out, bool key) {
+            device::check(backend.round(raw, rows * kw), "round raw");
+            if (full) device::check(backend.round(dynamic, rows * kh * taps), "round dynamic");
+            if (lane_mode) {
+                device::check(backend.convolve_lanes(plan, rows, raw, lag, full ? dynamic : nullptr,
+                    state::LaneState<float>{view, key ? lanes.key_history : lanes.value_history,
+                                            key ? lanes.key_tape : lanes.value_tape}, out), "lane convolution");
+            } else {
+                unsigned base = 0U;
+                for (const auto& g : groups) {
+                    auto* history = key ? g.key_history : g.value_history;
+                    auto* tape = key ? g.key_tape : g.value_tape;
+                    device::check(backend.store_rows(raw + base * kw, g.rows * kw, tape, false), "tape");
+                    device::check(backend.convolve(plan, g.rows, raw + base * kw, lag,
+                        full ? dynamic + base * kh * taps : nullptr, history, out + base * kw), "group convolution");
+                    base += g.rows;
+                }
+            }
+        };
+        conv(rk.data(), dk.data(), lk.data(), k.data(), true);
+        conv(rv.data(), dv.data(), lv.data(), v.data(), false);
+        const auto clip = [&](float* buf, const std::uint16_t* gain, unsigned width, float cap) {
+            if (lane_mode) {
+                device::check(backend.clip_rows(buf, gain, rows, qh, width, cap, full, positions.data(), stride), "lane clip");
+            } else {
+                unsigned base = 0U;
+                for (const auto& g : groups) {
+                    device::check(backend.clip(buf + base * qh * width, gain, g.rows, qh, width, cap, full,
+                        g.first_position, full ? a.device_position : nullptr), "group clip");
+                    base += g.rows;
+                }
+            }
+        };
+        clip(q.data(), kg.data(), d, Shape::kQkClip);
+        clip(r.data(), rg.data(), rw, Shape::kRelativeClip);
+        device::check(backend.clip(k.data(), nullptr, rows, kh, d, Shape::kQkClip, false, 0U), "K clip");
+        device::check(backend.round(v.data(), rows * kw), "round V");
+        const cuda::GroupedView layout{rows, kh, d};
+        device::check(cuda::rmsnorm_bf16(v.data(), layout, nullptr, v.data(), layout, Shape::kAttentionEpsilon,
+            nullptr), "V RMS");
+        if (relative_image)
+            device::check(backend.relative_logits(r.data(), rb.data(), logits.data(), rows, failure.data()), "bias");
+        device::check(backend.round(sinks.data(), rows * qh, failure.data()), "round sinks");
+        const auto store = [&](unsigned base, unsigned count, unsigned first, const auto& dest) {
+            const cuda::AttentionDims dims{qh, kh, d, 0.125F, dest.slots};
+            device::check(cuda::kv_store_prepared_bf16(dims, k.data() + base * kw, v.data() + base * kw,
+                reinterpret_cast<__nv_bfloat16*>(dest.keys), reinterpret_cast<__nv_bfloat16*>(dest.values),
+                first, count, wrapped, nullptr, a.device_position), "KV store");
+        };
+        const auto page_store = [&](unsigned base, unsigned count, unsigned first, grouped::Pages destination) {
+            const pk::Append append{destination, k.data() + base * kw, v.data() + base * kw, first, count,
+                                    kh, d, capacity, wrapped, failure.data()};
+            device::check(grouped::dispatch(form, [&]<strix::kv::Form Form>() {
+                if (lane_mode) {
+                    const strix::attn::PagedStepLanes page_lanes{view, lane_cache.table, pages(0U), 0U, rows};
+                    return pk::enqueue_lanes<Form>(append, page_lanes, nullptr);
+                }
+                return pk::enqueue<Form>(append, nullptr, a.device_position);
+            }, cudaErrorInvalidValue), "paged KV store");
+        };
+        if (paged && lane_mode) {
+            page_store(0U, rows, position, pages(0U));
+        } else if (lane_mode) {
+            for (unsigned row = 0U; row < rows; ++row) {
+                if (hf[row * stride] == 0U) continue;
+                const auto offset = std::size_t{hi[row * stride]} * capacity * kw;
+                store(row, 1U, hp[row * stride], gqa::PreparedKvDestination{kc.data() + offset, vc.data() + offset,
+                    capacity, wrapped, nullptr});
+            }
+        } else {
+            unsigned base = 0U;
+            for (const auto& g : groups) {
+                if (paged) page_store(base, g.rows, g.first_position, g.cache.pages);
+                else store(base, g.rows, g.first_position, g.cache.destination);
+                base += g.rows;
+            }
+        }
+    }
+    std::vector<std::uint32_t> receipt;
+    for (const auto* image : {&q, &k, &v, &r, &logits, &sinks, &hk, &hv, &tk, &tv})
+        for (const float value : download(*image)) receipt.push_back(sf::f2u(value));
+    if (paged) {
+        for (const auto value : download(pool)) receipt.push_back(value);
+    } else {
+        for (const auto* plane : {&kc, &vc})
+            for (const auto value : download(*plane)) receipt.push_back(value);
+    }
+    const auto flag = download(failure).front();
+    if (flag != 0U) throw std::runtime_error("finite prologue fixture set its failure word");
+    return receipt;
+}
+
+void check_prologue_images() {
+    const auto compare = [](unsigned rows, bool full, bool lanes, bool relative, bool wrapped, bool paged = false,
+                            strix::kv::Form form = strix::kv::Form::bf16) {
+        const auto a = prologue_images(false, rows, full, lanes, relative, wrapped, paged, form);
+        const auto b = prologue_images(true, rows, full, lanes, relative, wrapped, paged, form);
+        if (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a.front())) != 0) {
+            const auto diff = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
+            std::fprintf(stderr, "prologue rows=%u full=%d lanes=%d relative=%d wrap=%d paged=%d form=%u word=%td\n",
+                         rows, full, lanes, relative, wrapped, paged, static_cast<unsigned>(form), diff.first - a.begin());
+            throw std::runtime_error("fused prologue changed bytes");
+        }
+    };
+    for (const bool full : {false, true}) {
+        for (const unsigned rows : {1U, 8U, 32U, 64U, 65U}) {
+            compare(rows, full, false, true, true);
+            compare(rows, full, true, true, true);
+        }
+        constexpr unsigned wide_rows = 65U;
+        const auto solo = prologue_images(true, 1U, full, true, true, true);
+        const auto cohort = prologue_images(true, wide_rows, full, true, true, true);
+        using Shape = PrologueShape;
+        unsigned base = 0U;
+        for (const unsigned width : {Shape::kQueryWidth, Shape::kKvWidth, Shape::kKvWidth,
+                Shape::kQueryHeads * Shape::kRelativeWidth, Shape::kQueryHeads * Shape::kRelativeExtent,
+                Shape::kQueryHeads}) {
+            if (std::memcmp(solo.data() + base, cohort.data() + std::size_t{base} * wide_rows,
+                            std::size_t{width} * sizeof(solo.front())) != 0)
+                throw std::runtime_error("slot zero depends on cohort width");
+            base += width;
+        }
+        compare(33U, full, false, false, true);
+        for (const auto form : {strix::kv::Form::bf16, strix::kv::Form::nvfp4_g16_paged,
+                                strix::kv::Form::int4_g16, strix::kv::Form::int8_token}) {
+            compare(12U, full, false, true, true, true, form);
+            compare(65U, full, true, true, true, true, form);
+        }
+        compare(2048U, full, false, true, false);
+    }
+    std::puts("prepared-kv-view: fused prologue memcmp PASS");
+}
+
 void same(const std::vector<float>& expected, const std::vector<float>& actual, const char* label) {
     if (expected.size() != actual.size() ||
         std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) != 0)
@@ -211,6 +510,7 @@ void same(const std::vector<float>& expected, const std::vector<float>& actual, 
 }  // namespace
 
 int main() try {
+    check_prologue_images();
     const auto k = make_image(kRows * kDim, 7U);
     const auto v = make_image(kRows * kDim, 31U);
     const auto qk = widened_reference(k);

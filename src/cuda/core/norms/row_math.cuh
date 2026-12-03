@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cuda_runtime.h>
+#include "../common.cuh"
 
 namespace strix::cuda::core::row_math {
 
@@ -20,3 +20,16 @@ __device__ __forceinline__ float rotate_half(float x, float partner, float cosin
 // changes operand loading and register allocation in the fused chain.
 #define STRIX_CUDA_RMS_INVERSE_RN(square_sum, width, epsilon) \
     __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn((square_sum), (width)), (epsilon))))
+
+namespace strix::cuda::core::row_math {
+
+// The gain-free D128 norm's 256-lane body, including 128 zero lanes.
+// Keep the square, warp butterfly, ordered warp fold and BF16 boundary.
+__device__ __forceinline__ float rms_bf16_head128(float x, float epsilon, float* warp_squares) {
+    const float part = __fadd_rn(0.0F, __fmul_rn(x, x));
+    const float sum = ::strix::cuda_core::block_sum256<false>(part, warp_squares);
+    const float inverse = STRIX_CUDA_RMS_INVERSE_RN(sum, 128.0F, epsilon);
+    return __bfloat162float(__float2bfloat16_rn(__fmul_rn(x, inverse)));
+}
+
+}  // namespace strix::cuda::core::row_math

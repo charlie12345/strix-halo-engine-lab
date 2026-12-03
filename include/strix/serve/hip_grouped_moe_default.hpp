@@ -173,8 +173,7 @@ inline void report_hip_moe_default(const HipGroupedMoeDecision& d, std::string_v
                                    profile::DeclineOrigin origin, std::ostream& out) {
     out << "strix-hip-moe-default identity=" << d.identity;
     if (!d.decline.empty()) out << " decline=" << d.decline;
-    out << '
-';
+    out << '\n';
     if (!d.decline.empty())
         profile::record_decline({.lever = std::string(lever), .requested = std::string(requested),
                                  .effective = d.identity, .origin = origin, .regime = {}, .reason = d.decline},

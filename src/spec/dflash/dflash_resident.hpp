@@ -1959,12 +1959,24 @@ private:
 #endif
             transform<true>(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
-        transform<true>(std::size_t{k} * 64U, MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, 16U, K, mid_values_.data(),
-                  mid_ids_.data()}, stream_, "DFlash top-k merge");
-        transform<true>(std::size_t{k} * 4U, MergeTop{mid_values_.data(), mid_ids_.data(), 64U, 16U, K, top_values_.data(),
-                  top_ids_.data()}, stream_, "DFlash top-k merge");
-        transform<true>(k, MergeTop{top_values_.data(), top_ids_.data(), 4U, 4U, K, unary_.data(), cand_.data()}, stream_,
-                  "DFlash top-k merge");
+        using Tail = TopMergeTail;
+        transform<true>(std::size_t{k} * Tail::inputs,
+            MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, Tail::fan, K, mid_values_.data(), mid_ids_.data()},
+            stream_, "DFlash top-k merge");
+#if defined(__HIPCC__)
+        static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", false, EnvFlagMatch::exact);
+        if (fused && k != 0U && k <= exec::kResidentDraftVerifyRows) {
+            top_merge_tail_kernel<32U><<<k, 32, 0, stream_>>>(Tail{
+                mid_values_.data(), mid_ids_.data(), K, unary_.data(), cand_.data()});
+            device_ops::check(hipGetLastError(), "DFlash top-k tail");
+            return;
+        }
+#endif
+        transform<true>(std::size_t{k} * Tail::local_lists,
+            MergeTop{mid_values_.data(), mid_ids_.data(), Tail::inputs, Tail::fan, K, top_values_.data(), top_ids_.data()},
+            stream_, "DFlash top-k merge");
+        transform<true>(k, MergeTop{top_values_.data(), top_ids_.data(), Tail::local_lists, Tail::local_lists, K,
+                                  unary_.data(), cand_.data()}, stream_, "DFlash top-k merge");
     }
 
     [[nodiscard]] auto validated_taps(std::uint64_t position) const {

@@ -5,6 +5,7 @@
 //            f16 group-scale route, interleaved (GPU);
 //   --bench-split: attention shapes for S=1/2/4, interleaved and including the reduce launch.
 //   --bench-projections: singleton attention shapes at S=1, with exact comparison to the incumbent kernel.
+//   --bench-short: attention shapes at 1/4/8 rows, with exact comparison to the incumbent kernel.
 //   --bench-cohort: batched attention shapes at C8/C32/C64, using the cohort's M16/M32 selector.
 //   --pack PATH [--limit N]: every strix.sp4t entry of a real Strix lowbit pack, device rows == host decode of its bytes.
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -269,8 +270,8 @@ void check_grouped(std::mt19937& rng) {
     hip_check(core::enqueue_resident_q8_projections<capacity>(dx.data, k, 1U, projections, nullptr, arithmetic),
               "SP4 singleton grouped tails");
     for (std::size_t p = 0U; p < tails.size(); ++p) {
-        // A two-row launch uses the incumbent even when the singleton candidate is enabled.
-        hip_check(core::enqueue_resident_q8_rows(views[p], tails[p], dx.data, rows,
+        // A full tile always uses the incumbent, including with the short-wave switch enabled.
+        hip_check(core::enqueue_resident_q8_rows(views[p], tails[p], dx.data, 16U,
                                                  single[p]->data, nullptr, arithmetic), "SP4 tail reference");
         std::vector<float> singleton(tails[p]), reference(tails[p]);
         grouped[p]->download(singleton);
@@ -425,7 +426,7 @@ void bench(std::mt19937& rng) {
     }
 }
 
-enum class ProjectionBench { split, singleton, cohort };
+enum class ProjectionBench { split, singleton, short_rows, cohort };
 
 void bench_projections(std::mt19937& rng, ProjectionBench mode) {
     namespace tile = core::f16_tile_gemm;
@@ -434,6 +435,7 @@ void bench_projections(std::mt19937& rng, ProjectionBench mode) {
     constexpr std::array shapes{Shape{3072U, 2304U}, Shape{2304U, 3072U}, Shape{1024U, 2304U}, Shape{2048U, 2304U},
                                 Shape{5120U, 2304U}, Shape{63U, 128U}};
     constexpr std::array split_rows{1U, 4U, 16U};
+    constexpr std::array wave_rows{1U, 4U, 8U};
     constexpr std::array cohort_rows{8U, 32U, 64U};
     constexpr unsigned capacity = 10U;
     constexpr std::size_t working_set = 64U * 1024U * 1024U;
@@ -443,13 +445,16 @@ void bench_projections(std::mt19937& rng, ProjectionBench mode) {
     hip_check(hipEventCreate(&stop), "split stop event");
     const bool cohort = mode == ProjectionBench::cohort;
     const bool singleton = mode == ProjectionBench::singleton;
+    const bool short_rows = mode == ProjectionBench::short_rows;
     const bool split = mode == ProjectionBench::split;
     const auto bench_shapes = std::span(shapes).first(split ? 4U : shapes.size());
-    const std::span<const unsigned> bench_rows = cohort ? std::span<const unsigned>{cohort_rows} :
-        std::span(split_rows).first(singleton ? 1U : split_rows.size());
+    std::span<const unsigned> bench_rows = split_rows;
+    if (singleton) bench_rows = bench_rows.first(1U);
+    if (short_rows) bench_rows = wave_rows;
+    if (cohort) bench_rows = cohort_rows;
     const auto bench_slices = std::span(slices).first(split ? slices.size() : 1U);
     const auto max_rows = bench_rows.back();
-    const char* label = cohort ? "sp4 cohort" : singleton ? "sp4 projection" : "sp4 split";
+    const char* label = cohort ? "sp4 cohort" : split ? "sp4 split" : "sp4 projection";
     for (const auto& [n, k] : bench_shapes) {
         const auto row_bytes = S::row_bytes(k);
         std::vector<std::uint8_t> bytes(n * row_bytes);
@@ -496,16 +501,16 @@ void bench_projections(std::mt19937& rng, ProjectionBench mode) {
                 hip_check(hipDeviceSynchronize(), "SP4 split sync");
                 std::vector<float> got(rows * n);
                 output.download(got);
-                if (singleton) {
+                if (singleton || short_rows) {
                     STRIX_HIP_LAUNCH(Rdna3Layout, small::sp4_kernel<1U, capacity, true><<<panels, 128>>>(
                         input.data, rows, k, row_bytes, group, outer));
                     hip_check(hipGetLastError(), "SP4 incumbent launch");
-                    std::vector<float> incumbent(n);
+                    std::vector<float> incumbent(rows * n);
                     output.download(incumbent);
                     if (std::memcmp(got.data(), incumbent.data(), incumbent.size() * sizeof(float)) != 0)
-                        throw std::runtime_error("SP4 singleton projection differs from the incumbent");
+                        throw std::runtime_error("SP4 short projection differs from the incumbent");
                     std::cout << "sp4 projection bitwise PASS n=" << n << " k=" << k
-                              << " single_wave=" << small::sp4_single_wave(rows, panels) << '\n';
+                              << " rows=" << rows << " single_wave=" << small::sp4_single_wave(rows, panels) << '\n';
                 }
                 for (const auto column : columns)
                     for (unsigned row = 0U; row < rows; ++row) {
@@ -565,6 +570,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bench-projections") {
             bench_projections(rng, ProjectionBench::singleton);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-short") {
+            bench_projections(rng, ProjectionBench::short_rows);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bench-cohort") {

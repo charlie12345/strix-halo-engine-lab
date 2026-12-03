@@ -60,6 +60,19 @@ void staged_top_k(const std::vector<float>& logits, unsigned rows, unsigned voca
     values.assign(std::size_t{rows} * k, 0.0F);
     ids.assign(values.size(), 0U);
     run(rows, MergeTop{a.data(), ai.data(), 4U, 4U, k, values.data(), ids.data()});
+
+    std::vector<float> fused_values(values.size());
+    std::vector<std::uint32_t> fused_ids(ids.size());
+    const TopMergeTail tail{b.data(), bi.data(), k, fused_values.data(), fused_ids.data()};
+    for (unsigned row = 0U; row < rows; ++row) {
+        std::array<float, TopMergeTail::local_lists * kMaxTopK> local_values;
+        std::array<std::uint32_t, TopMergeTail::local_lists * kMaxTopK> local_ids;
+        for (unsigned part = 0U; part < TopMergeTail::local_lists; ++part)
+            tail.intermediate(row, part, local_values.data(), local_ids.data());
+        tail.finish(row, local_values.data(), local_ids.data());
+    }
+    expect(fused_ids == ids && std::memcmp(fused_values.data(), values.data(), values.size() * sizeof(float)) == 0,
+           "fused top-k tail preserves every staged id and value bit");
 }
 
 void test_block_row_window() {

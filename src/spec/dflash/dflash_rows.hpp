@@ -230,6 +230,43 @@ struct MergeTop {
     }
 };
 
+// The two final levels may keep their four intermediate lists in block-local storage.
+struct TopMergeTail {
+    static constexpr unsigned fan = 16U;
+    static constexpr unsigned inputs = kTopChunks / fan;
+    static constexpr unsigned local_lists = inputs / fan;
+
+    const float* in_values;
+    const std::uint32_t* in_ids;
+    unsigned k;
+    float* out_values;
+    std::uint32_t* out_ids;
+
+    STRIX_DFLASH_HD void intermediate(std::size_t row, unsigned part, float* values, std::uint32_t* ids) const {
+        const auto offset = row * inputs * k;
+        MergeTop{in_values + offset, in_ids + offset, inputs, fan, k, values, ids}(part);
+    }
+
+    STRIX_DFLASH_HD void finish(std::size_t row, const float* values, const std::uint32_t* ids) const {
+        const auto offset = row * k;
+        MergeTop{values, ids, local_lists, local_lists, k, out_values + offset, out_ids + offset}(0U);
+    }
+};
+
+#if defined(__HIPCC__)
+template <unsigned Threads>
+__global__ __launch_bounds__(Threads) void top_merge_tail_kernel(TopMergeTail tail) {
+    static_assert(Threads >= TopMergeTail::local_lists);
+    // Each lane owns its list until the final reader crosses the block barrier.
+    __shared__ float values[TopMergeTail::local_lists * kMaxTopK];
+    __shared__ std::uint32_t ids[TopMergeTail::local_lists * kMaxTopK];
+    if (threadIdx.x < TopMergeTail::local_lists)
+        tail.intermediate(blockIdx.x, threadIdx.x, values, ids);
+    __syncthreads();
+    if (threadIdx.x == 0U) tail.finish(blockIdx.x, values, ids);
+}
+#endif
+
 // Embedding rows of the block: row 0 the anchor, the others the fill token (BF16 table rows widened).
 struct EmbedBlock {
     const std::uint16_t* table;  // [vocab][width] BF16

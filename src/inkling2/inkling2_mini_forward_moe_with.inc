@@ -35,6 +35,7 @@
         route::Output planned{
             values.last(assignments).data(), combine, descriptors_->data(), descriptors_->data() + tiles_,
             tile_count, flags_.data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, block_scaled_decode ? tiles_ : count,
+            route::prefill_publication(chunk_kind_ == MiniAppendKind::prefill),
         };
         const auto router = weights_.bf16(mini_layer_parameter(layer, "mlp.gate.weight"));
         const auto bias = weights_.f32(mini_layer_parameter(layer, "mlp.gate.bias"));

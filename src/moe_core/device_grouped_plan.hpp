@@ -1,6 +1,7 @@
 #pragma once
 
 #include "moe_core/grouped_microscaled_rows.hpp"
+#include "strix/env_flags.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,14 @@ struct CsrTables {
     unsigned* slots;    // [rows * top_k], original token-major route slot
 };
 
+enum class Publication { separate, scatter };
+
+inline Publication prefill_publication(bool prefill) {
+    if (!prefill) return Publication::separate;
+    static const bool enabled = envcfg::flag("STRIX_MOE_PREFILL_CSR_PUBLISH", false);
+    return enabled ? Publication::scatter : Publication::separate;
+}
+
 struct Output {
     float* assignment_weights;  // [rows * top_k], expert-major
     unsigned* combine_rows;     // [rows * top_k], token-major in ascending expert order
@@ -33,6 +42,7 @@ struct Output {
     unsigned* tile_count;
     unsigned* failure;
     unsigned tile_capacity;
+    Publication publication = Publication::separate;
 };
 
 struct Workspace {
@@ -88,6 +98,47 @@ inline bool fits(const Args& a) {
            std::uint64_t(a.rows) * a.top_k <= max_fp32 / std::max(w.hidden, 2U * w.intermediate);
 }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_GROUPED_PLAN_HD __host__ __device__ __forceinline__
+#else
+#define STRIX_GROUPED_PLAN_HD inline
+#endif
+
+// Both publication paths write the same expert-major weight and token-major
+// inverse permutation. The scatter already has the source and destination.
+template<unsigned TopK>
+STRIX_GROUPED_PLAN_HD void publish_assignment(const Args& a, unsigned assignment, unsigned row, unsigned slot,
+                                              unsigned expert) {
+    const auto at = std::size_t(row) * TopK;
+    unsigned rank = 0U;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+    for (unsigned i = 0; i < TopK; ++i) rank += a.ids[at + i] < expert ? 1U : 0U;
+    a.out.assignment_weights[assignment] = a.weights[at + slot];
+    a.out.combine_rows[at + rank] = assignment;
+}
+
+// Descriptors depend on the scan's expert counts, never on a scatter store.
+STRIX_GROUPED_PLAN_HD void publish_tile(const Args& a, unsigned tile) {
+    const unsigned expert = a.csr.experts[tile];
+    const unsigned base = a.csr.begins[tile];
+    const unsigned remaining = a.csr.offsets[expert + 1U] - base;
+    const unsigned count = remaining < a.rows_per_tile ? remaining : a.rows_per_tile;
+    const auto& weights = a.matrices[expert];
+    const auto hidden = a.workspace.hidden;
+    const auto intermediate = a.workspace.intermediate;
+    const unsigned gate_width = 2U * intermediate;
+    const auto input_offset = std::size_t(base) * hidden;
+    const auto activation_offset = std::size_t(base) * intermediate;
+    a.out.gate_up[tile] = {weights.gate_up, a.workspace.bf16 + input_offset,
+        a.workspace.fp32 + std::size_t(base) * gate_width, hidden, gate_width, count};
+    a.out.down[tile] = {weights.down, a.workspace.bf16 + activation_offset,
+        a.workspace.fp32 + input_offset, intermediate, hidden, count};
+}
+
+#undef STRIX_GROUPED_PLAN_HD
+
 }  // namespace strix::moe_core::device_grouped
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -141,6 +192,24 @@ struct CsrPolicy {
     }
 };
 
+template<unsigned Experts, unsigned TopK>
+struct PublishingCsrPolicy : CsrPolicy<Experts, TopK> {
+    __device__ static bool publish(const Args& a) { return *a.out.failure == 0U; }
+    __device__ static void publish_assignment(const Args& a, unsigned destination, unsigned row, unsigned slot,
+                                              unsigned expert) {
+        device_grouped::publish_assignment<TopK>(a, destination, row, slot, expert);
+    }
+    __device__ static void publish_tiles(const Args& a) {
+        const unsigned count = *a.out.tile_count;
+        const unsigned stride = gridDim.x * blockDim.x;
+        for (unsigned tile = blockIdx.x * blockDim.x + threadIdx.x; tile < count; tile += stride)
+            publish_tile(a, tile);
+    }
+};
+
+// One thread owns one assignment and, if present, one descriptor. The stream
+// dependency on completed CSR scatter makes both device-resident permutations
+// deterministic and avoids a host read of the number of live tiles.
 template<unsigned TopK>
 __device__ __forceinline__ void write_assignment(const Args& a, unsigned assignment,
                                                  unsigned row, unsigned slot, unsigned expert) {
@@ -319,6 +388,9 @@ cudaError_t enqueue(const Args& a, std::span<unsigned> scratch, cudaStream_t str
     using Plan = Planner<Experts, TopK>;
     if (!fits(a) || a.experts != Experts || a.top_k != TopK ||
         scratch.size() < Plan::scratch_bytes(a.rows) / sizeof(unsigned)) return invalid_value;
+    if (a.out.publication == Publication::scatter)
+        return Plan::template enqueue<PublishingCsrPolicy<Experts, TopK>>(
+            a, a.rows, Experts, TopK, a.rows_per_tile, scratch.data(), stream);
 #if defined(__HIPCC__)
     using HistogramPlan = device_plan::PackedPlan<CsrPolicy<Experts, TopK, true>>;
     static_assert(Plan::kHead == HistogramPlan::kHead && Plan::kSpan == HistogramPlan::kSpan);

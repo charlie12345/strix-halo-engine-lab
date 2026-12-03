@@ -24,7 +24,11 @@
 #include "../../moe_core/grouped_tall_plan.hpp"
 #include "native_mma.hpp"
 
+#include <array>
+
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+#include "launch_smem.hpp"
+#include "strix/env_flags.hpp"
 #define STRIX_MMA_TILE_HD __host__ __device__ __forceinline__
 #else
 #define STRIX_MMA_TILE_HD inline
@@ -358,12 +362,17 @@ struct ProjectionChoice {
     tall::FormId tall_id{};
 };
 
+constexpr bool needs_tall_budget(const view::Args& args) {
+    return args.schedule == view::Schedule::tall || (args.schedule == view::Schedule::automatic &&
+        (args.max_tile_rows > kRowsPerTile || output_tile(args.outputs, args.max_tile_rows) == kTileOutputs));
+}
+
 template<class SharedBudget>
 inline ProjectionChoice choose_projection(const view::Args& args, bool nvfp4, SharedBudget shared_budget) {
     const bool tile = output_tile(args.outputs, args.max_tile_rows) == kTileOutputs;
     const bool wide = args.max_tile_rows > kRowsPerTile;
     if (wide && args.schedule != view::Schedule::automatic && args.schedule != view::Schedule::tall) return {};
-    if (args.schedule == view::Schedule::tall || (args.schedule == view::Schedule::automatic && tile) || wide) {
+    if (needs_tall_budget(args)) {
         tall::FormId id{};
         if (tall::resolve(args, nvfp4, shared_budget(), id))
             return {ProjectionKind::tall, tall_projection_launch(args, nvfp4, id), id};
@@ -508,8 +517,7 @@ __global__ __launch_bounds__(TileShape<MBlocks, OutputTile>::kThreads, Shift ? 4
 }
 
 template<packed::MatrixFormat Format, unsigned MBlocks, unsigned OutputTile>
-inline cudaError_t launch_form(const view::Args& args, cudaStream_t stream) {
-    const auto shape = projection_launch<MBlocks, OutputTile>(args);
+inline cudaError_t launch_form(const view::Args& args, cudaStream_t stream, const device::LaunchGeometry& shape) {
     if constexpr (Format == packed::MatrixFormat::nvfp4) {
         if (args.decode == view::Decode::shift) {
             projection<Format, MBlocks, OutputTile, true><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args);
@@ -787,60 +795,121 @@ __global__ __launch_bounds__(tall::form(Id).threads(), 1) void projection_tall(v
     }
 }
 
-// Per-block shared bytes the current device grants on opt-in (0 when it cannot be read).
-inline std::size_t shared_budget() {
-    int device = 0, bytes = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0U;
+namespace launch_smem = ::strix::cuda_core::launch_smem;
+
+inline cudaError_t query_shared_budget(int& bytes) {
+    int device = 0;
+    if (const auto status = cudaGetDevice(&device); status != cudaSuccess) return status;
+    return cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+}
+
+struct SharedBudget {
+    launch_smem::Context context;
+    int bytes = 0;
+
+    // The projected shapes use the same device limit in every model visit.
+    void load() {
+        static const bool cache = envcfg::flag("STRIX_CUDA_GROUPED_TALL_PLAN_CACHE", false);
+        if (cache) context = launch_smem::current_context();
+        if (launch_smem::context_value(context, nullptr, query_shared_budget, bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            context.reset();
+            bytes = 0;
+        }
     }
-    return static_cast<std::size_t>(bytes);
+};
+
+struct ProjectionPlanKey {
+    launch_smem::Context context;
+    unsigned inputs, outputs, row_bound;
+    view::Schedule schedule;
+    bool nvfp4;
+
+    bool operator==(const ProjectionPlanKey&) const = default;
+};
+
+// Reuse fixed launch dimensions across visits and requests in one context.
+// The live descriptor bound is a launch parameter, independent of the form.
+inline ProjectionChoice resolve_projection(const view::Args& args, bool nvfp4, SharedBudget budget) {
+    const auto resolve = [&] {
+        return choose_projection(args, nvfp4, [&] { return budget.bytes > 0 ? static_cast<std::size_t>(budget.bytes) : 0U; });
+    };
+    if (!budget.context || budget.bytes <= 0) return resolve();
+    struct Entry {
+        ProjectionPlanKey key{};
+        ProjectionChoice choice{};
+    };
+    thread_local std::array<Entry, 8U> plans{};
+    thread_local std::size_t next = 0;
+    const ProjectionPlanKey key{budget.context, args.inputs, args.outputs, args.max_tile_rows, args.schedule, nvfp4};
+    for (const auto& entry : plans) {
+        if (entry.key == key) {
+            auto choice = entry.choice;
+            choice.geometry.blocks[2] = args.count;
+            return choice;
+        }
+    }
+    const auto choice = resolve();
+    plans[next] = {key, choice};
+    next = (next + 1U) % plans.size();
+    return choice;
 }
 
 template<packed::MatrixFormat Format, tall::FormId Id>
-inline cudaError_t launch_tall_form(const view::Args& args, cudaStream_t stream) {
-    constexpr tall::Form F = tall::form(Id);
-    const auto shape = tall_projection_launch(args, Format == packed::MatrixFormat::nvfp4, Id);
+inline cudaError_t launch_tall_form(const view::Args& args, cudaStream_t stream, SharedBudget budget,
+                                    const device::LaunchGeometry& shape) {
     auto* kernel = projection_tall<Format, Id, false>;
     if constexpr (Format == packed::MatrixFormat::nvfp4)
         if (args.decode == view::Decode::shift) kernel = projection_tall<Format, Id, true>;
     const unsigned shared = shape.shared_bytes;
-    if constexpr (F.staged_scales) {
-        // The opt-in attribute belongs to the specialization, not the stream. Never lower it
-        // to a request's K-dependent extent: another host thread may be launching a wider K.
-        // Use the same ceiling on every call, including after a CUDA context reset.
-        int device = 0, optin = 0;
-        cudaFuncAttributes attributes{};
-        if (const auto status = cudaGetDevice(&device); status != cudaSuccess) return status;
-        if (const auto status = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-            status != cudaSuccess) return status;
-        if (const auto status = cudaFuncGetAttributes(&attributes, kernel); status != cudaSuccess) return status;
-        if (optin <= 0 || attributes.sharedSizeBytes >= static_cast<std::size_t>(optin))
-            return cudaErrorInvalidValue;
-        const int ceiling = optin - static_cast<int>(attributes.sharedSizeBytes);
-        if (shared > static_cast<unsigned>(ceiling)) return cudaErrorInvalidValue;
-        if (attributes.maxDynamicSharedSizeBytes != ceiling) {
-            if (const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ceiling);
-                status != cudaSuccess) return status;
+    const auto symbol = reinterpret_cast<const void*>(kernel);
+    const auto configure = [&](int& ceiling) {
+        if constexpr (tall::form(Id).staged_scales) {
+            // A K-dependent launch uses the same ceiling for every K in a
+            // context. Each launch still checks its requested dynamic bytes.
+            int optin = budget.bytes;
+            if (!budget.context)
+                if (const auto status = query_shared_budget(optin); status != cudaSuccess) return status;
+            cudaFuncAttributes attributes{};
+            if (const auto status = cudaFuncGetAttributes(&attributes, kernel); status != cudaSuccess) return status;
+            if (optin <= 0 || attributes.sharedSizeBytes >= static_cast<std::size_t>(optin))
+                return cudaErrorInvalidValue;
+            ceiling = optin - static_cast<int>(attributes.sharedSizeBytes);
+            if (shared > static_cast<unsigned>(ceiling)) return cudaErrorInvalidValue;
+            if (attributes.maxDynamicSharedSizeBytes == ceiling) return cudaSuccess;
+        } else {
+            // Direct scales use a fixed dynamic extent for the specialization.
+            ceiling = static_cast<int>(shared);
         }
-    } else {
-        if (const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                     static_cast<int>(shared)); status != cudaSuccess) return status;
-    }
+        return launch_smem::set_ceiling(symbol, ceiling);
+    };
+    int ceiling = 0;
+    if (const auto status = launch_smem::context_value(budget.context, symbol, configure, ceiling); status != cudaSuccess)
+        return status;
+    if (shared > static_cast<unsigned>(ceiling)) return cudaErrorInvalidValue;
     kernel<<<shape.template grid<dim3>(), shape.template block<dim3>(), shared, stream>>>(args);
     return cudaGetLastError();
 }
 
+template<packed::MatrixFormat Format, tall::FormId Id>
+inline cudaError_t launch_tall_form(const view::Args& args, cudaStream_t stream) {
+    return launch_tall_form<Format, Id>(args, stream, {},
+                                        tall_projection_launch(args, Format == packed::MatrixFormat::nvfp4, Id));
+}
+
 // The forms select() returns; the bench instantiates the others through launch_tall_form.
 template<packed::MatrixFormat Format>
-inline cudaError_t launch_tall(tall::FormId id, const view::Args& args, cudaStream_t stream) {
-    switch (id) {
-    case tall::FormId::r128_k32_s4: return launch_tall_form<Format, tall::FormId::r128_k32_s4>(args, stream);
-    case tall::FormId::r64_k32_s4: return launch_tall_form<Format, tall::FormId::r64_k32_s4>(args, stream);
+inline cudaError_t launch_tall(const ProjectionChoice& choice, const view::Args& args, cudaStream_t stream,
+                               SharedBudget budget) {
+    switch (choice.tall_id) {
+    case tall::FormId::r128_k32_s4:
+        return launch_tall_form<Format, tall::FormId::r128_k32_s4>(args, stream, budget, choice.geometry);
+    case tall::FormId::r64_k32_s4:
+        return launch_tall_form<Format, tall::FormId::r64_k32_s4>(args, stream, budget, choice.geometry);
     case tall::FormId::r128_k32_s4_direct:
-        return launch_tall_form<Format, tall::FormId::r128_k32_s4_direct>(args, stream);
-    case tall::FormId::r256_k32_s3: return launch_tall_form<Format, tall::FormId::r256_k32_s3>(args, stream);
+        return launch_tall_form<Format, tall::FormId::r128_k32_s4_direct>(args, stream, budget, choice.geometry);
+    case tall::FormId::r256_k32_s3:
+        return launch_tall_form<Format, tall::FormId::r256_k32_s3>(args, stream, budget, choice.geometry);
     default: return cudaErrorInvalidValue;
     }
 }
@@ -853,11 +922,15 @@ inline cudaError_t launch_tall(tall::FormId id, const view::Args& args, cudaStre
 template<packed::MatrixFormat Format>
 inline cudaError_t launch(const view::Args& args, cudaStream_t stream) {
     if (!fits(args)) return cudaErrorInvalidValue;
-    const auto choice = choose_projection(args, Format == packed::MatrixFormat::nvfp4, detail::shared_budget);
+    detail::SharedBudget budget;
+    if (needs_tall_budget(args)) budget.load();
+    const auto choice = detail::resolve_projection(args, Format == packed::MatrixFormat::nvfp4, budget);
     switch (choice.kind) {
-    case ProjectionKind::tall: return detail::launch_tall<Format>(choice.tall_id, args, stream);
-    case ProjectionKind::tile: return detail::launch_form<Format, native_mma::kTileMBlocks, kTileOutputs>(args, stream);
-    case ProjectionKind::decode: return detail::launch_form<Format, native_mma::kDecodeMBlocks, kDecodeOutputs>(args, stream);
+    case ProjectionKind::tall: return detail::launch_tall<Format>(choice, args, stream, budget);
+    case ProjectionKind::tile:
+        return detail::launch_form<Format, native_mma::kTileMBlocks, kTileOutputs>(args, stream, choice.geometry);
+    case ProjectionKind::decode:
+        return detail::launch_form<Format, native_mma::kDecodeMBlocks, kDecodeOutputs>(args, stream, choice.geometry);
     default: return cudaErrorInvalidValue;
     }
 }

@@ -21,6 +21,7 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #include "core/row_transforms.hpp"
+#include "strix/env_flags.hpp"
 #endif
 
 namespace strix::attn_core {
@@ -775,6 +776,50 @@ constexpr core::ShortConvolution prepared_gqa_post_convolution_plan() {
     return {Shape::kHiddenWidth, Shape::kConvTaps, 0U, 1.0F, Shape::kLocalConvDivisor};
 }
 inline constexpr bool kPreparedGqaPostConvolutionRound = true;
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+namespace detail {
+
+template <bool ConvolutionFirst, bool RoundSum>
+struct PostConvolutionResidual {
+    const float* residual;
+
+    __device__ void operator()(float* output, std::size_t index, float value) const {
+        const float carry = residual[index];
+        const auto sum = ConvolutionFirst ? __fadd_rn(value, carry) : __fadd_rn(carry, value);
+        if constexpr (RoundSum) output[index] = attn::group_indexer::bf16_round(sum);
+        else output[index] = sum;
+    }
+};
+
+}  // namespace detail
+
+// The convolution's intermediate is consumed at its BF16 store boundary.
+// The residual add keeps its own rounding, including its nonfinite handling.
+// Sum may exactly alias residual. Input, lag weights and history are separate planes.
+template <class Shape>
+std::optional<core::pointwise::Status> try_prepared_gqa_prefill_post_residual(
+    bool prefill, const float* weights, std::span<const float> input, std::span<float> history,
+    std::span<const float> residual, std::span<float> sum, bool convolution_first, bool round_sum,
+    core::pointwise::Stream stream) {
+    if (!prefill || input.size() <= Shape::kHiddenWidth) return std::nullopt;
+    static const bool enabled = envcfg::flag("STRIX_PREFILL_POST_CONV_RESIDUAL", false);
+    if (!enabled) return std::nullopt;
+    constexpr auto plan = prepared_gqa_post_convolution_plan<Shape>();
+    const auto rows = input.size() / plan.channels;
+    if (input.size() % plan.channels != 0U || rows > Shape::kMaxContext ||
+        history.size() != (plan.taps - 1U) * plan.channels || residual.size() != input.size() || sum.size() != input.size())
+        return core::pointwise::invalid;
+    const core::causal_conv::Args args{rows, input.data(), weights, nullptr, history.data(), sum.data()};
+    const auto launch = [&]<bool ConvolutionFirst, bool RoundSum>() {
+        return core::causal_conv::launch_prefill_store<kPreparedGqaPostConvolutionRound, core::causal_conv::OrderedOps>(
+            plan, args, detail::PostConvolutionResidual<ConvolutionFirst, RoundSum>{residual.data()}, stream);
+    };
+    if (convolution_first)
+        return round_sum ? launch.template operator()<true, true>() : launch.template operator()<true, false>();
+    return round_sum ? launch.template operator()<false, true>() : launch.template operator()<false, false>();
+}
+#endif
 
 template <class Shape, class Backend>
 typename Backend::Status enqueue_prepared_gqa_post_convolution(

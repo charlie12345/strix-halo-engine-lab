@@ -9,11 +9,17 @@
 //           128 experts per token, random routes),
 //           the incumbent staged schedule against each tall form, interleaved, medians of 15; bitwise check of every arm.
 #include "cuda/core/mma_tile.cuh"
+#include "attn_core/prepared_gqa.hpp"
+#include "core/residual_mix.hpp"
+#include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/grouped_tall_plan.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +27,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -122,7 +129,7 @@ void fixture_case(const Case& c, view::Decode decode, std::mt19937& rng) {
         code = !Operand::kNvfp4 && (bits & 0x7fU) == 0x7fU ? static_cast<std::uint8_t>(bits - 1U) : bits;
     }
     for (auto& scale : h_scales) {
-        const unsigned r = rng() % 1000U;
+        const auto r = rng() % 1000U;
         if constexpr (Operand::kNvfp4)  // mostly normal E4M3, some zero, maximum, NaN (0x7f) and subnormal scales
             scale = static_cast<std::uint8_t>(r < 3U ? 0x00U : r < 6U ? 0x7eU : r < 8U ? 0x7fU : r < 12U ? 0x03U
                                                                                 : 0x28U + rng() % 24U);
@@ -130,7 +137,7 @@ void fixture_case(const Case& c, view::Decode decode, std::mt19937& rng) {
             scale = static_cast<std::uint8_t>(r < 4U ? 0x7fU : 120U + rng() % 14U);
     }
     for (auto& in : h_input) {
-        const unsigned r = rng() % 4000U;
+        const auto r = rng() % 4000U;
         float v = static_cast<float>(static_cast<int>(rng() % 4097U) - 2048) / 1024.0F;
         if (r == 0U) v = -0.0F;
         else if (r == 1U) v = 1.0e-39F;  // BF16 subnormal
@@ -520,13 +527,265 @@ void bench(unsigned tokens) {
     bench_format<Format::mxfp8>(tokens, view::Decode::reference, counts);
 }
 
+void csr_case(unsigned rows, bool skew, bool timing) {
+    namespace csr = strix::moe_core::device_grouped;
+    constexpr unsigned experts = 128U, top_k = 8U, panel = 128U;
+    constexpr unsigned hidden = 32U, intermediate = 32U;
+    const unsigned assignments = rows * top_k;
+    const unsigned capacity = csr::tile_bound(rows, top_k, experts, panel);
+    std::vector<unsigned> ids(assignments), status(rows);
+    std::vector<float> weights(assignments);
+    std::vector<csr::ExpertWeights> matrices(experts);
+    for (unsigned expert = 0; expert < experts; ++expert) {
+        matrices[expert].gate_up.outer_scale = float(expert + 1U);
+        matrices[expert].down.outer_scale = float(expert + 1U) * 0.125F;
+    }
+    for (unsigned row = 0; row < rows; ++row)
+        for (unsigned slot = 0; slot < top_k; ++slot) {
+            const auto at = row * top_k + slot;
+            ids[at] = skew ? (row + slot * 3U) % 8U : (row * 37U + slot * 11U) % experts;
+            weights[at] = float(at) * 0.03125F;
+        }
+    auto* const route_ids = device_buffer<unsigned>(assignments);
+    auto* const route_weights = device_buffer<float>(assignments);
+    auto* const route_status = device_buffer<unsigned>(rows);
+    auto* const banks = device_buffer<csr::ExpertWeights>(experts);
+    const auto words = 2U * experts + 2U * capacity + 3U * assignments + 4U;
+    auto* const tables = device_buffer<unsigned>(words);
+    auto* const output_weights = device_buffer<float>(assignments);
+    auto* const descriptors = device_buffer<view::TileRows>(2U * capacity);
+    auto* const bf16 = device_buffer<std::uint16_t>(assignments * hidden);
+    auto* const fp32 = device_buffer<float>(assignments * (2U * intermediate));
+    const auto scratch_words = csr::Planner<experts, top_k>::scratch_bytes(rows) / sizeof(unsigned);
+    auto* const scratch = device_buffer<unsigned>(scratch_words);
+    auto* next = tables;
+    const auto take = [&](unsigned count) {
+        auto* const result = next;
+        next += count;
+        return result;
+    };
+    csr::Args args{route_ids, route_weights, route_status, rows, top_k, experts, panel, banks,
+        {take(experts + 1U), take(experts), take(capacity), take(capacity + 1U), take(assignments), take(assignments)},
+        {output_weights, take(assignments), descriptors, descriptors + capacity, take(1U), take(1U), capacity},
+        {bf16, fp32, hidden, intermediate}};
+    to_device(banks, matrices);
+    const auto enqueue = [&](csr::Publication publication) {
+        args.out.publication = publication;
+        CK((csr::enqueue<experts, top_k>(args, {scratch, scratch_words}, nullptr)));
+    };
+    const auto snapshot = [&](csr::Publication publication) {
+        CK(cudaMemset(tables, 0xff, words * sizeof(unsigned)));
+        CK(cudaMemset(output_weights, 0xff, assignments * sizeof(float)));
+        CK(cudaMemset(descriptors, 0, 2U * capacity * sizeof(view::TileRows)));
+        enqueue(publication);
+        auto image = to_host(tables, words);
+        for (const float value : to_host(output_weights, assignments)) image.push_back(std::bit_cast<unsigned>(value));
+        return std::pair{std::move(image), to_host(descriptors, 2U * capacity)};
+    };
+    const auto same_tile = [](const view::TileRows& a, const view::TileRows& b) {
+        return a.rows == b.rows && a.input == b.input && a.output == b.output && a.input_row == b.input_row &&
+               a.output_row == b.output_row && a.weights.outer_scale == b.weights.outer_scale;
+    };
+    const auto verify = [&](const char* name, bool valid) {
+        to_device(route_ids, ids);
+        to_device(route_weights, weights);
+        to_device(route_status, status);
+        const auto [legacy, legacy_tiles] = snapshot(csr::Publication::separate);
+        const auto [fused, fused_tiles] = snapshot(csr::Publication::scatter);
+        const auto live = legacy[words - 2U], error = legacy[words - 1U];
+        bool ok = legacy == fused && std::equal(legacy_tiles.begin(), legacy_tiles.end(), fused_tiles.begin(), same_tile) &&
+                  (valid ? live != 0U && error == 0U : live == 0U && error != 0U);
+        if (!valid)
+            ok = ok && std::all_of(legacy_tiles.begin(), legacy_tiles.end(), [](const auto& descriptor) {
+                return descriptor.rows == 0U && descriptor.input == nullptr && descriptor.output == nullptr;
+            }) && std::all_of(legacy.begin() + words, legacy.end(), [](unsigned value) { return value == ~0U; });
+        std::printf("CSR %u rows %s %s %s tiles %u flags %u\n", rows, skew ? "skew" : "uniform", name,
+                    ok ? "PASS" : "FAIL", live, error);
+        if (!ok) ++failures;
+    };
+    verify("valid", true);
+    if (timing) {
+        const std::array arms{csr::Publication::separate, csr::Publication::scatter};
+        std::array<std::array<float, 10>, arms.size()> ms{};
+        cudaEvent_t begin{}, end{};
+        CK(cudaEventCreate(&begin));
+        CK(cudaEventCreate(&end));
+        constexpr unsigned iterations = 48U;
+        for (unsigned rep = 0; rep < ms.front().size(); ++rep)
+            for (unsigned i = 0; i < arms.size(); ++i) {
+                const unsigned arm = (i + rep) % arms.size();
+                CK(cudaEventRecord(begin));
+                for (unsigned n = 0; n < iterations; ++n) enqueue(arms[arm]);
+                CK(cudaEventRecord(end));
+                CK(cudaEventSynchronize(end));
+                CK(cudaEventElapsedTime(&ms[arm][rep], begin, end));
+            }
+        for (auto& arm : ms) std::sort(arm.begin(), arm.end());
+        std::printf("CSR %u rows %s separate %.3f us scatter %.3f us per visit\n", rows, skew ? "skew" : "uniform",
+                    double(ms[0][5]) * 1000.0 / iterations, double(ms[1][5]) * 1000.0 / iterations);
+        CK(cudaEventDestroy(begin));
+        CK(cudaEventDestroy(end));
+    }
+    const auto last_id = ids.back();
+    ids.back() = ids[assignments - 2U];
+    verify("duplicate", false);
+    ids.back() = experts;
+    verify("invalid-id", false);
+    ids.back() = last_id;
+    status.back() = 0x10U;
+    verify("router-status", false);
+    status.back() = 0U;
+    weights.back() = std::numeric_limits<float>::infinity();
+    verify("invalid-weight", false);
+    CK(cudaFree(scratch));
+    CK(cudaFree(fp32));
+    CK(cudaFree(bf16));
+    CK(cudaFree(descriptors));
+    CK(cudaFree(output_weights));
+    CK(cudaFree(tables));
+    CK(cudaFree(banks));
+    CK(cudaFree(route_status));
+    CK(cudaFree(route_weights));
+    CK(cudaFree(route_ids));
+}
+
+void shared_memory_cache() {
+    namespace smem = strix::cuda_core::launch_smem;
+    const unsigned symbol = 0U;
+    auto calls = 0U;
+    const auto setup = [&](int& size) {
+        ++calls;
+        size = 80000;
+        return calls == 1U ? cudaErrorInvalidValue : cudaSuccess;
+    };
+    int bytes = 0;
+    bool ok = smem::context_value(1U, &symbol, setup, bytes) == cudaErrorInvalidValue &&
+              smem::context_value(1U, &symbol, setup, bytes) == cudaSuccess &&
+              smem::context_value(1U, &symbol, setup, bytes) == cudaSuccess && calls == 2U && bytes == 80000 &&
+              smem::context_value(2U, &symbol, setup, bytes) == cudaSuccess && calls == 3U &&
+              smem::context_value(1U, nullptr, setup, bytes) == cudaSuccess && calls == 4U &&
+              smem::context_value({}, &symbol, setup, bytes) == cudaSuccess && calls == 5U;
+    unsigned configurations = 0U;
+    std::atomic<unsigned> hits{0U};
+    const auto reserve = [&] {
+        int limit = 0;
+        const auto status = smem::context_value(3U, &symbol, [&](int& size) {
+            ++configurations;
+            size = 90000;
+            return cudaSuccess;
+        }, limit);
+        if (status == cudaSuccess && limit == 90000) ++hits;
+    };
+    std::thread a(reserve), b(reserve);
+    a.join();
+    b.join();
+    ok = ok && hits == 2U && configurations == 1U;
+    view::Args args{};
+    args.count = 135U;
+    args.inputs = args.outputs = 2304U;
+    args.max_tile_rows = 128U;
+    constexpr int optin = 99 * 1024;
+    const auto limits = tile::detail::SharedBudget{1U, optin};
+    const auto choice = tile::detail::resolve_projection(args, true, limits);
+    args.count = 184U;  // same CTA form, next prompt's descriptor bound
+    const auto replay = tile::detail::resolve_projection(args, true, limits);
+    const auto reference = tile::choose_projection(args, true, [] { return std::size_t{optin}; });
+    ok = ok && choice.kind == tile::ProjectionKind::tall && replay.kind == reference.kind &&
+         replay.tall_id == reference.tall_id && replay.geometry == reference.geometry;
+    const auto lower = tile::detail::resolve_projection(args, true, {2U, 48 * 1024});
+    ok = ok && lower.kind == tile::ProjectionKind::tile;
+    args.max_tile_rows = 64U;
+    const auto narrow = tile::detail::resolve_projection(args, false, limits);
+    ok = ok && narrow.kind == tile::ProjectionKind::tall && narrow.tall_id == tall::FormId::r64_k32_s4;
+    std::printf("SMEM context and symbol cache %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) ++failures;
+}
+
+struct PostConvolutionShape {
+    static constexpr unsigned kHiddenWidth = 2304U, kConvTaps = 4U, kMaxContext = 4096U;
+    static constexpr float kLocalConvDivisor = 2.2360679774997898F;
+};
+
+void post_convolution_case(unsigned rows, bool convolution_first, bool round_sum, bool inplace) {
+    using Shape = PostConvolutionShape;
+    namespace conv = strix::core::causal_conv;
+    namespace gqa = strix::attn_core;
+    namespace residual = strix::core::residual_mix;
+    constexpr auto plan = gqa::prepared_gqa_post_convolution_plan<Shape>();
+    constexpr auto channels = Shape::kHiddenWidth;
+    const auto elements = std::size_t{rows} * channels;
+    constexpr auto history_elements = std::size_t{Shape::kConvTaps - 1U} * channels;
+    const auto sequence = [](std::size_t count, unsigned step) {
+        std::vector<float> values(count);
+        for (std::size_t index = 0; index < count; ++index)
+            values[index] = float(static_cast<int>((index * step) % 625U) - 312) / 128.F;
+        values[0] = -0.F;
+        values[1] = std::numeric_limits<float>::infinity();
+        values[2] = std::bit_cast<float>(std::uint32_t{0x7f801234U + step});
+        values[3] = std::numeric_limits<float>::denorm_min();
+        return values;
+    };
+    const auto input_rows = sequence(elements, 19U), carry_rows = sequence(elements, 23U);
+    const auto taps = sequence(Shape::kConvTaps * channels, 13U), history = sequence(history_elements, 7U);
+    auto* const input = device_buffer<float>(elements);
+    auto* const carry = device_buffer<float>(elements);
+    auto* const output = device_buffer<float>(elements);
+    auto* const lag = device_buffer<float>(taps.size());
+    auto* const prior = device_buffer<float>(history_elements);
+    auto* const reference = device_buffer<float>(elements);
+    to_device(input, input_rows);
+    to_device(lag, taps);
+    to_device(prior, history);
+    to_device(carry, carry_rows);
+    CK((conv::launch_with_store<gqa::kPreparedGqaPostConvolutionRound, false, conv::OrderedOps>(
+        plan, {rows, input, lag, nullptr, prior, reference}, nullptr)));
+    CK(residual::launch_add(residual::ordered_add(reference, carry, reference, elements, convolution_first, round_sum),
+                            nullptr));
+    const auto expected = to_host(reference, elements);
+    const auto expected_history = to_host(prior, history_elements);
+    to_device(prior, history);
+    auto* const sum = inplace ? carry : output;
+    const auto status = gqa::try_prepared_gqa_prefill_post_residual<Shape>(true, lag, {input, elements},
+        {prior, history_elements}, {carry, elements}, {sum, elements}, convolution_first, round_sum, nullptr);
+    if (status) CK(*status);
+    const auto actual = to_host(sum, elements);
+    const auto actual_history = to_host(prior, history_elements);
+    const bool ok = status && std::memcmp(expected.data(), actual.data(), elements * sizeof(float)) == 0 &&
+                    std::memcmp(expected_history.data(), actual_history.data(), history_elements * sizeof(float)) == 0;
+    std::printf("POST CONV %u rows order=%s round=%u inplace=%u %s\n", rows, convolution_first ? "conv" : "carry",
+                static_cast<unsigned>(round_sum), static_cast<unsigned>(inplace), ok ? "PASS" : "FAIL");
+    if (!ok) ++failures;
+    CK(cudaFree(reference));
+    CK(cudaFree(prior));
+    CK(cudaFree(lag));
+    CK(cudaFree(output));
+    CK(cudaFree(carry));
+    CK(cudaFree(input));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash keeps every line already printed
+    if (argc > 1 && std::strcmp(argv[1], "--host-cache") == 0) {
+        shared_memory_cache();
+        return failures != 0 ? 1 : 0;
+    }
     int device = 0, optin = 0;
     CK(cudaGetDevice(&device));
     CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    if (argc > 1 && std::strcmp(argv[1], "--prefill-csr") == 0) {
+        for (const unsigned rows : {127U, 128U, 129U, 400U, 900U, 2048U, 4096U})
+            for (const bool skew : {false, true}) csr_case(rows, skew, argc > 2 && std::strcmp(argv[2], "--bench") == 0);
+        return failures != 0 ? 1 : 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--prefill-conv") == 0) {
+        for (const unsigned rows : {2U, 128U, 400U, 4096U}) {
+            post_convolution_case(rows, true, false, false);
+            post_convolution_case(rows, false, true, true);
+        }
+        return failures != 0 ? 1 : 0;
+    }
     const bool bench_only = argc > 1 && std::strcmp(argv[1], "--bench-only") == 0;
     if (bench_only) argv[1] = const_cast<char*>("--bench");  // the bench alone (no model, no fixture)
     if (!bench_only) fixture();

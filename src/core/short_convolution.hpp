@@ -256,13 +256,20 @@ __device__ __forceinline__ void commit_channel(const ShortConvolution& plan, con
                    args.history);
 }
 
+struct StoreOutput {
+    __device__ __forceinline__ void operator()(float* output, std::size_t index, float value) const {
+        output[index] = value;
+    }
+};
+
 // One channel of `convolve`: the rows row_first, row_first + row_step, ... below args.rows, then (Decode) the history
 // commit. One definition for the kernel below and for fused consumers that convolve channels they own in a block of
 // their own shape.
 template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false, class Ops = IncumbentOps,
-          bool AllowNullHistory = false>
+          bool AllowNullHistory = false, class Store = StoreOutput>
 __device__ __forceinline__ void convolve_channel(const ShortConvolution& plan, const Args& args, std::size_t group_width,
-                                                 std::size_t channel, std::size_t row_first, std::size_t row_step) {
+                                                 std::size_t channel, std::size_t row_first, std::size_t row_step,
+                                                 Store store = {}) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
@@ -285,18 +292,29 @@ __device__ __forceinline__ void convolve_channel(const ShortConvolution& plan, c
         };
         const float sum = weighted_taps<true, false, Ops>(plan.taps, sample, weight);
         const auto index = row * plan.channels + channel;
-        args.output[index] = finish_channel<RoundOutput, Ops>(plan, sum, input_value<RoundInput>(args.input[index]));
+        store(args.output, index, finish_channel<RoundOutput, Ops>(plan, sum, input_value<RoundInput>(args.input[index])));
     }
     if constexpr (Decode) commit_channel<RoundInput>(plan, args, channel);
 }
 
+template <bool Dynamic, bool Decode, bool RoundOutput, bool RoundInput, class Ops, class Store>
+__device__ __forceinline__ void convolve_grid(const ShortConvolution& plan, const Args& args, std::size_t group_width,
+                                              Store store) {
+    const auto first = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    const auto stride = std::size_t{gridDim.x} * blockDim.x;
+    for (auto channel = first; channel < plan.channels; channel += stride)
+        convolve_channel<Dynamic, Decode, RoundOutput, RoundInput, Ops>(plan, args, group_width, channel, blockIdx.y,
+                                                                       gridDim.y, store);
+}
+
 template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false, class Ops = IncumbentOps>
 __global__ void convolve(const ShortConvolution plan, const Args args, const std::size_t group_width) {
-    const std::size_t first_channel = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t channel_stride = std::size_t(gridDim.x) * blockDim.x;
-    for (std::size_t channel = first_channel; channel < plan.channels; channel += channel_stride)
-        convolve_channel<Dynamic, Decode, RoundOutput, RoundInput, Ops>(plan, args, group_width, channel, blockIdx.y,
-                                                                         gridDim.y);
+    convolve_grid<Dynamic, Decode, RoundOutput, RoundInput, Ops>(plan, args, group_width, StoreOutput{});
+}
+
+template <bool RoundOutput, class Ops, class Store>
+__global__ void convolve_prefill_store(const ShortConvolution plan, const Args args, Store store) {
+    convolve_grid<false, false, RoundOutput, false, Ops>(plan, args, 0U, store);
 }
 
 template <bool RoundOutput, bool RoundInput = false>
@@ -449,6 +467,24 @@ inline pointwise::Status launch_with_store(const ShortConvolution& plan, const A
     const auto status = pointwise::last_error();
     if (status != success || plan.taps == 1) return status;
     detail::commit_prefill<RoundOutput, RoundInput><<<config.channel_blocks, LaunchPlan::threads, 0, stream>>>(plan, args);
+    return pointwise::last_error();
+}
+
+// Prefill keeps the same row ownership and history barrier. The store can
+// consume the rounded convolution directly before advancing to the next row.
+template <bool RoundOutput, class Ops = IncumbentOps, class Store>
+inline pointwise::Status launch_prefill_store(const ShortConvolution& plan, const Args& args, Store store,
+                                              pointwise::Stream stream) {
+    if (args.rows < 2U || plan.dynamic_groups != 0U || !valid(plan, args) || args.input == args.output)
+        return pointwise::invalid;
+    constexpr pointwise::Status success{};
+    const auto config = launch_plan(plan, args);
+    const auto geometry = config.geometry();
+    detail::convolve_prefill_store<RoundOutput, Ops><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(
+        plan, args, store);
+    const auto status = pointwise::last_error();
+    if (status != success || plan.taps == 1) return status;
+    detail::commit_prefill<RoundOutput><<<config.channel_blocks, LaunchPlan::threads, 0, stream>>>(plan, args);
     return pointwise::last_error();
 }
 

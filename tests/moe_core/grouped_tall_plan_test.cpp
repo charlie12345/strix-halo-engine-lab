@@ -23,6 +23,7 @@
 #include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/grouped_tall_plan.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -627,6 +628,61 @@ void wide_cut() {
           "wide budget fallback retains the staged and direct two-slice forms", none, true);
 }
 
+void csr_publication() {
+    namespace csr = strix::moe_core::device_grouped;
+    constexpr unsigned top_k = 3U, assignments = 6U, tiles = 5U;
+    const unsigned ids[] = {2U, 0U, 3U, 2U, 1U, 3U};
+    const float weights[] = {1.F, 2.F, 3.F, 4.F, 5.F, 6.F};
+    unsigned offsets[] = {0U, 1U, 2U, 4U, 6U};
+    unsigned experts[] = {0U, 1U, 2U, 2U, 3U};
+    unsigned begins[] = {0U, 1U, 2U, 3U, 4U, 6U};
+    unsigned rows[] = {0U, 1U, 0U, 1U, 0U, 1U};
+    unsigned slots[] = {1U, 1U, 0U, 0U, 2U, 2U};
+    std::array<float, assignments> ordered{};
+    std::array<unsigned, assignments> combine{};
+    csr::ExpertWeights matrices[4]{};
+    view::TileRows gate[tiles]{}, down[tiles]{};
+    std::uint16_t bf16[assignments * 8U]{};
+    float fp32[assignments * 8U]{};
+    for (unsigned expert = 0U; expert < 4U; ++expert) {
+        matrices[expert].gate_up.outer_scale = float(expert + 1U);
+        matrices[expert].down.outer_scale = float(expert + 5U);
+    }
+    const auto args = [&](unsigned panel) {
+        return csr::Args{ids, weights, nullptr, 2U, top_k, 4U, panel, matrices,
+            {offsets, nullptr, experts, begins, rows, slots},
+            {ordered.data(), combine.data(), gate, down, nullptr, nullptr, tiles}, {bf16, fp32, 8U, 3U}};
+    };
+    // Visit assignments in reverse CSR order to emulate independent scatter
+    // owners. The inverse follows ascending expert ID within each token.
+    const auto a = args(1U);
+    for (unsigned at = assignments; at > 0U; --at) {
+        const unsigned row = rows[at - 1U], slot = slots[at - 1U];
+        csr::publish_assignment<top_k>(a, at - 1U, row, slot, ids[row * top_k + slot]);
+    }
+    constexpr auto label = tall::FormId::r128_k32_s4;
+    check(ordered == std::array{2.F, 5.F, 1.F, 4.F, 3.F, 6.F} &&
+          combine == std::array{0U, 2U, 4U, 1U, 3U, 5U}, "CSR weight and inverse permutation", label, true);
+
+    // A one-row panel needs two descriptors for expert 2. A two-row panel
+    // at the last descriptor reads only the scan tables, even with no scatter data.
+    for (unsigned tile = 0U; tile < tiles - 1U; ++tile) csr::publish_tile(a, tile);
+    csr::publish_tile(args(2U), tiles - 1U);
+    bool ok = true;
+    for (unsigned tile = 0U; tile < tiles; ++tile) {
+        const auto first = begins[tile];
+        const auto live = tile == tiles - 1U ? 2U : 1U;
+        ok = ok && gate[tile].input == bf16 + first * 8U && gate[tile].output == fp32 + first * 6U &&
+             gate[tile].input_row == 8U && gate[tile].output_row == 6U && gate[tile].rows == live &&
+             gate[tile].weights.outer_scale == float(experts[tile] + 1U) &&
+             down[tile].input == bf16 + first * 3U && down[tile].output == fp32 + first * 8U &&
+             down[tile].input_row == 3U && down[tile].output_row == 8U && down[tile].rows == live &&
+             down[tile].weights.outer_scale == float(experts[tile] + 5U);
+    }
+    check(ok, "CSR publication preserves panel slices and operand addresses", label, true);
+    check(csr::prefill_publication(false) == csr::Publication::separate, "decode keeps separate CSR", label, true);
+}
+
 }  // namespace
 
 int main() {
@@ -646,11 +702,12 @@ int main() {
     }
     selection();
     wide_cut();
+    csr_publication();
     if (failures != 0) {
         std::printf("grouped_tall_plan_test: FAIL (%d)\n", failures);
         return 1;
     }
     std::printf("grouped_tall_plan_test: PASS (7 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
-                "chunked scales, wide cut)\n");
+                "chunked scales, wide cut, CSR publication)\n");
     return 0;
 }

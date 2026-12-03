@@ -1089,6 +1089,18 @@ public:
                                                        convolution_first, round_sum));
         return true;
     }
+#else
+    bool try_convolve_add(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
+                          MiniMutableRows history, MiniMutableRows, MiniConstRows residual,
+                          MiniMutableRows sum, bool convolution_first, bool round_sum) {
+        const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
+        const auto status = attn_core::try_prepared_gqa_prefill_post_residual<MiniPreparedGqaShape>(
+            chunk_kind_ == MiniAppendKind::prefill, weights, input, history, residual, sum, convolution_first,
+            round_sum, stream_);
+        if (!status) return false;
+        check(*status);
+        return true;
+    }
 #endif
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this

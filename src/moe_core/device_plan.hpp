@@ -245,6 +245,7 @@ template <class P> inline detail::Error enqueue(const Args<P>& a, detail::Stream
 //   kept(View,row,slot): only for enqueue(..., prune=true) (moe_core/route_prune.hpp): false = the assignment is not planned.
 //   certificate(View): mark an unsafe wave; failure(View,tid,bits,count,rows) and summary(View,tid,status,
 //   touched,batches,count,duplicates,maximum,rows,hist): engine summary adapters, including all reserved words.
+//   publish(View), publish_assignment(View,assignment,row,slot,expert), publish_tiles(View): optional scatter epilogue.
 // Histograms count unique rows per touched expert and assignments per batch, with the last bin saturated.
 template<class P> struct PackedPlan {
     static constexpr unsigned kSpan=P::kThreads/32U*P::kAssignmentsPerWave;
@@ -259,6 +260,7 @@ template<class P> struct PackedPlan {
         return (std::size_t{kHead}+std::size_t{blocks_for(capacity,P::kTopK)}*P::kExperts)*sizeof(unsigned);
     }
     // Scratch is reserved once for capacity; enqueue never allocates. rows/top_k must fit that capacity.
+    template<class Scatter = P>
     static detail::Error enqueue(typename P::View v,unsigned rows,unsigned experts,unsigned top_k,unsigned cap,
                                  unsigned* scratch,detail::Stream stream,bool certificate=false,bool prune=false);
 };
@@ -398,6 +400,10 @@ __global__ __launch_bounds__(P::kThreads) void csr_scatter_kernel(typename P::Vi
     constexpr unsigned Waves=P::kThreads/32U;
     const auto& csr=P::tables(v);
     if(*reinterpret_cast<const volatile unsigned*>(scratch))return; // a failed CSR writes no rows / slots (as the base)
+    [[maybe_unused]] const bool publish = [&] {
+        if constexpr (requires { P::publish(v); }) return P::publish(v);
+        return false;
+    }();
     const unsigned t=threadIdx.x,lane=t&31U,wave=t/32U,count=rows*top_k,k=blockIdx.x;
     const unsigned first=min(count,k*PackedPlan<P>::kSpan+wave*P::kAssignmentsPerWave),last=min(count,first+P::kAssignmentsPerWave);
     __shared__ unsigned position[Waves][P::kExperts/2U];
@@ -455,17 +461,24 @@ __global__ __launch_bounds__(P::kThreads) void csr_scatter_kernel(typename P::Vi
 #endif
             const unsigned at_pos=slot+static_cast<unsigned>(__popc(peers&((1U<<lane)-1U)));
             csr.rows[at_pos]=a/top_k;csr.slots[at_pos]=a%top_k;
+            if constexpr (requires { P::publish(v); })
+                if (publish) P::publish_assignment(v, at_pos, a / top_k, a % top_k, e);
             if((peers&((1U<<lane)-1U))==0U)atomicAdd(&position[wave][e/2U],static_cast<unsigned>(__popc(peers))<<(16U*(e&1U)));
         }
 #if !defined(__HIPCC__)
         __syncwarp();
 #endif
     }
+    if constexpr (requires { P::publish(v); })
+        if (publish) P::publish_tiles(v);
 }
 
 template<class P>
+template<class Scatter>
 inline detail::Error PackedPlan<P>::enqueue(typename P::View v,unsigned rows,unsigned experts,unsigned top_k,unsigned cap,
                                            unsigned* scratch,detail::Stream stream,bool certificate,bool prune) {
+    static_assert(PackedPlan<Scatter>::kSpan == kSpan && PackedPlan<Scatter>::kHead == kHead &&
+                  Scatter::kThreads == P::kThreads);
     constexpr bool check_launch = [] {
         if constexpr (requires { P::kCheckLaunch; }) return P::kCheckLaunch;
         else return false;
@@ -481,7 +494,7 @@ inline detail::Error PackedPlan<P>::enqueue(typename P::View v,unsigned rows,uns
             if constexpr (check_launch) if ((e = detail::launch_error()) != detail::success) return e;
             csr_scan_kernel<P,true><<<1,P::kThreads,0,stream>>>(v,rows,experts,top_k,cap,blocks,scratch);
             if constexpr (check_launch) if ((e = detail::launch_error()) != detail::success) return e;
-            csr_scatter_kernel<P,true><<<blocks,P::kThreads,0,stream>>>(v,rows,top_k,scratch);
+            csr_scatter_kernel<Scatter,true><<<blocks,P::kThreads,0,stream>>>(v,rows,top_k,scratch);
             return detail::launch_error();
         } else {
             return detail::invalid;  // Optional policy hook: ordinary plans need not provide it.
@@ -492,7 +505,7 @@ inline detail::Error PackedPlan<P>::enqueue(typename P::View v,unsigned rows,uns
     if constexpr (check_launch) if ((e = detail::launch_error()) != detail::success) return e;
     csr_scan_kernel<P><<<1,P::kThreads,0,stream>>>(v,rows,experts,top_k,cap,blocks,scratch);
     if constexpr (check_launch) if ((e = detail::launch_error()) != detail::success) return e;
-    csr_scatter_kernel<P><<<blocks,P::kThreads,0,stream>>>(v,rows,top_k,scratch);
+    csr_scatter_kernel<Scatter><<<blocks,P::kThreads,0,stream>>>(v,rows,top_k,scratch);
     return detail::launch_error();
 }
 

@@ -598,6 +598,8 @@ void require(bool condition, const char* message) {
 void run_resident_fixture() {
     // Exercise a deep serial graph of the same size as the Qwen decode plan.
     constexpr std::size_t kernels = 613;
+    constexpr unsigned rows = 1U;
+    static_assert(step_block_bytes(rows) <= sizeof(StepBlock));
     native::StreamOwner resident;
     native::Buffer<StepBlock> descriptor(1);
     native::Buffer<std::uint32_t> input(1), output(1);
@@ -614,7 +616,7 @@ void run_resident_fixture() {
 
     const FixtureArgs args{input.data(), output.data()};
     Program program;
-    program.descriptor.rows = 1;
+    program.descriptor.rows = rows;
     program.args.resize(sizeof(args));
     std::memcpy(program.args.data(), &args, sizeof(args));
     BoundLaunch seed_launch, accumulate_launch;
@@ -637,7 +639,7 @@ void run_resident_fixture() {
     };
     for (std::uint32_t step = 1; step <= 3; ++step) {
         StepBlock block{};
-        block.h = {1, 1, step, 0, 0, 0, 0, 0};
+        block.h = {rows, rows, step, 0, 0, 0, 0, 0};
         block.row[0] = {step + 10U, step + 32U, 0, kStepNoParent, 1, step_valid, 0, 0};
         native::check(cudaEventRecord(start.get(), stream), "record resident fixture start");
         executor.submit_resident(program, binding, stream, [&] {

@@ -740,7 +740,8 @@ inline constexpr profile::Engine kMiniCoForwardProfile{
 
 inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
                                       const profile::Regime& regime = {}) {
-    if (tier != profile::Name::standard && tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    // bit_changing until the mixed-workload byte-identity receipt: EXACT never runs it, even when set explicitly.
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
     profile::Inputs inputs;
     inputs.profile = tier;
     inputs.regime = regime;

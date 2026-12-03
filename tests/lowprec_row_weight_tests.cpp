@@ -1,3 +1,4 @@
+#include "core/resident_projection_workspace.hpp"
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
@@ -271,6 +272,37 @@ void cuda_attention_width_bands() {
             "graph padding stays in the live route's band");
 }
 
+void resident_projection_workspaces() {
+    namespace rp = lp::resident_projection;
+    constexpr unsigned width = 1024U, head_outputs = 257U, attention_outputs = 31U, splits = 8U;
+    constexpr unsigned head_rows = 4U, attention_rows = lp::kTensorW8A16MaxRows;
+    constexpr auto head_plan = lp::row_weight_plan(head_rows, head_outputs, width, splits);
+    constexpr auto attention_plan = lp::row_weight_plan(attention_rows, attention_outputs, width, splits);
+    constexpr rp::WorkspaceShape head{
+        head_rows * width, head_plan.scratch_bytes / sizeof(float)};
+    constexpr rp::WorkspaceShape attention{
+        attention_rows * width, attention_plan.scratch_bytes / sizeof(float)};
+    constexpr rp::TargetWorkspaceShapes both{head, attention};
+    using lp::TensorActivation;
+    require(both.head.chunk_rows(TensorActivation::bf16, width) == head_rows &&
+            both.attention.chunk_rows(TensorActivation::bf16, width) == attention_rows,
+            "loading attention must not widen a staged head chunk");
+    // The old max-of-both arena grew the head's activation chunk to 16
+    // without growing its Split-K plane to 16 * head_outputs * splits.
+    constexpr rp::WorkspaceShape merged{attention.activations, head.partials};
+    const auto legacy_rows = merged.chunk_rows(TensorActivation::bf16, width);
+    require(lp::row_weight_plan(legacy_rows, head_outputs, width, splits).scratch_bytes >
+                merged.partials * sizeof(float), "fixture exercises the old undersized head scratch");
+
+    constexpr rp::WorkspaceShape banded_head{attention.activations, head.partials,
+        lp::kTensorCudaHeadW8A8MaxRows * width, lp::kTensorCudaHeadW8A8MaxRows};
+    constexpr rp::TargetWorkspaceShapes banded{banded_head, attention};
+    require(banded.head.chunk_rows(TensorActivation::int8_row, width) == lp::kTensorCudaHeadW8A8MaxRows &&
+            banded.attention.chunk_rows(TensorActivation::e4m3_row, width) == 0U &&
+            banded.bytes() == banded_head.bytes() + attention.bytes(),
+            "resident head activation storage belongs only to the head");
+}
+
 void nvfp4_outer_pitches() {
     constexpr lp::Operand row_outer{lp::Format::nvfp4,
         {lp::ScaleGranularity::group, lp::ScaleEncoding::e4m3, 16U, lp::ScaleGranularity::row}};
@@ -313,6 +345,7 @@ int main() try {
     tensor_projection_capabilities();
     cuda_head_width_bands();
     cuda_attention_width_bands();
+    resident_projection_workspaces();
     nvfp4_outer_pitches();
     interleaved_operands();
     return 0;

@@ -320,6 +320,8 @@ int main(int argc, char** argv) try {
         exercise_fused_a16(lp::e4m3_row_weight, caps);
         exercise_wide_tile(lp::int8_row_weight, fixture);
         exercise_wide_tile(lp::e4m3_row_weight, fixture);
+        strix::test::resident_projection_composition_fixture(fixture.stream);
+        std::cout << "TENSOR_PROJECTION RESIDENT W8 COMPOSITION CUDA PASS\n";
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
                                                lp::TensorSchedule::attention);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,

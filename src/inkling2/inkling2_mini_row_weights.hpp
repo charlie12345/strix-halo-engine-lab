@@ -51,12 +51,13 @@ public:
         MiniTextWeights source;
         if (const auto status = source.open(checkpoint); !status) throw std::runtime_error(status.detail);
         const auto device = tensor_projection::Device::current();
-        tensor_projection::WorkspaceShape scratch;
+        tensor_projection::TargetWorkspaceShapes scratch;
         lowprec::w6::Pack w6_pack(formats.w6_head || formats.w6_attention
             ? envcfg::text("STRIX_TENSOR_W6_TARGET_PACK") : nullptr);
         std::size_t packed_bytes = 0U, source_bytes = 0U;
         const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k,
-                              unsigned projection_rows, lowprec::TensorSchedule schedule, bool activation8) {
+                              unsigned projection_rows, lowprec::TensorSchedule schedule, bool activation8,
+                              tensor_projection::WorkspaceShape& workspace_shape) {
             const auto full_name = std::string(kMiniTextTensorPrefix) + std::string(name);
             const auto* tensor = source.find(full_name);
             if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
@@ -70,7 +71,7 @@ public:
                 ? w6_pack.find(full_name, *tensor, n, k) : std::nullopt;
             auto image = Image::load(format, device, rows, n, k, stream, activation8, schedule, packed,
                                      formats.attention_candidate, formats.fixed_cuda_a16);
-            image->include_workspace(scratch, projection_rows);
+            image->include_workspace(workspace_shape, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
             return image;
@@ -79,7 +80,7 @@ public:
         if (formats.head != lowprec::TensorWeight::bf16)
             head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth,
                         formats.head_policy().workspace_rows(head_rows),
-                        formats.w6_head ? w6_decode : incumbent, formats.head_activation8());
+                        formats.w6_head ? w6_decode : incumbent, formats.head_activation8(), scratch.head);
         const auto attention_policy = formats.attention_policy();
         const auto attention_rows = attention_policy.workspace_rows(max_rows);
         bool native_fp8_attention = false;
@@ -98,7 +99,8 @@ public:
                     const auto schedule = formats.w6_tiled_attention ? w6_tiled_attention :
                         formats.w6_attention && role == MiniAttentionProjection::output ? w6_attention_output : attention;
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
-                                       spec.output_width, spec.input_width, attention_rows, schedule, formats.activation8);
+                                       spec.output_width, spec.input_width, attention_rows, schedule, formats.activation8,
+                                       scratch.attention);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
 #if !defined(__HIPCC__)
                     fused_attention_images += static_cast<unsigned>(bindings[i]->fused_w8a16());
@@ -109,11 +111,11 @@ public:
                 const auto image = [&](Role role) { return bindings[static_cast<std::size_t>(role)].get(); };
                 const std::array<const Image*, 6> qkvr{image(Role::query), image(Role::relative), image(Role::sink),
                     image(Role::output_gate), image(Role::key), image(Role::value)};
-                Image::include_group_workspace(scratch, attention_rows, qkvr);
+                Image::include_group_workspace(scratch.attention, attention_rows, qkvr);
 #endif
             }
         }
-        workspace = std::make_unique<tensor_projection::Workspace>(scratch);
+        workspaces = std::make_unique<tensor_projection::TargetWorkspaces>(scratch);
         std::cerr << "strix-tensor-formats/v1 head " << tensor_projection::storage_id(formats.head).name
                   << " qkvr " << tensor_projection::storage_id(formats.qkvr).name
                   << " wo " << tensor_projection::storage_id(formats.wo).name << " packed_bytes " << packed_bytes
@@ -182,7 +184,7 @@ public:
 
     std::array<Layer, kPhysicalLayers> layers;
     std::unique_ptr<Image> head;
-    std::unique_ptr<tensor_projection::Workspace> workspace;
+    std::unique_ptr<tensor_projection::TargetWorkspaces> workspaces;
 };
 
 } // namespace strix::inkling2

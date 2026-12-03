@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/resident_row_plan.hpp"
+#include "core/resident_projection_workspace.hpp"
 #include "core/row_weight_activations.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/device/runtime.hpp"
@@ -57,24 +58,28 @@ struct Device {
     }
 };
 
-struct WorkspaceShape {
-    std::size_t activations{}, partials{}, a8_codes{}, a8_scales{};
-
-    [[nodiscard]] std::size_t bytes() const noexcept {
-        return activations * sizeof(std::uint16_t) + (partials + a8_scales) * sizeof(float) + a8_codes;
-    }
-};
-
 struct Workspace {
     explicit Workspace(WorkspaceShape shape)
-        : activations(shape.activations), partials(shape.partials), a8_codes(shape.a8_codes), a8_scales(shape.a8_scales) {}
+        : activations(shape.activations), partials(shape.partials), a8_codes(shape.a8_codes), a8_scales(shape.a8_scales),
+          shape_(shape) {}
 
     [[nodiscard]] row_weight_activations::Rows narrow() noexcept { return {a8_codes.data(), a8_scales.data()}; }
+    [[nodiscard]] const WorkspaceShape& shape() const noexcept { return shape_; }
 
     gpu::Buffer<std::uint16_t> activations;
     gpu::Buffer<float> partials;
     gpu::Buffer<std::uint8_t> a8_codes;
     gpu::Buffer<float> a8_scales;
+
+private:
+    const WorkspaceShape shape_;
+};
+
+struct TargetWorkspaces {
+    explicit TargetWorkspaces(const TargetWorkspaceShapes& shapes) : head(shapes.head), attention(shapes.attention) {}
+
+    Workspace head;
+    Workspace attention;
 };
 
 // Scalar view for a one-time fold over the same resident row image.
@@ -316,13 +321,10 @@ public:
     // The logical forward may be wider than the resident workspace. In
     // particular, attention can bind a 64-row workspace and run long prompts.
     [[nodiscard]] unsigned chunk_rows(TensorActivation format, const Workspace& work) const noexcept {
-        const auto limit = tensor_projection_chunk_rows(format);
-        if (format == TensorActivation::bf16)
-            return static_cast<unsigned>(std::min<std::size_t>(limit, work.activations.span().size() / inputs_));
-        auto rows = std::min({std::size_t{limit}, work.a8_codes.span().size() / inputs_, work.a8_scales.span().size()});
-        if (native_fp8_attention_ && splits_ > 1U)
-            rows = std::min(rows, work.partials.span().size() / outputs_ / splits_);
-        return static_cast<unsigned>(rows);
+        auto rows = work.shape().chunk_rows(format, inputs_);
+        if (format != TensorActivation::bf16 && native_fp8_attention_ && splits_ > 1U)
+            rows = static_cast<unsigned>(std::min<std::size_t>(rows, work.partials.span().size() / outputs_ / splits_));
+        return rows;
     }
 
     [[nodiscard]] gpu::Status project_prepared(TensorActivation activation_format, unsigned rows, float* output,

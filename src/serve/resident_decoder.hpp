@@ -2098,7 +2098,7 @@ private:
             throw std::invalid_argument("invalid tensor head output extent");
         backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
             softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
-            *tensor_weights_->workspace, stream_.get(), Model::logit_softcap));
+            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap));
         if (softcap && report)
             note_resident_head(ResidentHeadPath::tensor, rows, resident_head_batches(
                 rows, lowprec::tensor_projection_chunk_rows(tensor_weights_->head->activation(rows))));

@@ -2025,6 +2025,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         });
         return found == entries.end() ? nullptr : &*found;
     }();
+    const bool measuring = live_lanes > 1U && (calibrate_schedules_ ||
+        lane_speculation.cost_policy == LaneCostPolicy::measured);
+    // The fixed plan keeps one target row per live lane at cohort widths.
+    // Wider windows require a qualified plan or an active measurement policy.
+    const bool fixed_cohort = config_.qualified_schedules && live_lanes > 1U && !schedule && !measuring;
+    if (fixed_cohort) speculate = false;
     const bool mixed_lane_policy = !ordinary_batch_policy && speculate && config_.unified_token_budget &&
         mixed_windows && !plan.decode_lanes.empty() && co_forward_lane_speculation() &&
         (!lane_speculation.model_only || backend_.device_drafts()) &&
@@ -2074,8 +2080,6 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     if (schedule && schedule->speculate) speculate = speculate && *schedule->speculate;
     if (!schedule_receipts_.empty() && pure_decode) {
-        const bool measuring = live_lanes > 1U && (calibrate_schedules_ ||
-            (cost_controlled && lane_speculation.cost_policy == LaneCostPolicy::measured));
         const auto* reason = schedule ? "offline-ab-ba-win"
             : config_.exact_schedule ? "exact"
             : live_lanes == 1U ? "singleton"
@@ -2473,7 +2477,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         draft_cap = batch_speculate
             ? std::min({draft_cap, spec_rows - 1U, joint_rows - static_cast<std::uint32_t>(n)}) : 0U;
     }
-    if (co_forward && !mixed_windows) draft_cap = 0U;
+    if (fixed_cohort || (co_forward && !mixed_windows)) draft_cap = 0U;
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
     if (schedule && schedule->draft_cap) draft_cap = std::min(draft_cap, *schedule->draft_cap);
     const auto physical = backend_.max_batch_verify_rows();

@@ -345,7 +345,7 @@
 {"src/moe_core/route_wave_split.hpp", 0xb1a91fc533a078c5ULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
-{"src/serve/cohort_decode.cpp", 0x2c61805086e1144dULL},
+{"src/serve/cohort_decode.cpp", 0x449fc337b9863e93ULL},
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
 {"src/serve/cohort_passes.cpp", 0x7eb10197f44b6949ULL},
 {"src/serve/cohort_session.cpp", 0xe91f6213ada2d6bfULL},

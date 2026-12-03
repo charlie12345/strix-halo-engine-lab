@@ -186,10 +186,9 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
             std::cerr << "strix-sp4-split-k identity=" << weight::kSp4SplitKIdentity
                       << " compute_units=" << rows.sp4_split_k_units << '\n';
         }
-        const bool hip_cohort_timing = admits_arithmetic() && served_arithmetic.hip_fast;
         if (!kMiniProfile.ladder.empty() && !(scope.checkpoint == weight::Digest256{}) &&
-            (!hip_cohort_timing || served_arithmetic.allow_width_dependent_trial(true, "resident-lowbit-timing", std::cerr)) &&
-            (mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage))) {
+            (mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage)) &&
+            (!admits_arithmetic() || served_arithmetic.allow_width_dependent_trial(true, "resident-lowbit-timing", std::cerr))) {
             // The plan the launch runs (launch_lowbit_group: the folded-scale candidate never takes the profile plan).
             const auto row_plan = core::bound_lowbit_row_plan(device::native::current_device(),
                                                               arithmetic != core::LowBitArithmetic::f16_folded_scale);

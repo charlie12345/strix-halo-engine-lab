@@ -880,12 +880,22 @@ static bool check_resident_arithmetic() {
     static_assert(fast_hip.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
     static_assert(exact.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
     static_assert(turbo.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
+    static_assert(fast_cuda.cuda_fast() && !fast_hip.cuda_fast());
+    constexpr auto fast_trial = ResidentArithmeticPolicy::served(Name::fast, true, true);
     std::ostringstream receipt;
     if (fast_cuda.allow_width_dependent_trial(false, "fixture", receipt) ||
-        !fast_hip.allow_width_dependent_trial(true, "fixture", receipt) ||
         !exact.allow_width_dependent_trial(true, "fixture", receipt) ||
         !turbo.allow_width_dependent_trial(true, "fixture", receipt) || !receipt.str().empty())
         return false;
+    for (const auto* setting : {"STRIX_MOE_EXPERTS_NVFP4", "STRIX_SP4_SPLIT_K",
+             "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE", "resident-lowbit-timing", "serve.chunked-prefill",
+             "inkling2-mini-prompt-batch@1", "STRIX_HIP_DECODE_WMMA"}) {
+        if (fast_hip.allow_width_dependent_trial(true, setting, receipt) ||
+            !fast_trial.allow_width_dependent_trial(true, setting, receipt)) return false;
+        if (receipt.str().find(std::string("lever=") + setting + " requested=on effective=off") == std::string::npos ||
+            receipt.str().find(std::string("lever=") + setting + " requested=on effective=on") == std::string::npos)
+            return false;
+    }
     static constexpr strix::profile::Lever lever{
         .name = "fixture", .env = "STRIX_FIXTURE_PROMPT", .option = "", .value = {}, .builtin = "0",
         .target = "1", .off = "0", .source = "",
@@ -898,7 +908,8 @@ static bool check_resident_arithmetic() {
     const auto original = turbo.bind_trial_environment(env, &entry, receipt);
     return fixed && std::string_view((*fixed)("STRIX_FIXTURE_PROMPT")) == "0" &&
            std::string_view((*fixed)("STRIX_FIXTURE_OTHER")) == "other" && !original &&
-           receipt.str().find("requires TURBO") != std::string::npos;
+           receipt.str().find("requires TURBO") != std::string::npos &&
+           receipt.str().find("STRIX_FAST_WIDTH_TRIALS=1 overrides") != std::string::npos;
 }
 
 static bool check_resident_dense_rows() {

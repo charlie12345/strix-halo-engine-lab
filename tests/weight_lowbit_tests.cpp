@@ -865,9 +865,34 @@ void check_lowbit_policies() {
               roles.attention_role(R::attention_q, true) == wei::kBf16WeightStorage &&
               roles.attention_role(R::auxiliary, false, true) == wei::kBf16WeightStorage,
           "role storage applies the scope (gate role reads the gate storage)");
-    const auto plan = resolve(wei::kAttentionLocalHeadSP4TPolicy, strix::profile::Name::fast, sp4t);
-    check(plan.roles().scope == local && plan.storage == wei::kSP4TWeightStorage,
-          "an admitted scoped plan carries its scope to the resident roles");
+    using strix::profile::Name;
+    using strix::profile::Status;
+    const auto& policy = wei::kAttentionLocalHeadSP4TPolicy;
+    wei::WeightLoadRequest request{.tier = Name::fast,
+                                   .scope = {wei::Backend::hip, {}, {}, wei::kDecodeRegime, {}, {}},
+                                   .consumer_formats = sp4t,
+                                   .allow_pending = true,
+                                   .extent = {2048U, 1U}};
+    const auto& registry = wei::builtin_registry();
+    const auto plan = wei::resolve_weight_load(registry, policy, request, {});
+    check(plan.status == Status::unqualified, "explicit FAST SP4 qualification arm is admitted without receipts");
+    check(plan.storage == wei::kSP4TWeightStorage, "explicit FAST SP4 qualification arm selects SP4 attention");
+    const auto resident = plan.roles();
+    check(resident.scope == local, "the FAST qualification plan carries its attention scope to the resident roles");
+    check(resident.head == wei::kSP4TWeightStorage &&
+              resident.attention_role(R::attention_q, false) == wei::kSP4TWeightStorage &&
+              resident.attention_role(R::attention_q, true) == wei::kBf16WeightStorage,
+          "resolved local attention and head use SP4 while global attention uses BF16");
+    request.allow_pending = false;
+    const auto default_fast = wei::resolve_weight_load(registry, policy, request, {});
+    check(default_fast.status == Status::pending && default_fast.storage == wei::kBf16WeightStorage,
+          "scoped FAST remains BF16 until qualified or explicitly requested");
+    request.tier = Name::standard;
+    request.allow_pending = true;
+    const auto exact_scoped = wei::resolve_weight_load(registry, policy, request, {});
+    check(exact_scoped.status == Status::builtin && exact_scoped.roles().scope.full() &&
+              exact_scoped.storage == wei::kBf16WeightStorage && exact_scoped.head_storage == wei::kBf16WeightStorage,
+          "EXACT retains the full BF16 image even with a scoped SP4 qualification request");
 }
 
 

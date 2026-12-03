@@ -351,7 +351,8 @@ void test_lowbit_arms() {
         require(plan.storage == weight::kSP4TWeightStorage && plan.head_storage == weight::kSP4TWeightStorage &&
                     plan.status == profile::Status::unqualified,
                 "SP4 attention + head arm resolves strix.sp4t on every tagged role, unqualified");
-        require(mini::mini_lowbit_consumers(plan.head_storage).data() == strix::core::kResidentSp4ArithmeticHip.data(),
+        require(mini::mini_lowbit_consumers(plan.storage, plan.head_storage).data() ==
+                    strix::core::kResidentSp4ArithmeticHip.data(),
                 "SP4 arm names the SP4 consumer identity");
         require(plan.gate_storage == weight::kBf16WeightStorage && plan.roles().gate == weight::kBf16WeightStorage,
                 "the first SP4 arm keeps the attention output gate BF16");
@@ -368,6 +369,38 @@ void test_lowbit_arms() {
                     plan.gate_storage == weight::kSP4TWeightStorage && plan.roles().gate == weight::kSP4TWeightStorage &&
                     plan.status == profile::Status::unqualified,
                 "SP4 attention + gate + head arm resolves strix.sp4t on the gate too, unqualified");
+    }
+    {
+        using weight::kBf16WeightStorage;
+        using weight::kSP4TWeightStorage;
+        using weight::Role;
+        struct Arm {
+            std::string_view key;
+            weight::FormatId head, local_q, global_v;
+        };
+        constexpr Arm arms[] = {
+            {"weights.head.sp4t@1", kSP4TWeightStorage, kBf16WeightStorage, kBf16WeightStorage},
+            {"weights.attention.sp4t@1", kBf16WeightStorage, kSP4TWeightStorage, kSP4TWeightStorage},
+            {"weights.attention_local_head.sp4t@1", kSP4TWeightStorage, kSP4TWeightStorage, kBf16WeightStorage},
+            {"weights.attention_value_head.sp4t@1", kSP4TWeightStorage, kBf16WeightStorage, kSP4TWeightStorage},
+        };
+        for (const auto& arm : arms) {
+            mini::MiniWeightOptions candidate;
+            const auto key = [&] { return arm.key; };
+            require(mini::parse_mini_weight_option(candidate, "--qualify-decode-weights", key, true) &&
+                        candidate.qualify_decode_only && candidate.require_decode_pack,
+                    "SP4 gate key selects a pack-backed decode-only arm");
+            const auto plan = mini::resolve_mini_resident_weight_load(profile::Name::fast, candidate, hip);
+            const auto roles = plan.roles();
+            require(weight::id_has_key(plan.policy, arm.key) && plan.status == profile::Status::unqualified &&
+                        roles.head == arm.head && roles.gate == kBf16WeightStorage &&
+                        roles.attention_role(Role::attention_q, false) == arm.local_q &&
+                        roles.attention_role(Role::attention_v, true) == arm.global_v,
+                    "SP4 gate key resolves its own roles on HIP");
+            require(mini::mini_lowbit_consumers(roles.attention, roles.head).data() ==
+                        strix::core::kResidentSp4ArithmeticHip.data(),
+                    "an SP4 projection or head names the SP4 consumer identity");
+        }
     }
     for (const char* key : {"weights.head.q6_g64@1", "weights.head.q4_g64@1"}) {
         mini::MiniWeightOptions arm;

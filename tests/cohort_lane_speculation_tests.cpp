@@ -41,6 +41,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -143,7 +144,22 @@ public:
           arm_chains_(lanes), chain_on_(chain_on), tuning_{&clock, hybrid} {}
     std::uint32_t lanes() const override { return lanes_; }
     bool lazy_resident_lanes() const override { return lazy_residency; }
+    std::uint32_t grow_lanes(std::span<const std::uint32_t> free, std::uint32_t queued) override {
+        grow_waves.push_back(static_cast<std::uint32_t>(std::min<std::size_t>(queued, free.size())));
+        return 0U;
+    }
+    void prepare_lane(std::uint32_t lane) override {
+        if (lane >= backed_limit) throw ResidentKvCapacityError("test lane " + std::to_string(lane) + " does not fit");
+        prepared.push_back(lane);
+    }
+    std::uint32_t settle_startup_lanes() override {
+        ++settles;
+        return lanes_ - 1U;
+    }
     bool lazy_residency = false;
+    std::uint32_t backed_limit = UINT32_MAX;  // lanes at or above it never fit (lazy preparation refuses them)
+    unsigned settles = 0U;
+    std::vector<std::uint32_t> grow_waves, prepared;
     std::uint32_t rows_per_forward() const override { return physical_rows; }
     PrefillGroupCapacity prompt_group_capacity() const override {
         if (mixed_rows == 0U) return CohortBackend::prompt_group_capacity();
@@ -2353,37 +2369,72 @@ void test_lazy_startup_work_prices() {
     calibration->vocabulary = kVocab;
     config.lane_speculation.startup_depth_calibration = std::move(calibration);
 
-    SpecBackend engine(capacity, false, false);
-    engine.lazy_residency = true;
-    engine.native_drafts = true;
-    engine.physical_rows = engine.mixed_rows = 2U * capacity;
-    engine.report_physical_rows = true;
-    CohortDecoder decoder(engine, config);
-    decoder.calibrate_startup();
-    check(engine.group_rows.empty(), "cold lazy startup does not allocate synthetic lanes");
-    for (auto lane = 0U; lane < capacity; ++lane) {
-        auto cancelled = request(lane + 1U, {3U, lane, 1U}, 12U);
-        cancelled.cancelled = [] { return true; };
-        decoder.submit(std::move(cancelled));
-    }
-    decoder.run();
-    check(decoder.take_finished().size() == capacity && engine.group_rows.empty(),
-        "a cancelled queue does not grow the lane pool");
-    for (const auto width : {1U, 2U}) {
-        engine.group_rows.clear();
-        for (auto lane = 0U; lane < width; ++lane)
-            decoder.submit(request(lane + 1U, {3U, lane, 1U}, 12U));
-        decoder.run();
-        const auto results = decoder.take_finished();
-        check(results.size() == width &&
-            std::ranges::all_of(engine.group_rows, [=](const auto& groups) { return groups.size() <= width; }),
-            "cold round pricing borrows at most the queued lanes");
-        for (const auto& result : results) {
-            const auto lane = static_cast<std::uint32_t>(result.id - 1U);
-            check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane, 1U}, 12U)),
-                "lazy round pricing preserves target IDs");
+    // Lazy and eager lanes calibrate the same width ladder on a cold cache (same tables, so the same depth choices
+    // and ids); only the lazy backend is asked to return the calibrated lanes, once.
+    const auto probed_widths = [&](bool lazy) {
+        SpecBackend engine(capacity, false, false);
+        engine.lazy_residency = lazy;
+        engine.native_drafts = true;
+        engine.physical_rows = engine.mixed_rows = 2U * capacity;
+        engine.report_physical_rows = true;
+        CohortDecoder decoder(engine, config);
+        decoder.calibrate_startup();
+        std::set<std::size_t> widths;
+        for (const auto& groups : engine.group_rows) widths.insert(groups.size());
+        check(engine.settles == (lazy ? 1U : 0U), "only lazy lanes are returned after the calibration");
+        if (lazy) {
+            check(!engine.grow_waves.empty() && std::ranges::max(engine.grow_waves) == capacity,
+                "the widest calibration width grows as one wave");
+            for (const auto width : {1U, 2U}) {
+                engine.group_rows.clear();
+                for (auto lane = 0U; lane < width; ++lane)
+                    decoder.submit(request(lane + 1U, {3U, lane, 1U}, 12U));
+                decoder.run();
+                const auto results = decoder.take_finished();
+                check(results.size() == width, "lazy service after calibration finishes every request");
+                for (const auto& result : results) {
+                    const auto lane = static_cast<std::uint32_t>(result.id - 1U);
+                    check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane, 1U}, 12U)),
+                        "lazy calibrated pricing preserves target IDs");
+                }
+            }
         }
-    }
+        return widths;
+    };
+    const auto lazy = probed_widths(true);
+    check(!lazy.empty() && *lazy.rbegin() == capacity, "cold lazy startup prices the widest width");
+    check(lazy == probed_widths(false), "cold lazy startup probes the eager width ladder");
+}
+
+void test_lazy_lane_prepare_failure() {
+    // A lane that does not fit is refused before its request leaves the queue: running requests never fail for it.
+    const auto config = batch_config(4U);
+    SpecBackend engine(4U, false, false);
+    engine.lazy_residency = true;
+    engine.backed_limit = 2U;
+    CohortDecoder decoder(engine, config);
+    for (std::uint64_t id = 1U; id <= 4U; ++id)
+        decoder.submit(request(id, {3U, static_cast<std::uint32_t>(id), 1U}, 12U));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 4U && decoder.lazy_lane_declines() != 0U, "refused lanes requeue their request");
+    for (const auto& result : results)
+        check(result.error.empty() && result.lane < 2U &&
+                  result.ids == solo(request(result.id, {3U, static_cast<std::uint32_t>(result.id), 1U}, 12U)),
+              "requeued requests run on a backed lane with their solo IDs");
+    check(!engine.grow_waves.empty() && engine.grow_waves.front() == 4U, "the first wave covers the queue");
+    check(std::ranges::all_of(engine.prepared, [](auto lane) { return lane < 2U; }), "only backed lanes publish");
+
+    // Nothing runs to free memory: only the refused request fails.
+    SpecBackend none(4U, false, false);
+    none.lazy_residency = true;
+    none.backed_limit = 0U;
+    CohortDecoder idle(none, config);
+    idle.submit(request(1U, {3U, 1U, 1U}, 12U));
+    idle.run();
+    const auto refused = idle.take_finished();
+    check(refused.size() == 1U && refused.front().error.find("does not fit") != std::string::npos &&
+              idle.idle(), "an idle server fails the refused request alone");
 }
 
 void test_round_proposer_deterministic(unsigned width) {
@@ -3275,6 +3326,7 @@ int main() {
     test_startup_round_prices();
     test_startup_work_price_cache();
     test_lazy_startup_work_prices();
+    test_lazy_lane_prepare_failure();
     test_round_proposer_deterministic(8U);
     test_round_proposer_deterministic(64U);
     test_round_proposer_admission(32U, false);

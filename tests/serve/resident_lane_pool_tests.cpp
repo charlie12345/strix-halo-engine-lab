@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -130,8 +131,29 @@ void precision_fallback() {
 
 }  // namespace
 
+void test_lazy_planners() {
+    using strix::serve::extra_window_prewarm_plan;
+    using strix::serve::lazy_growth_wave;
+    // The eager warm-up order: rows outer, slots inner, capped by the extra cache entries.
+    const auto plan = extra_window_prewarm_plan(64U, 17U, 16U);
+    require(plan.size() == 16U && plan.front() == std::pair<std::uint32_t, std::uint32_t>{1U, 2U} &&
+            plan.back() == std::pair<std::uint32_t, std::uint32_t>{16U, 2U}, "64 slots warm rows 2 on slots 1..16");
+    const auto small = extra_window_prewarm_plan(4U, 4U, 16U);
+    require(small.size() == 9U && small[3] == std::pair<std::uint32_t, std::uint32_t>{1U, 3U} &&
+            small.back() == std::pair<std::uint32_t, std::uint32_t>{3U, 4U}, "4 slots wrap to wider rows");
+    require(extra_window_prewarm_plan(1U, 17U, 16U).empty() && extra_window_prewarm_plan(64U, 1U, 16U).empty(),
+            "no extra slots or no window rows: nothing to warm");
+    // One wave per burst; staggered arrivals at least double the backed lanes; never beyond the free lanes.
+    require(lazy_growth_wave(63U, 1U, 63U) == 63U, "burst of 63 is one wave");
+    require(lazy_growth_wave(1U, 1U, 63U) == 1U && lazy_growth_wave(1U, 2U, 62U) == 2U &&
+            lazy_growth_wave(1U, 4U, 60U) == 4U, "staggered arrivals grow geometrically");
+    require(lazy_growth_wave(1U, 40U, 24U) == 24U, "capped by unbacked free lanes");
+    require(lazy_growth_wave(0U, 8U, 56U) == 0U && lazy_growth_wave(4U, 8U, 0U) == 0U, "no demand, no growth");
+}
+
 int main() {
     pool_lifecycle();
+    test_lazy_planners();
     pressure_budget();
     precision_fallback();
     std::puts("resident_lane_pool_tests PASS");

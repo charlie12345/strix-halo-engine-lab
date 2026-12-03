@@ -104,6 +104,22 @@ int main() {
     require(hip_pretile_load::rebind(true).agrees && hip_pretile_load::rebind(true).bound, "rebind same agrees");
     const auto differs = hip_pretile_load::rebind(false);
     require(!differs.agrees && differs.bound && hip_pretile_load::enabled(), "rebind differing verdict disagrees");
+    {
+        // Lazy KV budget on a retried decoder (bound on): an admitted image agrees; a candidate whose memory no longer
+        // admits it is refused (on->off -> the caller throws DeviceAllocationError); bound off, a fit only declines.
+        const HipGroupedMoeInputs fits{.pretile_bytes = 1ULL << 20U, .free_bytes = 1ULL << 34U};
+        const HipGroupedMoeInputs tight{.pretile_bytes = 1ULL << 33U, .free_bytes = 1ULL << 33U};
+        const auto agree = bind_hip_pretile_budget(fits);
+        require(agree.decision.pretile && agree.rebound.agrees && !agree.bound_image_refused(), "budget bind agrees");
+        const auto refused = bind_hip_pretile_budget(tight);
+        require(!refused.decision.pretile && refused.bound_image_refused() && hip_pretile_load::enabled(),
+                "bound image refused on->off");
+        hip_pretile_load::state().store(0);
+        const auto off_on = bind_hip_pretile_budget(fits);
+        require(!off_on.decision.pretile && !off_on.bound_image_refused() && !off_on.decision.decline.empty() &&
+                !hip_pretile_load::enabled(), "off->on declines without an image");
+        hip_pretile_load::state().store(1);
+    }
     // One switch for strix-serve and the HIP command line: unset = FAST default through the resolver,
     // explicit 1 = grouped, wmma = the register arm, lever off = packed R1.
     const HipGroupedMoeInputs hip{.backend = "hip", .grouped_device = true, .packed_route = true};

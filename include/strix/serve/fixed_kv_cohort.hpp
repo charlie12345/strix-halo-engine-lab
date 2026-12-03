@@ -394,6 +394,20 @@ public:
         if constexpr (requires(const Decoder& d) { d.lazy_served_slots(); }) return decoder_->lazy_served_slots();
         return false;
     }
+    std::uint32_t grow_lanes(std::span<const std::uint32_t> free_lanes, std::uint32_t queued) override {
+        if constexpr (requires(Decoder& d, std::span<const std::uint32_t> ids, std::uint32_t n) {
+                          d.grow_served_slots(ids, n); })
+            return decoder_->grow_served_slots(free_lanes, queued);
+        return 0U;
+    }
+    void prepare_lane(std::uint32_t lane) override {
+        if constexpr (requires(Decoder& d, std::uint32_t n) { d.prepare_served_slot(n); })
+            decoder_->prepare_served_slot(lane);
+    }
+    std::uint32_t settle_startup_lanes() override {
+        if constexpr (requires(Decoder& d) { d.evict_startup_slots(); }) return decoder_->evict_startup_slots();
+        return 0U;
+    }
 
     void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false, bool by_width = false) {
         fixed_weight_route_ = nullptr;

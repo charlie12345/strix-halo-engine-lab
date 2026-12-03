@@ -23,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strix::serve {
@@ -157,6 +158,11 @@ public:
 #endif
     // Served HIP replays only the bindings priced in the startup slot budget.
     void use_prewarmed_window_graphs() noexcept { prewarmed_windows_only_ = true; }
+    // A lazy slot's first growth captures its planned keys outside any decode step, then closes capture again.
+    void allow_window_capture(bool on) noexcept {
+        if (on) window_capture_suspended_ = std::exchange(prewarmed_windows_only_, false);
+        else prewarmed_windows_only_ = std::exchange(window_capture_suspended_, false) || prewarmed_windows_only_;
+    }
     [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
     [[nodiscard]] bool step_replayed() const noexcept { return step_replayed_; }
 
@@ -636,6 +642,7 @@ private:
 #endif
     const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
     bool prewarmed_windows_only_{};
+    bool window_capture_suspended_{};
 #if !defined(__HIPCC__)
     device::Profile resident_verify_profile_{};
 #if !defined(__HIPCC__)

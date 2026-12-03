@@ -210,10 +210,12 @@ void ResidentDecoder<Binding>::allocate_slots(unsigned slots) {
 
 template <class Binding>
 void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
+    // Default OFF until the memory/ids/speed ticket passes: the eager incumbent is unchanged.
     lazy_served_slots_ = Backend::kBackendHip && !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
-        envcfg::flag("STRIX_SERVE_KV_LAZY", true);
+        envcfg::flag("STRIX_SERVE_KV_LAZY", false);
     release_idle_slots_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_RELEASE_IDLE", false);
     allocate_slots(slots);
+    report_slot_memory("startup");
 }
 
 template <class Binding>
@@ -282,19 +284,24 @@ void ResidentDecoder<Binding>::bind_eager_slot_tapes() {
 }
 
 template <class Binding>
+bool ResidentDecoder<Binding>::lazy_slot_fits(unsigned slot, std::string_view origin) {
+    const auto memory = device::native::memory_info();
+    const auto free = resident_device_free(memory.free, memory.total, resident_device_budget_);
+    const auto needed = slot_footprint(slot_windows_).bytes_for_slot(slot);
+    if (needed <= free - resident_memory_headroom(free)) return true;
+    profile::record_decline({"STRIX_SERVE_KV_LAZY", "on", "lane-declined", profile::DeclineOrigin::backend,
+        "slot=" + std::to_string(slot) + " " + std::string(origin), "resident lane needs " + std::to_string(needed) +
+            " B, free " + std::to_string(free) + " B before headroom"}, std::cerr);
+    return false;
+}
+
+template <class Binding>
 void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
     if (slot >= slots_.size()) throw std::out_of_range("resident slot outside admitted capacity");
     bool allocated = false;
     if (!slots_.get_if(slot)) {
-        const auto memory = device::native::memory_info();
-        const auto free = resident_device_free(memory.free, memory.total, resident_device_budget_);
-        const auto needed = slot_footprint(slot_windows_).bytes_for_slot(slot);
-        if (needed > free - resident_memory_headroom(free)) {
-            profile::record_decline({"STRIX_SERVE_KV_LAZY", "on", "lane-declined", profile::DeclineOrigin::backend,
-                "slot=" + std::to_string(slot), "resident lane needs " + std::to_string(needed) +
-                    " B, free " + std::to_string(free) + " B before headroom"}, std::cerr);
+        if (!lazy_slot_fits(slot, "prepare"))
             throw ResidentKvCapacityError("insufficient free memory for resident lane " + std::to_string(slot));
-        }
         try {
             allocated = allocate_slot(slot);
         } catch (const DeviceAllocationError& error) {
@@ -304,7 +311,59 @@ void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
         }
     }
     if (slot_directory_dirty_) publish_slot_directory();
-    if (allocated && slot != 0U) report_slot_memory("grow", slot);
+    if (allocated && slot != 0U) {
+        report_slot_memory("grow", slot);
+        const std::array<std::uint32_t, 1> one{slot};
+        prewarm_grown_slot_windows(one);
+    }
+}
+
+template <class Binding>
+unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32_t> free_lanes, std::uint32_t queued) {
+    if (!lazy_served_slots_ || queued == 0U || free_lanes.empty()) return 0U;
+    std::uint32_t backed_free = 0U;
+    std::vector<std::uint32_t> unbacked;
+    for (const auto lane : free_lanes) {
+        if (lane >= slots_.size()) continue;
+        if (slots_.get_if(lane)) ++backed_free;
+        else unbacked.push_back(lane);
+    }
+    const auto wanted = std::min<std::uint32_t>(queued, static_cast<std::uint32_t>(free_lanes.size()));
+    const auto demand = wanted > backed_free ? wanted - backed_free : 0U;
+    const auto wave = lazy_growth_wave(demand, resident_slots_, static_cast<std::uint32_t>(unbacked.size()));
+    std::vector<std::uint32_t> grown;
+    grown.reserve(wave);
+    for (std::uint32_t i = 0U; i < wave; ++i) {
+        // Stop at the first lane that does not fit: the admission's own prepare_served_slot then decides that
+        // request alone (requeue or fail), never a member of a running forward.
+        if (!lazy_slot_fits(unbacked[i], "wave")) break;
+        try {
+            if (allocate_slot(unbacked[i])) grown.push_back(unbacked[i]);
+        } catch (const DeviceAllocationError& error) {
+            profile::record_decline({"STRIX_SERVE_KV_LAZY", "on", "lane-declined", profile::DeclineOrigin::memory,
+                "slot=" + std::to_string(unbacked[i]) + " wave", error.what()}, std::cerr);
+            break;
+        }
+    }
+    if (grown.empty()) return 0U;
+    if (slot_directory_dirty_) publish_slot_directory();  // one publish for the whole wave
+    std::cerr << "strix-resident-grow/v1 queued=" << queued << " demand=" << demand << " wave=" << wave
+              << " grown=" << grown.size() << " backed=" << resident_slots_ << '\n';
+    for (const auto slot : grown) report_slot_memory("grow", slot);
+    prewarm_grown_slot_windows(grown);
+    return static_cast<unsigned>(grown.size());
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::evict_slot(unsigned slot) {
+    slots_.evict(slot);
+    slot_tapes_.at(slot - 1U).reset();
+    if (slot < cohort_draft_slots_) slot_draft_taps_.at(slot - 1U).reset();
+    if (slot < mixed_history_.size()) {
+        mixed_history_[slot].reset();
+        mixed_kv_[slot].reset();
+    }
+    --resident_slots_;
 }
 
 template <class Binding>
@@ -321,19 +380,102 @@ void ResidentDecoder<Binding>::release_slot(unsigned slot) {
     speculative_round_graph_.reset();
     speculative_round_histories_.clear();
     speculative_round_history_slots_.clear();
-    slots_.evict(slot);
-    slot_tapes_.at(slot - 1U).reset();
-    if (slot < cohort_draft_slots_) slot_draft_taps_.at(slot - 1U).reset();
-    if (slot < mixed_history_.size()) {
-        mixed_history_[slot].reset();
-        mixed_kv_[slot].reset();
-    }
-    --resident_slots_;
+    evict_slot(slot);
     if (!slot_directory_.span().empty()) {
         slot_directory_dirty_ = true;
         publish_slot_directory();
     }
     report_slot_memory("idle-release", slot);
+}
+
+template <class Binding>
+unsigned ResidentDecoder<Binding>::evict_startup_slots() {
+    // The startup calibration priced every width on real lanes (a profile run); give their memory back so the
+    // server keeps only slot 0 until real demand. The cohort calls this with no live lane.
+    if (!lazy_served_slots_ || staged_window_) return 0U;
+    discard_decode_advance();
+    synchronize();
+    unsigned evicted = 0U;
+    for (unsigned slot = 1U; slot < slots_.size(); ++slot) {
+        if (!slots_.get_if(slot)) continue;
+        evict_slot(slot);
+        ++evicted;
+    }
+    if (evicted == 0U) return 0U;
+    backend_.programs().invalidate_width_graphs();
+    speculative_round_graph_.reset();
+    speculative_round_histories_.clear();
+    speculative_round_history_slots_.clear();
+    if (!slot_directory_.span().empty()) {
+        slot_directory_dirty_ = true;
+        publish_slot_directory();
+    }
+    report_slot_memory("startup-evict", evicted);
+    // invalidate_width_graphs also dropped slot 0's prewarmed windows: capture the load-time keys again.
+    if (slot_windows_ && window_programs()) {
+        auto& state = slots_.front()->state();
+        if (!state.staged() && state.committed() != 0U) reset_slot(0U);
+        const auto captures = prewarm_window_programs(true, window_prewarm_rows_ != 0U);
+        std::cerr << "strix-window-prewarm/v1 event=startup-evict captures=" << captures
+                  << " bytes=" << window_program_bytes_ << '\n';
+    }
+    return evicted;
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::prewarm_grown_slot_windows([[maybe_unused]] std::span<const std::uint32_t> slots) {
+#if defined(__HIPCC__)
+    if (!lazy_served_slots_ || window_prewarm_rows_ < 2U || !window_programs() || slots.empty()) return;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> keys;
+    for (const auto& key : extra_window_prewarm_plan(static_cast<std::uint32_t>(slots_.size()), window_prewarm_rows_,
+                                                     static_cast<std::uint32_t>(exec::kWidthGraphCacheEntries)))
+        if (std::ranges::find(slots, key.first) != slots.end()) keys.push_back(key);
+    if (keys.empty()) return;
+    if (staged_window_) {
+        profile::record_decline({"serve-verify-window-prewarm", "on", "grow-deferred", profile::DeclineOrigin::backend,
+            "slot=" + std::to_string(keys.front().first), "a served window is staged; this slot's windows run eager"},
+            std::cerr);
+        return;
+    }
+    // Outside any forward: the admission wave owns the stream (the lookahead is recomputed, bits unchanged).
+    discard_decode_advance();
+    synchronize();
+    const auto before = window_program_captures();
+    const auto free_before = device::native::memory_info().device_free;
+    const std::array<unsigned, Model::wide_verify_rows> ids{};
+    std::array<unsigned, Model::wide_verify_rows> picks{};
+    backend_.programs().allow_window_capture(true);
+    try {
+        for (const auto& [slot, rows] : keys) {
+            auto* owner = slots_.get_if(slot);
+            if (!owner || !owner->convolution_tape_data()) continue;
+            if (!owner->active_state()) reset_slot(slot);
+            if (rows > taped_window_program_limit(owner->state())) continue;
+            const auto input = std::span(ids).first(rows);
+            stage_slot_window(slot, input, std::span(picks).first(rows));
+            commit_slot_window(slot, input, 0U);
+            reset_slot(slot);
+        }
+        synchronize();
+    } catch (const DeviceAllocationError& error) {
+        backend_.programs().allow_window_capture(false);
+        if (staged_window_) {
+            const auto slot = *staged_window_;
+            staged_window_.reset();
+            reset_slot(slot);
+        }
+        synchronize();
+        profile::record_decline({"serve-verify-window-prewarm", "on", "grow-failed", profile::DeclineOrigin::memory,
+            "slot=" + std::to_string(keys.front().first), error.what()}, std::cerr);
+        return;
+    }
+    backend_.programs().allow_window_capture(false);
+    const auto free_after = device::native::memory_info().device_free;
+    std::cerr << "strix-window-prewarm/v1 event=grow slot=" << keys.front().first << " keys=" << keys.size()
+              << " captures=" << (window_program_captures() - before)
+              << " bytes=" << (free_before > free_after ? free_before - free_after : 0U)
+              << " reserved=" << window_extra_reserve_ << '\n';
+#endif
 }
 
 template <class Binding>
@@ -771,7 +913,25 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
     }
     const auto free_after = device::native::memory_info().device_free;
     if (free_before > free_after) window_program_bytes_ += free_before - free_after;
-    if (budgeted_hip && !lazy_served_slots_) backend_.programs().use_prewarmed_window_graphs();
+    window_prewarm_rows_ = 0U;
+    window_extra_reserve_ = 0U;
+    if (warm_extra_slots && lazy_served_slots_) {
+        // The extra-slot keys of unbacked slots are captured at their first growth (prewarm_grown_slot_windows):
+        // price them now so the load plan keeps their bytes, and replay only warmed keys in service.
+        const auto plan = extra_window_prewarm_plan(static_cast<std::uint32_t>(slots_.size()), max_rows,
+                                                    static_cast<std::uint32_t>(exec::kWidthGraphCacheEntries));
+        const auto pending = static_cast<std::uint64_t>(std::ranges::count_if(plan, [&](const auto& key) {
+            return slots_.get_if(key.first) == nullptr;
+        }));
+        const auto warmed = window_program_captures() - before;
+        window_prewarm_rows_ = max_rows;
+        if (warmed != 0U) window_extra_reserve_ = (window_program_bytes_ + warmed - 1U) / warmed * pending;
+        window_program_bytes_ += window_extra_reserve_;
+        std::cerr << "strix-window-prewarm/v1 event=load lazy=1 captures=" << warmed << " pending_keys=" << pending
+                  << " reserved=" << window_extra_reserve_ << '\n';
+    }
+    // Served HIP never captures a window inside a decode step (eager and lazy slots alike).
+    if (budgeted_hip) backend_.programs().use_prewarmed_window_graphs();
     // No budgeted key was evicted: the two loops are bounded by the cache limits.
     return window_program_captures() - before;
 }

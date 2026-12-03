@@ -1,6 +1,7 @@
 // Shared multi-request decoder (strix/serve/cohort_decode.hpp).
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/device_allocation_error.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
 #include "strix/serve/cohort_passes.hpp"
@@ -655,8 +656,6 @@ struct CohortDecoder::StepScratch {
     bool round_work_pricing = false;
     bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false, replay_warmed = false;
     bool pending_depth_table = true;
-    bool deferred_round_work = false;
-    std::uint32_t priced_demand = 1U;
     std::map<std::pair<std::uint32_t, std::size_t>, spec::MeasuredRoundDepth> startup_costs;
     WideVerifyPlan wide_verify;
     StartupWorkTable startup_work_prices;
@@ -1167,8 +1166,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         std::fprintf(stderr, "strix-mixed-rounds/v1 deterministic=%u pricing=%s\n",
             config_.deterministic_mixed_rounds ? 1U : 0U, step_scratch_->startup_pricing ? (plain_only ? "plain" : "startup") :
             config_.deterministic_mixed_rounds ? "work" : "wall");
-        if (step_scratch_->startup_pricing && !plain_only && mixed_drafter && !live_weights)
+        if (step_scratch_->startup_pricing && !plain_only && mixed_drafter && !live_weights) {
             measure_startup("round_calibration", [&] { calibrate_startup_rounds(); });
+            settle_lazy_startup();
+        }
     }
     if (config_.make_native_draft_policy) step_scratch_->native_draft = config_.make_native_draft_policy();
     if (config_.exact_schedule) {
@@ -1233,10 +1234,8 @@ void CohortDecoder::calibrate_startup() {
     warm_speculative_replay();
     calibrate_startup_depth();
     if (step_scratch_->pending_round_work) {
-        // A lazy-KV backend prices only the singleton now and borrows lanes at idle boundaries (step()).
-        step_scratch_->deferred_round_work = backend_.lazy_resident_lanes();
-        const auto probe_limit = step_scratch_->deferred_round_work ? 0U : UINT32_MAX;
-        measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true, std::nullopt, probe_limit); });
+        measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true); });
+        settle_lazy_startup();
     }
     if (step_scratch_->pending_wide_work)
         measure_startup("wide_verify_calibration", [&] {
@@ -1281,14 +1280,21 @@ CohortDecoder::~CohortDecoder() {
                      static_cast<unsigned long long>(window_nofit_), static_cast<unsigned long long>(window_retried_));
 }
 
+void CohortDecoder::settle_lazy_startup() {
+    // Lazy resident lanes price every width on real lanes like eager ones (the same ladder and cache, so the same
+    // tables and ids), then return the lanes the calibration grew: memory follows real demand from here on.
+    if (step_scratch_->startup_trial || !backend_.lazy_resident_lanes()) return;
+    const auto evicted = backend_.settle_startup_lanes();
+    std::fprintf(stderr, "strix-lazy-lanes/v1 event=startup-calibrated evicted=%u\n", evicted);
+}
+
 bool CohortDecoder::frozen_round_work_table() const {
     const auto* input = config_.lane_speculation.startup_depth_calibration.get();
     return input && !input->key.device.empty() && cost_table_directory_from_env().has_value() &&
         !cost_table_executable_identity().empty();
 }
 
-void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<std::size_t> wide_class,
-                                             std::uint32_t probe_limit) {
+void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<std::size_t> wide_class) {
     // Measure the production forward and its commit with synthetic prompts.
     // The sample's acceptance and request state never enter the live owner.
     const bool wide_pricing = wide_class.has_value();
@@ -1363,7 +1369,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
     if (cache) {
         auto saved = read_startup_work_prices(*cache, widths, wide);
         if (!saved.empty()) {
-            work_prices.merge(saved);
+            work_prices = std::move(saved);
             cached = true;
         }
     }
@@ -1378,11 +1384,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
                     wide_pricing ? width : 0U, quote.depth, quote.verify_rows,
                     quote.verify_passes, band.plain_ms, quote.ms, prompt_rows, min_samples);
     };
-    if (work_pricing && !wide_pricing && probe_limit < 2U) {
-        report_work_prices(work_prices.empty() ? "deferred-for-lazy-kv" : "cache");
-        return;
-    }
-    if (cached && !warm_ladder && probe_limit == UINT32_MAX) {
+    if (cached && !warm_ladder) {
         report_work_prices("cache");
         return;
     }
@@ -1407,8 +1409,6 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
     for (const auto width : sample_widths) {
         if (warm_ladder) deadline = Clock::time_point::max();
         else if (expired()) break;
-        if (!wide_pricing && width > probe_limit) break;
-        if (work_pricing && !wide_pricing && work_prices.contains(width)) continue;
         const auto cap = depth_cap(width);
         if (work_pricing && cap == 0U) continue;
         const auto key = price_key(width);
@@ -1969,6 +1969,13 @@ void CohortDecoder::admit() {
         finished_.push_back(std::move(r));
         return true;
     });
+    const bool lazy_lanes = backend_.lazy_resident_lanes();
+    if (lazy_lanes && !waiting_.empty()) {
+        std::vector<std::uint32_t> free_lanes;
+        for (std::size_t i = 0U; i < lanes_.size(); ++i)
+            if (!lanes_[i]) free_lanes.push_back(static_cast<std::uint32_t>(i));
+        (void)backend_.grow_lanes(free_lanes, static_cast<std::uint32_t>(waiting_.size()));
+    }
     while (!waiting_.empty()) {
         auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
         if (free == lanes_.end()) {
@@ -1995,13 +2002,8 @@ void CohortDecoder::admit() {
             return;
         }
         const bool resumed = waiting_[pick].suspended != nullptr;
-        auto lane = resumed ? std::move(waiting_[pick].suspended) : std::make_unique<Lane>();
-        lane->wide_warm = false;  // a joined or resumed lane drafts its first wide block in the foreground
-        Waiting w = std::move(waiting_[pick]);
-        waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
-        lane->request = std::move(w.request);
-        const auto& request = lane->request;
-        if (!resumed && (request.reuse || config_.lane_home)) {
+        if (!resumed && (waiting_[pick].request.reuse || config_.lane_home)) {
+            const auto& request = waiting_[pick].request;
             std::pair<std::uint64_t, unsigned> best{};
             for (auto slot = free; slot != lanes_.end(); ++slot) {
                 if (*slot) continue;
@@ -2017,6 +2019,45 @@ void CohortDecoder::admit() {
                 }
             }
         }
+        // Lazy resident lanes: back the chosen lane before its request leaves the queue (the reference admits a
+        // request only after its blocks are allocated). A lane that does not fit never reaches a forward, so a
+        // failure is this request's alone: it waits for a finishing lane, or fails if nothing runs to free memory.
+        if (lazy_lanes) {
+            const auto index = static_cast<std::uint32_t>(free - lanes_.begin());
+            std::string declined;
+            try {
+                backend_.prepare_lane(index);
+            } catch (const ResidentKvCapacityError& ex) {
+                declined = ex.what();
+            } catch (const DeviceAllocationError& ex) {
+                declined = ex.what();
+            }
+            if (!declined.empty()) {
+                ++lazy_lane_declines_;
+                const bool requeue = live() != 0U;
+                std::fprintf(stderr, "strix-lazy-lanes/v1 event=prepare-declined lane=%u live=%zu action=%s\n",
+                             index, static_cast<std::size_t>(live()), requeue ? "requeue" : "fail");
+                if (requeue) {
+                    ++admission_blocked_;
+                    return;
+                }
+                Waiting refused = std::move(waiting_[pick]);
+                waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
+                CohortResult r = refused.suspended ? std::move(refused.suspended->result) : CohortResult{};
+                r.id = refused.request.id;
+                r.submit_ms = refused.submit_ms;
+                r.done_ms = now_ms();
+                r.error = "admit: " + declined;
+                r.finish = "error";
+                finished_.push_back(std::move(r));
+                continue;
+            }
+        }
+        auto lane = resumed ? std::move(waiting_[pick].suspended) : std::make_unique<Lane>();
+        lane->wide_warm = false;  // a joined or resumed lane drafts its first wide block in the foreground
+        Waiting w = std::move(waiting_[pick]);
+        waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
+        lane->request = std::move(w.request);
         lane->order = w.order;
         lane->result.id = lane->request.id;
         lane->result.submit_ms = w.submit_ms;
@@ -2259,22 +2300,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
     }
     // Publish deterministic work and acceptance only at an idle boundary.
-    if (live() == 0) {
-        if (backend_.round_costs_) backend_.round_costs_->publish();
-        if (step_scratch_->deferred_round_work) {
-            const auto queued = std::ranges::count_if(waiting_, [](const auto& entry) {
-                return !entry.request.cancelled || !entry.request.cancelled();
-            });
-            const auto demand = static_cast<std::uint32_t>(std::min<std::size_t>(
-                {static_cast<std::size_t>(queued), lanes_.size(), config_.lane_speculation.max_live, max_round_work_width}));
-            // Only borrow lanes that this real queue can use. A cache miss at
-            // server startup or a singleton request commits no wide KV.
-            if (demand > step_scratch_->priced_demand) {
-                step_scratch_->priced_demand = demand;
-                calibrate_startup_rounds(true, std::nullopt, demand);
-            }
-        }
-    }
+    if (live() == 0 && backend_.round_costs_) backend_.round_costs_->publish();
     admit();
     const auto admission_ms = millis(stamp() - admission_begin);
     if (timing) timing->admission_end = CohortHostStep::now();

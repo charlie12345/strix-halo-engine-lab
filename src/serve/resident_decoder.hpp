@@ -393,6 +393,13 @@ public:
         return release_idle_slots_ && slot != 0U;
     }
     void report_slot_memory(std::string_view event, unsigned slot = 0U) const;
+    // Lazy served slots (STRIX_SERVE_KV_LAZY=1). The cohort prepares a lane before it publishes the request
+    // (prepare_served_slot throws ResidentKvCapacityError / DeviceAllocationError for that request only), grows a
+    // whole admission wave at once (grow_served_slots: one directory publish, stops at the first lane that does not
+    // fit) and returns the startup calibration's lanes (evict_startup_slots). No-ops on eager slots.
+    void prepare_served_slot(unsigned slot) { ensure_slot(slot); }
+    unsigned grow_served_slots(std::span<const std::uint32_t> free_lanes, std::uint32_t queued);
+    unsigned evict_startup_slots();
 
     [[nodiscard]] unsigned paged_kv_block_rows() const {
         return layout_.paged() ? layout_.page_groups().front().block_rows : 0U;
@@ -2625,6 +2632,9 @@ private:
     ResidentLanePool<Slot> slots_;
     void ensure_slot(unsigned slot);
     bool allocate_slot(unsigned slot);
+    [[nodiscard]] bool lazy_slot_fits(unsigned slot, std::string_view origin);
+    void evict_slot(unsigned slot);
+    void prewarm_grown_slot_windows(std::span<const std::uint32_t> slots);
     bool lazy_served_slots_ = false;
     bool release_idle_slots_ = false;
     bool slot_directory_dirty_ = false;
@@ -3322,6 +3332,10 @@ private:
     }
     bool window_programs_ = false;
     std::uint64_t window_program_bytes_ = 0U;  // device memory charged by the startup warm-up
+    // Lazy slots: the widest row count of the load-time warm-up and the bytes priced for the extra-slot keys that
+    // are captured when each slot first grows (bytes per slot-0 capture x planned keys: arithmetic, receipted).
+    unsigned window_prewarm_rows_ = 0U;
+    std::uint64_t window_extra_reserve_ = 0U;
 #if !defined(__HIPCC__)
     bool window_integer_projection_{false};
 #endif

@@ -437,6 +437,13 @@ public:
     [[nodiscard]] virtual unsigned paged_kv_block_rows() const { return 0U; }
     [[nodiscard]] virtual std::uint64_t paged_prefix_budget() const { return 0U; }
     [[nodiscard]] virtual bool lazy_resident_lanes() const { return false; }
+    // Lazy resident lanes only (lazy_resident_lanes() true). grow_lanes: back, in one wave, the free lanes the
+    // queue will use (best effort, returns the lanes grown; free_lanes in admission order). prepare_lane: make one
+    // lane usable before its request is published; throws ResidentKvCapacityError / DeviceAllocationError for that
+    // request only. settle_startup_lanes: return the lanes the startup calibration grew (no live lane).
+    virtual std::uint32_t grow_lanes(std::span<const std::uint32_t>, std::uint32_t) { return 0U; }
+    virtual void prepare_lane(std::uint32_t) {}
+    virtual std::uint32_t settle_startup_lanes() { return 0U; }
     [[nodiscard]] virtual std::uint64_t lane_prefix_bytes(std::uint32_t, std::uint64_t) { return 0U; }
     [[nodiscard]] virtual std::unique_ptr<const CohortPrefixImage> capture_lane_prefix(std::uint32_t, std::uint64_t) {
         return {};
@@ -1077,6 +1084,7 @@ public:
     // Passes an engine control message to the backend now, between steps (CohortBackend::control).
     void control(std::span<const std::uint32_t> words);
     [[nodiscard]] bool idle() const noexcept;  // nothing queued or running
+    [[nodiscard]] std::uint64_t lazy_lane_declines() const noexcept { return lazy_lane_declines_; }
     void step(std::uint64_t external_queued = 0U, CohortHostStep* timing = nullptr);
     void run();                               // steps until idle
     std::vector<CohortResult> take_finished();
@@ -1187,8 +1195,8 @@ private:
     double now_ms();
     void admit();
     void calibrate_startup_depth();
-    void calibrate_startup_rounds(bool work_pricing = false, std::optional<std::size_t> wide_class = {},
-                                  std::uint32_t probe_limit = UINT32_MAX);
+    void calibrate_startup_rounds(bool work_pricing = false, std::optional<std::size_t> wide_class = {});
+    void settle_lazy_startup();
     [[nodiscard]] bool frozen_round_work_table() const;
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);
@@ -1248,6 +1256,7 @@ private:
     std::unique_ptr<StepScratch> step_scratch_;
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;
     std::uint64_t admission_blocked_ = 0;
+    std::uint64_t lazy_lane_declines_ = 0;  // lazy lane preparations refused (request requeued or failed alone)
     std::uint64_t burst_prefix_waits_ = 0, burst_prefix_checkpoints_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;
     std::uint64_t forward_prompt_rows_ = 0, forward_prompt_passes_ = 0;

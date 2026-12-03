@@ -985,9 +985,15 @@ struct ServedMixedRounds {
     bool requested = false;
     bool price_rows = false;
     bool batch_proposals = false;
+    // Opt-in name of the native proposal batch for this family. The shared
+    // STRIX_SERVE_ROUND_PROPOSER is default-on for the fixed-KV cohort
+    // (Inkling); services that keep the batch opt-in read their own name so
+    // one switch never has two defaults.
+    const char* proposer_switch = "STRIX_SERVE_ROUND_PROPOSER";
 };
 
-[[nodiscard]] ServedMixedRounds resolve_served_mixed_rounds(const char* family_setting);
+[[nodiscard]] ServedMixedRounds resolve_served_mixed_rounds(const char* family_setting,
+                                                            const char* proposer_setting);
 // Binds the shared scheduler and returns whether the executor's native proposal batch was admitted.
 [[nodiscard]] bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, std::uint32_t slots,
     bool exact, const char* round_refusal = nullptr, const char* proposal_refusal = nullptr);

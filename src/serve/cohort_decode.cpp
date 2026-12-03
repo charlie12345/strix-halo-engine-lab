@@ -663,14 +663,15 @@ void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live) {
     if (config.max_draft != 0U) cap_draft_by_live(config.max_draft_by_live, regime, config.max_draft);
 }
 
-ServedMixedRounds resolve_served_mixed_rounds(const char* family_setting) {
+ServedMixedRounds resolve_served_mixed_rounds(const char* family_setting, const char* proposer_setting) {
     constexpr auto control = "STRIX_SERVE_MIXED_ROUNDS";
     const bool incumbent = lane_spec_by_regime(control);
     const bool requested = !incumbent && lane_spec_switch(control, false);
     return {.enabled = incumbent ? lane_spec_switch(family_setting, false) : requested,
             .requested = requested,
             .price_rows = mixed_row_cost_enabled(),
-            .batch_proposals = envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", false, EnvFlagMatch::exact)};
+            .batch_proposals = envcfg::flag(proposer_setting, false, EnvFlagMatch::exact),
+            .proposer_switch = proposer_setting};
 }
 
 bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, std::uint32_t slots,
@@ -688,7 +689,7 @@ bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, st
         if (policy.requested) decline(mixed_control, round_refusal);
         const auto* reason = policy.requested ? round_refusal : "mixed-rounds-off";
         if (policy.price_rows) decline("STRIX_SERVE_MIXED_ROW_COST", reason);
-        if (policy.batch_proposals) decline("STRIX_SERVE_ROUND_PROPOSER", reason);
+        if (policy.batch_proposals) decline(policy.proposer_switch, reason);
         return false;
     }
     config.lane_speculation.max_live = slots;
@@ -697,7 +698,7 @@ bool bind_served_mixed_rounds(CohortConfig& config, ServedMixedRounds policy, st
     config.price_mixed_rows = policy.price_rows && !exact;
     if (policy.price_rows && exact) decline("STRIX_SERVE_MIXED_ROW_COST", "exact-schedule");
     if (policy.batch_proposals && proposal_refusal != nullptr)
-        decline("STRIX_SERVE_ROUND_PROPOSER", proposal_refusal);
+        decline(policy.proposer_switch, proposal_refusal);
     const bool batched = policy.batch_proposals && proposal_refusal == nullptr;
     std::fprintf(stderr, "strix-served-mixed-rounds/v1 max_live=%u max_draft=%u pricing=%u batch_proposals=%u\n",
                  config.lane_speculation.max_live, config.max_draft, static_cast<unsigned>(config.price_mixed_rows),

@@ -286,8 +286,8 @@ void mixed_round_binding() {
     namespace env = strix::env_arms;
     auto& declines = strix::profile::process_declines();
     const auto arms = env::parse("off:STRIX_SERVE_MIXED_ROUNDS=0+STRIX_SERVE_MIXED_ROW_COST=0+"
-        "STRIX_SERVE_ROUND_PROPOSER=0;on:STRIX_SERVE_MIXED_ROUNDS=1+STRIX_SERVE_MIXED_ROW_COST=1+"
-        "STRIX_SERVE_ROUND_PROPOSER=1;family:STRIX_ERNIE_LANE_SPEC=0+STRIX_SERVE_LANE_SPEC_MAX_LIVE=4");
+        "STRIX_ERNIE_ROUND_PROPOSER=0;on:STRIX_SERVE_MIXED_ROUNDS=1+STRIX_SERVE_MIXED_ROW_COST=1+"
+        "STRIX_ERNIE_ROUND_PROPOSER=1;family:STRIX_ERNIE_LANE_SPEC=0+STRIX_SERVE_LANE_SPEC_MAX_LIVE=4");
     env::apply(arms, arms.arms[2]);
     for (std::size_t i = 0; i < 3U; ++i) env::set_env(arms.arms[0].kv[i].first, std::nullopt);
     const std::vector<std::string> args{"--slots", "8", "--draft", "auto"};
@@ -309,7 +309,7 @@ void mixed_round_binding() {
               "mixed verify admits four live lanes and refuses a nonexistent DSpark proposal batch");
         check(config.price_mixed_rows == (world == 2U), "EXACT refuses measured row prices and FAST admits them");
         const auto rows = declines.snapshot();
-        check(rows.size() == (world == 1U ? 2U : 1U) && rows.back().lever == "STRIX_SERVE_ROUND_PROPOSER",
+        check(rows.size() == (world == 1U ? 2U : 1U) && rows.back().lever == "STRIX_ERNIE_ROUND_PROPOSER",
               "unsupported requests publish their decline");
     }
     env::restore(arms);

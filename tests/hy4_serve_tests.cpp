@@ -72,8 +72,8 @@ void mixed_round_binding() {
     namespace env = strix::env_arms;
     auto& declines = strix::profile::process_declines();
     const auto arms = env::parse("off:STRIX_SERVE_MIXED_ROUNDS=0+STRIX_SERVE_MIXED_ROW_COST=0+"
-        "STRIX_SERVE_ROUND_PROPOSER=0;on:STRIX_SERVE_MIXED_ROUNDS=1+STRIX_SERVE_MIXED_ROW_COST=1+"
-        "STRIX_SERVE_ROUND_PROPOSER=1;family:STRIX_HY4_LANE_SPEC=0+STRIX_SERVE_LANE_SPEC_MAX_LIVE=4");
+        "STRIX_HY4_ROUND_PROPOSER=0;on:STRIX_SERVE_MIXED_ROUNDS=1+STRIX_SERVE_MIXED_ROW_COST=1+"
+        "STRIX_HY4_ROUND_PROPOSER=1;family:STRIX_HY4_LANE_SPEC=0+STRIX_SERVE_LANE_SPEC_MAX_LIVE=4");
     env::apply(arms, arms.arms[2]);
     for (std::size_t i = 0; i < 3U; ++i) env::set_env(arms.arms[0].kv[i].first, std::nullopt);
     const auto schedule = h::layer_pair_schedule({}, true);

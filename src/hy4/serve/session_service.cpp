@@ -117,7 +117,7 @@ public:
 
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
-    o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_HY4_LANE_SPEC");
+    o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_HY4_LANE_SPEC", "STRIX_HY4_ROUND_PROPOSER");
     o.lane_speculation = o.mixed_rounds.enabled;
     std::vector<std::string> args(arguments.begin(), arguments.end());
     const auto overrides = take_profile_options(args, o.profile);

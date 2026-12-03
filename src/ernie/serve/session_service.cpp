@@ -124,7 +124,7 @@ CohortOwner::CohortOwner(LeaderAssets& assets)
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
     session::kv_precision::Request kv_request;
-    o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_ERNIE_LANE_SPEC");
+    o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_ERNIE_LANE_SPEC", "STRIX_ERNIE_ROUND_PROPOSER");
     o.lane_speculation = o.mixed_rounds.enabled;
     std::vector<std::string> args(arguments.begin(), arguments.end());
     pair::resolve_profile(args, o.pair);

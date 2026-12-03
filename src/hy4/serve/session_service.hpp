@@ -43,6 +43,7 @@ struct Options {
     std::uint32_t slots = 1;
     bool slots_given = false;
     bool lane_speculation = false;
+    sv::ServedMixedRounds mixed_rounds;
     std::uint32_t pair_cut = 0, prefix_cache_mb = 0;
     std::optional<unsigned> pair_rank;
     std::uint16_t pair_port = 29651;
@@ -76,6 +77,7 @@ struct PackFacts {
 void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack);
 
 [[nodiscard]] const char* usage();
+[[nodiscard]] sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst);
 
 struct SessionAssets {
     std::unique_ptr<sv::SessionService> pair;

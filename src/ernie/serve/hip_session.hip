@@ -44,25 +44,21 @@ struct LocalAssets {
 // LocalAssets is the first base: constructed before and destroyed after the adapter that references it.
 class LocalResident : private LocalAssets, public pair::LocalSlots<device::HipRank> {
 public:
-    explicit LocalResident(const Options& options)
+    LocalResident(const Options& options, bool opt_in_burst)
         : LocalAssets(options),
           pair::LocalSlots<device::HipRank>(rank, settings, options.slots, {},
-                                            options.prefix_reuse && !options.session_cli, draft.slot_hooks()) {}
+                                            options.prefix_reuse && !options.session_cli, draft.slot_hooks(),
+                                            opt_in_burst) {}
     [[nodiscard]] const std::string& mode() const { return settings.draft; }
     [[nodiscard]] double device_gib() { return double(rank.weights().device_bytes()) / 1073741824.0; }
 };
 
-sv::PrefillGroupPolicy prompt_group_policy() {
-    return sv::PrefillGroupPolicy::from_env([](const char* name) {
-        const char* value = envcfg::text(name);
-        return value ? std::string(value) : std::string{};
-    }, sv::PrefillGroupPolicy::Mode::automatic, pair::kMaxRows + 1U);
-}
-
 SessionAssets load_local_service(const Options& options) {
     SessionAssets assets;
     const auto context = std::min(options.pair.context, pair::kContextMax);
-    auto slots = std::make_unique<LocalResident>(options);
+    const auto grouping = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::automatic,
+        pair::kMaxRows + 1U);
+    auto slots = std::make_unique<LocalResident>(options, grouping.requested_grouping());
     auto* const resident = slots.get();
     using Backend = sv::FixedKvCohort<LocalResident>;
     const auto rows = pair::serve_verify_rows(options.slots);
@@ -75,7 +71,9 @@ SessionAssets load_local_service(const Options& options) {
     assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
                                                options.slots, options.lane_speculation);
     auto& config = assets.leader.config;
-    config.prompt_group = prompt_group_policy();
+    config.prompt_group = grouping;
+    (void)sv::bind_served_mixed_rounds(config, options.mixed_rounds, options.slots,
+        options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-proposal-executor");
     if (config.prompt_group.groups() && options.slots > 1U)
         assets.leader.arrival_gather = std::chrono::milliseconds(2);
     if ((options.prefix_reuse || options.session_cache_mb != 0U) && !options.pair.decoded_tile) {
@@ -318,7 +316,10 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     assets.leader.backend = std::move(backend);
     assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
                                                options.slots, options.lane_speculation);
-    assets.leader.config.prompt_group = prompt_group_policy();
+    assets.leader.config.prompt_group = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::automatic,
+        pair::kMaxRows + 1U);
+    (void)sv::bind_served_mixed_rounds(assets.leader.config, options.mixed_rounds, options.slots,
+        options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-pair-proposal-executor");
     assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     if (options.pair_decode_batch) assets.leader.arrival_gather = sv::CohortSessionHooks::kArrivalGather;
     assets.leader.abort = [resident] { resident->abort(); };

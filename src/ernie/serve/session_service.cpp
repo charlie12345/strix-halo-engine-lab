@@ -124,7 +124,8 @@ CohortOwner::CohortOwner(LeaderAssets& assets)
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
     session::kv_precision::Request kv_request;
-    o.lane_speculation = envcfg::flag("STRIX_ERNIE_LANE_SPEC", false);
+    o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_ERNIE_LANE_SPEC");
+    o.lane_speculation = o.mixed_rounds.enabled;
     std::vector<std::string> args(arguments.begin(), arguments.end());
     pair::resolve_profile(args, o.pair);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -196,6 +197,8 @@ Options parse_options(std::span<const std::string> arguments) {
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
     if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
+    if (o.mixed_rounds.requested && (o.slots < 2U || o.pair.draft_depth == 0U || pair::draft_mode(o.pair) == "off"))
+        o.lane_speculation = false;
     if (o.pair_decode_batch && (o.world != 2U || o.slots < 2U))
         throw std::invalid_argument("--pair-decode-batch on needs --world 2 and at least two slots");
     if (o.world == 1U) {

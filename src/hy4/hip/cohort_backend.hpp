@@ -57,7 +57,10 @@ public:
     [[nodiscard]] SlotCohort& cohort() { return cohort_; }
     [[nodiscard]] std::uint32_t lanes() const { return cohort_.lanes(); }
     void set_drafting(bool on) { cohort_.drafts().set_drafting(on); }
-    void set_round_drafts(bool on) { cohort_.drafts().set_round_drafts(on && round_supported_); }
+    void set_round_drafts(bool on, bool trace = false) {
+        cohort_.drafts().set_round_drafts(on && round_supported_, trace);
+    }
+    [[nodiscard]] bool supports_round_drafts() const { return round_supported_; }
     [[nodiscard]] std::uint32_t prompt_rows() const { return engine_.prefill_cap(); }
     // lanes' own speculator steps or the round, chosen per live count from measured cost (CohortConfig::lane_speculation)
     [[nodiscard]] bool select_by_live() const { return lanes() > 1U; }

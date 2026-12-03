@@ -360,9 +360,10 @@ inline MiniServeCohort make_mini_device_cohort(
                     resident.set_prompt_fp8_attention(mini_prompt_fp8_attention(selected));
                     static_cast<void>(resident.set_dense_a4w4(mini_dense_a4w4(selected)));
                 };
-                decoder->bind_prompt_group_arithmetic([select_prompt](std::uint64_t tokens, std::uint64_t positions) {
+                decoder->bind_prompt_group_arithmetic([select_prompt, observed](std::uint64_t tokens, std::uint64_t positions) {
                     profile::Resolution selected;
-                    const auto experts = select_prompt(tokens, positions, false, &selected);
+                    const auto experts = observed->prefill_group_expert_operands(
+                        select_prompt(tokens, positions, false, &selected));
                     const auto dense = mini_dense_a4w4(selected);
                     const bool fp8_attention = mini_prompt_fp8_attention(selected);
                     return serve::PrefillGroupArithmetic{

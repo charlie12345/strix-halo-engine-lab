@@ -28,6 +28,21 @@ namespace packed = strix::weight::microscaled;
 using Small = tile::TileShape<native::kDecodeMBlocks, tile::kDecodeOutputs>;
 using Wide = tile::TileShape<native::kTileMBlocks, tile::kTileOutputs>;
 
+constexpr bool narrow_prefill_admission() {
+    using namespace moe::grouped_dispatch;
+    using enum moe::grouped_w4a4::Activations;
+    using Format = packed::MatrixFormat;
+    return hip_repacked_prefill_rows_invariant(Format::nvfp4, "gfx1151:xnack-") &&
+           !hip_repacked_prefill_rows_invariant(Format::nvfp4, "gfx1150") &&
+           !hip_repacked_prefill_rows_invariant(Format::mxfp8, "gfx1151") &&
+           !hip_repacked_prefill_rows_invariant(Format::sp3, "gfx1151") &&
+           !hip_repacked_prefill_rows_invariant(Format::affine4, "gfx1151") &&
+           hip_prompt_expert_operands(iu4_rot, true) == iu4_rot &&
+           hip_prompt_expert_operands(iu4_rot, false) == bf16 &&
+           hip_prompt_expert_operands(bf16, false) == bf16;
+}
+static_assert(narrow_prefill_admission());
+
 template <packed::MatrixFormat Format>
 bool k64_fragments() {
     using Operand = packed::PackedOperand<Format>;

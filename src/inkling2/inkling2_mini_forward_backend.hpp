@@ -390,6 +390,25 @@ public:
 #endif
     }
 
+    [[nodiscard]] auto prompt_expert_operands(moe_core::grouped_w4a4::Activations requested) const noexcept {
+#if defined(__HIPCC__)
+        return mini_grouped::hip_prompt_expert_operands(requested,
+            !weights_.narrow_experts() && !weights_.sp3_experts() && !weights_.affine_experts());
+#else
+        return requested;
+#endif
+    }
+
+    [[nodiscard]] bool supports_repacked_prefill_groups() const {
+#if defined(__HIPCC__)
+        return stable_weights() && weights_.narrow_experts() &&
+            mini_grouped::hip_repacked_prefill_rows_invariant(weights_.expert_format(0U),
+                hip::arch::detail::current_device_caps().arch);
+#else
+        return false;
+#endif
+    }
+
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) {
         if (integer_ && integer_->moe_active(MiniAppendKind::prefill))
             activations = moe_core::grouped_w4a4::Activations::bf16;
@@ -399,7 +418,7 @@ public:
         // Images are built on the first iu4 selection and kept; each selection (per prompt under the ladder) turns the
         // class on or off for the chunks that follow. Narrow (NVFP4-transcoded) experts keep the BF16 tile: the images
         // are built from the checkpoint's own matrices.
-        const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts() && !weights_.sp3_experts() && !weights_.affine_experts();
+        const bool iu4 = prompt_expert_operands(activations) == moe_core::grouped_w4a4::Activations::iu4_rot;
         if (iu4 && !moe_iu4_) {
             hipDeviceProp_t properties{};
             check(hipGetDeviceProperties(&properties, mini_gpu::current_device()));

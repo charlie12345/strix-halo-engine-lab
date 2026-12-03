@@ -92,6 +92,8 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
     backend_.programs().set_cohort_step_graphs(replayable_kv() && cold_layers == 0U &&
         cohort_policy_.capture_enabled(step_graphs, Backend::kBackendHip && decode_rows_ > 1U));
     if (tensor_formats.attention()) backend_.bind_tensor_weights(*tensor_weights_);
+    if (weight_plan_.repacked_prompt_experts() && !tensor_weights_)
+        repacked_prefill_groups_ = backend_.supports_repacked_prefill_groups();
 #if defined(__HIPCC__)
     const bool screenable = has_tensor_head() ? admit_packed_candidate_head() :
         (!weights_.compact_head_bound() || weights_.bf16_bound());
@@ -508,6 +510,8 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
         const auto hidden = hidden_.span().first(embeddings.size());
         backend_.set_packed_prompt_projections(sliced_prefill_group_);
         try {
+            // A whole-prompt pass shares one expert CSR across the concatenated
+            // rows. Each stateful stage still receives the member's own chunk.
             Forward forward(backend_, workspace(nullptr, GroupTapCapture::prefill));
             forward.append_batch(groups_, total, embeddings, hidden, [&] {
                 embed(pass_ids_, embeddings, total, ResidentAppendKind::prefill);

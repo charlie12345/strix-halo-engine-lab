@@ -62,6 +62,7 @@ struct PrefillGroupFacts {
     bool compact_prompt_weights = false;
     bool integer_class = false;
     bool narrow_expert_image = false;
+    bool narrow_expert_rows_invariant = false;
     bool draft_taps = false;
     bool iu4 = false;
     bool w4a4 = false;
@@ -76,7 +77,7 @@ struct PrefillGroupFacts {
     if (facts.compact_prompt_weights) return "compact-prompt-weights";
     if (facts.integer_class || (!facts.request_arithmetic_pending && (facts.iu4 || facts.w4a4 || facts.a4w4)))
         return "integer-prefill-class";
-    if (facts.narrow_expert_image) return "narrow-expert-image";
+    if (facts.narrow_expert_image && !facts.narrow_expert_rows_invariant) return "narrow-expert-image";
     if (facts.draft_taps) return "draft-taps";
     return nullptr;
 }
@@ -145,6 +146,8 @@ struct PrefillGroupCapacity {
     // New bindings also require an explicit group setting before spending the cold burst window.
     bool burst_requires_group_request = false;
     const char* (*route_refusal)(std::uint32_t) = nullptr;
+    // Keep an identity candidate available for the explicit A/B before native qualification.
+    bool group_requires_request = false;
     // Both limits must be certified by the executor for one physical pass.
     // A zero field means that rolling prefill cannot dispatch a group here.
     std::uint64_t max_rows_per_pass = 0;
@@ -165,9 +168,19 @@ struct PrefillGroupCapacity {
         return capacity;
     }
 
+    [[nodiscard]] constexpr PrefillGroupCapacity qualify_fast(bool requested, bool qualified) const noexcept {
+        auto capacity = *this;
+        if (fast && !qualified && !requested && members >= 2U) {
+            capacity.members = 0U;
+            capacity.reason = "pending-group-fast-identity";
+        }
+        return capacity;
+    }
+
     [[nodiscard]] constexpr PrefillGroupCapacity for_schedule(bool one_pass, bool admit_burst,
         bool requested_grouping = false, std::uint32_t policy_rows = std::numeric_limits<std::uint32_t>::max()) const noexcept {
-        auto capacity = *this;
+        auto capacity = qualify_fast(requested_grouping, !group_requires_request);
+        if (group_requires_request && capacity.members < 2U) return refused(capacity.reason);
         if (one_pass) capacity.passes = 1U;
         if (burst_requires_admission ? !admit_burst : one_pass) capacity.burst_rows = 0U;
         if (burst_requires_group_request)
@@ -334,11 +347,7 @@ inline void report_prefill_group(const PrefillGroupPolicy& policy, const Prefill
 // under an explicit STRIX_SERVE_PREFILL_GROUP=auto and otherwise reports pending-group-fast-identity; an explicit 0 always
 // wins. Exact capacities are unchanged.
 [[nodiscard]] inline PrefillGroupCapacity qualify_fast(PrefillGroupCapacity cap, const PrefillGroupPolicy& policy, bool fast_qualified) noexcept {
-    if (cap.fast && !fast_qualified && !policy.explicit_mode && cap.members >= 2U) {
-        cap.members = 0U;
-        cap.reason = "pending-group-fast-identity";
-    }
-    return cap;
+    return cap.qualify_fast(policy.explicit_mode, fast_qualified);
 }
 // Accumulates one pass without changing any member's solo row count or route. Owners with already
 // sliced prompts can use the same fit rule while walking their chosen admission order.

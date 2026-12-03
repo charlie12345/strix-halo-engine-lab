@@ -4855,7 +4855,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # Grouped prompt prefill (serve::FixedKvCohort::prefill_group) vs each member's solo prefill, bitwise; needs the model checkpoint.
         add_executable(strix-hip-inkling2-mini-prompt-group-test tests/inkling2/mini_prompt_group_hip.hip)
         target_link_libraries(strix-hip-inkling2-mini-prompt-group-test PRIVATE
-            strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_embed_splice_hip strix_serve strix_core)
+            strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_embed_splice_hip strix_serve strix_core strix_spec_dflash strix_draft_runner)
         strix_target_warnings(strix-hip-inkling2-mini-prompt-group-test)
         target_compile_options(strix-hip-inkling2-mini-prompt-group-test PRIVATE
             -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math

@@ -354,7 +354,32 @@ void compare(const Result& reference, const Result& result, std::span<const unsi
 }
 
 template<packed::MatrixFormat Format>
-void test(const Fixture& fixture, std::mt19937& rng) {
+void test_prefill_splits(const Fixture& fixture, std::span<const unsigned> rows, grouped::SparsePretile image) {
+    // Use the prefill dispatcher for every cut, including the M32/M64
+    // crossover. A one-row member here exercises the grouped MoE program,
+    // independently of the model's separate tight-prefill admission.
+    constexpr strix::lowprec::GroupedDecodeCapability caps{strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true};
+    const auto run = [&](std::span<const unsigned> member) {
+        const auto width = static_cast<unsigned>(member.size());
+        const auto schedule = grouped::bind_pretile_schedule(gm::Schedule::automatic, width, Format, image,
+                                                              caps, true, false);
+        return fixture.run<Format>(member, schedule, {}, image);
+    };
+    const auto full = run(rows);
+    if (image.wide) compare(fixture.run<Format>(rows), full, rows);
+    for (std::size_t cut = 1U; cut < rows.size(); ++cut) {
+        const auto left = rows.first(cut);
+        const auto right = rows.subspan(cut);
+        compare(full, run(left), left);
+        compare(full, run(right), right);
+    }
+    std::printf("grouped BF16 prefill %s %s cuts=%zu PASS\n",
+                Format == packed::MatrixFormat::nvfp4 ? "NVFP4" : "MXFP8",
+                image.wide ? "N128" : "row-major", rows.size() - 1U);
+}
+
+template<packed::MatrixFormat Format>
+void test(const Fixture& fixture, std::mt19937& rng, bool prefill_splits) {
     const MatrixBank<Format> gate(2U * Shape::intermediate, Shape::hidden, packed::RowOrder::interleaved_halves, rng);
     const MatrixBank<Format> down(Shape::hidden, Shape::intermediate, packed::RowOrder::contiguous, rng);
     std::array<csr::ExpertWeights, Shape::experts> experts{};
@@ -377,6 +402,19 @@ void test(const Fixture& fixture, std::mt19937& rng) {
     const auto pretile = prepacked ? prepacked->view(0U) : grouped::SparsePretile{};
 
     const auto candidate = wide_prepacked ? wide_prepacked->view(0U) : grouped::SparsePretile{};
+    if (prefill_splits) {
+        constexpr unsigned width = gm::kPretileM64MinRows + 3U;
+        std::array<unsigned, width> ordered{};
+        std::iota(ordered.begin(), ordered.end(), 0U);
+        test_prefill_splits<Format>(fixture, ordered, {});
+        if constexpr (Format == packed::MatrixFormat::nvfp4) {
+            if (gm::register_wmma::wide_pretile_enabled()) {
+                require(candidate.wide && candidate.gate_up && candidate.down, "missing prefill N128 image", width, 0U);
+                test_prefill_splits<Format>(fixture, ordered, candidate);
+            }
+        }
+        return;
+    }
     const auto check_short = [&](const Result& reference, std::span<const unsigned> rows) {
         const auto schedule = grouped::bind_short_schedule<Config<Format>>(gm::Schedule::sparse_decode,
             static_cast<unsigned>(rows.size()), Format, {.bf16 = {}, .fp32 = {}, .activation = fixture.activation.span(), .sparse_pretile = candidate});
@@ -613,6 +651,7 @@ int test_dot2_wmma() {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--wmma-dot2") == 0) return test_dot2_wmma();
+    const bool prefill_splits = argc > 1 && std::strcmp(argv[1], "--prefill-splits") == 0;
     if (gm::register_wmma::short_wmma_enabled() && gm::register_wmma::sparse_device()) {
         test_packed_down_image(32U);
         test_packed_down_image(33U);
@@ -620,6 +659,6 @@ int main(int argc, char** argv) {
     std::mt19937 rng(20261202U);
     const Fixture fixture;
     fixture.check_fused_router();
-    test<packed::MatrixFormat::nvfp4>(fixture, rng);
-    test<packed::MatrixFormat::mxfp8>(fixture, rng);
+    test<packed::MatrixFormat::nvfp4>(fixture, rng, prefill_splits);
+    test<packed::MatrixFormat::mxfp8>(fixture, rng, prefill_splits);
 }

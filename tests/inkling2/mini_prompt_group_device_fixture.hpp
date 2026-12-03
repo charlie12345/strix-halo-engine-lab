@@ -8,7 +8,7 @@
 // carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
-//       [--screened] [--sliced] [--paged] [--taps | --slot0-taps | --dflash PATH]
+//       [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--taps | --slot0-taps | --dflash PATH]
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
@@ -39,6 +39,7 @@
 namespace strix::inkling2::test {
 
 using GroupFixtureCohort = serve::FixedKvCohort<MiniResidentDecoder>;
+enum class ExpertImage { checkpoint, nvfp4, coda };
 
 // What one slot holds after its prompt: everything the next steps read.
 struct MemberImage {
@@ -157,7 +158,7 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
 
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
                          bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
-                         const std::string& dflash) {
+                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
     chunk = std::min(chunk, context);
@@ -166,22 +167,44 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 #else
     constexpr bool hip = false;
 #endif
+    const bool narrow = expert_image != ExpertImage::checkpoint;
+    if (narrow && (!hip || sliced))
+        throw std::invalid_argument("the narrow fixture needs HIP whole-prompt grouping");
+    if (iu4_fallback && !narrow) throw std::invalid_argument("IU4 fallback requires --nvfp4 or --coda");
+    using enum weight::microscaled::Nvfp4ScaleSearch;
+    const auto pack = expert_image == ExpertImage::coda ? mse_optimal21 : mse_radius2;
     const auto schedule = mini_prefill_schedule(hip, profile::Name::standard);
     const unsigned tail = mini_prefill_tail_capacity(chunk, schedule.tail_divisor, context);
     const unsigned lanes = 2U * n;  // solo arm on slots 0..n-1, group arm on slots n..2n-1
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
         MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, lane_taps || slot0_taps,
-        lanes, tail, false, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
-        kv::Form::bf16, 0U, false, 0U, 0U, paged);
+        lanes, tail, narrow, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
+        kv::Form::bf16, 0U, false, 0U, 0U, paged, MiniResidentDecoder::TensorFormats{}, pack);
     auto& decoder = *owned;
+#if defined(__HIPCC__)
+    if (narrow && moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()) {
+        const auto& device = strix::hip::arch::detail::current_device_caps();
+        decoder.set_wide_grouped_decode(lowprec::grouped_decode_capability(
+            lowprec::capabilities(lowprec::device_for_gfx(device.arch))));
+    }
+#endif
+    if (iu4_fallback) {
+        using enum moe_core::grouped_w4a4::Activations;
+        decoder.set_moe_w4a4(iu4_rot);
+        if (decoder.prefill_group_expert_operands(iu4_rot) != bf16)
+            throw std::logic_error("IU4 request did not retain the narrow BF16 operands");
+    }
     if (lane_taps) decoder.set_cohort_draft_taps(context);
     // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
     if (screened_head) (void)decoder.set_screened_head(true);
     decoder.set_sliced_prefill_group(sliced);
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
-    const auto capacity = cohort.prompt_group_capacity();
-    std::cout << "ROUTE prompt_group chunk " << chunk << " tail " << tail << " capacity members " << capacity.members
+    const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
+    const auto capacity = cohort.prompt_group_capacity().for_schedule(false, true, policy.requested_grouping(),
+                                                                       policy.max_rows);
+    std::cout << "ROUTE prompt_group experts " << (narrow ? weight::microscaled::nvfp4_pack_identity(pack) : "checkpoint")
+              << " chunk " << chunk << " tail " << tail << " capacity members " << capacity.members
               << " rows " << capacity.rows << " member_rows " << capacity.member_rows << " passes " << capacity.passes
               << " reason " << capacity.reason << '\n';
     if (capacity.members < 2U) throw std::logic_error(std::string("grouped prefill refused: ") + capacity.reason);
@@ -223,7 +246,6 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     }
 
     // The scheduler's plan over the arrival-ordered prompts: the oldest candidate is the head; what it refuses runs alone.
-    const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     std::vector<serve::GroupCandidate> candidates;
     for (unsigned i = 0; i < n; ++i) {
         serve::GroupCandidate c;
@@ -351,11 +373,14 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
-                                        " [--screened] [--sliced] [--paged] [--taps | --slot0-taps | --dflash PATH]");
+                                        " [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback]"
+                                        " [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
         bool screened = false, sliced = false;
-        bool paged = false, lane_taps = false, slot0_taps = false;
+        bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false;
+        using strix::inkling2::test::ExpertImage;
+        auto image = ExpertImage::checkpoint;
         std::string dflash;
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
@@ -364,6 +389,11 @@ int main(int argc, char** argv) {
             else if (option == "--screened") screened = true;
             else if (option == "--sliced") sliced = true;
             else if (option == "--paged") paged = true;
+            else if (option == "--nvfp4" || option == "--coda") {
+                if (image != ExpertImage::checkpoint) throw std::invalid_argument("choose one expert image");
+                image = option == "--nvfp4" ? ExpertImage::nvfp4 : ExpertImage::coda;
+            }
+            else if (option == "--iu4-fallback") iu4_fallback = true;
             else if (option == "--taps") lane_taps = true;
             else if (option == "--slot0-taps") slot0_taps = true;
             else if (option == "--dflash" && i + 1 < argc) { dflash = argv[++i]; lane_taps = true; }
@@ -373,7 +403,7 @@ int main(int argc, char** argv) {
         }
         if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
         return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
-                                                  paged, lane_taps, slot0_taps, dflash);
+                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

@@ -810,15 +810,20 @@ public:
     //    first id comes from the one-row head of its last row, the head its solo call's last chunk runs (screened pick
     //    where that one is screened, else the full softcap head + greedy), read after the pass completed.
     //  - Score row r of the call is member r's last row (read_slot_logits(r)); a screened pick defers it like a lone pick.
-    //  - Refused (capacity members 0) wherever a prompt row is not the EXACT BF16 row of the solo call: a per-chunk low-bit
-    //    arithmetic choice, compact prompt weights, the integer prefill class, a narrow expert image, or the held-back
-    //    route (the same rule on HIP and CUDA). Prefill records the taps on every bound plane.
+    //  - The pass uses the solo BF16 operand class and expert bank. A bank with a row-invariant repacked
+    //    expert route can use the same pass for explicit identity qualification. Prefill records the taps
+    //    on every bound plane.
     // Both routes keep integer prompts on their solo pass. The sliced experiment also
     // keeps distinct supported projection identities in distinct groups.
     void bind_prompt_group_arithmetic(std::function<PrefillGroupArithmetic(std::uint64_t, std::uint64_t)> rule) {
         prompt_group_arithmetic_ = std::move(rule);
     }
     void set_sliced_prefill_group(bool selected) noexcept { sliced_prefill_group_ = selected; }
+
+    [[nodiscard]] auto prefill_group_expert_operands(moe_core::grouped_w4a4::Activations requested) const noexcept {
+        return !sliced_prefill_group_ && repacked_prefill_groups_
+            ? backend_.prompt_expert_operands(requested) : requested;
+    }
 
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows, std::uint64_t positions = 0U) const {
         const auto shape = rows <= Model::group_solo_rows ? kGroupSoloShape : 0U;
@@ -840,7 +845,10 @@ public:
         capacity.rejected_class_mask = kResidentGroupRejected;
         capacity.route_refusal = resident_prefill_group_route_refusal;
         capacity.reason = sliced_prefill_group_ ? "sliced-prefill-rows" : "bf16-tile-rows";
-        capacity.fast = sliced_prefill_group_;
+        const bool repacked = !sliced_prefill_group_ && repacked_prefill_groups_;
+        if (repacked) capacity.reason = "nvfp4-expert-bf16-rows";
+        capacity.fast = sliced_prefill_group_ || repacked;
+        capacity.group_requires_request = repacked;
         // The arena holds one physical pass whenever all member rows fit in it.
         capacity.max_rows_per_pass = prefill_rows_;
         capacity.max_members_per_pass = members;
@@ -2310,6 +2318,7 @@ private:
             .compact_prompt_weights = backend_.lowbit_applies(ResidentAppendKind::prefill, Model::group_solo_rows + 1U),
             .integer_class = backend_.integer_prefill(),
             .narrow_expert_image = !sliced_prefill_group_ && weight_plan_.repacked_prompt_experts(),
+            .narrow_expert_rows_invariant = repacked_prefill_groups_,
             .draft_taps = group_refuse_draft_taps_ && (!draft_taps_.span().empty() || cohort_tap_rows_ != 0U),
             .iu4 = backend_.prefill_iu4_selected(),
             .w4a4 = backend_.moe_w4a4_bound(),
@@ -2417,6 +2426,7 @@ private:
     bool group_refuse_draft_taps_ = group_taps_refused(true);
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
     [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
+    bool repacked_prefill_groups_ = false;
     std::function<PrefillGroupArithmetic(std::uint64_t, std::uint64_t)> prompt_group_arithmetic_;
     bool sliced_prefill_group_ = false;
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)

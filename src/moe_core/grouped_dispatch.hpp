@@ -43,6 +43,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -56,6 +57,20 @@ namespace strix::moe_core::grouped_dispatch {
 
 using device_grouped::ExpertWeights;
 using grouped_microscaled::TileRows;
+
+// Whole multi-row prompts stay on the BF16 tile. Repacking the bank changes
+// B's bytes, while regrouping only changes the expert-major row indices.
+// The gfx1151 staged and N128 pretiles decode the same B and keep K16 order.
+constexpr bool hip_repacked_prefill_rows_invariant(weight::microscaled::MatrixFormat format,
+                                                   std::string_view target) noexcept {
+    return format == weight::microscaled::MatrixFormat::nvfp4 && target.substr(0, target.find(':')) == "gfx1151";
+}
+
+constexpr grouped_w4a4::Activations hip_prompt_expert_operands(grouped_w4a4::Activations requested,
+                                                              bool checkpoint_bank) noexcept {
+    using enum grouped_w4a4::Activations;
+    return requested == iu4_rot && !checkpoint_bank ? bf16 : requested;
+}
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
 struct HipBackend {

@@ -38,7 +38,13 @@ void resident_refusals() {
     check(prefill_group_refusal(bf16) == nullptr, "Inkling BF16 is eligible");
     check(refusal(&PrefillGroupFacts::lowbit_timing) == "per-chunk-lowbit-arithmetic", "per-chunk arithmetic is refused");
     check(refusal(&PrefillGroupFacts::compact_prompt_weights) == "compact-prompt-weights", "compact prompt weights are refused");
-    check(refusal(&PrefillGroupFacts::narrow_expert_image) == "narrow-expert-image", "narrow expert image is refused");
+    check(refusal(&PrefillGroupFacts::narrow_expert_image) == "narrow-expert-image", "unqualified narrow experts are refused");
+    auto nvfp4 = bf16;
+    nvfp4.narrow_expert_image = nvfp4.narrow_expert_rows_invariant = true;
+    check(prefill_group_refusal(nvfp4) == nullptr, "row-invariant narrow experts can group");
+    nvfp4.iu4 = true;
+    check(std::string_view(prefill_group_refusal(nvfp4)) == "integer-prefill-class",
+          "the narrow BF16 proof does not admit an active IU4 operand");
     check(refusal(&PrefillGroupFacts::draft_taps) == "draft-taps", "tap refusal is shared");
     for (auto field : {&PrefillGroupFacts::iu4, &PrefillGroupFacts::w4a4, &PrefillGroupFacts::a4w4}) {
         check(refusal(field) == "integer-prefill-class", "a bound integer image is refused before execution");
@@ -49,6 +55,19 @@ void resident_refusals() {
     const PrefillGroupCapacity capacity{
         .members = 8U, .rejected_class_mask = kResidentGroupRejected, .route_refusal = resident_prefill_group_route_refusal
     };
+    auto pending = capacity;
+    pending.reason = "nvfp4-expert-bf16-rows";
+    pending.passes = 8U;
+    pending.burst_rows = 128U;
+    pending.fast = true;
+    pending.group_requires_request = true;
+    const auto implicit = pending.for_schedule(false, true);
+    check(implicit.members == 0U && implicit.passes == 1U && implicit.burst_rows == 0U &&
+          std::string_view(implicit.reason) == "pending-group-fast-identity",
+          "narrow grouping stays pending without an explicit request");
+    const auto requested = pending.for_schedule(false, true, true);
+    check(requested.members == 8U && requested.burst_rows == 128U && requested.accepts(0U),
+          "an explicit request can use the narrow whole-prompt pass");
     const auto integer = resident_prefill_group_route(0U, true, {.identity = 3U, .integer_class = true});
     auto offers = burst({20U, 21U}, integer);
     std::vector<std::uint64_t> selected;

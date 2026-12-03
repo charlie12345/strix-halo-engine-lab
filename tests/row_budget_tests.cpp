@@ -603,7 +603,12 @@ void hip_live_cohort_tiles() {
     // pack as one row, which keeps the one-panel BQ16 tile.
     static_assert(wmma.for_window(5U, 64U).max_window_rows == 5U && wmma.for_window(8U, 64U).max_window_rows == 8U);
     static_assert(wmma.for_decode(true, true).for_window(64U, 64U).max_window_rows == 1U);
-    static_assert(wmma.for_decode(true, true).for_window(64U, 64U).enabled);
+    // Single-row windows also need a long visible KV window (e6d6e76bc9);
+    // packed verify windows do not.
+    constexpr auto long_keys = strix::attn::HipDecodeWmma::min_decode_keys;
+    static_assert(wmma.for_decode(true, true).for_window(64U, long_keys).enabled);
+    static_assert(!wmma.for_decode(true, true).for_window(64U, long_keys - 1U).enabled);
+    static_assert(wmma.for_window(8U, 64U).enabled);
 
     std::array<strix::exec::CohortLane, 64> lanes{};
     for (unsigned row = 0; row < lanes.size(); ++row) lanes[row] = {row, row + 1U, row + 2U};

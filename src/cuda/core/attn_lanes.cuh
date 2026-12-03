@@ -63,7 +63,7 @@ struct RowSplitLanes {
     [[nodiscard]] __device__ bool writes(unsigned row) const {
         return !indirect() || state::lane_writes(step.lanes, row);
     }
-    [[nodiscard]] __device__ unsigned position(unsigned row) const {
+    [[nodiscard]] __host__ __device__ unsigned position(unsigned row) const {
         if (indirect()) return state::lane_position(step.lanes, row);
         return device_position ? *device_position : eager.lane[row].first_position;
     }
@@ -73,7 +73,7 @@ struct RowSplitLanes {
         lane.first_position = position(row);
         return lane;
     }
-    [[nodiscard]] __device__ bool continues(unsigned row) const {
+    [[nodiscard]] __host__ __device__ bool continues(unsigned row) const {
         if (indirect()) return state::lane_continues_window(step.lanes, row);
         const auto& a = eager.lane[row];
         const auto& b = eager.lane[row - 1U];

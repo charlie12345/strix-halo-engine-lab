@@ -78,6 +78,18 @@ void test_keep_first_complete_snapshot() {
     const auto complete = CostTableCache::read_file(initial.file(), key());
     expect(complete.entries.at("v.1").ms == 28.0 && complete.entries.at("v.2").ms == 36.0,
            "the replacement contains one complete measurement");
+    // A rechecking writer withdraws the epoch while another startup still
+    // has an in-memory copy. Even a complete newer snapshot invalidates it.
+    CostTableCache stale(dir, key(), options);
+    expect(stale.load()==CostTableLoad::loaded && stale.warm("v.2").has_value(),
+           "stale writer loaded the original epoch");
+    CostTableCache withdraw(dir, key(), {.recheck_fraction = 1.0, .keep_first = true});
+    expect(withdraw.load()==CostTableLoad::loaded, "withdrawer loaded frozen prices");
+    withdraw.record("v.1", {80.0, 3U});
+    expect(withdraw.drifted() && withdraw.store() && withdraw.epoch()==1U, "drift withdraws even a complete first snapshot");
+    stale.record("v.1", {29.0, 3U});
+    expect(stale.store() && stale.epoch()==1U && !stale.warm("v.2"),
+           "keep-first reconciles the epoch and drops stale warm entries");
     fs::remove_all(dir);
 }
 

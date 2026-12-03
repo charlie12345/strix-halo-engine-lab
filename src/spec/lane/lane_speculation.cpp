@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <locale>
 #include <map>
@@ -48,6 +49,16 @@ std::shared_ptr<const LaneDepthCalibration> lane_depth_calibration(
         input->key.device = device.arch + ";" + device.uuid + ";" + device.pci + ";" +
             std::to_string(device.memory_bytes) + ";" + std::to_string(device.compute_units);
 
+    const auto system_time = []<class FileTime>(FileTime time) {
+        using Clock = typename FileTime::clock;
+        if constexpr (requires { Clock::to_sys(time); }) {
+            return Clock::to_sys(time);
+        } else {
+            const auto utc = Clock::to_utc(time);
+            using UtcClock = typename decltype(utc)::clock;
+            return UtcClock::to_sys(utc);
+        }
+    };
     // Checkpoint and drafter assets may be single files or directories of shards.
     // Read their metadata, without touching the model payloads during startup.
     std::vector<std::string> files;
@@ -57,7 +68,8 @@ std::shared_ptr<const LaneDepthCalibration> lane_depth_calibration(
         if (ec) return false;
         const auto time = std::filesystem::last_write_time(canonical, ec);
         if (ec) return false;
-        std::string id = canonical.string() + ";" + std::to_string(time.time_since_epoch().count());
+        std::string id = canonical.string() + ";" + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            system_time(time).time_since_epoch()).count());
         if (std::filesystem::is_regular_file(canonical, ec)) {
             const auto bytes = std::filesystem::file_size(canonical, ec);
             if (ec) return false;
@@ -418,8 +430,8 @@ struct LanePriceSample {
     }
 };
 
-std::string draft_entry(std::string_view arm, std::size_t depth) {
-    return "d." + std::to_string(depth) + "." + std::string(arm);
+std::string draft_entry(std::string_view arm, std::size_t depth, std::size_t cap) {
+    return "d." + std::to_string(cap) + "." + std::to_string(depth) + "." + std::string(arm);
 }
 
 std::shared_ptr<LaneDepthCosts> cached_lane_prices(const CostTableCache& cache, std::uint32_t width) {
@@ -434,13 +446,21 @@ std::shared_ptr<LaneDepthCosts> cached_lane_prices(const CostTableCache& cache, 
     }
     for (const auto& [name, sample] : data.entries) {
         if (!name.starts_with("d.") || sample.samples < calibration_samples) continue;
-        const auto end = name.find('.', 2U);
-        if (end == std::string::npos || end + 1U == name.size()) return {};
-        std::uint32_t depth = 0;
-        const auto parsed = std::from_chars(name.data() + 2U, name.data() + end, depth);
-        if (parsed.ec != std::errc{} || parsed.ptr != name.data() + end || depth == 0U || depth >= width) return {};
-        auto& curve = costs->drafts[name.substr(end + 1U)].ms;
-        if (curve.size() < depth) curve.resize(depth);
+        const auto cap_end = name.find('.', 2U);
+        if (cap_end == std::string::npos) return {};
+        const auto depth_end = name.find('.', cap_end + 1U);
+        if (depth_end == std::string::npos || depth_end + 1U == name.size()) return {};
+        const auto number = [&](std::size_t begin, std::size_t end) {
+            std::uint32_t value = 0;
+            const auto parsed = std::from_chars(name.data() + begin, name.data() + end, value);
+            return parsed.ec == std::errc{} && parsed.ptr == name.data() + end ? value : 0U;
+        };
+        const auto cap = number(2U, cap_end);
+        const auto depth = number(cap_end + 1U, depth_end);
+        if (cap >= width || depth == 0U || depth > cap) return {};
+        auto& curve = costs->drafts[name.substr(depth_end + 1U)].ms;
+        if (curve.empty()) curve.resize(cap);
+        if (curve.size() != cap || curve[depth - 1U] != 0.0) return {};
         curve[depth - 1U] = sample.ms;
     }
     for (const auto& [name, draft] : costs->drafts)
@@ -454,27 +474,32 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
     // Reserve room for target sweeps and two model arms. Keep checking
     // context room as each additional model sample advances the anchor.
     constexpr auto max_advances = calibration_width * calibration_sweeps * 3U;
-    const auto positions = backend.max_positions();
-    if (positions <= max_advances + width + 1U || CalibrationClock::now() >= deadline) return {};
     constexpr std::uint32_t lane = 0U;
-    const auto context = std::min({64U, prompt_slice, positions - max_advances - width});
-    if (context < 2U) return {};
-    const auto prompt = startup_warmup_prompt(context, config.startup_depth_calibration->vocabulary);
-    const auto prefill_rows = backend.prefill_emits_first() ? prompt.size() : prompt.size() - 1U;
-    const CohortPrefillScope scope{prompt.size(), prompt.size() + max_advances + width, true};
-    const auto now_ms = [&] {
-        if (config.arm_selector.clock_ms) return config.arm_selector.clock_ms();
-        return std::chrono::duration<double, std::milli>(CalibrationClock::now().time_since_epoch()).count();
-    };
-    const auto expired = [&] { return CalibrationClock::now() >= deadline; };
-    CohortLaneTarget target(backend, lane);
-    std::vector<std::uint32_t> top, drafts, rows = startup_warmup_prompt(width,
-        config.startup_depth_calibration->vocabulary, 1U);
-    top.reserve(width);
-    drafts.reserve(width - 1U);
-    auto position = std::uint64_t{prefill_rows};
-
+    bool trial_started = false;
+    bool verify_pending = false;
+    std::shared_ptr<LaneDepthCosts> costs;
+    std::exception_ptr failure;
     try {
+        const auto positions = backend.max_positions();
+        if (positions <= max_advances + width + 1U || CalibrationClock::now() >= deadline) return {};
+        const auto context = std::min({64U, prompt_slice, positions - max_advances - width});
+        if (context < 2U) return {};
+        const auto prompt = startup_warmup_prompt(context, config.startup_depth_calibration->vocabulary);
+        const auto prefill_rows = backend.prefill_emits_first() ? prompt.size() : prompt.size() - 1U;
+        const CohortPrefillScope scope{prompt.size(), prompt.size() + max_advances + width, true};
+        const auto now_ms = [&] {
+            if (config.arm_selector.clock_ms) return config.arm_selector.clock_ms();
+            return std::chrono::duration<double, std::milli>(CalibrationClock::now().time_since_epoch()).count();
+        };
+        const auto expired = [&] { return CalibrationClock::now() >= deadline; };
+        CohortLaneTarget target(backend, lane);
+        std::vector<std::uint32_t> top, drafts, rows = startup_warmup_prompt(width,
+            config.startup_depth_calibration->vocabulary, 1U);
+        top.reserve(width);
+        drafts.reserve(width - 1U);
+        auto position = std::uint64_t{prefill_rows};
+
+        trial_started = true;
         if (!backend.live_decode_weight_routes()) (void)backend.request_weight_route_scoped(lane, scope);
         backend.prefill_request(lane, std::span(prompt).first(prefill_rows), true, scope);
         auto anchor = backend.prefill_emits_first() ? backend.prefill_top(lane) : prompt.back();
@@ -482,8 +507,10 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
         const auto verify = [&](std::uint32_t count) {
             rows.front() = anchor;
             const auto start = now_ms();
+            verify_pending = true;
             target.verify(std::span(rows).first(count), top);
             target.commit(1U);
+            verify_pending = false;
             const auto ms = now_ms() - start;
             anchor = top.front();
             ++position;
@@ -501,7 +528,7 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
                 verify_samples[rows_to_verify - 1U].add(elapsed, sweep != 0U && !capture.captured());
             }
         }
-        auto costs = std::make_shared<LaneDepthCosts>();
+        costs = std::make_shared<LaneDepthCosts>();
         costs->startup = true;
         const auto sample_prices = [&](const std::vector<LanePriceSample>& samples,
                                        std::vector<double>& curve, std::string_view arm, double quantum_ms) {
@@ -509,7 +536,7 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
                 const auto price = samples[i].price(quantum_ms);
                 if (price == 0.0) break;
                 curve.push_back(price);
-                const auto name = arm.empty() ? "v." + std::to_string(i + 1U) : draft_entry(arm, i + 1U);
+                const auto name = arm.empty() ? "v." + std::to_string(i + 1U) : draft_entry(arm, i + 1U, samples.size());
                 entries.emplace(name, CostTableEntry{price, samples[i].count});
             }
             return curve.size() == samples.size();
@@ -524,7 +551,7 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
             const auto arms = backend.lane_chain_arms(lane, anchor, position);
             bool complete = !arms.empty();
             for (const auto& arm : arms) {
-                if (expired() || !CostTableCache::valid_name(draft_entry(arm.name, width - 1U))) {
+                if (expired() || !CostTableCache::valid_name(draft_entry(arm.name, width - 1U, width - 1U))) {
                     complete = false;
                     break;
                 }
@@ -585,19 +612,32 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
             }
             if (!complete || expired()) costs.reset();
         } else costs.reset();
-        backend.release(lane);
-        return costs;
     } catch (...) {
-        // Keep the original error. A failed trial must not leave an open
-        // transaction or a live synthetic slot behind.
-        try {
-            backend.discard_verify();
-            backend.release(lane);
-        } catch (const std::exception& error) {
-            throw std::logic_error(std::string("cannot retire scalar calibration lane: ") + error.what());
+        failure = std::current_exception();
+    }
+
+    // Cleanup failures are fatal: the backend may still own the transaction
+    // or synthetic slot. Keep the trial error in the diagnostic as well.
+    try {
+        if (verify_pending) backend.discard_verify();
+        if (trial_started) backend.release(lane);
+    } catch (...) {
+        if (failure) {
+            try { std::rethrow_exception(failure); }
+            catch (const std::exception& error) {
+                std::fprintf(stderr, "strix-chain-startup-calibration: %s\n", error.what());
+            } catch (...) {}
         }
         throw;
     }
+    if (failure) {
+        try { std::rethrow_exception(failure); }
+        catch (const std::exception& error) {
+            std::fprintf(stderr, "strix-chain-startup-calibration: %s\n", error.what());
+            return {};
+        }
+    }
+    return costs;
 }
 }  // namespace
 
@@ -621,11 +661,12 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
             auto key = input->key;
             key.binary = cost_table_executable_identity();
             if (!key.binary.empty()) {
-                key.policy = cost_table_policy_identity(key.policy + ";v1;rows=" + std::to_string(width) +
+                key.policy = cost_table_policy_identity(key.policy + ";v2;rows=" + std::to_string(width) +
                     ";slice=" + std::to_string(prompt_slice) + ";context=" + std::to_string(backend.max_positions()) +
                     ";slots=" + std::to_string(backend.lanes()));
                 cache.emplace(std::move(*directory), std::move(key), CostTableOptions{.recheck_fraction = 0.0,
-                                                                                      .keep_first = true});
+                                                                                      .keep_first = true,
+                                                                                      .keep_first_min_samples = calibration_samples});
             }
         }
     }
@@ -634,11 +675,7 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
     const char* source = costs ? "cache" : "device";
     if (!costs) {
         CostTableCache::Entries entries;
-        try {
-            costs = measure_lane_prices(backend, config, width, prompt_slice, start + budget, entries);
-        } catch (const std::runtime_error& error) {
-            std::fprintf(stderr, "strix-chain-startup-calibration: %s\n", error.what());
-        }
+        costs = measure_lane_prices(backend, config, width, prompt_slice, start + budget, entries);
         if (costs && cache) {
             for (const auto& [name, sample] : entries) cache->record(name, sample);
             if (cache->store()) {

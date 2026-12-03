@@ -61,14 +61,21 @@ public:
     std::uint32_t lanes() const override { return lanes_; }
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t max_batch_verify_rows() const override { return batch_rows; }
-    std::uint32_t max_positions() const override { return 4096; }
+    std::uint32_t max_positions() const override {
+        if (reject_shape) throw std::invalid_argument("calibration geometry refused");
+        return 4096;
+    }
     std::vector<strix::spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t, std::uint64_t) override {
+        if (reject_chain_arms) throw std::invalid_argument("calibration drafter configuration refused");
         return chain_arms;
     }
     std::vector<strix::spec::ChainArm> chain_arms;
     double* verify_clock = nullptr;
     std::span<const double> verify_prices{};
-    unsigned retired_lanes = 0U;
+    unsigned retired_lanes = 0U, discarded_windows = 0U;
+    bool reject_shape = false;
+    bool reject_verify = false;
+    bool reject_chain_arms = false;
     bool supports_decode_overlap() const override { return record_advance; }
     void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
         check(!overlap.advances_greedy() || !compact_active_, "decode advance needs incumbent weights");
@@ -105,6 +112,12 @@ public:
             base += g.rows;
         }
         ++forwards;
+        if (reject_verify) throw std::logic_error("calibration verify failed after opening a window");
+    }
+    void discard_verify() override {
+        if (window_.empty()) throw std::logic_error("there is no verify to discard");
+        window_.clear();
+        ++discarded_windows;
     }
     bool supports_final_logits() const override { return true; }
     std::span<const float> read_final_logits(std::uint32_t lane) override {
@@ -357,6 +370,27 @@ void test_chain_startup_calibration() {
     exact.exact_schedule = true;
     CohortDecoder exact_decoder(backend, exact);
     check(backend.verify_shapes.empty() && backend.retired_lanes == 0U, "explicit table and EXACT bypass startup work");
+
+    auto failure_config = config.lane_speculation;
+    {
+        HookBackend failing(1U, 8U);
+        failing.verify_clock = &clock;
+        failing.verify_prices = verify;
+        failing.reject_shape = true;
+        calibrate_lane_depth(failing, failure_config, 8U, 64U);
+        check(!failure_config.startup_depth_costs && failing.retired_lanes == 0U,
+              "an error before the trial falls back without retiring a nonexistent slot");
+        failing.reject_shape = false;
+        failing.reject_chain_arms = true;
+        calibrate_lane_depth(failing, failure_config, 8U, 64U);
+        check(!failure_config.startup_depth_costs && failing.retired_lanes == 1U &&
+              failing.discarded_windows == 0U, "invalid draft configuration falls back without discarding a closed window");
+        failing.reject_chain_arms = false;
+        failing.reject_verify = true;
+        calibrate_lane_depth(failing, failure_config, 8U, 64U);
+        check(!failure_config.startup_depth_costs && failing.retired_lanes == 2U &&
+              failing.discarded_windows == 1U, "an interrupted verify is discarded before retiring the startup lane");
+    }
 
     auto& lane_config = config.lane_speculation;
     calibrate_lane_depth(backend, lane_config, 8U, 64U);

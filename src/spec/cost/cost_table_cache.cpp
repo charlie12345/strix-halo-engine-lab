@@ -452,12 +452,17 @@ bool CostTableCache::store() {
         // Merge into the file as it is now, never into this process's (possibly older) snapshot.
         const auto current=read_file(file_,key_);
         const bool valid=current.status==CostTableLoad::loaded;
-        if(valid && options_.keep_first && std::ranges::all_of(measured_, [&](const auto& entry) {
-               return current.entries.contains(entry.first);
-           })) {dirty_=false;return true;}
         const auto disk_epoch=valid?current.epoch:0U;
         // Another writer withdrew the table we loaded: stop using our copy of it too.
         if(valid && current.epoch>epoch_) {loaded_.clear();recheck_.clear();}
+        if(valid && options_.keep_first && (!drifted_ || current.epoch>epoch_) &&
+           std::ranges::all_of(measured_, [&](const auto& entry) {
+               const auto found=current.entries.find(entry.first);
+               return found!=current.entries.end() && found->second.samples>=options_.keep_first_min_samples;
+           })) {
+            generation_=current.generation;epoch_=current.epoch;dirty_=false;drifted_=false;
+            return true;
+        }
         Entries table;
         std::uint64_t epoch=std::max(disk_epoch,epoch_);
         if(drifted_ && (!valid || current.epoch<=epoch_)) {

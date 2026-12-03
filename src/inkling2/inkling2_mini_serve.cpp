@@ -332,6 +332,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation.round_proposer = lane_policy.round_proposer;
     config.exact_schedule = opt.tier == profile::Name::standard;
     config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
+    if (mixed_rounds && serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast)
+        config.round_calibration_vocabulary = kVocabulary;
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -33,6 +34,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace strix::serve;
@@ -151,7 +153,7 @@ public:
         CohortBackend::draft_chains(jobs);
     }
     bool device_drafts() const override { return native_drafts; }
-    bool proposes_in_round() const override { return native_drafts; }
+    bool proposes_in_round() const override { return native_drafts && managed_proposals; }
     void admit_round_draft_lane(std::uint32_t lane) override { draft_admissions.push_back(lane); }
     bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
         return ctx_.at(lane).size() == position && std::ranges::find(draft_admissions, lane) != draft_admissions.end();
@@ -192,6 +194,7 @@ public:
         }, [&] { window_.clear(); });
     }
     void propose_round(std::span<const CohortProposal> lanes) override {
+        if (startup_draft_delay.count() != 0 && !measured_decoder) std::this_thread::sleep_for(startup_draft_delay);
         if (measured_decoder) measured_decoder->advance_fake_clock(draft_round_ms + proposal_ms);
         std::vector<std::uint32_t> lane_ids;
         auto& rooms = native_rooms.emplace_back();
@@ -225,6 +228,8 @@ public:
     }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
+        if (startup_plain_delay.count() != 0 && !measured_decoder && tokens.size() == groups.size())
+            std::this_thread::sleep_for(startup_plain_delay);
         const double start = clock;
         check(window_.empty(), "verify with an open window");
         if (mixed_rows != 0U) {
@@ -336,7 +341,7 @@ public:
     std::uint32_t physical_rows = 16, mixed_rows = 0;
     LiveCohortTiles live_tiles;
     std::uint32_t split_rows = 0U;
-    bool native_drafts = false, native_single = false;
+    bool native_drafts = false, native_single = false, managed_proposals = true;
     unsigned resident_passes = 0;
     std::vector<std::uint32_t> draft_admissions;
     std::vector<std::vector<std::uint32_t>> native_rounds, native_rooms;
@@ -345,6 +350,8 @@ public:
     bool fail_next_verify = false;
     double draft_verify_premium = 0.0;
     double draft_round_ms = 0.0;
+    std::chrono::milliseconds startup_draft_delay{};
+    std::chrono::milliseconds startup_plain_delay{};
     bool reject_native_drafts = false;
     double proposal_ms = 0.0;
     std::optional<std::uint32_t> native_miss_lane;
@@ -1558,11 +1565,14 @@ void test_calibrated_verify_quotes() {
 void test_calibrated_cohort_depth() {
     constexpr char setting[] = "STRIX_SERVE_ROUND_WORK_COST";
     constexpr char bands[] = "8,8,35,0,1.1,0,0:16,16,42,0,3.8,0,0";
-    const auto exercise = [&](unsigned width, bool managed, bool exact, const char* cost, double wall, bool reverse) {
+    const auto exercise = [&](unsigned width, bool managed, bool exact, const char* cost, double wall, bool reverse,
+                              const char* deterministic = "1") {
         ScopedLaneLimit limit(width);
         ScopedEnv calibration(setting, cost);
+        ScopedEnv mixed_rounds("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", deterministic);
         SpecBackend engine(width, false, false);
         engine.native_drafts = true;
+        engine.managed_proposals = managed;
         engine.physical_rows = engine.mixed_rows = 128U;
         engine.draft_round_ms = wall;
         engine.draft_verify_premium = wall;
@@ -1606,6 +1616,12 @@ void test_calibrated_cohort_depth() {
           "an exact request batch has identical grants and verify geometry with or without the calibration");
     check(exercise(32U, false, false, bands, 0.01, false) == exercise(32U, false, false, "0", 0.01, false),
           "an uncalibrated C32 workload keeps the incumbent route when it stays at C32");
+    for (const auto width : {8U, 16U, 32U, 64U})
+        check(exercise(width, true, true, bands, 0.01, false, "0") ==
+                  exercise(width, true, true, bands, 0.01, false, "1"),
+              "the deterministic mixed override has no effect on EXACT");
+    check(!exercise(16U, false, false, bands, 0.01, false, "0").first.empty(),
+          "the off switch restores measured policy instead of the deterministic band");
     for (const char* invalid : {"8,8,35,0,0,0,0", "8,8,35,0,1,0,0:", "8,8,nan,0,1,0,0",
                                 "8,9,35,0,1,0,0:9,10,35,0,1,0,0"}) {
         bool rejected = false;
@@ -1616,6 +1632,64 @@ void test_calibrated_cohort_depth() {
         }
         check(rejected, "reject an invalid calibration at load");
     }
+}
+
+void test_startup_round_prices() {
+    const ScopedEnv deterministic("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", nullptr);
+    const ScopedEnv prompt("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT", "32");
+    const auto exercise = [&](std::uint32_t capacity, bool managed, bool draft_wins, const char* pricing) {
+        const ScopedLaneLimit limit(capacity);
+        const ScopedEnv calibration("STRIX_SERVE_ROUND_STARTUP_CALIBRATION", pricing);
+        SpecBackend engine(capacity, false, false);
+        engine.native_drafts = true;
+        engine.managed_proposals = managed;
+        engine.physical_rows = engine.mixed_rows = 2U * capacity;
+        if (draft_wins) engine.startup_plain_delay = std::chrono::milliseconds(15);
+        else engine.startup_draft_delay = std::chrono::milliseconds(15);
+        auto config = batch_config(2U);
+        config.deterministic_mixed_rounds = true;
+        config.round_calibration_vocabulary = kVocab;
+        config.lane_speculation.max_live = capacity;
+        config.lane_speculation.round_proposer = managed;
+        config.lane_speculation.cost_policy = managed ? LaneCostPolicy::measured : LaneCostPolicy::legacy;
+        CohortDecoder decoder(engine, config);
+        check(decoder.steps() == 0U && decoder.take_finished().empty() && decoder.idle(),
+              "startup requests use real lanes and retire outside the service counters");
+        if (std::string_view(pricing) == "plain") {
+            check(engine.group_rows.empty() && engine.native_rooms.empty(), "plain control does no startup runs");
+        } else {
+            check(std::ranges::any_of(engine.native_rooms, [=](const auto& rooms) { return rooms.size() == capacity; }) &&
+                      std::ranges::find(engine.group_rows, std::vector<std::uint32_t>(capacity, 1U)) != engine.group_rows.end(),
+                  "startup runs both the plain and native drafted target at the admitted width");
+        }
+        engine.measured_decoder = &decoder;
+        decoder.set_fake_clock(0.001);
+        for (const auto width : {capacity, 3U}) {
+            engine.native_rooms.clear();
+            engine.draft_admissions.clear();
+            for (std::uint32_t lane = 0U; lane < width; ++lane)
+                decoder.submit(request(lane + 1U, {3U, lane, 1U}, 12U));
+            decoder.run();
+            const auto results = decoder.take_finished();
+            check(results.size() == width, "startup-priced requests finish");
+            if (width == capacity && draft_wins)
+                check(!engine.native_rooms.empty() && engine.native_rooms.front() == std::vector<std::uint32_t>(capacity, 1U),
+                      "startup buys the measured profitable K1 at the same width");
+            else
+                check(engine.native_rooms.empty() && engine.draft_admissions.empty(),
+                      "unprofitable and unpriced widths stay plain and skip draft work");
+            for (const auto& result : results) {
+                const auto lane = static_cast<std::uint32_t>(result.id - 1U);
+                check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane, 1U}, 12U)),
+                      "startup and plain fallback preserve every greedy output ID");
+            }
+        }
+    };
+    exercise(8U, false, false, "1");
+    exercise(8U, true, true, "1");
+    exercise(32U, true, false, "1");
+    exercise(64U, false, false, "1");
+    exercise(64U, true, false, "plain");
 }
 
 void test_round_proposer_deterministic(unsigned width) {
@@ -1882,6 +1956,7 @@ int main() {
     test_round_work_quotes();
     test_calibrated_verify_quotes();
     test_calibrated_cohort_depth();
+    test_startup_round_prices();
     test_round_proposer_deterministic(8U);
     test_round_proposer_deterministic(64U);
     test_round_proposer_admission(32U, false);

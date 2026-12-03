@@ -928,14 +928,17 @@ struct CohortConfig {
     // A batched draft may change position-wise draws under rejection
     // sampling. Only position-coupled samples share this exact draft route.
     bool batch_coupled_drafts_only = false;
-    // Bind for mixed rounds whose target arithmetic depends on verify width.
-    // Draft geometry uses admitted limits, the configured prior and acceptance
-    // history, independently of measured round times and timing experiments.
+    // Bind for FAST mixed rounds. STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS
+    // overrides the default at decoder construction. Clock-free rounds
+    // use admitted limits, the work prior and acceptance history.
     bool deterministic_mixed_rounds = false;
     // Opt into receipt-based admission. An empty table uses the fixed schedule
     // at every width. STRIX_SERVE_QUALIFIED_SCHEDULE=0 disables the table.
     // Nullopt preserves callers that manage calibration themselves.
     std::optional<std::vector<QualifiedCohortSchedule>> qualified_schedules{};
+    // A bound, batch-invariant greedy target may price mixed rounds on its
+    // resident device at startup. Zero leaves the clock-free default.
+    std::uint32_t round_calibration_vocabulary = 0U;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
@@ -1082,6 +1085,7 @@ private:
     [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
+    void calibrate_startup_rounds();
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,

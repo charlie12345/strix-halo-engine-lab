@@ -230,7 +230,8 @@ private:
 void test_deterministic_mixed_rounds() {
     using Window = std::pair<std::uint32_t, std::uint32_t>;
     struct PricedVerify : ProposalDepthFixture {
-        PricedVerify(std::uint32_t width, double extra_ms) : ProposalDepthFixture(width, 0U), draft_ms(extra_ms) {}
+        PricedVerify(std::uint32_t width, double extra_ms, bool invariant)
+            : ProposalDepthFixture(width, 0U), draft_ms(extra_ms), batch_invariant(invariant) {}
 
         void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                     std::span<std::uint32_t> top) override {
@@ -240,7 +241,7 @@ void test_deterministic_mixed_rounds() {
             const bool drafted = tokens.size() > groups.size();
             if (drafted) {
                 // Model a target whose rounding can change a pick in a wider pass.
-                top.back() = (top.back() + 1U) % vocab_;
+                if (!batch_invariant) top.back() = (top.back() + 1U) % vocab_;
                 if (groups.size() == lanes_) ++full_width_mixed_passes;
             }
             decoder->advance_fake_clock(10.0 + (drafted ? draft_ms : 0.0) + 0.1 * static_cast<double>(tokens.size()));
@@ -248,13 +249,14 @@ void test_deterministic_mixed_rounds() {
 
         CohortDecoder* decoder = nullptr;
         double draft_ms;
+        bool batch_invariant;
         std::uint32_t full_width_mixed_passes = 0U;
         std::vector<std::vector<Window>> shapes;
     };
 
     for (const auto width : {4U, 64U}) {
-        const auto run = [width](bool deterministic, double draft_ms) {
-            PricedVerify backend(width, draft_ms);
+        const auto run = [width](bool deterministic, double draft_ms, bool batch_invariant = false) {
+            PricedVerify backend(width, draft_ms, batch_invariant);
             CohortConfig cfg;
             cfg.context_draft = false;
             cfg.burst_admission = true;
@@ -290,6 +292,11 @@ void test_deterministic_mixed_rounds() {
         check(cheap.first != expensive.first && cheap.second != expensive.second,
               "clock-priced mixed passes can change both verify geometry and IDs");
         check(run(true, 0.0) == run(true, 300.0), "deterministic mixed rounds repeat the verify geometry and every ID");
+        const auto fixed_cheap = run(false, 0.0, true);
+        const auto fixed_expensive = run(false, 300.0, true);
+        check(fixed_cheap.first != fixed_expensive.first && fixed_cheap.second == fixed_expensive.second &&
+                  fixed_cheap.second == run(true, 0.0, true).second,
+              "both policies preserve complete IDs with batch-invariant target picks");
     }
 }
 

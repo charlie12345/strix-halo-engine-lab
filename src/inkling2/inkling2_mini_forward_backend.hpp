@@ -626,11 +626,10 @@ public:
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.free_bytes = memory.free;
-            serve::HipGroupedMoeDecision grouped{.grouped = true, .identity = "grouped-bf16"};
+            serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
             grouped = serve::resolve_hip_pretile(in, grouped);
             if (serve::hip_pretile_load::bind(grouped.pretile))
-                std::fprintf(stderr, "strix-hip-moe-default identity=%s%s%s
-", grouped.identity.c_str(),
+                std::fprintf(stderr, "strix-hip-moe-default identity=%s%s%s\n", grouped.identity.c_str(),
                              grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
         }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
@@ -655,6 +654,18 @@ public:
     }
 
     void bind_narrow_decode_expert_tiles(bool selected) noexcept { narrow_decode_expert_tiles_ = selected; }
+
+    // Binding: what the bound grouped decode runs, for the shared strict receipt (serve and command line).
+    [[nodiscard]] serve::HipGroupedMoeReceipt hip_moe_receipt() const {
+        serve::HipGroupedMoeReceipt receipt;
+        receipt.grouped = wide_grouped_decode_.min_rows != 0U;
+        receipt.register_wmma = wide_grouped_decode_.register_wmma;
+        receipt.pretile_decided = serve::hip_pretile_load::enabled();
+#if defined(__HIPCC__)
+        if (sparse_pretile_) receipt.pretile_bytes = sparse_pretile_->device_bytes();
+#endif
+        return receipt;
+    }
 
     void enable_block_scaled_moe_decode() {
 #if defined(__HIPCC__)

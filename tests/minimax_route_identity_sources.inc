@@ -276,7 +276,7 @@
 {"src/moe_core/grouped_calibration.hpp", 0x79695c9a0da056dcULL},
 {"src/moe_core/grouped_core.hpp", 0xf5947683f07877daULL},
 {"src/moe_core/grouped_decode_plan.hpp", 0x8796a3021417d144ULL},
-{"src/moe_core/grouped_dispatch.hpp", 0x04ce549a0ec3bf48ULL},
+{"src/moe_core/grouped_dispatch.hpp", 0xd448a1e2db97b130ULL},
 {"src/moe_core/grouped_f16.hpp", 0xa544f9e95b00a5f1ULL},
 {"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
 {"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},

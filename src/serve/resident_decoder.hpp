@@ -1421,7 +1421,10 @@ public:
         return live_cohort_tiles_.verify_rows(live, chained ? std::min(offered, max_mixed_rows()) : offered, chained);
     }
 
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
+        backend_.set_wide_grouped_decode(caps, kv_reserve_bytes);
+    }
+    [[nodiscard]] auto hip_moe_receipt() const { return backend_.hip_moe_receipt(); }
     void enable_block_scaled_moe_decode()
         requires requires(Backend& backend) { backend.enable_block_scaled_moe_decode(); }
     {

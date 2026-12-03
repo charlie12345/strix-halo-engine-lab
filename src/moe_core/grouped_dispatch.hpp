@@ -320,12 +320,16 @@ public:
             else pack.template operator()<false>();
             resident_bytes += bytes;
         }
+        device_bytes_ = resident_bytes;
         if (resident_bytes == 0U) return;
         device::native::synchronize(stream);
         const auto millis = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "strix-hip-moe-pretile bytes=%zu load_ms=%.3f panel=%u\n",
                      resident_bytes, millis, wide ? tile::kWideColumns : tile::kColumns);
     }
+
+    // Bytes the built image holds (0: no NVFP4 bank was eligible, the image is inactive).
+    [[nodiscard]] std::size_t device_bytes() const { return device_bytes_; }
 
     [[nodiscard]] SparsePretile view(unsigned bank) const {
         const auto& image = banks_[bank];
@@ -345,6 +349,7 @@ private:
 
     std::vector<Image> banks_;
     bool wide_;
+    std::size_t device_bytes_ = 0U;
 };
 
 #endif

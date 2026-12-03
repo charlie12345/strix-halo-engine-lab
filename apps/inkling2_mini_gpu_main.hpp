@@ -465,13 +465,35 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         step_dense = decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product, arithmetic);
 #if defined(__HIPCC__)
-        if (mini_hip_register_grouped_moe(options.tier)) {
+        if (mini_wide_grouped_moe(options.tier)) {
+            // Binding: the shared switch and pretile resolver, exactly as strix-serve (make_mini_hip_cohort).
             const auto* bound = device::hip_bound();
-            const auto grouped = lowprec::hip_register_decode_capability(bound ? bound->visible.arch : device);
-            if (!grouped.register_wmma)
+            const auto arch = bound ? bound->visible.arch : device;
+            const bool register_arm = mini_hip_register_grouped_moe(options.tier);
+            const auto grouped = register_arm ? lowprec::hip_register_decode_capability(arch)
+                : lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(arch)));
+            if (register_arm && !grouped.register_wmma)
                 throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
-            decoder->set_wide_grouped_decode(grouped);
-            std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
+            const char* wide_text = envcfg::text(serve::kHipWideGroupedSwitch.data());
+            const auto decision = serve::resolve_hip_grouped_switch(true, wide_text,
+                {.backend = "hip", .grouped_device = grouped.min_rows != 0U,
+                 .packed_route = options.generation.packed_decode});
+            if (!decision.grouped)
+                std::cerr << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline
+                          << '\n';
+            if (decision.grouped && grouped.min_rows == 0U)
+                throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
+            if (decision.grouped && !options.generation.packed_decode)
+                throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
+            if (decision.grouped) {
+                // The command line's one session slot is resident before the image: nothing left to reserve.
+                const auto slot = decoder->slot_bytes();
+                decoder->set_wide_grouped_decode(grouped, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
+            }
+            std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(), wide_text,
+                                                    serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
+                      << '\n';
+            if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
         }
         decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
 #endif

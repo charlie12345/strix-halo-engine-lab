@@ -23,16 +23,13 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     const bool packed = mini_served_packed_decode(true, opt.served_cli_route,
                                                   opt.packed_decode_flag, opt.grouped_decode_flag);
-    bool wide = opt.wide_grouped_moe;
-    // Binding: an unset switch under FAST is the profile default; the shared resolver declines it to packed R1.
-    if (wide && !opt.hip_register_moe && envcfg::text("STRIX_INK_WIDE_GROUPED_MOE") == nullptr) {
-        const auto decision = serve::resolve_hip_grouped_moe(
-            {.profile_default = true, .backend = "hip", .grouped_device = grouped.min_rows != 0U, .packed_route = packed});
-        if (!decision.grouped)
-            std::cerr << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline << '
-';
-        wide = decision.grouped;
-    }
+    // Binding: the shared switch (explicit 1/wmma, or the FAST default through the resolver), as the command line.
+    const auto decision = serve::resolve_hip_grouped_switch(opt.wide_grouped_moe,
+        envcfg::text(serve::kHipWideGroupedSwitch.data()),
+        {.backend = "hip", .grouped_device = grouped.min_rows != 0U, .packed_route = packed});
+    if (opt.wide_grouped_moe && !decision.grouped)
+        std::cerr << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline << '\n';
+    const bool wide = decision.grouped;
     if (wide && grouped.min_rows == 0U)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
     if (wide && !packed)

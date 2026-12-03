@@ -967,15 +967,17 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
 }
 
 // Keep serve-only choices out of the serial receipt. The decode gates consume
-// the same expert recipe as their served candidate, with a route tap.
+// the same expert recipe as their served candidate, with a route tap. A native HIP command line keeps the
+// grouped MoE switch (1 or the FAST default): it binds the same shared resolver as strix-serve.
 inline void mini_cli_decline_served_route(profile::Resolution& tier, bool register_gate = false,
-                                          bool resident_step_gate = false) {
+                                          bool resident_step_gate = false, bool hip_grouped = false) {
     for (auto& entry : tier.entries) {
         if (!entry.lever || (entry.lever->name != kMiniServedCliRoute && entry.lever->name != kMiniWideGroupedMoe))
             continue;
         if (entry.lever->name == kMiniWideGroupedMoe &&
             ((register_gate && entry.value == "wmma") ||
              (resident_step_gate && entry.value == lowprec::kCudaFixedGroupedBf16Value))) continue;
+        if (entry.lever->name == kMiniWideGroupedMoe && hip_grouped && entry.value == "1") continue;
         if (entry.value == entry.lever->builtin && entry.requested.empty()) continue;
         if (entry.requested.empty()) entry.requested = entry.value;
         entry.value = std::string(entry.lever->builtin);

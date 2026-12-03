@@ -248,7 +248,18 @@ inline MiniServeCohort make_mini_device_cohort(
                 [&](unsigned image) { return expert_weights.expert_format(image % kPhysicalLayers,
                                                                           image >= kPhysicalLayers); },
                 kMiniWideGroupedMoe, std::cerr);
-            decoder->set_wide_grouped_decode(bound_grouped_moe);
+            if (bound_grouped_moe.min_rows != 0U) {
+                // Binding: the pretile image is admitted after the KV/slot promise of the slot cap (shared resolver).
+                const auto slot = wide ? decoder->slot_footprint(windows && packed_decode)
+                    : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
+                decoder->set_wide_grouped_decode(bound_grouped_moe,
+                    serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
+                std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
+                    envcfg::text(serve::kHipWideGroupedSwitch.data()),
+                    serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
+            } else {
+                decoder->set_wide_grouped_decode(bound_grouped_moe);
+            }
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (sp4_attention_head)
                     throw std::runtime_error("SP4 residency requires the admitted emits-first route");

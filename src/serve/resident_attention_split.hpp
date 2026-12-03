@@ -69,9 +69,9 @@ private:
 // same allocation across all step and verify programs owned by this backend.
 class ResidentStepAttentionSplit {
 public:
-    [[nodiscard]] bool configure(bool contiguous_bf16, bool selected, cuda_core::PreparedDecodeLanes layout,
+    [[nodiscard]] bool configure(bool supported_kv, bool selected, cuda_core::PreparedDecodeLanes layout,
                                  unsigned heads, unsigned dim, unsigned mixed_rows, unsigned context) {
-        if (!contiguous_bf16) return false;
+        if (!supported_kv) return false;
         if (selected) {
             using Row = attn::DecodeRowSplit;
             // Scratch size controls how many rows the launch covers at once.
@@ -99,6 +99,12 @@ public:
 
     [[nodiscard]] cuda_core::PreparedBf16StepSplit launch() const {
         return {workspace_ ? workspace_->span() : std::span<float>{}, 1U};
+    }
+
+    [[nodiscard]] cuda_core::PreparedPagedRowSplit paged_launch(bool enabled,
+                                                            cuda_core::PreparedDecodeLanes layout) const {
+        return {enabled && workspace_ ? workspace_->span() : std::span<float>{},
+                layout == cuda_core::PreparedDecodeLanes::packed_queries};
     }
 
     [[nodiscard]] unsigned multiprocessors() const noexcept { return multiprocessors_; }

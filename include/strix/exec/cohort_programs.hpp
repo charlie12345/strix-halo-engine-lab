@@ -14,6 +14,7 @@
 #include "strix/serve/forward_graphs.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <string_view>
 
@@ -51,6 +52,8 @@ struct CohortProgramPolicy {
     bool enabled = true;
     CohortWidthMode widths = CohortWidthMode::exact;
     bool capture_output = false;
+    bool capture_padded_output = false;
+    bool power_of_two_widths = false;
 
     // HIP also offers automatic cohort replay when explicit step replay is off.
     [[nodiscard]] bool capture_enabled(bool step_replay, bool auto_hip_replay) const {
@@ -59,6 +62,12 @@ struct CohortProgramPolicy {
 
     [[nodiscard]] constexpr bool capture_unpadded_output(std::uint32_t rows, std::uint32_t width) const noexcept {
         return capture_output && rows != 0U && rows == width;
+    }
+
+    [[nodiscard]] constexpr bool capture_decode_output(std::uint32_t rows, std::uint32_t width,
+                                                         bool padded_head_admitted) const noexcept {
+        return capture_unpadded_output(rows, width) ||
+            (capture_output && capture_padded_output && padded_head_admitted && rows != 0U && rows < width);
     }
 
     [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
@@ -81,6 +90,10 @@ struct CohortProgramPolicy {
     [[nodiscard]] constexpr std::uint32_t decode_width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
         if (!enabled) return 0U;
         if (widths == CohortWidthMode::exact) return serve::forward_graph_width(lanes, capacity, false);
+        if (power_of_two_widths && lanes != 0U && lanes <= std::min(capacity, kCohortTableMaxRows)) {
+            const auto width = std::bit_ceil(lanes);
+            return width <= capacity ? width : lanes;
+        }
         return limit_padding(lanes, class_width(lanes, capacity));
     }
 };

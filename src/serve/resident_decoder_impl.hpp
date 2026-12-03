@@ -1267,27 +1267,36 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
     Forward forward(backend_, workspace());
     const bool can_advance = !reads_scores && reserve_decode_advance(slots, !backend_.lowbit_chunk());
-    const bool capture_output = cohort_policy_.capture_unpadded_output(rows, width);
+    const bool padded_tensor_head = decode_step_.head && !lanes_screened && tensor_head_w8a8(rows) && tensor_head_w8a8(width);
+    const bool capture_output = cohort_policy_.capture_decode_output(rows, width, padded_tensor_head);
+    const bool device_graph_reply = capture_output && decode_step_.graphs;
     const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
                                                          : exec::CohortEpilogue::scores;
     const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
         .epilogue = epilogue, .format = static_cast<std::uint64_t>(backend_.lowbit_chunk()),
-        .profile = static_cast<std::uint64_t>(can_advance && capture_output), .capture_output = capture_output};
-    const auto output = [this, lanes_screened, rows, logits, can_advance] {
+        .profile = static_cast<std::uint64_t>(!device_graph_reply && can_advance && capture_output),
+        .capture_output = capture_output};
+    const auto enqueue_output = [this, lanes_screened](unsigned rows_to_score, bool readback) {
         if (lanes_screened) {
-            greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
-                for (unsigned first = 0; first < rows; first += screen_->max_lanes()) {
+            greedy_.enqueue_produced_rows(rows_to_score, [&](std::uint32_t* device_tokens) {
+                for (unsigned first = 0U; first < rows_to_score; first += screen_->max_lanes()) {
                     const auto status = screen_->enqueue(hidden_.data() + std::size_t{first} * Model::hidden_width,
                         ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens + first}, stream_.get(),
-                        std::min(rows - first, screen_->max_lanes()), Model::hidden_width);
+                        std::min(rows_to_score - first, screen_->max_lanes()), Model::hidden_width);
                     if (status != cudaSuccess) return status;
                 }
                 return cudaSuccess;
-            }, stream_.get(), !can_advance);
+            }, stream_.get(), readback);
             return;
         }
-        project_cuda_cohort_scores(hidden_.data(), rows, logits, false);
-        greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get(), !can_advance);
+        const auto scores = logits_.span().first(std::size_t{rows_to_score} * kLogitPitch);
+        project_cuda_cohort_scores(hidden_.data(), rows_to_score, scores, decode_step_.head);
+        greedy_.enqueue_rows(scores, rows_to_score, kLogitPitch, stream_.get(), readback);
+    };
+    const auto output = [enqueue_output, rows, can_advance] { enqueue_output(rows, !can_advance); };
+    const auto read_picks = [&] {
+        device::native::copy(greedy_.step_program_reply(), greedy_.step_program_device_token(),
+            std::size_t{rows} * sizeof(std::uint32_t), device::native::device_to_host, stream_.get());
     };
     bool launched = false, replayed = false, dedicated_reply = false;
     std::size_t graph_nodes = 0U, descriptor_bytes = 0U;
@@ -1320,6 +1329,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
                 return;
             }
             if (std::exchange(head_due, false)) backend_.programs().finish_after(output);
+            else if (launched && device_graph_reply) backend_.programs().finish_after(read_picks);
             else backend_.programs().finish();
         }, [&] {
             const auto program_rows = std::size_t{width} * Model::hidden_width;
@@ -1330,7 +1340,8 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
                                   hidden_.span().first(program_rows), [&] {
                     embed_lanes(embeddings_.span().first(program_rows), width, kind_of(width), nullptr, table(), 0U, rows);
                 });
-                if (capture_output) output();
+                if (device_graph_reply) enqueue_output(width, false);
+                else if (capture_output) output();
             };
             launched = backend_.programs().try_bound_cohort_graph(graphs, cohort_policy_.enabled, input, [&] {
                 return cohort_lanes(slots.front(), width, table());
@@ -1544,8 +1555,8 @@ template <class Binding>
 void ResidentDecoder<Binding>::project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
     if (try_project_batched_head(input, rows, scores)) return;
     static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
-    if (tensor_head_preferred(rows) && (head_policy().fixed_int8() || batch || tensor_head_w8a8(rows) ||
-                                       lowprec::resident_projection::reuse_row_weights()) &&
+    if (tensor_head_preferred(rows) && (head_policy().fixed_int8() || decode_step_.head || batch ||
+                                       tensor_head_w8a8(rows) || lowprec::resident_projection::reuse_row_weights()) &&
         project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
     if (batch) {
         if (!(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
@@ -2020,7 +2031,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                 optional_host_setup = draft_key == 0U;
                 if (!speculative_round_graph_)
                     speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows),
-                                                     live_cohort_tiles_.chained_spec_round);
+                                                     live_cohort_tiles_.chained_spec_round,
+                                                     decode_step_.async_output(decode_advance_enabled()));
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
                 if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes);
                 speculative_ready = true;

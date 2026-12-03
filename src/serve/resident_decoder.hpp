@@ -10,6 +10,7 @@
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lowbit_calibration.hpp"
+#include "strix/serve/resident_decode_step.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -1439,6 +1440,13 @@ public:
         }
     }
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
+    void bind_decode_step(ResidentDecodeStepPlan plan) {
+        decode_step_ = plan;
+        cohort_policy_ = plan.programs(cohort_policy_);
+        if constexpr (requires { backend_.bind_narrow_decode_expert_tiles(false); })
+            backend_.bind_narrow_decode_expert_tiles(plan.block_scaled());
+    }
+
     // Bind the numerical policy before any resident programs are captured.
     ResidentDensePolicy bind_dense_profile(profile::Name tier,
                                            std::span<const profile::DecodeWidthBand> cuda_bands = {},
@@ -1446,6 +1454,7 @@ public:
                                            ResidentArithmeticPolicy arithmetic = {}) {
         dense_policy_ = ResidentDensePolicy::for_resident_width(Model::integer_tier(tier), Backend::kBackendHip,
             std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}), cuda_bands, device);
+        dense_policy_.cuda_controller = decode_step_.controller_band(dense_policy_.cuda_controller);
         dense_policy_.bind_arithmetic(arithmetic, std::cerr);
         backend_.bind_dense_policy(dense_policy_);
         return dense_policy_;
@@ -1909,9 +1918,12 @@ private:
         const auto form = layout_.kv_form();
         const bool hip_paged = Backend::kBackendHip && layout_.paged() &&
             (form == kv::Form::bf16 || form == kv::Form::int8_token || form == kv::Form::int4_g16) && replayable_kv();
+        const bool cuda_paged = decode_step_.async && !Backend::kBackendHip && layout_.paged() &&
+            form == kv::Form::bf16 && replayable_kv();
         const bool extended = passes > 1U || hip_paged;
         const bool stable_image = decode_only_weight_routes_ ? incumbent : !calibrated_decode_;
-        if (!backend_.programs().advances_greedy() || (!preview_kv_is_preallocated() && !hip_paged) ||
+        if (!decode_step_.async_output(backend_.programs().advances_greedy()) ||
+            (!preview_kv_is_preallocated() && !hip_paged && !cuda_paged) ||
             (extended && !extended_decode_advance_enabled()) ||
             !stable_image || has_incumbent_weight_timing() ||
             !draft_taps_.span().empty() || cohort_tap_rows_ != 0U || speculative_round_draft_) return false;
@@ -3144,6 +3156,7 @@ private:
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs(backend_.packed_decode())};
     ResidentDensePolicy dense_policy_{};
     LiveCohortTiles live_cohort_tiles_{};
+    ResidentDecodeStepPlan decode_step_{};
     // Packed decode and wide serving replay the mixed pass by default.
     bool cohort_window_program_declined_ = false;
     const bool mixed_graphs_enabled_{serve::mixed_forward_graphs_enabled(backend_.packed_decode() || wide_serve_)};

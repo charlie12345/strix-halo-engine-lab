@@ -33,7 +33,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                                       bool activation8 = false,
                                       lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
                                       unsigned k = 1152U, bool candidate = false, bool local_split = false,
-                                      lowprec::TensorActivationPolicy policy = lowprec::TensorActivationPolicy::by_rows) {
+                                      lowprec::TensorActivationPolicy policy = lowprec::TensorActivationPolicy::by_rows,
+                                      bool group_attention_rows = false) {
     namespace lp = lowprec;
     namespace rp = lp::resident_projection;
     namespace gpu = device::native;
@@ -78,7 +79,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
-                                 std::nullopt, candidate, policy);
+                                 std::nullopt, candidate, policy, group_attention_rows);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
     const bool native = !fixed_bf16 && candidate && a8 == lp::TensorActivation::e4m3_row;
     const bool automatic_fp8 = !fixed_bf16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
@@ -253,7 +254,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
 #if defined(__HIPCC__)
     const unsigned group_rows = tiled ? lp::kTensorProjectionMaxRows : batch_rows;
 #else
-    constexpr unsigned group_rows = batch_rows;
+    const unsigned group_rows = group_attention_rows ? lp::kTensorProjectionMaxRows : batch_rows;
 #endif
     const unsigned other_outputs = other_image->outputs();
     const gpu::Buffer<float> other(std::size_t{group_rows} * other_outputs);
@@ -291,7 +292,26 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         }
     };
     check_group(batch_rows);
-#if defined(__HIPCC__)
+#if !defined(__HIPCC__)
+    if (group_attention_rows) {
+        const std::array<const rp::Image*, 2U> images{image.get(), other_image};
+        for (const unsigned rows : {17U, 32U, 33U, 64U}) {
+            const auto group = [&] {
+                const auto status = rp::Image::project_group(x.data(), 0U, rows, images, projections,
+                    lp::TensorEpilogue::raw, work, stream, rows);
+                if (!status) throw std::runtime_error("CUDA wide attention group declined");
+                gpu::check(*status, "run CUDA wide attention group");
+            };
+            gpu::BasicStepGraph<> wide_graph;
+            group();
+            check_group(rows);
+            for (unsigned replay = 0U; replay < 2U; ++replay)
+                if (!wide_graph.try_launch_resident(stream, rows, group))
+                    throw std::runtime_error("could not capture CUDA wide attention group");
+            check_group(rows);
+        }
+    }
+#else
     if (tiled) {
         for (const unsigned rows : {17U, 32U, 33U, 64U}) {
             const auto status = rp::Image::project_group(x.data(), 0U, rows, images, projections,

@@ -164,6 +164,13 @@ void decode_binding() {
 void decode_descriptor_geometry() {
     using strix::moe_core::device_grouped::tile_bound;
     using strix::moe_core::grouped_dispatch::block_scaled_descriptor_rows;
+    static_assert(gw::narrow_decode_tile(1U, true) == gw::Tile{16U, 64U, 3U, 2U});
+    static_assert(gw::narrow_decode_tile(16U, false) == gw::Tile{16U, 32U, 3U, 2U});
+    static_assert(gw::narrow_decode_tile(17U, false) == gw::Tile{64U, 64U, 3U, 2U});
+    static_assert(gw::narrow_decode_tile(65U, true) == gw::Tile{128U, 64U, 3U, 2U});
+    static_assert(gw::valid_tile(gw::narrow_decode_tile(1U, false)));
+    static_assert(gw::fused_gate_tile(gw::narrow_decode_tile(1U, true)));
+    static_assert(!gw::fused_gate_tile(gw::narrow_decode_tile(1U, false)));
     static_assert(gw::select_decode_tile({}, 1U, true) == gw::Tile{16U, 128U, 2U});
     static_assert(gw::select_decode_tile({}, 17U, true) == gw::Tile{64U, 128U, 3U});
     static_assert(gw::select_decode_tile({}, 64U, true) == gw::Tile{64U, 128U, 3U});

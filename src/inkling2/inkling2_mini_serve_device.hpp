@@ -154,7 +154,7 @@ inline MiniServeCohort make_mini_device_cohort(
     unsigned round_tap_rows = 0U;
     bool lanes_bound = false, resident_block = false, cohort_window_program = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
-    const bool wants_programs = mini_window_programs_requested();
+    const bool wants_programs = opt.decode_step.target_graphs(mini_window_programs_requested());
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
@@ -187,8 +187,8 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool served_block = lane_policy.served_block;
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));
-            const bool step_graphs = MiniForwardBackend::resolve_step_graphs(
-                resident_draft && exec::resident_draft_verify_requested(), kv_form, mode.paged && kv_windows);
+            const bool step_graphs = opt.decode_step.target_graphs(MiniForwardBackend::resolve_step_graphs(
+                resident_draft && exec::resident_draft_verify_requested(), kv_form, mode.paged && kv_windows));
 
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its
@@ -217,6 +217,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 kServeHip && packed_decode, kv_form, opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, mode.paged, tensor_formats, opt.expert_nvfp4_policy,
                 opt.expert_affine4_dir, resident_draft, wide, live_experts);
+            decoder->bind_decode_step(opt.decode_step);
             decoder->set_sampling_profile(opt.tier);
             decoder->bind_mixed_verify_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
@@ -271,10 +272,11 @@ inline MiniServeCohort make_mini_device_cohort(
                 });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
 #if !defined(__HIPCC__)
-            const bool contiguous_bf16 = !mode.paged && opt.kv_host_tail_rows == 0U && kv_form == kv::Form::bf16;
+            const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
+                opt.kv_host_tail_rows != 0U, opt.decode_step.attention);
             decoder->step_program_backend().bind_cuda_decode_attention(
-                serve::resolve_resident_cuda_decode_attention(opt.tier, contiguous_bf16, opt.weight_options.tier.env),
-                contiguous_bf16, decoder->max_mixed_rows(), opt.context);
+                serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv, opt.weight_options.tier.env),
+                row_split_kv, decoder->max_mixed_rows(), opt.context);
 #endif
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&
                 decoder->bind_cohort_window_program();

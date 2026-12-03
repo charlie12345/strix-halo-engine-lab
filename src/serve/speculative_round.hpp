@@ -384,10 +384,11 @@ public:
         foreground_begin, foreground_end, verify_begin, accept_begin, successor_begin, successor_end, count
     };
 
-    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity, bool chain_candidate = false)
+    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity, bool chain_candidate = false,
+                          bool async_reply = decode_advance_enabled())
         : stream_(stream), table_(capacity), staging_(capacity), status_(1U), host_status_(1U) {
         reply_.reserve();
-        if (decode_advance_enabled() || chain_candidate) {
+        if (async_reply || chain_candidate) {
             try {
                 auto native = std::make_unique<NativeReply>(capacity, chain_candidate);
                 device::native::clear(native->prepared.data(), native->prepared.span().size_bytes(), stream_);

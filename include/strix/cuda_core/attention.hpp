@@ -251,11 +251,17 @@ cudaError_t append_attention_prepared_fp8(const AttentionDims& dims, const Prepa
                                          cudaStream_t stream, unsigned* failure, PreparedKvTail tail = {});
 
 // Same prepared flash tile family, with page-addressed BF16 or compact K/V.
+struct PreparedPagedRowSplit {
+    std::span<float> workspace;
+    bool pack_queries{};
+};
+
 cudaError_t append_attention_prepared_paged(const AttentionDims& dims, const PreparedBf16Flash& prepared,
                                            const float* q, const float* k, const float* v,
                                            attn::kv_grouped_rows::Pages pages, kv::Form form,
                                            std::uint32_t first, std::uint32_t rows, float* out,
-                                           cudaStream_t stream, unsigned* failure, const std::uint32_t* device_position = nullptr);
+                                           cudaStream_t stream, unsigned* failure, const std::uint32_t* device_position = nullptr,
+                                           PreparedPagedRowSplit row_split = {});
 
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.
@@ -460,7 +466,7 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& dims, con
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                                  cudaStream_t stream, unsigned* failure,
                                                  attn::kv_grouped_rows::DeviceLaneBlock metadata = {},
-                                                 std::span<float> split_records = {});
+                                                 std::span<float> split_records = {}, PreparedPagedRowSplit row_split = {});
 
 // Lane-batched prepared append + attend: for every lane, the result of append_attention_prepared_bf16
 // on that lane's row alone (rows = 1 at its first_position, its cache_slots and wrapped), issued as one

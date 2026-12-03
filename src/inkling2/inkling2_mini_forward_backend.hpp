@@ -321,11 +321,11 @@ public:
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
-    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool contiguous_bf16,
+    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv,
                                     unsigned mixed_rows, unsigned context) {
         cuda_decode_lanes_ = choice.layout;
         programs_.set_decode_attention_planning(
-            step_attention_split_.configure(contiguous_bf16, choice.row_split, choice.layout, kQueryHeads, kHeadWidth,
+            step_attention_split_.configure(supported_kv, choice.row_split, choice.layout, kQueryHeads, kHeadWidth,
                                              mixed_rows, context));
     }
 #endif
@@ -634,6 +634,8 @@ public:
         wide_grouped_decode_ = caps;
         programs_.invalidate_width_graphs();
     }
+
+    void bind_narrow_decode_expert_tiles(bool selected) noexcept { narrow_decode_expert_tiles_ = selected; }
 
     void enable_block_scaled_moe_decode() {
 #if defined(__HIPCC__)
@@ -1367,6 +1369,7 @@ private:
         // the full decode cohort and the active width of this pass.
         const auto weight_kind = decode_cohort_width ? MiniAppendKind::decode : kind;
         integer_kind_ = weight_kind;
+        attention_weights_.select(weight_kind, rows, rows);
         compact_chunk_ = compact_weight_format(weight_kind, rows, decode_cohort_width);
         bool grouped_low_bit = moe_w4a4_bound();
 #if !defined(__HIPCC__)
@@ -1584,6 +1587,7 @@ private:
     std::vector<float> calibration_rows_;
     [[nodiscard]] bool host_taps_off() const noexcept { return !gate_route_tap_ && !gate_order_null_ && !calibration_; }
     unsigned tiles_;
+    bool narrow_decode_expert_tiles_ = false;
     mini_gpu::Buffer<float> controller_, attention_;
 #if defined(__HIPCC__)
     mini_gpu::Buffer<float> attention_partials_;

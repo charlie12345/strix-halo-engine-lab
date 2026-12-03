@@ -126,20 +126,28 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
     }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
+    out.weight_options.tier.backend = resolved.backend;
+    if (!out.weight_options.tier.profile)
+        out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
+    out.decode_step = serve::ResidentDecodeStepPlan::resolve(*out.weight_options.tier.profile,
+        resolved.backend == "cuda", out.weight_options.tier.env);
     const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
         return variant.id == kMiniPackedVariant;
     });
     if (decode_by_slots && !out.packed_decode_flag && !out.grouped_decode_flag && !named_packed) {
         const auto slots = out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
-        out.packed_decode_flag = mini_packed_decode_for_slots(resolved.backend == "hip", slots);
+        out.packed_decode_flag = out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", slots));
         out.grouped_decode_flag = !out.packed_decode_flag;
     }
     if (resolved.backend == "hip" && out.packed_decode_flag && !named_packed) {
         profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
     }
-    out.weight_options.tier.backend = resolved.backend;
-    if (!out.weight_options.tier.profile)
-        out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
+    out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env), {
+        .grouped_moe = "STRIX_INK_WIDE_GROUPED_MOE", .block_scaled_moe = "STRIX_INK_MOE_BLOCK_SCALED_DECODE",
+        .coda = "STRIX_MOE_EXPERTS_NVFP4", .head = "STRIX_INK_TENSOR_HEAD",
+        .attention = "STRIX_INK_TENSOR_ATTENTION", .drafter = "STRIX_INK_TENSOR_DRAFT",
+        .pack_queries = "STRIX_CUDA_DECODE_LANE_ROWS8", .split_attention = "STRIX_SERVE_CUDA_STEP_ATTN_SPLIT",
+    });
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
@@ -150,8 +158,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
-    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request);
+    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request,
+                                out.decode_step.paged_default(kv_request));
     out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
+    out.decode_step.bind_kv(out.kv, out.kv_paged);
     out.kv_capacity = mini_kv_capacity_candidate(resolved.backend, out.tier, kv_request);
     require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
     if (out.kv_host_tail_rows >= out.context)
@@ -498,6 +508,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
         [backends](const auto& selection, std::ostream& out) {
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
+            opt.decode_step.report(out);
             out << opt.kv.receipt() << '\n';
             out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';
             if (opt.kv_host_tail_rows != 0U)

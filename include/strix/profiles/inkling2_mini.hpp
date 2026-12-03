@@ -68,7 +68,7 @@ inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
 }
 
 [[nodiscard]] inline bool mini_kv_paged(std::string_view backend, profile::Name tier, unsigned host_tail_rows,
-                                        const session::kv_precision::Request& request = {}) {
+                                        const session::kv_precision::Request& request = {}, bool plan_default = false) {
     if (backend.empty()) return false;
     namespace forms = session::kv_forms;
     namespace kvp = session::kv_precision;
@@ -77,7 +77,7 @@ inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
     // KV binds its layout after resident memory admission.
     const kvp::Precision read = request.native ? row.native : request.value.value_or(forms::tier_default(row, tier));
     const bool hip_pages = backend == "hip" && read != row.native && (row.paged_only & kvp::bit(read)) != 0U;
-    const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", hip_pages);
+    const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", hip_pages || (plan_default && host_tail_rows == 0U));
     if (paged && host_tail_rows != 0U)
         throw std::invalid_argument("STRIX_INK_KV_PAGED=1 is exclusive with --kv-host-tail");
     return paged;

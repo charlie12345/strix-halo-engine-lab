@@ -87,20 +87,21 @@ bool can_launch_prepared_flash_geometry(const AttentionDims& dims, const Prepare
 cudaError_t flash_prepared_paged_rows(const AttentionDims& dims, const PreparedBf16Flash& prepared, const float* q,
                                       attn::kv_grouped_rows::Pages pages, kv::Form form, std::uint32_t first,
                                       std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream,
-                                      const std::uint32_t* device_position);
+                                      const std::uint32_t* device_position, PreparedPagedRowSplit row_split = {});
 
 cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
                                        const PreparedBf16LaneImages& images, const attn::PagedStepLanes& block,
-                                       kv::Form form, const unsigned* failure, cudaStream_t stream);
+                                       kv::Form form, const unsigned* failure, cudaStream_t stream,
+                                       PreparedPagedRowSplit row_split = {});
 cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
                                        const PreparedBf16LaneImages& images,
                                        const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,
                                        const unsigned* failure, cudaStream_t stream, float* split_records = nullptr,
-                                       unsigned split_grid = 1U);
+                                       unsigned split_grid = 1U, PreparedPagedRowSplit row_split = {});
 cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
                                        const PreparedBf16LaneImages& images,
                                        const attn::kv_grouped_rows::DeviceLaneBlock& block, kv::Form form,
                                        const unsigned* failure, cudaStream_t stream, float* split_records = nullptr,
-                                       unsigned split_grid = 1U);
+                                       unsigned split_grid = 1U, PreparedPagedRowSplit row_split = {});
 
 }  // namespace strix::cuda_core

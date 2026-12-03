@@ -60,10 +60,17 @@ struct ResidentCudaDecodeAttention {
     bool row_split;
 };
 
-inline ResidentCudaDecodeAttention resolve_resident_cuda_decode_attention(profile::Name tier, bool contiguous_bf16,
+[[nodiscard]] constexpr bool resident_cuda_row_split_kv(kv::Form form, bool paged, bool host_tail,
+                                                         bool paged_candidate = false) noexcept {
+    if (host_tail) return false;
+    return paged ? paged_candidate && (form == kv::Form::bf16 || form == kv::Form::nvfp4_g16_paged)
+                 : form == kv::Form::bf16;
+}
+
+inline ResidentCudaDecodeAttention resolve_resident_cuda_decode_attention(profile::Name tier, bool supports_row_split,
                                                                            const profile::Lookup& env) {
     using Layout = cuda_core::PreparedDecodeLanes;
-    const bool split = contiguous_bf16 && step_attention_split_candidate(tier, env);
+    const bool split = supports_row_split && step_attention_split_candidate(tier, env);
     const auto layout = cuda_decode_lane_layout(tier, env);
     // In FAST, ROWS8 is placement within the fixed row recipe. The old
     // width-adaptive direct planner remains an explicit TURBO layout.

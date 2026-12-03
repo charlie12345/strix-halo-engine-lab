@@ -288,7 +288,8 @@ __global__ void row_weight_local_split(const __grid_constant__ LocalRowWeightBat
     const auto splits = job.splits;
     const unsigned split = threadIdx.x / kWarpSize;
     const unsigned lane = threadIdx.x % kWarpSize;
-    const WarpTile tile{0U, std::size_t{blockIdx.x - job.first_tile} * kTileN, lane / 4U, lane % 4U};
+    const WarpTile tile{std::size_t{blockIdx.y} * kTileM,
+        std::size_t{blockIdx.x - job.first_tile} * kTileN, lane / 4U, lane % 4U};
     const lp::RowWeightPlan plan{args.m, args.n, args.k, splits, 0U};
     cuda_core::pdl_trigger();
     cuda_core::pdl_wait();
@@ -505,10 +506,12 @@ struct RowWeightA8Launch {
     lp::GemmQContract contract{};
     bool pdl{}, tight{};
     TiledProducer tiled{};
+    using TiledBatch = void (*)(detail::WideRowWeightBatch, lp::RowWeightEpilogue);
+    TiledBatch tiled_batch{};
 };
 
 inline cudaError_t prepare_row_weight_a8(lp::Operand weights, unsigned width, bool request_pdl,
-                                       RowWeightA8Launch& output) {
+                                       RowWeightA8Launch& output, bool group = false) {
     using enum lp::Format;
     RowWeightA8Launch::Producer producer{};
     auto mode = lp::Accumulate::fp32;
@@ -535,12 +538,14 @@ inline cudaError_t prepare_row_weight_a8(lp::Operand weights, unsigned width, bo
         if (const auto status = cudaFuncGetAttributes(&image, tiled); status != cudaSuccess) return status;
         if (image.binaryVersion < 120 || image.ptxVersion < 120) tiled = nullptr;
     }
-    output = {producer, contract, request_pdl && image.ptxVersion >= 90, tight, tiled};
+    RowWeightA8Launch::TiledBatch batch{};
+    if (group && tiled && weights == lp::e4m3_row_weight) batch = detail::row_weight_a8_tiled_batch<fp8_e4m3>;
+    output = {producer, contract, request_pdl && image.ptxVersion >= 90, tight, tiled, batch};
     return cudaSuccess;
 }
 
-inline cudaError_t enqueue_row_weight_a8(const RowWeightA8Launch& launch, lp::GemmQArgs args, cudaStream_t stream,
-    lp::RowWeightEpilogue epilogue, float softcap) {
+inline cudaError_t bind_row_weight_a8_args(const RowWeightA8Launch& launch, lp::GemmQArgs& args,
+                                          lp::RowWeightEpilogue epilogue, float softcap) {
     const auto& contract = launch.contract;
     if (!launch.producer || args.m == 0U || args.n == 0U || args.k == 0U ||
         (contract.b == lp::int8_row_weight && !detail::int8_dot_fits(contract, args.k)) ||
@@ -557,6 +562,13 @@ inline cudaError_t enqueue_row_weight_a8(const RowWeightA8Launch& launch, lp::Ge
         if (args.k % 32U != 0U || !aligned_row(args.a) || !aligned_row(args.b))
             return cudaErrorInvalidValue;
     }
+    return cudaSuccess;
+}
+
+inline cudaError_t enqueue_row_weight_a8(const RowWeightA8Launch& launch, lp::GemmQArgs args, cudaStream_t stream,
+    lp::RowWeightEpilogue epilogue, float softcap) {
+    const auto& contract = launch.contract;
+    if (const auto status = bind_row_weight_a8_args(launch, args, epilogue, softcap); status != cudaSuccess) return status;
     constexpr std::size_t max_grid = 0x7fffffffU;
     if (launch.tiled && args.m > lp::kTensorW8A16MaxRows &&
         args.output.row_stride_bytes % alignof(float) == 0U &&
@@ -721,13 +733,20 @@ inline cudaError_t enqueue_q6p_row_weight(const RowWeightLaunch& launch, q6p::Te
     return enqueue_bound_row_weight(launch, args, scratch, stream, epilogue, softcap);
 }
 
-// Every member has the same arithmetic contract and fits one M tile. Its
-// column tiles and K partitions remain independent of other members.
+// Each member keeps its own output extent and K partitions. The row
+// dimension is common to the batch.
+inline cudaError_t enqueue_row_weight_a8_batch(const RowWeightA8Launch& launch, detail::WideRowWeightBatch batch,
+                                               unsigned columns, unsigned rows, cudaStream_t stream,
+                                               lp::RowWeightEpilogue epilogue) {
+    const auto m_tiles = detail::ceil_div(rows, detail::kWideRowTile);
+    return detail::dispatch_mixed(launch.pdl, launch.tiled_batch, dim3(columns, static_cast<unsigned>(m_tiles)),
+        detail::kWideRowThreads, stream, batch, epilogue);
+}
 inline cudaError_t enqueue_local_row_weight_batch(const RowWeightLaunch& launch, LocalRowWeightBatch jobs,
                                                    unsigned tiles, unsigned splits, cudaStream_t stream,
-                                                   lp::RowWeightEpilogue epilogue) {
-    return detail::dispatch_mixed(launch.pdl, launch.local_producer, tiles, splits * detail::kWarpSize,
-                                  stream, jobs, launch.contract, epilogue, 0.0F);
+                                                   lp::RowWeightEpilogue epilogue, unsigned m_tiles = 1U) {
+    return detail::dispatch_mixed(launch.pdl, launch.local_producer, dim3(tiles, m_tiles),
+                                  splits * detail::kWarpSize, stream, jobs, launch.contract, epilogue, 0.0F);
 }
 
 // Mixed and fixed-storage fallback share the usual resolved GEMM entry

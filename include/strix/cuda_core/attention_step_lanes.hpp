@@ -74,6 +74,7 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
 cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                         const PreparedBf16LaneImages& images,
                                                         const attn::PagedStepLanes& lanes, kv::Form form,
-                                                        cudaStream_t stream, unsigned* failure);
+                                                        cudaStream_t stream, unsigned* failure,
+                                                        PreparedPagedRowSplit row_split = {});
 
 }  // namespace strix::cuda_core

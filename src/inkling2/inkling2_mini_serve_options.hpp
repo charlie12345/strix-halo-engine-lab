@@ -9,6 +9,7 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/serve/resident_decode_step.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -56,6 +57,7 @@ struct MiniServeOptions {
     bool cuda_fixed_grouped_moe = false;
     bool hip_register_moe = false;
     bool block_scaled_moe_decode = false;
+    serve::ResidentDecodeStepPlan decode_step;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;
     std::optional<double> prompt_share;

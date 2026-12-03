@@ -15,6 +15,7 @@ public:
 
     void select(ResidentAppendKind kind, unsigned rows, unsigned live_rows) {
         use_tensor_ = policy_.use_tensor(kind, live_rows);
+        if (!policy_.tensor_bound) return;
         static const bool receipt = envcfg::flag("STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT", false, EnvFlagMatch::exact);
         if (receipt && live_rows != 0U && reported_.emplace(kind, live_rows, rows).second) {
             const auto route = policy_.route(kind, live_rows);

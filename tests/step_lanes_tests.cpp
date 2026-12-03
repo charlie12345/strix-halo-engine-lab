@@ -8,6 +8,7 @@
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_replay.hpp"
 #include "strix/state/lane_view.hpp"
+#include "strix/serve/resident_decode_step.hpp"
 
 #include <array>
 #include <cstddef>
@@ -80,6 +81,62 @@ void width_classes() {
     const ex::CohortProgramPolicy classes{true, Mode::classes};
     CHECK(off.width(4, 32) == 0U && classes.width(3, 32) == 4U && ex::CohortProgramPolicy{}.width(3, 32) == 3U);
     CHECK(classes.width(5, 6) == 5U && classes.width(7, 6) == 0U);
+}
+
+void resident_decode_step() {
+    using strix::profile::Name;
+    using strix::serve::ResidentDecodeStepPlan;
+    using strix::serve::ResidentDecodeStepSettings;
+    const auto on = [](const char* key) -> const char* {
+        return std::string_view(key) == strix::serve::kResidentDecodeStepControl ? "1" : nullptr;
+    };
+    const ResidentDecodeStepSettings settings{"group", "block", "coda", "head", "attention", "draft", "pack", "split"};
+    const auto exact = ResidentDecodeStepPlan::resolve(Name::standard, true, on);
+    const auto hip = ResidentDecodeStepPlan::resolve(Name::fast, false, on);
+    CHECK(!exact.enabled && !hip.enabled);
+    CHECK(!exact.packed_decode(false) && !hip.packed_decode(false));
+    CHECK(exact.programs({}).decode_width(47U, 64U) == 47U);
+    const auto fast = ResidentDecodeStepPlan::resolve(Name::fast, true, on);
+    const auto fast_env = fast.bind(on, settings);
+    CHECK(fast.enabled && fast.moe && fast.attention && fast.draft && !fast.block_scaled());
+    CHECK(fast.packed_decode(false));
+    CHECK(std::string_view(fast_env("group")) == "all" && std::string_view(fast_env("block")) == "0");
+    CHECK(std::string_view(fast_env("head")) == "w8a8" && std::string_view(fast_env("split")) == "1");
+    CHECK(fast_env("coda") == nullptr);
+    const auto programs = fast.programs({});
+    for (unsigned rows : {1U, 8U, 32U, 64U, 128U, 256U, 512U})
+        CHECK(programs.decode_width(rows, 512U) == rows);
+    CHECK(programs.decode_width(47U, 64U) == 64U && programs.decode_width(65U, 512U) == 128U);
+    CHECK(programs.decode_width(47U, 63U) == 47U && programs.decode_width(513U, 512U) == 0U);
+    CHECK(programs.capture_decode_output(47U, 64U, true) && !programs.capture_decode_output(47U, 64U, false));
+    CHECK(programs.capture_decode_output(32U, 32U, false) && !programs.capture_decode_output(0U, 32U, true));
+
+    const auto turbo = ResidentDecodeStepPlan::resolve(Name::turbo, true, on);
+    const auto turbo_env = turbo.bind(on, settings);
+    CHECK(turbo.block_scaled() && std::string_view(turbo_env("group")) == "0");
+    CHECK(std::string_view(turbo_env("block")) == "1" && std::string_view(turbo_env("coda")) == "optimal21");
+    CHECK(std::string_view(turbo_env("head")) == "1");
+    using namespace strix::session::kv_precision;
+    Request request;
+    set(request, "nvfp4");
+    CHECK(fast.paged_default({}) && !fast.paged_default(request) && turbo.paged_default(request));
+    Resolution kv;
+    kv.precision = Precision::nvfp4;
+    kv.source = Source::explicit_option;
+    CHECK(throws([&] { fast.bind_kv(kv, true); }) && !turbo.compact_kv(kv, false));
+    turbo.bind_kv(kv, true);
+    CHECK(kv.form == strix::kv::name(strix::kv::Form::nvfp4_g16_paged));
+
+    const auto diagnose = [&](const char* key) -> const char* {
+        const std::string_view name = key;
+        if (name == "STRIX_RESIDENT_DECODE_STEP_GRAPHS" || name == "STRIX_RESIDENT_DECODE_STEP_ASYNC" ||
+            name == "STRIX_RESIDENT_DECODE_STEP_DRAFT" || name == "STRIX_RESIDENT_DECODE_STEP_MOE") return "0";
+        return on(key);
+    };
+    const auto diagnostic = ResidentDecodeStepPlan::resolve(Name::turbo, true, diagnose);
+    CHECK(!diagnostic.programs({}).enabled && !diagnostic.target_graphs(true) && !diagnostic.async_output(true));
+    CHECK(!diagnostic.block_scaled() && diagnostic.head && diagnostic.attention);
+    CHECK(std::string_view(diagnostic.bind(on, settings)("draft")) == "0");
 }
 
 void step_block() {
@@ -368,6 +425,7 @@ void wide_mixed_graph_rows() {
 
 int main() {
     width_classes();
+    resident_decode_step();
     step_block();
     lane_resolution();
     width_policy();

@@ -4,6 +4,7 @@
 #include "../lowprec/warp_gemm.cuh"
 #include "core/row_transforms.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
+#include "strix/lowprec/tensor_projection.hpp"
 
 #include <cuda_fp8.h>
 
@@ -49,9 +50,19 @@ __device__ inline void stage_row_panel(WideRowPanel& panel, const lp::OperandVie
     ptx::cp_async16(ptx::smem_addr(&panel[row][col / 4U]), source, live ? bytes : 0U);
 }
 
+struct WideRowWeightMember {
+    lp::GemmQArgs args;
+    unsigned first_tile;
+};
+
+struct WideRowWeightBatch {
+    WideRowWeightMember members[lp::kTensorAttentionGroupMax];
+    unsigned count;
+};
+
 template <lp::Format Format>
-__global__ void row_weight_a8_tiled(const __grid_constant__ lp::GemmQArgs args, unsigned n_tiles,
-                                  lp::RowWeightEpilogue epilogue, float softcap) {
+__device__ __forceinline__ void project_row_weight_a8_tile(const lp::GemmQArgs& args,
+    std::size_t m0, std::size_t n0, lp::RowWeightEpilogue epilogue, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(Format == lp::Format::int8 || Format == lp::Format::fp8_e4m3);
     constexpr bool fp8 = Format == lp::Format::fp8_e4m3;
@@ -59,8 +70,6 @@ __global__ void row_weight_a8_tiled(const __grid_constant__ lp::GemmQArgs args, 
     // Each CTA owns a 32x32 tile. Two M warps share the same staged weight
     // panel and each warp reuses its A fragment for two N fragments.
     __shared__ __align__(16) WideRowPanel a_panel[2], b_panel[2];
-    const auto m0 = std::size_t{blockIdx.x / n_tiles} * kWideRowTile;
-    const auto n0 = std::size_t{blockIdx.x % n_tiles} * kWideRowTile;
     const unsigned warp = threadIdx.x / kWarpSize;
     const unsigned lane = threadIdx.x % kWarpSize;
     const WarpTile tile{(warp / 2U) * kTileM, (warp % 2U) * 2U * kTileN, lane / 4U, lane % 4U};
@@ -131,11 +140,29 @@ __global__ void row_weight_a8_tiled(const __grid_constant__ lp::GemmQArgs args, 
     }
 #else
     (void)args;
-    (void)n_tiles;
+    (void)m0;
+    (void)n0;
     (void)epilogue;
     (void)softcap;
     __trap();
 #endif
+}
+
+template <lp::Format Format>
+__global__ void row_weight_a8_tiled(const __grid_constant__ lp::GemmQArgs args, unsigned n_tiles,
+                                   lp::RowWeightEpilogue epilogue, float softcap) {
+    project_row_weight_a8_tile<Format>(args, std::size_t{blockIdx.x / n_tiles} * kWideRowTile,
+        std::size_t{blockIdx.x % n_tiles} * kWideRowTile, epilogue, softcap);
+}
+
+template <lp::Format Format>
+__global__ void row_weight_a8_tiled_batch(const __grid_constant__ WideRowWeightBatch batch,
+                                         lp::RowWeightEpilogue epilogue) {
+    unsigned index = 0U;
+    while (index + 1U < batch.count && blockIdx.x >= batch.members[index + 1U].first_tile) ++index;
+    const auto& job = batch.members[index];
+    project_row_weight_a8_tile<Format>(job.args, std::size_t{blockIdx.y} * kWideRowTile,
+        std::size_t{blockIdx.x - job.first_tile} * kWideRowTile, epilogue, 0.0F);
 }
 
 } // namespace strix::cuda::core::lowprec::detail

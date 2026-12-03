@@ -584,6 +584,9 @@ int main(int argc, char** argv) try {
                                                lp::TensorSchedule::w6_attention_output, 1152U, true, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
                                                lp::TensorSchedule::w6_attention_output, 1184U, true);
+        for (const auto policy : {lp::TensorActivationPolicy::fixed_bf16, lp::TensorActivationPolicy::by_rows})
+            strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
+                lp::TensorSchedule::attention, 2304U, false, true, policy, true);
         std::cout << "TENSOR_PROJECTION ATTENTION CANDIDATE CUDA PASS\n";
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);

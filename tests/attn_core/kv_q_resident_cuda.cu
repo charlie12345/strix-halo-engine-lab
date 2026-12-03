@@ -1,5 +1,6 @@
 #include "cuda/core/lowprec/kv_q_pack.cuh"
 #include "cuda/core/lowprec/kv_q_read.cuh"
+#include "strix/attn/decode_plan.hpp"
 #include "strix/cuda_core/attention_step_lanes.hpp"
 
 #include <algorithm>
@@ -241,11 +242,13 @@ void bf16_position_parity(cudaStream_t stream, bool wide) {
             "BF16 paged split changed output bits");
 }
 
+template <bool Split = false>
 void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) {
     namespace core = strix::cuda_core;
     namespace grouped = strix::attn::kv_grouped_rows;
-    constexpr unsigned dim = 128U, heads = 4U, kv_heads = 2U, slots = 256U, extent = 24U;
-    constexpr unsigned width = heads * dim, kv_width = kv_heads * dim, first_decode = 255U, decode_rows = 64U;
+    constexpr unsigned dim = 128U, heads = Split ? 6U : 4U, kv_heads = 2U, extent = 24U;
+    constexpr unsigned slots = Split ? 1024U : 256U, window = Split ? 577U : 65U;
+    constexpr unsigned width = heads * dim, kv_width = kv_heads * dim, first_decode = slots - 1U, decode_rows = 64U;
     constexpr core::AttentionDims dims{heads, kv_heads, dim, 0.125F, slots};
     const auto stride = grouped::stride(form, kv_width, dim);
     const auto block_rows = grouped::page_rows_for(form);
@@ -263,6 +266,10 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
     Managed<float> q(128U * width), k(128U * kv_width), v(128U * kv_width);
     Managed<float> bias(128U * heads * extent), sink(128U * heads);
     Managed<float> batch_out(128U * width), solo_out(128U * width);
+    using SplitPlan = strix::attn::DecodeRowSplit;
+    constexpr auto split_size = SplitPlan::workspace_floats(decode_rows, SplitPlan::capacity(window), heads, dim);
+    Managed<float> workspace(Split ? split_size : 1U);
+    const core::PreparedPagedRowSplit split{Split ? std::span<float>(workspace.data, split_size) : std::span<float>{}, true};
     Managed<__nv_bfloat16> linear_keys(slots * kv_width), linear_values(slots * kv_width);
     Managed<unsigned> failed(1U);
     *failed.data = 0U;
@@ -277,17 +284,18 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
     fill(sink.data, 128U * heads, 5U, 0.015625F);
     const auto policy = [&](unsigned row) {
         return core::PreparedBf16Flash{bias.data + row * heads * extent, sink.data + row * heads,
-                                       extent, 65U, true};
+                                       extent, window, true};
     };
     const auto append = [&](grouped::Pages pages, unsigned first, unsigned count, unsigned row, float* out) {
         check(core::append_attention_prepared_paged(dims, policy(row), q.data + row * width,
             k.data + row * kv_width, v.data + row * kv_width, pages, form, first, count,
-            out + row * width, stream, failed.data));
+            out + row * width, stream, failed.data, nullptr, count == 1U ? split : core::PreparedPagedRowSplit{}));
     };
     unsigned bound = 0U;
-    for (const unsigned count : {128U, first_decode - 128U}) {
+    while (bound < first_decode) {
+        const unsigned count = std::min(first_decode - bound, 128U);
         append(batch_pages, bound, count, 0U, batch_out.data);
-        if (form == kv::Form::bf16) {
+        if (form == kv::Form::bf16 && !Split) {
             check(core::append_attention_prepared_bf16(dims, policy(0U), q.data, k.data, v.data,
                 linear_keys.data, linear_values.data, bound, count, solo_out.data, stream,
                 core::FlashPipe::pad2, failed.data));
@@ -304,11 +312,11 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
     for (unsigned row = 0U; row < decode_rows; ++row) lanes[row] = {batch_pages, first_decode + row};
     const core::PreparedBf16LaneImages images{q.data, k.data, v.data, bias.data, sink.data, batch_out.data};
     const auto run_batch = [&] {
-        check(core::append_attention_prepared_paged_lanes(dims, policy(0U), images, lanes, form, stream, failed.data));
+        check(core::append_attention_prepared_paged_lanes(dims, policy(0U), images, lanes, form, stream, failed.data, {}, {}, split));
     };
     run_batch();
     for (unsigned row = 0U; row < decode_rows; ++row) {
-        if (form == kv::Form::bf16) {
+        if (form == kv::Form::bf16 && !Split) {
             check(core::append_attention_prepared_bf16(dims, policy(row), q.data + row * width,
                 k.data + row * kv_width, v.data + row * kv_width, linear_keys.data, linear_values.data,
                 first_decode + row, 1U, solo_out.data + row * width, stream, core::FlashPipe::pad2, failed.data));
@@ -320,7 +328,7 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
     require(*failed.data == 0U, "prepared paged wide verify failed");
     require(std::memcmp(batch_out.data, solo_out.data, decode_rows * width * sizeof(float)) == 0,
             "prepared paged batch changed output across ring wrap");
-    if (form == kv::Form::bf16) {
+    if (form == kv::Form::bf16 && !Split) {
         for (unsigned row = 0U; row < slots; ++row) {
             require(std::memcmp(batch_pages.row(row, false, stride), linear_keys.data + row * kv_width, stride) == 0 &&
                     std::memcmp(batch_pages.row(row, true, stride), linear_values.data + row * kv_width, stride) == 0,
@@ -359,7 +367,7 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
         };
         const auto single = capture([&] {
             check(core::append_attention_prepared_paged(dims, policy(0U), q.data, k.data, v.data,
-                batch_pages, form, 0U, 1U, batch_out.data, stream, failed.data, positions.data));
+                batch_pages, form, 0U, 1U, batch_out.data, stream, failed.data, positions.data, split));
         });
         constexpr unsigned single_position = first_decode + 1U;
         *positions.data = single_position;
@@ -373,7 +381,7 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
             {0U, 0U}, batch_pages, 0U, 3U};
         const auto batched = capture([&] {
             check(core::append_attention_prepared_paged_step_lanes(dims, policy(0U), images, replay, form,
-                                                                   stream, failed.data));
+                                                                   stream, failed.data, split));
         });
         valid.data[0] = valid.data[1] = strix::state::kLaneWrites;
         valid.data[2] = 0U;
@@ -412,7 +420,7 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
             {0U, 0U}, batch_pages, 0U, window_lanes};
         const auto staged = capture([&] {
             check(core::append_attention_prepared_paged_step_lanes(dims, policy(0U), images, verify, form,
-                                                                   stream, failed.data));
+                                                                   stream, failed.data, split));
         });
         std::fill_n(batch_out.data + window_rows * width, width, -99.0F);
         check(cudaGraphLaunch(staged, stream));
@@ -423,8 +431,8 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
                             [](float value) { return value == 0.0F; }), "window padding read an invalid paged slot");
         check(cudaGraphExecDestroy(staged));
         const auto replayed = kv::name(form);
-        std::printf("prepared paged %.*s graph replay: 2 lanes x 2 slots + %u-row window across page and ring wrap OK\n",
-                    static_cast<int>(replayed.size()), replayed.data(), window_rows);
+        std::printf("prepared paged %.*s split=%d graph replay: 2 lanes x 2 slots + %u-row window across page and ring wrap OK\n",
+                    static_cast<int>(replayed.size()), replayed.data(), static_cast<int>(Split), window_rows);
     }
     const auto name = kv::name(form);
     std::printf("prepared paged %.*s prefill and %u-row ring wrap OK\n",
@@ -468,5 +476,9 @@ int main(int argc, char** argv) {
     for (const auto form : {kv::Form::bf16, kv::Form::e4m3_e8m0_g32, kv::Form::int8_token,
                             kv::Form::int4_g16, kv::Form::nvfp4_g16_row, kv::Form::nvfp4_g16_paged})
         prepared_row_pages(form, stream, bench);
+    if (!bench) {
+        prepared_row_pages<true>(kv::Form::bf16, stream);
+        prepared_row_pages<true>(kv::Form::nvfp4_g16_paged, stream);
+    }
     check(cudaStreamDestroy(stream));
 }

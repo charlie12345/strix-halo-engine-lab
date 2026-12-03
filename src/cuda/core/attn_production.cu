@@ -989,6 +989,14 @@ bool admits_prepared_kv_view(const AttentionDims& d, const PreparedBf16Flash& pr
            tail.keys != keys && tail.keys != values && tail.values != keys && tail.values != values;
 }
 
+bool admits_paged_row_split(const AttentionDims& d, const PreparedBf16Flash& shape, kv::Form form,
+                            PreparedPagedRowSplit split) {
+    if (split.workspace.empty()) return true;
+    const unsigned splits = attn::DecodeRowSplit::capacity(shape.window == 0U ? d.max_positions : shape.window);
+    return (form == kv::Form::bf16 || form == kv::Form::nvfp4_g16_paged) &&
+        lanes_detail::row_split_slice_rows(d, split.workspace, splits) != 0U;
+}
+
 cudaError_t finish_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
                            const float* k, const float* v, const void* keys, const void* values,
                            std::uint32_t first, std::uint32_t rows, float* out, cudaStream_t stream,
@@ -1032,17 +1040,19 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& d, const Prepar
                                            attn::kv_grouped_rows::Pages pages, kv::Form form,
                                            std::uint32_t first, std::uint32_t rows, float* out,
                                            cudaStream_t stream, unsigned* failure,
-                                           const std::uint32_t* device_position) {
+                                           const std::uint32_t* device_position, PreparedPagedRowSplit row_split) {
     namespace pk = attn_core::paged_kv;
     const pk::Append append{pages, k, v, first, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped, failure};
     if (!pk::valid(append) || prepared.bidirectional || (device_position && rows != 1U) ||
+        !admits_paged_row_split(d, prepared, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, prepared, q, first, rows, out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
     auto status = attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
         return pk::enqueue<F>(append, stream, device_position);
     }, cudaErrorNotSupported);
     if (status != cudaSuccess) return status;
-    status = flash_prepared_paged_rows(d, prepared, q, pages, form, first, rows, out, failure, stream, device_position);
+    status = flash_prepared_paged_rows(d, prepared, q, pages, form, first, rows, out, failure, stream, device_position,
+                                       row_split);
     if (status != cudaSuccess) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {q, k, v, prepared.relative_bias, prepared.sinks, out, first, rows},
@@ -1054,10 +1064,11 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                                  cudaStream_t stream, unsigned* failure,
                                                  attn::kv_grouped_rows::DeviceLaneBlock metadata,
-                                                 std::span<float> split_records) {
+                                                 std::span<float> split_records, PreparedPagedRowSplit row_split) {
     namespace grouped = attn::kv_grouped_rows;
     namespace pk = attn_core::paged_kv;
-    if (shape.bidirectional || lanes.empty() || (metadata.lanes ? metadata.count != lanes.size() :
+    if (shape.bidirectional || lanes.empty() || !admits_paged_row_split(d, shape, form, row_split) ||
+        (metadata.lanes ? metadata.count != lanes.size() :
         !grouped::valid_lanes(lanes, d.max_positions, shape.wrapped, shape.window))) return cudaErrorInvalidValue;
     const auto count = static_cast<unsigned>(lanes.size());
     const pk::Append stores{lanes.front().pages, images.k, images.v, 0U, count, d.kv_heads, d.head_dim,
@@ -1079,7 +1090,8 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
             return pk::enqueue_lanes<F>(stores, block, stream);
         }, cudaErrorNotSupported);
         if (status != cudaSuccess) return status;
-        return flash_prepared_paged_lanes(d, shape, images, block, form, failure, stream, split_records.data(), splits);
+        return flash_prepared_paged_lanes(d, shape, images, block, form, failure, stream, split_records.data(), splits,
+                                          row_split);
     };
     using Split = attn_core::DecodeLaneKeySplit;
     const auto split_plan = Split::for_capacity(d.max_positions, shape.window);
@@ -1111,7 +1123,8 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
 cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                         const PreparedBf16LaneImages& images,
                                                         const attn::PagedStepLanes& lanes, kv::Form form,
-                                                        cudaStream_t stream, unsigned* failure) {
+                                                        cudaStream_t stream, unsigned* failure,
+                                                        PreparedPagedRowSplit row_split) {
     namespace pk = attn_core::paged_kv;
     auto geometry = shape;
     geometry.relative_bias = images.relative_bias;
@@ -1120,7 +1133,7 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
     if (lanes.first_row != 0U || lanes.count == 0U || lanes.count > 65535U || lanes.count != view.lanes ||
         !view.entries || !view.position || !view.slot || !view.flags || view.slots == 0U || view.stride == 0U ||
         lanes.table.state == state::kNoLanePlane || lanes.table.offset % alignof(std::uintptr_t) != 0U ||
-        shape.bidirectional || !images.k || !images.v || !failure ||
+        shape.bidirectional || !images.k || !images.v || !failure || !admits_paged_row_split(d, shape, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, geometry, images.q, 0U, 1U, images.out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
     const pk::Append stores{{}, images.k, images.v, 0U, lanes.count, d.kv_heads, d.head_dim,
@@ -1129,7 +1142,7 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
         return pk::enqueue_lanes<F>(stores, lanes, stream);
     }, cudaErrorNotSupported);
     if (status != cudaSuccess) return status;
-    status = flash_prepared_paged_lanes(d, shape, images, lanes, form, failure, stream);
+    status = flash_prepared_paged_lanes(d, shape, images, lanes, form, failure, stream, row_split);
     if (status != cudaSuccess) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {images.q, images.k, images.v, images.relative_bias, images.sinks, images.out, 0U, lanes.count},

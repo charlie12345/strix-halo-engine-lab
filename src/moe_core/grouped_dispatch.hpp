@@ -1056,9 +1056,7 @@ inline typename Backend::Status enqueue_visit(
             if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
                 if (Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
                     plan.block_scaled_decode && plan.activations == grouped_w4a4::Activations::nvfp4 &&
-                    plan.gate_up_tile.outputs == grouped_w4a4::kTileOutputs &&
-                    (plan.gate_up_tile.stages == 0U ||
-                     plan.gate_up_tile.stages == grouped_w4a4::decode_tile_stages(plan.gate_up_tile.rows)) &&
+                    grouped_w4a4::fused_gate_tile(plan.gate_up_tile) &&
                     expert_activation::fits_form(expert_activation::Form::softcapped_swiglu,
                                                  Config::Activation::gate_cap, Config::Activation::up_cap)) {
                     gate_args.tiles.gate_cap = Config::Activation::gate_cap;
@@ -1259,7 +1257,7 @@ inline typename Backend::Status enqueue_resident(
     grouped_iu4a4::Selection iu4 = {},
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false,
     ProjectionOverride projection_override = nullptr, bool block_scaled_decode = false,
-    std::span<const ExpertWeights> small_host_matrices = {}) {
+    std::span<const ExpertWeights> small_host_matrices = {}, bool narrow_decode_tiles = false) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
     const auto status_at = [&](const char* stage, typename Backend::Status status) {
         return detail::block_scaled_status<Backend>(block_scaled_decode, layer, rows, activations, stage, status);
@@ -1320,6 +1318,15 @@ inline typename Backend::Status enqueue_resident(
     plan.native_mxfp8 = native_mxfp8;
     plan.block_scaled_decode = block_scaled_decode;
     plan.descriptor_rows = descriptor_rows;
+    if (narrow_decode_tiles && block_scaled_decode && activations == grouped_w4a4::Activations::nvfp4) {
+        const auto tile_rows = std::min(rows, descriptor_rows);
+        const auto gate = grouped_w4a4::narrow_decode_tile(tile_rows, true);
+        const auto down = grouped_w4a4::narrow_decode_tile(tile_rows, false);
+        if ((2U * Config::intermediate) % gate.outputs == 0U && Config::hidden % down.outputs == 0U) {
+            plan.gate_up_tile = gate;
+            plan.down_tile = down;
+        }
+    }
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit))
         return status_at("projection geometry or workspace admission", Backend::invalid_value);
@@ -1425,8 +1432,8 @@ inline typename Backend::Status enqueue_resident(
                      layer, rows, assignments, visit.gate_up.mean_tile_rows, descriptor_rows, tiles, gate.rows,
                      visit.gate_up.outputs, visit.gate_up.inputs, visit.down.outputs, visit.down.inputs,
                      grouped_w4a4::identity(activations), adaptive ? "on" : "off", visit.gate_up.max_tile_rows,
-                     gate.rows, gate.outputs, grouped_w4a4::decode_tile_stages(gate.rows),
-                     down.rows, down.outputs, grouped_w4a4::decode_tile_stages(down.rows));
+                     gate.rows, gate.outputs, gate.stages ? gate.stages : grouped_w4a4::decode_tile_stages(gate.rows),
+                     down.rows, down.outputs, down.stages ? down.stages : grouped_w4a4::decode_tile_stages(down.rows));
     }
     auto status = select(logits, bias, route, rows, stream);
     if (status != Backend::success) return status_at("expert routing", status);

@@ -259,12 +259,14 @@
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
         auto* attended_bf16 = reinterpret_cast<std::uint16_t*>(attended);
         bool direct_bf16 = false;
+        const auto paged_split = step_attention_split_.paged_launch(row_split, cuda_decode_lanes_);
         const ResidentCohortLanes* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
         if (cohort && device_position) throw std::logic_error("Inkling 2 Mini: lane mode inside a one-row step capture");
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto launch = [&](const auto& window) {
                 return enqueue_mini_cuda_attention(visit, window, group.state.kv, stream_,
-                                                   cuda_core::FlashPipe::pad2, failure, device_position, kv_write.written);
+                                                   cuda_core::FlashPipe::pad2, failure, device_position, kv_write.written,
+                                                   paged_split);
             };
             return attn_core::for_each_prepared_gqa_window<MiniPreparedGqaShape>(
                 image_of(group, base), route_.attention_rows, adapter.success, launch);
@@ -282,7 +284,7 @@
                 if (kv.pages) {
                     const attn::PagedStepLanes page_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.pages.blocks),
                         kv.pages, 0U, rows};
-                    check(enqueue_mini_cuda_paged_step_lanes(visit, packed, kv, page_lanes, stream_, failure));
+                    check(enqueue_mini_cuda_paged_step_lanes(visit, packed, kv, page_lanes, stream_, failure, paged_split));
                     return;
                 }
                 const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
@@ -298,7 +300,8 @@
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
                 check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, paged.host,
-                                                   stream_, failure, paged.device, packed_paged_attention_.partials()));
+                                                   stream_, failure, paged.device, packed_paged_attention_.partials(),
+                                                   paged_split));
                 return;
             }
             if (lanes.front().state.kv.pages || lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {

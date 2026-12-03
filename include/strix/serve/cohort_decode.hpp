@@ -1122,6 +1122,7 @@ private:
     [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
+    void calibrate_startup_depth();
     void calibrate_startup_rounds(bool work_pricing = false);
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);

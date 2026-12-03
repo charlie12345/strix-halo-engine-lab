@@ -553,6 +553,7 @@ struct CohortDecoder::StepScratch {
     bool startup_pricing = false;
     bool round_work_pricing = false;
     bool pending_round_work = false;
+    bool pending_depth_table = true;  // the scalar startup depth table is still to publish
     std::map<std::pair<std::uint32_t, std::size_t>, spec::MeasuredRoundDepth> startup_costs;
     StartupWorkTable startup_work_prices;
     std::size_t startup_work_context = 0U;
@@ -965,15 +966,23 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         lane_spec.startup_depth_calibration.reset();
         lane_spec.startup_depth_costs.reset();
     }
-    if (!defer_startup_calibration) calibrate_startup();
+    if (!defer_startup_calibration) calibrate_startup_depth();
+}
+
+// The scalar depth table (fx_startcal2) may publish in the constructor or at the owner's first idle turn; the round
+// work prices (fx_workprice) wait for the scheduler's first turn. Both read the same startup calibration input, which
+// is released once both are done.
+void CohortDecoder::calibrate_startup_depth() {
+    auto& lane_spec = config_.lane_speculation;
+    if (!lane_spec.startup_depth_calibration || !idle() || !std::exchange(step_scratch_->pending_depth_table, false))
+        return;
+    calibrate_lane_depth(backend_, lane_spec, lane_spec_rows_, config_.prompt_slice);
 }
 
 void CohortDecoder::calibrate_startup() {
-    // One idle boundary publishes both startup tables (fx_startcal2 scalar depth table, then fx_workprice round
-    // work prices); the round prices read the same startup calibration input, so it is released after both.
     auto& lane_spec = config_.lane_speculation;
     if (!lane_spec.startup_depth_calibration || !idle()) return;
-    calibrate_lane_depth(backend_, lane_spec, lane_spec_rows_, config_.prompt_slice);
+    calibrate_startup_depth();
     if (std::exchange(step_scratch_->pending_round_work, false))
         measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true); });
     lane_spec.startup_depth_calibration.reset();

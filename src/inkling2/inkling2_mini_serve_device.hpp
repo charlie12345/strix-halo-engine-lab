@@ -230,7 +230,9 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_live_cohort_tiles(live_tiles);
             if (wide_grouped_moe.min_rows != 0U) {
                 // Binding: the pretile image is admitted after the KV/slot promise of the slot cap (shared resolver).
-                const auto slot = wide ? decoder->slot_footprint(windows && packed_decode)
+                // Windows are bound later (set_slot_windows); the promise counts the requested tapes so the image
+                // never takes the bytes the admitted speculation needs.
+                const auto slot = wide ? decoder->slot_footprint(wants_windows && packed_decode)
                     : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
                 decoder->set_wide_grouped_decode(wide_grouped_moe,
                     serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));

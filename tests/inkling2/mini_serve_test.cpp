@@ -1362,17 +1362,20 @@ void profile_parity() {
                 const auto entry = mini::mini_decode_lowbit_head(options, c.device, c.extent,
                     mini::MiniPromptExecution{"gfx1151 test product", c.extent.context, 128U}, c.hip);
                 const bool expected = std::string_view(tier) != "exact" && c.band && c.hip;
-                require(options.qualify_decode_only == expected &&
-                            (options.qualify == &strix::weight::kAttentionHeadSP4TPolicy) == expected &&
+                // FAST: the SP4 head alone (gate v2 FAST PASS); TURBO: SP4 attention + head.
+                const bool turbo = std::string_view(tier) == "turbo";
+                const std::string column = turbo ? "sp4t-attn" : "sp4t";
+                const auto* arm = turbo ? &strix::weight::kAttentionHeadSP4TPolicy : &mini::kMiniSp4HeadPolicy;
+                require(options.qualify_decode_only == expected && (options.qualify == arm) == expected &&
                             (options.qualify == nullptr) == !expected,
-                        "the SP4 attention + head arm loads exactly in the measured decode band");
+                        "the tier's SP4 arm loads exactly in the measured decode band");
                 if (!c.hip) {
                     require(entry.lever && entry.lever->name == mini::kMiniCudaSp4 && entry.value == "0",
                             "CUDA has its own SP4 receipt and cannot take the HIP band");
                     continue;
                 }
                 if (std::string_view(tier) != "exact")
-                    require(entry.value == (c.band ? "sp4t-attn" : "0"),
+                    require(entry.value == (c.band ? column : std::string("0")),
                             ("the decode regime's cell is the one the band row decides: " + std::string(tier) + " ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " -> " + entry.value + " |" + entry.ladder).c_str());
@@ -1386,10 +1389,10 @@ void profile_parity() {
                 require(decline.has_value() == strix::profile::entry_declined(entry),
                         "every declined SP4 head cell is a recorded decline");
                 if (std::string_view(tier) != "exact")
-                    require(decline.has_value() == (entry.value != "sp4t-attn"),
+                    require(decline.has_value() == (entry.value != column),
                             "the SP4 head column declines exactly outside its decode band");
                 if (decline) {
-                    require(decline->origin == strix::profile::DeclineOrigin::load && decline->requested == "sp4t-attn" &&
+                    require(decline->origin == strix::profile::DeclineOrigin::load && decline->requested == column &&
                                 decline->effective == "0" && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
@@ -1400,7 +1403,7 @@ void profile_parity() {
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " | " + decline->reason).c_str());
                     require(strix::profile::decline_line(*decline).rfind(
-                                "strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=sp4t-attn effective=0 "
+                                "strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=" + column + " effective=0 "
                                 "origin=load regime=\"phase=decode", 0) == 0U,
                             "the decline prints its one strix-decline/v1 line");
                 }
@@ -1437,16 +1440,24 @@ void profile_parity() {
                 const auto admitted = mini::mini_serve_decode_weights(*loaded, "gfx1151", extent, run, true, true);
                 const bool fast = std::string_view(tier) != "exact";
                 const bool automatic = setting == nullptr && fast;
-                require(admitted.per_request == automatic && admitted.options.governed_sp4 == automatic,
-                        "automatic FAST and inherited TURBO select the governed pack at every slot capacity");
+                // FAST: the SP4 head instance (governed_head, never live-width); TURBO: SP4 attention + head, per request.
+                const bool live = automatic && std::string_view(tier) == "turbo";
+                require(admitted.per_request == live && admitted.options.governed_sp4 == live &&
+                            (std::string_view(tier) != "fast" || !admitted.options.governed_sp4),
+                        "automatic TURBO selects the governed live-width pack, FAST the head instance");
                 if (extent.context > 32832U)
-                    require(admitted.residency.resident == automatic,
-                            "a reservation beyond the band uses the same one-lane residency probe at every capacity");
+                    require(admitted.residency.resident == live,
+                            "a reservation beyond the band uses the same one-lane residency probe at every capacity "
+                            "(TURBO live-width; the FAST head instance is decided at the load extent)");
                 if (setting == nullptr) {
                     std::ostringstream receipt;
                     factory->inspect(selection, receipt);
-                    require((receipt.str().find("weight_status pending-device") != std::string::npos) == automatic,
-                            "inspection leaves automatic FAST pack admission pending on the device");
+                    const bool pending = receipt.str().find("weight_status pending-device") != std::string::npos;
+                    if (pending != (live || admitted.options.governed_head))
+                        std::fprintf(stderr, "%s ctx %u slots %u head %d: %s%s", tier, extent.context, extent.lanes,
+                                     admitted.options.governed_head ? 1 : 0, receipt.str().c_str(), "\n");
+                    require(pending == (live || admitted.options.governed_head),
+                            "inspection leaves automatic SP4 pack admission pending on the device");
                 }
                 for (const unsigned positions : {174U, 175U, 915U, 916U, 2141U, 2142U, 8320U, 32832U, 32833U}) {
                     if (positions > extent.context) continue;
@@ -1475,8 +1486,16 @@ void profile_parity() {
                                 compact(65U, true, positions) == Format::incumbent,
                                 "wide HIP requests select the SP4 dense-only candidate within its width and context bands");
                     }
-                    require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
-                            "serving and CLI use the same effective image across both candidate edges");
+                    // FAST automatic serves one load-time SP4 head instance (no per-request image switch); the
+                    // command line's per-request regime is not that identity, so only its arm is compared.
+                    if (automatic && !live)
+                        require(!server.governed_sp4 &&
+                                    (server.qualify == nullptr || server.qualify == &mini::kMiniSp4HeadPolicy) &&
+                                    (cli.qualify == nullptr || cli.qualify == &mini::kMiniSp4HeadPolicy),
+                                "FAST serves the SP4 head instance image, never SP4 attention");
+                    else
+                        require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
+                                "serving and CLI use the same effective image across both candidate edges");
                     if (!fast) {
                         const auto& scope = mini::kMiniLowBitDecisions.front().scope;
                         const auto exact = mini::resolve_mini_resident_weight_load(strix::profile::Name::standard,
@@ -1504,7 +1523,8 @@ void profile_parity() {
         }
     }
     set_env("STRIX_HIP_SP4_BATCH_DENSE", nullptr);
-    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+    // Per-request (live-width) SP4 routing is the TURBO sp4t-attn arm; FAST serves the SP4 head instance.
+    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "turbo",
                            "--context", "65536", "--prefill-rows", "1"};
     loaded.reset();
     require(factory->create(selection) && loaded && loaded->slots == 0U, "create an implicit one-lane server");
@@ -1899,6 +1919,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
                                                       : "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
+        if (out.str().find(expected) == std::string::npos) std::fprintf(stderr, "%s%s", out.str().c_str(), "\n");
         require(out.str().find(expected) != std::string::npos, "inspection weight plan differs from CLI plan");
         // The route line names the committed rows per regime (why the image stays BF16 on this backend).
         require(hip ? out.str().find(" weight_rows prefill=gate-only@gfx1151,decode=none") !=

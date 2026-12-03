@@ -312,6 +312,23 @@ struct PrefillGroupPolicy {
         return groups() && (explicit_mode || explicit_rows || explicit_short_rows || explicit_members);
     }
     [[nodiscard]] constexpr const char* name() const noexcept { return mode == Mode::off ? "off" : "auto"; }
+    // One-pass burst (CohortConfig::burst_one_pass): while no lane decodes, waiting prompts may fill the executor's
+    // certified physical pass (max_members_per_pass members, max_rows_per_pass rows) instead of the decode-side member
+    // default: the fixed cost of a pass (every weight read once) is then paid once for the whole burst. The rows stay
+    // within ONE physical pass (also where the executor offers several sub-passes); explicit _MEMBERS / _ROWS stay
+    // binding; members never exceed the policy range. A capacity without one-pass limits keeps the policy.
+    static constexpr std::uint32_t kBurstMaxMembers = 64;
+    [[nodiscard]] constexpr PrefillGroupPolicy widened_for_burst(const PrefillGroupCapacity& c) const noexcept {
+        PrefillGroupPolicy p = *this;
+        if (!groups() || c.max_members_per_pass < 2U || c.max_rows_per_pass < 2U) return p;
+        if (!explicit_members)
+            p.max_members = std::max(max_members, static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(c.max_members_per_pass, kBurstMaxMembers)));
+        if (!explicit_rows)
+            p.max_rows = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(c.max_rows_per_pass, std::numeric_limits<std::uint32_t>::max()));
+        return p;
+    }
     [[nodiscard]] constexpr std::uint32_t storage_rows(std::uint32_t context) const noexcept {
         return groups() ? std::min({context, short_rows - 1U, max_rows}) : 0U;
     }

@@ -785,6 +785,13 @@ struct CohortConfig {
     // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
     // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
     bool burst_admission = false;
+    // One-pass burst (the engine's data; STRIX_SERVE_BURST_ONE_PASS=0/1 overrides it): while no lane decodes, the
+    // prompt group takes every waiting whole prompt (older than the head too) up to the executor's certified ONE
+    // physical pass (PrefillGroupPolicy::widened_for_burst: max_members_per_pass members <= 64, max_rows_per_pass rows),
+    // skipping up to kBurstPackingLookahead prompts that do not fit; the session's arrival gather then keeps collecting
+    // while requests keep arriving (CohortSessionHooks::arrival_gather_max). Beside a decoding lane nothing changes.
+    // Scheduling only: every member runs its solo route class (R1), so its ids are those of its solo run.
+    bool burst_one_pass = false;
     // Opt-in row-budget scheduling (STRIX_SERVE_ROLLING_PREFILL). A certified
     // one-pass arena may absorb backlog and the cold start can span admission
     // turns when its startup calibration can price the next decode deadline.
@@ -1063,6 +1070,7 @@ public:
 
     [[nodiscard]] std::uint64_t physical_rows() const noexcept { return rows_; }
     [[nodiscard]] bool burst_admission() const noexcept { return config_.burst_admission; }
+    [[nodiscard]] bool burst_one_pass() const noexcept { return config_.burst_one_pass; }
     [[nodiscard]] double prompt_gap_ms() const noexcept { return config_.prompt_gap_ms; }
     // Owner thread only, at a step boundary. A positive gap needs a configured bit-safe prompt piece.
     void set_prompt_gap_ms(double);

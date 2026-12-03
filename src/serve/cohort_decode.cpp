@@ -913,6 +913,23 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
                          "decode_fixed_ms=%.6g decode_lane_ms=%.6g\n", c->prefill.a_ms, c->prefill.b_ms, c->prefill.member_ms,
                          c->decode_fixed_ms, c->decode_lane_ms);
     }
+    // the engine's one-pass burst data, or the A/B switch; one load-time identity line (the burst's widest pass)
+    config_.burst_one_pass =
+        env_number<unsigned>("STRIX_SERVE_BURST_ONE_PASS", config_.burst_one_pass ? 1U : 0U, 0U, 1U) != 0U;
+    {
+        const auto widened = group_policy.widened_for_burst(group);
+        const bool certified = group_policy.groups() && group.members >= 2U && group.max_members_per_pass >= 2U &&
+            group.max_rows_per_pass >= 2U && n >= 2U;
+        const auto members = certified ? std::min<std::uint64_t>({group.members, widened.max_members, n}) : 1U;
+        const auto rows = certified ? std::min<std::uint64_t>(group.rows, widened.max_rows) : 0U;
+        std::fprintf(stderr, "strix-burst-one-pass/v1 on=%u members=%llu rows=%llu reason=%s\n",
+                     static_cast<unsigned>(config_.burst_one_pass && certified), static_cast<unsigned long long>(members),
+                     static_cast<unsigned long long>(rows),
+                     !config_.burst_one_pass ? "off" : !group_policy.groups() ? "policy-solo" : n < 2U ? "one-slot"
+                     : group.members < 2U ? (group.reason ? group.reason : "backend-has-no-group-pass")
+                     : !certified ? "no-one-pass-capacity" : "certified-one-pass");
+        if (!certified) config_.burst_one_pass = false;
+    }
     // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());
@@ -2487,6 +2504,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     auto& group = round.group;
     group.clear();
     bool burst_tail = false;
+    bool burst_pass = false;  // this step's group is a one-pass burst (CohortConfig::burst_one_pass)
     if (!plan.prompt.empty() && grouping) {
         const std::uint32_t head = plan.prompt.front().lane;
         Lane& h = *lanes_[head];
@@ -2505,7 +2523,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const std::uint64_t wanted = group_window != 0U ? group_window : burst_follow && wide
             ? std::uint64_t{full_slice} * passes : std::min<std::uint64_t>(units[0] * passes, gap_room);
         const auto want = token_limited ? std::min<std::uint64_t>(wanted, prompt_room) : wanted;
-        const bool head_first = wide || group_window != 0U;
+        // One-pass burst: nothing decodes, so the group may fill one certified physical pass with every waiting prompt.
+        const bool one_pass_burst = config_.burst_one_pass && !rolling && !lane_decoding;
+        const bool head_first = wide || group_window != 0U || one_pass_burst;
         // A whole-prompt group cannot capture a state at an intermediate boundary. Let the ordinary slice stop there
         // so requests already waiting for the checkpoint can restore it in the next admission round.
         const char* head_refusal = nullptr;
@@ -2565,12 +2585,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     return c.id != head && lanes_[c.id]->order < h.order;
                 });
             }
-            PrefillGroupPolicy policy = config_.prompt_group;
+            PrefillGroupPolicy policy =
+                one_pass_burst ? config_.prompt_group.widened_for_burst(capacity) : config_.prompt_group;
             const auto group_room = rolling && !rolling_wide ? std::min<std::uint64_t>(want, units[0]) : want;
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, group_room));
             constexpr std::uint32_t kPackingLookahead = 4U;
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
-                    prefill_ms_left, capacity, group, rolling ? kPackingLookahead : 0U);
+                    prefill_ms_left, capacity, group, rolling || one_pass_burst ? kPackingLookahead : 0U);
                 why != nullptr && candidates.size() > 1U && round.reported_group_refusals.emplace(why).second)
                 report_prefill_group_refusal(why, config_.prompt_group.requested_grouping());
             // A final member can lack company after packing a burst into physical
@@ -2582,7 +2603,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 h.whole && first.rows < policy.short_rows && first.rows <= policy.max_rows &&
                 first.rows <= capacity.member_rows && capacity.accepts(first.route_class);
             if (burst_tail) plan.prompt.front().rows = first.rows;
-            if (policy.route_lookahead != 0U || rolling) {
+            burst_pass = one_pass_burst && group.size() > 1U;
+            if (policy.route_lookahead != 0U || rolling || one_pass_burst) {
                 // Charge a waiting prompt once per group that actually bypasses it.
                 std::size_t next_member = 1;
                 for (std::size_t i = 1; i < candidates.size() && next_member < group.size(); ++i) {
@@ -2611,7 +2633,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         fail_lanes(failed, std::string("prefill: ") + ex.what());
     };
     if (group.size() > 1) {
-        prefill_reason = rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena" : "group-slice";
+        prefill_reason = rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena" : burst_pass ? "burst-one-pass"
+                                                                                                    : "group-slice";
         auto& members = round.members;
         members.clear();
         for (const auto i : group) {
@@ -2621,6 +2644,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                m.result.weight_extent});
             prompt_rows += m.prompt_left();
         }
+        // The lever's activity receipt: one line per cold burst (one per idle -> busy transition).
+        if (burst_pass)
+            std::fprintf(stderr, "strix-burst-one-pass/v1 dispatch members=%zu rows=%llu waiting=%zu\n", group.size(),
+                         static_cast<unsigned long long>(prompt_rows),
+                         static_cast<std::size_t>(std::ranges::count_if(lanes_, [](const auto& lane) {
+                             return lane && lane->prompt_left() != 0U;
+                         })) - group.size());
         account_gap(prompt_rows, false, group.size());
         prompt_rows = 0;
         const double t0 = now_ms();

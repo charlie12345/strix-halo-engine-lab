@@ -162,10 +162,67 @@ void qwen_cuda_group_rules() {
           "a global refusal also applies to fixed padded groups");
 }
 
+// One-pass burst (fx_burst): the C64 shape, 64 waiting ~50-row prompts on a resident executor that certifies 64
+// members x 8,192 rows in one physical pass, as the Inkling policy sizes it (short below chunk + 1, 8 sub-passes).
+void one_pass_burst() {
+    const auto env = [](const char*) { return std::string(); };
+    const auto policy = PrefillGroupPolicy::from_env(env, PrefillGroupPolicy::Mode::automatic, 8193U)
+                            .sized_to_pass(8192U, 8U);
+    PrefillGroupCapacity cap;
+    cap.members = 64U;
+    cap.passes = 8U;
+    cap.rows = 8U * 8192U;
+    cap.member_rows = 8192U;
+    cap.max_rows_per_pass = 8192U;
+    cap.max_members_per_pass = 64U;
+    const auto wide = policy.widened_for_burst(cap);
+    check(policy.max_members == 8U && wide.max_members == 64U && wide.max_rows == 8192U && wide.short_rows == 8193U,
+          "burst widens members to the certified pass and rows to ONE physical pass");
+    std::vector<std::uint32_t> rows(64U, 50U);
+    std::vector<std::uint64_t> got;
+    check(plan_prefill_group(burst(rows), policy, {}, kInf, cap, got) == nullptr && got.size() == 8U,
+          "the decode-side policy groups 8 of 64");
+    check(plan_prefill_group(burst(rows), wide, {}, kInf, cap, got) == nullptr && got.size() == 64U,
+          "the burst policy groups all 64");
+    check(plan_prefill_group_rows(std::vector<unsigned>(64U, 50U), 8192U).size() == 1U, "64 x 50 rows = one pass");
+    // Medium prompts: rows bind before members; a prompt that overflows is skipped (bounded lookahead), not a stop.
+    std::vector<std::uint32_t> mixed(40U, 100U);
+    mixed[10] = 3000U;
+    check(plan_prefill_group(burst(mixed), wide, {}, kInf, cap, got, 4U) == nullptr && got.size() == 40U,
+          "40 medium prompts (one 3,000-row) fit one 8,192-row pass");
+    std::vector<std::uint32_t> heavy(12U, 700U);
+    heavy[2] = 7000U;
+    check(plan_prefill_group(burst(heavy), wide, {}, kInf, cap, got, 4U) == nullptr && got.size() == 11U &&
+              got[2] == 103U,
+          "the overflowing member is skipped and the rest packs the pass");
+    std::uint64_t packed = 0U;
+    for (const auto id : got) packed += heavy[id - 100U];
+    check(packed <= 8192U, "a burst never exceeds one physical pass");
+    // Explicit limits bind; an executor without one-pass limits keeps the policy.
+    const std::map<std::string, std::string> e{{"STRIX_SERVE_PREFILL_GROUP_MEMBERS", "4"},
+                                               {"STRIX_SERVE_PREFILL_GROUP_ROWS", "300"}};
+    const auto explicit_env = [&e](const char* name) {
+        const auto it = e.find(name);
+        return it == e.end() ? std::string() : it->second;
+    };
+    const auto pinned = PrefillGroupPolicy::from_env(explicit_env).widened_for_burst(cap);
+    check(pinned.max_members == 4U && pinned.max_rows == 300U, "explicit members and rows survive the burst");
+    PrefillGroupCapacity legacy = cap;
+    legacy.max_rows_per_pass = 0U;
+    const auto kept = policy.widened_for_burst(legacy);
+    check(kept.max_members == policy.max_members && kept.max_rows == policy.max_rows, "no one-pass limits: unchanged");
+    PrefillGroupPolicy off = policy;
+    off.mode = PrefillGroupPolicy::Mode::off;
+    check(!off.widened_for_burst(cap).groups(), "off stays off");
+    cap.max_members_per_pass = 128U;
+    check(policy.widened_for_burst(cap).max_members == PrefillGroupPolicy::kBurstMaxMembers, "members capped at 64");
+}
+
 }  // namespace
 
 int main() {
     resident_refusals();
+    one_pass_burst();
     qwen_cuda_group_rules();
     {
         const std::vector<unsigned> lengths(8U, 4096U);

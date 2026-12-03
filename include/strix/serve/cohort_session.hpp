@@ -53,6 +53,12 @@ struct CohortSessionHooks {
     // the configured duration, including 0 to start immediately.
     static constexpr std::chrono::microseconds kArrivalGather{15000};
     std::chrono::microseconds arrival_gather{kArrivalGather};
+    // With a one-pass burst (CohortConfig::burst_one_pass) the gather is a quiet window: each arrival it admits
+    // restarts it, up to this total from the first arrival (the measured useful gather, 300 ms) or all slots
+    // full. A lone request still waits only arrival_gather. STRIX_SERVE_ARRIVAL_GATHER_MAX_MS=N (0..1000) overrides
+    // it; a cap at or below arrival_gather keeps the fixed window.
+    static constexpr std::chrono::microseconds kBurstArrivalGatherMax{300000};
+    std::chrono::microseconds arrival_gather_max{kBurstArrivalGatherMax};
     // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking
     // budgets, logprobs, logit transforms. The session advertises them to the shared admission (session::Capabilities)
     // only when set; default false: such jobs are refused before prepare, as before.

@@ -86,10 +86,8 @@ inline void bind_cli_hip_grouped_moe(MiniResidentDecoder& decoder, const CliGrou
     }
     std::cerr << serve::require_hip_moe_arm(decoder.hip_moe_receipt(), wide_text,
                                             serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
-              << '
-';
-    if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '
-';
+              << '\n';
+    if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
 #else
     (void)decoder;
     (void)request;

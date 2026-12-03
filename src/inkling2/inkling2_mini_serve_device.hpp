@@ -106,25 +106,25 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted() ||
         (!kServeHip && !kMiniCudaSp4Bands.empty()), probe.cost_device, opt.checkpoint, "serve", 1U);
     const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows, kMiniBuildBackend, &promotion};
-    auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
-                                                     serve::request_weight_routing_enabled());
-    auto& weight_options = weight_selection.options;
-    const auto& lowbit_head = weight_selection.instance;
+    auto weight_options = opt.weight_options;
+    const auto cohort_extent = kServeHip ? weight::WeightLoadExtent{opt.context, slot_cap} : extent;
+    const auto lowbit_head = mini_serve_decode_weights(weight_options, probe.device_class, cohort_extent,
+                                                      decode_run, kServeHip);
     if constexpr (kServeHip)
-        weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head);
+        weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head) &&
+                                             lowbit_head.value != "sp4t-attn";
     const auto integer = opt.integer_projection;
     const bool live_experts = opt.expert_width_trial;
     if (live_experts && (!kServeHip || probe.device_class != kMiniCodaWidthBand.device || integer.active()))
         throw std::invalid_argument("NVFP4 decode width trial requires gfx1151 without integer projection overrides");
-    if (weight_selection.per_request && weight_selection.residency.resident) {
-        std::cerr << weight_selection.residency.reason << '\n';
-    } else {
-        if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
-        if constexpr (kServeHip) {
-            if (auto decline = mini_lowbit_head_decline(opt.weight_options, lowbit_head, probe.device_class, extent, decode_run))
-                profile::record_decline(std::move(*decline), std::cerr);
-        }
+    if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
+    if (lowbit_head.lever && profile::entry_declined(lowbit_head)) {
+        const auto& requested_head = lowbit_head.status == profile::Status::pending ? lowbit_head.target : lowbit_head.requested;
+        profile::record_decline({std::string(lowbit_head.lever->name), requested_head, lowbit_head.value,
+            profile::DeclineOrigin::load, profile::decline_regime("decode", cohort_extent.context, cohort_extent.lanes),
+            profile::entry_decline_reason(lowbit_head)}, std::cerr);
     }
+    serve::decline_live_sp4_batch(opt.sp4_batch_requested, std::cerr);
     // Any served route admits the calibrated row: its decoder serves prompts emits-first (mini_served_prompt_emits_first),
     // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
     if (const auto decline = mini_lowbit_row_decline(opt.tier, weight_options, kMiniWeightBackend, extent);
@@ -168,8 +168,11 @@ inline MiniServeCohort make_mini_device_cohort(
     auto cohort = load_mini_weights(opt.checkpoint, weights, opt.tier, weight_options, scope.view(), extent, "serve", [&](MiniLowBitRows lowbit) {
         selected_kv = {opt.kv, opt.kv_paged};
         const bool calibrated = lowbit.admitted != nullptr;
-        const bool automatic_weights = weight_selection.per_request && geometry.chunk_slot_floor != 0U;
         const bool decode_only_pack = lowbit.decode_only;
+        const bool sp4_attention_head = kServeHip && calibrated && decode_only_pack &&
+            weights.storage == weight::kSP4TWeightStorage && weights.head_storage == weight::kSP4TWeightStorage;
+        const bool governed_sp4 = sp4_attention_head && weight_options.governed_sp4;
+        const bool automatic_weights = governed_sp4 && geometry.chunk_slot_floor != 0U;
         using Cohort = serve::FixedKvCohort<MiniResidentDecoder>;
         using Admission = serve::ChunkAdmission<std::unique_ptr<Cohort>>;
         // The served route is admitted before constructing the decoder. ONE load transaction per candidate chunk builds
@@ -182,8 +185,8 @@ inline MiniServeCohort make_mini_device_cohort(
         const auto load = [&](const serve::ResidentKvMode& mode, bool capacity_probe, std::uint32_t chunk, bool last) {
             const auto kv_form = mini_kv_form(mode.precision);
             const bool route = opt.served_cli_route && chunk == ladder.rows[0];
-            if (calibrated && weight_selection.per_request && !route)
-                throw std::runtime_error("request weight residency requires the admitted CLI prefill route");
+            if (sp4_attention_head && !route)
+                throw std::runtime_error("SP4 residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
             const bool kv_windows = serve::resident_draft_graph_kv_supported(kv_form, mode.paged,
                                                                             opt.kv_host_tail_rows != 0U, !kServeHip);
@@ -232,8 +235,8 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_live_cohort_tiles(live_tiles);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
-                if (weight_selection.per_request)
-                    throw std::runtime_error("request weight residency requires the admitted emits-first route");
+                if (sp4_attention_head)
+                    throw std::runtime_error("SP4 residency requires the admitted emits-first route");
                 throw std::logic_error("calibrated decode image on the held-back served prompt route");
             }
             // Held-back route: every prompt row on the prefill form whatever chunk or piece cuts it (CUDA; HIP no-op).
@@ -304,9 +307,9 @@ inline MiniServeCohort make_mini_device_cohort(
             };
             slot_host_kv_bytes = decoder->slot_host_kv_bytes();
             lanes = admit_slots();
-            if (!capacity_probe && calibrated && weight_selection.per_request && opt.speculation &&
+            if (!capacity_probe && governed_sp4 && opt.speculation &&
                 (!windows || (!automatic_weights && lanes < slot_cap)))
-                throw std::runtime_error("request weight residency cannot retain the speculative slot");
+                throw std::runtime_error("governed SP4 residency cannot retain the speculative slot");
             const bool keep_wide_dflash = wide_dflash && mixed_dflash && round_tap_rows != 0U;
             if (windows && slot_budget.retry_without_windows(lanes, opt.slots != 0U, keep_wide_dflash)) {
                 // The windows' tapes and scratch would cost a configured slot: the slots win, the lanes decode one row.
@@ -395,13 +398,8 @@ inline MiniServeCohort make_mini_device_cohort(
                                                 decoder->max_mixed_rows()});
             const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             const auto round_rows = row_plan.round_rows(offered_round);
-            const bool request_weights = weight_selection.per_request && calibrated;
-            const auto sp4_cohort = serve::bind_sp4_batch_dense_policy(opt.sp4_cohort, request_weights,
-                decode_only_pack, packed_decode, tensor_formats.attention(),
-                integer.dense(MiniAppendKind::decode) != MiniIntegerMode::off, lanes);
-            // The governed HIP pack changes only decode. Bind its ordinary
-            // BF16 prompt identity when no alternate prompt arithmetic is selected.
-            if (kServeHip && (live_experts || (request_weights && decode_only_pack)) &&
+            // Both decode-only images can retain the ordinary BF16 prompt state.
+            if (kServeHip && (live_experts || sp4_attention_head) &&
                 opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
                 !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
                 decoder->bind_decode_only_weight_routes();
@@ -421,26 +419,25 @@ inline MiniServeCohort make_mini_device_cohort(
             }
 #endif
             candidate->bind_request_weights(
-                [request_weights, live_experts, tier = opt.tier, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
-                 cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
-                 device = scope.device_class, sp4_cohort,
-                 product = scope.cost_device, chunk](MiniResidentDecoder& resident,
-                                                      const serve::CohortPrefillScope& request) {
-                    const bool coda = live_experts && kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
-                    if (live_experts) resident.set_request_expert_weights(coda);
-                    if (!request_weights) {
-                        if (live_experts) return coda ? "nvfp4-coda" : "incumbent";
-                        if (!calibrated) return "incumbent";
-                        if (cuda_sp4) return kMiniCudaSp4Identity.data();
-                        if (governed_sp4) return "sp4t-attn";
-                        return lanes == 1U ? "resident-pack" : "resident-pack-by-width";
+                [live_experts, tier = opt.tier, calibrated, lanes,
+                 cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options),
+                 sp4_head = decode_only_pack && weights.head_storage == weight::kSP4TWeightStorage,
+                 sp4_attention = weights.storage == weight::kSP4TWeightStorage,
+                 sp4_gate = weights.gate_storage == weight::kSP4TWeightStorage, device = scope.device_class](
+                   MiniResidentDecoder& resident, const serve::CohortPrefillScope& request) {
+                    if (live_experts) {
+                        const bool coda = kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
+                        resident.set_request_expert_weights(coda);
+                        return coda ? "nvfp4-coda" : "incumbent";
                     }
-                    const auto compact = mini_serve_request_compact(options, device, {product, 0U, chunk},
-                                                                    request, kServeHip, sp4_cohort);
-                    resident.set_request_compact_weights(compact);
-                    if (coda) return compact == serve::ResidentCompactWeights::all ? "nvfp4-coda+sp4t-attn" : "nvfp4-coda";
-                    return serve::sp4_request_weight_name(compact);
-                }, live_experts || (request_weights && (automatic_weights || lanes > 1U)), sp4_cohort.batched);
+                    if (!calibrated) return "incumbent";
+                    if (cuda_sp4) return kMiniCudaSp4Identity.data();
+                    if (sp4_head) {
+                        if (sp4_gate) return "sp4t-attn-gate";
+                        return sp4_attention ? "sp4t-attn" : "sp4t";
+                    }
+                    return lanes == 1U ? "resident-pack" : "resident-pack-by-width";
+                }, live_experts);
             lanes_bound = binding != nullptr;
             resident_block = lanes_bound && resident_draft;
             if (binding) lanes_name = binding->drafters_name();
@@ -469,8 +466,8 @@ inline MiniServeCohort make_mini_device_cohort(
                     [&](std::uint32_t chunk) { return bound(mode, chunk); }, chunk_slot_floor);
             });
         if (opt.kv_capacity) {
-            if (calibrated && weight_selection.per_request && opt.speculation && !windows)
-                throw std::runtime_error("request weight residency cannot retain the speculative slot");
+            if (governed_sp4 && opt.speculation && !windows)
+                throw std::runtime_error("governed SP4 residency cannot retain the speculative slot");
             require_mini_weight_slot_capacity(lanes, slot_cap, calibrated && !automatic_weights);
         }
         chunk_rows = admitted.chunk;
@@ -522,6 +519,15 @@ inline MiniServeCohort make_mini_device_cohort(
             served_graphs, advance, lanes_bound && drafters.block.enabled()}, "load");
     }
 #endif
+    if constexpr (kServeHip) {
+        if (!cohort->live_decode_weight_routes()) {
+            const bool sp4 = weights.storage == weight::kSP4TWeightStorage &&
+                             weights.head_storage == weight::kSP4TWeightStorage;
+            std::cerr << "weight_routing instance " << (sp4 ? "sp4t-attn" : "bf16")
+                      << " reason=" << (profile::entry_declined(lowbit_head)
+                          ? profile::entry_decline_reason(lowbit_head) : weights.reason) << '\n';
+        }
+    }
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << opt.lane_target
               << " chunk_slot_floor " << chunk_slot_floor
@@ -603,7 +609,16 @@ inline MiniServeCohort make_mini_device_cohort(
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
         if (round_tap_rows != 0U)
-            std::cerr << "Inkling " << backend << " mixed drafter tap_rows=" << round_tap_rows << '\n';
+            if constexpr (kServeHip) {
+        if (!cohort->live_decode_weight_routes()) {
+            const bool sp4 = weights.storage == weight::kSP4TWeightStorage &&
+                             weights.head_storage == weight::kSP4TWeightStorage;
+            std::cerr << "weight_routing instance " << (sp4 ? "sp4t-attn" : "bf16")
+                      << " reason=" << (profile::entry_declined(lowbit_head)
+                          ? profile::entry_decline_reason(lowbit_head) : weights.reason) << '\n';
+        }
+    }
+    std::cerr << "Inkling " << backend << " mixed drafter tap_rows=" << round_tap_rows << '\n';
         std::cerr << "Inkling cohort round proposer " << (admitted_lane_policy.round_proposer ? "on" : "off")
                   << " cohort_verify_program "
                   << (admitted_lane_policy.round_proposer && cohort_window_program ? "on" : "off") << '\n';

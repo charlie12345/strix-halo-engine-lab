@@ -480,7 +480,7 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
      .value = {"", "sp4t-attn", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
-     .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder rows (one lane, 175..32,832 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
+     .source = "FAST (TURBO inherits) in the serial decode regimes of its kMiniLadder rows (175..32,832 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
                "(BF16 image prefills), governed pack beside the model (kMiniSp4AttnPackFile, pinned identity). Device "
                "gate v2 decode 2026-11-26, 39 held-out windows / 2457 rows, 8K / 32K / 64K: FAST PASS (KL 0.00207, "
                "top-1 0.981, dNLL -0.00014; 0 windows FAIL). CLI B=1 FAST with speculation, same binary, 6 prompts "
@@ -643,7 +643,7 @@ inline constexpr auto kMiniLadder = [] {
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v2",
-     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},
+     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}, .serial_only = true},
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
     }};

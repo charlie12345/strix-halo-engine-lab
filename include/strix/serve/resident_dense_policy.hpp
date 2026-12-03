@@ -20,25 +20,6 @@ enum class ResidentCudaDenseBand { off, all, rows32, rows33_to64, wide, automati
 enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64, rows32_to64 };
 enum class ResidentCompactWeights { incumbent, all, sp4_dense };
 
-// The singleton keeps its qualified attention and head arm. A cohort binds
-// only SP4 dense projections, with the BF16 head and prompt image.
-struct ResidentSp4CohortPolicy {
-    static constexpr unsigned max_lanes = 64U;
-    bool batched = false;
-
-    template <class Eligible>
-    [[nodiscard]] constexpr ResidentCompactWeights select(unsigned live_lanes, std::uint64_t positions,
-        std::uint64_t min_positions, std::uint64_t max_positions, const Eligible& eligible) const {
-        if (live_lanes == 1U)
-            return eligible(positions) ? ResidentCompactWeights::all : ResidentCompactWeights::incumbent;
-        if (batched && live_lanes >= 2U && live_lanes <= max_lanes &&
-            min_positions != 0U && max_positions >= min_positions &&
-            eligible(min_positions) && (max_positions == min_positions || eligible(max_positions)))
-            return ResidentCompactWeights::sp4_dense;
-        return ResidentCompactWeights::incumbent;
-    }
-};
-
 [[nodiscard]] constexpr ResidentCompactWeights resident_compact_weight_pass(
     bool compact, bool bf16, ResidentCompactWeights request, bool fixed_decode,
     ResidentAppendKind kind, unsigned rows, unsigned cohort_rows, unsigned legacy_max_rows) noexcept {

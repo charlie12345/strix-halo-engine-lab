@@ -552,17 +552,13 @@ public:
 #endif
     }
 
-    // Request turns can change the weight bindings of previously captured graphs.
-    void set_request_compact_weights(serve::ResidentCompactWeights format) noexcept {
-        if (request_compact_weights_ == format) return;
-        programs_.reset_step_graph();
-        request_compact_weights_ = format;
+    [[nodiscard]] bool sp4_decode_bound() const noexcept {
+        return weights_.bf16_bound() && weights_.compact_head_bound() &&
+               weights_.compact_head().storage == weight::kSP4TWeightStorage;
     }
 
-    // CUDA binds the SP4 image once for the instance, including verification and split cohort passes.
     [[nodiscard]] bool cuda_sp4_decode_bound() const noexcept {
-        return !kBackendHip && weights_.compact() && weights_.bf16_bound() && weights_.compact_head_bound() &&
-               weights_.compact_head().storage == weight::kSP4TWeightStorage;
+        return !kBackendHip && weights_.compact() && sp4_decode_bound();
     }
 
     [[nodiscard]] bool lowbit_applies(MiniAppendKind kind, unsigned rows,
@@ -573,8 +569,9 @@ public:
     [[nodiscard]] serve::ResidentCompactWeights compact_weight_format(MiniAppendKind kind, unsigned rows,
         unsigned decode_cohort_width = 0U) const noexcept {
         static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
+        const bool fixed_sp4 = kBackendHip ? sp4_decode_bound() : cuda_sp4_decode_bound();
         return serve::resident_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(),
-            weights_.bf16_bound(), request_compact_weights_, cuda_sp4_decode_bound(), kind, rows,
+            weights_.bf16_bound(), serve::ResidentCompactWeights::all, fixed_sp4, kind, rows,
             decode_cohort_width, kMiniLowBitStepBand);
     }
     // The current chunk reads the compact roles (attention projections here, the head in the decoder).
@@ -1580,7 +1577,6 @@ private:
     std::uint64_t null_applications_{};
     strix::moe::RouteTap* gate_route_tap_{};
     serve::ResidentCompactWeights compact_chunk_{};
-    serve::ResidentCompactWeights request_compact_weights_{serve::ResidentCompactWeights::all};
     weight::calib::MomentSet* calibration_{};
     bool expert_calibration_{};
     std::optional<std::size_t> calibration_window_;

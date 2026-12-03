@@ -10,6 +10,7 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/replica_router.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1418,74 +1419,43 @@ void profile_parity() {
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
-    // Exercise both public parsers and the native server's load decision. The same request extends beyond the
-    // original timing band even when the server reserves more context than the entire measured interval.
+    // The serial SP4 receipt cannot qualify a resident server, even with one slot.
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
-            for (const auto& [capacity, slots] : {std::pair{"4096", 0U}, std::pair{"4096", 1U},
-                                                  std::pair{"4096", 8U}, std::pair{"4096", 64U},
-                                                  std::pair{"65536", 0U}, std::pair{"65536", 1U},
-                                                  std::pair{"65536", 8U}, std::pair{"65536", 64U}}) {
-                selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
-                                       "--context", capacity};
-                if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", std::to_string(slots)});
-                loaded.reset();
-                require(factory->create(selection) && loaded, "create Inkling server for SP4 request parity");
-                const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
-                const auto extent = mini::mini_serve_weight_extent(*loaded, mini::mini_serve_lane_rows(*loaded));
-                const auto admitted = mini::mini_serve_decode_weights(*loaded, "gfx1151", extent, run, true, true);
-                const bool fast = std::string_view(tier) != "exact";
-                const bool automatic = setting == nullptr && fast;
-                require(admitted.per_request == automatic && admitted.options.governed_sp4 == automatic,
-                        "automatic FAST and inherited TURBO select the governed pack at every slot capacity");
-                if (extent.context > 32832U)
-                    require(admitted.residency.resident == automatic,
-                            "a reservation beyond the band uses the same one-lane residency probe at every capacity");
-                if (setting == nullptr) {
-                    std::ostringstream receipt;
-                    factory->inspect(selection, receipt);
-                    require((receipt.str().find("weight_status pending-device") != std::string::npos) == automatic,
-                            "inspection leaves automatic FAST pack admission pending on the device");
-                }
-                for (const unsigned positions : {174U, 175U, 915U, 916U, 2141U, 2142U, 8320U, 32832U, 32833U}) {
-                    if (positions > extent.context) continue;
-                    auto cli = parse_cli(tier, "hip").weights;
-                    const auto request = mini::mini_request_lowbit_head(cli, "gfx1151", run, positions - 64U, positions, true);
-                    auto server = admitted.options;
-                    if (admitted.per_request) {
-                        server = loaded->weight_options;
-                        const auto served = mini::mini_request_lowbit_head(server, "gfx1151", run, positions - 64U,
-                                                                          positions, true);
-                        require(served.value == request.value && served.status == request.status,
-                                "request receipts use the same resolver status in serving and CLI");
-                        using Format = strix::serve::ResidentCompactWeights;
-                        const auto compact = [&](unsigned width, bool batch, unsigned min_positions) {
-                            return mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
-                                {positions - 64U, positions, true, width, min_positions, positions}, true, {batch});
-                        };
-                        require(compact(1U, false, 0U) == (cli.governed_sp4 ? Format::all : Format::incumbent) &&
-                                compact(1U, true, 0U) == compact(1U, false, 0U) &&
-                                compact(8U, false, positions) == Format::incumbent,
-                                "one live request matches CLI SP4 in both arms");
-                        require(compact(8U, true, positions) ==
-                                    (cli.governed_sp4 ? Format::sp4_dense : Format::incumbent) &&
-                                compact(64U, true, positions) == compact(8U, true, positions) &&
-                                compact(64U, true, 174U) == Format::incumbent &&
-                                compact(65U, true, positions) == Format::incumbent,
-                                "wide HIP requests select the SP4 dense-only candidate within its width and context bands");
+            for (const auto* capacity : {"4096", "65536"}) {
+                for (const auto slots : {0U, 1U, 8U, 64U}) {
+                    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
+                                           "--context", capacity};
+                    if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", std::to_string(slots)});
+                    loaded.reset();
+                    require(factory->create(selection) && loaded, "create Inkling server for fixed decode weights");
+                    const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
+                    const strix::weight::WeightLoadExtent extent{loaded->context, mini::mini_hip_cohort_capacity(*loaded).slots};
+                    auto options = loaded->weight_options;
+                    const auto cell = mini::mini_serve_decode_weights(options, "gfx1151", extent, run, true);
+                    const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" &&
+                                               std::string_view(tier) != "exact" && loaded->context <= 32832U;
+                    require(!options.governed_sp4 && (options.qualify != nullptr) == explicit_pack &&
+                                (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == explicit_pack),
+                            "server defaults to BF16 at every capacity and keeps explicit qualification");
+                    if (!setting) {
+                        std::ostringstream receipt;
+                        factory->inspect(selection, receipt);
+                        require(receipt.str().find("weight_status pending-device") == std::string::npos,
+                                "a serial receipt does not make server weights pending");
                     }
-                    require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
-                            "serving and CLI use the same effective image across both candidate edges");
-                    if (!fast) {
-                        const auto& scope = mini::kMiniLowBitDecisions.front().scope;
-                        const auto exact = mini::resolve_mini_resident_weight_load(strix::profile::Name::standard,
-                                                                                  {}, scope, {positions, 1U});
-                        const auto served = mini::resolve_mini_resident_weight_load(strix::profile::Name::standard,
-                                                                                   server, scope, {positions, 1U});
-                        require(exact.storage == served.storage && exact.head_storage == served.head_storage &&
-                                    exact.gate_storage == served.gate_storage,
-                                "an installed or explicitly named FAST arm leaves the EXACT weight roles identical");
+                    using Format = strix::serve::ResidentCompactWeights;
+                    for (unsigned width = 1U; width <= 64U; ++width) {
+                        for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
+                                                mini::MiniAppendKind::verify}) {
+                            for (const auto physical : {width, 64U}) {
+                                const auto format = strix::serve::resident_compact_weight_pass(explicit_pack, true,
+                                    Format::all, explicit_pack, kind, physical, width, mini::kMiniLowBitStepBand);
+                                require((format == Format::all) == (explicit_pack && kind != mini::MiniAppendKind::prefill),
+                                        "the fixed head image survives cohort widths, verify and padding");
+                            }
+                        }
                     }
                 }
             }
@@ -1497,23 +1467,17 @@ void profile_parity() {
         for (const auto* backend : {"hip", "cuda"}) {
             selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier};
             loaded.reset();
-            require(factory->create(selection) && loaded &&
-                        loaded->sp4_cohort.batched == (std::string_view(backend) == "hip" &&
-                                                       std::string_view(tier) != "exact"),
-                    "SP4 cohort profile arms only HIP FAST/TURBO");
+            require(factory->create(selection) && loaded, "create server with the legacy SP4 trial setting");
+            std::ostringstream receipt;
+            strix::profile::process_declines().clear();
+            strix::serve::decline_live_sp4_batch(loaded->sp4_batch_requested, receipt);
+            require((receipt.str().find("sp4t-attention-cohort@1") != std::string::npos) ==
+                        (std::string_view(backend) == "hip" && std::string_view(tier) != "exact"),
+                    "the live SP4 trial has a named decline only on HIP FAST/TURBO");
         }
     }
     set_env("STRIX_HIP_SP4_BATCH_DENSE", nullptr);
-    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
-                           "--context", "65536", "--prefill-rows", "1"};
-    loaded.reset();
-    require(factory->create(selection) && loaded && loaded->slots == 0U, "create an implicit one-lane server");
-    const auto implicit_extent = mini::mini_serve_weight_extent(*loaded, mini::mini_serve_lane_rows(*loaded));
-    const mini::MiniPromptExecution implicit_run{"gfx1151 test product", 65536U, 1U, "hip"};
-    require(implicit_extent.lanes == 1U &&
-                mini::mini_serve_decode_weights(*loaded, "gfx1151", implicit_extent, implicit_run, true, true).per_request &&
-                !mini::mini_serve_decode_weights(*loaded, "gfx1151", implicit_extent, implicit_run, true, false).per_request,
-            "an effective one-lane cap can route per request without --slots, subject to the request-routing switch");
+    strix::profile::process_declines().clear();
     selection.arguments = previous_arguments;
     // The CUDA decode split runs in the decode regime of its sealed promotion row only (sm_120, one lane, the band of
     // resident positions, the request-sized command-line key on the sealed device product and pack): FAST and TURBO
@@ -1890,13 +1854,8 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
         const bool hip = std::string_view(backend) == "hip";
-        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
-        const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
-        const bool cohort_route = route_on && (shape.slots.value_or(0U) > 1U || (!shape.prefill_rows && !shape.slots)) &&
-                                  (!shape.context || *shape.context >= 175U);
         const auto expected = qualify_q8 ? "weight_storage gguf.q8_0@1 weight_status unqualified" :
-            hip && (shape.slots == 1U || cohort_route) ? "weight_status pending-device"
-                                                      : "weight_storage plain.bf16@1 weight_status pending";
+                                           "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
         require(out.str().find(expected) != std::string::npos, "inspection weight plan differs from CLI plan");
@@ -1910,13 +1869,9 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
-        // A one-slot instance whose whole extent lies below the SP4 decode bands (175 positions, kMiniLadder) can
-        // never select the governed pack: nothing is deferred and the BF16 default is reported.
-        const bool below_bands = shape.context && *shape.context < 175U;
         require(one_rc == 0 && !created &&
-                    one.str().find(below_bands ? "weight_storage plain.bf16@1 weight_status pending"
-                                               : "weight_status pending-device") != std::string::npos,
-                "one-slot FAST inspection defers governed pack admission to the native load");
+                    one.str().find("weight_storage plain.bf16@1 weight_status pending") != std::string::npos,
+                "one-slot FAST inspection uses the same BF16 incumbent as wider serving");
     };
     inspect();
 

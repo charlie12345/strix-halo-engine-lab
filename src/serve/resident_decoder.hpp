@@ -1394,9 +1394,6 @@ public:
         if (backend_.select_expert_image(alternate)) backend_.programs().select_expert_image(alternate);
     }
 
-    void set_request_compact_weights(ResidentCompactWeights format) noexcept {
-        backend_.set_request_compact_weights(format);
-    }
     void set_gate_route_tap(moe::RouteTap* tap) { backend_.set_gate_route_tap(tap); }
     void set_calibration_moments(weight::calib::MomentSet* moments) { backend_.set_calibration_moments(moments); }
     void set_expert_calibration(weight::calib::MomentSet* moments) { backend_.set_expert_calibration(moments); }

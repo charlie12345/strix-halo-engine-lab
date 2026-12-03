@@ -2325,6 +2325,50 @@ void residency_split() {
             "a device without rows keeps nothing resident: " + other.reason);
 }
 
+void resident_arithmetic_band() {
+    namespace mini = strix::inkling2;
+    const auto& engine = mini::kMiniProfile;
+    const auto row = std::ranges::find(engine.ladder, mini::kMiniLowBitHead, &p::LadderRow::lever);
+    require(row != engine.ladder.end(), "the serial SP4 receipt is retained");
+    auto partial = *row;
+    partial.serial_only = false;
+    partial.min_lanes = 2U;
+    partial.max_lanes = 64U;
+    auto complete = partial;
+    complete.min_lanes = 1U;
+    auto narrow = complete;
+    narrow.max_lanes = 16U;
+    p::Inputs inputs{};
+    inputs.env = [](const char*) -> const char* { return nullptr; };
+    for (const auto tier : {p::Name::standard, p::Name::fast, p::Name::turbo}) {
+        inputs.profile = tier;
+        for (unsigned width = 1U; width <= 64U; ++width) {
+            const auto execution = p::ladder_execution(
+                {"hip", "fixture", {2000U, 2000U, width, 128U, 0U, width, 0U, 0U}});
+            inputs.regime = {p::Phase::decode, 2000U, width, "gfx1151", execution};
+            require(p::ladder_covers_band(partial, inputs.regime) == (width >= 2U),
+                    "live schedule bands can match subranges");
+            inputs.regime.resident_cohort = true;
+            auto fixture = engine;
+            for (const auto* band : {&partial, &narrow, &complete}) {
+                fixture.ladder = std::span<const p::LadderRow>(band, 1U);
+                const auto resolved = p::resolve(fixture, inputs);
+                const auto* entry = resolved.find(mini::kMiniLowBitHead);
+                const bool covered = band == &complete || (band == &narrow && width <= 16U);
+                require(entry && (entry->value == "sp4t-attn") == (tier != p::Name::standard && covered),
+                        "arithmetic selection requires a cohort receipt covering every width up to capacity");
+            }
+            for (const bool pending : {false, true}) {
+                inputs.allow_pending = pending;
+                const auto resolved = p::resolve(engine, inputs);
+                require(resolved.find(mini::kMiniLowBitHead)->value == "0",
+                        "a serial receipt cannot supply arithmetic at any served width");
+            }
+            inputs.allow_pending = false;
+        }
+    }
+}
+
 void sp4_split_k_profile() {
     namespace w = strix::weight;
     const auto& engine = strix::inkling2::kMiniProfile;
@@ -2467,6 +2511,7 @@ int main(int argc, char** argv) try {
     for (const auto& engine : engines) declines_recorded(engine);
     decline_record();
     residency_split();
+    resident_arithmetic_band();
     sp4_split_k_profile();
     // Review r63 D: every engine table the ladder reads, the custom adapters' tables through their shared row view.
     EnumerationCount count;

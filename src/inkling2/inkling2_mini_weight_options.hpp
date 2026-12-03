@@ -1113,12 +1113,14 @@ inline std::string mini_decode_execution(const MiniPromptExecution& run, weight:
 // (apply_mini_lowbit_head) and stands. Returns the regime's entry (mini_record_decode_entry stamps it into the receipt).
 inline profile::Resolution mini_resolve_decode_weights(const MiniWeightOptions& options, std::string_view device,
                                                        weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                                       const profile::Engine& engine = kMiniProfile) {
+                                                       const profile::Engine& engine = kMiniProfile,
+                                                       bool resident_cohort = false) {
     auto inputs = options.tier;
     const auto execution = mini_decode_execution(run, extent);
     const auto promoted = mini_promotion_execution(run, mini_decode_workload(run, extent));
     inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, execution};
     inputs.regime.promotion_execution = promoted;
+    inputs.regime.resident_cohort = resident_cohort;
     return resolve_mini_weight_profile(options, inputs, engine);
 }
 
@@ -1133,8 +1135,9 @@ inline MiniTensorWeights mini_tensor_weights(const MiniWeightOptions& options, b
 
 inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::string_view device,
                                               weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                              bool hip, const profile::Engine& engine = kMiniProfile) {
-    const auto decoded = mini_resolve_decode_weights(options, device, extent, run, engine);
+                                              bool hip, const profile::Engine& engine = kMiniProfile,
+                                              bool resident_cohort = false) {
+    const auto decoded = mini_resolve_decode_weights(options, device, extent, run, engine, resident_cohort);
     if (hip || run.backend != "cuda") {
         const auto* entry = decoded.find(kMiniLowBitHead);
         if (!entry) return {};
@@ -1359,7 +1362,6 @@ inline weight::WeightLoadPlan mini_plain_weight_fallback(profile::Name tier, con
     incumbent.qualify_decode_only = false;
     incumbent.governed_sp4 = false;
     incumbent.require_decode_pack = false;
-    incumbent.governed_sp4 = false;
     incumbent.lowbit_turbo = false;
     auto plan = resolve_mini_resident_weight_load(tier, incumbent, scope, extent);
     plan.reason = reason;

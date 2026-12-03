@@ -38,7 +38,7 @@ struct MiniServeOptions {
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
     bool served_cli_route = false;
-    serve::ResidentSp4CohortPolicy sp4_cohort;
+    bool sp4_batch_requested = false;
     bool co_forward_requested = false;
     bool sliced_prefill = false;
     bool fp8_attention = false;
@@ -152,54 +152,17 @@ inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions&
     return {opt.context, opt.slots || slot_cap == 1U ? slot_cap : 0U};
 }
 
-struct MiniServeWeightSelection {
-    MiniWeightOptions options;
-    profile::Entry instance;
-    profile::Residency residency;
-    bool per_request{};
-};
-
-inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions& opt, std::string_view device,
-                                                         weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                                         bool hip, bool request_routing) {
-    MiniServeWeightSelection selected;
-    selected.options = opt.weight_options;
-    const bool cohort_route = opt.lane_target != 0U || (opt.slots > 1U && !opt.grouped_decode_flag);
-    const bool request_route = hip && request_routing && opt.served_cli_route &&
-        (extent.lanes == 1U || cohort_route) && opt.tier != profile::Name::standard;
-    if (request_route) extent.lanes = 1U;  // the measured compact decode leg
-    selected.instance = mini_decode_lowbit_head(selected.options, device, extent, run, hip);
-    if (!request_route || selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance))
-        return selected;
-
-    // The dual image belongs to the instance. Probe the pack's qualified
-    // context band even when the reservation is wider than the CLI's.
-    if (!selected.options.governed_sp4) {
-        selected.residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn", profile::Phase::decode,
-            device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
-                auto resolution = mini_resolve_decode_weights(opt.weight_options, device,
-                    {static_cast<std::uint32_t>(context), lanes}, run);
-                const auto* entry = resolution.find(kMiniLowBitHead);
-                if (entry != nullptr && entry->value == "sp4t-attn")
-                    apply_mini_lowbit_head(selected.options, resolution, hip);
-                return resolution;
-            });
+inline profile::Entry mini_serve_decode_weights(MiniWeightOptions& options, std::string_view device,
+                                                weight::WeightLoadExtent extent, const MiniPromptExecution& run,
+                                                bool hip) {
+    auto cell = mini_decode_lowbit_head(options, device, extent, run, hip, kMiniProfile, hip);
+    if (hip && options.qualify == &weight::kAttentionHeadSP4TPolicy &&
+        !serve::admit_resident_sp4_capacity(cell, kMiniLadder, device, extent.context)) {
+        options.qualify = nullptr;
+        options.qualify_decode_only = false;
+        options.governed_sp4 = false;
     }
-    selected.per_request = selected.options.governed_sp4;
-    return selected;
-}
-
-inline serve::ResidentCompactWeights mini_serve_request_compact(const MiniWeightOptions& options, std::string_view device,
-    const MiniPromptExecution& run, const serve::CohortPrefillScope& request, bool hip,
-    serve::ResidentSp4CohortPolicy policy) {
-    return policy.select(request.live_lanes, request.positions, request.min_decode_positions,
-        request.max_decode_positions, [&](std::uint64_t positions) {
-            const auto context = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(positions, std::numeric_limits<std::uint32_t>::max()));
-            auto selected = options;
-            mini_request_lowbit_head(selected, device, run, request.prompt_rows, context, hip);
-            return selected.governed_sp4;
-        });
+    return cell;
 }
 
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)

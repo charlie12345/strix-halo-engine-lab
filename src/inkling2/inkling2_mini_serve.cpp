@@ -1,3 +1,4 @@
+#include "strix/serve/resident_arithmetic.hpp"
 #include "inkling2_mini_serve.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
@@ -151,7 +152,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
     const auto arithmetic = serve::ResidentArithmeticPolicy::served(out.tier, resolved.backend == "hip");
-    out.sp4_cohort = serve::sp4_batch_dense_policy(resolution,
+    out.sp4_batch_requested = serve::live_sp4_batch_requested(resolution,
         resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");
     out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
     out.integer_projection = mini_integer_selection(resolution);
@@ -558,12 +559,11 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto extent = mini_serve_weight_extent(opt, capacity.slots);
             const bool sp4_pending = backend == weight::Backend::hip && std::ranges::any_of(kMiniLadder, [&](const auto& row) {
                 if (row.lever != kMiniLowBitHead) return false;
-                const auto sp4_extent = mini_serve_weight_extent(opt, mini_serve_lane_rows(opt));
-                // A hypothetical listed device can make inspection pending. The native load checks the actual product
-                // and pack before it reports an applied image.
-                return mini_serve_decode_weights(opt, row.device, sp4_extent,
-                           {row.device, opt.context, opt.prefill_rows, "hip"}, true,
-                           serve::request_weight_routing_enabled()).options.governed_sp4;
+                auto weights = opt.weight_options;
+                // The native load checks the actual product and pack for applicable cohort receipts.
+                (void)mini_serve_decode_weights(weights, row.device, {opt.context, capacity.slots},
+                                               {row.device, opt.context, opt.prefill_rows, "hip"}, true);
+                return weights.governed_sp4;
             });
             const bool device_dependent = opt.tier != profile::Name::standard && !opt.weight_options.disable_q8 &&
                 (sp4_pending || (opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||

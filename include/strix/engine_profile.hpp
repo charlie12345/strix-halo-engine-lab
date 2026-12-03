@@ -155,6 +155,9 @@ struct Regime {
     // (LadderRow::promotion) binds through it; every other row keeps `execution`. Empty: no promotion row decides.
     std::string_view promotion_execution{};
     std::string_view backend{}, startup_device{};  // device resolved before loading resident images
+    // At a resident arithmetic bind, lanes is the admitted capacity. The
+    // selected image must serve every width from one lane to that capacity.
+    bool resident_cohort = false;
 };
 
 // At startup a server often knows its capacity but cannot resolve per request before a real prompt arrives.
@@ -426,6 +429,7 @@ struct LadderRow {
     // A resident image is fixed at startup. Its receipt can qualify a backend, or a backend and its bound architecture.
     // These rows do not depend on a request's shape or an execution key assembled after loading the weights.
     std::string_view startup_backends{};
+    bool serial_only = false;  // workload receipt for a serial executor, outside resident cohort admission
 };
 
 // Whether an adapter spells the promotion key (Regime::promotion_execution; it costs the pack content identity, a
@@ -554,6 +558,7 @@ struct BandReference {
 }
 
 [[nodiscard]] constexpr bool ladder_covers_band(const LadderRow& row, const Regime& regime) noexcept {
+    if (regime.resident_cohort && (row.serial_only || row.min_lanes != 1U)) return false;
     return row.phase == regime.phase && !row.device.empty() && row.device == regime.device &&
         ladder_band(regime.context, ladder_min_context(row), row.max_context, regime.lanes, row.min_lanes, row.max_lanes);
 }
@@ -1596,7 +1601,8 @@ template <class Row, class Admission>
     if (rung_runs(verdict.rung)) return {wanted, tier, step, false, reference, measured, false, promotion_reference};
     // The explicit benchmark arm can collect the evidence the default needs where no measurement decides the regime.
     // It never claims qualification, and never runs a cell measured slower or within noise.
-    if (tier == Name::fast && allow_pending && lever.runnable[column] && rung_unmeasured(verdict.rung))
+    if (tier == Name::fast && allow_pending && !regime.resident_cohort && lever.runnable[column] &&
+        rung_unmeasured(verdict.rung))
         return {wanted, tier, step + " (unqualified benchmark opt-in)", true, reference, false, false,
                 promotion_reference};
     lower.route = step + lower.route;
@@ -1727,8 +1733,9 @@ void settle_band_receipts(std::vector<LadderRow>& rows, LadderArms& arms, std::d
 [[nodiscard]] inline std::string ladder_route(std::string_view lever, const Regime& regime, const LadderCell& cell) {
     std::string out = "strix-ladder/v1 " + std::string(lever) +
                       (regime.phase == Phase::prefill ? " prefill ctx=" : " decode ctx=") + std::to_string(regime.context) +
-                      " lanes=" + std::to_string(regime.lanes) + " dev=" + std::string(regime.device) + ":";
-    out += cell.route;
+                      " lanes=" + std::to_string(regime.lanes) + " dev=" + std::string(regime.device);
+    if (regime.resident_cohort) out += " scope=resident-cohort";
+    out += ":" + cell.route;
     out += " -> " + std::string(name(cell.tier)) + "=" + std::string(cell.value);
     return out;
 }
@@ -2029,6 +2036,9 @@ template <class ResolveAt>
         const auto cell = lever->value[value_column(*lever, row.tier)];
         if (cell.empty() || (!row.value.empty() && row.value != cell))
             return where + ": ladder row value is not the tier's cell";
+        if (row.serial_only && (row.incumbent || !row.startup_backends.empty() ||
+                                row.min_lanes != 1U || row.max_lanes != 1U))
+            return where + ": serial receipt requires a one-lane workload band";
         if (row.incumbent) {
             if (!row.promotion.empty()) return where + ": incumbent grant cannot be a promotion";
             if (row.receipt.empty()) return where + ": incumbent grant without a receipt";

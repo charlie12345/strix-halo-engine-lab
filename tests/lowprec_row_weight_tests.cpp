@@ -233,6 +233,44 @@ void cuda_head_width_bands() {
     }
 }
 
+void cuda_attention_width_bands() {
+    using enum lp::TensorWeight;
+    namespace profile = strix::profile;
+    constexpr profile::TensorWeights formats{.qkvr = e4m3_row, .wo = e4m3_row};
+    constexpr profile::TensorWeightLevers levers{"head", "attention", "drafter", "a8"};
+    constexpr auto lever = profile::tensor_weight_lever("attention", "TEST_ATTENTION",
+        lp::kTensorCudaW8AttentionIdentity, {});
+    profile::Resolution tier;
+    tier.profile = profile::Name::fast;
+    auto& attention = tier.entries.emplace_back();
+    attention.lever = &lever;
+    attention.value = "1";
+    const auto cuda = profile::resolve_tensor_weights(tier, levers, formats, false);
+    const auto hip = profile::resolve_tensor_weights(tier, levers, formats, true);
+    auto cuda_w6 = cuda;
+    cuda_w6.qkvr = cuda_w6.wo = w6_group32;
+    tier.profile = profile::Name::standard;
+    attention.value = "0";
+    const auto exact = profile::resolve_tensor_weights(tier, levers, formats, false);
+    const auto band = cuda.attention_policy();
+    require(band.retain_bf16() && band.workspace_rows(64U) == 16U && band.workspace_rows(8U) == 8U &&
+            !band.replaces_bf16() && hip.attention_policy().replaces_bf16() &&
+            cuda_w6.attention_policy().replaces_bf16() && !exact.attention_policy().replaces_bf16(),
+            "resident CUDA W8 keeps BF16 and reserves its narrow workspace");
+    for (unsigned rows : {0U, 1U, 32U, 64U, 8U, 16U, 17U, 33U, 1U}) {
+        const bool narrow = rows >= 1U && rows <= 16U;
+        require(band.use_tensor(rows) == narrow && hip.attention_policy().use_tensor(rows) == (rows != 0U) &&
+                cuda_w6.attention_policy().use_tensor(rows) == (rows != 0U) &&
+                !exact.attention_policy().use_tensor(rows), "attention route follows live rows on each pass");
+    }
+    require(band.graph_width(8U, 0U) == 0U && band.graph_width(8U, 8U) == 8U &&
+            band.graph_width(9U, 32U) == 16U && band.graph_width(16U, 64U) == 16U &&
+            band.graph_width(17U, 32U) == 32U && band.graph_width(64U, 64U) == 64U &&
+            hip.attention_policy().graph_width(9U, 32U) == 32U &&
+            exact.attention_policy().graph_width(9U, 32U) == 32U,
+            "graph padding stays in the live route's band");
+}
+
 void nvfp4_outer_pitches() {
     constexpr lp::Operand row_outer{lp::Format::nvfp4,
         {lp::ScaleGranularity::group, lp::ScaleEncoding::e4m3, 16U, lp::ScaleGranularity::row}};
@@ -274,6 +312,7 @@ int main() try {
     plans_and_resolution();
     tensor_projection_capabilities();
     cuda_head_width_bands();
+    cuda_attention_width_bands();
     nvfp4_outer_pitches();
     interleaved_operands();
     return 0;

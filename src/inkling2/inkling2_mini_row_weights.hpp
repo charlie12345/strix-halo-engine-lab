@@ -28,7 +28,7 @@ namespace tensor_projection = lowprec::resident_projection;
     std::vector<std::string> names;
     if (formats.head != lowprec::TensorWeight::bf16 && !formats.retain_bf16_head())
         names.emplace_back("unembed.weight");
-    if (!formats.attention()) return names;
+    if (!formats.attention_policy().replaces_bf16()) return names;
     for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
         const auto prefix = "layers." + std::to_string(layer) + ".";
         for (unsigned i = 0U; i < attn_core::ResidentPreparedGqaWeights::role_count; ++i) {
@@ -80,6 +80,8 @@ public:
             head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth,
                         formats.head_policy().workspace_rows(head_rows),
                         formats.w6_head ? w6_decode : incumbent, formats.head_activation8());
+        const auto attention_policy = formats.attention_policy();
+        const auto attention_rows = attention_policy.workspace_rows(max_rows);
         bool native_fp8_attention = false;
 #if !defined(__HIPCC__)
         unsigned fused_attention_images = 0U;
@@ -96,7 +98,7 @@ public:
                     const auto schedule = formats.w6_tiled_attention ? w6_tiled_attention :
                         formats.w6_attention && role == MiniAttentionProjection::output ? w6_attention_output : attention;
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
-                                       spec.output_width, spec.input_width, max_rows, schedule, formats.activation8);
+                                       spec.output_width, spec.input_width, attention_rows, schedule, formats.activation8);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
 #if !defined(__HIPCC__)
                     fused_attention_images += static_cast<unsigned>(bindings[i]->fused_w8a16());
@@ -107,7 +109,7 @@ public:
                 const auto image = [&](Role role) { return bindings[static_cast<std::size_t>(role)].get(); };
                 const std::array<const Image*, 6> qkvr{image(Role::query), image(Role::relative), image(Role::sink),
                     image(Role::output_gate), image(Role::key), image(Role::value)};
-                Image::include_group_workspace(scratch, max_rows, qkvr);
+                Image::include_group_workspace(scratch, attention_rows, qkvr);
 #endif
             }
         }
@@ -134,6 +136,8 @@ public:
                           << (head->fused_w8a16() ? "w8a16-fused@1" : "w8a16-staged@1");
         }
         std::cerr << " attention_fused_w8a16_images " << fused_attention_images;
+        if (attention_policy.retain_bf16())
+            std::cerr << " attention_w8_rows 1-" << lowprec::kTensorW8A16MaxRows;
 #endif
         std::cerr << '\n';
     }

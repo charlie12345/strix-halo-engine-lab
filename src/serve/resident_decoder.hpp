@@ -1758,7 +1758,8 @@ private:
 #if !defined(__HIPCC__)
     // The device descriptor supplies each embedding ID. Padding reads ID 0.
     void embed_lanes(MutableRows output, unsigned rows, ResidentAppendKind kind,
-                     const exec::StepBlock* block = nullptr, const exec::CohortTableRow* row_table = nullptr, unsigned cohort_width = 0U);
+                     const exec::StepBlock* block = nullptr, const exec::CohortTableRow* row_table = nullptr,
+                     unsigned cohort_width = 0U, unsigned live_rows = 0U);
 
     // One cohort decode step through the program of `width` (R = slots.size() <= width lanes; rows past R
     // are padding that repeats lane 0 and writes no state). The head runs on the R real rows.
@@ -2672,7 +2673,7 @@ private:
         cohort_table_.resize(width);
         const auto table = exec::fill_cohort_window_table(cohort_table_, mixed_windows_, pass_ids_,
             static_cast<std::uint32_t>(slots_.size()), cohort_context_);
-        backend_.prepare_route(width, kind);
+        backend_.prepare_route(width, kind, 0U, static_cast<unsigned>(pass_ids_.size()));
         const auto attention_requests = backend_.programs().attention_request_shape(mixed_windows_);
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = exec::CohortEpilogue::scores,
@@ -2750,7 +2751,7 @@ private:
             (void)table;
             embed(pass_ids_, embeddings, width, kind, cohort_width);
 #else
-            embed_lanes(embeddings, width, kind, nullptr, table, cohort_width);
+            embed_lanes(embeddings, width, kind, nullptr, table, cohort_width, static_cast<unsigned>(pass_ids_.size()));
 #endif
         });
     }
@@ -2766,7 +2767,7 @@ private:
         std::uint64_t draft_key, bool repair_tapes, bool resident, const ResidentRoundInputs& sampled_inputs,
         [[maybe_unused]] const float* score_data, Forward&& forward, Output&& output) {
         if (width > exec::kCohortTableMaxRows) return {};
-        backend_.prepare_route(width, kind, cohort_width);
+        backend_.prepare_route(width, kind, cohort_width, static_cast<unsigned>(ids.size()));
         const auto taped = describe_mixed_windows(lanes);
         const bool records = taped < lanes.size();
         speculative_round_table_.resize(width);

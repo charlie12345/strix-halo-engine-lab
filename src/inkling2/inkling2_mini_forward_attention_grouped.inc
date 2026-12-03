@@ -44,8 +44,8 @@
         const std::span<const MiniResidentAttentionGroup> visits =
             single ? std::span<const MiniResidentAttentionGroup>(single, 1U) : groups;
         const auto integer_dense = integer_ ? integer_->dense(integer_kind_, visit.physical_layer) : MiniIntegerDenseBinding{};
-        const auto* tensor_layer = tensor_weights_ ? &tensor_weights_->layers[visit.physical_layer] : nullptr;
-        auto* tensor_workspace = tensor_weights_ ? tensor_weights_->workspace.get() : nullptr;
+        const auto* tensor_layer = attention_weights_.use_tensor() ? &tensor_weights_->layers[visit.physical_layer] : nullptr;
+        auto* tensor_workspace = tensor_layer ? tensor_weights_->workspace.get() : nullptr;
         auto kv_write = attn_core::bind_prepared_kv_write(visits.front().state.kv, chunk_kind_,
             rows, visits.front().chunk.first_position, failure, !single || single->kv_pages ||
                 programs_.active_cohort_lanes() || programs_.active_window_lanes());

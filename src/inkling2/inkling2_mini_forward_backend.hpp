@@ -3,6 +3,7 @@
 #include "strix/serve/controller_fusion.hpp"
 #include "strix/serve/resident_expert_route.hpp"
 
+#include "serve/resident_attention_weights.hpp"
 #include "serve/resident_forward_programs.hpp"
 
 #include "strix/lowprec/moe_projection.hpp"
@@ -207,7 +208,10 @@ public:
         }
     }
 
-    void bind_tensor_weights(const MiniTargetTensorWeights& images) { tensor_weights_ = &images; }
+    void bind_tensor_weights(const MiniTargetTensorWeights& images, serve::ResidentAttentionWeightPolicy policy) {
+        tensor_weights_ = &images;
+        attention_weights_.bind(policy);
+    }
     [[nodiscard]] mini_gpu::Stream stream() const { return stream_; }
 #if !defined(__HIPCC__)
     // The attention linears' backend (what attention() prepares with): the operand class the staged attention weights'
@@ -585,16 +589,16 @@ public:
         lowbit_arithmetic_ = arithmetic;
     }
 
-    void start_chunk(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
+    void start_chunk(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U, unsigned live_rows = 0U) {
         // Route capture/replay reads or writes host data synchronously. The step graph itself is
         // decided by try_step_graph; the route only picks the row geometry here.
-        select_route(rows, kind, decode_cohort_width);
+        select_route(rows, kind, decode_cohort_width, live_rows);
         clear_paged_attention();
         clear_flags();
     }
 
-    void prepare_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
-        select_route(rows, kind, decode_cohort_width);
+    void prepare_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U, unsigned live_rows = 0U) {
+        select_route(rows, kind, decode_cohort_width, live_rows);
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
@@ -1358,7 +1362,7 @@ private:
     // The row geometry of a chunk and the prompt-row rule of the bound W4A4 class (mini_resident_chunk_route). The class
     // quantises each token row on its own and sums each (row, output) in a fixed K order, so a prompt row's bits do not
     // depend on how the prompt is chunked.
-    void select_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
+    void select_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width, unsigned live_rows) {
         // Cohorts may schedule independent decode lanes with the verify kernel form. The receipt still names
         // the full decode cohort and the active width of this pass.
         const auto weight_kind = decode_cohort_width ? MiniAppendKind::decode : kind;
@@ -1381,6 +1385,7 @@ private:
                               rows > 1U && rows <= moe::expert_union::max_rows;
         route_flag_rows_ = route_.packed_moe ? rows : 1U;
         chunk_rows_ = rows;
+        attention_weights_.select(rows, live_rows ? live_rows : rows);
     }
 
     void clear_flags() {
@@ -1487,6 +1492,7 @@ private:
 #endif
     unsigned paged_attention_group_{};
     const MiniTargetTensorWeights* tensor_weights_{};
+    serve::ResidentAttentionWeights attention_weights_;
     const MiniResidentWeights& weights_;
     mini_gpu::Stream stream_;
     unsigned max_rows_;

@@ -3,6 +3,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/serve/resident_attention_weight_policy.hpp"
 #include "strix/serve/resident_head_policy.hpp"
 #include "strix/weight/levers.hpp"
 
@@ -14,6 +15,7 @@ struct TensorWeights {
     bool cuda_head_activation8{};
     bool wide_bf16_head{};
     bool cuda_head_all_rows{};
+    bool cuda_attention{};
     bool fixed_cuda_a16{};
 
     [[nodiscard]] constexpr serve::ResidentHeadPolicy head_policy(bool image_bound = true) const noexcept {
@@ -31,8 +33,13 @@ struct TensorWeights {
         return activation8 || banded_cuda_head();
     }
 
-    [[nodiscard]] bool attention() const noexcept {
+    [[nodiscard]] constexpr bool attention() const noexcept {
         return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
+    }
+
+    [[nodiscard]] constexpr serve::ResidentAttentionWeightPolicy attention_policy() const noexcept {
+        using enum lowprec::TensorWeight;
+        return {attention(), cuda_attention && (qkvr == e4m3_row || wo == e4m3_row)};
     }
 
     [[nodiscard]] bool target() const noexcept { return head != lowprec::TensorWeight::bf16 || attention(); }
@@ -108,6 +115,7 @@ struct TensorWeightLevers {
     if (selected(levers.attention)) {
         out.qkvr = formats.qkvr;
         out.wo = formats.wo;
+        out.cuda_attention = !hip;
     }
     if (selected(levers.drafter)) out.drafter = formats.drafter;
     out.activation8 = selected(levers.activation8);

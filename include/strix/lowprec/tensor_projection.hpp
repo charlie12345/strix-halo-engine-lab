@@ -55,7 +55,7 @@ constexpr bool tensor_weight_row_scaled(TensorWeight weight) noexcept {
 
 enum class TensorActivation : std::uint8_t { bf16, int8_row, e4m3_row };
 inline constexpr std::string_view kTensorW8A8Identity = "tensor-row-w8a8@1";
-inline constexpr std::string_view kTensorCudaW8AttentionIdentity = "tensor-attention-e4m3-row@3";
+inline constexpr std::string_view kTensorCudaW8AttentionIdentity = "tensor-attention-e4m3-row@4";
 using exec::CudaRowWeightRole;
 using exec::CudaRowWeightRoute;
 using exec::kTensorCudaHeadW8A8MaxRows;
@@ -81,8 +81,8 @@ inline constexpr unsigned kTensorInt8DotMaxK =
     return TensorActivation::bf16;
 }
 
-// Row-scaled attention on CUDA uses A16 in decode and native A8 for the
-// wide pass. The independent experimental narrow FP8 route still opts in.
+// The row-scaled CUDA image can bind native A8. The resident attention
+// band normally reaches only A16; the explicit narrow FP8 schedule opts in.
 [[nodiscard]] constexpr bool tensor_cuda_fp8_attention(TensorWeight weight, TensorSchedule schedule,
     DeviceCaps device, unsigned k) noexcept {
     return schedule == TensorSchedule::attention && k % 32U == 0U &&

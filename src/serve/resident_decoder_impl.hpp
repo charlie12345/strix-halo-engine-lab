@@ -72,7 +72,8 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       token_ids_(max_rows_),
 #endif
       weights_(measure_startup("weights_upload", [&] {
-          return weight_storage_.upload(stream_.get(), controller_one_plane, lowbit, tensor_formats.attention());
+          return weight_storage_.upload(stream_.get(), controller_one_plane, lowbit,
+              tensor_formats.attention_policy().replaces_bf16());
       })),
       tensor_formats_(tensor_formats),
       tensor_weights_(tensor_formats.target() ? measure_startup("weights_projection_images", [&] {
@@ -91,7 +92,8 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
       greedy_(std::max(decode_rows_, mixed_verify_rows_), Model::output_vocabulary) {
     backend_.programs().set_cohort_step_graphs(replayable_kv() && cold_layers == 0U &&
         cohort_policy_.capture_enabled(step_graphs, Backend::kBackendHip && decode_rows_ > 1U));
-    if (tensor_formats.attention()) backend_.bind_tensor_weights(*tensor_weights_);
+    if (tensor_formats.attention())
+        backend_.bind_tensor_weights(*tensor_weights_, tensor_formats.attention_policy());
     if (weight_plan_.repacked_prompt_experts() && !tensor_weights_)
         repacked_prefill_groups_ = backend_.supports_repacked_prefill_groups();
 #if defined(__HIPCC__)
@@ -729,7 +731,8 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     // the slot's next sequence), so the cohort keeps its programs and slot 0 drafts without the model afterwards.
     if (!(slots.size() == 1U && slots.front() == 0U)) {
         const auto rows = static_cast<std::uint32_t>(slots.size());
-        const auto width = dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, decode_rows_));
+        const auto width = tensor_formats_.attention_policy().graph_width(rows,
+            dense_policy_.graph_width(rows, cohort_policy_.decode_width(rows, decode_rows_)));
         if (width != 0U) {
             taps_skip_group(slots);
             decode_cohort(slots, ids, top, width, reads_scores);
@@ -1203,10 +1206,11 @@ void ResidentDecoder<Binding>::decode_split_slots(std::span<const unsigned> slot
 #if !defined(__HIPCC__)
 template <class Binding>
 void ResidentDecoder<Binding>::embed_lanes(MutableRows output, unsigned rows, ResidentAppendKind kind,
-                 const exec::StepBlock* block, const exec::CohortTableRow* row_table, unsigned cohort_width) {
+                 const exec::StepBlock* block, const exec::CohortTableRow* row_table, unsigned cohort_width,
+                 unsigned live_rows) {
     const auto table = Model::embed(weights_);
     const auto gain = Model::embed_norm(weights_);
-    backend_.start_chunk(rows, kind, cohort_width);
+    backend_.start_chunk(rows, kind, cohort_width, live_rows);
     if (row_table) {
         backend_.check(cuda::core::step_inputs::enqueue_cohort_tokens(row_table, rows, lane_ids_.span(), stream_.get()));
     } else {
@@ -1229,7 +1233,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     const auto kind_of = [](unsigned count) {
         return count <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
     };
-    backend_.prepare_route(width, kind_of(width));
+    backend_.prepare_route(width, kind_of(width), 0U, rows);
     // A cohort whose scores nobody reads picks every lane through the lanes form of the EXACT screened head when the
     // screened-head lever built its plane (cuda/core/head_screened.cuh: lane l is bitwise the R=1 head of its row, the
     // incumbent full-head token and status): the plane is read once for the cohort instead of the full BF16 head
@@ -1308,7 +1312,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
                 padded_groups_.resize(width, groups_.front());
                 forward.run_batch(padded_groups_, width, embeddings_.span().first(program_rows),
                                   hidden_.span().first(program_rows), [&] {
-                    embed_lanes(embeddings_.span().first(program_rows), width, kind_of(width), nullptr, table());
+                    embed_lanes(embeddings_.span().first(program_rows), width, kind_of(width), nullptr, table(), 0U, rows);
                 });
                 if (capture_output) output();
             };
@@ -1948,7 +1952,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             !(weights_.compact_head_bound() && backend_.lowbit_chunk()) && head_policy().screen_matches(rows),
         reads_scores, rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
-    const auto width = dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));
+    const auto width = tensor_formats_.attention_policy().graph_width(rows,
+        dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident)));
     const auto calibration = ResidentLowBitShape::mixed_pass(lanes, rows, width);
     select_lowbit_cohort(groups_, calibration);
     const auto bucket = calibration.physical_rows;

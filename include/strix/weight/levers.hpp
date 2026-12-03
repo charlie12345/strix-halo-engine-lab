@@ -51,6 +51,25 @@ inline void apply_decision_override(ResolveRequest& r, const char* raw) {
 // policies below (with_legacy when an earlier record used another key) and never mints a model-named id.
 // `legacy` is the id an earlier receipt or decision row stored for the same policy (empty name: none). It only
 // resolves old records; receipts print `id`.
+// Which tagged attention projections take a policy's `target` (the others stay BF16). The score path (query, key)
+// sets the attention weights; the value path (value, output) carries the attended rows. `global_layers` false keeps
+// the full-context (global) attention layers of a model BF16 while its local (sliding-window) layers take `target`;
+// the model names which physical layers are global, the rule is this data. Every role that is not a query, key,
+// value or output projection (an output gate, say) follows the layer rule only. Default: every role, every layer.
+struct AttentionScope {
+    bool score_path = true, value_path = true, global_layers = true;
+    [[nodiscard]] constexpr bool covers(Role role, bool global_layer) const noexcept {
+        if (global_layer && !global_layers) return false;
+        if (role == Role::attention_q || role == Role::attention_k) return score_path;
+        if (role == Role::attention_v || role == Role::attention_o) return value_path;
+        return true;
+    }
+    [[nodiscard]] constexpr bool full() const noexcept { return score_path && value_path && global_layers; }
+    constexpr bool operator==(const AttentionScope&) const noexcept = default;
+};
+inline constexpr AttentionScope kAttentionValuePath{.score_path = false};
+inline constexpr AttentionScope kAttentionLocalLayers{.global_layers = false};
+
 struct WeightLoadPolicy {
     Id id;
     FormatId target;
@@ -61,6 +80,8 @@ struct WeightLoadPolicy {
     // The attention output gate's storage (the projection of the attention input whose sigmoid scales the attended
     // value; a model names that tensor as data). Empty name: the gate is not a tagged role of this policy and stays BF16.
     FormatId gate{};
+    // The attention projections and layer class `target` covers (AttentionScope; default all of them).
+    AttentionScope scope{};
     [[nodiscard]] constexpr FormatId head_target() const noexcept { return head.name.empty() ? target : head; }
     [[nodiscard]] constexpr FormatId gate_target() const noexcept { return gate.name.empty() ? kBf16WeightStorage : gate; }
 };
@@ -93,6 +114,16 @@ inline constexpr WeightLoadPolicy kAttentionHeadSP4TPolicy{{"weights.attention_h
 // calibrated pack; the gate shares the query input, so it runs in that input's grouped low-bit launch.
 inline constexpr WeightLoadPolicy kAttentionGateHeadSP4TPolicy{
     {"weights.attention_gate_head.sp4t", 1}, kSP4TWeightStorage, {}, {}, kSP4TWeightStorage};
+// Attribution and repair rows of the SP4 attention + head arm, from the same calibrated pack (its matrices are a subset
+// of that arm's): the attention projections alone with a BF16 head; the head with the value path (value, output) only,
+// query and key kept BF16; the head with every projection of the local (sliding-window) layers, the global
+// (full-context) layers kept BF16.
+inline constexpr WeightLoadPolicy kAttentionSP4TPolicy{
+    {"weights.attention.sp4t", 1}, kSP4TWeightStorage, {}, kBf16WeightStorage};
+inline constexpr WeightLoadPolicy kAttentionValueHeadSP4TPolicy{
+    {"weights.attention_value_head.sp4t", 1}, kSP4TWeightStorage, {}, {}, {}, kAttentionValuePath};
+inline constexpr WeightLoadPolicy kAttentionLocalHeadSP4TPolicy{
+    {"weights.attention_local_head.sp4t", 1}, kSP4TWeightStorage, {}, {}, {}, kAttentionLocalLayers};
 // Every attention projection matrix (query, key, value, output and any auxiliary projection of the attention input,
 // such as an output gate, relative or sink projection) stored as Q8_0, converted from BF16 at load; the output head
 // stays BF16 (per-role: `head`), so an exact head (full or screened) keeps its bits. Router and normalisation weights
@@ -101,10 +132,11 @@ inline constexpr WeightLoadPolicy kAttentionQ8Policy{{"weights.attention.q8_0", 
 inline constexpr WeightLoadPolicy kAttentionHeadSP4Policy{{"weights.attention_head.sp4", 1}, kSP4WeightStorage};
 inline constexpr WeightLoadPolicy kAttentionHeadSP3Policy{{"weights.attention_head.sp3", 1}, kSP3WeightStorage};
 inline constexpr WeightLoadPolicy kAttentionHeadSP2Policy{{"weights.attention_head.sp2", 1}, kSP2WeightStorage};
-inline constexpr std::array<const WeightLoadPolicy*, 14> kWeightLoadPolicies{
+inline constexpr std::array<const WeightLoadPolicy*, 17> kWeightLoadPolicies{
     &kAttentionHeadQ8Policy, &kHeadQ8Policy, &kAttentionQ8Policy, &kAttentionHeadQ6Policy, &kAttentionQ4HeadQ6Policy,
     &kAttentionHeadQ4Policy, &kHeadQ6Policy, &kHeadQ4Policy, &kHeadSP4TPolicy, &kAttentionHeadSP4TPolicy,
-    &kAttentionGateHeadSP4TPolicy, &kAttentionHeadSP4Policy, &kAttentionHeadSP3Policy, &kAttentionHeadSP2Policy};
+    &kAttentionGateHeadSP4TPolicy, &kAttentionSP4TPolicy, &kAttentionValueHeadSP4TPolicy, &kAttentionLocalHeadSP4TPolicy,
+    &kAttentionHeadSP4Policy, &kAttentionHeadSP3Policy, &kAttentionHeadSP2Policy};
 
 // Both columns nominate the same implementation. A receipt decides the tier and measured regime.
 // Pending opt-in remains unavailable until there is a loader.
@@ -121,7 +153,7 @@ inline constexpr auto kAttentionHeadSP2Lever = strixpack_load_lever("weights.att
 
 // The binding of a shared policy by a model whose earlier records stored it under `legacy`.
 [[nodiscard]] constexpr WeightLoadPolicy with_legacy(const WeightLoadPolicy& shared, Id legacy) noexcept {
-    return {shared.id, shared.target, legacy, shared.head};
+    return {shared.id, shared.target, legacy, shared.head, shared.gate, shared.scope};
 }
 
 // True when `key` is the 'name@revision' text of `id` (decimal revision, no sign, no leading zero).
@@ -280,11 +312,17 @@ struct WeightLoadRequest {
 // and the other tagged roles; the gate stays BF16.
 struct RoleStorage {
     FormatId attention = kBf16WeightStorage, head = kBf16WeightStorage, gate = kBf16WeightStorage;
+    AttentionScope scope{};  // the projections and layer class `attention` (and `gate`) covers
     constexpr RoleStorage() noexcept = default;
     constexpr RoleStorage(FormatId all) noexcept : attention(all), head(all) {}  // NOLINT(google-explicit-constructor)
     constexpr RoleStorage(FormatId attention_storage, FormatId head_storage,
-                          FormatId gate_storage = kBf16WeightStorage) noexcept
-        : attention(attention_storage), head(head_storage), gate(gate_storage) {}
+                          FormatId gate_storage = kBf16WeightStorage, AttentionScope attention_scope = {}) noexcept
+        : attention(attention_storage), head(head_storage), gate(gate_storage), scope(attention_scope) {}
+    // The storage of one attention projection (`role`: attention_q/k/v/o, else an auxiliary projection such as the
+    // output gate, which reads `gate`) of a global or local layer: BF16 outside the scope.
+    [[nodiscard]] constexpr FormatId attention_role(Role role, bool global_layer, bool gate_role = false) const noexcept {
+        return scope.covers(role, global_layer) ? (gate_role ? gate : attention) : kBf16WeightStorage;
+    }
 };
 
 // What one regime contributed to a plan: a full row (gate v2 PASS + measured gain), a gate-only row, or nothing.
@@ -329,6 +367,7 @@ struct WeightLoadPlan {
     Digest256 gate_v2_pass{}, measured_gain{};
     FormatId head_storage = kBf16WeightStorage;
     FormatId gate_storage = kBf16WeightStorage;  // the attention output gate (WeightLoadPolicy::gate_target)
+    AttentionScope scope{};  // WeightLoadPolicy::scope of the admitted policy
     std::string_view turbo_quality{};  // non-empty: admitted by a TURBO-only row (quality below the FAST gate, stated)
     std::array<RegimeWeightLoad, kMaxWeightLoadRegimes> regimes{};  // per regime, in request order
     std::size_t regime_count = 0;
@@ -341,7 +380,7 @@ struct WeightLoadPlan {
     [[nodiscard]] FormatId storage_for(std::optional<Role> role) const {
         return !role ? kBf16WeightStorage : *role == Role::head ? head_storage : storage;
     }
-    [[nodiscard]] RoleStorage roles() const { return {storage, head_storage, gate_storage}; }
+    [[nodiscard]] RoleStorage roles() const { return {storage, head_storage, gate_storage, scope}; }
     [[nodiscard]] std::span<const RegimeWeightLoad> regime_rows() const { return std::span(regimes).first(regime_count); }
     // The step band of `regime` (its matched row's evidence.max_rows; 0: no row, or not banded).
     [[nodiscard]] std::uint32_t row_band(std::string_view regime) const {

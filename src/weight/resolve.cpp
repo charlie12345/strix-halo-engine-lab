@@ -122,6 +122,7 @@ WeightLoadPlan resolve_weight_load(const Registry& registry, const WeightLoadPol
     plan.storage = policy.target;
     plan.head_storage = policy.head_target();
     plan.gate_storage = policy.gate_target();
+    plan.scope = policy.scope;
     plan.reason = "unqualified weight load arm";
     if (decision) {
         plan.gate_v2_pass = decision->gate_v2_pass;

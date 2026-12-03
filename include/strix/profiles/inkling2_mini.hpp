@@ -491,7 +491,9 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
                "BF16 head (core::hip_screened_head::ResidentRescore, STRIX_HEAD_RESCORE=0 = v1 scores); greedy picks "
                "already ran the EXACT screened BF16 head. See kMiniSp4AttnGate",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"sp4t", "sp4t-head-v2"}, {"sp4t-attn", "sp4t-attention-head-v2"},
-                  {"sp4t-attn-gate", "sp4t-attention-gate-head-v2"}}}},
+                  {"sp4t-attn-gate", "sp4t-attention-gate-head-v2"},
+                  // Explicit repair arms (weight::AttentionScope, same governed pack): query/key BF16; global layers BF16.
+                  {"sp4t-attn-vo", "sp4t-attention-value-head-v2"}, {"sp4t-attn-local", "sp4t-attention-local-head-v2"}}}},
     attn::kHipDecodeWmmaLever,
     {.name = kMiniDecodeSplit, .env = "STRIX_INKLING_DECODE_SPLIT", .option = "",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,

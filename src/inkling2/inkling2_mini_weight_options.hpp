@@ -222,9 +222,12 @@ inline const weight::WeightLoadPolicy* mini_lowbit_head_policy(const profile::Re
     const weight::WeightLoadPolicy* policy = entry->value == "sp4t"             ? &kMiniSp4HeadPolicy
                                              : entry->value == "sp4t-attn"      ? &weight::kAttentionHeadSP4TPolicy
                                              : entry->value == "sp4t-attn-gate" ? &weight::kAttentionGateHeadSP4TPolicy
+                                             : entry->value == "sp4t-attn-vo"   ? &weight::kAttentionValueHeadSP4TPolicy
+                                             : entry->value == "sp4t-attn-local" ? &weight::kAttentionLocalHeadSP4TPolicy
                                                                                 : nullptr;
     if (policy == nullptr)
-        throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD must be 0, sp4t, sp4t-attn or sp4t-attn-gate");
+        throw std::invalid_argument(
+            "STRIX_INK_LOWBIT_HEAD must be 0, sp4t, sp4t-attn, sp4t-attn-gate, sp4t-attn-vo or sp4t-attn-local");
     if (!hip && !mini_lowbit_head_explicit(*entry)) return nullptr;
     return tier.profile == profile::Name::fast || tier.profile == profile::Name::turbo ? policy : nullptr;
 }
@@ -250,7 +253,7 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     const bool other_arm = options.qualify != nullptr || options.qualify_q8 || options.lowbit_turbo || options.disable_q8;
     if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
-    const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target()};
+    const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target(), policy->scope};
     const auto roles = profile::resolve_resident_weight_roles(mini_tensor_weights(tier, hip), pack, !explicit_arm);
     if (!roles.has_compact()) {
         std::cerr << "strix-weight-roles/v1 compact " << policy->id.name << " replaced by tensor head/attention roles\n";

@@ -425,6 +425,7 @@ struct CohortDecoder::StepScratch {
     std::vector<StepLane> step_lanes;
     StepPlan plan;
     bool decode_due_after_prefill = false;
+    std::optional<std::uint64_t> grouped_burst_through;  // newest admitted order when the first group ran
     std::vector<std::uint64_t> group;
     std::vector<std::uint32_t> others;
     std::vector<GroupCandidate> candidates;
@@ -542,6 +543,16 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.burst_admission =
         env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", config_.burst_admission ? 1U : 0U, 0U, 1U) != 0U;
+    if (config_.prompt_group.groups()) {
+        const auto group = backend_.prompt_group_capacity()
+            .for_schedule(config_.prompt_group_one_pass, config_.burst_admission);
+        if (group.members != 1U || group.burst_rows != 0U)
+            std::fprintf(stderr,
+                "strix-prefill-group/v1 members=%llu rows=%llu passes=%u burst_rows=%u burst=%u reason=%s\n",
+                static_cast<unsigned long long>(std::min<std::uint64_t>({group.members, config_.prompt_group.max_members, n})),
+                static_cast<unsigned long long>(std::min<std::uint64_t>(group.rows, config_.prompt_group.max_rows)),
+                group.passes, group.burst_rows, static_cast<unsigned>(config_.burst_admission), group.reason);
+    }
     // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());
@@ -1326,16 +1337,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // the backend's ForwardPromptRows rides in the decode round's forward; once riding, it rides to its end (its cuts
     // stay within the backend's limits). Riding lanes take no part in the prompt service below.
     const bool grouping = config_.prompt_group.groups();
-    auto capacity = grouping ? backend_.prompt_group_capacity() : PrefillGroupCapacity{};
-    if (config_.prompt_group_one_pass) {
-        capacity.passes = 1U;
-        capacity.burst_rows = 0U;
-    }
+    const auto capacity = grouping ? backend_.prompt_group_capacity()
+        .for_schedule(config_.prompt_group_one_pass, config_.burst_admission) : PrefillGroupCapacity{};
     const bool burst_window = capacity.burst_rows != 0U && capacity.members >= 2U;
     const bool group_before_ride = burst_window && config_.burst_admission &&
         std::none_of(lanes_.begin(), lanes_.end(), [](const auto& lane) {
             return lane && lane->prompt_left() == 0 && lane->decoded;
         });
+    const bool resident_burst = group_before_ride && capacity.burst_requires_admission;
+    if (!resident_burst) round.grouped_burst_through.reset();
     const ForwardPromptRows fwd = config_.forward_prompts && !config_.uniform_verify_windows
         ? backend_.forward_prompt_rows() : ForwardPromptRows{};
     const auto step_token_cap = config_.max_num_batched_tokens == 0U
@@ -1478,6 +1488,36 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool decode_due = std::exchange(round.decode_due_after_prefill, false) && !chunked_step &&
         !plan.decode_lanes.empty();
     if (decode_due) plan.prompt.clear();
+    const bool lane_decoding = !plan.decode_lanes.empty();
+    if (!lane_decoding) round.grouped_burst_through.reset();
+    const bool burst_follow = lane_decoding && std::ranges::all_of(step_lanes, [&](const StepLane& entry) {
+        return entry.prompt || !lanes_[entry.lane]->decoded;
+    });
+    const bool cold_burst_follow = resident_burst && burst_follow;
+    const auto in_burst = [&](const Lane& lane) {
+        return !cold_burst_follow || !round.grouped_burst_through || lane.order <= *round.grouped_burst_through;
+    };
+    bool injected = false;
+    if (!chunked_step && !decode_due && burst_follow && (cold_burst_follow || plan.prompt.empty()) &&
+        (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
+        // The cold row window keeps admission order independently of decode
+        // debt. Only lanes admitted when its first group ran may extend it.
+        std::optional<std::uint32_t> oldest;
+        for (const auto& entry : step_lanes) {
+            const auto& lane = *lanes_[entry.lane];
+            if (entry.prompt && in_burst(lane) && lane.prompt_start == 0U && lane.prompt_read == 0U &&
+                (!oldest || lane.order < lanes_[*oldest]->order))
+                oldest = entry.lane;
+        }
+        if (cold_burst_follow) {
+            plan.prompt.clear();
+            plan.overtaken.clear();
+        }
+        if (oldest) {
+            plan.prompt.push_back({*oldest, 0U});
+            injected = true;
+        }
+    }
     if (!fill_after_verify && !decode_due)
         for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
     auto& riders = round.riders;
@@ -1500,34 +1540,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     double prompt_ms = 0;
     std::uint64_t prompt_rows = 0;
     const bool token_limited = config_.max_num_batched_tokens != 0U;
-    const auto prompt_room = token_limited ? step_token_cap - static_cast<std::uint32_t>(plan.decode_lanes.size())
-                                          : step_token_cap;
+    // Lanes waiting on their very first decode do not spend anchors in a
+    // standalone burst pass. The accounting below defers their decode if needed.
+    const auto prompt_room = token_limited && (!resident_burst || chunked_step)
+        ? step_token_cap - static_cast<std::uint32_t>(plan.decode_lanes.size()) : step_token_cap;
     // Grouped prompts: when the planner's head is a whole short prompt, other whole short prompts that arrived after
     // it may share its pass (plan_prefill_group: arrival order, one route class, at most one slice of rows).
     auto& group = round.group;
     group.clear();
-    // Burst follow-up: lanes that hold only their prefill's first id (no decode pass ran yet) do not make the burst wait on
-    // the priced gap or the decoders' debt: with a multi-pass group capacity the waiting whole prompts of the burst run as
-    // one group work, so all lanes then decode together. Once any lane has run a decode pass the plan is the planner's.
-    const bool lane_decoding = std::any_of(step_lanes.begin(), step_lanes.end(), [](const StepLane& entry) { return !entry.prompt; });
-    const bool burst_follow = lane_decoding && std::all_of(step_lanes.begin(), step_lanes.end(), [&](const StepLane& entry) {
-        return entry.prompt || !lanes_[entry.lane]->decoded;
-    });
-    bool injected = false;  // the planner held the prompts for the decoders' debt: the oldest waiting prompt heads the group
-    if (!chunked_step && !decode_due && burst_follow && plan.prompt.empty() &&
-        (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
-        std::int64_t oldest = -1;
-        for (std::size_t i = 0; i < lanes_.size(); ++i) {
-            const auto& c = lanes_[i];
-            if (c && ride[i] == 0 && c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
-                (oldest < 0 || c->order < lanes_[static_cast<std::size_t>(oldest)]->order))
-                oldest = static_cast<std::int64_t>(i);
-        }
-        if (oldest >= 0) {
-            plan.prompt.push_back({static_cast<std::uint32_t>(oldest), 0U});
-            injected = true;
-        }
-    }
+    bool burst_tail = false;
     if (!plan.prompt.empty() && grouping) {
         const std::uint32_t head = plan.prompt.front().lane;
         const Lane& h = *lanes_[head];
@@ -1558,7 +1579,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 const auto& c = lanes_[i];
                 // A prefill burst also takes waiting prompts older than the head (the planner's short-first pick):
                 // they are served earlier, never later, than they would be alone
-                if (c && i != head && (config_.group_sampled_prompts || !c->sampler) && ride[i] == 0 &&
+                if (c && i != head && (config_.group_sampled_prompts || !c->sampler) && ride[i] == 0 && in_burst(*c) &&
                     c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
                     (head_first || c->order > h.order))
                     others.push_back(static_cast<std::uint32_t>(i));
@@ -1586,6 +1607,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, want));
             plan_prefill_group(candidates, policy, PrefillGroupCost{}, std::numeric_limits<double>::infinity(),
                                capacity, group);
+            // A final member can lack company after packing a burst into physical
+            // passes. Finish a whole eligible prompt from the same admitted burst.
+            const auto& first = candidates.front();
+            burst_tail = group.size() == 1U && group_window != 0U && resident_burst &&
+                round.grouped_burst_through && h.order <= *round.grouped_burst_through &&
+                h.whole && first.rows < policy.short_rows && first.rows <= policy.max_rows &&
+                first.rows <= capacity.member_rows && capacity.accepts(first.route_class);
+            if (burst_tail) plan.prompt.front().rows = first.rows;
             if (policy.route_lookahead != 0U) {
                 // Charge a waiting prompt once per group that actually bypasses it.
                 std::size_t next_member = 1;
@@ -1597,7 +1626,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             }
         }
     }
-    if (injected && group.size() <= 1U) plan.prompt.clear();  // no company: the planner's hold stands
+    if (injected && group.size() <= 1U && !burst_tail) plan.prompt.clear();
     // A backend failure of a prompt pass fails the lanes of that pass, as a failed verify does, and ends this step (no
     // first id is pending yet); a contract violation (std::logic_error) stays fatal after the cleanup.
     const auto fail_prompt = [&](auto indices, const std::exception& ex) {
@@ -1630,6 +1659,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             return;
         }
         prompt_ms = now_ms() - t0;
+        if (resident_burst && !round.grouped_burst_through) {
+            const auto newest = std::ranges::max_element(step_lanes, {}, &StepLane::order);
+            round.grouped_burst_through = newest->order;
+        }
         prompt_ms_ += prompt_ms;
         ++prefill_passes_;
         ++prompt_groups_;
@@ -1653,7 +1686,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         Lane& l = *lanes_[plan.prompt.front().lane];
         const std::uint64_t want = plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         bool over = false;  // no bit-safe cut fits the priced grant: the smallest bit-safe piece runs
-        prompt_rows = config_.prompt_slice_decoding == 0U
+        prompt_rows = burst_tail ? want : config_.prompt_slice_decoding == 0U
             ? prompt_slice_rows(want, units[0], l.prompt_left(), backend_.prompt_tail_rows())
             : piece_rows(l, want, full_slice, bounded_regime, gap_bounded, over);
         // A shared-prefix boundary already chose this call's exact size. A
@@ -1730,6 +1763,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         round.decode_due_after_prefill = true;
         plan.decode_lanes.clear();
     }
+    if (!plan.decode_lanes.empty()) round.grouped_burst_through.reset();
 
     // 2. Lone-lane speculation (CohortConfig::lane_speculation): while at most max_live requests are live, a greedy
     // decoding lane runs one speculator step (one verify + commit of its own) instead of the round; the ids go through

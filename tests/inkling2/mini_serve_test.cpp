@@ -1051,12 +1051,8 @@ void profile_parity() {
     set_cli_route_env(nullptr);
     {
         // Exercise the measured single-slot cell and the multislot record geometry through the service factory.
-        constexpr auto group_switch = "STRIX_INKLING_GROUP_TAPS_REFUSE";
-        constexpr auto live_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
-        constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
-        set_env(mixed_switch, nullptr);
-        set_env(group_switch, nullptr);
-        set_env(live_switch, nullptr);
+        set_env("STRIX_SERVE_MIXED_ROUNDS", nullptr);
+        set_env("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             for (const unsigned slots : {1U, 8U, 64U, 0U}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
@@ -1076,23 +1072,13 @@ void profile_parity() {
                 const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, 1U);
                 require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
                         "the singleton binding keeps its own selector");
-                mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered,
-                                         .draft_taps = mini::mini_serve_group_refuses_draft_taps(1U)};
+                mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered};
                 const auto* reason = mini::mini_group_refusal(group);
                 const auto group_policy = mini::mini_serve_prompt_group(loaded->prefill_rows,
                     [](const char*) { return std::string{}; });
                 require(group_policy.groups(), "every tier requests grouping for eligible BF16 prompts");
                 require(slots == 1U ? reason && std::string_view(reason) == "one-slot" : reason == nullptr,
-                        "HIP whole prompts can group with captured taps only when the slots allow a cohort");
-                set_env(group_switch, "1");
-                require(mini::mini_serve_group_refuses_draft_taps(1U), "explicit refusal restores the old tap guard");
-                set_env(group_switch, nullptr);
-                set_env(live_switch, "8");
-                require(mini::mini_serve_group_refuses_draft_taps(1U), "multi-lane speculation preserves its tap guard");
-                set_env(group_switch, "0");
-                require(!mini::mini_serve_group_refuses_draft_taps(1U), "explicit tap guard off wins");
-                set_env(group_switch, nullptr);
-                set_env(live_switch, nullptr);
+                        "HIP whole prompts can group when the slots allow a cohort");
             }
         }
     }

@@ -145,13 +145,6 @@ inline exec::CohortDecodeCapacity mini_hip_cohort_capacity(const MiniServeOption
     return {slots, slots};
 }
 
-// Under the HIP lone-lane policy, a prompt group has at least two live lanes and does not need drafter taps.
-// If it includes slot zero, the group marks that sequence's taps stale and a later lone tail uses lookup.
-inline bool mini_serve_group_refuses_draft_taps(std::uint32_t spec_limit) {
-    const bool refuse_by_default = serve::lane_speculation_max_live(spec_limit) > 1U;
-    return envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", refuse_by_default);
-}
-
 inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions& opt, unsigned slot_cap) noexcept {
     return {opt.context, opt.slots || slot_cap == 1U ? slot_cap : 0U};
 }

@@ -69,6 +69,15 @@ struct PrefillGroupCapacity {
     // An independent group window can exceed the solo slice during burst admission.
     // Once a lane has run decode, the ordinary decode-side prompt budget applies.
     std::uint32_t burst_rows = 0;
+    // A provisional one-pass window uses the existing burst admission switch.
+    bool burst_requires_admission = false;
+
+    [[nodiscard]] constexpr PrefillGroupCapacity for_schedule(bool one_pass, bool admit_burst) const noexcept {
+        auto capacity = *this;
+        if (one_pass) capacity.passes = 1U;
+        if (burst_requires_admission ? !admit_burst : one_pass) capacity.burst_rows = 0U;
+        return capacity;
+    }
 
     [[nodiscard]] bool accepts(std::uint32_t route) const noexcept {
         return members >= 2U && window_rows != 0U && (route & rejected_class_mask) == 0U;

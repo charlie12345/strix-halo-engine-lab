@@ -256,7 +256,6 @@ int prompt_group_gate() {
     if (refused([](auto& f) { f.compact_prompt_weights = true; }) != "compact-prompt-weights") return 35;
     if (refused([](auto& f) { f.integer_class = true; }) != "integer-prefill-class") return 36;
     if (refused([](auto& f) { f.narrow_expert_image = true; }) != "narrow-expert-image") return 37;
-    if (refused([](auto& f) { f.draft_taps = true; }) != "draft-taps") return 38;
     if (refused([](auto& f) { f.emits_first_route = false; f.integer_class = true; }) != "held-back-route") return 39;
     std::size_t total = 0;
     for (const auto n : packed({100U, 200U, 300U, 4000U, 17U, 1000U, 3500U}, 4096U)) total += n;

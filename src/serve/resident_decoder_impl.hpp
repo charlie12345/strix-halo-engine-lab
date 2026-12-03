@@ -476,10 +476,10 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
         reset_slot(slots[m]);
         validate_inputs(slots_.at(slots[m])->state(), prompts[m], {});
     }
-    // The grouped passes store no DSpark taps: a slot-0 member's plane stays short for this sequence (the lone lane
-    // then drafts lookup-only); a group means several live lanes, where no lane speculates.
-    taps_skip_group(slots);
     last_logit_rows_ = 0U;
+#if !defined(__HIPCC__)
+    split_score_rows_ = 0U;
+#endif
     pending_scores_ = {};  // every forward below rewrites hidden_ (a lone prefill drops it the same way)
     if (!group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * Model::hidden_width);
     backend_.programs().set_step_token(std::nullopt);
@@ -513,7 +513,7 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
         const auto hidden = hidden_.span().first(embeddings.size());
         backend_.set_packed_prompt_projections(sliced_prefill_group_);
         try {
-            Forward forward(backend_, workspace());
+            Forward forward(backend_, workspace(nullptr, GroupTapCapture::prefill));
             forward.append_batch(groups_, total, embeddings, hidden, [&] {
                 embed(pass_ids_, embeddings, total, ResidentAppendKind::prefill);
             }, [](ConstRows) {}, [] {});
@@ -2007,7 +2007,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     // The speculative continuation can consume the just-written taps. Only
     // drop tap nodes from programs with no writable tap row or continuation.
     const bool store_taps = !cheap_mixed_verify_ || tap_rows != 0U || draft_key != 0U;
-    Forward forward(backend_, workspace(nullptr, store_taps));
+    Forward forward(backend_, workspace(nullptr, store_taps ? GroupTapCapture::cohort : GroupTapCapture::disabled));
     serve::SpeculativeRoundGraph::Submission speculative{};
     const auto output = [&](const exec::CohortTableRow* resident_table = nullptr, bool device_only = false,
                             bool decide_prefix = true) {

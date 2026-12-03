@@ -248,7 +248,6 @@ struct MiniGroupFacts {
     bool compact_prompt_weights = false;  // compact weights serve prompt rows
     bool integer_class = false;           // a lossy integer prefill class is selected (HIP IU4, CUDA W4A4)
     bool narrow_expert_image = false;
-    bool draft_taps = false;
 };
 
 // Why grouped prompt prefill is off (nullptr: it may group). Same reasons and order on HIP and CUDA.
@@ -259,7 +258,6 @@ constexpr const char* mini_group_refusal(const MiniGroupFacts& facts) noexcept {
     if (facts.compact_prompt_weights) return "compact-prompt-weights";
     if (facts.integer_class) return "integer-prefill-class";
     if (facts.narrow_expert_image) return "narrow-expert-image";
-    if (facts.draft_taps) return "draft-taps";
     return nullptr;
 }
 

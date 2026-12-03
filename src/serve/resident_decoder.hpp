@@ -792,8 +792,8 @@ public:
     //    where that one is screened, else the full softcap head + greedy), read after the pass completed.
     //  - Score row r of the call is member r's last row (read_slot_logits(r)); a screened pick defers it like a lone pick.
     //  - Refused (capacity members 0) wherever a prompt row is not the EXACT BF16 row of the solo call: a per-chunk low-bit
-    //    arithmetic choice, compact prompt weights, the integer prefill class, a narrow expert image, DSpark taps, the
-    //    held-back route (Model::group_refusal; the same rule on HIP and CUDA).
+    //    arithmetic choice, compact prompt weights, the integer prefill class, a narrow expert image, or the held-back
+    //    route (Model::group_refusal; the same rule on HIP and CUDA). Prefill records the taps on every bound plane.
     // The incumbent route runs an integer prefill prompt alone (route class 2). The experimental sliced route admits
     // same-arithmetic prompts, including W4A4/IU4A4, into shared passes. Every member keeps its own state and final head row.
     void set_prompt_integer_rows(std::function<bool(std::uint64_t, std::uint64_t)> rule) {
@@ -810,7 +810,10 @@ public:
             return shape | (sliced_prefill_arithmetic_(rows, positions) << 2U);
         return shape | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
     }
-    void set_group_refuse_draft_taps(bool refuse) noexcept { group_refuse_draft_taps_ = refuse; }
+
+    void bind_group_tap_default(bool incumbent, unsigned lane_spec_limit) {
+        group_refuse_draft_taps_ = Model::refuse_group_taps(!incumbent || lane_speculation_max_live(lane_spec_limit) > 1U);
+    }
 
     [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity() const noexcept {
         serve::PrefillGroupCapacity capacity;
@@ -827,6 +830,12 @@ public:
         capacity.rejected_class_mask = sliced_prefill_group_ ? 1U : 1U | 2U;
         capacity.reason = sliced_prefill_group_ ? "sliced-prefill-rows" : "bf16-tile-rows";
         capacity.fast = sliced_prefill_group_;
+        // A whole-prompt burst up to the arena's row count fits in one physical pass.
+        // The sliced experiment can impose additional per-member cuts.
+        if (!sliced_prefill_group_ && prefill_rows_ / 2U > Model::group_solo_rows) {
+            capacity.burst_rows = prefill_rows_;
+            capacity.burst_requires_admission = true;
+        }
         return capacity;
     }
     void prefill_group_first(std::span<const unsigned> slots, std::span<const std::span<const unsigned>> prompts,
@@ -1766,11 +1775,15 @@ private:
         });
     }
 
-    [[nodiscard]] ForwardWorkspace workspace(const AppendState* state = nullptr, bool group_taps = true) {
+    enum class GroupTapCapture { disabled, cohort, prefill };
+
+    [[nodiscard]] ForwardWorkspace workspace(const AppendState* state = nullptr,
+                                              GroupTapCapture group_taps = GroupTapCapture::cohort) {
         const auto taps = state ? bound_draft_taps(state) : std::span<std::uint16_t>{};
         ForwardWorkspace work{activations_.span(), history_backup_.span(), kv_backup_.span(),
             taps, !taps.empty() && taps.data() != draft_taps_.data()};
-        if (group_taps && cohort_tap_rows_ != 0U) {
+        if ((group_taps != GroupTapCapture::disabled && cohort_tap_rows_ != 0U) ||
+            (group_taps == GroupTapCapture::prefill && !draft_taps_.span().empty())) {
             work.tap_owner = this;
             work.resolve_taps = [](void* owner, const AppendState* member) {
                 return static_cast<ResidentDecoder*>(owner)->bound_draft_taps(member);
@@ -2285,9 +2298,9 @@ private:
         facts.integer_class = backend_.integer_prefill() || (!sliced_prefill_group_ && !prompt_integer_rows_ &&
             (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected()));
         facts.narrow_expert_image = !sliced_prefill_group_ && weight_plan_.repacked_prompt_experts();
-        facts.draft_taps = !draft_taps_.span().empty() &&
-            (group_refuse_draft_taps_ ? *group_refuse_draft_taps_ : Model::refuse_group_taps());
-        return Model::group_refusal(facts);
+        if (const char* reason = Model::group_refusal(facts)) return reason;
+        if (group_refuse_draft_taps_ && (!draft_taps_.span().empty() || cohort_tap_rows_ != 0U)) return "draft-taps";
+        return nullptr;
     }
 
     void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only);
@@ -2384,7 +2397,7 @@ private:
     bool co_forward_decode_first_ = false;
     std::vector<std::size_t> co_forward_picks_;
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
-    std::optional<bool> group_refuse_draft_taps_;  // resolved at HIP server load
+    bool group_refuse_draft_taps_ = Model::refuse_group_taps(true);
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
     [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
     std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;

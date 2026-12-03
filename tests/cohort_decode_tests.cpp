@@ -2236,6 +2236,70 @@ void test_burst_admission() {
     std::cout << "burst admission: forwards " << widths[0].size() << " (off) -> " << widths[1].size() << " (on)\n";
 }
 
+void test_grouped_burst_before_decode() {
+    class BurstBackend final : public GroupCountBackend {
+    public:
+        using GroupCountBackend::GroupCountBackend;
+        bool prefill_emits_first() const override { return true; }
+        std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_[lane], vocab_); }
+        PrefillGroupCapacity prompt_group_capacity() const override {
+            return {.members = lanes_, .rows = 240U, .member_rows = 120U, .passes = 2U,
+                    .burst_rows = 120U, .burst_requires_admission = true};
+        }
+        PromptPieceRule prompt_piece_rule() const override { return {8U, 8U}; }
+        void prefill_group(std::span<const CohortPrompt> members) override {
+            check(members.size() == 3U || members.size() == 2U, "burst: packed whole members");
+            auto& lanes = groups.emplace_back();
+            for (const auto& member : members) lanes.push_back(member.lane);
+            CohortBackend::prefill_group(members);
+        }
+        std::vector<std::vector<std::uint32_t>> groups;
+    };
+
+    constexpr std::array lengths{40U, 39U, 41U};
+    for (const auto width : {8U, 32U, 64U}) {
+        std::vector<CohortRequest> requests;
+        for (std::uint32_t i = 0; i < width; ++i)
+            requests.push_back({i, std::vector<std::uint32_t>(lengths[i % lengths.size()], i + 1U), 4U, {}});
+        for (const bool burst : {false, true}) {
+            BurstBackend backend(width, width, 97U);
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.prompt_slice = 120U;
+            cfg.prompt_slice_decoding = 32U;
+            cfg.prompt_group_one_pass = true;
+            cfg.admission = QueueSelection::fifo;
+            cfg.prompt_order = PromptOrder::shortest;
+            cfg.prompt_share = 0.0;
+            cfg.max_num_batched_tokens = 120U;
+            cfg.burst_admission = burst;
+            cfg.exact_schedule = true;
+            CohortDecoder decoder(backend, cfg);
+            decoder.set_fake_clock(1.0);
+            for (const auto& request : requests) decoder.submit(request);
+            decoder.step();
+            check(decoder.live() == width && backend.widths.empty(), "burst: prompt pass admits all available slots");
+            decoder.run();
+            const auto results = decoder.take_finished();
+            check(results.size() == width && !backend.widths.empty(), "burst: each lane decodes and finishes");
+            for (const auto& result : results)
+                check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
+                      "burst: grouped and solo IDs match");
+            if (burst) {
+                check(std::ranges::all_of(backend.widths, [width](auto lanes) { return lanes == width; }),
+                      "burst: all admitted prompts, including a final singleton, start decode together");
+                check(backend.groups.size() == width / 3U + (width % 3U == 2U ? 1U : 0U),
+                      "burst: each pass uses its prompt row budget even with first IDs pending");
+                check(backend.groups.size() >= 2U && backend.groups[0] == std::vector<std::uint32_t>{1U, 0U, 2U} &&
+                          backend.groups[1] == std::vector<std::uint32_t>{3U, 4U, 5U},
+                      "burst: follow-up observes admission order even when decode owes no time");
+            } else {
+                check(backend.widths.front() < width, "burst off preserves prompt/decode interleaving");
+            }
+        }
+    }
+}
+
 // The constructor's checks are one shared function a launcher can call before device work (validate_prompt_pieces).
 void test_piece_validation() {
     const PromptPieceRule rule{16, 16};
@@ -2905,6 +2969,7 @@ int main() {
     test_bounded_slices_keep_forms();
     test_step_trace_changes_nothing();
     test_burst_admission();
+    test_grouped_burst_before_decode();
     test_gap_debt();
     test_gap_row_cost_floor();
     test_piece_validation();

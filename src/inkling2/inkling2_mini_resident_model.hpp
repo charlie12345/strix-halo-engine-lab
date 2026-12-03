@@ -108,7 +108,7 @@ struct MiniResidentModel {
 
     static constexpr float draft_embed_epsilon = 1e-6F;
     static bool dspark_row_window() { return envcfg::flag("STRIX_INK_DSPARK_ROW_WINDOW", false, EnvFlagMatch::exact); }
-    static bool refuse_group_taps() { return envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true); }
+    static bool refuse_group_taps(bool fallback) { return envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", fallback); }
     static bool serve_slot_tapes() { return envcfg::flag("STRIX_INKLING_SERVE_SLOT_TAPES", true); }
     static bool mixed_screened_head() { return envcfg::flag("STRIX_INKLING_MIXED_SCREENED_HEAD", true); }
     static bool served_head_wide() { return envcfg::flag("STRIX_INKLING_SERVED_HEAD_WIDE", true); }

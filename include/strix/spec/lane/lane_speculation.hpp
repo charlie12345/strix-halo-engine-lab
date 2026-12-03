@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/spec/cost/cost_table_cache.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/block/block_drafter.hpp"
 
@@ -23,6 +24,11 @@
 namespace strix::device { struct Visible; }
 
 namespace strix::serve {
+
+struct LaneDepthCalibration {
+    std::uint64_t vocabulary = 0;
+    CostTableKey key;
+};
 
 // Read one immutable C1 calibration for this target program and its named drafters.
 // The v1 text format starts with "strix-lane-depth-cost/v1". Subsequent lines are

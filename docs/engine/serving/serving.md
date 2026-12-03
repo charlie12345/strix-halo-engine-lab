@@ -134,6 +134,25 @@ and lets an incomplete calibration use the incumbent costs.
 The `strix-chain-startup-calibration/v1` line reports its source and elapsed
 time. These prices apply to greedy scalar chains under FAST.
 
+### Deterministic cohort round costs
+
+Inkling HIP FAST automatic managed drafts use frozen round prices at two to
+64 live decode lanes. With the listener open, the scheduler reads the shared
+cost-table cache or measures synthetic plain and drafted rounds on the admitted
+device before taking the first request.
+A quote includes proposal, target verification and commit. It covers the
+physical verify rows and passes measured at that depth. Inside a measured width
+band the selector uses the cheaper measured plain round and the draft quote
+from the upper width. Quotes apply in the context band calibrated at startup.
+Unpriced or unprofitable shapes use plain decode.
+Requests use these prices and verified prefix outcomes throughout serving.
+
+`STRIX_SERVE_ROUND_WORK_PRICING=0` restores the previous deterministic prices.
+`STRIX_SERVE_ROUND_WORK_COST` supplies explicit coefficients in priority over
+startup measurements. `STRIX_SERVE_ROUND_WORK_CALIBRATION_MS` sets the sampling
+budget in milliseconds (default 12000). The `strix-round-work-calibration/v1`
+and `strix-lane-cost/v1` receipts show the price source and round decisions.
+
 ## Grouped prompt prefill
 
 Waiting short prompts can share a pass when their solo arithmetic classes and

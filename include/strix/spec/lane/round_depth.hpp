@@ -123,6 +123,7 @@ public:
         Shape shape;
         double expected = 0.0;
         std::uint32_t verify_passes = 1U;
+        std::uint32_t verify_rows = 0U;  // physical rows across the planned passes
     };
     struct Choice {
         Shape shape;

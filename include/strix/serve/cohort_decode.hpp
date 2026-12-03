@@ -945,6 +945,9 @@ struct CohortConfig {
     // path is held and the decoding lanes take plain steps between the
     // prefill passes. Round drafts bind lazily at their first grant.
     bool admission_first_drafts = false;
+    // Use the startup depth calibration's device and program identity for
+    // frozen managed-round prices. Missing prices keep multi-lane decode plain.
+    bool calibrated_round_work = false;
     // Opt into receipt-based admission. An empty table uses the fixed schedule
     // at every width. STRIX_SERVE_QUALIFIED_SCHEDULE=0 disables the table.
     // Nullopt preserves callers that manage calibration themselves.
@@ -1119,7 +1122,7 @@ private:
     [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
-    void calibrate_startup_rounds();
+    void calibrate_startup_rounds(bool work_pricing = false);
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,

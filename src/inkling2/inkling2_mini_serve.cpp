@@ -347,6 +347,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.exact_schedule = opt.tier == profile::Name::standard;
     config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
     config.admission_first_drafts = lane_policy.admission_first;
+    config.calibrated_round_work = hip && config.deterministic_mixed_rounds;
     if (mixed_rounds && serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast())
         config.round_calibration_vocabulary = kVocabulary;
     if (mixed_rounds) {

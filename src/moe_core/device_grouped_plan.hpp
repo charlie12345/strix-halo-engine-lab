@@ -55,6 +55,12 @@ struct Args {
     unsigned* register_selected{};
 };
 
+inline constexpr unsigned kSparseAssignments = 64U;
+constexpr bool fits_sparse_decode(const Args& a) {
+    return a.rows != 0U && a.top_k != 0U && a.rows <= grouped_microscaled::kSparseDecodeRows &&
+           a.rows <= a.rows_per_tile && std::uint64_t{a.rows} * a.top_k <= kSparseAssignments;
+}
+
 // Number of launch descriptors sufficient for any routing of the chunk.
 constexpr unsigned tile_bound(unsigned rows, unsigned top_k, unsigned experts, unsigned rows_per_tile) {
     const auto assignments = std::uint64_t(rows) * top_k;
@@ -131,29 +137,19 @@ struct CsrPolicy {
     }
 };
 
-// One thread owns one assignment and, if present, one descriptor. The stream
-// dependency on completed CSR scatter makes both device-resident permutations
-// deterministic and avoids a host read of the number of live tiles.
 template<unsigned TopK>
-__global__ void materialize(Args a) {
-    if (*a.out.failure != 0U) return;
-    const unsigned assignment = blockIdx.x * blockDim.x + threadIdx.x;
-    if (assignment >= a.rows * TopK) return;
-    const unsigned row = a.csr.rows[assignment];
-    const unsigned slot = a.csr.slots[assignment];
+__device__ __forceinline__ void write_assignment(const Args& a, unsigned assignment,
+                                                 unsigned row, unsigned slot, unsigned expert) {
     const auto at = std::size_t(row) * TopK;
-    const unsigned expert = a.ids[at + slot];
     unsigned rank = 0U;
 #pragma unroll
     for (unsigned i = 0; i < TopK; ++i) rank += a.ids[at + i] < expert ? 1U : 0U;
     a.out.assignment_weights[assignment] = a.weights[at + slot];
     a.out.combine_rows[at + rank] = assignment;
+}
 
-    if (assignment >= *a.out.tile_count) return;
-    const unsigned expert_id = a.csr.experts[assignment];
-    const unsigned base = a.csr.begins[assignment];
-    const unsigned remaining = a.csr.offsets[expert_id + 1U] - base;
-    const unsigned count = remaining < a.rows_per_tile ? remaining : a.rows_per_tile;
+__device__ __forceinline__ void write_tile(const Args& a, unsigned assignment, unsigned expert_id,
+                                          unsigned base, unsigned count) {
     const auto& weights = a.matrices[expert_id];
     const auto hidden = a.workspace.hidden;
     const auto intermediate = a.workspace.intermediate;
@@ -165,6 +161,111 @@ __global__ void materialize(Args a) {
     a.out.down[assignment] = {weights.down, a.workspace.bf16 + activation_offset,
         a.workspace.fp32 + input_offset, intermediate, hidden, count};
 }
+
+// One thread owns one assignment and, if present, one descriptor. The stream
+// dependency on completed CSR scatter makes both device-resident permutations
+// deterministic and avoids a host read of the number of live tiles.
+template<unsigned TopK>
+__global__ void materialize(Args a) {
+    if (*a.out.failure != 0U) return;
+    const unsigned assignment = blockIdx.x * blockDim.x + threadIdx.x;
+    if (assignment >= a.rows * TopK) return;
+    const unsigned row = a.csr.rows[assignment];
+    const unsigned slot = a.csr.slots[assignment];
+    write_assignment<TopK>(a, assignment, row, slot, a.ids[std::size_t{row} * TopK + slot]);
+    if (assignment >= *a.out.tile_count) return;
+    const unsigned expert = a.csr.experts[assignment];
+    const unsigned base = a.csr.begins[assignment];
+    const unsigned remaining = a.csr.offsets[expert + 1U] - base;
+    write_tile(a, assignment, expert, base, remaining < a.rows_per_tile ? remaining : a.rows_per_tile);
+}
+
+#if defined(__HIPCC__)
+// At most 64 token-major assignments fit in two bit planes. An expert's
+// popcount gives its CSR length, and the popcount below an assignment gives
+// its source-order rank. The expert scan and descriptor writes need one CTA.
+template<unsigned Experts, unsigned TopK>
+__global__ __launch_bounds__(Experts < kSparseAssignments ? kSparseAssignments : Experts)
+void materialize_sparse(Args a) {
+    using Policy = CsrPolicy<Experts, TopK>;
+    constexpr unsigned kWaves = Experts / 32U;
+    __shared__ unsigned masks[2][Experts], starts[Experts], totals[2][kWaves], failure;
+    const unsigned t = threadIdx.x;
+    if (t < Experts) masks[0][t] = masks[1][t] = 0U;
+    if (t == 0U) failure = 0U;
+    __syncthreads();
+
+    const unsigned assignments = a.rows * TopK;
+    const unsigned row = t / TopK, slot = t % TopK;
+    const unsigned bit = 1U << (t & 31U);
+    unsigned expert = 0U;
+    if (t < assignments) {
+        expert = Policy::expert(a, row, slot);
+        bool unsafe = false;
+        bool invalid = Policy::template invalid<false>(a, row, slot, expert, Experts, unsafe);
+        const auto* ids = Policy::routes(a, row);
+#pragma unroll
+        for (unsigned i = 0; i < TopK; ++i) invalid |= i < slot && ids[i] == expert;
+        if (invalid) atomicOr(&failure, Policy::kInvalid | Policy::status(a, row));
+        else atomicOr(&masks[t / 32U][expert], bit);
+    }
+    __syncthreads();
+    if (failure != 0U) {
+        Policy::failure(a, t, failure, assignments, a.rows);
+        return;
+    }
+
+    unsigned n = 0U, count = 0U, tiles = 0U;
+    if (t < Experts) {
+        const unsigned lane = t & 31U, wave = t / 32U;
+        n = static_cast<unsigned>(__popc(masks[0][t]) + __popc(masks[1][t]));
+        count = core::ordered_reduce::wave_inclusive_scan(n, lane);
+        tiles = core::ordered_reduce::wave_inclusive_scan(static_cast<unsigned>(n != 0U), lane);
+        if (lane == 31U) {
+            totals[0][wave] = count;
+            totals[1][wave] = tiles;
+        }
+    }
+    __syncthreads();
+    if (t < Experts) {
+        for (unsigned w = 0; w < t / 32U; ++w) {
+            count += totals[0][w];
+            tiles += totals[1][w];
+        }
+        const unsigned start = count - n;
+        starts[t] = a.csr.offsets[t] = start;
+        if (n != 0U) {
+            const unsigned tile = tiles - 1U;
+            a.csr.touched[tile] = a.csr.experts[tile] = t;
+            a.csr.begins[tile] = start;
+            write_tile(a, tile, t, start, n);
+        }
+        if (t == Experts - 1U) {
+            a.csr.offsets[Experts] = a.csr.begins[tiles] = assignments;
+            *a.out.tile_count = tiles;
+            *a.out.failure = 0U;
+        }
+    }
+    __syncthreads();
+    if (t < assignments) {
+        const unsigned earlier = masks[t / 32U][expert] & (bit - 1U);
+        const unsigned lower_wave = t >= 32U ? masks[0][expert] : 0U;
+        const unsigned position = starts[expert] + static_cast<unsigned>(__popc(lower_wave) + __popc(earlier));
+        a.csr.rows[position] = row;
+        a.csr.slots[position] = slot;
+        write_assignment<TopK>(a, position, row, slot, expert);
+    }
+}
+
+template<unsigned Experts, unsigned TopK>
+inline hipError_t enqueue_sparse(const Args& a, hipStream_t stream) {
+    if (!fits(a) || a.experts != Experts || a.top_k != TopK || a.register_selected || !fits_sparse_decode(a))
+        return hipErrorInvalidValue;
+    constexpr unsigned threads = std::max(Experts, kSparseAssignments);
+    hipLaunchKernelGGL((materialize_sparse<Experts, TopK>), dim3(1), dim3(threads), 0, stream, a);
+    return hipGetLastError();
+}
+#endif
 
 template<unsigned Experts, unsigned TopK>
 using Planner = device_plan::PackedPlan<CsrPolicy<Experts, TopK>>;

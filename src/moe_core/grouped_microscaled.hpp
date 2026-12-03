@@ -356,7 +356,15 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
         return hipErrorInvalidValue;
     }
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
-    const auto requested = args.schedule == Schedule::histogram ? Schedule::automatic : args.schedule;
+    if (args.schedule == Schedule::sparse_decode && k64 && args.max_tile_rows != 0U &&
+        args.max_tile_rows <= kSparseDecodeRows && register_wmma::sparse_device()) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
+                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>)
+            return register_wmma::launch_decode<Binding, true>(args, stream);
+    }
+    const auto requested = args.schedule == Schedule::histogram || args.schedule == Schedule::sparse_decode
+        ? Schedule::automatic : args.schedule;
     switch (resolve_schedule(requested, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
     case Schedule::tall:
         if (!k64) return hipErrorInvalidValue;

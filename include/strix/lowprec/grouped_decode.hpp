@@ -12,9 +12,6 @@ namespace strix::lowprec {
 // candidate keeps the expert weight storage and uses the existing BF16 tile.
 inline constexpr std::string_view kGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v1";
 inline constexpr std::string_view kHipGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v2";
-inline constexpr std::string_view kGroupedBf16DecodeSlotPolicy = "grouped-bf16-expert-decode-slot-policy@1";
-// The first served load with a measured grouped BF16 win was C8.
-inline constexpr unsigned kHipGroupedBf16MinSlots = 8U;
 
 struct GroupedDecodeCapability {
     MatrixClass activation = MatrixClass::none;
@@ -22,20 +19,9 @@ struct GroupedDecodeCapability {
     unsigned max_rows = 0;
     bool register_wmma = false;
     bool includes_verify = false;
-    unsigned server_slots = 0;
 
-    // Both HIP slot bands keep target rows out of the unified prefill program,
-    // including the packed band whose target would otherwise inherit prefill arithmetic.
+    // The HIP target uses its grouped arithmetic even for singleton decode.
     [[nodiscard]] constexpr bool shares_prefill_program() const noexcept { return !includes_verify; }
-
-    // Bind once from the configured startup cap. A lone trailing request and
-    // all speculative window depths use the same target program as a full cohort.
-    [[nodiscard]] constexpr GroupedDecodeCapability bind_server_slots(unsigned slots) const noexcept {
-        if (!includes_verify || register_wmma) return *this;
-        if (slots < kHipGroupedBf16MinSlots)
-            return {.includes_verify = true, .server_slots = slots};
-        return {activation, min_rows, max_rows, false, true, slots};
-    }
 
     [[nodiscard]] constexpr bool uses_target_phase(bool decode, bool prefill) const noexcept {
         return includes_verify ? !prefill : decode;
@@ -43,10 +29,6 @@ struct GroupedDecodeCapability {
 
     [[nodiscard]] constexpr std::string_view identity() const noexcept {
         return includes_verify ? kHipGroupedBf16DecodeIdentity : kGroupedBf16DecodeIdentity;
-    }
-
-    [[nodiscard]] constexpr std::string_view slot_policy() const noexcept {
-        return server_slots != 0U ? kGroupedBf16DecodeSlotPolicy : std::string_view("off");
     }
 
     [[nodiscard]] constexpr bool admits_rows(unsigned rows) const noexcept {

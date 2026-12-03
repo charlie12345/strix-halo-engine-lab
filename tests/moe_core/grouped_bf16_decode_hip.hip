@@ -151,6 +151,43 @@ struct Fixture {
         }
     }
 
+    void reject_invalid_sparse_routes() const {
+        std::array<unsigned, Shape::top_k> picks{};
+        std::iota(picks.begin(), picks.end(), 0U);
+        std::array<float, Shape::top_k> scales{};
+        scales.fill(1.0F);
+        csr::Args args{
+            ids.data(), route_weights.data(), status.data(), 1U, Shape::top_k, Shape::experts,
+            Backend::rows_per_tile, matrices.data(),
+            {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
+            {weights.data(), combine.data(), gate_up.data(), down.data(), count.data(), failure.data(), kTiles},
+            {bf16.data(), fp32.data(), Shape::hidden, Shape::intermediate}};
+        const auto test = [&](unsigned expected_failure, unsigned status_bits) {
+            ids.upload(picks);
+            route_weights.upload(scales);
+            status.upload(std::span(&status_bits, 1U));
+            rows.poison();
+            count.poison();
+            failure.poison();
+            check(csr::enqueue_sparse<Shape::experts, Shape::top_k>(args, nullptr), "sparse CSR");
+            require(failure.download(1U)[0] == expected_failure &&
+                    count.download(1U)[0] == (expected_failure == 0U ? Shape::top_k : 0U),
+                    "sparse CSR failure and tile count", 1U, 0U);
+            if (expected_failure != 0U)
+                require(rows.download(1U)[0] == ~0U, "sparse CSR wrote a rejected plan", 1U, 0U);
+        };
+        picks[0] = picks[1];
+        test(2U, 0U);
+        picks[0] = Shape::experts;
+        test(2U, 0U);
+        picks[0] = 0U;
+        scales[0] = std::nanf("");
+        test(2U, 0U);
+        scales[0] = 1.0F;
+        test(6U, 4U);
+        test(0U, 0U);
+    }
+
     template<packed::MatrixFormat Format>
     Result run(std::span<const unsigned> arrival, gm::Schedule schedule = gm::Schedule::automatic,
                grouped::RegisterScales caches = {}) const {
@@ -261,6 +298,7 @@ void test(const Fixture& fixture, std::mt19937& rng) {
     std::array<csr::ExpertWeights, Shape::experts> experts{};
     for (unsigned e = 0; e < Shape::experts; ++e) experts[e] = {gate.at(e), down.at(e)};
     fixture.matrices.upload(experts);
+    fixture.reject_invalid_sparse_routes();
     const auto& device = strix::hip::arch::detail::current_device_caps();
     const bool native_register = strix::lowprec::hip_register_decode_capability(device.arch).register_wmma;
     std::optional<grouped::RegisterScaleBank> tables;
@@ -272,9 +310,10 @@ void test(const Fixture& fixture, std::mt19937& rng) {
     std::array<unsigned, Shape::max_rows> ordered{};
     std::iota(ordered.begin(), ordered.end(), 0U);
     // Include a multi-block CSR, a split expert and the transition to the tall schedule.
-    for (unsigned width : {1U, 8U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
+    for (unsigned width : {1U, 2U, 7U, 8U, 9U, 32U, 64U, 129U, 257U, Shape::max_rows}) {
         const auto rows = std::span(ordered).first(width);
         const auto reference = fixture.run<Format>(rows);
+        compare(reference, fixture.run<Format>(rows, gm::Schedule::sparse_decode), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::staged), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::narrow), rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::tall), rows);
@@ -286,18 +325,18 @@ void test(const Fixture& fixture, std::mt19937& rng) {
         }
         auto permuted = std::vector<unsigned>(rows.begin(), rows.end());
         std::shuffle(permuted.begin(), permuted.end(), rng);
-        compare(reference, fixture.run<Format>(permuted), permuted);
+        compare(reference, fixture.run<Format>(permuted, gm::Schedule::sparse_decode), permuted);
         if (native_register)
             compare(reference, fixture.run<Format>(permuted, gm::Schedule::histogram, cache), permuted);
         // Keep the selected rows and replace the rest of the batch.
         for (unsigned row : {0U, width / 2U, width - 1U}) {
             if (width == 1U) break;
             const std::array single{row};
-            compare(reference, fixture.run<Format>(single), single);
+            compare(reference, fixture.run<Format>(single, gm::Schedule::sparse_decode), single);
         }
         if (width > 8U) {
             const std::span<const unsigned> subset{permuted.data() + width - 8U, 8U};
-            compare(reference, fixture.run<Format>(subset), subset);
+            compare(reference, fixture.run<Format>(subset, gm::Schedule::sparse_decode), subset);
         }
         std::printf("grouped BF16 %s rows=%u PASS\n",
                     Format == packed::MatrixFormat::nvfp4 ? "NVFP4" : "MXFP8", width);

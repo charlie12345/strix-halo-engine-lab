@@ -75,16 +75,14 @@ def main():
             if not line.startswith("strix-wide-moe-width/v1 "):
                 continue
             fields = dict(field.split("=", 1) for field in line.split()[1:])
-            if fields["policy"] != "grouped-bf16-expert-decode-slot-policy@1":
-                raise RuntimeError(f"unexpected expert policy: {line}")
             widths.add(int(fields["rows"]))
             routes.add(fields["arithmetic"])
         if 1 not in widths or not any(rows > 1 for rows in widths):
             raise RuntimeError(f"no evidence of both a lone and co-batched pass: {sorted(widths)}")
-        if max(args.widths) >= 8 and max(widths) < 8:
-            raise RuntimeError(f"no pass crossed the old eight-row threshold: {sorted(widths)}")
-        if len(routes) != 1:
-            raise RuntimeError(f"expert program changed with the pass: {sorted(routes)}")
+        if max(args.widths) > 8 and max(widths) <= 8:
+            raise RuntimeError(f"no pass crossed the eight-row schedule boundary: {sorted(widths)}")
+        if routes != {"grouped-bf16-expert-decode-v2"}:
+            raise RuntimeError(f"unexpected expert arithmetic across passes: {sorted(routes)}")
         print(json.dumps(dict(physical_widths=sorted(widths), arithmetic=sorted(routes))), file=evidence)
     print(f"PASS permuted arrival and different widths, {len(reference)} request IDs compared")
 

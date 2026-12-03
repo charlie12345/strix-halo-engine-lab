@@ -48,7 +48,16 @@ enum class Decode : std::uint8_t { reference, shift };
 // resolve_schedule below. register_decode: HIP wave32 M16/M32 decode with an A-only LDS stage and in-register B.
 // It preserves grouped BF16 tile bits. Choosing grouped BF16 in place of packed R1 is a FAST numerical change.
 // histogram: gated register decode, with the staged narrow body below the calibrated crossover.
-enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode, histogram };
+// sparse_decode: use the singleton-to-M8 HIP schedule where supported, otherwise automatic. The BF16 K16 chain
+// is identical. The resident dispatcher also uses a one-block CSR for plans in this schedule's sparse regime.
+enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode, histogram, sparse_decode };
+
+inline constexpr unsigned kSparseDecodeRows = 8U;
+
+constexpr Schedule hip_target_schedule(bool grouped, bool histogram) {
+    if (!grouped) return Schedule::automatic;
+    return histogram ? Schedule::histogram : Schedule::sparse_decode;
+}
 
 // The first two histogram bins count experts with one or two assignments.
 // A zero crossover has no calibration. Sparse experts must be a minority

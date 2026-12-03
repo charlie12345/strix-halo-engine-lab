@@ -101,14 +101,14 @@ inline int run_grouped_moe_slot_gate(const char* checkpoint, const std::filesyst
     const auto caps = lowprec::grouped_decode_capability(
         lowprec::capabilities(lowprec::device_for_gfx(properties.gcnArchName)));
     if (caps.min_rows == 0U) throw std::invalid_argument("grouped MoE slot gate requires RDNA3 or RDNA3.5");
-    const auto selected = grouped_gate_candidate(arm) ? caps.bind_server_slots(slots)
+    const auto selected = grouped_gate_candidate(arm) ? caps
                                                      : lowprec::GroupedDecodeCapability{};
     MiniResidentDecoder decoder(checkpoint, context, std::min(context, 512U), true, false,
         weight::kBf16WeightStorage, 0U, false, width, 0U, nvfp4, false, false, {}, width, false, true);
     decoder.set_wide_served_rows(true);
     decoder.keep_prefill_grouped();
     decoder.set_wide_grouped_decode(selected);
-    std::cerr << "grouped MoE gate slots=" << slots << " rows=" << width << " policy=" << selected.slot_policy()
+    std::cerr << "grouped MoE gate slots=" << slots << " rows=" << width
               << " arithmetic=" << (selected.min_rows == 0U ? "packed-r1" : selected.identity()) << '\n';
     return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
 }

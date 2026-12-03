@@ -32,10 +32,8 @@ public:
         seen.set(rows);
 
         const std::string_view identity = grouped ? capability.identity() : packed ? "packed-r1" : "grouped-bf16-auto";
-        std::fprintf(stderr, "strix-wide-moe-width/v1 phase=%s rows=%u arithmetic=%s policy=%s "
-                             "grouped_min_rows=%u server_slots=%u\n",
-                     decode ? "decode" : "verify", rows, identity.data(), capability.slot_policy().data(),
-                     capability.min_rows, capability.server_slots);
+        std::fprintf(stderr, "strix-wide-moe-width/v1 phase=%s rows=%u arithmetic=%s grouped_min_rows=%u\n",
+                     decode ? "decode" : "verify", rows, identity.data(), capability.min_rows);
     }
 
 private:
@@ -82,7 +80,7 @@ private:
 
     Schedule schedule(const serve::CohortVerifyWork& work, std::size_t solo_passes, unsigned solo_rows) const {
         if (capability_.min_rows == 0U)
-            return {incumbent_, capability_.server_slots != 0U ? "packed-slot-band" : "disabled"};
+            return {incumbent_, "disabled"};
         if (work.passes == 0U && solo_passes == 0U) return {"unreported", "target-pass-unreported"};
         const bool register_wmma = capability_.register_wmma;
         if (!supported_) return {incumbent_, "weight-format", register_wmma};

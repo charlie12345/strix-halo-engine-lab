@@ -87,6 +87,8 @@ struct HipBackend {
     using Planner = device_grouped::Planner<Experts, TopK>;
     template<unsigned Experts, unsigned TopK>
     static constexpr auto materialize = device_grouped::enqueue<Experts, TopK>;
+    template<unsigned Experts, unsigned TopK>
+    static constexpr auto materialize_sparse = device_grouped::enqueue_sparse<Experts, TopK>;
     // Rotated integer A4W4 operand class (moe_core/grouped_iu4a4.hpp; iu4 WMMA).
     static constexpr auto launch_iu4a4 = grouped_iu4a4::launch;
     static constexpr bool small_form = true;  // grouped_microscaled::Form::small_f16
@@ -1095,8 +1097,14 @@ inline typename Backend::Status enqueue_resident(
         return status_at("projection geometry or workspace admission", Backend::invalid_value);
 
 #if defined(__HIPCC__)
+    [[maybe_unused]] bool sparse_plan = false;
     if constexpr (requires { Backend::register_decode; }) {
         constexpr unsigned k64 = grouped_microscaled::kRegisterDecodeStageK;
+        sparse_plan = schedule == grouped_microscaled::Schedule::sparse_decode &&
+            !iu4.images && !native_mxfp8 && !block_scaled_decode &&
+            activations == grouped_w4a4::Activations::bf16 && form == grouped_microscaled::Form::bf16_tile &&
+            Config::hidden % k64 == 0U && Config::intermediate % k64 == 0U &&
+            device_grouped::fits_sparse_decode(args) && grouped_microscaled::register_wmma::sparse_device();
         if (schedule == grouped_microscaled::Schedule::histogram &&
             Config::hidden % k64 == 0U && Config::intermediate % k64 == 0U &&
             rows >= grouped_microscaled::kMinRegisterRowsPerExpert) {
@@ -1131,7 +1139,15 @@ inline typename Backend::Status enqueue_resident(
     }
     auto status = select(logits, bias, route, rows, stream);
     if (status != Backend::success) return status_at("expert routing", status);
-    status = Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
+    status = [&] {
+#if defined(__HIPCC__)
+        if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; }) {
+            if (sparse_plan)
+                return Backend::template materialize_sparse<Config::experts, Config::top_k>(args, stream);
+        }
+#endif
+        return Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
+    }();
     if (status != Backend::success) return status_at("CSR materialization", status);
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
         if (projection_override) {

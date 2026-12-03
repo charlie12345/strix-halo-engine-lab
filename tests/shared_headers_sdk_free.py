@@ -120,6 +120,8 @@ NATIVE_HEADERS = {
     "src/core/hc_lane_chain.hpp",
     "src/core/hc_packed_rows.hpp",
     "src/core/hip_bf16_embedding_rows.hpp",
+    "src/core/hip_block_arrival.hpp",  # HIP block-arrival counters of the grouped microscaled MoE kernels.
+    "src/core/microscaled_pretile.hpp",  # host N128 pretile plan + its HIP staging body (__HIPCC__ only).
     "src/core/hip_host_ready.hpp",
     "src/core/hip_row_compaction.hpp",  # HIP staging copies of the tensor-parallel state compaction.
     "src/core/hip_screened_head.hpp",

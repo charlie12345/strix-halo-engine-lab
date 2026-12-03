@@ -2,6 +2,7 @@
 
 #include "strix/dist/run_ahead.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/cohort_host_timing.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -45,8 +46,8 @@ public:
     using Forward = std::function<void()>;
 
     template <class Prepare>
-    explicit DecodeOverlap(Prepare& prepare, bool advance_greedy = false) noexcept
-        : advance_greedy_(advance_greedy), context_(std::addressof(prepare)), prepare_([](void* context) noexcept {
+    explicit DecodeOverlap(Prepare& prepare, bool advance_greedy = false, CohortHostStep* timing = nullptr) noexcept
+        : timing_(timing), advance_greedy_(advance_greedy), context_(std::addressof(prepare)), prepare_([](void* context) noexcept {
               (*static_cast<Prepare*>(context))();
           }) {
         static_assert(std::is_nothrow_invocable_v<Prepare&>);
@@ -56,7 +57,10 @@ public:
     DecodeOverlap& operator=(const DecodeOverlap&) = delete;
 
     void prepare_next() noexcept {
-        if (const auto prepare = std::exchange(prepare_, nullptr)) prepare(context_);
+        if (const auto prepare = std::exchange(prepare_, nullptr)) {
+            if (timing_) timing_->first_submit = CohortHostStep::now();
+            prepare(context_);
+        }
     }
 
     [[nodiscard]] bool prepared() const noexcept { return prepare_ == nullptr; }
@@ -97,6 +101,7 @@ private:
     };
     static inline thread_local const StreamBinding* stream_binding_ = nullptr;
 
+    CohortHostStep* timing_;
     bool advance_greedy_;
     void* context_;
     void (*prepare_)(void*) noexcept;

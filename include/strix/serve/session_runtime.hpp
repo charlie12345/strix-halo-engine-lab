@@ -234,6 +234,23 @@ public:
     // already-published peer commits. Family supplies stop/commit semantics.
     bool publish(session::KvHandle, std::span<const std::uint32_t>, bool deliver = true,
                  bool propagate_callback_error = false);
+    // A native request may borrow this handle for its owner-thread callbacks
+    // until completion. Admission validates the lease and the raw ticket route.
+    class RawOutput {
+    public:
+        [[nodiscard]] explicit operator bool() const noexcept { return ticket_ != nullptr; }
+        [[nodiscard]] bool cancelled() const noexcept { return ticket_->cancelled(); }
+        bool publish(std::uint64_t prompt_tokens, std::span<const std::uint32_t>) const;
+
+    private:
+        friend class SessionRuntime;
+        RawOutput(GenerationTicket* ticket, GenerationStats* stats, std::string* error)
+            : ticket_(ticket), stats_(stats), error_(error) {}
+        GenerationTicket* ticket_;
+        GenerationStats* stats_;
+        std::string* error_;
+    };
+    [[nodiscard]] RawOutput bind_raw_output(session::KvHandle);
     // Owner-thread native callback. Retired/foreign generations are cancelled;
     // never borrow a raw ticket beyond the activation call or observe its reuse.
     [[nodiscard]] bool ticket_cancelled(session::KvHandle) const noexcept;

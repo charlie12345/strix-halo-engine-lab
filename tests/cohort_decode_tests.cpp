@@ -3238,6 +3238,95 @@ private:
     std::array<std::uint32_t, 2> pick_{};
 };
 
+class WindowOverlapBackend final : public FakeBackend {
+public:
+    WindowOverlapBackend() : FakeBackend(2U, 8U, 23U) {}
+    bool supports_decode_overlap() const override { return true; }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        overlap.bind(current_, forward);
+    }
+    bool device_drafts() const override { return true; }
+    void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& ids,
+                 std::vector<double>& probability) override {
+        auto sequence = ctx_.at(lane);
+        check(!sequence.empty(), "window has a prompt");
+        sequence.push_back(pending_.at(lane));
+        for (std::uint32_t r = 0; r < room; ++r) {
+            const auto greedy = next_id(sequence, 23U);
+            const auto id = r < lane + 1U ? greedy : (greedy + 1U) % 23U;
+            ids.push_back(id);
+            probability.push_back(1.0);
+            sequence.push_back(id);
+        }
+    }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> picks) override {
+        if (current_) current_->prepare_next();
+        for (const auto& group : groups) {
+            check(group.position == ctx_.at(group.lane).size(), "window reuse keeps the committed frontier");
+            window_rows.at(group.lane) = group.rows;
+        }
+        FakeBackend::verify(groups, tokens, picks);
+        for (const auto& group : groups)
+            std::ranges::copy(picks.subspan(group.offset, group.rows), staged_.at(group.lane).begin());
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        for (std::size_t k = 0; k < keep.size(); ++k) {
+            const auto lane = window_.at(k).first;
+            pending_.at(lane) = staged_.at(lane).at(keep[k] - 1U);
+            if (keep[k] > 1U && keep[k] < window_rows.at(lane)) ++partial;
+        }
+        FakeBackend::commit(keep);
+    }
+    void release(std::uint32_t lane) override {
+        committed.at(lane) = ctx_.at(lane);
+        FakeBackend::release(lane);
+    }
+
+    std::array<std::uint32_t, 2> pending_{2U, 8U};
+    std::array<std::vector<std::uint32_t>, 2> committed;
+    unsigned partial = 0;
+
+private:
+    DecodeOverlap* current_ = nullptr;
+    std::array<std::uint32_t, 2> window_rows{};
+    std::array<std::array<std::uint32_t, 8>, 2> staged_{};
+};
+
+void test_window_overlap() {
+    WindowOverlapBackend backend;
+    CohortConfig config;
+    config.max_draft = 3U;
+    config.uniform_verify_windows = true;
+    config.context_draft = false;
+    config.learn_cost = false;
+    CohortDecoder decoder(backend, config);
+    const std::array<CohortRequest, 2> requests{CohortRequest{1U, {1U, 2U}, 25U, {}},
+                                                CohortRequest{2U, {3U, 8U}, 25U, {}}};
+    for (const auto& request : requests) decoder.submit(request);
+    bool previous_window = false, reused_window = false;
+    while (!decoder.idle()) {
+        CohortHostStep timing;
+        decoder.step(0U, &timing);
+        if (previous_window && timing.reused != 0U) reused_window = true;
+        previous_window = timing.rows > timing.lanes;
+        if (timing.prepared)
+            check(timing.verify_start <= timing.first_submit && timing.first_submit <= timing.verify_end,
+                  "window receipt timestamps bracket submission");
+    }
+    const auto results = decoder.take_finished();
+    check(results.size() == requests.size() && backend.partial != 0U, "window fixture verified partial prefixes");
+    check(reused_window == (host_pipeline_enabled() && strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE")),
+          "reuse metadata after a partial prefix");
+    for (const auto& result : results) {
+        const auto lane = static_cast<std::size_t>(result.id - 1U);
+        const auto expected = solo(requests.at(lane), 23U);
+        auto state = requests.at(lane).prompt;
+        state.insert(state.end(), expected.begin(), expected.end() - 1);
+        check(result.ids == expected && backend.committed.at(lane) == state, "window overlap keeps IDs and state");
+    }
+}
+
 void test_decode_overlap() {
     OverlapBackend backend;
     CohortConfig config;
@@ -3316,6 +3405,7 @@ int main(int argc, char** argv) {
     }
     test_spec_round_receipt();
     test_decode_overlap();
+    test_window_overlap();
     test_lane_spec_regime();
     test_deterministic_mixed_rounds();
     test_proposal_depth();

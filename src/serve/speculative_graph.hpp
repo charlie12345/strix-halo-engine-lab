@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/serve/cohort_host_timing.hpp"
 #include "core/pointwise.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/serve/speculative_lookahead.hpp"
@@ -88,6 +89,7 @@ public:
     }
 
     void wait() const {
+        const CohortHostTimingScope::ReplyWait timing;
 #if defined(__HIPCC__)
         device::native::check(hipEventSynchronize(event_), "receive speculative reply");
 #else

@@ -1950,6 +1950,23 @@ private:
         return reserve_decode_advance_pages(async_rows_, 0U);
     }
 
+    // The current pick-only reply needs neither history snapshots nor a
+    // valid successor position. Reuse the mailbox even when forward advance
+    // is declined (e.g. at the output limit or with model taps retained).
+    [[nodiscard]] bool reserve_decode_reply(std::span<const unsigned> slots) {
+        if (!host_pipeline_enabled() || slots.size() < 2U || !backend_.programs().has_decode_overlap())
+            return false;
+        async_rows_.clear();
+        for (const auto slot : slots) async_rows_.push_back({slot, 0U, {}});
+        if (!async_decode_.reserve(async_rows_, backend_.programs().decode_status_capacity())) return false;
+        try {
+            greedy_.reserve_device_only();
+        } catch (const std::exception&) {
+            return false;
+        }
+        return true;
+    }
+
     enum class DecodeAdvance { current, submit, roll };
     using DecodeAdvanceInput = AdvanceDecodeRows<core::ResidentGreedy::DevicePicks>;
 

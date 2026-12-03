@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/serve/cohort_host_timing.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/serve/device_side_stream.hpp"
 
@@ -103,6 +104,7 @@ public:
             // Wait for this reply, including mapped picks, even when compute
             // has already been submitted beyond the recorded event.
             const device::native::TransferWait wait;
+            const CohortHostTimingScope::ReplyWait timing;
             device::native::check(STRIX_SERVE_RT(EventSynchronize)(event_), "wait for decode reply");
         } catch (...) {
             drain_on_error();

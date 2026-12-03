@@ -313,6 +313,8 @@ public:
     // Engine side. Progress replaces the snapshot without allocating or waking the HTTP thread.
     void report_progress(GenerationProgress progress);
     bool publish(std::span<const std::uint32_t> tokens);
+    // Ordinary cohort output: make decode progress and the IDs visible together.
+    bool publish_decode(std::uint64_t prompt_tokens, std::span<const std::uint32_t> tokens);
     void finish(GenerationStats stats, std::string error = {});
     // Waiting jobs ahead; running jobs do not contribute. The immutable submission
     // snapshot is safe to expose even if the engine takes the job before headers.
@@ -324,9 +326,14 @@ public:
     std::atomic<std::uint64_t> queue_position_{0};
 private:
     void notify();
+    bool publish_impl(std::span<const std::uint32_t>, std::optional<std::uint64_t> prompt_tokens);
+    [[nodiscard]] bool has_tokens() const noexcept { return staged_count_ != 0U || !pending_.empty(); }
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::uint32_t> pending_;
+    // Ordinary replies fit while the consumer keeps up. A slow reader spills into pending_ in order.
+    std::array<std::uint32_t, 16> staged_ids_;
+    std::size_t staged_count_ = 0;
     bool trace_emissions_ = false;
     std::vector<TokenEmission> token_emissions_;
     std::shared_ptr<GenerationOutput> output_;

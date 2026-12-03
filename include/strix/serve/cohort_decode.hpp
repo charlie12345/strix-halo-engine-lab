@@ -68,6 +68,7 @@ struct RankState;
 namespace strix::serve {
 
 class DecodeOverlap;
+struct CohortHostStep;
 
 // Output consumers select the score, sampler or pick epilogue for a lane.
 enum class CohortOutput : std::uint8_t { greedy, scores, sampled };
@@ -1004,7 +1005,7 @@ public:
     // Passes an engine control message to the backend now, between steps (CohortBackend::control).
     void control(std::span<const std::uint32_t> words);
     [[nodiscard]] bool idle() const noexcept;  // nothing queued or running
-    void step(std::uint64_t external_queued = 0U);  // one scheduler step; the outer admission queue may hold work
+    void step(std::uint64_t external_queued = 0U, CohortHostStep* timing = nullptr);
     void run();                               // steps until idle
     std::vector<CohortResult> take_finished();
 

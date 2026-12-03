@@ -1,8 +1,10 @@
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/cohort_host_timing.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <locale>
@@ -76,6 +78,41 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
 
 } // namespace
 
+struct CohortSession::HostTiming {
+    std::array<CohortHostStep, 512> rows{};
+    std::size_t used = 0, dropped = 0;
+
+    void flush() {
+        for (std::size_t i = 0; i < used; ++i) {
+            const auto& r = rows[i];
+            const auto ns = [](std::int64_t value) { return static_cast<long long>(value); };
+            const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+            std::fprintf(stderr,
+                "strix-cohort-host/v1 step=%llu lanes=%zu rows=%zu score_lanes=%zu native_lanes=%zu "
+                "prompt_rows=%llu admitted=%zu finished=%u "
+                "turn_start_ns=%lld step_start_ns=%lld admission_end_ns=%lld proposal_start_ns=%lld "
+                "proposal_end_ns=%lld plan_end_ns=%lld verify_start_ns=%lld first_submit_ns=%lld "
+                "verify_end_ns=%lld decision_end_ns=%lld commit_end_ns=%lld output_start_ns=%lld "
+                "output_end_ns=%lld step_end_ns=%lld turn_end_ns=%lld readback_ns=%lld waits=%u mailbox_waits=%u "
+                "draft_jobs=%zu prepared=%u reused=%zu advance_allowed=%u published=%zu output_calls=%zu "
+                "passes=%u replays=%u captures=%u h2d_bytes=%llu d2h_bytes=%llu pipeline=%u\n",
+                count(r.step), r.lanes, r.rows, r.score_lanes, r.native_lanes, count(r.prompt_rows), r.admitted, r.finished,
+                ns(r.turn_start), ns(r.step_start), ns(r.admission_end), ns(r.proposal_start), ns(r.proposal_end),
+                ns(r.plan_end), ns(r.verify_start), ns(r.first_submit), ns(r.verify_end), ns(r.decision_end),
+                ns(r.commit_end), ns(r.output_start), ns(r.output_end), ns(r.step_end), ns(r.turn_end),
+                ns(r.readback_ns), r.waits, r.mailbox_waits, r.draft_jobs, unsigned{r.prepared}, r.reused,
+                unsigned{r.advance_allowed}, r.published, r.output_calls, r.passes, r.replays, r.captures, count(r.h2d_bytes), count(r.d2h_bytes),
+                unsigned{host_pipeline_enabled()});
+        }
+        if (dropped) std::fprintf(stderr, "strix-cohort-host/v1 dropped=%zu\n", dropped);
+        used = dropped = 0;
+    }
+};
+
+CohortSession::~CohortSession() {
+    if (host_timing_) host_timing_->flush();
+}
+
 CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, CohortConfig config,
                              CohortSessionHooks session_hooks)
     : queue_(queue), backend_(backend), owner_(std::move(session_hooks)), slots_(std::min(backend.lanes(), backend.rows_per_round())),
@@ -148,6 +185,7 @@ void CohortSession::configure_api(ApiConfig& config) const {
                                  gather = owner_.arrival_gather, prefill = std::move(prefill)](Json& value) {
         if (sampling) sampling(value);
         value.set("scheduler", "cohort");
+        value.set("host_pipeline", Json(host_pipeline_enabled()));
         value.set("arrival_gather_us", static_cast<std::uint64_t>(slots > 1U ? gather.count() : 0));
         value.set("prefill_group", prefill);
         value.set("batch_decode", Json(slots > 1U));
@@ -332,6 +370,15 @@ void CohortSession::turn(SessionRuntime& owner) {
     // The listener has opened before the owner runs. Publish the table at
     // this idle boundary, before taking the first queued request.
     cohort_.calibrate_startup();
+    CohortHostStep* timing = nullptr;
+    if (host_step_timing_enabled()) {
+        if (!host_timing_) host_timing_ = std::make_unique<HostTiming>();
+        if (host_timing_->used < host_timing_->rows.size()) {
+            timing = &host_timing_->rows[host_timing_->used];
+            *timing = {};
+            timing->turn_start = CohortHostStep::now();
+        }
+    }
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
@@ -360,17 +407,26 @@ void CohortSession::turn(SessionRuntime& owner) {
                 continue;
             }
             requests_.emplace(request.id, handle);
-            request.cancelled = [&owner, handle] { return owner.ticket_cancelled(handle); };
             const auto prompt_size = static_cast<std::uint64_t>(request.prompt.size());
             request.prefilled = [&owner, handle, prompt_size](std::uint64_t rows) {
                 owner.publish_progress(handle, {GenerationPhase::prefill, rows, 0U, prompt_size});
             };
-            request.publish = [&owner, handle, prompt_size](std::span<const std::uint32_t> ids) {
-                owner.publish_progress(handle, {GenerationPhase::decode, prompt_size, 0U, prompt_size});
-                return owner.publish(handle, ids);
-            };
+            const auto raw = host_pipeline_enabled() ? std::optional(owner.bind_raw_output(handle)) : std::nullopt;
+            if (raw && *raw) {
+                request.cancelled = [output = *raw] { return output.cancelled(); };
+                request.publish = [output = *raw, prompt_size](std::span<const std::uint32_t> ids) {
+                    return output.publish(prompt_size, ids);
+                };
+            } else {
+                request.cancelled = [&owner, handle] { return owner.ticket_cancelled(handle); };
+                request.publish = [&owner, handle, prompt_size](std::span<const std::uint32_t> ids) {
+                    owner.publish_progress(handle, {GenerationPhase::decode, prompt_size, 0U, prompt_size});
+                    return owner.publish(handle, ids);
+                };
+            }
             owner.notify_admitted(handle);
             cohort_.submit(std::move(request));
+            if (timing) ++timing->admitted;
         }
     };
     admit();
@@ -383,10 +439,12 @@ void CohortSession::turn(SessionRuntime& owner) {
             admit();
         }
     }
-    if (!cohort_.idle()) {
+    const bool ran_step = !cohort_.idle();
+    if (ran_step) {
         if (owner_.scheduler_admin) apply_scheduler();
         const auto waiting = cycle_receipt_enabled() ? queue_.snapshot().queued : (queue_.has_queued_work() ? 1U : 0U);
-        cohort_.step(waiting);
+        cohort_.step(waiting, timing);
+        if (timing) timing->step_end = CohortHostStep::now();
         if (owner_.scheduler_admin || owner_.scheduler_metrics) publish_scheduler();
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {
         const auto now = std::chrono::steady_clock::now();
@@ -442,6 +500,16 @@ void CohortSession::turn(SessionRuntime& owner) {
         if (owner_.annotate) owner_.annotate(job, result, stats);
         owner.complete_native(handle, std::move(stats), std::move(result.error));
         requests_.erase(result.id);
+    }
+    if (host_timing_) {
+        if (timing && timing->step_start != 0) {
+            timing->finished = static_cast<unsigned>(finished.size());
+            timing->turn_end = CohortHostStep::now();
+            ++host_timing_->used;
+        } else if (!timing && ran_step) {
+            ++host_timing_->dropped;
+        }
+        if (cohort_.idle()) host_timing_->flush();
     }
 }
 

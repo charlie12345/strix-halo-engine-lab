@@ -484,6 +484,7 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
 }
 
 struct CohortDecoder::StepScratch {
+    const bool host_pipeline = host_pipeline_enabled();
     const bool lazy_context_draft = env_flag_default_on("STRIX_SERVE_LAZY_CONTEXT_DRAFT");
     StartupRoundTrial* startup_trial = nullptr;
     bool startup_pricing = false;
@@ -498,6 +499,7 @@ struct CohortDecoder::StepScratch {
     };
     struct DecodeLane {
         const PreparedDecode* prepared = nullptr;
+        std::uint64_t prepared_delta = 0;
         std::vector<std::uint32_t> drafts, chosen;
         std::vector<float> accept;
         std::optional<spec::BlockSpeculator::Offer> offer;
@@ -1322,6 +1324,10 @@ void CohortDecoder::admit() {
         try {
         // the engine's per-request words reach the backend (every rank under ReplicatedCohort) before any prompt row;
         // a request without traits makes no bind call, so plain requests make exactly the round-1 backend calls
+        if (!resumed && step_scratch_->host_pipeline) {
+            try { l.result.ids.reserve(static_cast<std::size_t>(token_limit(l.request))); }
+            catch (const std::bad_alloc&) {}  // the existing incremental vector can still serve this request
+        }
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
         if (l.sampler) backend_.bind_sampler(index, l.sampler);
         l.round_draft_bound = false;
@@ -1491,7 +1497,9 @@ void CohortDecoder::observe_cost(std::uint32_t rows, std::uint32_t lanes, double
     sums_.y += ms, sums_.ry += r * ms, sums_.ly += l * ms, sums_.yy += ms * ms;
 }
 
-void CohortDecoder::step(std::uint64_t external_queued) {
+void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) {
+    const CohortHostTimingScope timing_scope(timing);
+    if (timing) timing->step_start = CohortHostStep::now();
     using Clock = std::chrono::steady_clock;
     const bool receipt_on = cycle_receipt_enabled();
     const bool spec_receipt_on = spec::round_receipt_enabled();
@@ -1518,6 +1526,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (live() == 0 && backend_.round_costs_) backend_.round_costs_->publish();
     admit();
     const auto admission_ms = millis(stamp() - admission_begin);
+    if (timing) timing->admission_end = CohortHostStep::now();
     for (auto& lane : lanes_) {
         if (lane && lane->request.cancelled && lane->request.cancelled()) {
             lane->result.cancelled = true;
@@ -1559,6 +1568,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     for (std::size_t i = 0; i < lanes_.size(); ++i) share_boundary(i);
     auto& round = *step_scratch_;
     ++steps_;
+    if (timing) timing->step = steps_;
     const double step_start_ms = config_.trace_steps ? now_ms() : 0.0;
 
     CycleReceipt receipt;
@@ -1585,9 +1595,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             if (decode_slot)
                 receipt.record_slot(*decode_slot, l.position, ids, l.sampler ? l.sampler->rng_digest() : std::nullopt);
         }
-        if (l.request.publish && !l.request.publish(emitted.first(l.result.ids.size() - before))) {
-            l.result.cancelled = true;
-            end = true;
+        if (l.request.publish) {
+            const auto published = emitted.first(l.result.ids.size() - before);
+            if (timing) {
+                timing->published += published.size();
+                ++timing->output_calls;
+            }
+            if (!l.request.publish(published)) {
+                l.result.cancelled = true;
+                end = true;
+            }
         }
         if (config_.rolling_prefill && config_.rolling_prefill_cost && !end) l.last_emit_ms = now_ms();
         return end;
@@ -2680,6 +2697,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                      static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes));
     };
     const auto trace = [&](std::size_t decode_lanes, double decode_ms) {
+        if (timing) {
+            timing->lanes = decode_lanes;
+            timing->native_lanes = spec_lanes;
+            timing->prompt_rows = prompt_rows + rider_rows;
+        }
         if (decode_lanes != 0U)
             backend_.trace_decode_round(steps_, run.empty() ? CohortVerifyWork{} : work, spec_lanes, spec_physical);
         if (!config_.trace_steps) return;
@@ -2774,6 +2796,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     auto& demands = round.demands;
     demands.resize(n);
     const auto draft_begin = stamp();
+    if (timing) timing->proposal_start = CohortHostStep::now();
     const bool calibrate_mixed = !cost_controlled && !adaptive && config_.price_mixed_rows && n > 1U && riders.empty();
     const bool price_mixed = calibrate_mixed || (!cost_controlled && schedule && schedule->mixed_cost);
     const auto ordinary_rows = co_forward ? (phase_programs ? std::min(mixed_budget, decode_cap) : mixed_budget)
@@ -2958,22 +2981,32 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool lazy_round_binding = round_proposer &&
         (config_.deterministic_mixed_rounds || admission_first || round.startup_pricing || startup_trial) &&
         batch_speculate && (model_round || n == 1U);
+    const bool prepare_windows = round.host_pipeline;
     std::size_t lookahead_hits = 0U;
     for (std::size_t k = 0; k < n; ++k) {
         const Lane& l = *run[k];
-        auto& prepared = round.decode[k].prepared;
-        prepared = nullptr;
+        auto& temporary = round.decode[k];
+        temporary.prepared = nullptr;
+        temporary.prepared_delta = 0;
         if (!round.lookahead.empty()) {
             const auto& next = round.lookahead[decode_ids[k]][plan_bank];
-            if (next.step == steps_ && next.group.generation == l.order + 1U &&
-                next.group.position == l.position && next.emitted == l.result.ids.size() &&
+            const auto emitted = l.result.ids.size();
+            if (next.step == steps_ && next.group.generation == l.order + 1U && emitted >= next.emitted &&
                 next.sample.sampler == l.sampler.get()) {
-                prepared = &next;
-                ++lookahead_hits;
+                const auto delta = emitted - next.emitted;
+                if (delta < next.group.rows && delta <= next.remaining && delta <= next.room_positions &&
+                    l.position == next.group.position + delta) {
+                    temporary.prepared = &next;
+                    temporary.prepared_delta = delta;
+                    ++lookahead_hits;
+                }
             }
         }
-        const std::uint64_t left = prepared ? prepared->remaining : token_limit(l.request) - l.result.ids.size();
-        const std::uint64_t room_pos = prepared ? prepared->room_positions : max_positions - l.position - 1U;
+        const auto* prepared = temporary.prepared;
+        const std::uint64_t left = prepared ? prepared->remaining - temporary.prepared_delta
+                                            : token_limit(l.request) - l.result.ids.size();
+        const std::uint64_t room_pos = prepared ? prepared->room_positions - temporary.prepared_delta
+                                                : max_positions - l.position - 1U;
         const bool score_window = samples_draft_window(&l) && (n == 1U ||
             (retain_mixed_scores && backend_.reads_mixed_window_rows()));
         const bool one_row = (l.request.selection && (l.request.selection_reads_logits || batch_speculate)) ||
@@ -3340,9 +3373,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // The proposal is already paid by either verify choice. The cached price
     // applies before drafting, when the planner can still avoid that work.
     if (price_mixed && !resident_drafts) row_cost.draft_fixed_ms = 0.0;
+    if (timing) timing->proposal_end = CohortHostStep::now();
     const auto plan_begin = stamp();
     const RowPlan& rp = round.row_planner.plan(demands, row_cost, row_limits, config_.accept_prior);
     const auto plan_end = stamp();
+    if (timing) timing->plan_end = CohortHostStep::now();
     row_plan_ms = millis(plan_end - plan_begin);
     if (!model_round) receipt.draft_ms = millis(plan_end - draft_begin);
     auto scratch = std::exchange(verification_, {});
@@ -3355,12 +3390,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const Lane& l = *run[k];
         if (const auto* prepared = round.decode[k].prepared) {
             groups[k] = prepared->group;
+            groups[k].position = l.position;
         } else {
             const bool reads_scores = l.request.selection ? l.request.selection_reads_logits : l.sampler != nullptr;
             groups[k] = {demands[k].lane, 1U, reads_scores, l.order + 1U, l.position, 0U,
                          l.sampler ? CohortOutput::sampled : reads_scores ? CohortOutput::scores : CohortOutput::greedy};
         }
         groups[k].rows = rows;
+        if (timing && groups[k].reads_scores) ++timing->score_lanes;
         groups[k].offset = static_cast<std::uint32_t>(tokens.size());
         if (receipt_on)
             for (std::uint32_t depth = 1; depth < rows; ++depth) receipt.add_draft_depth(depth);
@@ -3407,18 +3444,25 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const auto verify_begin = stamp();
     const double measured_verify_begin = time_model_round ? now_ms() : 0.0;
+    if (timing) {
+        timing->verify_start = CohortHostStep::now();
+        timing->rows = tokens.size();
+        timing->draft_jobs = proposals.size() + chain_jobs.size();
+        timing->reused = lookahead_hits;
+    }
     const double verify_started_ms = block_offers ? now_ms() : 0.0;
     bool device_prefixes = false;
     auto prepare_next = [&]() noexcept {
-        // A single row can advance by one if the lane survives commit. The ID,
-        // stop/cancel decision and final group ordering are all bound later.
+        // Prepare the next minimum frontier and the stable lane metadata.
+        // On verify windows the selected prefix advances that frontier by
+        // a delta checked at reuse. IDs, stops and membership are resolved after commit.
         for (std::size_t k = 0; k < n; ++k) {
             const auto& input = groups[k];
             const auto& l = *run[k];
             const auto emitted = l.result.ids.size() + 1U;
             const auto limit = token_limit(l.request);
             const auto position = input.position + 1U;
-            if (input.rows != 1U || emitted >= limit || position >= max_positions) continue;
+            if ((!prepare_windows && input.rows != 1U) || emitted >= limit || position >= max_positions) continue;
             auto& next = round.lookahead[input.lane][plan_bank ^ 1U];
             next.group = input;
             next.group.position = position;
@@ -3437,7 +3481,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             return !lane->sampler && !lane->request.selection && !lane->speculator && !lane->drafter &&
                 lane->result.ids.size() + 1U < token_limit(lane->request) && lane->position + 1U < max_positions;
         });
-    DecodeOverlap overlap(prepare_next, advance_greedy);
+    DecodeOverlap overlap(prepare_next, advance_greedy, timing);
+    if (timing) timing->advance_allowed = advance_greedy;
     try {
         auto forward = [&] {
             if (resident_drafts) {
@@ -3472,6 +3517,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         else backend_.with_decode_overlap(overlap, std::ref(forward));
         receipt.verify_ms = time_model_round ? now_ms() - measured_verify_begin : millis(stamp() - verify_begin);
         if (riders.empty() || co_forward) work = backend_.verify_work();
+        if (timing) {
+            timing->verify_end = CohortHostStep::now();
+            timing->passes = work.passes;
+            timing->replays = work.replays;
+            timing->captures = work.captures;
+            timing->h2d_bytes = work.h2d_bytes;
+            timing->d2h_bytes = work.d2h_bytes;
+            timing->prepared = overlap.prepared();
+        }
         if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("verify", ex); });
@@ -3576,8 +3630,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 Lane& l = *run[k];
                 if (groups[k].rows != 1U || window_result(k) || cancel(l) || l.request.selection || !l.sampler ||
                     !backend_.samples_policy_on_device(l.sampler->policy())) continue;
-                if (const auto* prepared = round.decode[k].prepared) samples.push_back(prepared->sample);
-                else samples.push_back({groups[k].lane, l.sampler.get(), l.position + 1U, 0U, groups[k].generation});
+                if (const auto* prepared = round.decode[k].prepared) {
+                    auto sample = prepared->sample;
+                    sample.position = l.position + 1U;
+                    samples.push_back(sample);
+                } else {
+                    samples.push_back({groups[k].lane, l.sampler.get(), l.position + 1U, 0U, groups[k].generation});
+                }
                 sampled[k] = static_cast<std::uint32_t>(samples.size());
             }
             if (!samples.empty()) backend_.sample_round(samples);
@@ -3718,6 +3777,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return;
     }
     const auto commit_begin = stamp();
+    if (timing) timing->decision_end = CohortHostStep::now();
     const double decision_ms = millis(commit_begin - decision_begin);
     try {
         if (backend_.selected_commit_pending()) {
@@ -3740,6 +3800,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return;
     }
     const double commit_ms = millis(stamp() - commit_begin);
+    if (timing) timing->commit_end = CohortHostStep::now();
     if (config_.trace_steps && !round.lookahead.empty()) {
         std::fprintf(stderr, "cohort-trace overlap step=%llu prepared=%u reused=%zu\n",
                      static_cast<unsigned long long>(steps_), overlap.prepared() ? 1U : 0U, lookahead_hits);
@@ -3924,6 +3985,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
 
     auto& spec_receipts = round.spec_receipts;
     if (spec_receipt_on) spec_receipts.clear();
+    if (timing) timing->output_start = CohortHostStep::now();
     for (std::size_t k = 0; k < n; ++k) {
         Lane& l = *run[k];
         spec::RoundLaneReceipt* lane_receipt = nullptr;
@@ -3995,6 +4057,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             .readbacks = work.round_readbacks, .draft_lanes = work.round_draft_lanes, .replays = work.replays,
             .device = work.round_device});
     }
+    if (timing) timing->output_end = CohortHostStep::now();
     receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + std::max(1U, work.passes);
     write_receipt(static_cast<std::uint32_t>(n + spec_lanes), total_rows - (co_forward ? 0U : rider_rows) + spec_physical,
                   decision_ms, commit_ms);

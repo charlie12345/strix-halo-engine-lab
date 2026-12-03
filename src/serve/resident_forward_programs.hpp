@@ -509,6 +509,8 @@ public:
 
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
 
+    [[nodiscard]] bool has_decode_overlap() const noexcept { return decode_overlap_ != nullptr; }
+
     [[nodiscard]] bool advances_greedy() const {
 #if defined(__HIPCC__)
         if (!hip_resident_decode_advance_enabled()) return false;

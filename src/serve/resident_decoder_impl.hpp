@@ -969,19 +969,21 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         const bool incumbent_cohort = !backend_.lowbit_applies(kind, rows, lanes);
         const bool can_advance = split || (!reads_scores && rows == lanes &&
             backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots, incumbent_cohort));
+        const bool current_reply = !can_advance && !reads_scores && rows == lanes && reserve_decode_reply(pass_slots);
+        const bool batched_reply = can_advance || current_reply;
         bool head_due = false;
         bool head_captured = false;
         CohortDecodeReplay replay;
-        const auto output = [this, screened, rows, hidden, scores, logits, can_advance] {
+        const auto output = [this, screened, rows, hidden, scores, logits, batched_reply] {
             if (screened) {
                 greedy_.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
                     return screen_->enqueue_lanes(hidden.data(), rows, Model::hidden_width, replies, stream_.get(),
                                                   resident_batched_head_enabled());
-                }, !can_advance);
+                }, !batched_reply);
                 return;
             }
             project_head_rows(hidden.data(), rows, scores.first(std::size_t{rows} * kLogitPitch));
-            greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get(), !can_advance);
+            greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get(), !batched_reply);
         };
         const auto finish = [&] {
             const bool run_head = std::exchange(head_due, false);
@@ -994,8 +996,8 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                         next.launch(next.graph, stream_.get(), rows);
                         if (run_head) output();
                     }, physical_rows);
-            } else if (run_head && can_advance) {
-                output();
+            } else if ((run_head && can_advance) || current_reply) {
+                if (run_head) output();
                 queue_decode_reply(DecodeAdvance::current);
             } else if (run_head) {
                 backend_.programs().finish_after(output);
@@ -1005,7 +1007,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         };
         const auto work = [&] {
             const HipCohortHead head{
-                screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores, first, can_advance};
+                screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores, first, batched_reply};
             physical_rows = submit_hip_cohort(pass_slots, pass_ids, groups, kind, lanes, replay_capacity,
                                              [&](unsigned width, bool capture_head) {
                 if (width == rows) {
@@ -1034,7 +1036,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                 }
             }, &head);
             head_due = !head_captured;
-            if (head_captured && !can_advance) greedy_.replayed(rows);
+            if (head_captured && !batched_reply) greedy_.replayed(rows);
         };
         if (split) {
             work();
@@ -1047,10 +1049,10 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
             });
         } else {
             AppendState::append_batch(groups, finish, work, [&] {
-                if (!can_advance)
+                if (!batched_reply)
                     for (unsigned row = 0; row < rows; ++row) (void)checked_token(greedy_, row);
             });
-            if (can_advance) std::ranges::copy(async_decode_.current_tokens(), picks.begin());
+            if (batched_reply) std::ranges::copy(async_decode_.current_tokens(), picks.begin());
             else for (unsigned row = 0; row < rows; ++row) picks[row] = greedy_.token(row);
         }
         decode_slot_work_.physical_rows += physical_rows;
@@ -1308,6 +1310,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
     Forward forward(backend_, workspace());
     const bool can_advance = !reads_scores && reserve_decode_advance(slots, !backend_.lowbit_chunk());
+    const bool batched_reply = can_advance || (!reads_scores && reserve_decode_reply(slots));
     const bool may_screen = screen_ && head_.reason == HeadReason::lever;
     const bool padded_tensor_head = tensor_head_w8a8(width) &&
         !(cohort_policy_.stable_decode_epilogue ? may_screen : lanes_screened);
@@ -1315,7 +1318,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     assert(warming || !padded_tensor_head || rows == width || !cohort_policy_.stable_decode_epilogue ||
            !cohort_policy_.capture_padded_output || tensor_head_w8a8(rows));
     const auto key = cohort_policy_.decode_key(rows, width, padded_tensor_head, lanes_screened, reads_scores,
-                                               backend_.lowbit_chunk(), can_advance);
+                                               backend_.lowbit_chunk(), batched_reply);
     const bool capture_output = key.capture_output;
     const bool device_graph_reply = capture_output && decode_step_.graphs;
     const bool score_variant = cohort_policy_.stable_decode_epilogue && reads_scores;
@@ -1336,7 +1339,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         project_cuda_cohort_scores(hidden_.data(), rows_to_score, scores, decode_step_.head);
         greedy_.enqueue_rows(scores, rows_to_score, kLogitPitch, stream_.get(), readback);
     };
-    const auto output = [enqueue_output, rows, can_advance] { enqueue_output(rows, !can_advance); };
+    const auto output = [enqueue_output, rows, batched_reply] { enqueue_output(rows, !batched_reply); };
     const auto read_picks = [&] {
         device::native::copy(greedy_.step_program_reply(), greedy_.step_program_device_token(),
             std::size_t{rows} * sizeof(std::uint32_t), device::native::device_to_host, stream_.get());
@@ -1353,11 +1356,11 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         const bool had_failed = graphs.failed(width, score_variant);
         bool head_due = false;
         AppendState::append_batch(groups_, [&] {
-            if (can_advance && (launched || head_due) && !dedicated_reply) {
+            if (batched_reply && (launched || head_due) && !dedicated_reply) {
                 dedicated_reply = true;
                 const bool run_head = std::exchange(head_due, false);
                 if (run_head) output();
-                if (launched) {
+                if (launched && can_advance) {
                     CohortDecodeReplay replay;
                     replay.bind(graphs);
                     submit_decode_advance(

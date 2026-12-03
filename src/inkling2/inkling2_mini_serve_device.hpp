@@ -45,10 +45,9 @@ inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::Bound& device_binding, std::string_view backend,
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
-    const auto arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, kServeHip);
-    if (!arithmetic.allow_width_dependent_trial(wide_grouped_moe.min_rows != 0U,
-                                               kMiniWideGroupedMoe, std::cerr))
-        wide_grouped_moe = {};
+    const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(opt.tier, kServeHip);
+    if (!kServeHip)
+        wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
     const auto& budget = device_binding.budget;
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
@@ -207,7 +206,7 @@ inline MiniServeCohort make_mini_device_cohort(
             const MiniPromptExecution tensor_run{scope.cost_device, opt.context, chunk, kMiniBuildBackend, &promotion};
             auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
                                                       extent, tensor_run);
-            tensor_formats.fixed_cuda_a16 = arithmetic.cuda_fast;
+            tensor_formats.fixed_cuda_a16 = arithmetic.cuda_fast();
             tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(tensor_formats.wide_bf16_head,
                                                                                    kMiniWideBf16Head, std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))

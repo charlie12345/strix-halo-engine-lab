@@ -143,7 +143,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
-    const auto arithmetic = serve::ResidentArithmeticPolicy::served(out.tier, resolved.backend == "hip");
+    const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
     out.sp4_cohort = serve::sp4_batch_dense_policy(resolution,
         resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");
     out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
@@ -333,7 +333,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.exact_schedule = opt.tier == profile::Name::standard;
     config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
     config.calibrated_round_work = hip && config.deterministic_mixed_rounds;
-    if (mixed_rounds && serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast)
+    if (mixed_rounds && serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast())
         config.round_calibration_vocabulary = kVocabulary;
     if (mixed_rounds) {
         config.context_draft = native_drafts;

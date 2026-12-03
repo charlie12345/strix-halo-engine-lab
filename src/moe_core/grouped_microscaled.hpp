@@ -26,9 +26,11 @@ namespace gemm = strix::core::f16_tile_gemm;
 inline constexpr unsigned kRowsPerTile = 256U;
 
 inline bool fits(const Args& args) {
-    if ((args.schedule == Schedule::register_decode || args.register_selected ||
-         pretile_descriptor_rows(args.schedule) != 0U) &&
+    const bool fp16 = args.arithmetic == Arithmetic::pretile_fp16;
+    const bool wide = pretile_descriptor_rows(args.schedule) != 0U;
+    if ((fp16 || args.schedule == Schedule::register_decode || args.register_selected || wide) &&
         (args.form != Form::bf16_tile || args.inputs % kRegisterDecodeStageK != 0U)) return false;
+    if (fp16 && (!args.nvfp4_pretile || (!wide && args.schedule != Schedule::short_wmma))) return false;
     if ((args.nvfp4_scales || args.nvfp4_pretile) && !args.descriptor_experts) return false;
     return args.form == Form::small_f16 ? fits_small(args) : fits_args(args, gemm::kBK, gemm::kBN);
 }
@@ -158,6 +160,7 @@ struct ActivationPair {
     std::uint16_t* output;
     std::size_t output_row;
     float gate_cap, up_cap;
+    const float* gamma;
     __device__ void put(unsigned row, unsigned column, float gate, float up) const {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
@@ -166,15 +169,18 @@ struct ActivationPair {
             expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(gate, up, gate_cap, up_cap);
     }
 
+    template <bool Weighted = false>
     __device__ __forceinline__ void put_interleaved(unsigned row, unsigned physical_column, float value) const {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
         const float up = hip_wave32_dpp::xor32<1>(value);
         std::uint32_t mid = 0U;
-        if ((physical_column & 1U) == 0U)
-            mid = expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(
-                value, up, gate_cap, up_cap);
+        if ((physical_column & 1U) == 0U) {
+            const float weight = Weighted ? gamma[row] : 1.0F;
+            mid = expert_activation::encode<Activation, expert_activation::detail::DeviceMath, Weighted>(
+                value, up, gate_cap, up_cap, weight);
+        }
         const auto next = hip_wave32_dpp::xor32<2>(mid);
         if ((physical_column & 3U) == 0U) {
             const auto word = mid | (next << 16U);
@@ -209,9 +215,10 @@ struct ActivatedTileBinding {
         shape.rows = rows.rows;
         shape.K = args.inputs;
         shape.N = args.outputs;
+        const auto* gamma = args.activation_weights ? args.activation_weights + args.activation_begins[tile] : nullptr;
         return {shape, {rows.output, rows.output_row, 0U}, {rows.weights},
                 {args.outputs / 2U, args.rebase_to + (paired.input - args.rebase_from), paired.input_row, args.gate_cap,
-                 args.up_cap}};
+                 args.up_cap, gamma}};
     }
 };
 
@@ -388,6 +395,7 @@ struct HistogramBinding : Binding {
 
 template <class Binding, class A>
 inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
+    const bool fp16 = args.arithmetic == Arithmetic::pretile_fp16;
     const bool adaptive = args.schedule == Schedule::histogram && args.register_selected;
     if (args.schedule == Schedule::register_decode || adaptive) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
@@ -410,7 +418,8 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
                 args.max_tile_rows != 0U && args.max_tile_rows <= rows &&
                 core::microscaled_pretile::matrix_bytes(args.inputs, args.outputs,
                     core::microscaled_pretile::kWideColumns) != 0U && register_wmma::sparse_device())
-                return register_wmma::launch_wide_pretile<Binding>(args, stream);
+                return fp16 ? register_wmma::launch_wide_pretile<Binding, true>(args, stream)
+                            : register_wmma::launch_wide_pretile<Binding>(args, stream);
         }
         return hipErrorInvalidValue;
     }
@@ -418,6 +427,8 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
         if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
                       std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
+            if constexpr (!Operand::kNvfp4)
+                if (fp16) return hipErrorInvalidValue;
             if (k64 && args.outputs % core::microscaled_pretile::kWideColumns == 0U &&
                 args.max_tile_rows != 0U && args.max_tile_rows <= kSparseDecodeRows &&
                 register_wmma::sparse_device())
@@ -497,6 +508,8 @@ inline hipError_t launch_down_combine(const DownCombineArgs& args, hipStream_t s
 // multiple of 64 (one CTA per 64 gate columns: outputs / kBN CTAs).
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated(const Args& args, hipStream_t stream) {
+    if (args.arithmetic == Arithmetic::pretile_fp16 && (!args.activation_weights || !args.activation_begins))
+        return hipErrorInvalidValue;
     if (!fits(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
         !fits_activated_form(args) || args.form != Form::bf16_tile)
         return hipErrorInvalidValue;
@@ -520,6 +533,8 @@ inline hipError_t launch_indirect(const IndirectArgs& args, hipStream_t stream) 
 
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated_indirect(const IndirectArgs& args, hipStream_t stream) {
+    if (args.arithmetic == Arithmetic::pretile_fp16 && (!args.activation_weights || !args.activation_begins))
+        return hipErrorInvalidValue;
     if (!fits_indirect(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
         !fits_activated_form(args) || args.form != Form::bf16_tile)
         return hipErrorInvalidValue;

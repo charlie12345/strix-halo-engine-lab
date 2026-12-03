@@ -233,19 +233,21 @@ inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
            (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U && sparse_scale_cache() && sparse_device());
 }
 
-inline bool uses_wide_pretile() {
-    return grouped_microscaled::register_wmma::short_wmma_enabled();
+inline bool uses_wide_pretile(lowprec::GroupedDecodeCapability caps = {}) {
+    return caps.hip_fp16 || grouped_microscaled::register_wmma::short_wmma_enabled();
 }
 
 inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
     using namespace grouped_microscaled::register_wmma;
-    return stable_weights && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
-           (uses_wide_pretile() || sparse_pretile()) && sparse_device();
+    return stable_weights && (caps.hip_fp16 ||
+        (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
+         (uses_wide_pretile() || sparse_pretile()))) && sparse_device();
 }
 
-inline unsigned pretile_tile_capacity(unsigned rows, unsigned top_k, unsigned experts, bool image_ready) {
+inline unsigned pretile_tile_capacity(unsigned rows, unsigned top_k, unsigned experts, bool image_ready,
+                                     lowprec::GroupedDecodeCapability caps = {}) {
     using namespace grouped_microscaled;
-    if (!image_ready || !register_wmma::wide_pretile_enabled()) return 0U;
+    if (!image_ready || (!caps.hip_fp16 && !register_wmma::wide_pretile_enabled())) return 0U;
     const unsigned short_rows = std::min(rows, kPretileM64MinRows - 1U);
     const unsigned paired = device_grouped::tile_bound(short_rows, top_k, experts,
                                                         pretile_descriptor_rows(Schedule::pretile_m32));
@@ -352,6 +354,22 @@ private:
     std::size_t device_bytes_ = 0U;
 };
 
+inline lowprec::GroupedDecodeCapability bind_resident_fp16_pretile(lowprec::GroupedDecodeCapability caps,
+        const SparsePretileBank* bank, unsigned banks, std::ostream& receipt) {
+    if (!caps.hip_fp16) return caps;
+    for (unsigned i = 0U; bank && i < banks; ++i) {
+        const auto image = bank->view(i);
+        if (image.wide && image.gate_up && image.down) {
+            std::fprintf(stderr, "strix-hip-moe-pretile arithmetic=%s\n", lowprec::kHipGroupedFp16DecodeIdentity.data());
+            return caps;
+        }
+    }
+    profile::record_decline({std::string(lowprec::kHipGroupedFp16DecodeIdentity), "1", "0",
+        profile::DeclineOrigin::load, {}, "requires a resident N128 NVFP4 pretile"}, receipt);
+    caps.hip_fp16 = false;
+    return caps;
+}
+
 #endif
 
 struct Workspace {
@@ -373,6 +391,7 @@ struct Workspace {
     const ExpertCalibration* calibration{};
     RegisterScales register_scales{};
     SparsePretile sparse_pretile{};
+    grouped_microscaled::Arithmetic arithmetic{};
 };
 
 struct WorkspaceElements {
@@ -560,6 +579,34 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
         return schedule;
     }
     return bind_short_schedule<Config, Backend>(schedule, rows, format, workspace, has_projection_override);
+}
+
+// The pretile program binds one arithmetic for both projections of a visit. TURBO's FP16 trait
+// (lowprec::GroupedDecodeCapability::hip_fp16) reuses the incumbent pretile geometry and its refusals.
+struct PretileProgram {
+    grouped_microscaled::Schedule schedule;
+    grouped_microscaled::Arithmetic arithmetic;
+
+    [[nodiscard]] constexpr bool fp16() const {
+        return arithmetic == grouped_microscaled::Arithmetic::pretile_fp16;
+    }
+};
+
+template<class Config, class Backend = HipBackend>
+inline PretileProgram bind_pretile_program(grouped_microscaled::Schedule schedule,
+        unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
+        lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
+    using namespace grouped_microscaled;
+    if (caps.hip_fp16 && rows != 0U && (prefill || rows <= kPretileDecodeRows) &&
+        format == weight::microscaled::MatrixFormat::nvfp4) {
+        const auto candidate = pretile_schedule(rows, prefill);
+        const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
+        if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
+        if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);
+        if (!reason) return {candidate, Arithmetic::pretile_fp16};
+    }
+    return {bind_pretile_schedule<Config, Backend>(schedule, rows, format, workspace, caps, prefill,
+                                                   has_projection_override), Arithmetic::bf16};
 }
 
 #endif
@@ -1195,10 +1242,13 @@ inline typename Backend::Status enqueue_visit(
                 imaged.nan_seen = workspace.nan_seen;
                 status = project_image<Config, Backend>(plan.physical_layer, imaged, stream);
                 if (status != Backend::success) return status;
-                return Backend::combine_image(
-                    {workspace.bf16.data(), workspace.fp32.data(), workspace.nan_seen, Config::hidden,
-                     plan.combine_rows.data(), plan.assignment_weights.data(), plan.rows, Config::top_k, Config::hidden,
-                     output.data(), Config::hidden, plan.failure}, stream);
+                const grouped_rows::CombineImageArgs combine{
+                    workspace.bf16.data(), workspace.fp32.data(), workspace.nan_seen, Config::hidden,
+                    plan.combine_rows.data(), plan.assignment_weights.data(), plan.rows, Config::top_k, Config::hidden,
+                    output.data(), Config::hidden, plan.failure};
+                if (gate_up.arithmetic == grouped_microscaled::Arithmetic::pretile_fp16)
+                    return grouped_rows::combine_down_image<false>(combine, stream);
+                return Backend::combine_image(combine, stream);
             }
         }
 #endif
@@ -1217,9 +1267,14 @@ inline typename Backend::Status enqueue_visit(
         status = project_rows(down);
         if (status != Backend::success) return status;
     }
-    return Config::Combine::launch(
-        {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-         plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+    const grouped_rows::CombineArgs combine{
+        workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
+        plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure};
+#if defined(__HIPCC__)
+    if (gate_up.arithmetic == grouped_microscaled::Arithmetic::pretile_fp16)
+        return grouped_rows::combine_down<false>(combine, stream);
+#endif
+    return Config::Combine::launch(combine, stream);
 }
 
 }  // namespace detail
@@ -1230,7 +1285,8 @@ template<class Config, class Backend>
 inline typename Backend::Status enqueue(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
     Workspace workspace, typename Backend::Stream stream) {
-    if (plan.schedule == grouped_microscaled::Schedule::short_wmma ||
+    if (workspace.arithmetic != grouped_microscaled::Arithmetic::bf16 ||
+        plan.schedule == grouped_microscaled::Schedule::short_wmma ||
         grouped_microscaled::pretile_descriptor_rows(plan.schedule) != 0U) return Backend::invalid_value;
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
@@ -1293,11 +1349,16 @@ inline typename Backend::Status enqueue_resident(
         return status_at("small projection bank admission", Backend::invalid_value);
     unsigned descriptor_rows = Backend::rows_per_tile;
     const unsigned pretile_rows = grouped_microscaled::pretile_descriptor_rows(schedule);
-    if (pretile_rows != 0U) {
+    const bool fp16 = workspace.arithmetic == grouped_microscaled::Arithmetic::pretile_fp16;
+    if (fp16 && schedule != grouped_microscaled::Schedule::short_wmma && pretile_rows == 0U)
+        return Backend::invalid_value;
+    if (fp16 || pretile_rows != 0U) {
         if constexpr (!requires { Backend::register_decode; }) return Backend::invalid_value;
         if (iu4.images || native_mxfp8 || block_scaled_decode || activations != grouped_w4a4::Activations::bf16 ||
             form != grouped_microscaled::Form::bf16_tile)
             return Backend::invalid_value;
+    }
+    if (pretile_rows != 0U) {
         descriptor_rows = pretile_rows;
         out.tile_capacity = std::min(out.tile_capacity,
             device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
@@ -1375,7 +1436,7 @@ inline typename Backend::Status enqueue_resident(
         }
         using enum weight::microscaled::MatrixFormat;
         const auto format = Config::format(layer);
-        if (pretile_rows != 0U) {
+        if (pretile_rows != 0U || fp16) {
             if constexpr (!activation_epilogue<Config, Backend>) return Backend::invalid_value;
             const auto& image = workspace.sparse_pretile;
             constexpr unsigned n128 = core::microscaled_pretile::kWideColumns;
@@ -1389,6 +1450,11 @@ inline typename Backend::Status enqueue_resident(
             visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
             visit.gate_up.nvfp4_pretile = image.gate_up;
             visit.down.nvfp4_pretile = image.down;
+            if (fp16) {
+                visit.gate_up.arithmetic = visit.down.arithmetic = workspace.arithmetic;
+                visit.gate_up.activation_weights = plan.assignment_weights.data();
+                visit.gate_up.activation_begins = csr.begins;
+            }
         }
         if (args.register_selected || schedule == grouped_microscaled::Schedule::register_decode ||
             (sparse_plan && !short_wmma && format == nvfp4 &&

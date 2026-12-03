@@ -163,6 +163,13 @@ STRIX_GROUPED_ROWS_HD constexpr SmallRows small_rows(unsigned max_tile_rows) {
     return {row_tiles, max_tile_rows / block + (max_tile_rows % block != 0U ? 1U : 0U)};
 }
 
+// Grouped N128 keeps its schedule and packed bank when changing arithmetic.
+enum class Arithmetic : std::uint8_t { bf16, pretile_fp16 };
+
+STRIX_GROUPED_ROWS_HD constexpr unsigned pretile_fp16_k16(unsigned step) {
+    return 2U * (step % 2U) + step / 2U;
+}
+
 struct Args {
     const TileRows* tiles{};
     unsigned count{};
@@ -191,6 +198,9 @@ struct Args {
     const unsigned* descriptor_experts{};
     const core::Nvfp4Bf16ScaleCache* nvfp4_scales{};  // Indexed by expert, optional.
     const std::uint8_t* nvfp4_pretile{};  // Same expert order, K64 and N from the selected schedule.
+    Arithmetic arithmetic{Arithmetic::bf16};
+    const float* activation_weights{};  // FP16 W13 only, indexed by expert-major assignment.
+    const unsigned* activation_begins{};  // CSR descriptor -> first expert-major assignment.
 };
 
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row

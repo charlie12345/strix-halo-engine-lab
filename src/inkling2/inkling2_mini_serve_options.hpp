@@ -56,6 +56,7 @@ struct MiniServeOptions {
     bool wide_grouped_moe = false;
     bool cuda_fixed_grouped_moe = false;
     bool hip_register_moe = false;
+    bool hip_moe_fp16 = false;
     bool block_scaled_moe_decode = false;
     serve::ResidentDecodeStepPlan decode_step;
     unsigned prefill_rows_decoding = 0;

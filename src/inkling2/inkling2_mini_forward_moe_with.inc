@@ -64,12 +64,21 @@
         const auto matrices = matrices_.span().subspan(std::size_t{image_layer} * kExperts, kExperts);
         const bool decode = integer_kind_ == MiniAppendKind::decode;
         const bool prefill_phase = chunk_kind_ == MiniAppendKind::prefill;
-        const bool grouped_decode = block_scaled_decode ||
+        const bool incumbent_grouped = block_scaled_decode ||
             wide_grouped_decode_.admits_target(rows, format, decode, prefill_phase);
 #if defined(__HIPCC__)
+        if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
+        const auto program = mini_grouped::bind_pretile_program<MiniMoeConfig>(
+            moe_core::grouped_microscaled::hip_target_schedule(incumbent_grouped, wide_grouped_decode_.register_wmma),
+            rows, format, workspace, wide_grouped_decode_, prefill_phase,
+            iu4 || (wide_grouped_decode_.hip_fp16 && route_prune_) || (integer_ && integer_->moe_active(integer_kind_)));
+        const auto schedule = program.schedule;
+        const bool grouped_decode = incumbent_grouped || program.fp16();
+        workspace.arithmetic = program.arithmetic;
         wide_grouped_width_receipt_.observe(wide_grouped_decode_, rows, decode, prefill_phase,
-                                            route_.packed_moe, grouped_decode);
+                                            route_.packed_moe, grouped_decode, program.fp16());
 #else
+        const bool grouped_decode = incumbent_grouped;
         if (!block_scaled_decode && !prefill_phase)
             mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
 #endif
@@ -94,11 +103,6 @@
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
-        if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
-        const auto schedule = mini_grouped::bind_pretile_schedule<MiniMoeConfig>(
-            moe_core::grouped_microscaled::hip_target_schedule(grouped_decode, wide_grouped_decode_.register_wmma),
-            rows, format, workspace, wide_grouped_decode_, prefill_phase,
-            iu4 || (integer_ && integer_->moe_active(integer_kind_)));
         if (moe_core::grouped_microscaled::pretile_descriptor_rows(schedule) != 0U)
             planned.tile_capacity = tiles_;
         const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<

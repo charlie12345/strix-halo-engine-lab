@@ -45,8 +45,9 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--server-log", type=Path, required=True, help="fresh stderr with STRIX_HIP_MOE_ROUND_TRACE=1")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--arithmetic", default="grouped-bf16-expert-decode-v2",
-                        choices=("grouped-bf16-expert-decode-v2", "packed-r1"))
+    parser.add_argument("--arithmetic", action="append",
+                        help="Expected target arithmetic identity (default grouped-bf16-expert-decode-v2; "
+                             "packed-r1 for the incumbent arm), repeat for mixed-format models")
     parser.add_argument("--extended", action="store_true", help="compare every lane alone, a third order and a sampled neighbour")
     parser.add_argument("--cli-output", type=Path, help="stdout of the native CLI for prompt zero with the same arm")
     args = parser.parse_args()
@@ -99,21 +100,23 @@ def main():
                 compare(order, sampled=width - 1)
                 compare(order, short=tuple(order[1:]))
 
-        widths = set()
-        routes = set()
+        expected_routes = set(args.arithmetic or ["grouped-bf16-expert-decode-v2"])
+        widths_by_route = {}
         for line in args.server_log.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.startswith("strix-wide-moe-width/v1 "):
                 continue
             fields = dict(field.split("=", 1) for field in line.split()[1:])
-            widths.add(int(fields["rows"]))
-            routes.add(fields["arithmetic"])
-        if 1 not in widths or not any(rows > 1 for rows in widths):
-            raise RuntimeError(f"no evidence of both a lone and co-batched pass: {sorted(widths)}")
-        if max(args.widths) > 8 and max(widths) <= 8:
-            raise RuntimeError(f"no pass crossed the eight-row schedule boundary: {sorted(widths)}")
-        if routes != {args.arithmetic}:
-            raise RuntimeError(f"unexpected expert arithmetic across passes: {sorted(routes)}")
-        print(json.dumps(dict(physical_widths=sorted(widths), arithmetic=sorted(routes))), file=evidence)
+            if fields["phase"] != "prefill":
+                widths_by_route.setdefault(fields["arithmetic"], set()).add(int(fields["rows"]))
+        if set(widths_by_route) != expected_routes:
+            raise RuntimeError(f"unexpected expert arithmetic across passes: {sorted(widths_by_route)}")
+        for route, widths in widths_by_route.items():
+            if 1 not in widths or not any(rows > 1 for rows in widths):
+                raise RuntimeError(f"{route} lacks lone and co-batched passes: {sorted(widths)}")
+            if max(args.widths) > 8 and max(widths) <= 8:
+                raise RuntimeError(f"{route} did not cross the eight-row schedule boundary: {sorted(widths)}")
+        physical_widths = sorted(set().union(*widths_by_route.values()))
+        print(json.dumps(dict(physical_widths=physical_widths, arithmetic=sorted(widths_by_route))), file=evidence)
     print(f"PASS permuted arrival and different widths, {len(reference)} request IDs compared")
 
 

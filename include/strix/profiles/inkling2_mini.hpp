@@ -18,7 +18,7 @@
 #include "strix/weight/lowbit_rows_select_profile.hpp"
 #include "strix/weight/sp4_split_k_profile.hpp"
 #include "strix/serve/sp4_batch_profile.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/hip_grouped_fp16.hpp"
 #include "strix/weight/registry.hpp"
 
 #include <array>
@@ -552,6 +552,7 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
      .identity = {{{"0", "v1"}, {"1", lowprec::kHipGroupedBf16DecodeIdentity},
                    {"wmma", lowprec::kHipGroupedBf16DecodeIdentity},
                    {lowprec::kCudaFixedGroupedBf16Value, lowprec::kCudaFixedGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
+    lowprec::kHipGroupedFp16Lever,
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),

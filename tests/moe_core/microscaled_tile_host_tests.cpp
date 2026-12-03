@@ -225,7 +225,8 @@ bool expert_activation_epilogues() {
     args.form = static_cast<act::Form>(255);
     if (act::fits(args, 1.0F, 2.0F)) return false;
 
-    bool differs_from_prerounded = false;
+    bool differs_from_prerounded = false, differs_from_late_gamma = false;
+    constexpr float gamma = 0.173F;
     for (int i = -512; i <= 512; ++i) {
         const float gate = static_cast<float>(i) / 131.0F;
         const float up = -1.56789F;
@@ -241,9 +242,13 @@ bool expert_activation_epilogues() {
         const float gb = sf::bf16_round(gate), ub = sf::bf16_round(up);
         const float sigmoid = 1.0F / (1.0F + std::exp(-gb));
         const auto swiglu = act::encode<act::Form::softcapped_swiglu, Math>(gate, up, 1.0F, 2.0F);
-        if (swiglu != sf::bf16_encode((std::tanh(gb) * sigmoid) * (2.0F * std::tanh(ub / 2.0F)))) return false;
+        const float mid = (std::tanh(gb) * sigmoid) * (2.0F * std::tanh(ub / 2.0F));
+        if (swiglu != sf::bf16_encode(mid)) return false;
+        const auto weighted = act::encode<act::Form::softcapped_swiglu, Math, true>(gate, up, 1.0F, 2.0F, gamma);
+        if (weighted != sf::bf16_encode(mid * gamma)) return false;
+        differs_from_late_gamma |= weighted != sf::bf16_encode(sf::bf16_round(mid) * gamma);
     }
-    return differs_from_prerounded;
+    return differs_from_prerounded && differs_from_late_gamma;
 }
 
 bool small_activation_range() {
@@ -671,6 +676,8 @@ bool wave_panel_coverage() {
 bool pretile_panel_coverage() {
     namespace gm = moe::grouped_microscaled;
     namespace csr = moe::device_grouped;
+    static_assert(gm::pretile_fp16_k16(0U) == 0U && gm::pretile_fp16_k16(1U) == 2U &&
+                  gm::pretile_fp16_k16(2U) == 1U && gm::pretile_fp16_k16(3U) == 3U);
     static_assert(gm::pretile_schedule(8U, false) == gm::Schedule::short_wmma);
     static_assert(gm::pretile_schedule(9U, false) == gm::Schedule::pretile_m32);
     static_assert(gm::pretile_schedule(64U, false) == gm::Schedule::pretile_m32);

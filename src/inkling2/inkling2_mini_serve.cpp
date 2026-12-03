@@ -148,7 +148,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env),
         kMiniDecodeStepSettings, &std::cerr);
-    const auto resolution = resolve_mini_profile(out.weight_options, true);
+    auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
@@ -172,6 +172,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.cuda_fixed_grouped_moe && resolved.backend != "cuda")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=all requires CUDA SM120");
     out.hip_register_moe = mini_hip_register_grouped_moe(resolution);
+    out.hip_moe_fp16 = lowprec::request_hip_grouped_fp16(resolution, resolved.backend, std::cerr);
     if (out.hip_register_moe && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
@@ -555,6 +556,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
                     << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");
+            if (opt.hip_moe_fp16)
+                out << " hip_moe_requested " << lowprec::kHipGroupedFp16DecodeIdentity;
             if (opt.hip_register_moe)
                 out << " wide_moe_requested " << lowprec::kHipGroupedBf16DecodeIdentity << " wide_moe_schedule_requested histogram";
             const auto extent = mini_serve_weight_extent(opt, capacity.slots);

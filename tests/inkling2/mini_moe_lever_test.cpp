@@ -132,6 +132,41 @@ void test_controller_planes() {
     }
 }
 
+void test_hip_grouped_fp16() {
+    namespace lp = strix::lowprec;
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::quality, profile::Name::turbo}) {
+        auto args = inputs(name);
+        args.env = [](const char* key) -> const char* {
+            return std::string_view(key) == lp::kHipGroupedFp16Lever.env ? "0" : nullptr;
+        };
+        auto off = profile::resolve(mini::kMiniProfile, args);
+        std::ostringstream receipt;
+        require(!lp::request_hip_grouped_fp16(off, "hip", receipt) && receipt.str().empty(), "FP16 off is silent");
+        args.env = [](const char* key) -> const char* {
+            return std::string_view(key) == lp::kHipGroupedFp16Lever.env ? "1" : nullptr;
+        };
+        auto candidate = profile::resolve(mini::kMiniProfile, args);
+        const bool active = lp::request_hip_grouped_fp16(candidate, "hip", receipt);
+        require(active == (name == profile::Name::turbo), "only TURBO can request FP16 grouped MoE");
+        if (active) {
+            require(candidate.fingerprint() != off.fingerprint() && receipt.str().empty(),
+                    "FP16 request has its versioned identity");
+            require(lp::bind_hip_grouped_fp16({}, active, "gfx1151:xnack-", receipt).hip_fp16,
+                    "gfx1151 accepts the independent FP16 trait");
+            require(!lp::bind_hip_grouped_fp16({}, active, "gfx1150", receipt).hip_fp16 &&
+                    receipt.str().find("requires HIP gfx1151") != std::string::npos, "other architectures decline");
+            require(!lp::request_hip_grouped_fp16(candidate, "cuda", receipt), "CUDA declines the HIP request");
+        } else {
+            require(candidate.fingerprint() == off.fingerprint(), "tier refusal preserves the numerical fingerprint");
+            const auto declines = candidate.declines();
+            require(std::ranges::any_of(declines, [](const auto& row) {
+                return row.lever == lp::kHipGroupedFp16DecodeIdentity && row.effective == "0" &&
+                       row.reason == "requires --profile turbo";
+            }), "tier refusal appears in the structured receipt");
+        }
+    }
+}
+
 // Check the shared width policy and the serving profile that exposes it.
 void test_wide_grouped_decode() {
     namespace lp = strix::lowprec;
@@ -237,7 +272,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 47U, "Inkling profile includes the W6 draft head");
+    require(mini::kMiniProfile.table.size() == 48U, "Inkling profile includes the W6 draft head and the HIP FP16 trial");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -1775,6 +1810,7 @@ int main() {
     try {
         test_row();
         test_wide_grouped_decode();
+    test_hip_grouped_fp16();
         test_block_scaled_moe_decode();
         test_tensor_formats();
         test_fixed_head_resolver_parity();

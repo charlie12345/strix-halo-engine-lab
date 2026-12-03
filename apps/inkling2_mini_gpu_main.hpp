@@ -64,7 +64,8 @@ public:
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
                      bool block_scaled_moe_decode = false, bool named_block_verify = false,
-                     bool expert_width_route = false, std::string_view cost_device = {})
+                     bool expert_width_route = false, std::string_view cost_device = {},
+                     lowprec::GroupedDecodeCapability grouped_moe = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -78,6 +79,8 @@ public:
         decoder_.set_integer_projection(integer, tier);
         decoder_.set_request_expert_weights(expert_width_route);
         decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device);
+        if (grouped_moe.hip_fp16 || grouped_moe.min_rows != 0U)
+            decoder_.set_wide_grouped_decode(grouped_moe);
 #if defined(__HIPCC__)
         decoder_.step_program_backend().bind_hip_attention_profile(tier);
 #endif
@@ -364,9 +367,23 @@ inline void bind_startup_expert_image(Options& options, std::string_view arch) {
     if (const auto* coda = resolved.find(kMiniExpertsNvfp4)) mini_record_decode_entry(options.tier, *coda);
 }
 
+inline lowprec::GroupedDecodeCapability bind_cli_hip_moe_fp16(lowprec::GroupedDecodeCapability grouped,
+        bool requested, std::string_view device) {
+#if defined(__HIPCC__)
+    if (!requested) return grouped;
+    const auto* bound = strix::device::hip_bound();
+    return lowprec::bind_hip_grouped_fp16(grouped, requested, bound ? bound->visible.arch : device, std::cerr);
+#else
+    (void)requested;
+    (void)device;
+    return grouped;
+#endif
+}
+
 inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
                      weight::WeightLoadExtent extent, weight::WeightLoadPlan& weights,
-                     const weight::WeightLoadScope& scope, std::string_view device, std::string_view product
+                     const weight::WeightLoadScope& scope, std::string_view device, std::string_view product,
+                     bool hip_moe_fp16
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                      , bool step_program, bool epilogue_fusion, unsigned latency_forms
 #endif
@@ -464,6 +481,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         }
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         step_dense = decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product, arithmetic);
+        lowprec::GroupedDecodeCapability bound_grouped{};
 #if defined(__HIPCC__)
         if (mini_wide_grouped_moe(options.tier)) {
             // Binding: the shared switch and pretile resolver, exactly as strix-serve (make_mini_hip_cohort).
@@ -494,7 +512,14 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
                                                     serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
                       << '\n';
             if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
+            if (decision.grouped) bound_grouped = grouped;
         }
+#endif
+        // TURBO FP16 trait (STRIX_HIP_MOE_FP16=1, off by default): rebinds the bound grouped capability.
+        if (const auto fp16 = bind_cli_hip_moe_fp16(bound_grouped, hip_moe_fp16, device); fp16.hip_fp16)
+            decoder->set_wide_grouped_decode(fp16, serve::hip_pretile_kv_reserve(decoder->slot_bytes(),
+                                                                                decoder->slot_bytes(), 1U, 0U));
+#if defined(__HIPCC__)
         decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
 #endif
         levers = configure_mini_decoder(*decoder, options.tier);
@@ -792,6 +817,7 @@ int main(int argc, char** argv) {
 #else
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
+        const bool hip_moe_fp16 = strix::lowprec::request_hip_grouped_fp16(options.tier, kMiniBuildBackend, std::cerr);
         const auto emit_kv = [&options](const serve::ResidentKvMode& mode) {
             strix::session::kv_precision::emit_receipt(mode.precision);
             std::cerr << "kv_layout=" << serve::resident_kv_layout_name(mode.precision, mode.paged) << '\n';
@@ -968,7 +994,7 @@ int main(int argc, char** argv) {
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, &emit_kv, &drafter, &block_drafter, plain_program,
-                       block_arm, integer, resident_candidate, named_block_verify, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, resident_candidate, named_block_verify, hip_moe_fp16, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
@@ -1031,7 +1057,8 @@ int main(int argc, char** argv) {
                             mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                             mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
                             block_scaled_moe_decode, named_block_verify, expert_width_route,
-                            loaded->scope.cost_device);
+                            loaded->scope.cost_device,
+                            cli::bind_cli_hip_moe_fp16({}, hip_moe_fp16, loaded->scope.device_class));
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });
@@ -1097,7 +1124,7 @@ int main(int argc, char** argv) {
         };
         if (options.gate_manifest) {
             cli::run_gate(argv[1], options, gate_windows, gate_extent, weights, early.scope.view(), early.scope.device_class,
-                          early.scope.cost_device
+                          early.scope.cost_device, hip_moe_fp16
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                           , step_program, program_options.epilogue_fusion, program_options.latency_forms
 #endif

@@ -1325,7 +1325,8 @@ int main(int argc, char** argv) {
             return inkling2::test::decode_advance_identity(argv[1], session::head_gate_u32(argv[3]), argv[4]);
         }
 #if defined(__HIPCC__)
-        if (argc > 2 && std::string_view(argv[2]) == "--wide-moe-slot-gate") {
+        const bool fp16_moe_gate = argc > 2 && std::string_view(argv[2]) == "--moe-fp16-slot-gate";
+        if (fp16_moe_gate || (argc > 2 && std::string_view(argv[2]) == "--wide-moe-slot-gate")) {
             if (argc != 10)
                 throw std::invalid_argument("expected MODEL --wide-moe-slot-gate MANIFEST OUT ARM ROWS SLOTS WIDTH source|nvfp4");
             const std::string_view format = argv[9];
@@ -1333,7 +1334,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("grouped MoE slot gate weight format must be source or nvfp4");
             return inkling2::test::run_grouped_moe_slot_gate(argv[1], argv[3], argv[4], argv[5],
                 session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]), session::head_gate_u32(argv[8]),
-                format == "nvfp4");
+                format == "nvfp4", fp16_moe_gate);
         }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-w6-gate") {
             if (argc != 8)

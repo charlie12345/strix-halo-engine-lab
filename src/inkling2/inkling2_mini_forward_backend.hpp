@@ -609,7 +609,7 @@ public:
         select_route(rows, kind, decode_cohort_width, live_rows);
     }
 
-    // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
+    // Bind resident expert images and resize the shared CSR arena at startup.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
 #if defined(__HIPCC__)
@@ -639,9 +639,11 @@ public:
                              grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
         }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
-            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());
+            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));
+        caps = mini_grouped::bind_resident_fp16_pretile(caps, sparse_pretile_ ? &*sparse_pretile_ : nullptr,
+                                                      banks, std::cerr);
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,
-                                                                  sparse_pretile_.has_value());
+                                                                  sparse_pretile_.has_value(), caps);
         // Serve setup binds capacity before a caller borrows StepProgramBuffers.
         // Graph invalidation cannot refresh an already returned route_ids pointer.
         if (capacity > tiles_) {
@@ -655,6 +657,8 @@ public:
             tiles_ = capacity;
         }
 #endif
+        if (wide_grouped_decode_.hip_fp16 != caps.hip_fp16)
+            programs_.invalidate_step_graph();
         wide_grouped_decode_ = caps;
         programs_.invalidate_width_graphs();
     }
@@ -1122,7 +1126,7 @@ public:
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool moe_tail_enabled() const noexcept {
-        return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U &&
+        return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U && !wide_grouped_decode_.hip_fp16 &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }

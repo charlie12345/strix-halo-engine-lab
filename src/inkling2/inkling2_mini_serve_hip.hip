@@ -34,8 +34,8 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
     if (wide && !packed)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
-    return make_mini_device_cohort(opt, bound, "HIP", 0U,
-                                  wide ? grouped : lowprec::GroupedDecodeCapability{});
+    return make_mini_device_cohort(opt, bound, "HIP", 0U, lowprec::bind_hip_grouped_fp16(
+        wide ? grouped : lowprec::GroupedDecodeCapability{}, opt.hip_moe_fp16, bound.visible.arch, std::cerr));
 }
 
 } // namespace strix::inkling2

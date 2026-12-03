@@ -236,6 +236,10 @@ struct TopMergeTail {
     static constexpr unsigned inputs = kTopChunks / fan;
     static constexpr unsigned local_lists = inputs / fan;
 
+    [[nodiscard]] static constexpr bool admits(unsigned live_lanes, unsigned rows) noexcept {
+        return live_lanes == 1U && rows != 0U && rows <= exec::kResidentDraftVerifyRows;
+    }
+
     const float* in_values;
     const std::uint32_t* in_ids;
     unsigned k;

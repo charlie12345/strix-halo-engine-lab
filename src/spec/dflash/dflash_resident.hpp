@@ -28,6 +28,7 @@
 #include "strix/spec/draft/draft_runner.hpp"
 #include "serve/speculative_round.hpp"
 #include "strix/spec/lane/block_batch.hpp"
+#include "strix/spec/lane/draft_width.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/mixed_verify.hpp"
@@ -52,6 +53,7 @@
 #include "core/hip_weight_uploader.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #else
 #include "cuda/core/dflash_ranked_top16.cuh"
 #include "cuda/core/lowprec/row_weight.cuh"
@@ -709,6 +711,12 @@ private:
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
 #if defined(__HIPCC__)
+        if (tier == profile::Name::fast || tier == profile::Name::turbo) {
+            static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", true, EnvFlagMatch::exact);
+            namespace arch = strix::hip::arch;
+            fused_top_k_ = fused &&
+                arch::target_from_name(arch::detail::current_device_caps().arch) == arch::Target::Gfx1151;
+        }
         if (w6_options_.layers || w6_options_.selector)
             std::fprintf(stderr, "DFlash proposal projections %s selector %s\n",
                 weights_.w6_bound() ? lowprec::w6::kProjectionIdentity.data() : "reference",
@@ -732,9 +740,17 @@ public:
         std::fprintf(stderr, "dflash solo readback pinned_replies=%llu pageable_replies=%llu\n",
                      static_cast<unsigned long long>(pinned_replies_),
                      static_cast<unsigned long long>(passes_ - pinned_replies_));
+        auto captures = graphs_.instantiations();
+        auto launches = graphs_.submissions().launches;
+#if defined(__HIPCC__)
+        if (fused_top_k_graphs_) {
+            captures += fused_top_k_graphs_->instantiations();
+            launches += fused_top_k_graphs_->submissions().launches;
+        }
+#endif
         std::fprintf(stderr, "dflash graph captures=%u launches=%llu lane_captures=%u lane_launches=%llu "
                              "staged_lane_captures=%u staged_lane_launches=%llu passes=%llu digest=%016llx\n",
-                     graphs_.instantiations(), static_cast<unsigned long long>(graphs_.submissions().launches),
+                     captures, static_cast<unsigned long long>(launches),
                      lane_graphs_.instantiations(), static_cast<unsigned long long>(lane_graphs_.submissions().launches),
                      staged_lane_graphs_.instantiations(), static_cast<unsigned long long>(staged_lane_graphs_.runs()),
                      static_cast<unsigned long long>(passes_), static_cast<unsigned long long>(proposal_digest_));
@@ -1275,7 +1291,7 @@ public:
             throw std::invalid_argument("invalid resident DFlash request identity");
         validate_proposal_storage(count, sampler, storage);
         prepare_resident_context(input, count);
-        forward_block(input.anchor, input.frontier, count);
+        forward_block(input.anchor, input.frontier, count, false);
         return select_resident_path(device_input, count, sampler, storage);
     }
 
@@ -1354,7 +1370,7 @@ public:
             throw std::invalid_argument("resident DFlash block append is unbound");
         validate_proposal_storage(count, sampler, storage);
         if (context) project_captured_context(context, c_.block);
-        forward_block(0U, 0U, count, device_input);
+        forward_block(0U, 0U, count, false, device_input);
         return select_resident_path(device_input, count, sampler, storage);
     }
 
@@ -1410,7 +1426,7 @@ public:
             throw std::invalid_argument("invalid resident DFlash gate row");
         try {
             prepare_context(position);
-            forward_block(anchor, position, 1U);
+            forward_block(anchor, position, 1U, false);
             unsigned failure = 0U;
             device_ops::gpu::copy(scores.data(), logits_.data(), scores.size_bytes(),
                                   device_ops::gpu::device_to_host, stream_);
@@ -1948,7 +1964,7 @@ private:
     }
 
     // Top-k of each proposal row's target logits (canonical order) -> cand_ / unary_.
-    void top_k(unsigned k) {
+    void top_k(unsigned k, [[maybe_unused]] bool fuse_tail) {
         using namespace device_ops;
         const auto K = plan_.top_k;
         const TopChunks chunks{logits_.data(), vocab_out_, K, top_values_.data(), top_ids_.data(), failure_.data()};
@@ -1964,8 +1980,7 @@ private:
             MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, Tail::fan, K, mid_values_.data(), mid_ids_.data()},
             stream_, "DFlash top-k merge");
 #if defined(__HIPCC__)
-        static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", false, EnvFlagMatch::exact);
-        if (fused && k != 0U && k <= exec::kResidentDraftVerifyRows) {
+        if (fuse_tail) {
             top_merge_tail_kernel<32U><<<k, 32, 0, stream_>>>(Tail{
                 mid_values_.data(), mid_ids_.data(), K, unary_.data(), cand_.data()});
             device_ops::check(hipGetLastError(), "DFlash top-k tail");
@@ -1998,7 +2013,8 @@ private:
     }
 
     template <class Input = exec::ResidentDraftVerifyInput>
-    void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k, const Input* device_input = nullptr) {
+    void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k, bool fuse_tail,
+                       const Input* device_input = nullptr) {
         const auto R = c_.block;
         const auto elements = std::size_t{R} * c_.hidden;
         const device_ops::EmbedBlock embedding{target_.embed_table(), token, c_.mask_token, c_.hidden, x_.data()};
@@ -2011,11 +2027,11 @@ private:
         for (unsigned l = 0; l < c_.layers; ++l) run_layer(l, anchor, device_input ? &device_input->frontier : nullptr);
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         // Proposal j reads block row j + 1.
-        score_block_rows(n_.data() + c_.hidden, k);
+        score_block_rows(n_.data() + c_.hidden, k, fuse_tail);
         score_edges(0U, k, token, device_input);
     }
 
-    void score_block_rows(const float* rows, unsigned k) {
+    void score_block_rows(const float* rows, unsigned k, bool fuse_tail = false) {
 #if defined(__HIPCC__)
         if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
@@ -2025,7 +2041,7 @@ private:
         {
             target_.head(rows, k, logits_.data());
         }
-        top_k(k);
+        top_k(k, fuse_tail);
         if (!c_.selector_rank) {
             // With one candidate the unary and edge rows have the same layout.
             if (!serve::resident_tail_overlap_enabled())
@@ -2323,7 +2339,7 @@ private:
 
     // The synchronous greedy adapter owns staging until completion. A
     // width-specific weight image also keys the actual context tail width.
-    bool try_graph(unsigned token, unsigned anchor, unsigned proposals) {
+    bool try_graph(unsigned token, unsigned anchor, unsigned proposals, bool fuse_tail) {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
             if (!graph_enabled_ || proposals >= exec::kResidentDraftVerifyRows) return false;
             bool exact_width = false;
@@ -2338,23 +2354,37 @@ private:
             const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block, target_.graph_identity(),
                                                     row_weights, exact_width ? serve::launch_epoch() : 0U);
             const exec::GraphRouteScope route(exec::GraphRoute::draft);
-            const bool launched = graphs_.try_launch(stream_, key, metadata, proposals,
-                                                     [&](const exec::DraftGraphInput* input) {
+            const auto capture = [&](const exec::DraftGraphInput* input) {
                 if (key.shape.context_rows != 0U) project_captured_context(input, key.shape.context_rows);
-                forward_block(0U, 0U, proposals, input);
+                forward_block(0U, 0U, proposals, fuse_tail, input);
                 enqueue_greedy_path(proposals);
-            });
+            };
+            const bool launched = solo_graphs(fuse_tail).try_launch(stream_, key, metadata, proposals, capture);
             if (launched) {
                 publish_captured_context(metadata);
             } else {
                 if (metadata.clear_failure) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
                 refresh(validated_taps(anchor), {metadata.tap_begin, anchor});
-                forward_block(token, anchor, proposals);
+                forward_block(token, anchor, proposals, fuse_tail);
                 enqueue_greedy_path(proposals);
             }
             return true;
         }
         return false;
+    }
+
+    using SoloGraphs = serve::DescriptorForwardGraphs<exec::DraftGraphInput, SoloContextGraphKey,
+                                                      exec::kResidentDraftVerifyRows>;
+
+    [[nodiscard]] SoloGraphs& solo_graphs([[maybe_unused]] bool fuse_tail) {
+#if defined(__HIPCC__)
+        // A singleton capture cannot replace or evict an incumbent graph.
+        if (fuse_tail) {
+            if (!fused_top_k_graphs_) fused_top_k_graphs_.emplace();
+            return *fused_top_k_graphs_;
+        }
+#endif
+        return graphs_;
     }
 
     void reserve_solo_reply() {
@@ -2376,9 +2406,10 @@ private:
         }));
         if (step.h.rows != c_.block || anchor.token >= c_.vocab || k == 0U || k > max_drafts())
             throw std::invalid_argument("invalid resident DFlash block");
-        if (!try_graph(anchor.token, anchor.position, k)) {
+        const bool fuse_tail = fused_top_k_ && device_ops::TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), k);
+        if (!try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
-            forward_block(anchor.token, anchor.position, k);
+            forward_block(anchor.token, anchor.position, k, fuse_tail);
             enqueue_greedy_path(k);
         }
 
@@ -2492,8 +2523,11 @@ private:
     device_ops::gpu::Buffer<float> hsel_, edges_;
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_;
-    serve::DescriptorForwardGraphs<exec::DraftGraphInput, SoloContextGraphKey,
-                                   exec::kResidentDraftVerifyRows> graphs_;
+    bool fused_top_k_ = false;
+    SoloGraphs graphs_;
+#if defined(__HIPCC__)
+    std::optional<SoloGraphs> fused_top_k_graphs_;
+#endif
     serve::DescriptorForwardGraphs<LaneGraphInputs, LaneGraphKey, exec::kWidthGraphCacheEntries> lane_graphs_;
     std::optional<device_ops::gpu::Buffer<device_ops::LaneInput>> staged_graph_input_;
     serve::ForwardGraphs<LaneGraphKey, exec::kWidthGraphCacheEntries> staged_lane_graphs_;

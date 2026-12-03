@@ -6,6 +6,7 @@
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/session/step_replay.hpp"
+#include "strix/spec/lane/draft_width.hpp"
 #include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 
@@ -291,6 +292,26 @@ void test_row_weight_graph_geometry() {
                !is_context_projection(layer_linear_name(layer, LayerLinear::down)),
                "joint graph admits packed draft-only projections");
     }
+}
+
+void test_top_merge_admission() {
+    using strix::spec::ChainDraftWidthScope;
+    const auto admitted = [](unsigned rows) {
+        return TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), rows);
+    };
+    expect(!admitted(1U), "unknown cohort width uses the staged merge");
+    {
+        const ChainDraftWidthScope singleton(1U);
+        constexpr unsigned capacity = strix::exec::kResidentDraftVerifyRows;
+        expect(admitted(1U) && admitted(capacity) && !admitted(0U) && !admitted(capacity + 1U),
+               "only supported proposal counts fuse at C1");
+        for (const unsigned width : {2U, 8U, 32U, 64U}) {
+            const ChainDraftWidthScope wide(width);
+            expect(!admitted(1U), "a wide cohort with a short per-lane proposal uses the staged merge");
+        }
+        expect(admitted(1U), "nested scope restores the singleton width");
+    }
+    expect(!admitted(1U), "leaving a cohort step clears the width");
 }
 
 void test_top_k() {
@@ -671,6 +692,7 @@ int main() {
     test_block_key_splits();
     test_draft_graph_metadata();
     test_row_weight_graph_geometry();
+    test_top_merge_admission();
     test_top_k();
     test_radix_order();
     test_conv();

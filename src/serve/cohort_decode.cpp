@@ -4,6 +4,7 @@
 #include "strix/serve/conversation_lane_cache.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/spec/draft_depth.hpp"
+#include "strix/spec/lane/draft_width.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/greedy_prefix.hpp"
 #include "strix/env_flags.hpp"
@@ -2482,6 +2483,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     params.context = l.position;
                     params.live_lanes = live_lanes;
                     params.stop_tokens = l.request.stop;
+                    const spec::ChainDraftWidthScope draft_width(live_lanes);
                     record = sp.step(legacy_ids, params);
                     out = legacy_ids;
                 }

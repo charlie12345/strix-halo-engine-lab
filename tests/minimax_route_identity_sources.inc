@@ -299,7 +299,7 @@
 {"src/moe_core/grouped_sp3_repack.cpp", 0x6b93ab2a708571bdULL},
 {"src/moe_core/grouped_sp3_repack.hpp", 0x5f4939d561f54604ULL},
 {"src/moe_core/grouped_strixpack.hpp", 0xcc8d016cf30ce3ebULL},
-{"src/moe_core/grouped_tall_plan.hpp", 0xf4897b10bd513b76ULL},
+{"src/moe_core/grouped_tall_plan.hpp", 0x519877a42e650bd3ULL},
 {"src/moe_core/grouped_w4a4.hpp", 0x027c70661c789729ULL},
 {"src/moe_core/hip_ds41_prefill_grouped.inc", 0xd87c74df11d1aa81ULL},
 {"src/moe_core/hip_ds41_prefill_variants.inc", 0x163937d290f8e346ULL},

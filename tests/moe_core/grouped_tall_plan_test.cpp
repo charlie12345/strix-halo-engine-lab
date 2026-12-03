@@ -17,7 +17,10 @@
 //     (r256) does the same per 8-stage chunk in two buffers (partial last chunk included) and its chunk refills are ordered by
 //     the ring schedule (6: no chunk is read before it landed or overwritten while a decode may still read it);
 //  9. the wide cut: runs of an expert cut at 256 rows, the cut chosen by the mean rows per expert (threshold, both sides), the
-//     256-row form chosen for a wide cut and its 128-row fallback, admission of the 256-row form's shapes and shared bytes.
+//     256-row form chosen for a wide cut and its 128-row fallback, admission of the 256-row form's shapes and shared bytes;
+// 10. the narrow form (r16_k32_s6, fewer activation chunks than threads: idle copies) through 1-6 like every form, and the
+//     narrow policy: mode parsing, the 1..16 known-row window, Inkling's R8 gate-up / down admitted, two CTAs per SM of
+//     shared memory, the incumbent forms' copy counts unchanged (whole chunks per thread).
 #include "core/f16_tile_gemm.hpp"
 #include "cuda/core/mma_tile.cuh"
 #include "moe_core/device_grouped_plan.hpp"
@@ -44,7 +47,7 @@ void check(bool ok, const char* what, tall::FormId id, bool nvfp4) {
 
 constexpr tall::FormId kForms[] = {tall::FormId::r128_k32_s4, tall::FormId::r128_k32_s3, tall::FormId::r128_w16_k32_s4,
                                    tall::FormId::r64_k32_s4, tall::FormId::r128_n4_k32_s4,
-                                   tall::FormId::r128_k32_s4_direct, tall::FormId::r256_k32_s3};
+                                   tall::FormId::r128_k32_s4_direct, tall::FormId::r256_k32_s3, tall::FormId::r16_k32_s6};
 constexpr std::size_t kSm120OptinShared = 99U * 1024U;
 
 static_assert(tall::valid(tall::form(tall::FormId::r128_k32_s4), true));
@@ -73,6 +76,7 @@ void plans(tall::FormId id, bool nvfp4) {
     std::vector<unsigned> stage(l.stage_bytes, 0U);
     for (unsigned t = 0; t < f.threads(); ++t) {
         for (unsigned j = 0; j < tall::act_chunks_per_thread(f); ++j) {
+            if (!tall::act_chunk_live(f, t, j)) continue;
             const auto c = tall::act_chunk(f, t, j);
             const unsigned o = tall::act_offset(l, c.row, c.part);
             if (c.row >= f.rows || c.part >= tall::act_parts(f) || o % 16U != 0U || o + 16U > l.act_bytes) {
@@ -132,6 +136,7 @@ void operands(tall::FormId id, bool nvfp4, unsigned live) {
     std::vector<std::uint32_t> act(l.act_bytes / 2U, kPad), slab(l.slab_bytes / 2U, kPad);
     for (unsigned t = 0; t < f.threads(); ++t) {
         for (unsigned j = 0; j < tall::act_chunks_per_thread(f); ++j) {
+            if (!tall::act_chunk_live(f, t, j)) continue;
             const auto c = tall::act_chunk(f, t, j);
             for (unsigned h = 0; h < 8U; ++h)
                 act[tall::act_offset(l, c.row, c.part) / 2U + h] = c.row < live ? 1U + c.row * 4096U + 8U * c.part + h : kZero;
@@ -685,6 +690,71 @@ void csr_publication() {
 
 }  // namespace
 
+// 10: the narrow form and policy.
+void narrow() {
+    const tall::FormId id = tall::FormId::r16_k32_s6;
+    const tall::Form f = tall::form(id);
+    bool ok = f.rows == tall::kNarrowRows && f.warps_m == 1U && f.threads() == 256U && f.min_blocks == 2U &&
+              f.streaming_codes && !f.staged_scales && tall::act_chunks(f) == 64U && tall::act_chunks_per_thread(f) == 1U &&
+              !tall::act_chunks_whole(f) && tall::act_chunk_live(f, 63U, 0U) && !tall::act_chunk_live(f, 64U, 0U);
+    check(ok, "r16: one m16 block, 256 threads, 64 activation chunks on threads 0..63", id, true);
+    // Incumbent forms: whole chunks per thread, so their copy loops are unchanged (no guard compiled in).
+    for (const auto other : kForms) {
+        if (other == id) continue;
+        const tall::Form g = tall::form(other);
+        if (!tall::act_chunks_whole(g) || tall::act_chunks_per_thread(g) * g.threads() != tall::act_chunks(g) ||
+            g.min_blocks != 1U || g.streaming_codes)
+            check(false, "incumbent forms: whole activation chunks, one CTA bound, plain code copies", other, true);
+    }
+    // Two CTAs per SM (sm_120: 100 KiB per SM, 1 KiB reserved per CTA) for NVFP4, one for MXFP8.
+    const unsigned nv = tall::layout(f, true).smem, mx = tall::layout(f, false).smem;
+    ok = nv == 42624U && 2U * (nv + 1024U) <= 100U * 1024U && mx == 52736U && mx <= kSm120OptinShared;
+    check(ok, "r16 shared bytes: NVFP4 42,624 (two CTAs per SM), MXFP8 52,736", id, true);
+    // Policy: 0 / 1 / 2 and anything else = off; a known bound of 1..16 rows is narrow.
+    ok = tall::narrow_mode(0) == tall::NarrowMode::off && tall::narrow_mode(1) == tall::NarrowMode::narrow &&
+         tall::narrow_mode(2) == tall::NarrowMode::narrow_pdl && tall::narrow_mode(3) == tall::NarrowMode::off &&
+         tall::narrow_mode(-1) == tall::NarrowMode::off && !tall::tall_pdl(tall::NarrowMode::narrow) &&
+         tall::tall_pdl(tall::NarrowMode::narrow_pdl);
+    for (const auto mode : {tall::NarrowMode::off, tall::NarrowMode::narrow, tall::NarrowMode::narrow_pdl})
+        for (unsigned rows = 0; rows <= 300U; ++rows)
+            ok = ok && tall::narrow_takes(mode, rows) == (mode != tall::NarrowMode::off && rows >= 1U && rows <= 16U);
+    check(ok, "narrow policy: modes and the 1..16 known-row window", id, true);
+    // Inkling R8: gate-up 2304 -> 2304, down 1152 -> 2304, one row slice; the choice keeps the decode body when off.
+    view::Args args{};
+    args.inputs = 2304U;
+    args.outputs = 2304U;
+    args.max_tile_rows = 8U;
+    args.count = 64U;
+    args.schedule = view::Schedule::automatic;
+    const auto budget = [] { return kSm120OptinShared; };
+    for (const bool nvfp4 : {true, false}) {
+        for (const unsigned inputs : {2304U, 1152U}) {
+            args.inputs = inputs;
+            const auto on = mma::microscaled::choose_projection(args, nvfp4, budget, tall::NarrowMode::narrow);
+            const auto off = mma::microscaled::choose_projection(args, nvfp4, budget, tall::NarrowMode::off);
+            ok = tall::fits(args, id, nvfp4, kSm120OptinShared) && on.kind == mma::microscaled::ProjectionKind::tall &&
+                 on.tall_id == id && on.geometry.blocks[0] == 18U && on.geometry.blocks[1] == 1U &&
+                 on.geometry.blocks[2] == 64U && on.geometry.threads[0] == 256U &&
+                 off.kind == mma::microscaled::ProjectionKind::decode &&
+                 mma::microscaled::needs_tall_budget(args, tall::NarrowMode::narrow) &&
+                 !mma::microscaled::needs_tall_budget(args, tall::NarrowMode::off);
+            check(ok, "Inkling R8 gate-up / down: r16 when narrow, decode body when off", id, nvfp4);
+        }
+    }
+    // Rows above 16 keep the incumbent selection; an explicit staged schedule or no shared budget keeps the decode body.
+    args.inputs = 2304U;
+    args.max_tile_rows = 17U;
+    ok = mma::microscaled::choose_projection(args, true, budget, tall::NarrowMode::narrow).tall_id == tall::FormId::r64_k32_s4;
+    args.max_tile_rows = 8U;
+    args.schedule = view::Schedule::staged;
+    ok = ok && mma::microscaled::choose_projection(args, true, budget, tall::NarrowMode::narrow).kind ==
+                   mma::microscaled::ProjectionKind::decode;
+    args.schedule = view::Schedule::automatic;
+    ok = ok && mma::microscaled::choose_projection(args, true, [] { return std::size_t{0}; }, tall::NarrowMode::narrow).kind ==
+                   mma::microscaled::ProjectionKind::decode;
+    check(ok, "narrow window only: 17 rows r64, staged and zero budget keep the decode body", id, true);
+}
+
 int main() {
     for (const auto id : kForms) {
         for (const bool nvfp4 : {true, false}) {
@@ -703,11 +773,12 @@ int main() {
     selection();
     wide_cut();
     csr_publication();
+    narrow();
     if (failures != 0) {
         std::printf("grouped_tall_plan_test: FAIL (%d)\n", failures);
         return 1;
     }
-    std::printf("grouped_tall_plan_test: PASS (7 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
-                "chunked scales, wide cut, CSR publication)\n");
+    std::printf("grouped_tall_plan_test: PASS (8 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
+                "chunked scales, wide cut, CSR publication, narrow policy)\n");
     return 0;
 }

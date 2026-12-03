@@ -58,6 +58,7 @@ STRIX_MMA_TILE_HD constexpr LdsmAddress ldsm_b_address(unsigned lane) {
 
 #include <cstdint>
 
+#include "common.cuh"
 #include "ptx.cuh"
 #include "../weight/arch/sm120_sources.cuh"
 
@@ -362,13 +363,21 @@ struct ProjectionChoice {
     tall::FormId tall_id{};
 };
 
-constexpr bool needs_tall_budget(const view::Args& args) {
+constexpr bool needs_tall_budget(const view::Args& args, tall::NarrowMode narrow = tall::NarrowMode::off) {
     return args.schedule == view::Schedule::tall || (args.schedule == view::Schedule::automatic &&
-        (args.max_tile_rows > kRowsPerTile || output_tile(args.outputs, args.max_tile_rows) == kTileOutputs));
+        (args.max_tile_rows > kRowsPerTile || output_tile(args.outputs, args.max_tile_rows) == kTileOutputs ||
+         tall::narrow_takes(narrow, args.max_tile_rows)));
 }
 
+// Narrow policy (tall::NarrowMode; bits unchanged in every mode): an automatic launch whose tiles hold 1 .. 16 rows takes the
+// 16-row tall form where it fits, else the decode body as before.
 template<class SharedBudget>
-inline ProjectionChoice choose_projection(const view::Args& args, bool nvfp4, SharedBudget shared_budget) {
+inline ProjectionChoice choose_projection(const view::Args& args, bool nvfp4, SharedBudget shared_budget,
+                                          tall::NarrowMode narrow = tall::NarrowMode::off) {
+    if (args.schedule == view::Schedule::automatic && tall::narrow_takes(narrow, args.max_tile_rows)) {
+        const tall::FormId id = tall::select_narrow(args.max_tile_rows);
+        if (tall::fits(args, id, nvfp4, shared_budget())) return {ProjectionKind::tall, tall_projection_launch(args, nvfp4, id), id};
+    }
     const bool tile = output_tile(args.outputs, args.max_tile_rows) == kTileOutputs;
     const bool wide = args.max_tile_rows > kRowsPerTile;
     if (wide && args.schedule != view::Schedule::automatic && args.schedule != view::Schedule::tall) return {};
@@ -531,14 +540,18 @@ inline cudaError_t launch_form(const view::Args& args, cudaStream_t stream, cons
 // Tall slab schedule of the same arithmetic (plan, maps and the bitwise argument: moe_core/grouped_tall_plan.hpp). Grid
 // (outputs / 128, row slices, tiles). Activations and raw codes arrive by cp.async in a ring of F.stages slots; the weight
 // slab of a stage is decoded once into one of two BF16 slabs that every M warp reads; one barrier per stage.
-template<packed::MatrixFormat Format, tall::FormId Id, bool Shift = false>
-__global__ __launch_bounds__(tall::form(Id).threads(), 1) void projection_tall(view::Args args) {
+// Pdl: the launch carries a programmatic dependency on its predecessor (tall::NarrowMode::narrow_pdl); the entry wait comes
+// before every global access (plan, failure word, tiles, inputs), so the body sees exactly what an ordered launch sees.
+template<packed::MatrixFormat Format, tall::FormId Id, bool Shift = false, bool Pdl = false>
+__global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks) void projection_tall(view::Args args) {
     constexpr tall::Form F = tall::form(Id);
     using Operand = packed::PackedOperand<Format>;
     constexpr tall::Layout L = tall::layout(F, Operand::kNvfp4);
     static_assert(tall::valid(F, Operand::kNvfp4));
     constexpr unsigned kWM = F.warp_m_blocks(), kWN = F.warp_n_blocks();
     constexpr bool kChunked = F.chunked_scales;  // (a constexpr member read inside a lambda is not a constant expression)
+    constexpr bool kStreaming = F.streaming_codes;
+    constexpr bool kActWhole = tall::act_chunks_whole(F);
     constexpr unsigned kActLoads = tall::act_chunks_per_thread(F), kCodeLoads = tall::code_chunks_per_thread(F);
     constexpr unsigned kColumns = tall::decode_columns(F), kPairs = kColumns / 2U;
     constexpr unsigned kCodeBytes = kColumns * L.code_tile / 16U, kWords = kCodeBytes / 4U;
@@ -546,6 +559,7 @@ __global__ __launch_bounds__(tall::form(Id).threads(), 1) void projection_tall(v
     constexpr std::size_t kScaleStride = F.k_slab / Operand::kBlockColumns;
     constexpr unsigned kActWords = L.act_pitch / 4U, kSlabWords = L.slab_pitch / 4U;
 
+    if constexpr (Pdl) (void)::strix::cuda_core::pdl_wait();
     if ((args.failure && *args.failure != 0U) || (args.tile_count && blockIdx.z >= *args.tile_count)) return;
     const view::TileRows rows = args.tiles[blockIdx.z];
     const unsigned first_row = blockIdx.y * F.rows;
@@ -567,7 +581,8 @@ __global__ __launch_bounds__(tall::form(Id).threads(), 1) void projection_tall(v
 #pragma unroll
     for (unsigned j = 0; j < kActLoads; ++j) {
         const tall::ActChunk c = tall::act_chunk(F, thread, j);
-        act_ok[j] = c.row < live;
+        // A form with fewer chunks than threads (r16): an idle chunk reads row 0 and is never issued.
+        act_ok[j] = c.row < live && (tall::act_chunks_whole(F) || tall::act_chunk_live(F, thread, j));
         act_src[j] = input + std::size_t{act_ok[j] ? c.row : 0U} * rows.input_row + 8U * c.part;
         act_dst[j] = base + tall::act_offset(L, c.row, c.part);
     }
@@ -635,18 +650,35 @@ __global__ __launch_bounds__(tall::form(Id).threads(), 1) void projection_tall(v
         }
     };
 
+    // L2 evict-first policy of the code copies (Form::streaming_codes only; the other forms emit no policy instruction).
+    [[maybe_unused]] const std::uint64_t code_policy = [] {
+        if constexpr (kStreaming) return ptx::cp_async_streaming_policy();
+        else return std::uint64_t{0};
+    }();
     const auto issue = [&](unsigned stage) {
         const std::uint32_t slot = tall::slot(F, stage) * L.stage_bytes;
 #pragma unroll
-        for (unsigned j = 0; j < kActLoads; ++j)
+        for (unsigned j = 0; j < kActLoads; ++j) {
+            if constexpr (!kActWhole)
+                if (!tall::act_chunk_live(F, thread, j)) continue;
             ptx::cp_async16_zfill(act_dst[j] + slot, act_src[j] + std::size_t{stage} * F.k_slab, act_ok[j]);
+        }
 #pragma unroll
         for (unsigned j = 0; j < kCodeLoads; ++j) {
             if (!tall::code_chunk_live(F, thread, j)) continue;
-            if constexpr (Operand::kNvfp4)
+            if constexpr (kStreaming) {
+                // Same bytes into the same slot, L2 evict-first (Form::streaming_codes).
+                if constexpr (Operand::kNvfp4)
+                    ptx::cp_async_small_streaming<8U>(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride,
+                                                      code_policy);
+                else
+                    ptx::cp_async16_streaming(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride,
+                                              code_policy);
+            } else if constexpr (Operand::kNvfp4) {
                 ptx::cp_async8_zfill(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride, true);
-            else
+            } else {
                 ptx::cp_async16_zfill(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride, true);
+            }
         }
     };
 
@@ -824,15 +856,18 @@ struct ProjectionPlanKey {
     unsigned inputs, outputs, row_bound;
     view::Schedule schedule;
     bool nvfp4;
+    tall::NarrowMode narrow;
 
     bool operator==(const ProjectionPlanKey&) const = default;
 };
 
 // Reuse fixed launch dimensions across visits and requests in one context.
 // The live descriptor bound is a launch parameter, independent of the form.
-inline ProjectionChoice resolve_projection(const view::Args& args, bool nvfp4, SharedBudget budget) {
+inline ProjectionChoice resolve_projection(const view::Args& args, bool nvfp4, SharedBudget budget,
+                                           tall::NarrowMode narrow = tall::NarrowMode::off) {
     const auto resolve = [&] {
-        return choose_projection(args, nvfp4, [&] { return budget.bytes > 0 ? static_cast<std::size_t>(budget.bytes) : 0U; });
+        return choose_projection(args, nvfp4, [&] { return budget.bytes > 0 ? static_cast<std::size_t>(budget.bytes) : 0U; },
+                                 narrow);
     };
     if (!budget.context || budget.bytes <= 0) return resolve();
     struct Entry {
@@ -841,7 +876,7 @@ inline ProjectionChoice resolve_projection(const view::Args& args, bool nvfp4, S
     };
     thread_local std::array<Entry, 8U> plans{};
     thread_local std::size_t next = 0;
-    const ProjectionPlanKey key{budget.context, args.inputs, args.outputs, args.max_tile_rows, args.schedule, nvfp4};
+    const ProjectionPlanKey key{budget.context, args.inputs, args.outputs, args.max_tile_rows, args.schedule, nvfp4, narrow};
     for (const auto& entry : plans) {
         if (entry.key == key) {
             auto choice = entry.choice;
@@ -855,12 +890,12 @@ inline ProjectionChoice resolve_projection(const view::Args& args, bool nvfp4, S
     return choice;
 }
 
-template<packed::MatrixFormat Format, tall::FormId Id>
+template<packed::MatrixFormat Format, tall::FormId Id, bool Pdl = false>
 inline cudaError_t launch_tall_form(const view::Args& args, cudaStream_t stream, SharedBudget budget,
                                     const device::LaunchGeometry& shape) {
-    auto* kernel = projection_tall<Format, Id, false>;
+    auto* kernel = projection_tall<Format, Id, false, Pdl>;
     if constexpr (Format == packed::MatrixFormat::nvfp4)
-        if (args.decode == view::Decode::shift) kernel = projection_tall<Format, Id, true>;
+        if (args.decode == view::Decode::shift) kernel = projection_tall<Format, Id, true, Pdl>;
     const unsigned shared = shape.shared_bytes;
     const auto symbol = reinterpret_cast<const void*>(kernel);
     const auto configure = [&](int& ceiling) {
@@ -887,31 +922,56 @@ inline cudaError_t launch_tall_form(const view::Args& args, cudaStream_t stream,
     if (const auto status = launch_smem::context_value(budget.context, symbol, configure, ceiling); status != cudaSuccess)
         return status;
     if (shared > static_cast<unsigned>(ceiling)) return cudaErrorInvalidValue;
-    kernel<<<shape.template grid<dim3>(), shape.template block<dim3>(), shared, stream>>>(args);
-    return cudaGetLastError();
+    if constexpr (Pdl) {
+        // Programmatic dependency on the predecessor (an ordered launch where the image or the capture mode refuses PDL:
+        // cuda_core::pdl_enabled_for); the body waits at entry either way.
+        if (const auto status = ::strix::cuda_core::launch_pdl_smem_if(true, kernel, shape.template grid<dim3>(),
+                shape.template block<dim3>(), shared, stream, args); status != cudaSuccess)
+            return status;
+        return cudaGetLastError();
+    } else {
+        kernel<<<shape.template grid<dim3>(), shape.template block<dim3>(), shared, stream>>>(args);
+        return cudaGetLastError();
+    }
 }
 
-template<packed::MatrixFormat Format, tall::FormId Id>
+template<packed::MatrixFormat Format, tall::FormId Id, bool Pdl = false>
 inline cudaError_t launch_tall_form(const view::Args& args, cudaStream_t stream) {
-    return launch_tall_form<Format, Id>(args, stream, {},
-                                        tall_projection_launch(args, Format == packed::MatrixFormat::nvfp4, Id));
+    return launch_tall_form<Format, Id, Pdl>(args, stream, {},
+                                             tall_projection_launch(args, Format == packed::MatrixFormat::nvfp4, Id));
 }
 
-// The forms select() returns; the bench instantiates the others through launch_tall_form.
-template<packed::MatrixFormat Format>
+// The forms select() / select_narrow() return; the bench instantiates the others through launch_tall_form.
+template<packed::MatrixFormat Format, bool Pdl = false>
 inline cudaError_t launch_tall(const ProjectionChoice& choice, const view::Args& args, cudaStream_t stream,
                                SharedBudget budget) {
     switch (choice.tall_id) {
     case tall::FormId::r128_k32_s4:
-        return launch_tall_form<Format, tall::FormId::r128_k32_s4>(args, stream, budget, choice.geometry);
+        return launch_tall_form<Format, tall::FormId::r128_k32_s4, Pdl>(args, stream, budget, choice.geometry);
     case tall::FormId::r64_k32_s4:
-        return launch_tall_form<Format, tall::FormId::r64_k32_s4>(args, stream, budget, choice.geometry);
+        return launch_tall_form<Format, tall::FormId::r64_k32_s4, Pdl>(args, stream, budget, choice.geometry);
     case tall::FormId::r128_k32_s4_direct:
-        return launch_tall_form<Format, tall::FormId::r128_k32_s4_direct>(args, stream, budget, choice.geometry);
+        return launch_tall_form<Format, tall::FormId::r128_k32_s4_direct, Pdl>(args, stream, budget, choice.geometry);
     case tall::FormId::r256_k32_s3:
-        return launch_tall_form<Format, tall::FormId::r256_k32_s3>(args, stream, budget, choice.geometry);
+        return launch_tall_form<Format, tall::FormId::r256_k32_s3, Pdl>(args, stream, budget, choice.geometry);
+    case tall::FormId::r16_k32_s6:
+        return launch_tall_form<Format, tall::FormId::r16_k32_s6, Pdl>(args, stream, budget, choice.geometry);
     default: return cudaErrorInvalidValue;
     }
+}
+
+// Process narrow policy: STRIX_MOE_CUDA_NARROW = 0 (default) | 1 | 2 (tall::NarrowMode), read once and recorded; a mode other
+// than off prints one receipt line the first time it is resolved.
+inline tall::NarrowMode narrow_mode() {
+    static const tall::NarrowMode mode = [] {
+        const auto m = tall::narrow_mode(envcfg::choice("STRIX_MOE_CUDA_NARROW", {"0", "1", "2"}, 0));
+        if (m != tall::NarrowMode::off)
+            std::fprintf(stderr, "strix-moe-narrow/v1 mode=%s form=%s rows<=%u pdl=%s bits=incumbent" "\n",
+                         tall::narrow_name(m), tall::name(tall::select_narrow(tall::kNarrowRows)), tall::kNarrowRows,
+                         tall::tall_pdl(m) ? "tall-projections" : "off");
+        return m;
+    }();
+    return mode;
 }
 
 }  // namespace detail
@@ -922,11 +982,14 @@ inline cudaError_t launch_tall(const ProjectionChoice& choice, const view::Args&
 template<packed::MatrixFormat Format>
 inline cudaError_t launch(const view::Args& args, cudaStream_t stream) {
     if (!fits(args)) return cudaErrorInvalidValue;
+    const tall::NarrowMode narrow = detail::narrow_mode();
     detail::SharedBudget budget;
-    if (needs_tall_budget(args)) budget.load();
-    const auto choice = detail::resolve_projection(args, Format == packed::MatrixFormat::nvfp4, budget);
+    if (needs_tall_budget(args, narrow)) budget.load();
+    const auto choice = detail::resolve_projection(args, Format == packed::MatrixFormat::nvfp4, budget, narrow);
     switch (choice.kind) {
-    case ProjectionKind::tall: return detail::launch_tall<Format>(choice, args, stream, budget);
+    case ProjectionKind::tall:
+        if (tall::tall_pdl(narrow)) return detail::launch_tall<Format, true>(choice, args, stream, budget);
+        return detail::launch_tall<Format>(choice, args, stream, budget);
     case ProjectionKind::tile:
         return detail::launch_form<Format, native_mma::kTileMBlocks, kTileOutputs>(args, stream, choice.geometry);
     case ProjectionKind::decode:

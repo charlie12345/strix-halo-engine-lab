@@ -172,7 +172,8 @@ void test_wide_grouped_decode() {
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto args = inputs(name);
         auto baseline = profile::resolve(mini::kMiniProfile, args);
-        require(!mini::mini_wide_grouped_moe(baseline), "wide grouped MoE defaults to off before qualification");
+        require(mini::mini_wide_grouped_moe(baseline) == (name == profile::Name::fast),
+                "wide grouped MoE: FAST default on (gate v2 WM), EXACT and TURBO off");
         args.env = [](const char* key) -> const char* {
             return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "1" : nullptr;
         };

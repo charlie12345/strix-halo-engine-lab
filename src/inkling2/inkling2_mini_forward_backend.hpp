@@ -316,6 +316,10 @@ public:
         hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier, arithmetic);
         return hip_attention_wmma_.enabled;
     }
+    [[nodiscard]] std::string_view hip_decode_wmma_identity(kv::Form form) const {
+        return hip_attention_wmma_.admits(form) && attn_core::dense::packed_hip_decode_attention_enabled()
+            ? hip_attention_wmma_.active_identity() : "off";
+    }
 #else
     void set_packed_paged_attention_split(bool selected) {
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);

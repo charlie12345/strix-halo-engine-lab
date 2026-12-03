@@ -147,7 +147,9 @@ inline MiniServeCohort make_mini_device_cohort(
     bool windows = false;
     std::string_view windows_declined = "decoder declined verify windows";
     std::function<std::uint64_t()> projected_bias_dispatches;
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+    std::string_view decode_wmma_identity = "off";
+#else
     exec::CohortProgramPolicy programs;
     profile::TensorWeights served_tensors;
     std::string_view attention_scan;
@@ -231,7 +233,9 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
 #if defined(__HIPCC__)
-            decoder->step_program_backend().bind_hip_attention_profile(opt.tier, arithmetic);
+            auto& forward = decoder->step_program_backend();
+            forward.bind_hip_attention_profile(opt.tier, arithmetic);
+            decode_wmma_identity = forward.hip_decode_wmma_identity(kv_form);
 #endif
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
@@ -557,6 +561,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                     std::min(rows, lanes) >= wide_grouped_moe.min_rows
                   ? wide_grouped_moe.identity() : std::string_view("off"))
 #if defined(__HIPCC__)
+              << " decode_attention_wmma " << decode_wmma_identity
               << " wide_moe_target_min_rows " << wide_grouped_moe.min_rows
               << " wide_moe_register_min_rows " << (wide_grouped_moe.register_wmma
                   ? moe_core::grouped_microscaled::register_wmma::crossover() : 0U)

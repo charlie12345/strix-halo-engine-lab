@@ -3,6 +3,7 @@
 #include "attn_core/prepared_bf16_long_context.hpp"
 #include "inkling2/inkling2_mini_attention_hip.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
+#include "strix/exec/step_lanes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -304,6 +305,163 @@ void test_canonical(const Fixture& f, unsigned first) {
     std::printf("LONGKV_HIP_POSITION first=%u rows=%u paged_bitwise=PASS width_bitwise=PASS\n", first, kDecodeRows);
 }
 
+void test_wmma_row_bytes() {
+    namespace grouped = strix::attn::kv_grouped_rows;
+    constexpr unsigned context = 8320U, max_rows = 11U, cut = 8U, max_prefix = cut + 1U;
+    const auto wmma = dense::packed_decode::resolve_hip_decode_wmma(strix::profile::Name::fast).for_decode(true);
+    if (!wmma.enabled || !dense::packed_hip_decode_attention_enabled())
+        throw std::runtime_error("WMMA row fixture needs packed attention and an explicit WMMA arm");
+    const auto q = upload(samples(max_rows * kQWidth, 15U));
+    const auto k = upload(samples(max_rows * kKvWidth, 11U));
+    const auto v = upload(samples(max_rows * kKvWidth, 63U));
+    const auto bias = upload(samples(max_rows * kHeads * ink::kRelativeExtent, 32U));
+    const auto sinks = upload(samples(max_rows * kHeads, 81U));
+    const auto failure = allocate<unsigned>(1U);
+    const auto zero = upload(std::vector<std::uint16_t>(kDim));
+    const auto out = allocate<float>((max_rows + max_prefix) * kQWidth);
+    const auto replay_q = allocate<float>((max_rows + max_prefix) * kQWidth);
+    const auto replay_k = allocate<float>((max_rows + max_prefix) * kKvWidth);
+    const auto replay_v = allocate<float>((max_rows + max_prefix) * kKvWidth);
+    const auto replay_bias = allocate<float>((max_rows + max_prefix) * kHeads * ink::kRelativeExtent);
+    const auto replay_sinks = allocate<float>((max_rows + max_prefix) * kHeads);
+    const auto lane_ws = dense::lane_workspace_floats(kHeads, kDim);
+    const auto scratch = allocate<float>(max_rows * lane_ws);
+    const std::span<float> workspace(scratch.get(), max_rows * lane_ws);
+    for (const bool paged : {false, true}) {
+        constexpr auto form = strix::kv::Form::bf16;
+        constexpr unsigned page_rows = grouped::page_rows_for(form);
+        static_assert(context % page_rows == 0U);
+        const auto initial_k = kv_plane(context, nullptr, 33U);
+        const auto initial_v = kv_plane(context, nullptr, 55U);
+        std::vector<std::uint16_t> initial;
+        if (paged) {
+            for (unsigned first = 0U; first < context; first += page_rows) {
+                const auto offset = std::size_t{first} * kKvWidth;
+                const auto end = offset + page_rows * kKvWidth;
+                initial.insert(initial.end(), initial_k.begin() + static_cast<std::ptrdiff_t>(offset),
+                               initial_k.begin() + static_cast<std::ptrdiff_t>(end));
+                initial.insert(initial.end(), initial_v.begin() + static_cast<std::ptrdiff_t>(offset),
+                               initial_v.begin() + static_cast<std::ptrdiff_t>(end));
+            }
+        } else {
+            initial = initial_k;
+            initial.insert(initial.end(), initial_v.begin(), initial_v.end());
+        }
+        const auto kv = allocate<std::uint16_t>(initial.size());
+        const std::size_t plane = page_rows * kKvWidth;
+        std::vector<std::uintptr_t> addresses(context / page_rows);
+        for (std::size_t p = 0U; p < addresses.size(); ++p)
+            addresses[p] = reinterpret_cast<std::uintptr_t>(kv.get() + 2U * p * plane);
+        const auto directory = upload(addresses);
+        const grouped::Pages pages{directory.get(), 0U, plane * sizeof(std::uint16_t), {}, page_rows};
+        const dense::PreparedBf16Cache cache{paged ? nullptr : kv.get(),
+            paged ? nullptr : kv.get() + initial_k.size(), zero.get(), context, false};
+        constexpr unsigned slots = max_prefix + 1U;
+        const auto other_kv = allocate<std::uint16_t>(max_prefix * initial.size());
+        check(hipMemset(other_kv.get(), 0, max_prefix * initial.size() * sizeof(std::uint16_t)));
+        std::vector<std::uintptr_t> other_pages(max_prefix * addresses.size());
+        for (std::size_t p = 0U; p < other_pages.size(); ++p)
+            other_pages[p] = reinterpret_cast<std::uintptr_t>(other_kv.get() + 2U * p * plane);
+        const auto other_tables = upload(other_pages);
+        std::vector<strix::state::SlotEntry> entries(2U * slots);
+        const auto bind = [&](unsigned slot, const void* key, const void* value) {
+            entries[slot].base = reinterpret_cast<std::uintptr_t>(key);
+            entries[slots + slot].base = reinterpret_cast<std::uintptr_t>(value);
+        };
+        bind(0U, paged ? static_cast<const void*>(directory.get()) : cache.keys, cache.values);
+        for (unsigned slot = 1U; slot < slots; ++slot) {
+            const auto idx = std::size_t{slot - 1U};
+            const auto* key = other_kv.get() + idx * initial.size();
+            bind(slot, paged ? static_cast<const void*>(other_tables.get() + idx * addresses.size()) : key,
+                 key + initial_k.size());
+        }
+        const auto slot_table = upload(entries);
+        const auto reset = [&] {
+            check(hipMemcpy(kv.get(), initial.data(), initial.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+            check(hipMemset(failure.get(), 0, sizeof(unsigned)));
+            check(hipMemset(out.get(), 0xff, (max_rows + max_prefix) * kQWidth * sizeof(float)));
+        };
+        const auto append = [&](unsigned first, unsigned at, unsigned count) {
+            const strix::attn_core::PreparedGqaAttentionRows image{q.get() + at * kQWidth, k.get() + at * kKvWidth,
+                v.get() + at * kKvWidth, bias.get() + at * kHeads * ink::kRelativeExtent, sinks.get() + at * kHeads,
+                out.get() + at * kQWidth, first + at, count};
+            const auto splits = dense::lane_key_splits(first + at + count - 1U, 0U);
+            if (paged) return dense::append_prepared_paged_rows<Decode, true>(kKvHeads, 0U, ink::kRelativeExtent,
+                image, cache, pages, form, failure.get(), nullptr, workspace, splits, nullptr, {}, false, wmma);
+            return dense::append_prepared_bf16<Decode, true>(kKvHeads, 0U, ink::kRelativeExtent,
+                image, cache, failure.get(), nullptr, workspace, splits, nullptr, false, wmma);
+        };
+        const auto replay = [&](unsigned first, unsigned count, unsigned prefix) {
+            std::vector<strix::exec::CohortWindow> windows;
+            for (unsigned i = 0U; i < prefix; ++i)
+                windows.push_back({i + 1U, i % 2U == 0U ? 17U + i : 4123U + i, 1U, false});
+            windows.push_back({0U, first, count, true});
+            const unsigned total = prefix + count;
+            const auto block = upload(std::vector{strix::exec::make_cohort_window_step(windows,
+                std::vector<std::uint32_t>(total, 1U), total, slots, context)});
+            const auto view = strix::exec::step_lane_view(block.get(), slot_table.get(), slots, total);
+            const auto move_rows = [&](float* target, const float* source, unsigned width) {
+                check(hipMemset(target, 0, prefix * width * sizeof(float)));
+                check(hipMemcpy(target + prefix * width, source, count * width * sizeof(float), hipMemcpyDeviceToDevice));
+            };
+            move_rows(replay_q.get(), q.get(), kQWidth);
+            move_rows(replay_k.get(), k.get(), kKvWidth);
+            move_rows(replay_v.get(), v.get(), kKvWidth);
+            move_rows(replay_bias.get(), bias.get(), kHeads * ink::kRelativeExtent);
+            move_rows(replay_sinks.get(), sinks.get(), kHeads);
+            const strix::attn_core::PreparedGqaAttentionRows image{replay_q.get(), replay_k.get(), replay_v.get(),
+                replay_bias.get(), replay_sinks.get(), out.get(), 0U, total};
+            if (paged) {
+                check(dense::append_prepared_paged_step_lanes<Decode>(kKvHeads, 0U, ink::kRelativeExtent, image,
+                    {view, {0U, 0U}, pages, context, false}, form, zero.get(), failure.get(), nullptr,
+                    workspace.first(cut * lane_ws), 0U, wmma));
+            } else {
+                check(dense::append_prepared_bf16_step_lanes<Decode>(kKvHeads, 0U, ink::kRelativeExtent, image,
+                    {view, {0U, 0U}, {1U, 0U}, context, false}, zero.get(), failure.get(), nullptr,
+                    workspace.first(cut * lane_ws), 0U, wmma));
+            }
+            check(hipDeviceSynchronize());
+        };
+        const auto capture = [&](unsigned count, unsigned offset = 0U) {
+            unsigned failed = 0U;
+            std::vector<float> output(count * kQWidth);
+            std::vector<std::uint16_t> bytes(initial.size());
+            check(hipMemcpy(&failed, failure.get(), sizeof(failed), hipMemcpyDeviceToHost));
+            check(hipMemcpy(output.data(), out.get() + offset * kQWidth, output.size() * sizeof(float), hipMemcpyDeviceToHost));
+            check(hipMemcpy(bytes.data(), kv.get(), bytes.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost));
+            if (failed || !std::ranges::all_of(output, [](float x) { return std::isfinite(x); }))
+                throw std::runtime_error("WMMA row fixture: bad flags or unwritten output");
+            return std::pair{std::move(output), std::move(bytes)};
+        };
+        for (const unsigned first : {2046U, 2047U, 2048U, 8190U}) {
+            for (const unsigned count : {1U, 2U, 5U, 6U, 8U, 10U, 11U}) {
+                reset();
+                for (unsigned at = 0U; at < count; ++at) check(append(first, at, 1U));
+                const auto [solo, solo_kv] = capture(count);
+                reset();
+                check(append(first, 0U, count));
+                const auto [batch, batch_kv] = capture(count);
+                if (!same_bits(solo, batch) || solo_kv != batch_kv) {
+                    std::fprintf(stderr, "WMMA_ROW_DIFF paged=%d first=%u rows=%u output=%d kv=%d\n",
+                        paged, first, count, !same_bits(solo, batch), solo_kv != batch_kv);
+                    throw std::runtime_error("WMMA verify differs from scalar-row submission");
+                }
+                for (const unsigned offset : {0U, 1U, cut - 1U, cut, cut + 1U}) {
+                    reset();
+                    replay(first, count, offset);
+                    const auto [replayed, replayed_kv] = capture(count, offset);
+                    if (!same_bits(solo, replayed) || solo_kv != replayed_kv) {
+                        std::fprintf(stderr, "WMMA_ROW_REPLAY_DIFF paged=%d first=%u rows=%u offset=%u\n",
+                            paged, first, count, offset);
+                        throw std::runtime_error("WMMA device-lane chunk differs from scalar-row submission");
+                    }
+                }
+            }
+        }
+    }
+    std::puts("WMMA_ROW_BYTES eager and replay, linear and paged, output+KV PASS");
+}
+
 void test_paged_million() {
     namespace grouped = strix::attn::kv_grouped_rows;
     constexpr auto form = strix::kv::Form::bf16;
@@ -422,6 +580,10 @@ int main(int argc, char** argv) {
             const std::string_view mode(argv[1]);
             if (mode == "--single-query-smoke" || mode == "--single-query-bench") {
                 single_query_fixture(mode == "--single-query-bench");
+                return 0;
+            }
+            if (mode == "--wmma-row-bytes") {
+                test_wmma_row_bytes();
                 return 0;
             }
             if (mode == "--paged-1m-smoke") {

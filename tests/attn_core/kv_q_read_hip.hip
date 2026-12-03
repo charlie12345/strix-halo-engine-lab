@@ -181,7 +181,7 @@ struct WmmaPolicy : strix::attn_core::dense::PreparedBf16Policy<128U, 3U, true, 
 };
 
 template <strix::kv::Form Form, bool Paged = true>
-bool wmma_cohort_permutation() {
+bool wmma_cohort_permutation(strix::attn::HipDecodeWmma wmma) {
     namespace dense = strix::attn_core::dense;
     namespace grouped = strix::attn::kv_grouped_rows;
     using strix::attn_core::PreparedGqaAttentionRows;
@@ -256,7 +256,7 @@ bool wmma_cohort_permutation() {
     const PreparedGqaAttentionRows image{q.get(), k.get(), v.get(), bias.get(), sink.get(), output.get(), 0U, count};
     const dense::PreparedBf16Cache cache{nullptr, nullptr, zero.get(), slots, false};
     const strix::state::LaneView view{pos, slot, writes, entries.get(), 1U, count, count};
-    const auto wmma = strix::attn::HipDecodeWmma{true}.for_decode(true, true);
+    wmma = wmma.for_decode(true, true);
     const auto workspace = std::span<float>(scratch.get(), scratch_size);
     hipStream_t stream{};
     hipGraph_t graph{};
@@ -631,15 +631,21 @@ int main(int argc, char** argv) {
         std::puts("prepared EXACT BF16 cohort, scalar and replay bits PASS");
         return 0;
     }
-    if (argc == 2 && std::strcmp(argv[1], "--wmma-c64-fixture") == 0) {
+    if (argc == 2 && (std::strcmp(argv[1], "--wmma-c64-fixture") == 0 ||
+                      std::strcmp(argv[1], "--wmma-row-c64-fixture") == 0)) {
         namespace dense = strix::attn_core::dense;
         const std::string_view arch(props.gcnArchName);
         if (!native || arch.substr(0U, arch.find(':')) != "gfx1151") return 77;
         if (!dense::packed_hip_decode_attention_enabled() || !dense::hip_paged_int8_read_enabled()) return 77;
-        if (!wmma_cohort_permutation<strix::kv::Form::bf16, false>() ||
-            !wmma_cohort_permutation<strix::kv::Form::bf16>() ||
-            !wmma_cohort_permutation<strix::kv::Form::int8_token>()) return 1;
-        std::puts("WMMA C64 unchanged and permuted cohort bits PASS (linear/paged BF16, paged INT8, eager/replay)");
+        const bool row = std::strcmp(argv[1], "--wmma-row-c64-fixture") == 0;
+        const auto wmma = row ? dense::packed_decode::resolve_hip_decode_wmma(strix::profile::Name::fast)
+                              : strix::attn::HipDecodeWmma{true};
+        if (row && (!wmma.enabled || !wmma.row_schedule)) return 1;
+        if (!wmma_cohort_permutation<strix::kv::Form::bf16, false>(wmma) ||
+            !wmma_cohort_permutation<strix::kv::Form::bf16>(wmma) ||
+            !wmma_cohort_permutation<strix::kv::Form::int8_token>(wmma)) return 1;
+        std::printf("WMMA C64 %s permuted cohort bits PASS (linear/paged BF16, paged INT8, eager/replay)\n",
+                    wmma.active_identity());
         return 0;
     }
     if (argc == 2 && (std::strcmp(argv[1], "--wmma-fixture") == 0 ||

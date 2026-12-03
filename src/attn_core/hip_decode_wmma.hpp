@@ -6,23 +6,24 @@
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
 
-#include <iostream>
-
 #include <cstdio>
+#include <iostream>
 
 namespace strix::attn_core::dense::packed_decode {
 
 inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
-                                                  serve::ResidentArithmeticPolicy arithmetic = {}) {
-    const bool trial = arithmetic.allow_width_dependent_trial(
-        envcfg::flag(attn::kHipDecodeWmmaLever.env.data(), false, EnvFlagMatch::exact),
+                                                    serve::ResidentArithmeticPolicy arithmetic = {}) {
+    const auto* raw = envcfg::text(attn::kHipDecodeWmmaLever.env.data());
+    const std::string_view setting = raw ? raw : "0";
+    const bool row = setting == "row";
+    const bool trial = row || arithmetic.allow_width_dependent_trial(setting == "1",
         attn::kHipDecodeWmmaLever.env, std::cerr);
     if (!trial || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
     int device = 0;
     hipDeviceProp_t properties{};
     if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) return {};
     const std::string_view target = properties.gcnArchName;
-    return attn::HipDecodeWmma::resolve(tier, target.substr(0U, target.find(':')), trial);
+    return attn::HipDecodeWmma::resolve(tier, target.substr(0U, target.find(':')), trial, row);
 }
 
 template <class Policy>
@@ -92,13 +93,21 @@ struct WmmaValuePlane {
 };
 
 template <kv::Form Form, WmmaPanels Mode>
-inline void note_hip_decode_wmma() {
+inline void note_hip_decode_wmma(bool row_schedule) {
     constexpr auto panels = Mode == WmmaPanels::one ? "bq16" :
         Mode == WmmaPanels::two ? "bq32" : "window-bq16-or-bq32";
-    static const int receipt = std::fprintf(stderr,
-        "strix-hip-decode-wmma/v4 identity=%s kv=%s panel_policy=%s event=enqueue\n",
-        attn::HipDecodeWmma::identity, Form == kv::Form::int8_token ? "int8" : "bf16", panels);
-    static_cast<void>(receipt);
+    const auto* const kv = Form == kv::Form::int8_token ? "int8" : "bf16";
+    if (row_schedule) {
+        static const int receipt = std::fprintf(stderr,
+            "strix-hip-decode-wmma/v5 identity=%s kv=%s panel_policy=bq16-row event=enqueue\n",
+            attn::HipDecodeWmma::row_identity, kv);
+        static_cast<void>(receipt);
+    } else {
+        static const int receipt = std::fprintf(stderr,
+            "strix-hip-decode-wmma/v4 identity=%s kv=%s panel_policy=%s event=enqueue\n",
+            attn::HipDecodeWmma::identity, kv, panels);
+        static_cast<void>(receipt);
+    }
 }
 
 template <class Lanes>
@@ -128,13 +137,13 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
     static_assert(wmma_supported<Policy> && columns == attn::HipDecodeWmma::panel_queries);
     const unsigned kv_head = blockIdx.y, split = blockIdx.z;
     constexpr bool contiguous = wmma_contiguous_window<Lanes>;
-    const unsigned first = contiguous ? blockIdx.x * Tile::tile_rows : blockIdx.x;
+    const unsigned first = contiguous && !singletons ? blockIdx.x * Tile::tile_rows : blockIdx.x;
     const unsigned rows = [&] {
+        if (singletons) return 1U;
         if constexpr (contiguous) {
             const unsigned remaining = count - first;
             return remaining < Tile::tile_rows ? remaining : Tile::tile_rows;
         } else {
-            if (singletons) return 1U;
             return Tile::count(first, count, [&](unsigned i) { return lanes.continues_window(i); });
         }
     }();
@@ -496,16 +505,17 @@ hipError_t launch_wmma(BaseArgs base, Lanes lanes, unsigned count, unsigned spli
                        bool filter_short = false) {
     if (count == 0U) return hipSuccess;
     using Tile = HipDecodeWmmaTile<Policy::Shape::group>;
-    const unsigned grid_rows = wmma_contiguous_window<Lanes> ? 1U + (count - 1U) / Tile::tile_rows : count;
+    const bool contiguous = wmma_contiguous_window<Lanes> && !wmma.row_schedule;
+    const unsigned grid_rows = contiguous ? 1U + (count - 1U) / Tile::tile_rows : count;
     const dim3 grid(grid_rows, base.kv_heads, splits);
-    const unsigned max_rows = wmma_contiguous_window<Lanes> || wmma.max_window_rows == 0U
-        ? count : wmma.max_window_rows;
+    const unsigned max_rows = wmma.row_schedule ? 1U :
+        (contiguous || wmma.max_window_rows == 0U ? count : wmma.max_window_rows);
     const auto launch = [&]<WmmaPanels Mode> {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_wmma<Mode, Policy, BaseArgs, Lanes>),
                             grid, dim3(wmma_waves * wave_width), 0, stream, base, lanes, count, workspace, lane_ws,
                             max_rows == 1U, filter_short);
         const auto status = hipGetLastError();
-        if (status == hipSuccess) note_hip_decode_wmma<wmma_kv_form<Policy>, Mode>();
+        if (status == hipSuccess) note_hip_decode_wmma<wmma_kv_form<Policy>, Mode>(wmma.row_schedule);
         return status;
     };
     if (!Tile::uses_two_panels(max_rows)) return launch.template operator()<WmmaPanels::one>();

@@ -595,8 +595,6 @@ bool bind_lane_spec_opt_in(const char* alias, const char* unavailable) {
     return false;
 }
 
-void apply_lane_spec_regime(CohortConfig& config, std::optional<std::uint32_t> measured_max_live) {
-
 void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live) {
     const auto regime = lane_speculation_max_live(max_live);
     config.lane_speculation.max_live = std::min(config.lane_speculation.max_live, regime);

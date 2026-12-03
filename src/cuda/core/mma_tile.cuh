@@ -29,6 +29,9 @@
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include "launch_smem.hpp"
 #include "strix/env_flags.hpp"
+
+#include <atomic>
+#include <cstdio>
 #define STRIX_MMA_TILE_HD __host__ __device__ __forceinline__
 #else
 #define STRIX_MMA_TILE_HD inline
@@ -974,6 +977,18 @@ inline tall::NarrowMode narrow_mode() {
     return mode;
 }
 
+// Receipt of the real narrow bind (the policy line above prints on the first launch of any shape, prefill included): the
+// first launch the policy takes (tiles of 1 .. kNarrowRows rows) prints its row bound, shape and resolved form once
+// ("decode" = the form did not fit the device's shared budget and the incumbent body ran).
+inline void narrow_bind_receipt(const view::Args& args, bool nvfp4, tall::NarrowMode narrow, const ProjectionChoice& choice) {
+    if (args.schedule != view::Schedule::automatic || !tall::narrow_takes(narrow, args.max_tile_rows)) return;
+    static std::atomic<bool> printed{false};
+    if (printed.exchange(true, std::memory_order_relaxed)) return;
+    std::fprintf(stderr, "strix-moe-narrow-bind/v1 rows<=%u format=%s K=%u N=%u experts=%u form=%s smem=%u" "\n",
+                 args.max_tile_rows, nvfp4 ? "nvfp4" : "mxfp8", args.inputs, args.outputs, args.count,
+                 choice.kind == ProjectionKind::tall ? tall::name(choice.tall_id) : "decode", choice.geometry.shared_bytes);
+}
+
 }  // namespace detail
 
 // Schedule trait (view::Schedule, never changes bits): automatic takes the tall slab schedule wherever the staged 128-output
@@ -986,6 +1001,7 @@ inline cudaError_t launch(const view::Args& args, cudaStream_t stream) {
     detail::SharedBudget budget;
     if (needs_tall_budget(args, narrow)) budget.load();
     const auto choice = detail::resolve_projection(args, Format == packed::MatrixFormat::nvfp4, budget, narrow);
+    if (narrow != tall::NarrowMode::off) detail::narrow_bind_receipt(args, Format == packed::MatrixFormat::nvfp4, narrow, choice);
     switch (choice.kind) {
     case ProjectionKind::tall:
         if (tall::tall_pdl(narrow)) return detail::launch_tall<Format, true>(choice, args, stream, budget);

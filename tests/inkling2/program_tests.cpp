@@ -7,12 +7,14 @@
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "moe_core/microscaled_r1.hpp"
+#include "moe_core/grouped_tall_plan.hpp"
 #include "strix/exec/compiler.hpp"
 #include "strix/exec/dry_capture.hpp"
 #include "../graph/capture_packet.hpp"
 
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -232,6 +234,35 @@ constexpr exec::Grid grid(unsigned x, unsigned threads = 256U, unsigned y = 1U, 
     return {{x, y, 1U}, {threads, ty, 1U}, shared};
 }
 
+namespace tall = strix::moe_core::grouped_tall;
+namespace grouped_view = strix::moe_core::grouped_microscaled;
+
+// Process narrow policy (STRIX_MOE_CUDA_NARROW, read once like the CUDA launcher). The ON arm is the ctest
+// inkling2_program_host_narrow; with CUDA bindings it needs an sm_120 device (the catalog queries the opt-in budget).
+tall::NarrowMode fixture_narrow() {
+    static const tall::NarrowMode mode = [] {
+        const char* v = std::getenv("STRIX_MOE_CUDA_NARROW");
+        const std::string_view s = v != nullptr ? v : "";
+        return tall::narrow_mode(s == "1" ? 1 : s == "2" ? 2 : 0);
+    }();
+    return mode;
+}
+constexpr std::size_t kSm120OptinShared = 101376U;  // cudaDevAttrMaxSharedMemoryPerBlockOptin on sm_120
+
+// R1 grouped projection grid: the incumbent decode body (32 outputs, 128 threads), or the 16-row tall form when the
+// narrow policy takes the launch and the form fits (catalog bind() resolves like grouped_mma::launch).
+exec::Grid r1_projection_grid(const grouped_view::Args& args, bool nvfp4) {
+    if (args.schedule == grouped_view::Schedule::automatic && tall::narrow_takes(fixture_narrow(), args.max_tile_rows)) {
+        const auto id = tall::select_narrow(args.max_tile_rows);
+        if (tall::fits(args, id, nvfp4, kSm120OptinShared)) {
+            const auto f = tall::form(id);
+            return {{args.outputs / tall::kOutputs, tall::row_slices(f, args.max_tile_rows), args.count},
+                    {f.threads(), 1U, 1U}, tall::shared_bytes(f, tall::layout(f, nvfp4), args.inputs, nvfp4)};
+        }
+    }
+    return {{args.outputs / 32U, 1U, args.count}, {128U, 1U, 1U}, 0U};
+}
+
 // When built with CUDA, use the actual catalogue's host binders. The
 // SDK-free build supplies source-recorded geometry for the same typed leaves.
 template <class A>
@@ -368,7 +399,7 @@ exec::KernelBinding bind_physical_fixture(const A& a) {
             if constexpr (std::is_same_v<A, GroupedProjection>) {
                 const auto name = a.format == strix::weight::microscaled::MatrixFormat::nvfp4
                     ? "grouped-nvfp4-projection-r1" : "grouped-mxfp8-projection-r1";
-                return {name, {{a.args.outputs / 32U, 1U, a.args.count}, {128U, 1U, 1U}, 0U}};
+                return {name, r1_projection_grid(a.args, a.format == strix::weight::microscaled::MatrixFormat::nvfp4)};
             }
             if constexpr (std::is_same_v<A, GroupedActivation>)
                 return {"grouped-swiglu-r1", grid(static_cast<unsigned>((a.args.width + 127U) / 128U),
@@ -1224,10 +1255,21 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
             }
             const auto gather = trace.kernel<grouped_rows::GatherArgs>("grouped-gather-r1", grid(9U, 256U, 8U));
             const auto projection = nvfp4 ? "grouped-nvfp4-projection-r1" : "grouped-mxfp8-projection-r1";
-            const exec::Grid projection_grid{{72U, 1U, 8U}, {128U, 1U, 1U}, 0U};
-            const auto up = trace.kernel<decode::GroupedProjection>(projection, projection_grid);
+            // Off: the decode body (72 x 1 x 8, 128 threads). Narrow on: r16.k32.s6, one m16 block, 8 warps along 128
+            // outputs (18 x 1 x 8, 256 threads); its shared bytes come from the shared plan per input width, and the NVFP4
+            // form keeps two CTAs per SM. MXFP8 stays at one (the six-stage ring plus 32-column scales).
+            const bool narrow = fixture_narrow() != tall::NarrowMode::off;
+            const auto r16 = tall::form(tall::FormId::r16_k32_s6);
+            const auto projection_grid = [&](unsigned inputs) {
+                if (!narrow) return exec::Grid{{72U, 1U, 8U}, {128U, 1U, 1U}, 0U};
+                return exec::Grid{{18U, 1U, 8U}, {256U, 1U, 1U}, tall::shared_bytes(r16, tall::layout(r16, nvfp4), inputs, nvfp4)};
+            };
+            if (narrow)
+                check(!nvfp4 || 2U * projection_grid(mini::kHiddenWidth).shared_bytes <= kSm120OptinShared,
+                      "narrow NVFP4 form: two CTAs per SM");
+            const auto up = trace.kernel<decode::GroupedProjection>(projection, projection_grid(mini::kHiddenWidth));
             const auto activation = trace.kernel<decode::GroupedActivation>("grouped-swiglu-r1", grid(9U, 128U, 8U));
-            const auto down = trace.kernel<decode::GroupedProjection>(projection, projection_grid);
+            const auto down = trace.kernel<decode::GroupedProjection>(projection, projection_grid(mini::kExpertWidth));
             const auto combine = trace.kernel<grouped_rows::CombineArgs>("grouped-combine-r1", grid(9U));
             check(gather.assignment_rows == plan.csr.rows && gather.grouped == plan.workspace.bf16 &&
                   up.format == format && down.format == format &&

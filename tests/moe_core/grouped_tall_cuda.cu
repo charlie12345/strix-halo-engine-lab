@@ -539,16 +539,18 @@ void narrow_fixture() {
     CK(cudaStreamDestroy(stream));
 }
 
-// R8 visit timing (no model): gate-up 2304 -> 2304 then down 1152 -> 2304, NVFP4 reference decode, 52 live experts; three
-// weight sets rotate so each visit streams its weights from DRAM (3 x 233 MB > L2). Graph of `visits` visits per arm,
-// replayed `reps` times; us per visit and weight GB/s. Arms alternate A B B A to cancel drift.
-void narrow_bench(unsigned reps) {
+// R8 visit timing (no model): gate-up 2304 -> 2304 then down 1152 -> 2304, 52 live experts; three weight sets rotate so
+// each visit streams its weights from DRAM (3 x 233 MB > L2). Graph of `visits` visits per arm, replayed `reps` times;
+// us per visit and weight GB/s. Arms alternate A B B A to cancel drift. Cases (narrow_bench): NVFP4 shift = the served
+// decode (moe_cuda.hpp), NVFP4 reference, MXFP8 (r16 holds 52.7 KB shared: one CTA per SM).
+template <Format F>
+void narrow_bench_format(unsigned reps, view::Decode decode) {
     std::mt19937 rng(0x8b8U);
     cudaStream_t stream{};
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     constexpr unsigned kSets = 3U, kVisits = 24U;
-    NarrowVisit<Format::nvfp4> gate(2304U, 2304U, narrow_runs(8U), kSets, rng);
-    NarrowVisit<Format::nvfp4> down(1152U, 2304U, narrow_runs(8U), kSets, rng);
+    NarrowVisit<F> gate(2304U, 2304U, narrow_runs(8U), kSets, rng);
+    NarrowVisit<F> down(1152U, 2304U, narrow_runs(8U), kSets, rng);
     const double bytes = static_cast<double>(gate.weight_bytes() + down.weight_bytes());
     const Arm arms[] = {Arm::staged, Arm::tall, Arm::r16, Arm::r16_pdl};
     cudaGraphExec_t execs[4]{};
@@ -556,8 +558,8 @@ void narrow_bench(unsigned reps) {
         cudaGraph_t graph{};
         CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
         for (unsigned i = 0; i < kVisits; ++i) {
-            CK(run<Format::nvfp4>(arms[a], gate.args(i % kSets, view::Decode::reference), stream));
-            CK(run<Format::nvfp4>(arms[a], down.args(i % kSets, view::Decode::reference), stream));
+            CK(run<F>(arms[a], gate.args(i % kSets, decode), stream));
+            CK(run<F>(arms[a], down.args(i % kSets, decode), stream));
         }
         CK(cudaStreamEndCapture(stream, &graph));
         CK(cudaGraphInstantiate(&execs[a], graph, 0));
@@ -585,13 +587,20 @@ void narrow_bench(unsigned reps) {
     }
     for (unsigned a = 0; a < 4U; ++a) {
         const double us = total[a] * 1000.0 / (2.0 * reps * kVisits);
-        std::printf("narrow-bench R8 arm=%s us_per_visit=%.1f weight_GBps=%.0f (gate-up+down, 52 experts, %.1f MB)\n",
+        std::printf("narrow-bench R8 %s %s arm=%s us_per_visit=%.1f weight_GBps=%.0f (gate-up+down, 52 experts, %.1f MB)\n",
+                    F == Format::nvfp4 ? "nvfp4" : "mxfp8", decode == view::Decode::shift ? "shift" : "reference",
                     arm_name(arms[a]), us, bytes / (us * 1.0e3), bytes / 1.0e6);
         CK(cudaGraphExecDestroy(execs[a]));
     }
     CK(cudaEventDestroy(e0));
     CK(cudaEventDestroy(e1));
     CK(cudaStreamDestroy(stream));
+}
+
+void narrow_bench(unsigned reps) {
+    narrow_bench_format<Format::nvfp4>(reps, view::Decode::shift);  // the served incumbent: the abort rule reads this case
+    narrow_bench_format<Format::nvfp4>(reps, view::Decode::reference);
+    narrow_bench_format<Format::mxfp8>(reps, view::Decode::reference);
 }
 
 void fixture() {

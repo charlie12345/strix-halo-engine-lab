@@ -617,14 +617,15 @@ public:
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
-                banks, bank, kExperts, mini_grouped::uses_wide_pretile());
+                banks, bank, kExperts, moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.free_bytes = memory.free;
             serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
             grouped = serve::resolve_hip_pretile(in, grouped);
             if (serve::hip_pretile_load::bind(grouped.pretile))
-                std::fprintf(stderr, "strix-hip-moe-default identity=%s%s%s\n", grouped.identity.c_str(),
+                std::fprintf(stderr, "strix-hip-moe-default identity=%s pretile_wide=%d%s%s\n", grouped.identity.c_str(),
+                             moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? 1 : 0,
                              grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
         }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))

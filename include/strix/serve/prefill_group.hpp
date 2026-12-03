@@ -93,6 +93,28 @@ template <class Env>
     return group_taps_refused(fallback, [](const char* name) { return envcfg::text(name); });
 }
 
+// The explicit draft-tap switch: -1 unset (the bound default decides), 1 refuse, 0 admit.
+template <class Env>
+[[nodiscard]] int group_taps_switch(Env env) {
+    const char* value = env("STRIX_SERVE_GROUP_TAPS_REFUSE");
+    if (value == nullptr) value = env("STRIX_INKLING_GROUP_TAPS_REFUSE");
+    if (value == nullptr || *value == '\0') return -1;
+    return envcfg::parse_flag(value, true) ? 1 : 0;
+}
+
+[[nodiscard]] inline int group_taps_switch() {
+    return group_taps_switch([](const char* name) { return envcfg::text(name); });
+}
+
+// Default draft-tap refusal of a bound resident: the native prompt-group fixtures prove grouped tap rows,
+// K/V, histories and DFlash proposals identical to solo on the BF16 tile route (CUDA --dflash/--paged/
+// --slot0-taps, tk_runner31 t31-pgfx) and on the HIP NVFP4 expert route (--taps on checkpoint/nvfp4/coda/
+// iu4, tk_runner33 fx_pfnarrow). The sliced route has no such fixture and keeps refusing (reason draft-taps).
+[[nodiscard]] constexpr bool group_taps_default_refused(int explicit_switch, bool bound, bool sliced) noexcept {
+    if (explicit_switch >= 0) return explicit_switch == 1;
+    return !bound || sliced;
+}
+
 struct PrefillGroupArithmetic {
     std::uint32_t identity = 0;
     bool integer_class = false;

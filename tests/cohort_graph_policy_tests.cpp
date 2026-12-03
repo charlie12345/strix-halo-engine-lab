@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
         const bool enabled = std::string_view(argv[3]) == "on";
         check(serve::hip_full_step_graph_requested() == requested, "HIP full-step request lost");
         check(serve::hip_full_step_graph_enabled() == enabled, "HIP full-step capture setting changed");
-        check(serve::resolve_hip_resident_step_replay(false, true, bf16) ==
+        check(serve::resolve_hip_resident_step_replay(false, bf16) ==
                   (std::string_view(argv[4]) == "on"), "HIP full-step scalar binding changed");
 
         exec::RouteCounters counts;

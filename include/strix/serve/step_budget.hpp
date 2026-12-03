@@ -133,14 +133,14 @@ public:
 
     [[nodiscard]] std::string line() const {
         std::string out = "strix-step-budget/v1 window=" + std::to_string(window_);
-        const auto us = [](std::int64_t ns, std::uint64_t n) { return n == 0U ? 0.0 : static_cast<double>(ns) / 1000.0 / n; };
-        char buf[96];
+        const auto us = [](std::int64_t ns, std::uint64_t n) { return n == 0U ? 0.0 : static_cast<double>(ns) / 1000.0 / static_cast<double>(n); };
+        char buf[384];
         for (unsigned k = 0; k < 2U; ++k) {
             const auto& b = buckets_[k];
             const char* tag = k == 0U ? "decode" : "prompt";
             std::snprintf(buf, sizeof buf, " %s.steps=%llu %s.rows=%.1f %s.lanes=%.1f", tag,
-                static_cast<unsigned long long>(b.steps), tag, b.steps ? static_cast<double>(b.rows) / b.steps : 0.0,
-                tag, b.steps ? static_cast<double>(b.lanes) / b.steps : 0.0);
+                static_cast<unsigned long long>(b.steps), tag, b.steps ? static_cast<double>(b.rows) / static_cast<double>(b.steps) : 0.0,
+                tag, b.steps ? static_cast<double>(b.lanes) / static_cast<double>(b.steps) : 0.0);
             out += buf;
             for (unsigned p = 0; p < StepBudgetBucket::parts; ++p) {
                 std::snprintf(buf, sizeof buf, " %s.%s_us=%.1f", tag, StepBudgetBucket::names[p], us(b.ns[p], b.steps));
@@ -161,7 +161,7 @@ public:
             out += buf;
         }
         std::snprintf(buf, sizeof buf, " dev.marks=%llu dev.mark_host_us=%.1f dev.skipped_capture=%llu dev.dropped_steps=%llu dev.overflow=%llu",
-            static_cast<unsigned long long>(d.marks), d.steps ? static_cast<double>(d.mark_host_ns) / 1000.0 / d.steps : 0.0,
+            static_cast<unsigned long long>(d.marks), d.steps ? static_cast<double>(d.mark_host_ns) / 1000.0 / static_cast<double>(d.steps) : 0.0,
             static_cast<unsigned long long>(d.skipped_capture), static_cast<unsigned long long>(d.dropped_steps),
             static_cast<unsigned long long>(d.overflow));
         out += buf;

@@ -26,7 +26,9 @@ namespace strix::serve {
 // "verify <rows> <ms>" and "draft <arm> <depth> <ms> <conditional acceptance>".
 // Each series starts at 1 and is contiguous. A shorter series caps the available rows.
 [[nodiscard]] std::shared_ptr<const LaneDepthCosts> read_lane_depth_costs(std::istream&);
-void bind_lane_depth_costs(CohortConfig::LaneSpeculation&, bool admitted);
+// In the absence of a calibration, an admitted caller can supply its steady
+// work prior for verify. Model draft prices then come from the drafter's seeds.
+void bind_lane_depth_costs(CohortConfig::LaneSpeculation&, bool admitted, const CycleCost* prior = nullptr);
 
 // One lane of a CohortBackend as a spec::VerifyTarget: verify(tokens) is backend.verify of ONE group (the lane, all
 // tokens) using the lane's target selection rule; commit(k) is

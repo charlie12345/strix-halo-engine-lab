@@ -1596,6 +1596,68 @@ void test_round_proposer_deterministic(unsigned width) {
     const auto loses_warm = batch(loses, 0.01, false, width);
     batch(reordered, 0.01, false, width);
     check(wins_warm == loses_warm, label + ": prior-period wall costs cannot affect later geometry");
+    if (width == 8U)
+        check(!wins_warm.empty() && wins_warm.front() == std::vector<std::uint32_t>(width, 2U),
+              label + ": a warm burst also drafts from its first decode round");
+}
+
+void test_round_proposer_admission(unsigned width, bool overflow) {
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = 128U;
+    engine.split_rows = width * 3U;
+    engine.draft_round_ms = 57.0;  // traced extra cycle wall while prefill was waiting
+    auto config = batch_config(4U);
+    config.burst_admission = false;
+    config.prompt_group.mode = PrefillGroupPolicy::Mode::off;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.round_proposer = true;
+    config.deterministic_mixed_rounds = true;
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+
+    const auto requests = width + static_cast<unsigned>(overflow);
+    unsigned prefilled = 0U;
+    for (unsigned i = 0U; i < requests; ++i) {
+        auto r = request(i + 1U, {3U, i % kVocab, 1U}, 128U);
+        r.prefilled = [&](std::uint64_t rows) {
+            if (rows == 2U) ++prefilled;  // the last prompt token is the fixture's pending anchor
+        };
+        decoder.submit(std::move(r));
+    }
+
+    const auto label = "managed admission C" + std::to_string(width);
+    bool wide_ramp = false, plain_ramp = true;
+    for (unsigned step = 0U; prefilled < requests && !decoder.idle() && step < 512U; ++step) {
+        const auto verifies = engine.group_rows.size();
+        decoder.step();
+        if (prefilled == requests) break;
+        plain_ramp &= engine.draft_admissions.empty() && engine.native_rounds.empty();
+        if (engine.group_rows.size() > verifies) {
+            const auto& groups = engine.group_rows.back();
+            wide_ramp |= groups.size() >= 9U;
+            plain_ramp &= std::ranges::all_of(groups, [](auto rows) { return rows == 1U; });
+        }
+    }
+    check(wide_ramp && prefilled == requests, label + ": interleaved wide decode and prefill");
+    check(plain_ramp, label + ": only anchors, without draft reservations or proposals, during admission");
+
+    const auto drafts_before_queue = engine.native_rounds.size();
+    const auto verifies_before_queue = engine.group_rows.size();
+    decoder.step(1U);
+    check(engine.group_rows.size() > verifies_before_queue, label + ": decode continues beside an external waiter");
+    check(engine.native_rounds.size() == drafts_before_queue, label + ": external queue holds the drafts");
+    decoder.run();
+    check(engine.native_rounds.size() > drafts_before_queue, label + ": drafts resume after admission");
+
+    const auto results = decoder.take_finished();
+    check(results.size() == requests, label + ": all requests completed");
+    for (const auto& result : results) {
+        const auto lane = static_cast<unsigned>(result.id - 1U);
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 128U)),
+              label + ": full target IDs agree with plain");
+    }
 }
 
 void test_round_proposer_survivor() {
@@ -1737,6 +1799,8 @@ int main() {
     test_round_work_quotes();
     test_round_proposer_deterministic(8U);
     test_round_proposer_deterministic(64U);
+    test_round_proposer_admission(32U, false);
+    test_round_proposer_admission(64U, true);
     test_round_proposer_survivor();
     test_joint_failure();
     if (failures != 0) {

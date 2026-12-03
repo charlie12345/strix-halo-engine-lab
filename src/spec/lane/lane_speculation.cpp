@@ -24,6 +24,7 @@ struct LaneDepthCosts {
     };
     std::vector<double> verify;
     std::map<std::string, Draft, std::less<>> drafts;
+    bool use_draft_seeds = false;
 };
 
 std::shared_ptr<const LaneDepthCosts> read_lane_depth_costs(std::istream& in) {
@@ -65,15 +66,30 @@ std::shared_ptr<const LaneDepthCosts> read_lane_depth_costs(std::istream& in) {
     return costs;
 }
 
-void bind_lane_depth_costs(CohortConfig::LaneSpeculation& config, bool admitted) {
+void bind_lane_depth_costs(CohortConfig::LaneSpeculation& config, bool admitted, const CycleCost* prior) {
     if (!admitted) return;
     const char* path = envcfg::text("STRIX_SERVE_CHAIN_DEPTH_COSTS");
-    if (!path || !*path || std::string_view(path) == "0") return;
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("STRIX_SERVE_CHAIN_DEPTH_COSTS: cannot open calibration");
-    config.depth_costs = read_lane_depth_costs(in);
-    std::fprintf(stderr, "strix-lane-depth-cost/v1 verify_rows=%zu calibrated_drafters=%zu\n",
-                 config.depth_costs->verify.size(), config.depth_costs->drafts.size());
+    const bool calibrated = path && *path && std::string_view(path) != "0";
+    if (calibrated) {
+        std::ifstream in(path);
+        if (!in) throw std::runtime_error("STRIX_SERVE_CHAIN_DEPTH_COSTS: cannot open calibration");
+        config.depth_costs = read_lane_depth_costs(in);
+    } else {
+        if (!prior || !envcfg::flag("STRIX_SERVE_CHAIN_WORK_PRICING", true, EnvFlagMatch::exact)) return;
+        auto costs = std::make_shared<LaneDepthCosts>();
+        const auto limit = std::min(config.max_rows, spec::max_proposal + 1U);
+        for (std::uint32_t rows = 1U; rows <= limit; ++rows) {
+            const auto ms = prior->fixed_ms + prior->lane_ms + prior->row_ms * rows;
+            if (!(ms > 0.0) || !std::isfinite(ms))
+                throw std::invalid_argument("lane depth work prior: expected positive finite verify costs");
+            costs->verify.push_back(ms);
+        }
+        costs->use_draft_seeds = true;
+        config.depth_costs = std::move(costs);
+    }
+    std::fprintf(stderr, "strix-lane-depth-cost/v1 verify_rows=%zu calibrated_drafters=%zu source=%s\n",
+                 config.depth_costs->verify.size(), config.depth_costs->drafts.size(),
+                 calibrated ? "table" : "work-prior");
 }
 
 LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
@@ -296,7 +312,7 @@ void bind_depth_costs(spec::BlockSetup& setup, const LaneDepthCosts& costs, std:
     setup.prices = [&costs, draft](spec::BlockConfig& c, spec::ChainDrafter*) {
         c.fixed_costs = true;
         c.frozen_prices = true;
-        c.hybrid = false;  // the measured draft curve applies to proposals from the anchor
+        c.hybrid = false;  // draft costs apply to proposals from the anchor
         c.arbiter.fixed_verify_ms = costs.verify;
         std::erase_if(c.arbiter.windows, [&](auto rows) { return rows > costs.verify.size(); });
         c.max_block = std::min(c.max_block, c.arbiter.windows.back());
@@ -304,7 +320,7 @@ void bind_depth_costs(spec::BlockSetup& setup, const LaneDepthCosts& costs, std:
             c.chain_max_k = std::min(c.chain_max_k, static_cast<std::uint32_t>(draft->ms.size()));
             c.fixed_chain_ms = draft->ms;
             c.arbiter.model_position_prior = draft->acceptance;
-        } else {
+        } else if (!costs.use_draft_seeds) {
             c.chain = false;  // a series is required to price this model's drafts
         }
     };

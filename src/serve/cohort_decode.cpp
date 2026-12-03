@@ -2063,7 +2063,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         std::ranges::all_of(plan.decode_lanes, greedy_lane);
     const bool batch_policy = ordinary_batch_policy || mixed_lane_policy;
     const bool cost_controlled = live_lanes > 1U && lane_speculation.cost_policy != LaneCostPolicy::legacy;
-    const bool adaptive_geometry = config_.adaptive_draft_depth && !any_ride && !config_.uniform_verify_windows &&
+    // Prompt service and the decode round share the target. Even a draft
+    // that wins per token may lengthen the turn before the next prefill.
+    // Inspect the remaining work after standalone prefill, so a completed
+    // burst can draft immediately.
+    const bool hold_round_drafts = round_proposer && config_.deterministic_mixed_rounds &&
+        batch_policy && (external_queued != 0U || !waiting_.empty() ||
+            std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->prompt_left() != 0U; }));
+    const bool adaptive_geometry = !hold_round_drafts && config_.adaptive_draft_depth &&
+        !any_ride && !config_.uniform_verify_windows &&
         plan.decode_lanes.size() >= spec::kAdaptiveDraftMinLanes && backend_.max_batch_verify_rows() > 1U &&
         std::ranges::all_of(plan.decode_lanes, greedy_lane);
     std::uint32_t joint_rows = 0U;
@@ -2086,15 +2094,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     const bool batch_available = (!any_ride || (config_.unified_token_budget && mixed_windows)) && !plan.decode_lanes.empty() &&
                                  joint_rows > plan.decode_lanes.size();
-    if (batch_policy) speculate = speculate && batch_available;
+    if (batch_policy) speculate = speculate && batch_available && !hold_round_drafts;
     else if (co_forward) speculate = false;
     const char* lane_cost_reason = nullptr;
     if (cost_controlled) {
-        // Calibrate on idle, greedy decode rounds. A managed round can reuse
-        // that choice beside a prompt when the target admits mixed windows.
+        // Calibrate on idle, greedy decode rounds.
         const auto width = plan.decode_lanes.size();
         if (lane_speculation.cost_policy != LaneCostPolicy::measured)
             lane_cost_reason = lane_cost_mode(lane_speculation.cost_policy);
+        else if (hold_round_drafts)
+            lane_cost_reason = "prompt-admission";
         else if (!round_proposer && live_lanes > lane_speculation.max_live) lane_cost_reason = "live-limit";
         else if (width < 2U || (!round_proposer && (any_ride || prompt_rows != 0U)) ||
                  !std::ranges::all_of(plan.decode_lanes, greedy_lane))

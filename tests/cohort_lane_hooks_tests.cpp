@@ -65,6 +65,7 @@ public:
         return chain_arms;
     }
     std::vector<strix::spec::ChainArm> chain_arms;
+    double* verify_clock = nullptr;
     bool supports_decode_overlap() const override { return record_advance; }
     void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
         check(!overlap.advances_greedy() || !compact_active_, "decode advance needs incumbent weights");
@@ -82,6 +83,7 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "verify with an open window");
+        if (verify_clock) *verify_clock += 33.8 + 7.5 * static_cast<double>(tokens.size() - 1U);
         verify_shapes.emplace_back();
         std::size_t base = 0;
         for (const auto& g : groups) {
@@ -299,13 +301,16 @@ private:
 
 class CalibratedChain final : public strix::spec::ChainDrafter {
 public:
-    explicit CalibratedChain(std::span<const std::uint32_t> stream) : stream_(stream.begin(), stream.end()) {}
+    explicit CalibratedChain(std::span<const std::uint32_t> stream, double* clock = nullptr, double wall = 0.0,
+                             std::uint32_t hits = std::numeric_limits<std::uint32_t>::max())
+        : stream_(stream.begin(), stream.end()), clock_(clock), wall_(wall), hits_(hits) {}
 
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override {
         check(prefix.empty(), "calibrated draft is priced from the anchor");
+        if (clock_) *clock_ += wall_;
         auto candidate = stream_;
         for (std::uint32_t i = 0; i < k; ++i) {
-            out.push_back(next_id(candidate));
+            out.push_back((next_id(candidate) + static_cast<unsigned>(i >= hits_)) % kVocab);
             candidate.push_back(out.back());
         }
     }
@@ -315,6 +320,9 @@ public:
 
 private:
     std::vector<std::uint32_t> stream_;
+    double* clock_;
+    double wall_;
+    std::uint32_t hits_;
 };
 
 void test_calibrated_lane_depth() {
@@ -401,6 +409,52 @@ void test_calibrated_lane_depth() {
         }
         check(rejected, "invalid calibration is rejected");
     }
+}
+
+void test_work_priced_lane_arms() {
+    constexpr std::array<std::uint32_t, 3> prompt{1U, 5U, 3U};
+    using Pass = std::array<std::uint32_t, 4>;
+    const auto run = [&](double sidecar_ms, double flash_ms) {
+        double clock = 0.0;
+        CohortConfig config;
+        config.lane_speculation.arm_selector.clock_ms = [&] { return clock; };
+        config.lane_speculation.arm_selector.price_follower_wall = true;
+        bind_lane_depth_costs(config.lane_speculation, true, &config.prior);
+        HookBackend backend(1U, 8U);
+        backend.verify_clock = &clock;
+        CalibratedChain sidecar(prompt, &clock, sidecar_ms, 1U), flash(prompt, &clock, flash_ms, 3U);
+        backend.chain_arms = {{&sidecar, "dspark"}, {&flash, "dflash2"}};
+        backend.prefill(0U, std::span(prompt).first(2), true);
+        LaneSpeculator lane(backend, 0U, config.lane_speculation, 8U);
+        lane.start(prompt.back(), prompt);
+        const auto* selector = lane.selector();
+        std::vector<Pass> passes;
+        if (!selector) {
+            check(false, "C1 work pricing binds the auto selector");
+            return passes;
+        }
+        std::vector<std::uint32_t> ids;
+        while (ids.size() < 128U) {
+            const auto flash_before = selector->stats(1U).passes;
+            strix::spec::StepParams params;
+            params.context = prompt.size() - 1U + ids.size();
+            params.remaining = 128U - static_cast<std::uint32_t>(ids.size());
+            params.max_rows = std::min(params.remaining, 8U);
+            const auto record = lane.step(ids, params);
+            if (record.emitted == 0U) {
+                check(false, "C1 work pricing makes progress");
+                break;
+            }
+            passes.push_back({selector->stats(1U).passes != flash_before, record.rows, record.proposed, record.accepted});
+        }
+        check(selector->switches() > 0U && selector->active() == 1U, "C1 adapts to the arm with more committed tokens");
+        CohortRequest plain;
+        plain.prompt.assign(prompt.begin(), prompt.end());
+        plain.max_tokens = 128U;
+        check(ids == solo(plain), "C1 work pricing preserves the plain target IDs");
+        return passes;
+    };
+    check(run(12.0, 42.0) == run(42.0, 12.0), "C1 arm, depth and acceptance sequence ignores reversed walls");
 }
 
 CohortRequest request(std::uint64_t id, std::uint32_t len, std::uint32_t max_tokens, std::uint32_t seed) {
@@ -856,6 +910,7 @@ void test_selection_refusal() {
 
 int main() {
     test_calibrated_lane_depth();
+    test_work_priced_lane_arms();
     test_decode_advance_admission();
     for (const auto width : {1U, 32U, 64U}) {
         test_decode_advance_live_weights(width, true);

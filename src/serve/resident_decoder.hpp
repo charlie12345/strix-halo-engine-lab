@@ -635,6 +635,23 @@ public:
     // (run_batch: every row on the cohort decode body, each lane's attention and convolutions on its own state), so the
     // dense and expert weights are read once per pass for every lane's rows. Lane bits = its lone window's (the cohort
     // decode's row invariance). HIP only binds this pass with the packed decode body.
+    // Reserve the shared table program for cohort verification. This uses
+    // the packed target pass and its slot directory independently of the
+    // singleton resident block verifier.
+    [[nodiscard]] bool bind_cohort_window_program() {
+        if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() ||
+            !cohort_policy_.enabled || max_mixed_rows() < 2U || slot_directory_.span().empty() ||
+            !kv_windows_supported()) return false;
+        try {
+            (void)backend_.programs().mixed_graphs(mixed_verify_rows_).block();
+            return true;
+        } catch (const std::runtime_error& error) {
+            cohort_window_program_declined_ = true;
+            std::fprintf(stderr, "%s cohort window program declined: %s\n", Model::short_name, error.what());
+            return false;
+        }
+    }
+
     [[nodiscard]] std::uint32_t max_mixed_rows() const noexcept {
 #if defined(__HIPCC__)
         return slot_windows_ && backend_.packed_decode() ? mixed_verify_rows_ : 0U;
@@ -2598,7 +2615,7 @@ private:
     [[nodiscard]] std::uint32_t mixed_program_width(std::span<const ::strix::session::SlotRows> lanes, unsigned rows,
                                                     [[maybe_unused]] ResidentAppendKind kind,
                                                     bool resident = false) const {
-        if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() ||
+        if (cohort_window_program_declined_ || !mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() ||
             !cohort_policy_.enabled || lanes.size() < 2U || slot_directory_.span().empty() || !kv_windows_supported()) return 0U;
         if (cheap_mixed_verify_) return serve::forward_graph_width(rows, mixed_verify_rows_, false);
         if (live_cohort_tiles_.enabled) {
@@ -3082,6 +3099,7 @@ private:
     ResidentDensePolicy dense_policy_{};
     LiveCohortTiles live_cohort_tiles_{};
     // Packed decode and wide serving replay the mixed pass by default.
+    bool cohort_window_program_declined_ = false;
     const bool mixed_graphs_enabled_{serve::mixed_forward_graphs_enabled(backend_.packed_decode() || wide_serve_)};
     std::vector<exec::CohortTableRow> cohort_table_;
     std::vector<AppendGroup> padded_groups_;

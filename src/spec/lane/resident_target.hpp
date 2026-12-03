@@ -14,10 +14,31 @@
 #include "strix/cuda_core/types.hpp"
 #endif
 
+#include <algorithm>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace strix::spec {
+
+// Keep wide draft forwards in one batch when the borrowed target projection
+// has a narrower workspace. Each slice writes the same tight row image.
+template <class Dense>
+void project_resident_draft_rows(const float* input, unsigned width, unsigned rows, unsigned capacity,
+                                 std::span<const core::Bf16RowProjection> projections, Dense&& dense) {
+    if (rows <= capacity) {
+        dense(input, rows, projections);
+        return;
+    }
+    std::vector<core::Bf16RowProjection> slice(projections.begin(), projections.end());
+    for (unsigned first = 0U; first < rows;) {
+        const auto take = std::min(rows - first, capacity);
+        for (std::size_t i = 0U; i < slice.size(); ++i)
+            slice[i].output = projections[i].output + std::size_t{first} * projections[i].outputs;
+        dense(input + std::size_t{first} * width, take, slice);
+        first += take;
+    }
+}
 
 // Both draft families borrow the target's stream and committed state. The
 // native decoder owns all the buffers until the draft instance is destroyed.
@@ -35,14 +56,23 @@ public:
     [[nodiscard]] unsigned max_rows() const { return target_->max_rows_; }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections,
                device::native::Stream stream) {
-        target_->backend_.dense(input, width, rows, projections, stream);
+        project_resident_draft_rows(input, width, rows, max_rows(), projections,
+            [&](const float* slice, unsigned take, std::span<const core::Bf16RowProjection> outputs) {
+                target_->backend_.dense(slice, width, take, outputs, stream);
+            });
     }
     [[nodiscard]] serve::DeviceSideStream& side_stream() const noexcept { return target_->backend_.programs().side_stream(); }
     [[nodiscard]] const std::uint16_t* embed_table() const { return Model::embed(target_->weights_).data(); }
     [[nodiscard]] const std::uint16_t* embed_norm() const { return Model::embed_norm(target_->weights_).data(); }
     [[nodiscard]] static float embed_eps() { return Model::draft_embed_epsilon; }
     void head(const float* rows, unsigned count, float* logits) {
-        target_->project_head(rows, std::span<float>(logits, std::size_t{count} * Model::output_vocabulary), false, count);
+        for (unsigned first = 0U; first < count;) {
+            const auto take = std::min(count - first, max_rows());
+            target_->project_head(rows + std::size_t{first} * Model::hidden_width,
+                std::span<float>(logits + std::size_t{first} * Model::output_vocabulary,
+                                 std::size_t{take} * Model::output_vocabulary), false, take);
+            first += take;
+        }
     }
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor prepare_selector_w6() {
@@ -106,12 +136,25 @@ public:
         return Model::dspark_row_window();
     }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections) {
-        target_.backend_.dense(input, width, rows, projections);
+        project_resident_draft_rows(input, width, rows, max_rows(), projections,
+            [&](const float* slice, unsigned take, std::span<const core::Bf16RowProjection> outputs) {
+                target_.backend_.dense(slice, width, take, outputs);
+            });
     }
     [[nodiscard]] auto embed_table() const { return Model::embed(target_.weights_); }
     [[nodiscard]] auto embed_norm() const { return Model::embed_norm(target_.weights_); }
     void head(const float* rows, std::span<float> logits, unsigned count) {
-        target_.project_head(rows, logits, false, count);
+        if (count <= max_rows()) {
+            target_.project_head(rows, logits, false, count);
+            return;
+        }
+        for (unsigned first = 0U; first < count;) {
+            const auto take = std::min(count - first, max_rows());
+            target_.project_head(rows + std::size_t{first} * Model::hidden_width,
+                logits.subspan(std::size_t{first} * Model::output_vocabulary,
+                               std::size_t{take} * Model::output_vocabulary), false, take);
+            first += take;
+        }
     }
 #if defined(__HIPCC__)
     [[nodiscard]] bool admits_draft_graph() const { return target_.backend_.programs().admits_draft_graph(); }

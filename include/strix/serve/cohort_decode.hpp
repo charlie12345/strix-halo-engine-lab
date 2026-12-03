@@ -356,6 +356,10 @@ public:
     // True when propose_round does work (a backend keeping the default no-op returns false): a replica sends the
     // round to its peer only when the peer has a round to run.
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // A managed drafter binds each slot before the request can prefill. The
+    // target remains usable when a draft KV slot or its committed taps are absent.
+    virtual void admit_round_draft_lane(std::uint32_t) {}
+    [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     // A backend can skip the whole round hook when every proposal is already
     // resolved and the hook would do no work or change either rank's state.
     [[nodiscard]] virtual bool proposal_round_is_local(std::span<const CohortProposal>) const { return false; }
@@ -847,8 +851,10 @@ struct CohortConfig {
         bool model_only = false;
         // Probe automatic batched drafting against the plain incumbent.
         bool plain_incumbent = false;
-        // Automatic native batches price whole single-pass rounds before drafting.
+        // Automatic native batches price the full verify cycle before drafting.
         LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
+        // A shared round proposer can span multiple physical target passes.
+        bool round_proposer = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target

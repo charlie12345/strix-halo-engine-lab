@@ -13,6 +13,14 @@ namespace strix::spec {
 
 inline constexpr std::size_t kAdaptiveDraftMinLanes = 8U;
 
+// A logical depth buys a row in every live window. The physical limit
+// applies to each whole window when the target stages several passes.
+[[nodiscard]] constexpr std::uint32_t round_depth_limit(std::uint32_t width, std::uint32_t logical_rows,
+                                                        std::uint32_t physical_rows) noexcept {
+    if (width == 0U || logical_rows < width || physical_rows < 2U) return 0U;
+    return std::min(logical_rows / width - 1U, physical_rows - 1U);
+}
+
 // One live width and context band. Each shape measures the whole cycle,
 // including any extra target passes, draft catch-up and prefix commit.
 class RoundDepth {

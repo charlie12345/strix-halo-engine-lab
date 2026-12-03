@@ -123,6 +123,9 @@ public:
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // A served drafter may also supply the ordinary verify planner's round proposals.
     [[nodiscard]] virtual bool round_drafts() const { return false; }
+    [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    virtual void admit_round_draft_lane(std::uint32_t) {}
+    [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
@@ -160,37 +163,48 @@ struct ServedLanePolicy {
     bool wide_named_block = false;
     bool exact_schedule = false;
     LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
+    bool round_proposer = false;
 
     [[nodiscard]] std::uint32_t limit(bool verify_matches_decode, std::uint32_t slots,
                                       std::uint32_t verify_rows = UINT32_MAX) const noexcept {
         if (!verify_matches_decode || verify_rows < 2U) return 1U;
-        return std::min({max_live, slots, verify_rows - 1U});
+        return round_proposer ? slots : std::min({max_live, slots, verify_rows - 1U});
+    }
+    [[nodiscard]] bool admits_model_round(std::uint32_t candidate_lanes, std::uint32_t physical_rows,
+                                          std::uint32_t logical_rows) const noexcept {
+        return candidate_lanes > 1U && (round_proposer ? physical_rows > 1U : logical_rows > candidate_lanes);
     }
 };
 
 // Size the verify and tap workspace for the candidate. The scheduler gates
 // batched drafting at runtime, while the taps also serve the singleton chain.
 [[nodiscard]] inline ServedLanePolicy resolve_served_lane_policy(
-    bool hip, const spec::ResolvedDrafter& block, std::uint32_t slots, bool wide_enabled, bool exact_schedule = false) {
+    bool hip, const spec::ResolvedDrafter& block, std::uint32_t slots, bool wide_enabled,
+    bool exact_schedule = false, bool sidecar = false) {
     const bool named = block.enabled() && block.source == spec::DrafterSource::explicit_file;
     const bool automatic = block.enabled() && spec::is_auto_drafter(block.source);
     const bool explicit_round = explicit_block_rounds_requested(named, slots);
     const bool wide_named = named && wide_cohort_admits(slots, wide_enabled);
-    const bool mixed = mixed_rounds_enabled(automatic || explicit_round || wide_named);
+    const bool proposer = !exact_schedule && slots > 1U &&
+        envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, EnvFlagMatch::exact);
+    const bool automatic_round = automatic || (proposer && !named && sidecar);
+    const bool mixed = mixed_rounds_enabled(automatic_round || explicit_round || wide_named);
     auto cost_policy = LaneCostPolicy::legacy;
-    if (automatic) {
+    if (automatic_round) {
         const auto requested = envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 1U, 0U, 1U);
         if (requested == 0U) cost_policy = LaneCostPolicy::off;
         else cost_policy = exact_schedule ? LaneCostPolicy::exact : LaneCostPolicy::measured;
     }
+    const bool round_proposer = mixed && proposer && automatic_round && cost_policy == LaneCostPolicy::measured;
     const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
-    const auto live = mixed ? std::min(slots, lane_speculation_max_live(candidate)) : 1U;
+    const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, lane_speculation_max_live(candidate));
     // Discovered drafters use the singleton chain until resident block verify
     // has a C1 win. Named drafters retain their explicit served route.
     const bool served_block = spec::served_block_verify_enabled(named);
     return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
-            .native_block_round = live > 1U && (automatic || explicit_round), .automatic_block = automatic,
-            .wide_named_block = wide_named, .exact_schedule = exact_schedule, .cost_policy = cost_policy};
+            .native_block_round = live > 1U && (automatic_round || explicit_round), .automatic_block = automatic,
+            .wide_named_block = wide_named, .exact_schedule = exact_schedule, .cost_policy = cost_policy,
+            .round_proposer = round_proposer};
 }
 
 [[nodiscard]] inline ServedLanePolicy admit_served_lane_policy(ServedLanePolicy policy, const CohortBackend& backend,
@@ -199,11 +213,12 @@ struct ServedLanePolicy {
     policy.served_block = policy.served_block && resident_block;
     policy.max_live = policy.limit(verify_matches_decode, backend.lanes(),
                                    std::min(backend.max_round_verify_rows(), backend.rows_per_round()));
-    if (policy.automatic_block && !native) policy.max_live = 1U;
+    if ((policy.automatic_block || policy.round_proposer) && !native) policy.max_live = 1U;
     // EXACT, any drafter source: a mixed round needs verify rows beyond one
     // anchor per lane. Otherwise every round would run the batched verify
     // pass without room for a draft, which the plain decode does cheaper.
     if (policy.exact_schedule && backend.max_round_verify_rows() <= backend.lanes()) policy.max_live = 1U;
+    policy.round_proposer = policy.round_proposer && policy.max_live > 1U && backend.proposes_in_round();
     policy.native_block_round = policy.native_block_round && native && policy.max_live > 1U;
     return policy;
 }
@@ -964,7 +979,16 @@ public:
     [[nodiscard]] bool proposes_in_round() const override {
         if constexpr (kRoundProposes && requires(const Decoder& view) { { view.proposes_in_round() } -> std::convertible_to<bool>; })
             return std::as_const(*decoder_).proposes_in_round();
-        return kRoundProposes;
+        else if constexpr (kRoundProposes) return true;
+        else return !kProposes && lanes_binding_ && lanes_binding_->proposes_in_round();
+    }
+    void admit_round_draft_lane(std::uint32_t lane) override {
+        if (!lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
+        before_work();
+        lanes_binding_->admit_round_draft_lane(lane);
+    }
+    [[nodiscard]] bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
+        return !lanes_binding_ || !lanes_binding_->proposes_in_round() || lanes_binding_->round_draft_ready(lane, position);
     }
     // A decoder may name the proposals that run no engine work (propose_slot_local(slot, room) const -> bool).
     [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override {

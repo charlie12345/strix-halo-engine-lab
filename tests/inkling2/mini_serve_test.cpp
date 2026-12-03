@@ -757,6 +757,7 @@ void profile_parity() {
         constexpr auto lane_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
         constexpr auto block_switch = "STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS";
         constexpr auto cost_switch = "STRIX_SERVE_LANE_COST_GATE";
+        constexpr auto proposer_switch = "STRIX_SERVE_ROUND_PROPOSER";
         const strix::spec::ResolvedDrafter absent{{}, strix::spec::DrafterSource::absent, {}};
         const strix::spec::ResolvedDrafter discovered{"dflash2", strix::spec::DrafterSource::beside_model, {}};
         const strix::spec::ResolvedDrafter named{"dflash2", strix::spec::DrafterSource::explicit_file, {}};
@@ -767,19 +768,21 @@ void profile_parity() {
         set_env(lane_switch, nullptr);
         set_env(block_switch, nullptr);
         set_env(cost_switch, nullptr);
+        set_env(proposer_switch, nullptr);
         const auto fallback = lane_policy(absent, false, wide_pass.slots);
         require(fallback.max_live == 1U && !fallback.served_block,
                 "a missing sidecar keeps one speculative lane and the incumbent selector");
         for (const auto hip : {false, true}) {
             for (const auto slots : {1U, 2U, 8U, 32U, 64U, 128U}) {
                 const auto policy = lane_policy(discovered, hip, slots);
-                const auto expected = std::min(slots, hip ? 8U : 64U);
-                require(policy.cost_policy == sv::LaneCostPolicy::measured && policy.max_live == expected &&
+                require(policy.cost_policy == sv::LaneCostPolicy::measured && policy.max_live == slots &&
+                        policy.round_proposer == (slots > 1U) &&
                         !policy.served_block && !policy.model_only && policy.automatic_block &&
-                        policy.native_block_round == (expected > 1U),
+                        policy.native_block_round == (slots > 1U),
                         "auto DFlash defaults to measured batching and keeps the singleton chain");
-                require(policy.limit(false, slots) == 1U && policy.limit(true, slots, 2U) == 1U,
-                        "mixed rounds require matching arithmetic and extra verification rows");
+                require(policy.limit(false, slots) == 1U && policy.limit(true, slots, 1U) == 1U &&
+                        policy.limit(true, slots, 2U) == slots,
+                        "the physical pass must hold a window, and the logical budget prices its depth");
             }
         }
         // A single request runs on the same loaded geometry as a busy cohort.
@@ -871,8 +874,15 @@ void profile_parity() {
         require(lane_policy(absent, false, wide_pass.slots).max_live == wide_pass.slots,
                 "explicit mixed rounds can use the full admitted CUDA cohort");
         set_env(lane_switch, "4");
+        require(lane_policy(discovered, false, wide_pass.slots).max_live == wide_pass.slots,
+                "the round proposer uses the full admitted cohort");
+        set_env(proposer_switch, "0");
         require(lane_policy(discovered, false, wide_pass.slots).max_live == 4U,
-                "the live-lane override caps the mixed candidate before allocation");
+                "disabling the round proposer restores the prior live-lane override");
+        set_env(proposer_switch, nullptr);
+        const auto dspark = sv::resolve_served_lane_policy(true, absent, 64U, true, false, true);
+        require(dspark.round_proposer && dspark.max_live == 64U && !dspark.served_block,
+                "a DSpark-only service offers the round proposer independently of served block verify");
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
         set_env(cost_switch, nullptr);

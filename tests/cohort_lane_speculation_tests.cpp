@@ -151,6 +151,10 @@ public:
     }
     bool device_drafts() const override { return native_drafts; }
     bool proposes_in_round() const override { return native_drafts; }
+    void admit_round_draft_lane(std::uint32_t lane) override { draft_admissions.push_back(lane); }
+    bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
+        return ctx_.at(lane).size() == position && std::ranges::find(draft_admissions, lane) != draft_admissions.end();
+    }
     bool resident_draft_available(bool sampled) const override { return native_single && !sampled; }
     strix::exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t lane, std::uint32_t anchor,
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops,
@@ -198,7 +202,8 @@ public:
             auto& offered = offers_[lane.lane];
             offered.clear();
             for (std::uint32_t i = 0; i < lane.room; ++i) {
-                offered.push_back((next_id(context) + static_cast<unsigned>(reject_native_drafts)) % kVocab);
+                const bool reject = reject_native_drafts || native_miss_lane == lane.lane;
+                offered.push_back((next_id(context) + static_cast<unsigned>(reject)) % kVocab);
                 context.push_back(offered.back());
             }
         }
@@ -332,6 +337,7 @@ public:
     std::uint32_t split_rows = 0U;
     bool native_drafts = false, native_single = false;
     unsigned resident_passes = 0;
+    std::vector<std::uint32_t> draft_admissions;
     std::vector<std::vector<std::uint32_t>> native_rounds, native_rooms;
     std::vector<std::size_t> batch_sizes;
     std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
@@ -340,6 +346,7 @@ public:
     double draft_round_ms = 0.0;
     bool reject_native_drafts = false;
     double proposal_ms = 0.0;
+    std::optional<std::uint32_t> native_miss_lane;
     unsigned prefix_calls = 0U;
     CohortDecoder* measured_decoder = nullptr;
     double clock = 0.0;
@@ -1308,6 +1315,55 @@ void test_cached_depth_and_paid_proposal() {
           "verify prices do not charge the already-paid proposal to the drafted arm alone");
 }
 
+void test_round_proposer(unsigned width, bool exact) {
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = 16U;
+    engine.split_rows = width * 3U;
+    engine.native_miss_lane = 0U;
+    engine.draft_round_ms = 1.0;
+    auto config = batch_config(4U);
+    config.lane_speculation.max_live = 1U;
+    config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.round_proposer = true;
+    config.exact_schedule = exact;
+    config.trace_steps = width == 8U && !exact;
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+
+    for (unsigned lane = 0U; lane < width; ++lane)
+        decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, 24U));
+    if (!exact) {
+        for (unsigned step = 0U; step < 8U && engine.native_rounds.empty(); ++step) decoder.step();
+        check(engine.chain_starts == std::vector<std::uint32_t>(width, 0U),
+              "the first cohort draft runs before any singleton chains");
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    const auto label = "round proposer C" + std::to_string(width);
+    check(results.size() == width, label + ": every request completed");
+    for (const auto& result : results) {
+        const auto lane = static_cast<unsigned>(result.id - 1U);
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 24U)),
+              label + ": target-greedy output after lane-local rejection");
+    }
+    if (exact) {
+        check(engine.draft_admissions.empty() && engine.native_rounds.empty(), label + ": EXACT runs plain");
+        return;
+    }
+    std::vector<std::uint32_t> slots(width);
+    std::iota(slots.begin(), slots.end(), 0U);
+    check(engine.draft_admissions == slots, label + ": every draft slot bound once at admission");
+    check(!engine.native_rounds.empty() && engine.native_rounds.front() == slots &&
+          engine.native_rooms.front() == std::vector<std::uint32_t>(width, 1U),
+          label + ": one proposal round covers all slots at depth one");
+    check(engine.native_rounds.size() < engine.shared_rounds && engine.batch_keeps.size() > 1U &&
+          engine.batch_keeps[1].front() == 1U && engine.batch_keeps[1].back() == 2U,
+          label + ": plain probe and independent prefix commits");
+}
+
 void test_ragged_tap_batches() {
     check(mixed_verify_tap_rows(4095U, 4U, 4096U) == 1U &&
               mixed_verify_tap_rows(4096U, 4U, 4096U) == 0U &&
@@ -1414,6 +1470,9 @@ int main() {
     for (const auto width : {1U, 2U, 8U, 32U, 64U}) test_qualified_schedule(width);
     test_cached_depth_and_paid_proposal();
     test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::unqualified);
+    test_round_proposer(8U, false);
+    test_round_proposer(64U, false);
+    test_round_proposer(64U, true);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

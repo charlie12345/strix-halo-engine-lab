@@ -322,6 +322,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
+    config.lane_speculation.round_proposer = lane_policy.round_proposer;
     config.exact_schedule = opt.tier == profile::Name::standard;
     config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
     if (mixed_rounds) {

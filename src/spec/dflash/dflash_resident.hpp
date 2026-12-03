@@ -612,8 +612,8 @@ public:
     using ResidentProposals = ResidentBlockProposals;
 
     Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
-             BlockSplitQualification split = {}, unsigned lane_slots = 1U)
-        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots) {}
+             BlockSplitQualification split = {}, unsigned lane_slots = 1U, unsigned cohort_rows = 0U)
+        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows) {}
 
 private:
     using Rings = std::vector<std::unique_ptr<device_ops::KvRing>>;
@@ -623,7 +623,8 @@ private:
         ResidentTapFrontier frontier;
     };
 
-    Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots)
+    Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots,
+             unsigned cohort_rows)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
@@ -634,7 +635,7 @@ private:
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
-          lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity()),
+          lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity(cohort_rows)),
           early_lane_reply_(serve::cheap_mixed_verify(tier)),
           sampled_batches_(batched_proposals_ && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
                            envcfg::flag("STRIX_DFLASH_BATCH_SAMPLED", true, EnvFlagMatch::exact)),
@@ -699,6 +700,14 @@ public:
     [[nodiscard]] bool batches_lane_drafts() const noexcept { return batched_proposals_; }
     [[nodiscard]] std::uint64_t lane_context_bytes() const noexcept {
         return std::uint64_t{c_.layers} * plan_.ring_slots() * plan_.kv_width * 2U * sizeof(std::uint16_t);
+    }
+
+    void admit_round_lane(unsigned slot) {
+        if (slot >= lane_slots_) throw std::invalid_argument("invalid DFlash draft KV slot");
+        lane_contexts_.resize(lane_slots_);
+        auto& context = lane_contexts_[slot];
+        if (context.rings.empty()) context.rings = make_rings();
+        context.frontier.reset();
     }
 
     struct LaneRequest {
@@ -1408,10 +1417,11 @@ private:
         pending_lanes_ = 0U;
     }
 
-    [[nodiscard]] unsigned batch_capacity() const noexcept {
-        auto rows = target_.max_rows();
+    [[nodiscard]] unsigned batch_capacity(unsigned cohort_rows) const noexcept {
+        auto rows = std::max(cohort_rows, target_.max_rows());
 #if defined(__HIPCC__)
-        if (weights_.w6_bound() || w6_head_.base) rows = std::min(rows, lowprec::w6::kMaxRows);
+        if (cohort_rows == 0U && (weights_.w6_bound() || w6_head_.base))
+            rows = std::min(rows, lowprec::w6::kMaxRows);
 #endif
         return block_batch_capacity(lane_slots_, rows, c_.block);
     }
@@ -1457,6 +1467,21 @@ private:
             return std::size_t{lowprec::w6::kMaxRows} * std::max({c_.hidden, plan_.query_width, c_.intermediate});
         return w6_head_.base ? std::size_t{lowprec::w6::kMaxRows} * c_.hidden : 0U;
     }
+    // Bound a packed projection's activation workspace independently of the
+    // number of lanes sharing the draft model forward.
+    template <std::size_t Count>
+    void project_w6(const float* input, unsigned rows, unsigned width,
+                    const std::array<device_ops::w6::Projection, Count>& projections) {
+        auto slice = projections;
+        for (unsigned first = 0U; first < rows;) {
+            const auto take = std::min(rows - first, lowprec::w6::kMaxRows);
+            for (std::size_t i = 0U; i < Count; ++i)
+                slice[i].output = projections[i].output + std::size_t{first} * projections[i].weights.rows;
+            device_ops::check(device_ops::w6::project(input + std::size_t{first} * width, take, width, slice,
+                                                      w6_activations_.span(), stream_), "project packed DFlash rows");
+            first += take;
+        }
+    }
 #endif
 
     struct LayerProjection {
@@ -1469,7 +1494,14 @@ private:
     void layer_dense(const float* input, unsigned width, unsigned rows, unsigned layer,
                      const std::array<LayerProjection, Count>& projections) {
         if (weights_.tensor_bound()) {
-            weights_.tensor_project(layer, width, input, rows, projections, stream_);
+            auto slice = projections;
+            for (unsigned first = 0U; first < rows;) {
+                const auto take = std::min(rows - first, lowprec::kTensorProjectionMaxRows);
+                for (std::size_t i = 0U; i < Count; ++i)
+                    slice[i].output = projections[i].output + std::size_t{first} * projections[i].outputs;
+                weights_.tensor_project(layer, width, input + std::size_t{first} * width, take, slice, stream_);
+                first += take;
+            }
             return;
         }
 #if defined(__HIPCC__)
@@ -1482,8 +1514,7 @@ private:
                     throw std::logic_error("incompatible packed DFlash projection");
                 packed[i] = {image, p.output, true};
             }
-            device_ops::check(device_ops::w6::project(input, rows, width, packed, w6_activations_.span(), stream_),
-                              "project packed DFlash rows");
+            project_w6(input, rows, width, packed);
             return;
         }
 #endif
@@ -1869,8 +1900,7 @@ private:
 #if defined(__HIPCC__)
         if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
-            device_ops::check(device_ops::w6::project(rows, k, c_.hidden, head, w6_activations_.span(), stream_),
-                              "project packed DFlash selector logits");
+            project_w6(rows, k, c_.hidden, head);
         } else
 #endif
         {

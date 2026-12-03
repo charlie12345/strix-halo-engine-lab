@@ -93,6 +93,18 @@ inline bool bind(bool on) {
     return expected == (on ? 1 : 0);
 }
 [[nodiscard]] inline bool enabled() { return state().load() == 1; }
+// A later decoder (chunk-ladder retry) re-resolves memory. `agrees` is false when its decision differs from the
+// process identity the kernels read; the caller then declines (and aborts the candidate whose image is bound but no
+// longer admitted) instead of running on the first decoder's memory verdict.
+struct Rebind {
+    bool bound = false;   // the process identity after the call
+    bool agrees = true;   // this decoder's decision equals it
+};
+[[nodiscard]] inline Rebind rebind(bool on) {
+    int expected = -1;
+    if (state().compare_exchange_strong(expected, on ? 1 : 0)) return {on, true};
+    return {expected == 1, expected == (on ? 1 : 0)};
+}
 }  // namespace hip_pretile_load
 
 [[nodiscard]] inline int explicit_switch(const char* text) {

@@ -11,6 +11,7 @@
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
+#include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "inkling2_mini_row_weights.hpp"
@@ -638,12 +639,23 @@ public:
             in.free_bytes = memory.free;
             serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
             grouped = serve::resolve_hip_pretile(in, grouped);
-            if (serve::hip_pretile_load::bind(grouped.pretile))
+            const auto rebound = serve::hip_pretile_load::rebind(grouped.pretile);
+            if (rebound.agrees) {
                 serve::report_hip_moe_default(grouped, serve::kHipPretileSwitch,
                                               in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
                                               profile::DeclineOrigin::memory, std::cerr,
                                               moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()
                                                   ? "pretile_wide=1" : "pretile_wide=0");
+            } else {
+                // The process identity was decided by an earlier candidate; this one's memory verdict differs.
+                profile::record_decline({std::string(serve::kHipPretileSwitch), grouped.pretile ? "1" : "0",
+                    rebound.bound ? "1" : "0", profile::DeclineOrigin::memory, "load",
+                    "process-pretile-identity-bound-earlier"}, std::cerr);
+                // The kernels read the bound image, which no longer fits: refuse this candidate as a device
+                // allocation failure so the chunk ladder tries fewer rows (never run on a stale memory verdict).
+                if (rebound.bound)
+                    throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
+            }
         }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));

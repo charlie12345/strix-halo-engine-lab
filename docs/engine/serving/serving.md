@@ -96,15 +96,98 @@ assembles each round's admitted prompt rows and decode or verification rows. The
 target checks each request's prefix separately and publishes only committed output
 and state for that request.
 
+### Greedy singleton startup costs
+
+Inkling FAST on HIP and CUDA uses the bound target and named drafters to
+price greedy singleton chain scheduling. On a cache miss the server prefills
+one short synthetic request, times verify plus commit at each legal width up
+to eight rows, and times each proposal program at its legal depths. It retires
+the synthetic lane before accepting requests. Each published price uses the
+minimum of at least two warm samples on a device-scaled grid. Synthetic
+acceptance stays out of the model's proposal priors and request history.
+
+Each request compares the next plain token at the measured one-row price
+with the expected verified prefix of each drafter. Probes spend a fraction
+of the incumbent's modeled time on the expected cost of trying a challenger.
+The request's committed tokens and verified prefix outcomes drive later
+decisions. A complete table is frozen in the shared cost-table cache for
+the same binary, device, assets and serving configuration, so subsequent
+starts use the same prices. `STRIX_COST_TABLE=0` takes fresh measurements
+on each start.
+
+An explicit `STRIX_SERVE_CHAIN_DEPTH_COSTS` table takes precedence.
+`STRIX_SERVE_CHAIN_STARTUP_CALIBRATION=0` selects the incumbent costs.
+`STRIX_SERVE_CHAIN_CALIBRATION_MS` sets the sampling budget in milliseconds
+(default 5000). A device operation already submitted at the deadline completes
+before the slot is released. An incomplete table uses the incumbent costs.
+The `strix-chain-startup-calibration/v1` line reports its source and elapsed
+time. These prices apply to greedy scalar chains under FAST.
+
 ## Grouped prompt prefill
 
-DeepSeek V4.1's HIP pair and Inkling 2 Mini's HIP resident server enable automatic grouped
-prompt prefill in all three tiers where the route qualifies. Waiting whole short prompts of
-the same route class can share a pass with separate state and a bounded row budget. DeepSeek
-negotiates the common capacity across ranks. Inkling groups on the eligible BF16 prompt path.
-An ineligible prompt runs separately. Start with `STRIX_SERVE_PREFILL_GROUP=0` to serve
-prompts separately, or use the `STRIX_SERVE_PREFILL_GROUP_MEMBERS` and
-`STRIX_SERVE_PREFILL_GROUP_ROWS` limits to bound a group.
+Waiting short prompts can share a pass when their solo arithmetic classes and
+the executor's limits allow it. DeepSeek V4.1 negotiates the common capacity
+across ranks. Inkling 2 Mini groups on the eligible BF16 prompt path. Each
+member keeps its own positions, KV, history, draft inputs and score row.
+
+An EXACT group must preserve each request's complete generated token IDs
+under the same execution identity, prompt, sampling settings and seed. The group
+must also preserve each member's committed state and final logits bit for bit
+against its solo pass. The executor declines a group when widening its pass
+would select an unqualified arithmetic form.
+
+Set `STRIX_SERVE_PREFILL_GROUP=0` for the solo comparison or `auto` to explicitly
+request grouping. The `_MEMBERS` and `_ROWS` suffixes bound the number of members
+and total rows. `STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS` sets the exclusive limit
+on a member's prompt rows. An explicit limit takes precedence over pass sizing.
+The executor's physical capacity and route constraints still apply. The
+`strix-prefill-group/v1` receipt reports the effective limits or the reason for
+solo service.
+
+MiniMax, GLM and DeepSeek V4.1 cohort servers can use the executor's cold burst
+window with an explicit group setting. Set `STRIX_SERVE_BURST_ADMISSION=0` to
+compare ordinary group admission with the burst window disabled. The same
+explicit group settings make the Qwen CUDA servers size the policy to their
+admitted pass. ERNIE layer pairs report a single-prompt executor. Single-rank
+ERNIE uses its local group capacity.
+
+For the resident Inkling tap gate, `STRIX_SERVE_GROUP_TAPS_REFUSE` takes
+precedence over the compatibility alias `STRIX_INKLING_GROUP_TAPS_REFUSE`.
+Integer prefill projections run solo, including when
+`STRIX_INK_PREFILL_BATCH=1` requests sliced groups.
+
+`STRIX_SERVE_ROLLING_PREFILL=1` opts into a shared iteration budget
+(`STRIX_SERVE_MAX_NUM_BATCHED_TOKENS`, 8192 by default for this policy).
+The scheduler reserves decode anchors and spends the remaining rows on prompt
+work and optional speculative verification. The executor supplies the row and
+member ceilings for a physical group pass. The burst window can span multiple
+passes, so the rolling scheduler intersects it with those ceilings. Only
+eligible rows in the selected prompt's route class can trigger wider grouping.
+The planner can skip up to four compatible followers that exceed the remaining
+pass budget, subject to the queue's aging limit.
+
+Set `STRIX_SERVE_ROLLING_PREFILL_COST` to five space-separated millisecond costs
+for the loaded engine, backend and numerical route. In order, they are the
+fixed prefill cost, cost per prefill row, cost per additional group member,
+fixed decode cost, and cost per decode lane. The values are read at startup.
+The implicit gap buys an admitted prefill pass and a full decode round. Before
+dispatching standalone prefill the scheduler charges time since the oldest
+ready lane's last token delivery and reserves the planned decode round. An
+explicit decode gap overrides the implicit target and uses priced prompt
+slices. Without calibration, explicit gap pricing uses the existing observed
+cost and rolling uses ordinary slices beside decode.
+
+With burst admission and calibration, a cold iteration can carry one completed
+pass across an admission boundary. The next prefill still has to fit the
+oldest ready lane's deadline. A bit-safe piece that cannot fit a refreshed
+deadline runs for progress and records an overshoot. A piece that cannot share
+the token budget runs alone and is followed by decode. Step tracing records
+the pass and waiting rows, eligible rows for the selected route, selection
+reason, gap target and elapsed time since the oldest token delivery.
+
+`STRIX_SERVE_ARRIVAL_GATHER_MS` sets the idle cohort's initial wait in milliseconds.
+The window closes when the slots fill or the deadline elapses. Queue control
+wakeups leave the deadline in effect.
 
 ## Replica routing
 

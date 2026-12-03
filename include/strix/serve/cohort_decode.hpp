@@ -3,6 +3,7 @@
 #include "strix/serve/decode_route.hpp"
 #include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -15,6 +16,7 @@
 #include "strix/spec/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -109,6 +111,9 @@ struct CohortPrefillScope {
     std::uint64_t positions = 0;
     bool final = true;  // this piece contains the prompt's final row
     std::uint32_t live_lanes = 1;  // valid for a live decode weight selection
+    // Extents of a scheduled decode batch. A lone scheduled row leaves them zero.
+    std::uint64_t min_decode_positions = 0;
+    std::uint64_t max_decode_positions = 0;
 };
 
 [[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);
@@ -208,9 +213,12 @@ struct CohortPrefixImage {
     virtual ~CohortPrefixImage() = default;
 };
 
+struct CohortRoundCosts;
+
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
+    [[nodiscard]] virtual exec::RouteCounters startup_route_counters() const noexcept { return {}; }
     // Bind host lookahead only around this forward. The callback has no device,
     // transport or user-visible side effects. Default backends run as before.
     [[nodiscard]] virtual bool supports_decode_overlap() const { return false; }
@@ -227,6 +235,8 @@ public:
     [[nodiscard]] virtual std::uint32_t max_round_verify_rows() const {
         return std::min(rows_per_forward(), max_batch_verify_rows());
     }
+    // Optional live cap for a target-only mixed round, within its admitted grant.
+    [[nodiscard]] virtual std::uint32_t limit_verify_rows(std::uint32_t, std::uint32_t offered) const { return offered; }
     [[nodiscard]] virtual std::uint32_t max_positions() const = 0;     // positions one lane can hold
     // Starts or continues the lane's prompt: appends `tokens` to the lane's committed state (no logits needed).
     // first = true resets the lane before the rows.
@@ -254,6 +264,8 @@ public:
                                         std::span<std::uint32_t>) { return false; }
     // Optional data for the most recent verify. Zero passes means the binding did not supply counters.
     [[nodiscard]] virtual CohortVerifyWork verify_work() const { return {}; }
+    // Completed target round, including any independently verified lanes.
+    virtual void trace_decode_round(std::uint64_t, const CohortVerifyWork&, std::size_t, unsigned) const {}
     [[nodiscard]] virtual bool supports_final_logits() const { return false; }
     // Between verify and commit, reads the final row of a sampled lane from the pending window.
     // The returned span is valid until the next backend call.
@@ -300,6 +312,8 @@ public:
     // boundary, using the request extent for one live lane and a common image
     // for several live lanes. The callback returns a stable receipt label.
     [[nodiscard]] virtual bool live_decode_weight_routes() const { return false; }
+    // Opt into reselecting as the active width or the decode batch's extents change.
+    [[nodiscard]] virtual bool live_decode_weight_widths() const { return false; }
     // Ordinary prompt pieces have one KV identity across requests and decode
     // weight routes, including when replayed after a slot is reassigned.
     [[nodiscard]] virtual bool supports_decode_independent_prompt_kv() const { return false; }
@@ -344,6 +358,10 @@ public:
     // True when propose_round does work (a backend keeping the default no-op returns false): a replica sends the
     // round to its peer only when the peer has a round to run.
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // A managed drafter binds each slot before the request can prefill. The
+    // target remains usable when a draft KV slot or its committed taps are absent.
+    virtual void admit_round_draft_lane(std::uint32_t) {}
+    [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     // A backend can skip the whole round hook when every proposal is already
     // resolved and the hook would do no work or change either rank's state.
     [[nodiscard]] virtual bool proposal_round_is_local(std::span<const CohortProposal>) const { return false; }
@@ -556,6 +574,12 @@ public:
     // Whether the selected live route uses the incumbent decode image.
     // Called after the route has been applied, before arming decode lookahead.
     [[nodiscard]] virtual bool incumbent_decode_weight_route() const { return false; }
+
+private:
+    friend class CohortDecoder;
+    // The loaded backend owns calibration for the life of the serving process.
+    // Request/decoder turnover reuses it. Different loaded images price locally.
+    std::shared_ptr<CohortRoundCosts> round_costs_;
 };
 
 struct CohortRequest;
@@ -662,12 +686,45 @@ struct CohortTimelineEvent {
 };
 
 struct CohortConfig;
+struct LaneDepthCosts;
+struct LaneDepthCalibration;
 // The draft rows a lane may carry while `live` lanes hold a request (CohortConfig::max_draft_by_live).
 [[nodiscard]] std::uint32_t max_draft_for_live(const CohortConfig& config, std::uint32_t live) noexcept;
 
 class NativeLaneDraftPolicy;
 
 enum class MixedVerifyPass { split, single, prefer_single };
+
+// Automatic native rounds need separate admission from the per-lane drafter.
+enum class LaneCostPolicy { legacy, measured, off, exact, unqualified };
+
+// Whole-workload AB and BA receipts for this loaded model, device and numeric
+// configuration. The reference uses the same fixed schedule as EXACT. Bind only
+// quality-qualified candidates. Widths and limits are the actual decode regime.
+struct QualifiedCohortSchedule {
+    std::uint32_t lanes = 0, verify_rows = 0, physical_rows = 0;
+    std::size_t context_band = 0;
+    double ab_gain = 0.0, ba_gain = 0.0;  // candidate tokens/s divided by fixed tokens/s in each order
+    std::optional<bool> speculate{};
+    std::optional<std::uint32_t> draft_cap{};
+    std::optional<CycleCost> mixed_cost{};  // any measured_verify_ms storage must outlive the decoder
+    std::string id;  // stable schedule identity from the qualification receipt
+};
+
+// Startup-only opt-in for collecting new prices and running probe schedules.
+[[nodiscard]] bool cohort_schedule_calibration_enabled(bool exact_schedule);
+
+// Startup calibration for one standalone prefill pass and its following decode
+// round. Bind the cost for the engine, backend, and numerical route in use.
+struct RollingPrefillCost {
+    PrefillGroupCost prefill;
+    double decode_fixed_ms = 0.0;
+    double decode_lane_ms = 0.0;
+
+    [[nodiscard]] constexpr double decode_ms(std::size_t lanes) const noexcept {
+        return decode_fixed_ms + decode_lane_ms * static_cast<double>(lanes);
+    }
+};
 
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
@@ -718,6 +775,11 @@ struct CohortConfig {
     // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
     // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
     bool burst_admission = false;
+    // Opt-in row-budget scheduling (STRIX_SERVE_ROLLING_PREFILL). A certified
+    // one-pass arena may absorb backlog and the cold start can span admission
+    // turns when its startup calibration can price the next decode deadline.
+    bool rolling_prefill = false;
+    std::optional<RollingPrefillCost> rolling_prefill_cost;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
     // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
     // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
@@ -729,8 +791,9 @@ struct CohortConfig {
     std::uint32_t burst_prefix_align = 0;
     std::uint64_t short_first_rows = 2048;
     PromptOrder prompt_order = PromptOrder::short_class;
-    // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
-    // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
+    // Grouped prompts share the backend's admitted capacity. Beside decode
+    // the ordinary policy uses one prompt slice. Rolling prefill can use the
+    // certified one-pass arena when the prompt backlog exceeds that slice.
     PrefillGroupPolicy prompt_group{};
     bool prompt_group_one_pass = false;  // deliver first ids between physical prefill passes
     // Prompt rows inside the decode forward (default on; false = the off switch): while a lane decodes, prompts within
@@ -787,6 +850,9 @@ struct CohortConfig {
         bool select_by_live = false;
         spec::ArmSelectorConfig selector{};
         spec::ArmSelectorConfig arm_selector{};  // policy between drafters of one request
+        std::shared_ptr<const LaneDepthCosts> depth_costs{};  // explicit table or frozen work prior
+        std::shared_ptr<const LaneDepthCalibration> startup_depth_calibration{};
+        std::shared_ptr<const LaneDepthCosts> startup_depth_costs{};  // greedy singleton only
         // Put the lanes' greedy offers in one physical verify when the backend
         // advertises mixed windows. The ordinary arm keeps one row per lane.
         bool batch_verify = false;
@@ -796,6 +862,12 @@ struct CohortConfig {
         // Explicit model source. A declined resident append returns the lane
         // to ordinary decode without starting the foreground lookup selector.
         bool model_only = false;
+        // Probe automatic batched drafting against the plain incumbent.
+        bool plain_incumbent = false;
+        // Automatic native batches price the full verify cycle before drafting.
+        LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
+        // A shared round proposer can span multiple physical target passes.
+        bool round_proposer = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
@@ -836,6 +908,12 @@ struct CohortConfig {
     // and choose the draft depth before asking a batched drafter for work.
     // STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH=0/1 overrides the engine's setting.
     bool adaptive_draft_depth = false;
+    // EXACT tier (every engine, every backend): the schedule is a function of the requests, never of measured wall
+    // time. The decoder clears lane_speculation.select_by_live, adaptive_draft_depth and price_mixed_rows after
+    // reading the A/B switches, so experimental overrides cannot select them, and disables learned costs and
+    // measured round arms even without deterministic_mixed_rounds.
+    // This keeps verify widths repeatable where target arithmetic depends on the physical row count.
+    bool exact_schedule = false;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
@@ -850,6 +928,17 @@ struct CohortConfig {
     // A batched draft may change position-wise draws under rejection
     // sampling. Only position-coupled samples share this exact draft route.
     bool batch_coupled_drafts_only = false;
+    // Bind for FAST mixed rounds. STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS
+    // overrides the default at decoder construction. Clock-free rounds
+    // use admitted limits, the work prior and acceptance history.
+    bool deterministic_mixed_rounds = false;
+    // Opt into receipt-based admission. An empty table uses the fixed schedule
+    // at every width. STRIX_SERVE_QUALIFIED_SCHEDULE=0 disables the table.
+    // Nullopt preserves callers that manage calibration themselves.
+    std::optional<std::vector<QualifiedCohortSchedule>> qualified_schedules{};
+    // A bound, batch-invariant greedy target may price mixed rounds on its
+    // resident device at startup. Zero leaves the clock-free default.
+    std::uint32_t round_calibration_vocabulary = 0U;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
@@ -996,6 +1085,7 @@ private:
     [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
+    void calibrate_startup_rounds();
     [[nodiscard]] bool preempt_waiter(bool slots_full);
     void recompute_lane(std::uint32_t slot, Lane& lane);
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,
@@ -1015,13 +1105,29 @@ private:
 
     CohortBackend& backend_;
     CohortConfig config_;
+    struct ScheduleReceipt {
+        const QualifiedCohortSchedule* plan = nullptr;
+        std::string_view reason;
+        bool lane_speculation = false;
+        bool operator==(const ScheduleReceipt&) const = default;
+    };
+    std::vector<ScheduleReceipt> schedule_receipts_;  // last choice at each pure decode width
+    bool use_qualified_schedules_ = false;
+    bool calibrate_schedules_ = false;
     bool mixed_prompt_admission_ = false;
     std::unique_ptr<ConversationLaneCache> paged_prefix_home_;
     enum class KvReplay { none, prompt, full };
     KvReplay kv_replay_ = KvReplay::none;
     std::uint64_t preemptions_ = 0U, recomputed_kv_rows_ = 0U;
 
-    std::optional<std::pair<std::uint64_t, bool>> weight_turn_;
+    struct WeightTurn {
+        std::uint64_t solo_order;
+        std::uint32_t width;
+        std::uint64_t min_positions;
+        std::uint64_t max_positions;
+        bool operator==(const WeightTurn&) const = default;
+    };
+    std::optional<WeightTurn> weight_turn_;
     const char* weight_turn_route_ = nullptr;
     StepPlanner planner_;
     std::deque<Waiting> waiting_;
@@ -1039,6 +1145,7 @@ private:
     std::uint64_t lane_spec_ready_false_ = 0;
     std::uint32_t lane_spec_rows_ = 0;  // the lane speculator's widest window (max_rows within rows_per_forward)
     double gap_overshoot_ms_ = 0;
+    double rolling_prefill_gap_ms_ = 0;  // implicit gap priced once from the admitted geometry
     std::uint32_t peak_live_ = 0;
     double decode_ms_ = 0, prompt_ms_ = 0, fake_clock_ms_ = 0, fake_now_ = 0;
     // Gap-bounded pieces: ms per row of the last prefill pass (its fixed cost removed) and of the last decode round.

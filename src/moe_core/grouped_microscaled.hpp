@@ -3,6 +3,8 @@
 #include "core/f16_tile_gemm.hpp"
 #if defined(__HIPCC__)
 #include "core/f16_tile_gemm_small.hpp"
+#include "core/hip_block_arrival.hpp"
+#include "moe_core/grouped_rows.hpp"
 #include "core/microscaled_f16_staging.hpp"
 #include "moe_core/hip_microscaled_wmma.hpp"
 #endif
@@ -10,6 +12,10 @@
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "core/work_submission.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lowprec/grouped_decode.hpp"
+
+#include <type_traits>
+#include <utility>
 
 namespace strix::moe_core::grouped_microscaled {
 
@@ -20,6 +26,10 @@ namespace gemm = strix::core::f16_tile_gemm;
 inline constexpr unsigned kRowsPerTile = 256U;
 
 inline bool fits(const Args& args) {
+    if ((args.schedule == Schedule::register_decode || args.register_selected ||
+         pretile_descriptor_rows(args.schedule) != 0U) &&
+        (args.form != Form::bf16_tile || args.inputs % kRegisterDecodeStageK != 0U)) return false;
+    if ((args.nvfp4_scales || args.nvfp4_pretile) && !args.descriptor_experts) return false;
     return args.form == Form::small_f16 ? fits_small(args) : fits_args(args, gemm::kBK, gemm::kBN);
 }
 
@@ -82,6 +92,33 @@ struct DownImageArgs : Args {
     unsigned* nan_seen{};
 };
 
+struct DownCombineArgs : Args {
+    grouped_rows::CombineArgs combine{};
+    unsigned* arrivals{};  // One zeroed device word per output panel; written by the sparse CSR.
+};
+
+template <packed::MatrixFormat Format>
+struct DownCombineBinding : TileBinding<Format> {
+    using Args = DownCombineArgs;
+
+    template<unsigned Columns>
+    __device__ static __forceinline__ void finish(const Args& args) {
+        if (!core::hip_last_arrival(args.arrivals + blockIdx.x, *args.tile_count)) return;
+        const unsigned column = blockIdx.x * Columns + threadIdx.x;
+        for (unsigned row = 0U; row < args.combine.rows; ++row)
+            grouped_rows::detail::combine_column<grouped_rows::detail::Fp32Operand>(args.combine, {}, row, column);
+    }
+};
+
+inline bool sparse_down_combine() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_DOWN_COMBINE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline unsigned sparse_output_panel() {
+    return register_wmma::sparse_workgroup() ? gemm::kBN : register_wmma::kWaveThreads;
+}
+
 // TileBinding storing through gemm::Bf16NanExactStore: the same tiles, operands and accumulation chain.
 template <packed::MatrixFormat Format>
 struct ImageTileBinding {
@@ -127,6 +164,23 @@ struct ActivationPair {
 #endif
         output[std::size_t{row} * output_row + column] =
             expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(gate, up, gate_cap, up_cap);
+    }
+
+    __device__ __forceinline__ void put_interleaved(unsigned row, unsigned physical_column, float value) const {
+#if defined(__clang__)
+#pragma clang fp contract(off) reassociate(off)
+#endif
+        const float up = hip_wave32_dpp::xor32<1>(value);
+        std::uint32_t mid = 0U;
+        if ((physical_column & 1U) == 0U)
+            mid = expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(
+                value, up, gate_cap, up_cap);
+        const auto next = hip_wave32_dpp::xor32<2>(mid);
+        if ((physical_column & 3U) == 0U) {
+            const auto word = mid | (next << 16U);
+            auto* destination = output + std::size_t{row} * output_row + physical_column / 2U;
+            __builtin_memcpy(__builtin_assume_aligned(destination, alignof(std::uint32_t)), &word, sizeof(word));
+        }
     }
 };
 
@@ -322,23 +376,73 @@ inline hipError_t launch_tile_schedule(const A& args, hipStream_t stream) {
         args, args.inputs, args.outputs, args.count, stream, slices, bounded_grid_tiles(args, slices));
 }
 
+// The verdict lives in the same graph-owned arena as the CSR. Launch both
+// existing bodies when calibrated; only the selected body enters its tiles.
+template <class Binding, bool Register>
+struct HistogramBinding : Binding {
+    using Args = typename Binding::Args;
+    __device__ static __forceinline__ bool active(const Args& args, unsigned tile) {
+        return Binding::active(args, tile) && (*args.register_selected != 0U) == Register;
+    }
+};
+
 template <class Binding, class A>
 inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
+    const bool adaptive = args.schedule == Schedule::histogram && args.register_selected;
+    if (args.schedule == Schedule::register_decode || adaptive) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
+                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
+            const auto& device = hip::arch::detail::current_device_caps();
+            if (!lowprec::hip_register_decode_capability(device.arch).register_wmma) return hipErrorInvalidValue;
+            if (!adaptive) return register_wmma::launch_decode<Binding>(args, stream);
+            const auto status = launch_tile_schedule<HistogramBinding<Binding, false>, NarrowSchedule>(args, stream);
+            if (status != hipSuccess) return status;
+            return register_wmma::launch_decode<HistogramBinding<Binding, true>>(args, stream);
+        }
+        return hipErrorInvalidValue;
+    }
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
-    switch (resolve_schedule(args.schedule, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
+    if (const unsigned rows = pretile_descriptor_rows(args.schedule)) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>>) {
+            if (args.form == Form::bf16_tile && args.nvfp4_pretile && args.descriptor_experts &&
+                args.max_tile_rows != 0U && args.max_tile_rows <= rows &&
+                core::microscaled_pretile::matrix_bytes(args.inputs, args.outputs,
+                    core::microscaled_pretile::kWideColumns) != 0U && register_wmma::sparse_device())
+                return register_wmma::launch_wide_pretile<Binding>(args, stream);
+        }
+        return hipErrorInvalidValue;
+    }
+    if (args.schedule == Schedule::short_wmma) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
+                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
+            if (k64 && args.outputs % core::microscaled_pretile::kWideColumns == 0U &&
+                args.max_tile_rows != 0U && args.max_tile_rows <= kSparseDecodeRows &&
+                register_wmma::sparse_device())
+                return register_wmma::launch_short<Binding>(args, stream);
+        }
+        return hipErrorInvalidValue;
+    }
+    if (args.schedule == Schedule::sparse_decode && k64 && args.max_tile_rows != 0U &&
+        args.max_tile_rows <= kSparseDecodeRows && register_wmma::sparse_device()) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
+                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
+            if (register_wmma::sparse_workgroup())
+                return register_wmma::launch_sparse<Binding, register_wmma::kSparseWorkgroupWaves>(args, stream);
+            return register_wmma::launch_sparse<Binding, 1U>(args, stream);
+        }
+    }
+    const auto requested = args.schedule == Schedule::histogram || args.schedule == Schedule::sparse_decode
+        ? Schedule::automatic : args.schedule;
+    switch (resolve_schedule(requested, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
     case Schedule::tall:
         if (!k64) return hipErrorInvalidValue;
         return launch_tile_schedule<Binding, TallSchedule>(args, stream);
     case Schedule::narrow:
         if (!k64) return hipErrorInvalidValue;
-        if (args.schedule == Schedule::automatic && register_wmma::enabled()) {
-            const auto& device = hip::arch::detail::current_device_caps();
-            if (hip::arch::target_from_name(device.arch) == hip::arch::Target::Gfx1151) {
-                const unsigned workers = wave_row_workers(args.max_tile_rows, kRowsPerTile);
-                const auto tiles = bounded_grid_tiles(args, workers, register_wmma::kColumns);
-                return register_wmma::launch<Binding>(args, workers, tiles, stream);
-            }
-        }
         return launch_tile_schedule<Binding, NarrowSchedule>(args, stream);
     default:
         return launch_tile_schedule<Binding>(args, stream);
@@ -363,9 +467,30 @@ inline hipError_t launch(const Args& args, hipStream_t stream) {
 template <packed::MatrixFormat Format>
 inline hipError_t launch_image(const DownImageArgs& args, hipStream_t stream) {
     if (!fits(args) || !args.image_from || !args.image || !args.nan_seen ||
-        reinterpret_cast<std::uintptr_t>(args.image) % alignof(std::uint16_t) != 0U)
+        reinterpret_cast<std::uintptr_t>(args.image) %
+            (args.schedule == Schedule::short_wmma || pretile_descriptor_rows(args.schedule) != 0U
+                ? alignof(std::uint32_t) : alignof(std::uint16_t)) != 0U)
         return hipErrorInvalidValue;
     return launch_tiles<ImageTileBinding<Format>>(args, stream);
+}
+
+// The CSR bounds every live descriptor to one M16 panel and clears the
+// arrival words. The down store is the ordinary FP32 projection store.
+template <packed::MatrixFormat Format>
+inline hipError_t launch_down_combine(const DownCombineArgs& args, hipStream_t stream) {
+    static_assert(Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8);
+    if (!fits(args) || args.schedule != Schedule::sparse_decode || args.form != Form::bf16_tile ||
+        !args.arrivals || !args.tile_count || !args.failure || !args.combine.grouped || !args.combine.output ||
+        !args.combine.combine_rows || !args.combine.assignment_weights ||
+        !sparse_down_combine_rows(args.combine.rows, args.max_tile_rows) || args.combine.top_k == 0U ||
+        args.inputs % kRegisterDecodeStageK != 0U ||
+        args.combine.width != args.outputs || args.combine.grouped_stride < args.outputs ||
+        args.combine.output_stride < args.outputs || !register_wmma::sparse_device())
+        return hipErrorInvalidValue;
+    using Binding = DownCombineBinding<Format>;
+    if (register_wmma::sparse_workgroup())
+        return register_wmma::launch_sparse<Binding, register_wmma::kSparseWorkgroupWaves>(args, stream);
+    return register_wmma::launch_sparse<Binding, 1U>(args, stream);
 }
 
 // Same tiles; needs pair_rows (the down tiles of the same plan, row for row), the rebase pointers and outputs / 2 a

@@ -7,6 +7,7 @@
 #include "strix/env_flags.hpp"
 
 #include <cuda_fp8.h>
+#include <cstdio>
 
 namespace strix::cuda::core::grouped_w4a4 {
 namespace {
@@ -100,6 +101,11 @@ cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t st
     return step::launch_step(kernel, (args.rows + 7U) / 8U, 256, 0, stream, args);
 }
 
+bool decode_weight_evict_first_enabled() {
+    static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST");
+    return enabled;
+}
+
 template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages, bool MxFp8 = false, bool Activate = false>
 cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
     using Layout = sm120::TileLayout<Outputs, Rows>;
@@ -110,13 +116,29 @@ cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
         const unsigned slices = ::strix::moe_core::grouped_microscaled::tile_row_slices(
             args.tiles.max_tile_rows, contract::kMaxTileRows, Rows);
         const dim3 grid(args.tiles.outputs / Outputs, slices, args.tiles.count);
+        auto kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>;
+        bool evict_first = false;
+        if constexpr (Terms == 1U && Outputs == contract::kTileOutputs && Stages == contract::decode_tile_stages(Rows)) {
+            evict_first = args.adaptive_decode_rows && decode_weight_evict_first_enabled();
+            if (evict_first)
+                kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate, true>;
+        }
         if (smem > sm120::kDefaultSharedBytes || !args.adaptive_decode_rows) {
-            const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
-                                                   cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+            const auto attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
             if (attr != cudaSuccess) return attr;
         }
-        return step::launch_step(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
-                                 grid, Layout::threads, smem, stream, args);
+        const auto status = step::launch_step(kernel, grid, Layout::threads, smem, stream, args);
+        static const bool trace = ::strix::env_flag_default_off("STRIX_DECODE_GRAPH_STATS");
+        if (trace && args.adaptive_decode_rows && status == cudaSuccess) {
+            static thread_local bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr, "strix-cuda-moe-weight-load/v1 format=%s projection=%s m=%u n=%u stages=%u cache=%s\n",
+                             MxFp8 ? "mxfp8" : "nvfp4", Activate ? "gate-up" : "projection", Rows, Outputs, Stages,
+                             evict_first ? "l2-evict-first-codes-and-scales" : "ordinary");
+            }
+        }
+        return status;
     }
 }
 

@@ -26,7 +26,8 @@ namespace tensor_projection = lowprec::resident_projection;
 
 [[nodiscard]] inline std::vector<std::string> mini_replaced_tensor_weights(MiniTensorWeights formats) {
     std::vector<std::string> names;
-    if (formats.head != lowprec::TensorWeight::bf16) names.emplace_back("unembed.weight");
+    if (formats.head != lowprec::TensorWeight::bf16 && !formats.retain_bf16_head())
+        names.emplace_back("unembed.weight");
     if (!formats.attention()) return names;
     for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
         const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -55,7 +56,7 @@ public:
             ? envcfg::text("STRIX_TENSOR_W6_TARGET_PACK") : nullptr);
         std::size_t packed_bytes = 0U, source_bytes = 0U;
         const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k,
-                              unsigned projection_rows, lowprec::TensorSchedule schedule) {
+                              unsigned projection_rows, lowprec::TensorSchedule schedule, bool activation8) {
             const auto full_name = std::string(kMiniTextTensorPrefix) + std::string(name);
             const auto* tensor = source.find(full_name);
             if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
@@ -67,8 +68,8 @@ public:
                 throw std::runtime_error(status.detail);
             const auto packed = format == lowprec::TensorWeight::w6_group32
                 ? w6_pack.find(full_name, *tensor, n, k) : std::nullopt;
-            auto image = Image::load(format, device, rows, n, k, stream, formats.activation8, schedule, packed,
-                                     formats.attention_candidate);
+            auto image = Image::load(format, device, rows, n, k, stream, activation8, schedule, packed,
+                                     formats.attention_candidate, formats.fixed_cuda_a16);
             image->include_workspace(scratch, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
@@ -77,8 +78,11 @@ public:
         using enum lowprec::TensorSchedule;
         if (formats.head != lowprec::TensorWeight::bf16)
             head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth, head_rows,
-                        formats.w6_head ? w6_decode : incumbent);
+                        formats.w6_head ? w6_decode : incumbent, formats.head_activation8());
         bool native_fp8_attention = false;
+#if !defined(__HIPCC__)
+        unsigned fused_attention_images = 0U;
+#endif
         if (formats.attention()) {
             for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
                 const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -88,11 +92,14 @@ public:
                     const auto format = mini_projection_format(formats, role);
                     if (format == lowprec::TensorWeight::bf16) continue;
                     const auto spec = mini_attention_projection_spec(role);
-                    const auto schedule = formats.w6_attention && role == MiniAttentionProjection::output
-                        ? w6_attention_output : attention;
+                    const auto schedule = formats.w6_tiled_attention ? w6_tiled_attention :
+                        formats.w6_attention && role == MiniAttentionProjection::output ? w6_attention_output : attention;
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
-                                       spec.output_width, spec.input_width, max_rows, schedule);
+                                       spec.output_width, spec.input_width, max_rows, schedule, formats.activation8);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
+#if !defined(__HIPCC__)
+                    fused_attention_images += static_cast<unsigned>(bindings[i]->fused_w8a16());
+#endif
                 }
 #if defined(__HIPCC__)
                 using Role = MiniAttentionProjection;
@@ -109,11 +116,25 @@ public:
                   << " wo " << tensor_projection::storage_id(formats.wo).name << " packed_bytes " << packed_bytes
                   << " source_bytes " << source_bytes
                   << " workspace_bytes " << scratch.bytes()
-                  << " activation " << (formats.activation8 ? lowprec::kTensorW8A8Identity : "bf16")
-                  << " attention_schedule " << (formats.attention_candidate
-                      ? lowprec::kTensorAttentionIdentity : "incumbent")
-                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16")
-                  << '\n';
+                  << " activation " << (formats.fixed_cuda_a16 ? "fixed-bf16" :
+                      (formats.activation8 ? lowprec::kTensorW8A8Identity : "bf16"))
+                  << " head_activation " << (head && head->activation(lowprec::kTensorW8A16MaxRows + 1U) !=
+                      lowprec::TensorActivation::bf16 ? lowprec::kTensorW8A8Identity : "bf16")
+                  << " attention_schedule " << (formats.w6_tiled_attention ? lowprec::kW6TiledAttentionIdentity :
+                      formats.attention_candidate ? lowprec::kTensorAttentionIdentity : "incumbent")
+                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16");
+#if !defined(__HIPCC__)
+        if (formats.banded_cuda_head()) {
+            if (formats.retain_bf16_head())
+                std::cerr << " head_w8a8_rows " << lowprec::kTensorW8A16MaxRows + 1U << '-'
+                          << lowprec::kTensorCudaHeadW8A8MaxRows;
+            else
+                std::cerr << " head_w8a8_rows " << lowprec::kTensorW8A16MaxRows + 1U << "+ head_short "
+                          << (head->fused_w8a16() ? "w8a16-fused@1" : "w8a16-staged@1");
+        }
+        std::cerr << " attention_fused_w8a16_images " << fused_attention_images;
+#endif
+        std::cerr << '\n';
     }
 
     [[nodiscard]] static const Image* find(const Layer& layer, const weight::ResidentMatrixView& view) {

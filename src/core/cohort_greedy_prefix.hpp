@@ -111,7 +111,13 @@ public:
                        std::span<std::uint32_t> accepted, std::span<std::uint32_t> keep,
                        std::span<std::uint32_t> usable) const {
         read(keep);
-        std::copy_n(host_->usable, groups.size(), usable.begin());
+        read_usable(usable.first(groups.size()));
+        restore_resident_inputs(groups, top, accepted, keep, usable);
+    }
+
+    static void restore_resident_inputs(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> top,
+                                        std::span<std::uint32_t> accepted, std::span<const std::uint32_t> keep,
+                                        std::span<const std::uint32_t> usable) {
         std::size_t offset = 0U;
         for (std::size_t i = 0; i < groups.size(); ++i) {
             if (keep[i] == 0U || keep[i] > usable[i] || usable[i] > groups[i].rows)

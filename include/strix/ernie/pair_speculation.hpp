@@ -18,6 +18,10 @@ public:
     [[nodiscard]] std::uint32_t max_slot_window(std::uint32_t) const { return verify_room(position_); }
     [[nodiscard]] bool model_ready() const { return model_ready_ && live_; }
 
+    [[nodiscard]] static constexpr const char* prefill_group_refusal() noexcept {
+        return "ernie-pair-single-prompt-executor";
+    }
+
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("ernie pair: prompt must use the layer pipeline as one call");
         device_.reset();

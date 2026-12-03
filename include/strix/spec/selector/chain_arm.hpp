@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -36,6 +37,9 @@ struct ChainArm {
     std::function<void()> retired{};
     std::function<bool(std::uint64_t)> expired{};
     bool base = false;  // the selector's base arm (ArmSelector::set_base): fast exits return to it, it is never retired
+    // Conditional acceptance in the served, fixed-price selector. The engine
+    // owns the data and the request copies it before collecting observations.
+    std::span<const double> position_prior{};
 };
 
 // The block setup of one arm: its chain, its own tuning / seed when supplied, and copy off when the arm declines it.

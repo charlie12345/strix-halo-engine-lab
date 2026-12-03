@@ -239,6 +239,7 @@ template <class P> inline detail::Error enqueue(const Args<P>& a, detail::Stream
 //   kExperts (even, power of two): table capacity; kTopK: scratch capacity bound, actual values passed to enqueue.
 //   kThreads (multiple of 32), kAssignmentsPerWave: launch/partition policy, kCountLimit (65535): packed counter limit.
 //   kHistogramBins: capped unique-row and batch-size histogram bins; kInvalid: whole-plan failure bit.
+//   kSingleWriterScatter (optional, HIP): one lane reads and advances each wave-local packed prefix per step.
 //   View; tables(View): offsets, touched, experts, begins, rows, slots pointers (only live words are written).
 //   routes(View,row), expert(View,row,slot), status(View,row), invalid<Certificate>(View,row,slot,expert,experts,bool& unsafe).
 //   kept(View,row,slot): only for enqueue(..., prune=true) (moe_core/route_prune.hpp): false = the assignment is not planned.
@@ -359,6 +360,39 @@ __global__ __launch_bounds__(P::kThreads) void csr_scan_kernel(typename P::View 
     if(t==0U)csr.begins[scan[2][P::kExperts-1U]]=planned;
     P::summary(v,t,status,scan[1][P::kExperts-1U],scan[2][P::kExperts-1U],planned,duplicates,maximum,rows,hist);
 }
+#if defined(__HIPCC__)
+// The two experts of a packed prefix share one writer. Publish the old word
+// through a shuffle and rank lanes in input order. No assignment observes
+// another lane's update to that word within this step.
+__device__ __forceinline__ unsigned scatter_wave_prefix(
+    unsigned* position, unsigned expert, unsigned lane, unsigned active) {
+    const unsigned lane_bit = 1U << lane;
+    const unsigned upper_lanes = STRIX_DEVICE_PLAN_BALLOT((expert & 1U) != 0U);
+    unsigned rank = 0U;
+    while (active != 0U) {
+        const int leader = __builtin_ctz(active);
+        const auto word = static_cast<unsigned>(__shfl(static_cast<int>(expert / 2U), leader, 32));
+        const unsigned peers = STRIX_DEVICE_PLAN_BALLOT(expert / 2U == word) & active;
+        const unsigned high = upper_lanes & peers;
+        const unsigned low = peers ^ high;
+        unsigned prefix = 0U;
+        if (lane == static_cast<unsigned>(leader)) {
+            prefix = position[word];
+            position[word] = prefix + static_cast<unsigned>(__popc(low)) +
+                (static_cast<unsigned>(__popc(high)) << 16U);
+        }
+        prefix = static_cast<unsigned>(__shfl(static_cast<int>(prefix), leader, 32));
+        if ((peers & lane_bit) != 0U) {
+            const bool upper = (expert & 1U) != 0U;
+            rank = ((prefix >> (upper ? 16U : 0U)) & 0xffffU) +
+                static_cast<unsigned>(__popc((upper ? high : low) & (lane_bit - 1U)));
+        }
+        active &= ~peers;
+    }
+    return rank;
+}
+#endif
+
 template<class P,bool Prune=false>
 __global__ __launch_bounds__(P::kThreads) void csr_scatter_kernel(typename P::View v,unsigned rows,unsigned top_k,const unsigned* scratch) {
     constexpr unsigned Waves=P::kThreads/32U;
@@ -371,6 +405,8 @@ __global__ __launch_bounds__(P::kThreads) void csr_scatter_kernel(typename P::Vi
     __syncthreads();
     const auto expert_at=[&](unsigned a){return P::expert(v,a/top_k,a%top_k);};
     const auto planned=[&](unsigned a){if constexpr(Prune)return P::kept(v,a/top_k,a%top_k);else{(void)a;return true;}};
+    // This counts a bounded partition. Packed integer addition is order independent,
+    // and neither 16-bit field can carry into its neighbor.
     for(unsigned a=first+lane;a<last;a+=32U)if(planned(a))atomicAdd(&position[wave][expert_at(a)/2U],1U<<(16U*(expert_at(a)&1U)));
     __syncthreads();
     if(t<(P::kExperts/2U)) {
@@ -385,6 +421,21 @@ __global__ __launch_bounds__(P::kThreads) void csr_scatter_kernel(typename P::Vi
         const unsigned e=valid?expert_at(a):0U;
         unsigned active=STRIX_DEVICE_PLAN_BALLOT(valid),peers=0U;
 #if defined(__HIPCC__)
+        if constexpr (requires { requires P::kSingleWriterScatter; }) {
+            const unsigned rank = scatter_wave_prefix(position[wave], e, lane, active);
+            if (valid) {
+                const unsigned at_pos = csr.offsets[e] + base[e] + rank;
+                csr.rows[at_pos] = a / top_k;
+                csr.slots[at_pos] = a % top_k;
+            }
+            // A later step may elect a different lane for the same word.
+            if (step + 32U < last) {
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+            }
+            continue;
+        }
         while(active) {
             const int leader = static_cast<int>(__ffs(active)) - 1;
             const unsigned leader_e = static_cast<unsigned>(__shfl(static_cast<int>(e), leader, 32));

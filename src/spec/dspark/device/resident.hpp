@@ -55,9 +55,10 @@ class Resident final : public spec::ChainDrafter {
     };
 
 public:
-    Resident(Target target, unsigned positions, const std::string& path, unsigned lane_slots = 1U)
+    Resident(Target target, unsigned positions, const std::string& path, unsigned lane_slots = 1U,
+             unsigned cohort_rows = 0U)
         : target_(std::move(target)), stream_(target_.stream()), weights_(path, stream_), context_(positions, weights_),
-          lane_slots_(lane_slots), batch_lanes_(spec::block_batch_capacity(lane_slots, target_.max_rows(), D::block)),
+          lane_slots_(lane_slots), batch_lanes_(spec::block_batch_capacity(lane_slots, std::max(cohort_rows, target_.max_rows()), D::block)),
           row_window_(target_.row_window()), forward_binding_(*this), controller_(D::policy(), forward_binding_), hidden_(block_rows() * kHiddenWidth),
           normalized_(hidden_.span().size()),
           branch_(hidden_.span().size()), query_(block_rows() * kQueryWidth), attended_(query_.span().size()),
@@ -142,6 +143,20 @@ public:
         enqueue_proposals(count, 0U, false, {}, input, sampler, storage);
         if (sampler) transform(1U, spec::PublishCompactDraft{input, failure_.data(), storage.batch, count});
         return {picks_.data(), failure_.data(), storage.batch};
+    }
+
+    void admit_round_lane(unsigned slot, unsigned context_rows) {
+        if (slot >= lane_slots_) throw std::invalid_argument("invalid DSpark draft KV slot");
+        (void)lane_context(slot, context_rows);
+    }
+
+    // Serving startup: every extra slot's context, unbound; admission binds it.
+    void reserve_round_lanes(unsigned slots, unsigned context_rows) {
+        const auto count = std::min(slots, lane_slots_);
+        if (count < 2U) return;
+        if (slot_contexts_.size() < count - 1U) slot_contexts_.resize(count - 1U);
+        for (auto& context : std::span(slot_contexts_).first(count - 1U))
+            if (!context) context = std::make_unique<Context>(context_rows, weights_);
     }
 
     bool reserve_round_inputs(std::span<serve::CohortProposal> lanes) {
@@ -500,6 +515,7 @@ private:
                 // The block reads the anchor and frontier from its replay input.
                 const SoloGraphKey key{request.k, confidence, target_.graph_identity(), serve::launch_epoch()};
                 const exec::ResidentDraftVerifyInput input{.lease = {}, .frontier = position, .anchor = token};
+                const exec::GraphRouteScope route(exec::GraphRoute::draft);
                 if (solo_graphs_.try_launch(stream_, key, input, request.k,
                         [&](const exec::ResidentDraftVerifyInput* descriptor) {
                             enqueue_block_rows(0U, 0U, descriptor);

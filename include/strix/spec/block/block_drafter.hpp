@@ -159,6 +159,7 @@ struct BlockConfig {
     // never chosen again): measured on CUDA dense 27B, three identical Japanese runs gave 80 / 115 / 99 tok/s and k = 15 /
     // k = 1 / k = 1 where k = 3 was the optimum. false = the previous learned form.
     bool fixed_costs = false;
+    std::vector<double> fixed_chain_ms{};  // absolute draft costs at depths 1..chain_max_k
     // true: the prices were frozen from a persisted table (fixed_costs with every window and a chain depth priced). The
     // table has no tree price, so no sibling row is bought (place_siblings prices them from this run's walls and rate).
     // Linear blocks are unchanged; token ids never depend on it (scheduling only). Off: every existing route as before.
@@ -246,6 +247,9 @@ public:
     void commit(std::span<const std::uint32_t> tokens) { if (proposer_) proposer_->commit(tokens); }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
+    // Accountant for calibrated linear passes: charge the verify rows actually used and
+    // the offered draft work, even if a stop or a short reply cut the verified prefix.
+    [[nodiscard]] double modeled_pass_ms(const Block& block, std::uint64_t context) const;
     void seed_verify_shape(std::vector<double> shape) { arbiter_.seed_verify_shape(std::move(shape)); }
     // A dense declared prior starts at one verify row, with entries ordered by row count.
     template <class Cost, std::size_t Extent>
@@ -268,26 +272,29 @@ public:
         std::vector<std::uint32_t> chain_ids;
         double chain_wall_ms = 0.0;
     };
-    [[nodiscard]] Plan plan(const StepParams& params);
+    [[nodiscard]] Plan plan(const StepParams& params, bool price_draft_arm = false);
     [[nodiscard]] ChainDrafter& prepare_chain(const Plan& plan, const StepParams& params);
     [[nodiscard]] Block complete(Plan&& plan, const StepParams& params, bool trim_stop = true);
     [[nodiscard]] double survival(const Block& block, std::uint32_t depth) const;
     // launch (optional): handed to ChainDrafter::draft_prelaunch for every chain call of this block.
     [[nodiscard]] Block next(const StepParams& params, const PrelaunchFn* launch = nullptr);
+    [[nodiscard]] Block run(Plan&& plan, const StepParams& params, const PrelaunchFn* launch);
     // After the pass. verify_ms = wall of verify + commit (without drafting). emitted = accepted drafts + next token.
     // path: verify rows of a tree's accepted path (empty: rows 0..emitted.size()-1 of a linear block).
     void observe(const Block& block, std::uint32_t accepted, double verify_ms, std::span<const std::uint32_t> emitted,
                  std::uint64_t context, std::span<const std::uint32_t> path = {});
     // An idle arm of an ArmSelector: another drafter ran the pass that emitted `emitted` (path: its accepted tree rows,
-    // empty = linear). Keeps the copy stream and the chain in step (accept / accept_path) and drops unresolved copy
-    // proposals; learns nothing (no acceptance, no wall) from a pass it did not draft.
-    void follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path = {});
+    // empty = linear). An evaluated fixed-price arm can use the committed
+    // stream to age its evidence and resolve any pending copy proposal.
+    void follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path = {},
+                bool price_draft_arm = false);
     // An ArmSelector probe episode of this arm (ArmSelectorConfig::probe_drafts, Arbiter::set_probe).
     void set_probe(bool on) noexcept { arbiter_.set_probe(on); }
     [[nodiscard]] const Arbiter& arbiter() const { return arbiter_; }
     [[nodiscard]] const SpecStats& stats() const { return stats_; }
     [[nodiscard]] double now_ms() const;
     [[nodiscard]] double chain_cost_ms(std::uint32_t steps) const { return chain_ms(steps); }
+    [[nodiscard]] std::uint32_t chain_max_k() const { return chain_ && config_.chain ? config_.chain_max_k : 0U; }
     // Warm chain wall for `steps` chain rows measured by an earlier run (spec::seed_draft_costs). With fixed_costs the
     // seeded depths price the chain (the nearest seeded depth extends the others) instead of flush + step x (k - 1), so a
     // run started from a complete table decides from the table alone; without fixed_costs a seed is a first sample.

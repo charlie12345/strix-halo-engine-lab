@@ -28,8 +28,10 @@
 #include "strix/spec/draft/draft_runner.hpp"
 #include "serve/speculative_round.hpp"
 #include "strix/spec/lane/block_batch.hpp"
+#include "strix/spec/lane/draft_width.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/attn/cache_rows.hpp"
@@ -51,6 +53,7 @@
 #include "core/hip_weight_uploader.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #else
 #include "cuda/core/dflash_ranked_top16.cuh"
 #include "cuda/core/lowprec/row_weight.cuh"
@@ -64,6 +67,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cmath>
 #include <concepts>
@@ -173,6 +177,34 @@ struct StoreTapBlock {
     }
 };
 
+// Rotate each independent head pair and publish its two BF16 cells in the
+// same launch. The rounded pair is also the input to the ring encoding.
+struct RotateStoreTapBlock {
+    ops::rope::SplitHalfBf16 rotary;
+    const float* values;
+    TapBlock block;
+    unsigned slots;
+    unsigned* failure;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto half = rotary.head_width / 2U;
+        const auto stride = std::size_t{rotary.heads} * half;
+        const auto row = static_cast<unsigned>(i / stride) + block.slices[0].offset;
+        const auto& slice = block.at(row);
+        const auto offset = 2U * slice.offset * stride;
+        const auto pair = std::size_t{row - slice.offset} * stride + i % stride;
+        auto rotate = rotary;
+        rotate.rows += offset;
+        rotate.first_position = slice.position;
+        rotate(pair);
+        const auto channel = pair / half * rotate.head_width + pair % half;
+        const StoreIndirectKv store{rotate.rows, values + offset, slice.keys, slice.values,
+            &slice.position, nullptr, rotary.heads * rotary.head_width, slots, failure};
+        store(channel);
+        store(channel + half);
+    }
+};
+
 struct StoreRoundContext {
     struct Ring {
         std::uint16_t* keys;
@@ -218,8 +250,17 @@ struct LaneGraphInput {
 };
 
 struct KvRing {
+private:
+    std::optional<gpu::Buffer<std::uint16_t>> owned_keys, owned_values;
+
+public:
     KvRing(unsigned capacity, unsigned kv_width)
-        : keys(std::size_t{capacity} * kv_width), values(keys.span().size()), slots(capacity), width(kv_width) {}
+        : owned_keys(std::in_place, std::size_t{capacity} * kv_width), owned_values(std::in_place, owned_keys->span().size()),
+          keys(owned_keys->span()), values(owned_values->span()), slots(capacity), width(kv_width) {}
+
+    KvRing(unsigned capacity, unsigned kv_width, std::span<std::uint16_t> storage)
+        : keys(storage.first(std::size_t{capacity} * kv_width)), values(storage.subspan(keys.size())),
+          slots(capacity), width(kv_width) {}
 
     void store(const float* k, const float* v, unsigned first, unsigned rows, unsigned heads, unsigned* failure,
                gpu::Stream stream) const {
@@ -246,7 +287,7 @@ struct KvRing {
                   stream, "store indirect DFlash KV");
     }
 
-    gpu::Buffer<std::uint16_t> keys, values;
+    std::span<std::uint16_t> keys, values;
     unsigned slots, width;
 };
 
@@ -375,11 +416,15 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
 namespace w6 = lowprec::hip_backend::w6;
 #endif
 
-inline lowprec::w6::Options w6_options(profile::Name tier) {
+template <class Target>
+lowprec::w6::Options w6_options(const Target& target, profile::Name tier) {
 #if defined(__HIPCC__)
-    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact),
-        envcfg::flag("STRIX_DRAFT_SELECTOR_W6", false, EnvFlagMatch::exact));
+    bool selector = envcfg::flag("STRIX_DRAFT_SELECTOR_W6", false, EnvFlagMatch::exact);
+    if constexpr (requires { target.draft_selector_w6_requested(); })
+        selector |= target.draft_selector_w6_requested();
+    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact), selector);
 #else
+    (void)target;
     (void)tier;
     return {};
 #endif
@@ -400,6 +445,15 @@ lowprec::TensorWeight draft_tensor_format(const Target& target, profile::Name ti
     return lowprec::TensorWeight::bf16;
 }
 
+template <class Target>
+lowprec::TensorSchedule draft_tensor_schedule(const Target& target, profile::Name tier) {
+    if constexpr (requires { target.draft_tensor_schedule(); }) {
+        if (tier == profile::Name::fast || tier == profile::Name::turbo)
+            return target.draft_tensor_schedule();
+    }
+    return lowprec::TensorSchedule::incumbent;
+}
+
 // The drafter's config.json + model.safetensors, with optional packed layer linears.
 class ResidentWeights {
 private:
@@ -408,15 +462,16 @@ private:
         std::vector<std::array<std::unique_ptr<Image>, kLayerLinearNames.size()>> linears;
         std::vector<std::string> replaced;
         tensor_projection::WorkspaceShape scratch;
-        std::size_t bytes{};
+        std::size_t bytes{}, split_k4{};
     };
 
     static TensorLayers pack_tensor_layers(const Config& config, const weight::TensorLookup& lookup,
-        device_ops::gpu::Stream stream, lowprec::TensorWeight format) {
+        device_ops::gpu::Stream stream, lowprec::TensorWeight format, lowprec::TensorSchedule schedule) {
         if (format == lowprec::TensorWeight::bf16) return {};
         const auto device = tensor_projection::Device::current();
         TensorLayers packed;
         const bool w6 = format == lowprec::TensorWeight::w6_group32;
+        if (w6 && schedule == lowprec::TensorSchedule::incumbent) schedule = lowprec::TensorSchedule::w6_decode;
         lowprec::w6::Pack pack(w6 ? envcfg::text("STRIX_TENSOR_W6_DRAFT_PACK") : nullptr);
         packed.linears.resize(config.layers);
         for (unsigned layer = 0U; layer < config.layers; ++layer) {
@@ -430,12 +485,24 @@ private:
                 const auto k = static_cast<unsigned>(tensor->shape.dims[1]);
                 const auto packed_rows = pack.find(name, *tensor, n, k);
                 auto image = TensorLayers::Image::load(format, device, tensor->payload, n, k, stream, false,
-                    w6 ? lowprec::TensorSchedule::w6_decode : lowprec::TensorSchedule::incumbent, packed_rows);
+                    schedule, packed_rows);
                 image->include_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows);
+                if (schedule == lowprec::TensorSchedule::w6_draft_split_k4 && image->splits() == 4U)
+                    ++packed.split_k4;
                 packed.bytes += image->bytes();
                 packed.linears[layer][i] = std::move(image);
                 packed.replaced.push_back(std::move(name));
             }
+#if defined(__HIPCC__)
+            const auto image = [&](LayerLinear role) {
+                return packed.linears[layer][static_cast<std::size_t>(role)].get();
+            };
+            const std::array<const TensorLayers::Image*, 3> qkv{image(LayerLinear::q), image(LayerLinear::k),
+                                                               image(LayerLinear::v)};
+            const std::array<const TensorLayers::Image*, 2> gate_up{image(LayerLinear::gate), image(LayerLinear::up)};
+            TensorLayers::Image::include_group_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows, qkv);
+            TensorLayers::Image::include_group_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows, gate_up);
+#endif
         }
         return packed;
     }
@@ -471,9 +538,10 @@ private:
 
 public:
     ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6,
-                    lowprec::TensorWeight format = lowprec::TensorWeight::bf16)
+                    lowprec::TensorWeight format = lowprec::TensorWeight::bf16,
+                    lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent)
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
-          tensor_(pack_tensor_layers(config_, lookup_, stream, format)),
+          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule)),
           tensor_workspace_(tensor_.scratch),
 #if defined(__HIPCC__)
           packed_(pack_layers(config_, lookup_, stream, layer_w6 && tensor_.replaced.empty())),
@@ -491,9 +559,14 @@ public:
         core::WeightSliceLoader loader(uploader, {});
         loader.load_resident(plan_, storage_.span());
         device_ops::gpu::synchronize(stream);
-        if (tensor_bound())
+        if (tensor_bound()) {
             std::fprintf(stderr, "strix-tensor-draft/v1 format %u packed_bytes %zu replaced %zu\n",
                          static_cast<unsigned>(format), tensor_.bytes, tensor_.replaced.size());
+            if (schedule == lowprec::TensorSchedule::w6_draft_split_k4)
+                std::fprintf(stderr, "strix-tensor-draft-schedule/v1 %s split_k4 %zu/%zu workspace_bytes %zu\n",
+                             lowprec::kW6DraftSplitK4Identity.data(), tensor_.split_k4, tensor_.replaced.size(),
+                             tensor_.scratch.bytes());
+        }
     }
 
 #if defined(__HIPCC__)
@@ -582,8 +655,8 @@ public:
     using ResidentProposals = ResidentBlockProposals;
 
     Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
-             BlockSplitQualification split = {}, unsigned lane_slots = 1U)
-        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots) {}
+             BlockSplitQualification split = {}, unsigned lane_slots = 1U, unsigned cohort_rows = 0U)
+        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows) {}
 
 private:
     using Rings = std::vector<std::unique_ptr<device_ops::KvRing>>;
@@ -593,17 +666,20 @@ private:
         ResidentTapFrontier frontier;
     };
 
-    Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots)
+    Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots,
+             unsigned cohort_rows)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
-          w6_options_(device_ops::w6_options(tier)),
-          weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier)), c_(weights_.config()),
+          w6_options_(device_ops::w6_options(target_, tier)),
+          weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
+                   draft_tensor_schedule(target_, tier)), c_(weights_.config()),
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
-          lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity()),
+          lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity(cohort_rows)),
+          managed_round_(cohort_rows != 0U), early_lane_reply_(serve::cheap_mixed_verify(tier)),
           sampled_batches_(batched_proposals_ && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
                            envcfg::flag("STRIX_DFLASH_BATCH_SAMPLED", true, EnvFlagMatch::exact)),
           draft_runner_({.id = "dflash", .kind = DraftKind::block, .graph = "dflash.block",
@@ -635,10 +711,22 @@ private:
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
 #if defined(__HIPCC__)
+        if (tier == profile::Name::fast || tier == profile::Name::turbo) {
+            static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", true, EnvFlagMatch::exact);
+            namespace arch = strix::hip::arch;
+            fused_top_k_ = fused &&
+                arch::target_from_name(arch::detail::current_device_caps().arch) == arch::Target::Gfx1151;
+        }
         if (w6_options_.layers || w6_options_.selector)
             std::fprintf(stderr, "DFlash proposal projections %s selector %s\n",
                 weights_.w6_bound() ? lowprec::w6::kProjectionIdentity.data() : "reference",
                 w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "reference");
+        if (graph_trace_ || w6_options_.selector)
+            std::fprintf(stderr, "strix-dflash-draft-binding/v1 tensor_format=%u legacy_w6=%u "
+                "candidate_head=%s layers=%u block=%u top_k=%u selector_rank=%u\n",
+                static_cast<unsigned>(draft_tensor_format(target_, tier)), weights_.w6_bound() ? 1U : 0U,
+                w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "target",
+                c_.layers, c_.block, plan_.top_k, c_.selector_rank);
 #endif
     }
 
@@ -652,9 +740,17 @@ public:
         std::fprintf(stderr, "dflash solo readback pinned_replies=%llu pageable_replies=%llu\n",
                      static_cast<unsigned long long>(pinned_replies_),
                      static_cast<unsigned long long>(passes_ - pinned_replies_));
+        auto captures = graphs_.instantiations();
+        auto launches = graphs_.submissions().launches;
+#if defined(__HIPCC__)
+        if (fused_top_k_graphs_) {
+            captures += fused_top_k_graphs_->instantiations();
+            launches += fused_top_k_graphs_->submissions().launches;
+        }
+#endif
         std::fprintf(stderr, "dflash graph captures=%u launches=%llu lane_captures=%u lane_launches=%llu "
                              "staged_lane_captures=%u staged_lane_launches=%llu passes=%llu digest=%016llx\n",
-                     graphs_.instantiations(), static_cast<unsigned long long>(graphs_.submissions().launches),
+                     captures, static_cast<unsigned long long>(launches),
                      lane_graphs_.instantiations(), static_cast<unsigned long long>(lane_graphs_.submissions().launches),
                      staged_lane_graphs_.instantiations(), static_cast<unsigned long long>(staged_lane_graphs_.runs()),
                      static_cast<unsigned long long>(passes_), static_cast<unsigned long long>(proposal_digest_));
@@ -667,6 +763,56 @@ public:
     [[nodiscard]] bool batches_lane_drafts() const noexcept { return batched_proposals_; }
     [[nodiscard]] std::uint64_t lane_context_bytes() const noexcept {
         return std::uint64_t{c_.layers} * plan_.ring_slots() * plan_.kv_width * 2U * sizeof(std::uint16_t);
+    }
+
+    // Serving startup: every slot's draft KV rings, so a wide first batch
+    // admits its lanes without allocating. Admission then only resets them.
+    void reserve_round_lanes(unsigned slots) {
+        const auto count = std::min(slots, lane_slots_);
+        if (count < 2U || round_ring_storage_) return;
+        lane_contexts_.resize(lane_slots_);
+        auto contexts = std::span(lane_contexts_).first(count);
+        const auto ring_elements = std::size_t{plan_.ring_slots()} * plan_.kv_width;
+        if (ring_elements > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) / 2U / c_.layers / count)
+            throw std::runtime_error("DFlash round ring reserve is too large");
+        const auto layer_elements = 2U * ring_elements;
+        const auto slot_elements = layer_elements * c_.layers;
+        // Every span has a stable address for the duration of a captured
+        // program. The singleton ring and unreserved slots keep their owners.
+        if (std::ranges::all_of(contexts, [](const auto& context) { return context.rings.empty(); })) {
+            try {
+                round_ring_storage_.emplace(slot_elements * count);
+            } catch (const std::runtime_error&) {
+                // A device may accept the same budget in smaller allocations.
+            }
+        }
+        if (trace_lane_drafts_)
+            std::fprintf(stderr, "dflash-lane-reserve slots=%u bytes=%zu layout=%s\n", count,
+                slot_elements * count * sizeof(std::uint16_t), round_ring_storage_ ? "packed" : "per-slot");
+        if (!round_ring_storage_) {
+            for (auto& context : contexts)
+                if (context.rings.empty()) context.rings = make_rings();
+            return;
+        }
+        const auto storage = round_ring_storage_->span();
+        for (unsigned slot = 0U; slot < count; ++slot) {
+            Rings rings;
+            rings.reserve(c_.layers);
+            for (unsigned layer = 0U; layer < c_.layers; ++layer) {
+                const auto offset = slot * slot_elements + layer * layer_elements;
+                rings.push_back(std::make_unique<device_ops::KvRing>(plan_.ring_slots(), plan_.kv_width,
+                                                                    storage.subspan(offset, layer_elements)));
+            }
+            contexts[slot].rings = std::move(rings);
+        }
+    }
+
+    void admit_round_lane(unsigned slot) {
+        if (slot >= lane_slots_) throw std::invalid_argument("invalid DFlash draft KV slot");
+        lane_contexts_.resize(lane_slots_);
+        auto& context = lane_contexts_[slot];
+        if (context.rings.empty()) context.rings = make_rings();
+        context.frontier.reset();
     }
 
     struct LaneRequest {
@@ -956,6 +1102,11 @@ public:
         last_round_lanes_.clear();
         if (lanes.empty()) return {};
         return resident_draft_transaction([&] {
+            const auto start = draft_trace_stamp();
+            lane_context_rows_ = 0U;
+            lane_context_batches_ = 0U;
+            const auto captures_before = staged_lane_graphs_.instantiations();
+            const auto runs_before = staged_lane_graphs_.runs();
             lane_contexts_.resize(lane_slots_);
             lane_replies_.start_device(lanes.size(), max_drafts(), lane_slots_);
             if (readback) lane_replies_.reserve_pinned();
@@ -982,8 +1133,14 @@ public:
                 const bool sampled = std::ranges::any_of(batch, [](const auto& lane) { return lane.sampler != nullptr; });
                 draft_lane_pass(batch, first, false, lane_input_device_->data() + first, sampled);
             });
+            if (readback && early_lane_reply_ && lanes.size() > 1U) lane_replies_.submit_pinned_read(stream_);
             pending_lanes_ = lanes.size();
             last_round_lanes_.assign(lanes.begin(), lanes.end());
+            if (trace_lane_drafts_) {
+                lane_submit_ms_ = draft_trace_ms(draft_trace_stamp() - start);
+                lane_graph_captures_ = staged_lane_graphs_.instantiations() - captures_before;
+                lane_graph_runs_ = staged_lane_graphs_.runs() - runs_before;
+            }
             return lane_replies_.device_rows();
         }, [&] { discard_lane_drafts(); });
     }
@@ -1027,7 +1184,20 @@ public:
         if (pending_lanes_ == 0U || offers.size() != pending_lanes_)
             throw std::logic_error("DFlash lane reply does not match the outstanding round");
         resident_draft_transaction([&] {
-            lane_replies_.read_pinned(stream_);
+            const auto start = draft_trace_stamp();
+            const bool early = early_lane_reply_ && pending_lanes_ > 1U;
+            if (early) lane_replies_.receive_pinned_read();
+            else lane_replies_.read_pinned(stream_);
+            if (trace_lane_drafts_) {
+                std::fprintf(stderr,
+                    "dflash-lane-reply lanes=%zu passes=%zu block_rows=%zu early_copy=%u "
+                    "submit_ms=%.3f reply_wait_ms=%.3f context_rows=%zu context_batches=%u "
+                    "captures=%u graph_runs=%llu\n",
+                    pending_lanes_, (pending_lanes_ + batch_lanes_ - 1U) / batch_lanes_,
+                    pending_lanes_ * c_.block, unsigned{early}, lane_submit_ms_,
+                    draft_trace_ms(draft_trace_stamp() - start), lane_context_rows_, lane_context_batches_,
+                    lane_graph_captures_, static_cast<unsigned long long>(lane_graph_runs_));
+            }
             const auto input = lane_input_host_->span().first(pending_lanes_);
             for (std::size_t i = 0; i < input.size(); ++i) {
                 lane_replies_.offer(i, input[i].count, vocab_out_, true, offers[i]);
@@ -1121,7 +1291,7 @@ public:
             throw std::invalid_argument("invalid resident DFlash request identity");
         validate_proposal_storage(count, sampler, storage);
         prepare_resident_context(input, count);
-        forward_block(input.anchor, input.frontier, count);
+        forward_block(input.anchor, input.frontier, count, false);
         return select_resident_path(device_input, count, sampler, storage);
     }
 
@@ -1200,7 +1370,7 @@ public:
             throw std::invalid_argument("resident DFlash block append is unbound");
         validate_proposal_storage(count, sampler, storage);
         if (context) project_captured_context(context, c_.block);
-        forward_block(0U, 0U, count, device_input);
+        forward_block(0U, 0U, count, false, device_input);
         return select_resident_path(device_input, count, sampler, storage);
     }
 
@@ -1256,7 +1426,7 @@ public:
             throw std::invalid_argument("invalid resident DFlash gate row");
         try {
             prepare_context(position);
-            forward_block(anchor, position, 1U);
+            forward_block(anchor, position, 1U, false);
             unsigned failure = 0U;
             device_ops::gpu::copy(scores.data(), logits_.data(), scores.size_bytes(),
                                   device_ops::gpu::device_to_host, stream_);
@@ -1362,12 +1532,21 @@ private:
         pending_lanes_ = 0U;
     }
 
-    [[nodiscard]] unsigned batch_capacity() const noexcept {
-        auto rows = target_.max_rows();
+    [[nodiscard]] unsigned batch_capacity(unsigned cohort_rows) const noexcept {
+        auto rows = std::max(cohort_rows, target_.max_rows());
 #if defined(__HIPCC__)
-        if (weights_.w6_bound() || w6_head_.base) rows = std::min(rows, lowprec::w6::kMaxRows);
+        if (cohort_rows == 0U && (weights_.w6_bound() || w6_head_.base))
+            rows = std::min(rows, lowprec::w6::kMaxRows);
 #endif
         return block_batch_capacity(lane_slots_, rows, c_.block);
+    }
+
+    using DraftTraceClock = std::chrono::steady_clock;
+    [[nodiscard]] DraftTraceClock::time_point draft_trace_stamp() const {
+        return trace_lane_drafts_ ? DraftTraceClock::now() : DraftTraceClock::time_point{};
+    }
+    [[nodiscard]] static double draft_trace_ms(DraftTraceClock::duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
     }
     [[nodiscard]] std::size_t block_rows() const noexcept { return std::size_t{batch_lanes_} * c_.block; }
     [[nodiscard]] std::size_t proposal_rows() const noexcept { return std::size_t{batch_lanes_} * max_drafts(); }
@@ -1403,6 +1582,21 @@ private:
             return std::size_t{lowprec::w6::kMaxRows} * std::max({c_.hidden, plan_.query_width, c_.intermediate});
         return w6_head_.base ? std::size_t{lowprec::w6::kMaxRows} * c_.hidden : 0U;
     }
+    // Bound a packed projection's activation workspace independently of the
+    // number of lanes sharing the draft model forward.
+    template <std::size_t Count>
+    void project_w6(const float* input, unsigned rows, unsigned width,
+                    const std::array<device_ops::w6::Projection, Count>& projections) {
+        auto slice = projections;
+        for (unsigned first = 0U; first < rows;) {
+            const auto take = std::min(rows - first, lowprec::w6::kMaxRows);
+            for (std::size_t i = 0U; i < Count; ++i)
+                slice[i].output = projections[i].output + std::size_t{first} * projections[i].weights.rows;
+            device_ops::check(device_ops::w6::project(input + std::size_t{first} * width, take, width, slice,
+                                                      w6_activations_.span(), stream_), "project packed DFlash rows");
+            first += take;
+        }
+    }
 #endif
 
     struct LayerProjection {
@@ -1415,7 +1609,14 @@ private:
     void layer_dense(const float* input, unsigned width, unsigned rows, unsigned layer,
                      const std::array<LayerProjection, Count>& projections) {
         if (weights_.tensor_bound()) {
-            weights_.tensor_project(layer, width, input, rows, projections, stream_);
+            auto slice = projections;
+            for (unsigned first = 0U; first < rows;) {
+                const auto take = std::min(rows - first, lowprec::kTensorProjectionMaxRows);
+                for (std::size_t i = 0U; i < Count; ++i)
+                    slice[i].output = projections[i].output + std::size_t{first} * projections[i].outputs;
+                weights_.tensor_project(layer, width, input + std::size_t{first} * width, take, slice, stream_);
+                first += take;
+            }
             return;
         }
 #if defined(__HIPCC__)
@@ -1428,8 +1629,7 @@ private:
                     throw std::logic_error("incompatible packed DFlash projection");
                 packed[i] = {image, p.output, true};
             }
-            device_ops::check(device_ops::w6::project(input, rows, width, packed, w6_activations_.span(), stream_),
-                              "project packed DFlash rows");
+            project_w6(input, rows, width, packed);
             return;
         }
 #endif
@@ -1557,16 +1757,20 @@ private:
                 }
                 const auto elements = std::size_t{block.rows} * plan_.kv_width;
                 const ops::rope::SplitHalfBf16 rotary{ck_.data(), device_ops::kHeadDim, c_.kv_heads, 0U, c_.rope_theta};
-                device_ops::transform(elements / 2U, device_ops::RotateTapBlock{rotary, block}, stream_,
-                                      "rotate DFlash tap batch");
-                device_ops::transform(elements, device_ops::StoreTapBlock{ck_.data(), cv_.data(), block,
-                    plan_.kv_width, plan_.ring_slots(),
 #if defined(__HIPCC__)
-                    failure_.data()
+                auto* tap_failure = failure_.data();
 #else
-                    nullptr
+                unsigned* tap_failure = nullptr;
 #endif
-                    }, stream_, "store DFlash tap batch");
+                if (managed_round_) {
+                    device_ops::transform(elements / 2U, device_ops::RotateStoreTapBlock{
+                        rotary, cv_.data(), block, plan_.ring_slots(), tap_failure}, stream_, "rotate and store DFlash taps");
+                } else {
+                    device_ops::transform(elements / 2U, device_ops::RotateTapBlock{rotary, block}, stream_,
+                                          "rotate DFlash tap batch");
+                    device_ops::transform(elements, device_ops::StoreTapBlock{ck_.data(), cv_.data(), block,
+                        plan_.kv_width, plan_.ring_slots(), tap_failure}, stream_, "store DFlash tap batch");
+                }
             });
         });
     }
@@ -1589,6 +1793,10 @@ private:
     void project_lane_context(std::span<const LaneRequest> lanes, bool batched = false) {
         const auto tw = c_.tap_width();
         for_each_tap_batch(lane_tap_ranges_, context_chunk(), [&](auto slices, unsigned rows) {
+            if (trace_lane_drafts_) {
+                lane_context_rows_ += rows;
+                ++lane_context_batches_;
+            }
             if (batched && slices.size() > 1U) {
                 project_tap_batch(slices, lanes, rows);
                 return;
@@ -1756,7 +1964,7 @@ private:
     }
 
     // Top-k of each proposal row's target logits (canonical order) -> cand_ / unary_.
-    void top_k(unsigned k) {
+    void top_k(unsigned k, [[maybe_unused]] bool fuse_tail) {
         using namespace device_ops;
         const auto K = plan_.top_k;
         const TopChunks chunks{logits_.data(), vocab_out_, K, top_values_.data(), top_ids_.data(), failure_.data()};
@@ -1767,12 +1975,23 @@ private:
 #endif
             transform<true>(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
-        transform<true>(std::size_t{k} * 64U, MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, 16U, K, mid_values_.data(),
-                  mid_ids_.data()}, stream_, "DFlash top-k merge");
-        transform<true>(std::size_t{k} * 4U, MergeTop{mid_values_.data(), mid_ids_.data(), 64U, 16U, K, top_values_.data(),
-                  top_ids_.data()}, stream_, "DFlash top-k merge");
-        transform<true>(k, MergeTop{top_values_.data(), top_ids_.data(), 4U, 4U, K, unary_.data(), cand_.data()}, stream_,
-                  "DFlash top-k merge");
+        using Tail = TopMergeTail;
+        transform<true>(std::size_t{k} * Tail::inputs,
+            MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, Tail::fan, K, mid_values_.data(), mid_ids_.data()},
+            stream_, "DFlash top-k merge");
+#if defined(__HIPCC__)
+        if (fuse_tail) {
+            top_merge_tail_kernel<32U><<<k, 32, 0, stream_>>>(Tail{
+                mid_values_.data(), mid_ids_.data(), K, unary_.data(), cand_.data()});
+            device_ops::check(hipGetLastError(), "DFlash top-k tail");
+            return;
+        }
+#endif
+        transform<true>(std::size_t{k} * Tail::local_lists,
+            MergeTop{mid_values_.data(), mid_ids_.data(), Tail::inputs, Tail::fan, K, top_values_.data(), top_ids_.data()},
+            stream_, "DFlash top-k merge");
+        transform<true>(k, MergeTop{top_values_.data(), top_ids_.data(), Tail::local_lists, Tail::local_lists, K,
+                                  unary_.data(), cand_.data()}, stream_, "DFlash top-k merge");
     }
 
     [[nodiscard]] auto validated_taps(std::uint64_t position) const {
@@ -1794,7 +2013,8 @@ private:
     }
 
     template <class Input = exec::ResidentDraftVerifyInput>
-    void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k, const Input* device_input = nullptr) {
+    void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k, bool fuse_tail,
+                       const Input* device_input = nullptr) {
         const auto R = c_.block;
         const auto elements = std::size_t{R} * c_.hidden;
         const device_ops::EmbedBlock embedding{target_.embed_table(), token, c_.mask_token, c_.hidden, x_.data()};
@@ -1807,22 +2027,21 @@ private:
         for (unsigned l = 0; l < c_.layers; ++l) run_layer(l, anchor, device_input ? &device_input->frontier : nullptr);
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         // Proposal j reads block row j + 1.
-        score_block_rows(n_.data() + c_.hidden, k);
+        score_block_rows(n_.data() + c_.hidden, k, fuse_tail);
         score_edges(0U, k, token, device_input);
     }
 
-    void score_block_rows(const float* rows, unsigned k) {
+    void score_block_rows(const float* rows, unsigned k, bool fuse_tail = false) {
 #if defined(__HIPCC__)
         if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
-            device_ops::check(device_ops::w6::project(rows, k, c_.hidden, head, w6_activations_.span(), stream_),
-                              "project packed DFlash selector logits");
+            project_w6(rows, k, c_.hidden, head);
         } else
 #endif
         {
             target_.head(rows, k, logits_.data());
         }
-        top_k(k);
+        top_k(k, fuse_tail);
         if (!c_.selector_rank) {
             // With one candidate the unary and edge rows have the same layout.
             if (!serve::resident_tail_overlap_enabled())
@@ -1933,6 +2152,7 @@ private:
                 key.slots[lane] = lanes[lane].slot;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
             }
+            const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
             return lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block, [&](const LaneGraphInputs* device) {
                 forward_lane_blocks(lanes, depth, device->rows);
             });
@@ -1972,6 +2192,7 @@ private:
             auto* programs = staged_lane_graphs_.programs(key);
             if (!programs) return false;
             const auto* staged = staged_graph_input_->data();
+            const exec::GraphRouteScope route(exec::GraphRoute::draft_staged_lanes);
             return staged_lane_graphs_.try_launch(*programs, 0U, stream_, [&] {
                 forward_lane_blocks(lanes, depth, nullptr, false, staged, sampled, true);
             }, [&] {
@@ -2021,7 +2242,8 @@ private:
     }
 
     [[nodiscard]] const float* path_scores() const {
-        return c_.selector_rank == 0U && serve::resident_tail_overlap_enabled() ? unary_.data() : edges_.data();
+        return row_ops::path_score_storage(c_.selector_rank, serve::resident_tail_overlap_enabled(),
+                                           unary_.data(), edges_.data());
     }
 
     void project_round_context(std::span<const LaneRequest> lanes, const RoundDraftNext* next) {
@@ -2076,11 +2298,12 @@ private:
             device_ops::transform(std::size_t{blocks} * depth * K * K,
                 device_ops::BatchEdgeScores{edge_scores(0U, 0U), lanes, depth}, stream_, "DFlash batch selector scores");
         }
+        const auto* scores = path_scores();
         if (sampled) {
-            device_ops::transform(blocks, device_ops::BatchPaths<true>{edges_.data(), cand_.data(), lanes, depth,
+            device_ops::transform(blocks, device_ops::BatchPaths<true>{scores, cand_.data(), lanes, depth,
                 K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch sample paths");
         } else {
-            device_ops::transform(blocks, device_ops::BatchPaths<false>{edges_.data(), cand_.data(), lanes, depth,
+            device_ops::transform(blocks, device_ops::BatchPaths<false>{scores, cand_.data(), lanes, depth,
                 K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch greedy paths");
         }
     }
@@ -2116,7 +2339,7 @@ private:
 
     // The synchronous greedy adapter owns staging until completion. A
     // width-specific weight image also keys the actual context tail width.
-    bool try_graph(unsigned token, unsigned anchor, unsigned proposals) {
+    bool try_graph(unsigned token, unsigned anchor, unsigned proposals, bool fuse_tail) {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
             if (!graph_enabled_ || proposals >= exec::kResidentDraftVerifyRows) return false;
             bool exact_width = false;
@@ -2130,23 +2353,38 @@ private:
             const auto metadata = stage_context(anchor, token, true, exact_width);
             const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block, target_.graph_identity(),
                                                     row_weights, exact_width ? serve::launch_epoch() : 0U);
-            const bool launched = graphs_.try_launch(stream_, key, metadata, proposals,
-                                                     [&](const exec::DraftGraphInput* input) {
+            const exec::GraphRouteScope route(exec::GraphRoute::draft);
+            const auto capture = [&](const exec::DraftGraphInput* input) {
                 if (key.shape.context_rows != 0U) project_captured_context(input, key.shape.context_rows);
-                forward_block(0U, 0U, proposals, input);
+                forward_block(0U, 0U, proposals, fuse_tail, input);
                 enqueue_greedy_path(proposals);
-            });
+            };
+            const bool launched = solo_graphs(fuse_tail).try_launch(stream_, key, metadata, proposals, capture);
             if (launched) {
                 publish_captured_context(metadata);
             } else {
                 if (metadata.clear_failure) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
                 refresh(validated_taps(anchor), {metadata.tap_begin, anchor});
-                forward_block(token, anchor, proposals);
+                forward_block(token, anchor, proposals, fuse_tail);
                 enqueue_greedy_path(proposals);
             }
             return true;
         }
         return false;
+    }
+
+    using SoloGraphs = serve::DescriptorForwardGraphs<exec::DraftGraphInput, SoloContextGraphKey,
+                                                      exec::kResidentDraftVerifyRows>;
+
+    [[nodiscard]] SoloGraphs& solo_graphs([[maybe_unused]] bool fuse_tail) {
+#if defined(__HIPCC__)
+        // A singleton capture cannot replace or evict an incumbent graph.
+        if (fuse_tail) {
+            if (!fused_top_k_graphs_) fused_top_k_graphs_.emplace();
+            return *fused_top_k_graphs_;
+        }
+#endif
+        return graphs_;
     }
 
     void reserve_solo_reply() {
@@ -2168,9 +2406,10 @@ private:
         }));
         if (step.h.rows != c_.block || anchor.token >= c_.vocab || k == 0U || k > max_drafts())
             throw std::invalid_argument("invalid resident DFlash block");
-        if (!try_graph(anchor.token, anchor.position, k)) {
+        const bool fuse_tail = fused_top_k_ && device_ops::TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), k);
+        if (!try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
-            forward_block(anchor.token, anchor.position, k);
+            forward_block(anchor.token, anchor.position, k, fuse_tail);
             enqueue_greedy_path(k);
         }
 
@@ -2230,6 +2469,13 @@ private:
 #endif
     const unsigned lane_slots_;
     const unsigned batch_lanes_;
+    const bool managed_round_;
+    const bool early_lane_reply_;
+    const bool trace_lane_drafts_ = envcfg::flag("STRIX_SERVE_STEP_TRACE", false);
+    double lane_submit_ms_ = 0.0;
+    std::size_t lane_context_rows_ = 0U;
+    unsigned lane_context_batches_ = 0U, lane_graph_captures_ = 0U;
+    std::uint64_t lane_graph_runs_ = 0U;
     const bool batched_proposals_ = envcfg::flag("STRIX_DFLASH_BATCH_PROPOSALS", true, EnvFlagMatch::exact);
     const bool batch_pointwise_ = envcfg::flag("STRIX_DFLASH_BATCH_POINTWISE", true, EnvFlagMatch::exact);
     const bool staged_graph_enabled_ = envcfg::flag("STRIX_DFLASH_STAGED_LANE_GRAPH", true, EnvFlagMatch::exact);
@@ -2244,9 +2490,10 @@ private:
 #if !defined(__HIPCC__)
     std::vector<BoundRowWeight> row_weights_;
     bool projection_binding_frozen_ = false;
-    const bool row_weight_graph_enabled_ = envcfg::flag("STRIX_DFLASH_ROW_WEIGHT_GRAPH", false, EnvFlagMatch::exact);
+    const bool row_weight_graph_enabled_ = envcfg::flag("STRIX_DFLASH_ROW_WEIGHT_GRAPH", true, EnvFlagMatch::exact);
 #endif
     Rings rings_;
+    std::optional<device_ops::gpu::Buffer<std::uint16_t>> round_ring_storage_;
     std::vector<LaneContext> lane_contexts_;
     std::vector<LaneRequest> last_round_lanes_;
     std::optional<RoundDrafts> round_drafts_;
@@ -2276,8 +2523,11 @@ private:
     device_ops::gpu::Buffer<float> hsel_, edges_;
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_;
-    serve::DescriptorForwardGraphs<exec::DraftGraphInput, SoloContextGraphKey,
-                                   exec::kResidentDraftVerifyRows> graphs_;
+    bool fused_top_k_ = false;
+    SoloGraphs graphs_;
+#if defined(__HIPCC__)
+    std::optional<SoloGraphs> fused_top_k_graphs_;
+#endif
     serve::DescriptorForwardGraphs<LaneGraphInputs, LaneGraphKey, exec::kWidthGraphCacheEntries> lane_graphs_;
     std::optional<device_ops::gpu::Buffer<device_ops::LaneInput>> staged_graph_input_;
     serve::ForwardGraphs<LaneGraphKey, exec::kWidthGraphCacheEntries> staged_lane_graphs_;

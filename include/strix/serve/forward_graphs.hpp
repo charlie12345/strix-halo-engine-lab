@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/kv_storage.hpp"
 
@@ -94,13 +95,53 @@ private:
     return envcfg::flag(setting, production_default && forward_graphs_enabled(), EnvFlagMatch::exact);
 }
 
+[[nodiscard]] inline bool hip_full_step_graph_requested() {
+    static const bool requested = envcfg::flag("STRIX_HIP_FULL_STEP_GRAPH", false, EnvFlagMatch::exact);
+    return requested;
+}
+
+[[nodiscard]] inline bool hip_full_step_graph_enabled() {
+    return hip_full_step_graph_requested() && forward_graphs_enabled();
+}
+
+// Keep the decline actionable even with graph tracing off. The live snapshot
+// counts later occurrences without printing on every scheduler turn.
+class HipFullStepReceipt {
+public:
+    void decline(const char* route, exec::FullStepDecline reason, unsigned width) {
+        if (!hip_full_step_graph_requested()) return;
+        exec::record_full_step_decline(reason);
+        const auto index = static_cast<std::size_t>(reason);
+        if (declines_[index]) return;
+        declines_[index] = true;
+        std::fprintf(stderr, "strix-decode-graph/v1 route=hip-full-step step=%s width=%u "
+                     "effective=0 reason=%s\n", route, width, exec::full_step_decline_names[index]);
+    }
+
+    static void capture(const char* route, unsigned width, unsigned rows, std::uint64_t nodes) {
+        if (trace())
+            std::fprintf(stderr, "strix-decode-graph/v1 route=hip-full-step step=%s width=%u "
+                         "rows=%u nodes=%llu effective=1 capture=1\n", route, width, rows,
+                         static_cast<unsigned long long>(nodes));
+    }
+
+private:
+    static bool trace() {
+        static const bool enabled = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
+        return enabled;
+    }
+
+    std::array<bool, static_cast<std::size_t>(exec::FullStepDecline::count)> declines_{};
+};
+
 // A paged binding can use the same staged descriptor as BF16 once its
 // KV layout is admitted for windows. The explicit scalar switch also
 // controls callers that request replay for a resident drafter.
-[[nodiscard]] inline bool resolve_hip_resident_step_replay(bool resident_requested, bool run_ahead, kv::Form form,
+[[nodiscard]] inline bool resolve_hip_resident_step_replay(bool resident_requested, kv::Form form,
                                                            bool paged_window_supported = false) {
-    const bool automatic = (form == kv::Form::bf16 || paged_window_supported) && !run_ahead && forward_graphs_enabled();
-    return envcfg::flag("STRIX_DECODE_STEP_REPLAY", resident_requested || automatic);
+    const bool automatic = (form == kv::Form::bf16 || paged_window_supported) && forward_graphs_enabled();
+    return envcfg::flag("STRIX_DECODE_STEP_REPLAY", resident_requested || automatic ||
+                        (hip_full_step_graph_enabled() && (form == kv::Form::bf16 || paged_window_supported)));
 }
 
 struct ForwardGraphDiagnostics {
@@ -157,6 +198,7 @@ private:
     return resolve_forward_graph_opt_in("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
 }
 
+
 }  // namespace strix::serve
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -192,12 +234,14 @@ public:
     ForwardGraph(const ForwardGraph&) = delete;
     ForwardGraph& operator=(const ForwardGraph&) = delete;
     ForwardGraph(ForwardGraph&& other) noexcept
-        : executable_(std::exchange(other.executable_, nullptr)), nodes_(std::exchange(other.nodes_, 0U)) {}
+        : executable_(std::exchange(other.executable_, nullptr)), nodes_(std::exchange(other.nodes_, 0U)),
+          route_counter_(std::exchange(other.route_counter_, {})) {}
     ForwardGraph& operator=(ForwardGraph&& other) noexcept {
         if (this != &other) {
             reset();
             executable_ = std::exchange(other.executable_, nullptr);
             nodes_ = std::exchange(other.nodes_, 0U);
+            route_counter_ = std::exchange(other.route_counter_, {});
         }
         return *this;
     }
@@ -206,10 +250,12 @@ public:
     template <class Work>
     bool record(Stream stream, bool& capturing, Work& work, bool allow_events = false) {
         reset();
+        const exec::GraphRecording recording;
         const auto graph = device::native::record_step_graph(stream, capturing, work);
         if (!graph) return false;
         const auto status = install(graph, allow_events);
         (void)STRIX_FORWARD_GRAPH_RT(GraphDestroy)(graph);
+        if (status == STRIX_FORWARD_GRAPH_RT(Success)) route_counter_.installed(recording);
         return status == STRIX_FORWARD_GRAPH_RT(Success);
     }
 
@@ -229,12 +275,14 @@ public:
 
     void launch(Stream stream) const {
         device::native::check(STRIX_FORWARD_GRAPH_RT(GraphLaunch)(executable_, stream), "launch forward graph");
+        route_counter_.launched();
     }
 
     void reset() noexcept {
         if (executable_) (void)STRIX_FORWARD_GRAPH_RT(GraphExecDestroy)(executable_);
         executable_ = nullptr;
         nodes_ = 0U;
+        route_counter_ = {};
     }
 
     [[nodiscard]] bool installed() const noexcept { return executable_ != nullptr; }
@@ -243,6 +291,7 @@ public:
 private:
     STRIX_FORWARD_GRAPH_RT(GraphExec_t) executable_{};
     std::size_t nodes_ = 0U;
+    exec::GraphRouteCounter route_counter_;
 };
 
 // One serial owner per workspace and stream. Stages that share a binding are
@@ -266,7 +315,9 @@ public:
     };
 
     ForwardGraphs() = default;
-    explicit ForwardGraphs(std::size_t stages, bool allow_events = false) : stages_(stages), allow_events_(allow_events) {}
+    explicit ForwardGraphs(std::size_t stages, bool allow_events = false, std::size_t limit = Capacity)
+        : cache_(limit), stages_(stages), allow_events_(allow_events) {}
+    void reset_limit(std::size_t limit) noexcept { cache_.reset_limit(limit); }
     ForwardGraphs(const ForwardGraphs&) = delete;
     ForwardGraphs& operator=(const ForwardGraphs&) = delete;
     ForwardGraphs(ForwardGraphs&&) noexcept = default;
@@ -331,6 +382,14 @@ public:
     [[nodiscard]] std::size_t nodes(Predicate matches) const noexcept {
         const auto* programs = cache_.most_recent_if(matches);
         return programs && programs->stages ? programs->stages[0].graph.nodes() : 0U;
+    }
+
+    bool replay_cached(const Key& key, Stream stream) {
+        const auto* programs = cache_.most_recent_if([&](const Key& candidate) { return candidate == key; });
+        if (!programs || !programs->stages || !programs->stages[0].graph.installed()) return false;
+        programs->stages[0].graph.launch(stream);
+        ++runs_;
+        return true;
     }
 
     [[nodiscard]] bool capturing() const noexcept { return capturing_; }

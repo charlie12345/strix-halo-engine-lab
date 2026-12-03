@@ -153,6 +153,10 @@ void prompt_group_policy() {
         4096U, env({{"STRIX_SERVE_PREFILL_GROUP_MEMBERS", "4"}}), 32U);
     require(sliced_tight.max_members == 4U && sliced_tight.max_rows == 4U * 4096U,
             "the group member limit also bounds the sliced row offer");
+    const auto short_limit = mini::mini_serve_prompt_group(
+        4096U, env({{"STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS", "65"}}), 32U);
+    require(short_limit.short_rows == 65U && short_limit.max_rows == 32U * 4096U,
+            "sliced prefill honors the exclusive short-row override");
     const auto rule = mini::mini_prefill_piece_rule(true, true);
     require(mini::mini_serve_scheduling(8192U, rule).prompt_group.short_rows == 8193U,
             "prompt group: the served scheduling carries it");
@@ -672,11 +676,15 @@ void cuda_sp4_decode_band() {
                     for (const auto rows : {1U, 2U, 8U, 17U, 32U}) {
                         for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
                                                 mini::MiniAppendKind::verify}) {
-                            require(mini::mini_compact_weight_pass(compact, true, true, compact, kind, rows) ==
+                            using Format = strix::serve::ResidentCompactWeights;
+                            const auto format = [&](unsigned cohort_rows) {
+                                return strix::serve::resident_compact_weight_pass(compact, true, Format::all, compact,
+                                    kind, rows, cohort_rows, mini::kMiniLowBitStepBand);
+                            };
+                            require((format(0U) == Format::all) ==
                                     (compact && kind != mini::MiniAppendKind::prefill),
                                     "serial and verify passes share the bound CUDA decode image");
-                            require(mini::mini_compact_weight_pass(compact, true, true, compact,
-                                                                  mini::MiniAppendKind::decode, rows, 32U) == compact,
+                            require((format(32U) == Format::all) == (compact && kind != mini::MiniAppendKind::prefill),
                                     "split or padded cohort passes keep the same CUDA image");
                         }
                     }
@@ -748,53 +756,136 @@ void profile_parity() {
         constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
         constexpr auto lane_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
         constexpr auto block_switch = "STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS";
-        options.lane_max_live = mini::mini_served_lane_max_live(false, wide_pass.slots);
+        constexpr auto cost_switch = "STRIX_SERVE_LANE_COST_GATE";
+        constexpr auto proposer_switch = "STRIX_SERVE_ROUND_PROPOSER";
+        const strix::spec::ResolvedDrafter absent{{}, strix::spec::DrafterSource::absent, {}};
+        const strix::spec::ResolvedDrafter discovered{"dflash2", strix::spec::DrafterSource::beside_model, {}};
+        const strix::spec::ResolvedDrafter named{"dflash2", strix::spec::DrafterSource::explicit_file, {}};
+        const auto lane_policy = [](const auto& block, bool hip, unsigned lanes) {
+            return sv::resolve_served_lane_policy(hip, block, lanes, true);
+        };
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == 1U,
-                "the CUDA cohort uses one speculative lane by default");
-        options.speculation = true;
-        options.dflash = "dflash-fixture";
         set_env(block_switch, nullptr);
-        for (const auto lanes : {1U, 8U, 32U, 64U}) {
-            options.slots = lanes;
-            require(mini::mini_serve_speculation_limit(options, true, lanes) == lanes,
-                    "an explicitly selected block drafter uses the admitted lane limit");
-            require(mini::mini_serve_speculation_limit(options, false, lanes) == 1U,
-                    "a block drafter cannot enable mixed rounds with different target arithmetic");
+        set_env(cost_switch, nullptr);
+        set_env(proposer_switch, nullptr);
+        const auto fallback = lane_policy(absent, false, wide_pass.slots);
+        require(fallback.max_live == 1U && !fallback.served_block,
+                "a missing sidecar keeps one speculative lane and the incumbent selector");
+        for (const auto hip : {false, true}) {
+            for (const auto slots : {1U, 2U, 8U, 32U, 64U, 128U}) {
+                const auto policy = lane_policy(discovered, hip, slots);
+                require(policy.cost_policy == sv::LaneCostPolicy::measured && policy.max_live == slots &&
+                        policy.round_proposer == (slots > 1U) &&
+                        !policy.served_block && !policy.model_only && policy.automatic_block &&
+                        policy.native_block_round == (slots > 1U),
+                        "auto DFlash defaults to measured batching and keeps the singleton chain");
+                require(policy.limit(false, slots) == 1U && policy.limit(true, slots, 1U) == 1U &&
+                        policy.limit(true, slots, 2U) == slots,
+                        "the physical pass must hold a window, and the logical budget prices its depth");
+            }
         }
-        options.slots = 32U;
-        require(!mini::mini_serve_mixed_rounds(options, 32U, false),
-                "a declined native block drafter preserves the configured solo path");
+        // A single request runs on the same loaded geometry as a busy cohort.
+        constexpr unsigned slots = 8U, chunk = 128U, context = 4096U;
+        const auto singleton_taps = [&](bool exact) {
+            const auto policy = sv::resolve_served_lane_policy(true, discovered, slots, true, exact);
+            const auto spec_limit = policy.limit(true, slots);
+            const auto plan = sv::plan_cohort_rows({slots, 16U, 64U, 16U, slots, true, false, true},
+                                                  {}, spec_limit > 1U);
+            const auto mixed_rows = plan.mixed_rows(chunk, spec_limit, mini::kMiniMaxVerifyRows);
+            const unsigned round_tap_rows = spec_limit > 1U && mixed_rows > spec_limit ? context : 0U;
+            require(spec_limit == slots && round_tap_rows != 0U && !policy.served_block,
+                    "HIP C1 retains DFlash taps and uses the chain on a multi-slot load");
+            return policy.cost_policy;
+        };
+        require(singleton_taps(true) == sv::LaneCostPolicy::exact &&
+                singleton_taps(false) == sv::LaneCostPolicy::measured,
+                "the unset gate admits measured scheduling outside EXACT");
+        {
+            // EXACT admission, any drafter source: a mixed round needs verify
+            // rows beyond one anchor per lane (the C1/C8 64-row verify trap).
+            struct RoomBackend final : sv::CohortBackend {
+                std::uint32_t slots = 8U, verify_rows = 8U;
+                std::uint32_t lanes() const override { return slots; }
+                std::uint32_t rows_per_forward() const override { return 64U; }
+                std::uint32_t rows_per_round() const override { return 64U; }
+                std::uint32_t max_round_verify_rows() const override { return verify_rows; }
+                std::uint32_t max_positions() const override { return 4096U; }
+                bool device_drafts() const override { return true; }
+                void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {}
+                void verify(std::span<const sv::CohortGroup>, std::span<const std::uint32_t>,
+                            std::span<std::uint32_t>) override {}
+                void commit(std::span<const std::uint32_t>) override {}
+                void release(std::uint32_t) override {}
+            };
+            set_env(mixed_switch, "1");
+            set_env(block_switch, "1");
+            for (const auto exact : {false, true}) {
+                const auto policy = sv::resolve_served_lane_policy(true, named, 8U, true, exact);
+                require(policy.exact_schedule == exact && policy.max_live > 1U,
+                        "a named drafter requests mixed rounds in every tier");
+                RoomBackend tight;
+                const auto tight_admitted = sv::admit_served_lane_policy(policy, tight, true, true);
+                require(exact ? tight_admitted.max_live == 1U && !tight_admitted.native_block_round
+                              : tight_admitted.max_live > 1U,
+                        "EXACT declines mixed rounds whose verify pass has no row beyond the anchors");
+                RoomBackend roomy;
+                roomy.verify_rows = 64U;
+                require(sv::admit_served_lane_policy(policy, roomy, true, true).max_live > 1U,
+                        "a verify pass with draft room keeps the mixed rounds in every tier");
+            }
+            set_env(mixed_switch, nullptr);
+            set_env(block_switch, nullptr);
+        }
+        set_env(cost_switch, "1");
+        require(singleton_taps(true) == sv::LaneCostPolicy::exact,
+                "an explicit measured gate keeps EXACT scheduling deterministic");
+        set_env(cost_switch, "0");
+        require(singleton_taps(false) == sv::LaneCostPolicy::off,
+                "the plain multi-lane control keeps the singleton workspace");
+        const auto named_policy = lane_policy(named, true, 64U);
+        require(named_policy.cost_policy == sv::LaneCostPolicy::legacy &&
+                named_policy.served_block && named_policy.model_only,
+                "a named drafter preserves its explicit resident block route");
+        set_env(cost_switch, nullptr);
+        set_env("STRIX_SERVE_BLOCK_VERIFY", "0");
+        const auto block_off = lane_policy(named, false, 32U);
+        require(!block_off.served_block && block_off.native_block_round,
+                "the served-block off arm preserves multi-lane availability");
+        set_env("STRIX_SERVE_BLOCK_VERIFY", nullptr);
+        set_env(mixed_switch, "0");
+        const auto mixed_off = lane_policy(discovered, false, 32U);
+        require(mixed_off.max_live == 1U && !mixed_off.served_block && !mixed_off.native_block_round,
+                "the mixed off arm keeps the foreground singleton chain");
+        set_env(mixed_switch, nullptr);
         set_env(block_switch, "0");
-        require(mini::mini_serve_speculation_limit(options, true, 32U) == 1U,
+        require(lane_policy(named, false, 32U).max_live == 1U,
                 "the explicit block round off arm preserves the incumbent live-lane limit");
+        require(lane_policy(named, false, 64U).wide_named_block,
+                "explicit DFlash retains wide-cohort admission");
+        set_env("STRIX_SERVE_C64_WIDE_ROWS", "0");
+        require(lane_policy(named, false, 64U).max_live == 1U,
+                "both off switches restore single-lane explicit DFlash admission at C64");
+        set_env("STRIX_SERVE_C64_WIDE_ROWS", nullptr);
         set_env(block_switch, nullptr);
-        options.slots = wide_pass.slots;
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
-                "an explicitly selected DFlash drafter is offered on the wide cohort");
-        constexpr auto c64_switch = "STRIX_SERVE_C64_WIDE_ROWS";
-        options.slots = 64U;
-        set_env(c64_switch, nullptr);
-        require(mini::mini_serve_speculation_limit(options, true, options.slots) == options.slots,
-                "C64 uses the shared wide DFlash threshold with no mixed-round override");
-        set_env(c64_switch, "0");
-        // A named block drafter still admits native rounds through STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS (fx_dfserve),
-        // so the C64 OFF arm is isolated with that switch OFF too.
-        set_env(block_switch, "0");
-        require(mini::mini_serve_speculation_limit(options, true, options.slots) == 1U,
-                "C64 wide OFF restores single-lane DFlash admission");
-        set_env(block_switch, nullptr);
-        set_env(c64_switch, nullptr);
-        options.slots = 128U;
+        require(lane_policy(named, false, 128U).max_live == 128U,
+                "an explicit wide drafter retains the admitted cohort as its upper limit");
         set_env(mixed_switch, "1");
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
+        require(lane_policy(absent, false, wide_pass.slots).max_live == wide_pass.slots,
                 "explicit mixed rounds can use the full admitted CUDA cohort");
         set_env(lane_switch, "4");
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == 4U,
-                "the live-lane override caps the mixed candidate");
+        require(lane_policy(discovered, false, wide_pass.slots).max_live == wide_pass.slots,
+                "the round proposer uses the full admitted cohort");
+        set_env(proposer_switch, "0");
+        require(lane_policy(discovered, false, wide_pass.slots).max_live == 4U,
+                "disabling the round proposer restores the prior live-lane override");
+        set_env(proposer_switch, nullptr);
+        const auto dspark = sv::resolve_served_lane_policy(true, absent, 64U, true, false, true);
+        require(dspark.round_proposer && dspark.max_live == 64U && !dspark.served_block,
+                "a DSpark-only service offers the round proposer independently of served block verify");
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
+        set_env(cost_switch, nullptr);
     }
     cuda_sp4_decode_band();
     const sv::SerialGenerationFamily family{"mini", "Mini", "MODEL", 8U, 8U, 16U, 0U, nullptr, 8U,
@@ -870,12 +961,19 @@ void profile_parity() {
                 require(mini::mini_tensor_weights(cli_startup, hip).drafter == expected_draft &&
                             mini::mini_tensor_weights(server_startup, hip).drafter == expected_draft,
                         "CLI and server select the same startup draft image");
-                const auto expected_kv = exact || !hip ? strix::session::kv_precision::Precision::bf16
-                    : std::string_view(tier) == "fast" ? strix::session::kv_precision::Precision::int8
-                                                        : strix::session::kv_precision::Precision::int4;
-                require(cli.kv.precision == expected_kv && loaded->kv.precision == expected_kv &&
+                using strix::session::kv_precision::Precision;
+                require(cli.kv.precision == Precision::bf16 && loaded->kv.precision == Precision::bf16 &&
                             cli.kv_paged == loaded->kv_paged,
-                        "CLI and server resolve the same KV form and layout");
+                        "CLI and server resolve the same native KV form and layout before admission");
+                const bool compact = hip && !exact;
+                require(cli.kv_capacity.has_value() == compact && loaded->kv_capacity.has_value() == compact,
+                        "CLI and server offer compact KV for the same tiers");
+                if (compact) {
+                    const auto form = std::string_view(tier) == "fast" ? Precision::int8 : Precision::int4;
+                    require(cli.kv_capacity->precision.precision == form && loaded->kv_capacity->precision.precision == form &&
+                                cli.kv_capacity->paged && loaded->kv_capacity->paged,
+                            "CLI and server offer the same compact KV form and layout");
+                }
                 require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
                         loaded->experts_nvfp4 == narrow && loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
@@ -967,12 +1065,8 @@ void profile_parity() {
     set_cli_route_env(nullptr);
     {
         // Exercise the measured single-slot cell and the multislot record geometry through the service factory.
-        constexpr auto group_switch = "STRIX_INKLING_GROUP_TAPS_REFUSE";
-        constexpr auto live_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
-        constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
-        set_env(mixed_switch, nullptr);
-        set_env(group_switch, nullptr);
-        set_env(live_switch, nullptr);
+        set_env("STRIX_SERVE_MIXED_ROUNDS", nullptr);
+        set_env("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             for (const unsigned slots : {1U, 8U, 64U, 0U}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
@@ -989,36 +1083,16 @@ void profile_parity() {
                                                                     loaded->packed_decode_flag,
                                                                     loaded->grouped_decode_flag);
                 require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
-                const auto limit = mini::mini_serve_speculation_limit(*loaded, packed, offered);
-                const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, limit);
+                const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, 1U);
                 require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
-                        "the model defaults to one speculative lane");
-                set_env(mixed_switch, "0");
-                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == 1U,
-                        "the mixed off switch restores one-lane speculation");
-                set_env(mixed_switch, "1");
-                set_env(live_switch, "2");
-                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == std::min(offered, 2U),
-                        "an explicit mixed lane cap is applied before allocating slots");
-                set_env(live_switch, nullptr);
-                set_env(mixed_switch, nullptr);
-                mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered,
-                                         .draft_taps = mini::mini_serve_group_refuses_draft_taps(1U)};
-                const auto* reason = mini::mini_group_refusal(group);
+                        "the singleton binding keeps its own selector");
+                sv::PrefillGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered};
+                const auto* reason = sv::prefill_group_refusal(group);
                 const auto group_policy = mini::mini_serve_prompt_group(loaded->prefill_rows,
                     [](const char*) { return std::string{}; });
                 require(group_policy.groups(), "every tier requests grouping for eligible BF16 prompts");
                 require(slots == 1U ? reason && std::string_view(reason) == "one-slot" : reason == nullptr,
-                        "HIP whole prompts can group with captured taps only when the slots allow a cohort");
-                set_env(group_switch, "1");
-                require(mini::mini_serve_group_refuses_draft_taps(limit), "explicit refusal restores the old tap guard");
-                set_env(group_switch, nullptr);
-                set_env(live_switch, "8");
-                require(mini::mini_serve_group_refuses_draft_taps(limit), "multi-lane speculation preserves its tap guard");
-                set_env(group_switch, "0");
-                require(!mini::mini_serve_group_refuses_draft_taps(limit), "explicit tap guard off wins");
-                set_env(group_switch, nullptr);
-                set_env(live_switch, nullptr);
+                        "HIP whole prompts can group when the slots allow a cohort");
             }
         }
     }
@@ -1185,20 +1259,14 @@ void profile_parity() {
                             loaded->verify_rows ==
                                 mini::mini_speculation_verify_rows(mini::mini_verify_rows(cli.tier), loaded->speculation),
                         "CLI and server must resolve both rows independently (screened head default on, verify rows lanes pick default)");
-                // Served speculation selects the same probe-loss row as the CLI, with a window cap for cohorts.
+                // The served binding takes the CLI's probe-loss row and the admitted width.
                 const bool hip = std::string_view(backend) == "hip";
-                const auto lane = mini::mini_served_lane_speculation(
-                    loaded->speculation, loaded->probe_loss, std::min(8U, loaded->lane_max_live));
+                const auto lane = mini::mini_served_lane_speculation(loaded->speculation, loaded->probe_loss, 8U);
                 require(loaded->speculation && loaded->probe_loss == mini::mini_probe_loss(hip) && lane.enabled &&
-                            lane.max_live == mini::mini_served_lane_max_live(hip, 8U) &&
-                            lane.select_by_live == (lane.max_live > 1U) && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
+                            lane.max_live == 8U && lane.select_by_live && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
                             lane.max_draft_by_live == mini::mini_served_draft_by_live() &&
                             lane.probe_loss == loaded->probe_loss && !mini::mini_served_lane_speculation(false, 0.0, 8U).enabled,
-                        "an eight-slot HIP or CUDA server uses the model's admitted speculative width");
-                require(mini::mini_served_lane_max_live(hip, 64U) == std::min(64U, loaded->lane_max_live) &&
-                            mini::mini_served_lane_max_live(hip, 1U) == 1U &&
-                            loaded->lane_max_live == mini::mini_served_lane_max_live(hip, UINT32_MAX),
-                        "the serve factory binds the model's live-lane limit");
+                        "the serve factory forwards the admitted speculative width and the CLI's probe loss");
             }
         }
     }
@@ -1391,11 +1459,21 @@ void profile_parity() {
                                                                           positions, true);
                         require(served.value == request.value && served.status == request.status,
                                 "request receipts use the same resolver status in serving and CLI");
-                        require(mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
-                                    {positions - 64U, positions, true, 1U}, true) == cli.governed_sp4 &&
-                                !mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
-                                    {positions - 64U, positions, true, 2U}, true),
-                                "one live request matches CLI SP4 and multiple live requests use incumbent weights");
+                        using Format = strix::serve::ResidentCompactWeights;
+                        const auto compact = [&](unsigned width, bool batch, unsigned min_positions) {
+                            return mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
+                                {positions - 64U, positions, true, width, min_positions, positions}, true, {batch});
+                        };
+                        require(compact(1U, false, 0U) == (cli.governed_sp4 ? Format::all : Format::incumbent) &&
+                                compact(1U, true, 0U) == compact(1U, false, 0U) &&
+                                compact(8U, false, positions) == Format::incumbent,
+                                "one live request matches CLI SP4 in both arms");
+                        require(compact(8U, true, positions) ==
+                                    (cli.governed_sp4 ? Format::sp4_dense : Format::incumbent) &&
+                                compact(64U, true, positions) == compact(8U, true, positions) &&
+                                compact(64U, true, 174U) == Format::incumbent &&
+                                compact(65U, true, positions) == Format::incumbent,
+                                "wide HIP requests select the SP4 dense-only candidate within its width and context bands");
                     }
                     require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
                             "serving and CLI use the same effective image across both candidate edges");
@@ -1414,6 +1492,18 @@ void profile_parity() {
         }
     }
     set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
+    set_env("STRIX_HIP_SP4_BATCH_DENSE", "1");
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        for (const auto* backend : {"hip", "cuda"}) {
+            selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier};
+            loaded.reset();
+            require(factory->create(selection) && loaded &&
+                        loaded->sp4_cohort.batched == (std::string_view(backend) == "hip" &&
+                                                       std::string_view(tier) != "exact"),
+                    "SP4 cohort profile arms only HIP FAST/TURBO");
+        }
+    }
+    set_env("STRIX_HIP_SP4_BATCH_DENSE", nullptr);
     selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
                            "--context", "65536", "--prefill-rows", "1"};
     loaded.reset();

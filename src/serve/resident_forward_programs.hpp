@@ -1,28 +1,26 @@
 #pragma once
 
+#include "core/resident_row_plan.hpp"
 #include "serve/paged_attention_device.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_readback.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/resident_append_kind.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lanes.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/session/kv_row_append.hpp"
 
-#if defined(__HIPCC__)
-#include "exec/hip_run_ahead.hpp"
-#include "strix/dist/run_ahead.hpp"
-#endif
-
 #include <algorithm>
 #include <array>
-#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace strix::serve {
@@ -47,8 +45,7 @@ public:
                                                   [[maybe_unused]] kv::Form form = kv::Form::bf16,
                                                   [[maybe_unused]] bool paged_window_supported = false) {
 #if defined(__HIPCC__)
-        return resolve_hip_resident_step_replay(resident_requested, dist::hip_run_ahead_enabled(), form,
-                                                paged_window_supported);
+        return resolve_hip_resident_step_replay(resident_requested, form, paged_window_supported);
 #else
         return resident_requested || default_step_graphs;
 #endif
@@ -58,6 +55,19 @@ public:
     void invalidate_step_graph() noexcept { graph_.invalidate(); }
     [[nodiscard]] const auto& active_cohort_lanes() const noexcept { return cohort_lanes_; }
     [[nodiscard]] const auto* active_window_lanes() const noexcept { return window_lanes_; }
+#if !defined(__HIPCC__)
+    void set_decode_attention_planning(bool enabled) noexcept { decode_attention_planning_ = enabled; }
+#endif
+
+    [[nodiscard]] attn::DecodeRequestShape attention_request_shape(
+        [[maybe_unused]] std::span<const exec::CohortWindow> windows) const noexcept {
+        attn::DecodeRequestShape shape{};
+#if !defined(__HIPCC__)
+        if (decode_attention_planning_)
+            for (const auto& window : windows) shape.add(window.rows, window.position);
+#endif
+        return shape.graph_key() != 0U ? shape : attn::DecodeRequestShape{};
+    }
 
     void clear_paged_attention() noexcept { paged_attention_.clear(); }
     [[nodiscard]] auto& paged_attention() noexcept { return paged_attention_; }
@@ -97,7 +107,19 @@ public:
     void release_window_graphs() noexcept {
         invalidate_window_graphs();
         window_graphs_.release_input();
+        prewarmed_windows_only_ = false;
     }
+#if defined(__HIPCC__)
+    // Keep the command-line cache at its original limit. A budgeted server
+    // may use a second set of entries for physical bindings outside slot 0.
+    void configure_window_prewarm(bool extra_slots) noexcept {
+        window_graphs_.reset_limit(extra_slots ? 2U * exec::kWidthGraphCacheEntries : exec::kWidthGraphCacheEntries);
+        window_graphs_.release_input();
+        prewarmed_windows_only_ = false;
+    }
+#endif
+    // Served HIP replays only the bindings priced in the startup slot budget.
+    void use_prewarmed_window_graphs() noexcept { prewarmed_windows_only_ = true; }
     [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
     [[nodiscard]] bool step_replayed() const noexcept { return step_replayed_; }
 
@@ -160,7 +182,11 @@ public:
     // The host route of a chunk whose device work replays (the captured start_chunk also clears the flags).
     template <class Graphs, class Submission, class MakeLanes, class Work>
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
-                                Work& work, const exec::CohortProgramKey& key) {
+                                Work& work, const exec::CohortProgramKey& key,
+                                bool full_step = false) {
+        const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step :
+            key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
+            std::is_same_v<Graphs, exec::CohortTableGraphs> ? exec::GraphRoute::cohort_wide : exec::GraphRoute::cohort);
         return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block,
             [&] {
                 struct Leave {
@@ -221,11 +247,11 @@ public:
         bool lanes_screened;
         bool screened;
         bool taped{};
-        bool compact{};
+        ResidentCompactWeights compact{};
+        core::LowBitArithmetic arithmetic{};
         bool alternate_experts{};
-#if defined(__HIPCC__)
-        // A greedy slot window can select a different MoE launch at the same width.
-        bool greedy_slot_window{};
+#if !defined(__HIPCC__)
+        unsigned attention_context_band{};
 #endif
         bool operator==(const WindowBinding&) const = default;
     };
@@ -255,27 +281,6 @@ public:
     }
     [[nodiscard]] bool window_capturing() const noexcept { return window_lanes_ != nullptr; }
     [[nodiscard]] bool window_replayed() const noexcept { return window_replayed_; }
-    [[nodiscard]] bool greedy_slot_window() const noexcept {
-#if defined(__HIPCC__)
-        return greedy_slot_window_;
-#else
-        return false;
-#endif
-    }
-
-    template <class Work>
-    void with_greedy_slot_window(bool greedy, Work&& work) {
-#if defined(__HIPCC__)
-        struct Restore {
-            bool& active;
-            bool previous;
-            ~Restore() { active = previous; }
-        } restore{greedy_slot_window_, std::exchange(greedy_slot_window_, greedy)};
-#else
-        (void)greedy;
-#endif
-        work();
-    }
 
     [[nodiscard]] bool packs_resident_verify_dense() const noexcept {
         return window_lanes_ && window_program_ && window_program_->pack_dense;
@@ -295,9 +300,16 @@ public:
     template <class Work>
     bool try_window_graph(session::KvAppendChunk chunk, Work& work, bool taped) {
         window_replayed_ = false;
-        if (!window_program_ || (!step_graphs_ && !window_program_->resident_submit) ||
-            window_program_->block.h.rows != chunk.rows) return false;
-        if (!admits_resident_window() || !model_.admits_window_rows(chunk.rows, taped)) return false;
+        const auto decline = [](exec::WindowDecline reason) {
+            exec::record_window_decline(reason);
+            return false;
+        };
+        if (!step_graphs_ && (!window_program_ || !window_program_->resident_submit))
+            return decline(exec::WindowDecline::replay_off);
+        if (!window_program_) return decline(exec::WindowDecline::no_binding);
+        if (window_program_->block.h.rows != chunk.rows) return decline(exec::WindowDecline::row_mismatch);
+        if (!admits_resident_window() || !model_.admits_window_rows(chunk.rows, taped))
+            return decline(exec::WindowDecline::unsupported);
         const auto& program = *window_program_;
 #if !defined(__HIPCC__)
         if (program.pack_dense && resident_verify_profile_.units == 0U) {
@@ -309,10 +321,27 @@ public:
 #endif
         // The host route of the replayed window (finish reads its flags); the capture's start_chunk sets the same one.
         model_.prepare_route(chunk.rows, ResidentAppendKind::verify);
+#if !defined(__HIPCC__)
+        attn::DecodeRequestShape attention_requests{};
+        if (decode_attention_planning_) {
+            // An external draft graph owns its capture key. Size that plan to
+            // the registered cache extent and let the device trim the splits.
+            if (program.resident_submit) attention_requests.add(chunk.rows);
+            else attention_requests.add(chunk.rows, chunk.first_position);
+        }
+#endif
         const auto enqueue = [&] {
             auto lanes = program.lanes;
             auto* block = window_block();
             lanes.lanes = exec::step_lane_view(block, lanes.lanes.entries, lanes.lanes.slots, chunk.rows);
+#if !defined(__HIPCC__)
+            if (decode_attention_planning_) {
+                lanes.attention_requests = attention_requests;
+                // The device draft may shorten its valid prefix or clear the
+                // entire window while the verify program keeps its width.
+                lanes.attention_full_window = program.resident_block == nullptr;
+            }
+#endif
             struct Leave {
                 const ResidentCohortLanes*& active;
                 ~Leave() { active = nullptr; }
@@ -324,18 +353,30 @@ public:
         };
         if (program.resident_submit) {
             (*program.resident_submit)(enqueue);
+            exec::record_window_admission();
             return true;
         }
         auto binding = program.binding;
         binding.taped = taped;
         binding.alternate_experts = alternate_experts_;
-#if defined(__HIPCC__)
-        binding.greedy_slot_window = greedy_slot_window_;
+#if !defined(__HIPCC__)
+        if (attention_requests.graph_key() != 0U) binding.attention_context_band = attention_requests.context_band();
 #endif
+        const exec::GraphRouteScope route(exec::GraphRoute::window);
+#if defined(__HIPCC__)
+        binding.compact = model_.compact_weight_format();
+        if (binding.compact != ResidentCompactWeights::incumbent)
+            binding.arithmetic = model_.lowbit_arithmetic();
+        const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding,
+                                                  !prewarmed_windows_only_);
+#else
         const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding);
+#endif
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
-        return ran;
+        if (!ran) return decline(exec::WindowDecline::unavailable);
+        exec::record_window_admission();
+        return true;
     }
 
     template <class Work>
@@ -363,27 +404,33 @@ public:
 #else
         constexpr bool capture_upload = false;
 #endif
+#if defined(__HIPCC__)
+        const bool full_step = hip_full_step_graph_enabled();
+        const auto captures = graph_.instantiations();
+        const auto nodes = graph_.submissions().nodes;
+#else
+        constexpr bool full_step = false;
+#endif
+        const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step : exec::GraphRoute::plain);
         if (graph_.try_launch(stream_, step_graphs_, chunk.rows, true, model_.host_taps_off(),
                               {chunk.first_position, *step_token_}, enqueue, capture_upload)) {
+#if defined(__HIPCC__)
+            if (full_step && graph_.instantiations() != captures)
+                HipFullStepReceipt::capture("decode", chunk.rows, chunk.rows, graph_.submissions().nodes - nodes);
+            else if (!full_step)
+                scalar_full_step_receipt_.decline("decode", exec::FullStepDecline::forward_graphs_off, chunk.rows);
+#endif
             step_replayed_ = true;
             return true;
         }
+#if defined(__HIPCC__)
+        using enum exec::FullStepDecline;
+        scalar_full_step_receipt_.decline("decode", !full_step ? forward_graphs_off :
+            !step_graphs_ || !model_.host_taps_off() ? route_unavailable : capture_unavailable, chunk.rows);
+#endif
         model_.clear_flags();
         return false;
     }
-
-#if defined(__HIPCC__)
-    template <class Work>
-    bool submit_eager_step(session::KvAppendChunk chunk, Work& work) {
-        if (!run_ahead_ || !step_token_ || chunk.rows != 1U || !model_.host_taps_off()) return false;
-        run_ahead_->submit_and_retire(work);
-        if (!run_ahead_reported_) {
-            std::fprintf(stderr, "%s hip run-ahead active\n", Model::name);
-            run_ahead_reported_ = true;
-        }
-        return true;
-    }
-#endif
 
     bool abandon_capture() noexcept;
     // A prompt drops the one-row step program only. The verify window programs are position-free like the cohort
@@ -401,6 +448,9 @@ public:
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
 
     [[nodiscard]] bool advances_greedy() const {
+#if defined(__HIPCC__)
+        if (!hip_resident_decode_advance_enabled()) return false;
+#endif
         return decode_overlap_ && decode_overlap_->advances_greedy() && model_.stable_weights();
     }
 
@@ -445,11 +495,13 @@ public:
         const auto active = status.size();
         if (decode_overlap_) {
             const auto* auxiliary = model_.auxiliary_status();
-            const auto reply = decode_readback_.receive(stream_, *decode_overlap_, active + (auxiliary != nullptr),
+            decode_readback_.submit(stream_, active + (auxiliary != nullptr),
                 [&](auto staging, auto copy) {
                     copy(staging.first(active), status.data());
                     if (auxiliary) copy(staging.last(1U), auxiliary);
                 }, head);
+            decode_overlap_->prepare_next();
+            const auto reply = decode_readback_.receive();
             model_.validate_finish(reply.first(active), auxiliary ? reply.back() : 0U);
             return;
         }
@@ -497,16 +549,18 @@ private:
     std::optional<ResidentCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
     bool speculative_round_lanes_ = false;
 #if defined(__HIPCC__)
-    exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{
-        exec::GraphRows::inclusive_window};
+    exec::KeyedWidthStepGraphs<WindowBinding, 2U * exec::kWidthGraphCacheEntries> window_graphs_{
+        exec::GraphRows::inclusive_window, exec::kWidthGraphCacheEntries};
 #else
     exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};
 #endif
     const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
-#if defined(__HIPCC__)
-    bool greedy_slot_window_{};
-#else
+    bool prewarmed_windows_only_{};
+#if !defined(__HIPCC__)
     device::Profile resident_verify_profile_{};
+#if !defined(__HIPCC__)
+    bool decode_attention_planning_ = false;
+#endif
 #endif
     const ResidentCohortLanes* window_lanes_{};        // set while a verify window program is captured
     const std::uint32_t* window_position_{};       // device position of the window's first row
@@ -514,8 +568,7 @@ private:
     std::uint64_t window_runs_{};
     device::native::StepGraph graph_;
 #if defined(__HIPCC__)
-    std::optional<exec::HipRunAhead> run_ahead_;
-    bool run_ahead_reported_ = false;
+    HipFullStepReceipt scalar_full_step_receipt_;
 #endif
     bool step_replayed_{};
 };

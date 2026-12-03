@@ -17,6 +17,7 @@
 #include "strix/spec/lookup/context_proposer.hpp"
 #include "strix/spec/verify/wide_window.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -189,6 +190,7 @@ struct ArbiterConfig {
     // still forces a serial pass, so the plain row is learned from a warm pass. A cold model pass is left out of the
     // probe_loss episode's net (it neither closes the episode nor paces the next probe). 0 = every wall counts.
     std::uint32_t cold_walls = 0;
+    std::vector<double> fixed_lookup_ms{};  // optional per-depth singleton lookup price
     double lookup_overhead_ms = 0.0;    // extra cost of a lookup pass (the proposal itself is computed every step: sunk)
     std::array<double, 2> lookup_prior{1.0, 2.0};  // Beta prior (accept, reject) per depth for lookup
     std::array<double, 2> model_prior{2.0, 2.0};
@@ -201,6 +203,13 @@ struct ArbiterConfig {
     // context bin and solo/cohort execution. Verify costs still use the measured curve.
     bool regime_acceptance = false;
     DraftContent default_content = DraftContent::general;
+    // Absolute calibration for a linear verify program, indexed by physical rows minus one.
+    // When present, choose the cheapest expected cycle from these prices without wall-driven probes.
+    std::vector<double> fixed_verify_ms{};
+    // A drafter's conditional acceptance probabilities, indexed by draft position minus one.
+    // Each entry has the same prior weight as model_prior; verified prefix outcomes update it.
+    std::vector<double> model_position_prior{};
+    bool separate_model_positions = false;  // preserve a distinct observation at every depth
 };
 
 struct StepInput {
@@ -222,6 +231,8 @@ struct StepInput {
     std::span<const float> model_confidence{};
     std::uint32_t live_lanes = 1;
     DraftContent content = DraftContent::unspecified;
+    // Let the fixed-price outer selector compare the best draft with plain decode.
+    bool price_draft_arm = false;
 };
 
 struct Decision {
@@ -252,6 +263,7 @@ public:
     explicit Arbiter(ArbiterConfig config = {});
     // Drop observations and pending predictions on a greedy/sampled transition. Keep the verify cost seeds.
     void reset_observations();
+    void follow_committed(std::span<const std::uint32_t> tokens);
     // Engine's tabled verify wall at `rows`: the shape of the cost curve; measured walls set its scale and replace
     // the seed where measured. context: the bin to seed; the default seeds every bin.
     void seed_cost(std::uint32_t rows, double ms, std::uint64_t context = ~0ULL);
@@ -274,9 +286,15 @@ public:
     // ChanceWindow returns the configured cost. Adaptive interpolates between measured windows, never below a smaller
     // measured window. Adaptive seeded costs (learn_costs = false) add a fitted or fixed context cost.
     [[nodiscard]] double verify_ms(std::uint32_t rows, std::uint64_t context = 0) const;
+    [[nodiscard]] double lookup_ms(std::uint32_t depth) const {
+        return depth > 0U && depth <= config_.fixed_lookup_ms.size()
+            ? config_.fixed_lookup_ms[depth - 1U] : config_.lookup_overhead_ms;
+    }
     // Outer arm probes require an absolute price at this width. An unseeded
     // estimate can be in relative units and cannot price the incumbent's wall.
     [[nodiscard]] double seeded_verify_ms(std::uint32_t rows, std::uint64_t context) const {
+        if (!config_.fixed_verify_ms.empty())
+            return rows > 0U && rows <= config_.fixed_verify_ms.size() ? config_.fixed_verify_ms[rows - 1U] : 0.0;
         const auto& seed = cost_[context_bin(context)].seed;
         if (config_.learn_costs || config_.mode != ArbiterMode::Adaptive ||
             rows >= seed.size() || !(seed[rows] > 0.0)) return 0.0;
@@ -287,8 +305,8 @@ public:
     [[nodiscard]] bool model_probe_prefix(std::span<double> prefix) const {
         if (config_.regime_acceptance || prefix.size() < 2U || prefix.size() > max_proposal + 1U) return false;
         const auto max_k = static_cast<std::uint32_t>(prefix.size() - 1U);
-        for (std::uint32_t k = 1U; k <= max_k; ++k) {
-            const auto& beta = model_table()[depth_class(k)];
+        for (auto k = static_cast<std::uint32_t>(config_.model_position_prior.size()) + 1U; k <= max_k; ++k) {
+            const auto& beta = model_table()[model_position(k)];
             if (!(beta.a + beta.b > 0.0)) return false;
         }
         (void)expected(Source::model, 0U, max_k, prefix);
@@ -334,7 +352,8 @@ private:
     void fit_fold(const FitPass& pass);
     void fit_cost(const Outcome& outcome);
     void decay(double tokens);
-    void learn(Table& table, const Outcome& outcome);
+    void learn_model(const Outcome& outcome);
+    void resolve_lookup(std::span<const std::uint32_t> emitted);
     [[nodiscard]] double expected(Source source, std::uint32_t bucket, std::uint32_t k,
                                   std::span<double> prefix = {}) const;
     [[nodiscard]] std::uint32_t track_lookup(const Proposal& lookup);
@@ -352,8 +371,19 @@ private:
     };
     std::vector<ModelRegime> regime_models_;  // allocated only when regime acceptance is enabled
     std::size_t model_regime_ = 0;
-    [[nodiscard]] Table& model_table() { return regime_models_.empty() ? model_ : regime_models_[model_regime_].table; }
-    [[nodiscard]] const Table& model_table() const { return regime_models_.empty() ? model_ : regime_models_[model_regime_].table; }
+    std::vector<std::array<Beta, max_proposal>> model_positions_;
+    [[nodiscard]] std::span<Beta> model_table(std::size_t regime) {
+        if (!model_positions_.empty()) return model_positions_[regime];
+        return regime_models_.empty() ? model_ : regime_models_[regime].table;
+    }
+    [[nodiscard]] std::span<const Beta> model_table() const {
+        if (!model_positions_.empty()) return model_positions_[model_regime_];
+        return regime_models_.empty() ? model_ : regime_models_[model_regime_].table;
+    }
+    [[nodiscard]] std::span<Beta> model_table() { return model_table(model_regime_); }
+    [[nodiscard]] std::size_t model_position(std::uint32_t depth) const {
+        return model_positions_.empty() ? depth_class(depth) : std::clamp(depth, 1U, max_proposal) - 1U;
+    }
     void select_model_regime(const StepInput& input);
     std::vector<Pending> pending_;  // unresolved lookup proposals, oldest first (at most max_proposal)
     std::array<Costs, context_bins> cost_{};

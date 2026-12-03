@@ -7,9 +7,12 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -120,6 +123,11 @@ public:
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // A served drafter may also supply the ordinary verify planner's round proposals.
     [[nodiscard]] virtual bool round_drafts() const { return false; }
+    [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // Serving startup: reserve every slot's round draft state (admission only resets it).
+    virtual void prepare_round_drafts(unsigned) {}
+    virtual void admit_round_draft_lane(std::uint32_t) {}
+    [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
@@ -135,20 +143,88 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
     return round_rows <= rows || envcfg::flag("STRIX_SERVE_SPLIT_SPEC", enabled_by_default);
 }
 
-// Drafted rounds over a shared verify pass. The model policy supplies the
-// startup default and bounds the live lanes that may use the mixed verifier.
+// Drafted rounds over a shared verify pass. A process may explicitly override admission.
 [[nodiscard]] inline bool mixed_rounds_enabled(bool enabled_by_default = false) {
     return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", enabled_by_default);
 }
 [[nodiscard]] inline bool explicit_block_rounds_requested(bool named, std::uint32_t slots) {
     return named && slots > 1U && envcfg::flag("STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", true, EnvFlagMatch::exact);
 }
-[[nodiscard]] inline MixedVerifyPass mixed_verify_pass(bool prefer_single) {
+[[nodiscard]] inline MixedVerifyPass mixed_verify_pass(bool prefer_single, bool require_single = false) {
     constexpr auto control = "STRIX_SERVE_MIXED_SINGLE_PASS";
     constexpr auto match = EnvFlagMatch::first_character;
-    if (!envcfg::flag(control, prefer_single, match)) return MixedVerifyPass::split;
-    return env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
+    if (!envcfg::flag(control, prefer_single || require_single, match)) return MixedVerifyPass::split;
+    return require_single || env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
 }
+struct ServedLanePolicy {
+    std::uint32_t max_live = 1U;
+    bool served_block = false;
+    bool model_only = false;
+    bool native_block_round = false;
+    bool automatic_block = false;
+    bool wide_named_block = false;
+    bool exact_schedule = false;
+    LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
+    bool round_proposer = false;
+
+    [[nodiscard]] std::uint32_t limit(bool verify_matches_decode, std::uint32_t slots,
+                                      std::uint32_t verify_rows = UINT32_MAX) const noexcept {
+        if (!verify_matches_decode || verify_rows < 2U) return 1U;
+        return round_proposer ? slots : std::min({max_live, slots, verify_rows - 1U});
+    }
+    [[nodiscard]] bool admits_model_round(std::uint32_t candidate_lanes, std::uint32_t physical_rows,
+                                          std::uint32_t logical_rows) const noexcept {
+        return candidate_lanes > 1U && (round_proposer ? physical_rows > 1U : logical_rows > candidate_lanes);
+    }
+};
+
+// Size the verify and tap workspace for the candidate. The scheduler gates
+// batched drafting at runtime, while the taps also serve the singleton chain.
+[[nodiscard]] inline ServedLanePolicy resolve_served_lane_policy(
+    bool hip, const spec::ResolvedDrafter& block, std::uint32_t slots, bool wide_enabled,
+    bool exact_schedule = false, bool sidecar = false) {
+    const bool named = block.enabled() && block.source == spec::DrafterSource::explicit_file;
+    const bool automatic = block.enabled() && spec::is_auto_drafter(block.source);
+    const bool explicit_round = explicit_block_rounds_requested(named, slots);
+    const bool wide_named = named && wide_cohort_admits(slots, wide_enabled);
+    const bool proposer = !exact_schedule && slots > 1U &&
+        envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, EnvFlagMatch::exact);
+    const bool automatic_round = automatic || (proposer && !named && sidecar);
+    const bool mixed = mixed_rounds_enabled(automatic_round || explicit_round || wide_named);
+    auto cost_policy = LaneCostPolicy::legacy;
+    if (automatic_round) {
+        const auto requested = envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 1U, 0U, 1U);
+        if (requested == 0U) cost_policy = LaneCostPolicy::off;
+        else cost_policy = exact_schedule ? LaneCostPolicy::exact : LaneCostPolicy::measured;
+    }
+    const bool round_proposer = mixed && proposer && automatic_round && cost_policy == LaneCostPolicy::measured;
+    const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
+    const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, lane_speculation_max_live(candidate));
+    // Discovered drafters use the singleton chain until resident block verify
+    // has a C1 win. Named drafters retain their explicit served route.
+    const bool served_block = spec::served_block_verify_enabled(named);
+    return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
+            .native_block_round = live > 1U && (automatic_round || explicit_round), .automatic_block = automatic,
+            .wide_named_block = wide_named, .exact_schedule = exact_schedule, .cost_policy = cost_policy,
+            .round_proposer = round_proposer};
+}
+
+[[nodiscard]] inline ServedLanePolicy admit_served_lane_policy(ServedLanePolicy policy, const CohortBackend& backend,
+                                                               bool verify_matches_decode, bool resident_block) {
+    const bool native = backend.device_drafts();
+    policy.served_block = policy.served_block && resident_block;
+    policy.max_live = policy.limit(verify_matches_decode, backend.lanes(),
+                                   std::min(backend.max_round_verify_rows(), backend.rows_per_round()));
+    if ((policy.automatic_block || policy.round_proposer) && !native) policy.max_live = 1U;
+    // EXACT, any drafter source: a mixed round needs verify rows beyond one
+    // anchor per lane. Otherwise every round would run the batched verify
+    // pass without room for a draft, which the plain decode does cheaper.
+    if (policy.exact_schedule && backend.max_round_verify_rows() <= backend.lanes()) policy.max_live = 1U;
+    policy.round_proposer = policy.round_proposer && policy.max_live > 1U && backend.proposes_in_round();
+    policy.native_block_round = policy.native_block_round && native && policy.max_live > 1U;
+    return policy;
+}
+
 // Bindings select their graph and pricing defaults. The process-wide switches
 // allow the same physical work to run eagerly and with the incumbent pricing.
 [[nodiscard]] inline bool mixed_program_enabled(bool enabled_by_default = false) {
@@ -181,6 +257,8 @@ public:
     using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
     using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 
+    [[nodiscard]] exec::RouteCounters startup_route_counters() const noexcept override { return startup_routes_; }
+
     // Run after the slot allocation and prefix reservation of the selected
     // service. The pre-slot snapshot prices the full lazy slot promises.
     template <class Memory, class ReadMemory>
@@ -190,19 +268,38 @@ public:
             decoder_->set_window_programs(false);
             return {0U, 0U, "resident route"};
         }
-        const auto captures = measure_startup("verify_graph_warmup", [&] {
-            return decoder_->prewarm_window_programs(true);
-        });
-        const auto bytes = decoder_->window_program_bytes();
-        memory = read_memory();
         budget.slots = lanes_;
-        const auto plan = budget.plan(admission_free, memory.total, footprint, 0U, bytes, paged_prefix_budget());
-        if (captures != 0U && plan.slots == lanes_ && plan.keep_window_programs) {
-            return {captures, bytes, nullptr};
-        }
-        decoder_->set_window_programs(false);
-        memory = read_memory();
-        return {0U, bytes, captures == 0U ? "no captured widths" : "resident slot or prefix capacity"};
+        constexpr bool expands_slots = requires(Decoder& decoder) {
+            { decoder.multi_slot_window_programs() } -> std::convertible_to<bool>;
+            decoder.prewarm_window_programs(true, true);
+        };
+        const auto prepare = [&](bool extra_slots) -> ResidentWindowPreparation {
+            const auto captures = [&] {
+                const exec::RouteCounterScope count(exec::route_counters_enabled() ? &startup_routes_ : nullptr);
+                if constexpr (expands_slots) return decoder_->prewarm_window_programs(true, extra_slots);
+                else return decoder_->prewarm_window_programs(true);
+            }();
+            const auto bytes = decoder_->window_program_bytes();
+            memory = read_memory();
+            const auto plan = budget.plan(admission_free, memory.total, footprint, 0U, bytes, paged_prefix_budget());
+            if (captures != 0U && plan.slots == lanes_ && plan.keep_window_programs)
+                return {captures, bytes, nullptr};
+            decoder_->set_window_programs(false);
+            memory = read_memory();
+            return {0U, bytes, captures == 0U ? "no captured widths" : "resident slot or prefix capacity"};
+        };
+        return measure_startup("verify_graph_warmup", [&] {
+            if constexpr (expands_slots) {
+                if (decoder_->multi_slot_window_programs()) {
+                    const auto expanded = prepare(true);
+                    if (!expanded.decline) return expanded;
+                    // The expanded cache is gone before repricing slot 0's
+                    // incumbent programs against the same slots and prefix.
+                    decoder_->set_window_programs(true);
+                }
+            }
+            return prepare(false);
+        });
     }
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,
@@ -230,11 +327,13 @@ public:
 
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
 
-    void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false) {
+    void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false, bool by_width = false) {
         request_weight_policy_ = std::move(policy);
         live_decode_weights_ = live_decode;
+        live_decode_weight_widths_ = by_width;
     }
     [[nodiscard]] bool live_decode_weight_routes() const override { return live_decode_weights_; }
+    [[nodiscard]] bool live_decode_weight_widths() const override { return live_decode_weight_widths_; }
     [[nodiscard]] bool incumbent_decode_weight_route() const override {
         if constexpr (requires(const Decoder& decoder) { decoder.incumbent_decode_weight_route(); })
             return decoder_->incumbent_decode_weight_route();
@@ -306,6 +405,8 @@ public:
         if constexpr (kSlotGroups) {
             if (!emits_first_) return decoder_->prefill_group_capacity();  // the plain route's grouped prompt pass
         }
+        if constexpr (requires { decoder_->prefill_group_refusal(); })
+            return PrefillGroupCapacity::refused(decoder_->prefill_group_refusal());
         return CohortBackend::prompt_group_capacity();
     }
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override {
@@ -682,7 +783,19 @@ public:
         return CohortBackend::max_round_verify_rows();
     }
 
+    [[nodiscard]] std::uint32_t limit_verify_rows(std::uint32_t live, std::uint32_t offered) const override {
+        if constexpr (kMixed && requires(const Decoder& decoder) { decoder.limit_verify_rows(live, offered); })
+            return decoder_->limit_verify_rows(live, offered);
+        return offered;
+    }
+
     [[nodiscard]] CohortVerifyWork verify_work() const override { return verify_work_; }
+    using DecodeRoundTrace = std::function<void(std::uint64_t, const CohortVerifyWork&, std::size_t, unsigned)>;
+    void bind_decode_round_trace(DecodeRoundTrace trace) { decode_round_trace_ = std::move(trace); }
+    void trace_decode_round(std::uint64_t round, const CohortVerifyWork& work,
+                            std::size_t solo_passes, unsigned solo_rows) const override {
+        if (decode_round_trace_) decode_round_trace_(round, work, solo_passes, solo_rows);
+    }
 
     [[nodiscard]] bool supports_final_logits() const override {
         if constexpr (kReadsLogits) return decoder_->final_logits_supported();
@@ -766,6 +879,13 @@ private:
 public:
     // Lone-lane speculation: the bound engine pieces (owned here, destroyed before the decoder they may reference).
     void bind_lanes(std::unique_ptr<FixedKvLaneBinding> binding) { lanes_binding_ = std::move(binding); }
+    // Called once on the selected service (not on load candidates): the slots'
+    // draft state is budgeted per slot, so the first wide batch admits without
+    // allocating it.
+    void prepare_round_drafts() {
+        if (lanes_ < 2U || !lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
+        measure_startup("round_draft_reserve", [&] { lanes_binding_->prepare_round_drafts(lanes_); });
+    }
     [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {
         if (!lanes_binding_) return nullptr;
@@ -868,7 +988,16 @@ public:
     [[nodiscard]] bool proposes_in_round() const override {
         if constexpr (kRoundProposes && requires(const Decoder& view) { { view.proposes_in_round() } -> std::convertible_to<bool>; })
             return std::as_const(*decoder_).proposes_in_round();
-        return kRoundProposes;
+        else if constexpr (kRoundProposes) return true;
+        else return !kProposes && lanes_binding_ && lanes_binding_->proposes_in_round();
+    }
+    void admit_round_draft_lane(std::uint32_t lane) override {
+        if (!lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
+        before_work();
+        lanes_binding_->admit_round_draft_lane(lane);
+    }
+    [[nodiscard]] bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
+        return !lanes_binding_ || !lanes_binding_->proposes_in_round() || lanes_binding_->round_draft_ready(lane, position);
     }
     // A decoder may name the proposals that run no engine work (propose_slot_local(slot, room) const -> bool).
     [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override {
@@ -1652,6 +1781,7 @@ private:
         return logits_;
     }
 
+    exec::RouteCounters startup_routes_;
     std::unique_ptr<Decoder> decoder_;
     std::uint64_t paged_prefix_budget_ = 0U;
     std::unique_ptr<session::PrefillArena> prefill_arena_;  // fence borrows decoder_
@@ -1660,6 +1790,7 @@ private:
     PrefillPolicy prefill_policy_;
     RequestWeightPolicy request_weight_policy_;
     bool live_decode_weights_ = false;
+    bool live_decode_weight_widths_ = false;
     struct SlotGeneration {
         std::uint64_t latest = 0;
         bool live = false;
@@ -1670,6 +1801,7 @@ private:
     std::vector<std::uint32_t> window_;
     bool verify_pending_ = false;
     CohortVerifyWork verify_work_{};
+    DecodeRoundTrace decode_round_trace_;
     std::optional<std::uint32_t> co_forward_scores_;  // first verify score in a mixed pass
     std::uint32_t group_score_offset_ = 0U;
     std::vector<CohortForwardMember> co_forward_members_;

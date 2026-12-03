@@ -193,12 +193,12 @@ public:
                 c.members = cfg_.slots;
                 c.rows = ops_.prefill_group_rows();
                 c.member_rows = group_member_rows();
-                c.reason = "glm: grouped MTP bootstrap";
-                return c;
+                c.reason = "glm-grouped-mtp-bootstrap";
+                return c.with_opt_in_burst(c.rows);
             }
         }
         c.members = 1U;
-        c.reason = "glm: grouped prompts need the exact chunked MTP bootstrap";
+        c.reason = "glm-no-exact-chunked-mtp-bootstrap";
         return c;
     }
     // One class: the engine keeps every member's solo route per row itself (xfer::group_pieces).

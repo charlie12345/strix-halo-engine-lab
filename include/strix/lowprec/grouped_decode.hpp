@@ -11,16 +11,37 @@ namespace strix::lowprec {
 // Packed R1 and grouped BF16 tiles have different accumulation orders. This
 // candidate keeps the expert weight storage and uses the existing BF16 tile.
 inline constexpr std::string_view kGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v1";
+inline constexpr std::string_view kHipGroupedBf16DecodeIdentity = "grouped-bf16-expert-decode-v2";
 
 struct GroupedDecodeCapability {
     MatrixClass activation = MatrixClass::none;
     unsigned min_rows = 0;
     unsigned max_rows = 0;
+    bool register_wmma = false;
+    bool includes_verify = false;
+
+    // The HIP target uses its grouped arithmetic even for singleton decode.
+    [[nodiscard]] constexpr bool shares_prefill_program() const noexcept { return !includes_verify; }
+
+    [[nodiscard]] constexpr bool uses_target_phase(bool decode, bool prefill) const noexcept {
+        return includes_verify ? !prefill : decode;
+    }
+
+    [[nodiscard]] constexpr std::string_view identity() const noexcept {
+        return includes_verify ? kHipGroupedBf16DecodeIdentity : kGroupedBf16DecodeIdentity;
+    }
+
+    [[nodiscard]] constexpr bool admits_rows(unsigned rows) const noexcept {
+        return activation == MatrixClass::bf16 && rows >= min_rows && rows <= max_rows;
+    }
 
     [[nodiscard]] constexpr bool admits(unsigned rows, weight::microscaled::MatrixFormat weights) const noexcept {
         using enum weight::microscaled::MatrixFormat;
-        return activation == MatrixClass::bf16 && rows >= min_rows && rows <= max_rows &&
-               (weights == nvfp4 || weights == mxfp8);
+        return admits_rows(rows) && (weights == nvfp4 || weights == mxfp8);
+    }
+
+    [[nodiscard]] constexpr bool admits_target(unsigned rows, bool decode, bool prefill) const noexcept {
+        return uses_target_phase(decode, prefill) && admits_rows(rows);
     }
 };
 
@@ -30,8 +51,15 @@ struct GroupedDecodeCapability {
     if (!caps.supports(MatrixClass::bf16)) return {};
     if (caps.device == Device::sm_120) return {MatrixClass::bf16, 33U, exec::kCohortTableMaxRows};
     if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
-        return {MatrixClass::bf16, 8U, exec::kCohortTableMaxRows};
+        return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, false, true};
     return {};
+}
+
+// gfx1151 can also request register scheduling for the grouped BF16 target.
+[[nodiscard]] constexpr GroupedDecodeCapability hip_register_decode_capability(std::string_view target) noexcept {
+    const auto arch = target.substr(0, target.find(':'));
+    if (arch != "gfx1151") return {};
+    return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, true, true};
 }
 
 // Block-scaled activations and MMA reductions change the decode identity,

@@ -68,17 +68,21 @@ struct BlockSplitRecords {
     const float* segment(unsigned index) const { return first + index * pitch; }
 };
 
-template <class Math>
+template <class Math, bool WithSink = false>
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
-float merge_block_split_component(BlockSplitRecords records, unsigned component) {
-    float max_score = mask::excluded_score;
+float merge_block_split_component(BlockSplitRecords records, unsigned component,
+                                  float sink_score = mask::excluded_score) {
+    float max_score = WithSink ? sink_score : mask::excluded_score;
     for (unsigned i = 0; i < records.splits; ++i) {
         const float* record = records.segment(i);
         if (record[1] != 0.0F && record[0] > max_score) max_score = record[0];
     }
     float numerator = 0.0F, denominator = 0.0F;
+    if constexpr (WithSink) {
+        if (sink_score != mask::excluded_score) denominator = Math::exp2(sink_score - max_score);
+    }
     for (unsigned i = 0; i < records.splits; ++i) {
         const float* record = records.segment(i);
         if (record[1] == 0.0F) continue;

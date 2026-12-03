@@ -13,6 +13,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/fnv.hpp"
+#include "strix/spec/round_receipt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,6 +53,8 @@ struct CohortVerifyWork {
     std::uint32_t captures = 0, replays = 0, eager = 0;
     std::uint64_t h2d_bytes = 0, d2h_bytes = 0, d2d_bytes = 0;
     std::uint32_t max_pass_rows = 0;
+    std::uint32_t round_readbacks = 0, round_draft_lanes = 0;
+    std::optional<spec::RoundDeviceTimes> round_device{};
 };
 
 struct CycleReceipt {

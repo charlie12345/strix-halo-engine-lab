@@ -214,6 +214,9 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
 
 bool check_fused_resident_group(unsigned rows, bool rounded, bool bench = false) {
     using strix::core::Bf16Operand;
+    using strix::profile::all_on::Tier;
+    using strix::serve::ResidentAppendKind;
+    using strix::serve::ResidentDensePolicy;
     using strix::serve::ResidentDenseRows;
     // Include a half output tile and, for the unrounded group, an FP32-only sibling.
     constexpr unsigned width = mini::kHiddenWidth;
@@ -266,9 +269,13 @@ bool check_fused_resident_group(unsigned rows, bool rounded, bool bench = false)
         return executable;
     };
     std::size_t reference_nodes = 0, fused_nodes = 0;
-    const auto incumbent_route = rows > cc::kMaxShortRows ? ResidentDenseRows::packed : ResidentDenseRows::automatic;
+    const auto kind = rounded ? ResidentAppendKind::verify : ResidentAppendKind::decode;
+    constexpr auto exact = ResidentDensePolicy::resolve(Tier::exact, false, true, false);
+    constexpr auto fast = ResidentDensePolicy::resolve(Tier::fast, false, true, false);
+    const auto incumbent_route = exact.packed_route(kind, true, rows);
+    const auto candidate_route = fast.packed_route(kind, true, rows);
     const auto baseline = record(std::span(reference), incumbent_route, reference_nodes);
-    const auto candidate = record(std::span(fused), ResidentDenseRows::tensor, fused_nodes);
+    const auto candidate = record(std::span(fused), candidate_route, fused_nodes);
     if (baseline && candidate) {
         require(cudaGraphLaunch(baseline, stream.get()));
         require(cudaGraphLaunch(candidate, stream.get()));
@@ -280,6 +287,20 @@ bool check_fused_resident_group(unsigned rows, bool rounded, bool bench = false)
         passed = same_floats(expected[i]->data, actual[i]->data, n) &&
             std::all_of(actual[i]->data + n, actual[i]->data + actual[i]->size,
                         [](float v) { return v == guard; });
+    }
+    if (passed && !bench) {
+        // The same activation occupies different MMA row slots in the
+        // fused group. Compare those rows with the singleton dispatch.
+        for (const auto row : {0U, 7U, 15U, 16U, 31U, rows - 1U}) {
+            auto solo = reference;
+            for (auto& projection : solo)
+                projection.output += std::size_t{row} * projection.outputs;
+            require(mini::enqueue_mini_cuda_dense_rows(input.data + std::size_t{row} * width, width, 1U,
+                solo, stream.get(), cc::DenseArith::mma3, nullptr, operand));
+        }
+        require(cudaStreamSynchronize(stream.get()));
+        for (std::size_t i = 0; passed && i < count; ++i)
+            passed = same_floats(expected[i]->data, actual[i]->data, expected[i]->size);
     }
     if (passed && bench) {
         cudaEvent_t start{}, stop{};
@@ -594,6 +615,77 @@ bool check_pitched_head(bool bench, bool aligned = false) {
     return equal;
 }
 
+bool check_padded_bf16_head(bool bench) {
+    constexpr unsigned width = mini::kHiddenWidth;
+    const unsigned live = bench ? mini::kOutputVocabulary : 258U;
+    const unsigned pitch = strix::serve::resident_cuda_mma_head_outputs(width, live, live + 15U);
+    constexpr unsigned max_rows = 512U;
+    constexpr float sentinel = -1234.5F;
+    Buffer<std::uint16_t> matrix(std::size_t{pitch} * width);
+    Buffer<float> input(std::size_t{max_rows} * width);
+    Buffer<float> reference(bench ? 1U : std::size_t{max_rows} * pitch, sentinel);
+    Buffer<float> actual(std::size_t{max_rows} * pitch, sentinel);
+    std::uint32_t seed = 0xDECADACEU;
+    fill_bf16_weights(matrix, seed);
+    for (std::size_t i = 0; i < input.size; ++i) {
+        seed = 1664525U * seed + 1013904223U;
+        input.data[i] = static_cast<float>(static_cast<int>(seed >> 8U) - 8388608) * 0x1p-22F;
+    }
+    const auto launch = [&](unsigned rows, unsigned outputs, unsigned stored, std::span<float> out, bool candidate) {
+        require(strix::serve::enqueue_cuda_resident_bf16_head(input.data, rows,
+            {width, stored, outputs, mini::kLogitSoftcap}, pitch, matrix.data, out, nullptr, candidate));
+    };
+    for (const unsigned rows : {64U, 65U, 128U, 256U, max_rows}) {
+        const auto elements = std::size_t{rows} * pitch;
+        const auto output = std::span(actual.data, elements);
+        if (!bench) {
+            const auto expected = std::span(reference.data, elements);
+            // Compare the candidate with the same MMA tile on a vocabulary with no tail.
+            launch(rows, rows <= 64U ? live : pitch, pitch, expected, false);
+            launch(rows, live, pitch, output, true);
+            require(cudaDeviceSynchronize());
+            if (!same_floats(expected.data(), output.data(), elements)) return false;
+            if (rows == 65U) {
+                // Both a short weight image and a short last score row keep the exact FP32 projection.
+                std::ranges::fill(expected, sentinel);
+                launch(rows, live, pitch, expected, false);
+                // Host writes to managed buffers require the device to be idle on Windows.
+                require(cudaDeviceSynchronize());
+                for (const bool short_weights : {false, true}) {
+                    std::ranges::fill(output, sentinel);
+                    launch(rows, live, short_weights ? live : pitch,
+                           short_weights ? output : output.first(elements - (pitch - live)), true);
+                    require(cudaDeviceSynchronize());
+                    if (!same_floats(expected.data(), output.data(), elements)) return false;
+                }
+            }
+        } else {
+            launch(rows, live, pitch, output, false);
+            launch(rows, live, pitch, output, true);
+            require(cudaDeviceSynchronize());
+            cudaEvent_t start{}, stop{};
+            require(cudaEventCreate(&start));
+            require(cudaEventCreate(&stop));
+            const auto time = [&](bool candidate) {
+                constexpr unsigned repeats = 4U;
+                require(cudaEventRecord(start));
+                for (unsigned repeat = 0; repeat < repeats; ++repeat) launch(rows, live, pitch, output, candidate);
+                require(cudaEventRecord(stop));
+                require(cudaEventSynchronize(stop));
+                float ms = 0.0F;
+                require(cudaEventElapsedTime(&ms, start, stop));
+                return ms / repeats;
+            };
+            const auto a1 = time(false), b1 = time(true), b2 = time(true), a2 = time(false);
+            std::cout << "TIME WIDE_BF16_HEAD R=" << rows << " A1_ms=" << a1 << " B1_ms=" << b1
+                      << " B2_ms=" << b2 << " A2_ms=" << a2 << '\n';
+            require(cudaEventDestroy(stop));
+            require(cudaEventDestroy(start));
+        }
+    }
+    return true;
+}
+
 bool check_pitched_compact_head() {
     constexpr unsigned width = 256U, live = 255U, pitch = 256U, rows = 33U;
     constexpr auto row_bytes = strix::weight::Q8Storage::row_bytes(width);
@@ -625,19 +717,22 @@ bool check_pitched_compact_head() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--resident-dense-bench") {
-        for (const unsigned rows : {32U, 33U, 64U})
+        for (const unsigned rows : {32U, 33U, 64U, 65U, 128U, 512U, 1024U})
             if (!check_fused_resident_group(rows, false, true) || !check_fused_resident_group(rows, true, true))
                 return 1;
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-bench") return check_pitched_head(true) ? 0 : 1;
+    if (argc == 2 && std::string_view(argv[1]) == "--wide-head-bench") return check_padded_bf16_head(true) ? 0 : 1;
     if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-check")
-        return check_pitched_head(false) && check_pitched_head(false, true) && check_pitched_compact_head() ? 0 : 1;
+        return check_pitched_head(false) && check_pitched_head(false, true) && check_padded_bf16_head(false) &&
+               check_pitched_compact_head() ? 0 : 1;
     if (argc != 1) return 2;
     // One flushed line per check, so a run that ends abnormally still shows the last check it entered.
     const std::pair<const char*, bool (*)()> checks[] = {
         {"pitched cohort head", [] { return check_pitched_head(false); }},
         {"aligned cohort head", [] { return check_pitched_head(false, true); }},
+        {"padded BF16 head", [] { return check_padded_bf16_head(false); }},
         {"pitched compact cohort head", check_pitched_compact_head},
         {"norm and embedding", check_norm_and_embedding},
         {"attention prepare and output", check_attention_prepare_and_output},
@@ -648,6 +743,8 @@ int main(int argc, char** argv) {
         {"fused resident group and SIMT sibling, 32 rows", [] { return check_fused_resident_group(32U, false); }},
         {"fused resident group and SIMT sibling, 33 rows", [] { return check_fused_resident_group(33U, false); }},
         {"fused resident group BF16 operand, 64 rows", [] { return check_fused_resident_group(64U, true); }},
+        {"fused resident group and SIMT sibling, 65 rows", [] { return check_fused_resident_group(65U, false); }},
+        {"fused resident group BF16 operand, 1024 rows", [] { return check_fused_resident_group(1024U, true); }},
         {"striped short projection bits, 65 rows", [] { return check_tall_attention_projection_bits(65U, true); }},
         {"striped short projection bits, 128 rows", [] { return check_tall_attention_projection_bits(128U, true); }},
         {"striped short projection bits, 256 rows", [] { return check_tall_attention_projection_bits(256U, true); }},

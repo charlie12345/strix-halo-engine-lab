@@ -47,6 +47,7 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/dense/dense.cu
     ${_cc_root}/src/cuda/core/dense/chunk16_linear.cu
     ${_cc_root}/src/cuda/core/dense/dense_mma.cu
+    ${_cc_root}/src/cuda/core/dense/controller_block_wide_cuda.cu
     ${_cc_root}/src/cuda/core/dense/q8_a8_packed.cu
     ${_cc_root}/src/cuda/core/dense/q8_a8_decode.cu
     ${_cc_root}/src/cuda/core/dense/dense_big.cu
@@ -103,11 +104,11 @@ endif()
 # Shared multi-request decoder (serve/cohort_decode) bound to the qwen35 slots: N requests per forward, ids == solo.
 add_executable(strix-cuda-qwen35-cohort ${_cc_root}/apps/cuda_qwen35_cohort_main.cu ${_cc_root}/src/serve/cohort_decode.cpp
     ${_cc_root}/src/serve/cohort_passes.cpp
-    ${_cc_root}/src/spec/lane/lane_speculation.cpp ${_cc_root}/src/serve/row_budget.cpp ${_cc_root}/src/serve/step_planner.cpp
+    ${_cc_root}/src/spec/lane/lane_speculation.cpp ${_cc_root}/src/spec/cost/cost_table_cache.cpp ${_cc_root}/src/serve/row_budget.cpp ${_cc_root}/src/serve/step_planner.cpp
     ${_cc_root}/src/serve/conversation_keep.cpp ${_cc_root}/src/serve/prefix_directory.cpp
     ${_cc_root}/src/token_sampling.cpp ${_cc_root}/src/spec/verify/speculation_rng.cpp
     ${_cc_root}/src/spec/verify/mtp_selection_transaction.cpp)  # shared window selection (sampled/constrained lanes)
-target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec)
+target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec strix_state_cache)
 if(MSVC)
     target_compile_options(strix-cuda-qwen35-cohort PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
@@ -418,7 +419,8 @@ if(BUILD_TESTING)
         # model checkpoint.
         add_executable(strix-cuda-inkling2-mini-prompt-group-test ${_cc_root}/tests/inkling2/mini_prompt_group_cuda.cu)
         target_link_libraries(strix-cuda-inkling2-mini-prompt-group-test PRIVATE
-            strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec)
+            strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec
+            strix_spec_dflash strix_draft_runner)
         list(APPEND _cc_mini_verify_target strix-cuda-inkling2-mini-prompt-group-test)
         # The verify window program vs the eager verify pass, stage by stage (histories, K/V rows, hidden rows, taps,
         # picks; capture, replay at the same and other positions, after commits 0..K); needs the model checkpoint.

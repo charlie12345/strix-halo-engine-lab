@@ -1,6 +1,9 @@
 #pragma once
 
 #include "strix/moe/activation_policy.hpp"
+#if defined(__HIPCC__)
+#include "strix/env_flags.hpp"
+#endif
 
 #include "strix/weight/formats/microscaled.hpp"
 
@@ -15,6 +18,8 @@
 #else
 #define STRIX_GROUPED_ROWS_HD
 #endif
+
+namespace strix::core { struct Nvfp4Bf16ScaleCache; }
 
 namespace strix::moe_core::grouped_microscaled {
 
@@ -43,8 +48,76 @@ enum class Decode : std::uint8_t { reference, shift };
 // fit. narrow: decode-height CTAs (few rows, few waves, a small stage) for launches whose live tile rows fit one of them,
 // so a 1..32-row expert tile neither stages nor holds LDS for 256 rows and more CTAs stay resident per compute unit;
 // refused where the shape does not fit its stage; a backend without a narrow body runs staged. automatic: the backend's
-// resolve_schedule below. A backend with a single schedule ignores the trait.
-enum class Schedule : std::uint8_t { automatic, staged, tall, narrow };
+// resolve_schedule below. register_decode: HIP wave32 M16/M32 decode with an A-only LDS stage and in-register B.
+// It preserves grouped BF16 tile bits. Choosing grouped BF16 in place of packed R1 is a FAST numerical change.
+// histogram: gated register decode, with the staged narrow body below the calibrated crossover.
+// sparse_decode: use the singleton-to-M8 HIP schedule where supported, otherwise automatic. The BF16 K16 chain
+// is identical. The resident dispatcher also uses a one-block CSR for plans in this schedule's sparse regime.
+// short_wmma uses the same sparse CSR and BF16 identity with an N128 panel, shared A and interleaved W13.
+// pretile_m32/m64 use that N128 image with up to two/four M16 fragments from one expert per descriptor.
+enum class Schedule : std::uint8_t {
+    automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma, pretile_m32, pretile_m64
+};
+
+constexpr bool is_sparse_decode(Schedule schedule) {
+    return schedule == Schedule::sparse_decode || schedule == Schedule::short_wmma;
+}
+
+inline constexpr unsigned kSparseDecodeRows = 8U;
+inline constexpr unsigned kPretileDecodeRows = 64U;
+inline constexpr unsigned kPretileM64MinRows = 256U;
+
+constexpr unsigned pretile_descriptor_rows(Schedule schedule) {
+    if (schedule == Schedule::pretile_m32) return 32U;
+    if (schedule == Schedule::pretile_m64) return 64U;
+    return 0U;
+}
+
+constexpr Schedule pretile_schedule(unsigned rows, bool prefill) {
+    if (rows <= kSparseDecodeRows) return Schedule::short_wmma;
+    return prefill && rows >= kPretileM64MinRows ? Schedule::pretile_m64 : Schedule::pretile_m32;
+}
+
+#if defined(__HIPCC__)
+namespace register_wmma {
+inline bool wide_pretile_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_PRETILE_WIDE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool short_wmma_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SHORT_WMMA", false, EnvFlagMatch::exact);
+    return wide_pretile_enabled() || enabled;
+}
+
+}  // namespace register_wmma
+#endif
+
+[[nodiscard]] constexpr bool sparse_down_combine_rows(unsigned combine_rows, unsigned max_tile_rows) {
+    return combine_rows != 0U && combine_rows == max_tile_rows && max_tile_rows <= kSparseDecodeRows;
+}
+
+constexpr Schedule hip_target_schedule(bool grouped, bool histogram) {
+    if (!grouped) return Schedule::automatic;
+    return histogram ? Schedule::histogram : Schedule::sparse_decode;
+}
+
+// The first two histogram bins count experts with one or two assignments.
+// A zero crossover has no calibration. Sparse experts must be a minority
+// before the pass pays for the register schedule (even with a hot expert).
+inline constexpr unsigned kMinRegisterRowsPerExpert = 3U;
+
+struct DecodeHistogram {
+    unsigned assignments, active_experts, one_row, two_rows;
+
+    STRIX_GROUPED_ROWS_HD constexpr bool use_register(unsigned rows_per_expert) const {
+        return rows_per_expert >= kMinRegisterRowsPerExpert && active_experts != 0U &&
+               one_row + two_rows < active_experts - (one_row + two_rows) &&
+               std::uint64_t(assignments) >= std::uint64_t(active_experts) * rows_per_expert;
+    }
+};
+
+inline constexpr unsigned kRegisterDecodeStageK = 64U;
 
 // Resolution of Schedule::automatic (backend-neutral; the backend supplies its CTA heights and whether the launch shape
 // fits the K stage shared by its tall and narrow bodies): narrow when the host-known bound on live tile rows fits one
@@ -103,6 +176,8 @@ struct Args {
     // applies it to pair_rows[t].input, where tile t stores its BF16 activations (pair_rows = the down tiles).
     const std::uint16_t* rebase_from{};
     std::uint16_t* rebase_to{};
+    // Short WMMA also uses this pairing to identify interleaved W13
+    // columns when the activation is submitted separately for diagnosis.
     const TileRows* pair_rows{};
     float gate_cap{};
     float up_cap{};
@@ -112,6 +187,10 @@ struct Args {
     Form form{Form::bf16_tile};
     // Host-known mean live rows per tile (ceil(assignments / experts)); zero means unknown. Schedule choice only.
     unsigned mean_tile_rows{};
+    const unsigned* register_selected{};  // CSR verdict for Schedule::histogram.
+    const unsigned* descriptor_experts{};
+    const core::Nvfp4Bf16ScaleCache* nvfp4_scales{};  // Indexed by expert, optional.
+    const std::uint8_t* nvfp4_pretile{};  // Same expert order, K64 and N from the selected schedule.
 };
 
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row

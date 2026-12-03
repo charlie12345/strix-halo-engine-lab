@@ -62,6 +62,37 @@ fs::path seed_table(const fs::path& dir,const CostTableKey& k,std::size_t n) {
     return c.file();
 }
 
+void test_keep_first_complete_snapshot() {
+    const auto dir = fresh_dir("first");
+    const strix::CostTableOptions options{.recheck_fraction = 0.0, .keep_first = true};
+    CostTableCache initial(dir, key(), options);
+    CostTableCache simultaneous(dir, key(), options);
+    initial.record("v.1", {26.0, 3U});
+    simultaneous.record("v.1", {28.0, 3U});
+    expect(initial.store() && simultaneous.store(), "both startups use the first publication");
+    const auto frozen = CostTableCache::read_file(initial.file(), key());
+    expect(frozen.entries.at("v.1").ms == 26.0, "restart retains the first frozen price");
+    simultaneous.record("v.1", {28.0, 3U});
+    simultaneous.record("v.2", {36.0, 3U});
+    expect(simultaneous.store(), "an incomplete snapshot is replaced as a unit");
+    const auto complete = CostTableCache::read_file(initial.file(), key());
+    expect(complete.entries.at("v.1").ms == 28.0 && complete.entries.at("v.2").ms == 36.0,
+           "the replacement contains one complete measurement");
+    // A rechecking writer withdraws the epoch while another startup still
+    // has an in-memory copy. Even a complete newer snapshot invalidates it.
+    CostTableCache stale(dir, key(), options);
+    expect(stale.load()==CostTableLoad::loaded && stale.warm("v.2").has_value(),
+           "stale writer loaded the original epoch");
+    CostTableCache withdraw(dir, key(), {.recheck_fraction = 1.0, .keep_first = true});
+    expect(withdraw.load()==CostTableLoad::loaded, "withdrawer loaded frozen prices");
+    withdraw.record("v.1", {80.0, 3U});
+    expect(withdraw.drifted() && withdraw.store() && withdraw.epoch()==1U, "drift withdraws even a complete first snapshot");
+    stale.record("v.1", {29.0, 3U});
+    expect(stale.store() && stale.epoch()==1U && !stale.warm("v.2"),
+           "keep-first reconciles the epoch and drops stale warm entries");
+    fs::remove_all(dir);
+}
+
 void test_buckets() {
     using strix::cost_table_context_bucket;
     expect(cost_table_context_bucket(0)==0 && cost_table_context_bucket(8191)==0,"below 8K is bucket 0");
@@ -746,6 +777,7 @@ void test_baseline_resolution() {
 
 int main() {
     test_buckets();
+    test_keep_first_complete_snapshot();
     test_directory_rules();
     test_baseline_resolution();
     test_round_trip_and_recheck();

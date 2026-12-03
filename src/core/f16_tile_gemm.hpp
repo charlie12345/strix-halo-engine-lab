@@ -37,6 +37,7 @@
 //   K must be a multiple of 32. Resident validation requires 16-byte aligned A and weight bases. Outputs are tight FP32.
 #if defined(__HIPCC__)
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "attn_core/wmma_types.hpp"
 #include "core/dense_row_plan.hpp"
 #include "core/round_store.hpp"
@@ -181,6 +182,30 @@ struct Bf16NanExactStore {
     __device__ __forceinline__ void put(unsigned b, unsigned r, unsigned n, float v) const {
         const std::size_t at = b * y_batch + r * y_row + n;
         y[at] = strix::attn_core::tile::to_bf16(v);
+        preserve_nan(at, v);
+    }
+
+    // All lanes retain their own FP32 NaN before adjacent BF16 stores combine.
+    __device__ __forceinline__ void put_adjacent(unsigned b, unsigned r, unsigned n, float v) const {
+        const std::size_t row = b * y_batch + r * y_row;
+        // The stride and descriptor offset are device data. Both lanes of a
+        // packed pair must agree on alignment before exchanging their values.
+        if (reinterpret_cast<std::uintptr_t>(y + row) % alignof(std::uint32_t) != 0U) {
+            put(b, r, n, v);
+            return;
+        }
+        const std::size_t at = row + n;
+        const auto bits = static_cast<std::uint32_t>(strix::attn_core::tile::to_bf16(v));
+        const auto peer = strix::hip_wave32_dpp::xor32<1>(bits);
+        if ((n & 1U) == 0U) {
+            const std::uint32_t word = bits | (peer << 16U);
+            __builtin_memcpy(__builtin_assume_aligned(y + at, alignof(std::uint32_t)), &word, sizeof(word));
+        }
+        preserve_nan(at, v);
+    }
+
+private:
+    __device__ __forceinline__ void preserve_nan(std::size_t at, float v) const {
         if ((strix::weight::scalar_float::f2u(v) & 0x7fffffffU) > 0x7f800000U) {
             exact[at] = v;
             atomicOr(nan_seen, 1U);

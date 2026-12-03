@@ -6,9 +6,14 @@
 // to catch skipped rows. The automatic arm receives the dispatch's max and mean expert row bounds.
 // With --bench: ms per visit (activated gate-up + down, the served form) per arm at rows 1 .. 2048, skewed routes, arms
 // interleaved twice (A B C .. A B C ..), and GB/s over the distinct expert bytes. Exit 1 on a failed check.
+// With --bench-sparse: the two gfx1151 sparse WMMA geometries.
+// With --bench-sparse-v4: resident CSR/image, gate/up, down and combine on fixed routes.
+// With --bench-pretile-wide: resident NVFP4 at 16/32/64 decode rows and 257 prefill rows. Use a kernel trace to split
+// each visit's time by stage. The first call of each shape compares complete results to the staged BF16 reference.
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "moe_core/grouped_dispatch.hpp"
 #include "moe_core/grouped_microscaled.hpp"
 #include "moe_core/device_grouped_plan.hpp"
 
@@ -21,6 +26,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -139,13 +145,13 @@ struct Device {
     grouped::TileRows *gu_tiles{}, *dn_tiles{};
 };
 
-Device make_device() {
+Device make_device(unsigned assignments) {
     Device d;
-    require_hip(hipMalloc(&d.gu_in, std::size_t{kMaxAssign} * kHidden * 2U), "m");
-    require_hip(hipMalloc(&d.dn_in, std::size_t{kMaxAssign} * kInter * 2U), "m");
-    require_hip(hipMalloc(&d.act, std::size_t{kMaxAssign} * kInter * 2U), "m");
-    require_hip(hipMalloc(&d.gu_out, std::size_t{kMaxAssign} * kGate * 4U), "m");
-    require_hip(hipMalloc(&d.dn_out, std::size_t{kMaxAssign} * kHidden * 4U), "m");
+    require_hip(hipMalloc(&d.gu_in, std::size_t{assignments} * kHidden * 2U), "m");
+    require_hip(hipMalloc(&d.dn_in, std::size_t{assignments} * kInter * 2U), "m");
+    require_hip(hipMalloc(&d.act, std::size_t{assignments} * kInter * 2U), "m");
+    require_hip(hipMalloc(&d.gu_out, std::size_t{assignments} * kGate * 4U), "m");
+    require_hip(hipMalloc(&d.dn_out, std::size_t{assignments} * kHidden * 4U), "m");
     require_hip(hipMalloc(&d.gu_tiles, kMaxTiles * sizeof(grouped::TileRows)), "m");
     require_hip(hipMalloc(&d.dn_tiles, kMaxTiles * sizeof(grouped::TileRows)), "m");
     return d;
@@ -154,16 +160,22 @@ Device make_device() {
 // Expert-major tiles of one route draw over gathered rows.
 struct Plan {
     std::vector<grouped::TileRows> gu, dn;
+    std::vector<std::uint32_t> gather;
     unsigned max_rows{}, mean_rows{}, distinct{};  // mean_rows: ceil(assignments / experts), as the dispatch
 };
 
-Plan plan_of(const Experts& F, const Routes& r, unsigned rows, const Device& d) {
+Plan plan_of(const Experts& F, const Routes& r, unsigned rows, const Device& d, bool indirect = false) {
     Plan p;
     unsigned first = 0U;
     for (unsigned e = 0; e < kExperts; ++e) {
         unsigned n = 0U;
-        for (unsigned row = 0; row < rows; ++row)
-            for (unsigned k = 0; k < kTopK; ++k) n += r.ids[row * kTopK + k] == e ? 1U : 0U;
+        for (unsigned row = 0; row < rows; ++row) {
+            for (unsigned k = 0; k < kTopK; ++k) {
+                if (r.ids[row * kTopK + k] != e) continue;
+                ++n;
+                if (indirect) p.gather.push_back(row);
+            }
+        }
         if (n == 0U) continue;
         for (unsigned left = n; left != 0U;) {  // expert-major tiles of at most kRowsPerTile rows
             const unsigned t = std::min(left, grouped::kRowsPerTile);
@@ -368,16 +380,259 @@ void bench(const Experts& Fm, const Device& d, std::mt19937& rng) {
     }
 }
 
+template <Format F, unsigned Waves>
+void sparse_visit(const Plan& plan, const Device& d, const std::uint32_t* gather) {
+    using Gate = grouped::IndirectRows<grouped::ActivatedTileBinding<
+        F, strix::moe_core::expert_activation::Form::softcapped_swiglu>>;
+    grouped::IndirectArgs gate{activated_args(plan, d), gather, d.gu_in};
+    require_hip(grouped::register_wmma::launch_decode<Gate, Waves>(gate, nullptr), "sparse gate/up");
+    require_hip(grouped::register_wmma::launch_decode<grouped::TileBinding<F>, Waves>(down_args(plan, d), nullptr),
+                "sparse down");
+}
+
 template <Format F>
-bool run_format(const Device& d, std::mt19937& rng, bool timed) {
+bool bench_sparse(const Experts& experts, const Device& d, std::mt19937& rng) {
+    constexpr unsigned max_rows = grouped::kSparseDecodeRows;
+    const char* format = F == Format::nvfp4 ? "nvfp4" : "mxfp8";
+    std::uint32_t* gather = nullptr;
+    hipEvent_t start, finish;
+    require_hip(hipMalloc(&gather, max_rows * kTopK * sizeof(*gather)), "sparse gather");
+    require_hip(hipEventCreate(&start), "sparse start event");
+    require_hip(hipEventCreate(&finish), "sparse finish event");
+    using Submit = void (*)(const Plan&, const Device&, const std::uint32_t*);
+    const Submit submit[] = {sparse_visit<F, 1U>, sparse_visit<F, grouped::register_wmma::kSparseWorkgroupWaves>};
+    const auto upload = [&](const Plan& p) {
+        upload_plan(p, d);
+        require_hip(hipMemcpy(gather, p.gather.data(), p.gather.size() * sizeof(*gather), hipMemcpyHostToDevice),
+                    "sparse gather map");
+    };
+    bool ok = true;
+    for (const unsigned rows : {1U, 2U, 4U, 7U, max_rows}) {
+        const auto assignments = std::size_t{rows} * kTopK;
+        std::vector<Plan> plans;
+        double distinct = 0.0;
+        for (unsigned variant = 0; variant < kVariants; ++variant) {
+            auto& p = plans.emplace_back(plan_of(experts, draw(rows, rng, true), rows, d, true));
+            distinct += p.distinct;
+            upload(p);
+            const auto capture = [&](Submit launch) {
+                require_hip(hipMemset(d.act, 0xff, assignments * kInter * sizeof(*d.act)), "sparse activation sentinel");
+                require_hip(hipMemset(d.dn_out, 0xff, assignments * kHidden * sizeof(*d.dn_out)), "sparse output sentinel");
+                launch(p, d, gather);
+                return std::pair(host_copy(d.act, assignments * kInter), host_copy(d.dn_out, assignments * kHidden));
+            };
+            const auto reference = capture(submit[0]);
+            const auto candidate = capture(submit[1]);
+            const bool down_equal = std::memcmp(reference.second.data(), candidate.second.data(),
+                                                assignments * kHidden * sizeof(float)) == 0;
+            if (reference.first != candidate.first || !down_equal ||
+                !finite_bf16(candidate.first) || !finite_f32(candidate.second)) {
+                std::cerr << "sparse identity FAIL " << format << " rows " << rows << " route " << variant << '\n';
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+        distinct /= kVariants;
+        std::cout << "sparse identity PASS " << format << " rows " << rows << " mean_distinct " << distinct << '\n';
+        std::vector<float> ms[2][2];  // [arm][order]
+        for (unsigned rep = 0; rep < 4U; ++rep) {
+            for (const auto& p : plans) {
+                upload(p);
+                const unsigned order = rep % 2U;
+                for (unsigned i = 0; i < 2U; ++i) {
+                    const unsigned arm = i ^ order;
+                    require_hip(hipEventRecord(start, nullptr), "sparse visit start");
+                    submit[arm](p, d, gather);
+                    require_hip(hipEventRecord(finish, nullptr), "sparse visit end");
+                    require_hip(hipEventSynchronize(finish), "sparse event sync");
+                    float elapsed = 0.0F;
+                    require_hip(hipEventElapsedTime(&elapsed, start, finish), "sparse visit elapsed");
+                    ms[arm][order].push_back(elapsed);
+                }
+            }
+        }
+        for (unsigned arm = 0; arm < 2U; ++arm) {
+            const auto median = [](std::vector<float>& values) {
+                std::ranges::sort(values);
+                return values[values.size() / 2U];
+            };
+            const auto ab = median(ms[arm][0]), ba = median(ms[arm][1]);
+            std::cout << "sparse bench " << format << " rows " << rows << " " << (arm == 0U ? "A" : "B")
+                      << " ms/visit AB " << ab << " BA " << ba << " payload GB/s "
+                      << 2e-6 * distinct * experts.expert_bytes / (double(ab) + double(ba)) << '\n';
+        }
+    }
+    require_hip(hipEventDestroy(start), "destroy sparse start event");
+    require_hip(hipEventDestroy(finish), "destroy sparse finish event");
+    require_hip(hipFree(gather), "free sparse gather map");
+    return ok;
+}
+
+namespace dispatch = strix::moe_core::grouped_dispatch;
+namespace csr = strix::moe_core::device_grouped;
+
+struct SparseCaps {
+    static constexpr float gate = kGateCap, up = kUpCap;
+};
+
+template<Format F, bool Wide>
+struct SparseConfig {
+    static constexpr unsigned layers = 1U, experts = kExperts, top_k = kTopK;
+    static constexpr unsigned hidden = kHidden, intermediate = kInter;
+    static constexpr unsigned max_rows = Wide ? 257U : grouped::kSparseDecodeRows;
+    using Activation = dispatch::SoftcappedSwigluBf16<SparseCaps>;
+    using Combine = dispatch::Bf16Combine;
+    static constexpr Format format(unsigned) { return F; }
+};
+
+template<Format F, bool Wide>
+bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt19937& rng) {
+    namespace device = strix::device::native;
+    using C = SparseConfig<F, Wide>;
+    using Planner = csr::Planner<kExperts, kTopK>;
+    constexpr unsigned assignments = C::max_rows * kTopK;
+    const auto src = host_copy(d.gu_in, std::size_t{C::max_rows} * kHidden);
+    std::vector<float> input_host(src.size());
+    std::ranges::transform(src, input_host.begin(), [](std::uint16_t bits) { return sf::u2f(std::uint32_t{bits} << 16U); });
+    std::vector<float> weights_host(assignments);
+    for (unsigned i = 0U; i < assignments; ++i)
+        weights_host[i] = static_cast<float>(i % kTopK + 1U) / 64.0F;
+
+    device::Buffer<ExpertWeights> matrices(kExperts);
+    device::Buffer<float> input(src.size()), logits(C::max_rows * kExperts), bias(kExperts), output(src.size()),
+        weights(assignments), assignment_weights(assignments);
+    device::Buffer<unsigned> ids(assignments), status(C::max_rows), scratch(Planner::scratch_bytes(C::max_rows) / sizeof(unsigned)),
+        offsets(kExperts + 1U), touched(kExperts), experts(assignments), begins(assignments + 1U),
+        rows(assignments), slots(assignments), combine(assignments), count(1U), failure(1U);
+    const auto upload = [](const auto& buffer, auto host) {
+        device::copy(buffer.data(), host.data(), host.size_bytes(), device::host_to_device, nullptr);
+        device::synchronize(nullptr);
+    };
+    upload(input, std::span(input_host));
+    upload(weights, std::span(weights_host));
+    upload(matrices, std::span(expert_bank.host));
+    device::clear(status.data(), status.span().size_bytes(), nullptr);
+
+    dispatch::RegisterScales scales{};
+    dispatch::SparsePretile pretile{};
+    std::optional<dispatch::RegisterScaleBank> scale_bank;
+    std::optional<dispatch::SparsePretileBank> prepacked;
+    if constexpr (F == Format::nvfp4) {
+        const auto source = [&](unsigned) { return std::span(expert_bank.host); };
+        if (grouped::register_wmma::sparse_scale_cache()) {
+            scale_bank.emplace(1U, source, nullptr);
+            scales = scale_bank->view(0U);
+        }
+        const bool wide = dispatch::uses_wide_pretile();
+        if (wide || grouped::register_wmma::sparse_pretile()) {
+            prepacked.emplace(1U, source, matrices.span(), kExperts, nullptr, wide);
+            pretile = prepacked->view(0U);
+        }
+    }
+
+    const auto submit = [&](unsigned n, grouped::Schedule schedule) {
+        const unsigned capacity = grouped::pretile_descriptor_rows(schedule) != 0U
+            ? kMaxTiles : csr::tile_bound(n, kTopK, kExperts, dispatch::HipBackend::rows_per_tile);
+        const auto select = [](std::span<const float>, std::span<const float>, dispatch::RouteBuffers, unsigned,
+                               hipStream_t) { return hipSuccess; };
+        return dispatch::enqueue_resident<C, dispatch::HipBackend>(
+            0U, n, input.span(), logits.span().first(std::size_t{n} * kExperts), bias.span(), output.span(),
+            {ids.span(), status.span(), scratch.span(), weights.span()}, matrices.span(),
+            {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
+            {assignment_weights.data(), combine.data(), d.gu_tiles, d.dn_tiles, count.data(), failure.data(), capacity},
+            {{d.gu_in, std::size_t{assignments} * kHidden}, {d.gu_out, std::size_t{assignments} * kGate},
+             {d.act, std::size_t{assignments} * kInter}, {}, nullptr, nullptr, scales, pretile},
+            nullptr, dispatch::LogitExtent::exact, select, grouped::Decode::reference,
+            strix::moe_core::grouped_w4a4::Activations::bf16, schedule);
+    };
+    hipEvent_t start{}, stop{};
+    require_hip(hipEventCreate(&start), "resident sparse start");
+    require_hip(hipEventCreate(&stop), "resident sparse stop");
+    bool ok = true;
+    const char* format = F == Format::nvfp4 ? "nvfp4" : "mxfp8";
+    constexpr auto widths = [] {
+        if constexpr (Wide) return std::array{16U, 32U, 64U, C::max_rows};
+        else return std::array{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    }();
+    for (const unsigned n : widths) {
+        const bool prefill = Wide && n == C::max_rows;
+        const auto schedule = dispatch::bind_pretile_schedule<C>(
+            prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
+            {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
+            {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, prefill, false);
+        if constexpr (Wide) {
+            if (grouped::register_wmma::wide_pretile_enabled() && schedule != grouped::pretile_schedule(n, prefill)) {
+                std::cerr << "wide pretile schedule not admitted at " << n << " rows\n";
+                ok = false;
+                break;
+            }
+        }
+        for (unsigned variant = 0U; variant < kVariants; ++variant) {
+            const auto route = draw(n, rng, true);
+            upload(ids, std::span(route.ids));
+            require_hip(submit(n, grouped::Schedule::staged), "resident staged");
+            const auto reference = host_copy(output.data(), std::size_t{n} * kHidden);
+            const auto ref_activation = host_copy(d.act, std::size_t{n} * kTopK * kInter);
+            const auto ref_down = host_copy(d.gu_out, std::size_t{n} * kTopK * kHidden);
+            require_hip(hipMemset(output.data(), 0xff, output.span().size_bytes()), "resident sentinel");
+            require_hip(submit(n, schedule), "resident sparse");
+            const auto actual = host_copy(output.data(), reference.size());
+            const auto actual_activation = host_copy(d.act, ref_activation.size());
+            const bool compact = schedule == grouped::Schedule::short_wmma;
+            const auto down_matches = [&] {
+                if (compact) {
+                    const auto image = host_copy(d.gu_in, ref_down.size());
+                    return std::ranges::equal(ref_down, image, {}, sf::bf16_encode);
+                }
+                const auto actual_down = host_copy(d.gu_out, ref_down.size());
+                return std::memcmp(ref_down.data(), actual_down.data(), ref_down.size() * sizeof(float)) == 0;
+            };
+            if (host_copy(failure.data(), 1U)[0] != 0U || !finite_f32(actual) || !finite_bf16(actual_activation) ||
+                ref_activation != actual_activation ||
+                !down_matches() ||
+                std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)) != 0) {
+                std::cerr << "sparse resident identity FAIL " << format << " rows " << n << " draw " << variant << '\n';
+                ok = false;
+                break;
+            }
+            std::vector<float> elapsed;
+            for (unsigned rep = 0U; rep < 4U; ++rep) {
+                require_hip(hipEventRecord(start, nullptr), "resident start");
+                require_hip(submit(n, schedule), "resident timed");
+                require_hip(hipEventRecord(stop, nullptr), "resident stop");
+                require_hip(hipEventSynchronize(stop), "resident timing sync");
+                float ms = 0.0F;
+                require_hip(hipEventElapsedTime(&ms, start, stop), "resident visit time");
+                elapsed.push_back(ms);
+            }
+            std::ranges::sort(elapsed);
+            std::cout << (Wide ? "wide resident " : "sparse resident ") << format << " rows " << n << " draw " << variant
+                      << " short_wmma " << (schedule == grouped::Schedule::short_wmma)
+                      << " U " << route.distinct << " ms/visit " << (elapsed[1] + elapsed[2]) / 2.0F;
+            if constexpr (Wide)
+                std::cout << " pretile_rows " << grouped::pretile_descriptor_rows(schedule)
+                          << " tiles " << host_copy(count.data(), 1U)[0];
+            std::cout << '\n';
+        }
+        if (!ok) break;
+    }
+    require_hip(hipEventDestroy(start), "resident destroy start");
+    require_hip(hipEventDestroy(stop), "resident destroy stop");
+    return ok;
+}
+
+template <Format F, bool Wide = false>
+bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, bool resident, unsigned assignments) {
     const auto experts = make_experts(F, rng);
     std::normal_distribution<float> nd(0.0F, 1.0F);
-    std::vector<std::uint16_t> xg(std::size_t{kMaxAssign} * kHidden), xd(std::size_t{kMaxAssign} * kInter);
+    std::vector<std::uint16_t> xg(std::size_t{assignments} * kHidden), xd(std::size_t{assignments} * kInter);
     for (auto& v : xg) v = bf16(nd(rng));
     for (auto& v : xd) v = bf16(nd(rng));
     require_hip(hipMemcpy(d.gu_in, xg.data(), xg.size() * 2U, hipMemcpyHostToDevice), "x");
     require_hip(hipMemcpy(d.dn_in, xd.data(), xd.size() * 2U, hipMemcpyHostToDevice), "x");
-    const bool ok = check<F>(experts, d, rng);
+    const bool ok = resident ? bench_sparse_resident<F, Wide>(experts, d, rng)
+                             : sparse ? bench_sparse<F>(experts, d, rng) : check<F>(experts, d, rng);
     if (timed) bench<F>(experts, d, rng);
     for (const auto& e : experts.host) {
         for (const auto* m : {&e.gate_up, &e.down}) {
@@ -391,11 +646,22 @@ bool run_format(const Device& d, std::mt19937& rng, bool timed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool timed = argc > 1 && std::string(argv[1]) == "--bench";
+    const std::string mode = argc > 1 ? argv[1] : "";
+    const bool timed = mode == "--bench";
+    const bool sparse = mode == "--bench-sparse";
+    const bool resident = mode == "--bench-sparse-v4";
+    const bool wide = mode == "--bench-pretile-wide";
+    if ((sparse || resident || wide) && !grouped::register_wmma::sparse_device()) {
+        std::cerr << mode << " requires gfx1151\n";
+        return 2;
+    }
+    const unsigned assignments = wide ? SparseConfig<Format::nvfp4, true>::max_rows * kTopK
+        : sparse || resident ? grouped::kSparseDecodeRows * kTopK : kMaxAssign;
     std::mt19937 rng(20261124U);
-    const auto dev = make_device();
-    bool ok = run_format<Format::nvfp4>(dev, rng, timed);
-    ok = run_format<Format::mxfp8>(dev, rng, timed) && ok;
+    const auto dev = make_device(assignments);
+    bool ok = wide ? run_format<Format::nvfp4, true>(dev, rng, false, false, true, assignments)
+                   : run_format<Format::nvfp4>(dev, rng, timed, sparse, resident, assignments);
+    if (!wide) ok = run_format<Format::mxfp8>(dev, rng, timed, sparse, resident, assignments) && ok;
     std::cout << (ok ? "ALL PASS" : "FAILED") << '\n';
     return ok ? 0 : 1;
 }

@@ -412,8 +412,10 @@ __global__ void __launch_bounds__(256) bf16_k_chains(const __grid_constant__ Mma
     const auto& job = args.jobs[member];
     const unsigned live = Single ? 1U : row_count;
     float sum[NT][4]{};
-    pdl_trigger();
-    pdl_wait();
+    if constexpr (Single) {
+        pdl_trigger();
+        pdl_wait();
+    }
     mma_dot<WeightFormat::bf16, NT, 3, 4>(
         job.w, job.in, local * rows::kTileOut, job.x, live, static_cast<int>(chain), g, qd, sum, nullptr, lane);
     auto* const dst = scratch + (std::size_t{blockIdx.x} * kBf16RowsSplitChains + chain) * live * rows::kTileOut;
@@ -433,8 +435,10 @@ __global__ void __launch_bounds__(256) bf16_k_chains(const __grid_constant__ Mma
 
 template <bool Single>
 __global__ void bf16_k_fold(const __grid_constant__ MmaGroupArgs args, const float* scratch, unsigned row_count) {
-    pdl_wait();
-    pdl_trigger();
+    if constexpr (Single) {
+        pdl_wait();
+        pdl_trigger();
+    }
     const unsigned tile_cells = (Single ? 1U : row_count) * rows::kTileOut;
     const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned tile = idx / tile_cells, cell = idx % tile_cells;
@@ -458,10 +462,14 @@ cudaError_t launch_bf16_k_chains(const MmaGroupArgs& args, unsigned row_count, u
     const unsigned cols = args.tiles.total();
     const dim3 grid(cols, splits);
     const dim3 block(static_cast<unsigned>(rows::ceil_div(kBf16RowsSplitChains, splits)) * 32U);
-    const auto status = launch_pdl(bf16_k_chains<NT, Single>, grid, block, stream, args, scratch, row_count);
+    // Use full stream completion for the multirow scratch lifecycle. The
+    // producer owns every cell, and the next producer may reuse the plane
+    // only after the previous fold completes. Capture preserves the edges.
+    const auto status = launch_pdl_smem_if(Single, bf16_k_chains<NT, Single>, grid, block, 0, stream,
+                                           args, scratch, row_count);
     if (status != cudaSuccess) return status;
     const auto folds = static_cast<unsigned>(rows::ceil_div(std::uint64_t{cols} * rows::kTileOut * row_count, 128U));
-    return launch_pdl(bf16_k_fold<Single>, dim3(folds), dim3(128U), stream, args, scratch, row_count);
+    return launch_pdl_smem_if(Single, bf16_k_fold<Single>, dim3(folds), dim3(128U), 0, stream, args, scratch, row_count);
 }
 
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
@@ -486,7 +494,8 @@ cudaError_t by_terms(const MmaCall& c, const MmaArgs& ma, std::uint32_t tiles, c
 }  // namespace
 
 template <bool RoundBf16, bool Wide = false>
-static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s) {
+static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s,
+                              Bf16WideRowsReuse reuse = Bf16WideRowsReuse::standard) {
     MmaArgs ma{};
     std::uint32_t tiles = 0;
     for (int j = 0; j < c.n; ++j) {
@@ -505,6 +514,13 @@ static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s) {
         for (int j = 0; j < c.n; ++j) {
             group.jobs[j] = {c.w[j], c.x, c.y[j], c.residual, c.out[j], c.in, RoundBf16};
             group.tiles.add(c.out[j] / core::rows::kTileOut);
+        }
+        // A wide output grid already fills the device. Share each weight
+        // tile across 64 rows when the caller can fill every stripe.
+        if (reuse == Bf16WideRowsReuse::rows64 && c.rows % kMaxWideBf16Rows == 0U) {
+            const auto geometry = device::decode_geometry::dense_mma(group.tiles.total(), c.rows / kMaxWideBf16Rows);
+            return launch_pdl(mma_kernel<WeightFormat::bf16, 8, true>,
+                              geometry.grid<dim3>(), geometry.block<dim3>(), s, group, c.rows);
         }
         return grouped_by_nt<WeightFormat::bf16>(group, c.rows, s);
     } else if constexpr (RoundBf16) {
@@ -574,16 +590,16 @@ cudaError_t dense_bf16_mma3_r1(const MmaGroupTable& args, cudaStream_t stream) {
     return grouped_by_nt<WeightFormat::bf16>(MmaGroupArgs{args}, 1, stream);
 }
 
-std::size_t dense_mma3_rows_split_floats(const rows::Plan& plan) {
+std::size_t dense_mma3_rows_split_floats(const rows::Plan& plan, Bf16KChainPolicy policy) {
     std::size_t floats = 0;
     for (const auto& launch : plan.launches())
         if (launch.jobs[0].w.has_format(weight::kBf16WeightStorage))
-            floats = std::max(floats, rows::bf16_k_chains(plan, launch, true).scratch_floats);
+            floats = std::max(floats, rows::bf16_k_chains(plan, launch, true, policy).scratch_floats);
     return floats;
 }
 
 cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream, bool fill_waves,
-                                    std::span<float> split_scratch) {
+                                    std::span<float> split_scratch, Bf16KChainPolicy policy) {
     if (plan.launches().empty() || plan.prologue() != 0) return cudaErrorInvalidValue;
     const auto aligned = [](const void* p, std::uintptr_t bytes) {
         return reinterpret_cast<std::uintptr_t>(p) % bytes == 0;
@@ -609,7 +625,7 @@ cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream,
     for (const auto& launch : plan.launches()) {
         const MmaGroupArgs args{mma_group_args(launch, kRowsAddResidual, kRowsRoundBf16)};
         const bool bf16 = launch.jobs[0].w.has_format(weight::kBf16WeightStorage);
-        const auto split = bf16 && !split_scratch.empty() ? rows::bf16_k_chains(plan, launch, fill_waves)
+        const auto split = bf16 && !split_scratch.empty() ? rows::bf16_k_chains(plan, launch, fill_waves, policy)
                                                          : rows::Bf16KChains{};
         cudaError_t status;
         if (split.ctas_per_tile == 0 || split_scratch.size() < split.scratch_floats) {
@@ -655,12 +671,13 @@ cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, 
 }
 
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
-                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream) {
+                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream,
+                                     Bf16WideRowsReuse reuse) {
     MmaCall call{};
     if (rows <= kMaxShortRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows) ||
         !dense_mma_supported_up_to(call, kMaxDecodeRows))
         return cudaErrorInvalidValue;
-    return round_bf16 ? launch_mma<true, true>(call, stream) : launch_mma<false, true>(call, stream);
+    return round_bf16 ? launch_mma<true, true>(call, stream, reuse) : launch_mma<false, true>(call, stream, reuse);
 }
 
 cudaError_t dense_bf16_mma3_r1_output_split(const DenseWeight& weight, float* output,

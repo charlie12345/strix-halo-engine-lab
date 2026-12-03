@@ -113,6 +113,7 @@ void launch_prepared_bf16_cohort(const PreparedBf16CohortArgs& args, CohortDecod
 }
 
 struct PreparedBf16CohortLaneTable {
+    static constexpr bool kWmmaContiguousWindow = true;
     lowprec::KvQRowSelection pages;
 
     __device__ bool continues_window(unsigned) const { return true; }
@@ -133,7 +134,7 @@ template <class Policy, bool ProducersCheckBiasAndSinks = false, bool Paged = fa
 hipError_t append_prepared_bf16_cohort(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                       const PreparedGqaAttentionRows& image, const PreparedBf16Cache& cache,
                                       unsigned* failure, hipStream_t stream, std::span<float> workspace,
-                                      PreparedBf16PageCache pages = {}) {
+                                      PreparedBf16PageCache pages = {}, attn::HipDecodeWmma wmma = {}) {
     constexpr unsigned dim = Policy::Shape::dim;
     const auto plan = cohort_decode_tiles(image.first_position, image.count, window);
     const auto args = bind_prepared_bf16<Policy>(kv_heads, window, relative_extent, image, cache, failure);
@@ -163,8 +164,21 @@ hipError_t append_prepared_bf16_cohort(unsigned kv_heads, unsigned window, unsig
 
     using PackedPolicy = PreparedBf16CohortPolicy<Policy, 1U, Paged>;
     const bool packed = packed_decode::supported<PackedPolicy> && packed_hip_decode_attention_enabled();
+    bool used_wmma = false;
+    if constexpr (packed_decode::wmma_supported<PackedPolicy>) {
+        const auto last = image.first_position + image.count - 1U;
+        const auto visible = last - mask::window_lo(last, window) + 1U;
+        wmma = wmma.for_window(image.count, visible);
+        used_wmma = packed && wmma.admits(kv::Form::bf16);
+        if (used_wmma) {
+            const auto status = packed_decode::launch_wmma<PackedPolicy>(args,
+                PreparedBf16CohortLaneTable{pages.selection}, image.count,
+                lane_key_splits(last, window), stream, workspace.data(), row_ws, wmma);
+            if (status != hipSuccess) return status;
+        }
+    }
     if constexpr (packed_decode::supported<PackedPolicy>) {
-        if (packed) {
+        if (packed && !used_wmma) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
                 (packed_decode::flash<PackedPolicy, PreparedBf16Args, PreparedBf16CohortLaneTable>),
                 dim3(image.count, kv_heads, lane_key_splits(image.first_position + image.count - 1U, window)),
@@ -181,7 +195,9 @@ hipError_t append_prepared_bf16_cohort(unsigned kv_heads, unsigned window, unsig
         else
             launch_prepared_bf16_cohort<Policy, Paged, kMaxCohortDecodeRows>(cohort, plan, stream, workspace.data());
     }
-    if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    if (!used_wmma) {
+        if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    }
 
     if (split) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, combine_prepared_bf16_cohort<Policy>, dim3(image.count, heads),

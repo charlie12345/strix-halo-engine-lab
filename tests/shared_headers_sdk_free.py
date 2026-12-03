@@ -80,6 +80,7 @@ NATIVE_HEADERS = {
     "src/attn_core/recurrent_gated_rms.hpp",
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/prepared_gqa_residual_hip.hpp",  # HIP launch of the lane post convolution with the residual add.
+    "src/attn_core/hip_decode_wmma.hpp",  # HIP WMMA decode / verify attention body and its launch.
     "src/core/row_weight_activations.hpp",  # CUDA/HIP body of the W8A8 per-row activation quantizer.
     "src/moe_core/hip_microscaled_wmma.hpp",  # HIP register-fed wave32 WMMA body of grouped microscaled MoE.
     "src/attn_core/select.hpp",
@@ -119,6 +120,8 @@ NATIVE_HEADERS = {
     "src/core/hc_lane_chain.hpp",
     "src/core/hc_packed_rows.hpp",
     "src/core/hip_bf16_embedding_rows.hpp",
+    "src/core/hip_block_arrival.hpp",  # HIP block-arrival counters of the grouped microscaled MoE kernels.
+    "src/core/microscaled_pretile.hpp",  # host N128 pretile plan + its HIP staging body (__HIPCC__ only).
     "src/core/hip_host_ready.hpp",
     "src/core/hip_row_compaction.hpp",  # HIP staging copies of the tensor-parallel state compaction.
     "src/core/hip_screened_head.hpp",

@@ -1039,6 +1039,38 @@ void served_local_groups() {
     }
 }
 
+void prefill_group_geometry() {
+    namespace sv = strix::serve;
+    using PairSlot = pr::PairSlot<LeadDevice, MemLink>;
+    constexpr std::uint32_t slots = 8U, rows = 350U, context = 512U;
+    LeadDevice lead;
+    MemLink link(std::make_shared<Channel>(), std::make_shared<Channel>());
+    pr::LeadRequest request;
+    sv::FixedKvCohort<PairSlot> pair(std::make_unique<PairSlot>(lead, link, request, false), context, pr::kVerifyRows, 1U);
+    const auto refusal = pair.prompt_group_capacity();
+    check(refusal.members == 0U && std::string_view(refusal.reason) == "ernie-pair-single-prompt-executor",
+          "ERNIE pair advertises the executor's single-prompt limit");
+
+    using LocalSlots = pr::LocalSlots<CohortDevice>;
+    CohortDevice device(slots);
+    pr::Settings settings;
+    settings.context = context;
+    auto local = std::make_unique<LocalSlots>(device, settings, slots, pr::FollowerDraft{});
+    sv::FixedKvCohort<LocalSlots> cohort(std::move(local), context, pr::kServeRows, slots);
+    auto policy = sv::PrefillGroupPolicy::from_env([](std::string_view name) {
+        return name == "STRIX_SERVE_PREFILL_GROUP_ROWS" ? std::string("8192") : std::string{};
+    }, sv::PrefillGroupPolicy::Mode::automatic, pr::kMaxRows + 1U);
+    std::array<sv::GroupCandidate, slots> candidates{};
+    for (std::uint32_t slot = 0; slot < slots; ++slot)
+        candidates[slot] = {slot, rows, slot, cohort.prompt_route_class(rows)};
+    const auto capacity = cohort.prompt_group_capacity();
+    check(sv::plan_prefill_group(candidates, policy, {}, 1.0, capacity).size() == slots,
+          "ERNIE single-rank groups eight 350-row prompts at a budget of 8192");
+    policy.max_rows = sv::PrefillGroupPolicy::kDefaultMaxRows;
+    check(sv::plan_prefill_group(candidates, policy, {}, 1.0, capacity).size() == 1U,
+          "ERNIE single-rank keeps the default group budget");
+}
+
 void served_concurrency() {
     namespace sv = strix::serve;
     using Slots = pr::LocalSlots<CohortDevice>;
@@ -1288,6 +1320,7 @@ int main() {
         options();
         native_rank_layout();
         served_local_groups();
+        prefill_group_geometry();
         served_concurrency();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

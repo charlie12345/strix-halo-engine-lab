@@ -161,29 +161,60 @@ struct Nvfp4Bf16SignedTable {
     }
 };
 
-// PackedOperand<Format>::decode_bf16(tile, out): the eight packed BF16 words of one 16-value tile (word p holds values
-// 2p and 2p + 1, low half first). NVFP4 tiles with a finite block and outer scale go through the block table (one build,
-// four quad lookups, two byte permutes per quad) instead of sixteen code x scale products and RNE encodes; the table
-// reproduces decode_pair bit for bit. Other tiles and formats use the operand's own decoder.
-template <class Operand>
-STRIX_NVFP4_TABLE_HD void decode_tile_bf16(const Operand& operand, const typename Operand::Tile16& tile,
-                                           std::uint32_t (&out)[8]) {
-    if constexpr (Operand::kNvfp4) {
-        const float scale = Operand::decode_scale(tile.scale_code);
-        if (Nvfp4Bf16Table::sign_symmetric(scale, operand.matrix.outer_scale)) {
-            const auto table = Nvfp4Bf16Table::build(operand, scale);
+// One immutable table per finite scale code and matrix outer scale. Callers
+// build these from resident weight metadata once, then upload them with the
+// descriptor bank. Invalid scales and nonfinite outer scales use the decoder.
+struct Nvfp4Bf16ScaleCache {
+    alignas(16) Nvfp4Bf16Table entries[0x7fU];
+
+    static Nvfp4Bf16ScaleCache build(const weight::microscaled::PackedMatrix& matrix) {
+        Nvfp4Bf16ScaleCache result{};
+        const Nvfp4Bf16Table::Operand operand{matrix};
+        if (Nvfp4Bf16Table::sign_symmetric(0.0F, matrix.outer_scale))
+            for (unsigned i = 0; i < 0x7fU; ++i)
+                result.entries[i] = Nvfp4Bf16Table::build(operand, operand.decode_scale(static_cast<std::uint8_t>(i)));
+        return result;
+    }
+};
+
+template <class Tile>
+STRIX_NVFP4_TABLE_HD void apply_nvfp4_bf16_table(const Nvfp4Bf16Table& table, const Tile& tile,
+                                               std::uint32_t (&out)[8]) {
 #if defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
 #endif
-            for (unsigned quad = 0; quad < 4U; ++quad) {
-                const auto values = table.decode_quad(std::uint32_t{tile.codes[2U * quad]} |
-                                                      (std::uint32_t{tile.codes[2U * quad + 1U]} << 8U));
-                // [low0, high0, low1, high1] and [low2, high2, low3, high3].
-                out[2U * quad] = nvfp4_table_detail::perm(values.high, values.low, 0x05010400U);
-                out[2U * quad + 1U] = nvfp4_table_detail::perm(values.high, values.low, 0x07030602U);
-            }
+    for (unsigned quad = 0; quad < 4U; ++quad) {
+        const auto values = table.decode_quad(std::uint32_t{tile.codes[2U * quad]} |
+                                              (std::uint32_t{tile.codes[2U * quad + 1U]} << 8U));
+        out[2U * quad] = nvfp4_table_detail::perm(values.high, values.low, 0x05010400U);
+        out[2U * quad + 1U] = nvfp4_table_detail::perm(values.high, values.low, 0x07030602U);
+    }
+}
+
+// The ordinary grouped paths build the table on demand.
+template <class Operand>
+STRIX_NVFP4_TABLE_HD void decode_tile_bf16(const Operand& operand, const typename Operand::Tile16& tile,
+                                         std::uint32_t (&out)[8]) {
+    if constexpr (Operand::kNvfp4) {
+        const float scale = Operand::decode_scale(tile.scale_code);
+        if (Nvfp4Bf16Table::sign_symmetric(scale, operand.matrix.outer_scale)) {
+            apply_nvfp4_bf16_table(Nvfp4Bf16Table::build(operand, scale), tile, out);
             return;
         }
+    }
+    operand.decode_bf16(tile, out);
+}
+
+template <class Operand>
+STRIX_NVFP4_TABLE_HD void decode_tile_bf16(const Operand& operand, const typename Operand::Tile16& tile,
+                                         std::uint32_t (&out)[8], const Nvfp4Bf16ScaleCache* cache) {
+    if constexpr (Operand::kNvfp4) {
+        if (cache && tile.scale_code < 0x7fU && Nvfp4Bf16Table::sign_symmetric(0.0F, operand.matrix.outer_scale)) {
+            apply_nvfp4_bf16_table(cache->entries[tile.scale_code], tile, out);
+            return;
+        }
+    } else {
+        (void)cache;
     }
     operand.decode_bf16(tile, out);
 }

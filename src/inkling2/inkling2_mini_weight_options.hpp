@@ -46,13 +46,13 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
     namespace formats = model_data::inkling2_mini::weights::tensor_formats;
     using lowprec::tensor_weight;
     const auto incumbent = profile::resolve_tensor_weights(tier,
-        {kMiniTensorHead, kMiniTensorAttention, kMiniTensorDraft, kMiniTensorW8A8},
+        {kMiniTensorHead, kMiniTensorAttention, kMiniTensorDraft, kMiniTensorW8A8, kMiniWideBf16Head},
         {tensor_weight(hip ? formats::hip::head : formats::cuda::head),
          tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
          tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),
          tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip);
     return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft,
-                                    kMiniTensorAttentionSchedule);
+        kMiniTensorAttentionSchedule, {kMiniW6TiledAttention, kMiniW6DraftSplitK4, kMiniW6DraftHead, hip});
 }
 
 struct MiniWeightOptions {
@@ -91,18 +91,6 @@ inline bool mini_cuda_sp4_qualification(const MiniWeightOptions& options) noexce
            weight::same_id(options.qualify->id, weight::kAttentionHeadSP4TPolicy.id);
 }
 
-
-// A fixed decode image belongs to the whole instance. The legacy width-banded image keeps its existing policy.
-inline constexpr bool mini_compact_weight_pass(bool compact, bool bf16, bool request_enabled, bool fixed_decode,
-                                               MiniAppendKind kind, unsigned rows, unsigned cohort_rows = 0U) {
-    if (fixed_decode) return kind != MiniAppendKind::prefill;
-    if (!compact || !request_enabled) return false;
-    if (!bf16) return true;
-    if (cohort_rows != 0U)
-        return mini_lowbit_receipt_width(cohort_rows) && mini_lowbit_receipt_width(rows);
-    return kind == MiniAppendKind::verify ||
-           (kind == MiniAppendKind::decode && mini_lowbit_receipt_width(rows));
-}
 
 inline bool mini_lowbit_storage(weight::FormatId f) {
     return f == weight::kQ4G64WeightStorage || f == weight::kQ6G64WeightStorage || f == weight::kSP4TWeightStorage;
@@ -828,13 +816,6 @@ inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "h
 // models/inkling2-mini.toml [drafter.policy] probe_drafts (spec::ArmSelectorConfig::probe_drafts), every backend.
 inline constexpr bool kMiniProbeDrafts = model_data::inkling2_mini::drafter::policy::probe_drafts;
 
-// The backend's measured live-lane limit (models/inkling2-mini.toml [drafter.policy.lane_max_live]), capped by the cohort.
-[[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {
-    namespace row = model_data::inkling2_mini::drafter::policy::lane_max_live;
-    const auto cap = static_cast<std::uint32_t>(hip ? row::hip : row::cuda);
-    return lanes < cap ? lanes : cap;
-}
-
 // SCL defaults (off; --scl / STRIX_SCL turn it on): the model TOML's [quality.adaptive] row, one value for the command
 // line and the server resolvers (quality::scl::resolve over it on both).
 [[nodiscard]] inline quality::scl::Params mini_scl_defaults() {
@@ -978,11 +959,13 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
 
 // The command line's resolution never runs the served route lever (its own route is the command line's): an explicit
 // request stays visible as `requested` with the reason, and its effective value is the builtin, so the native summary,
-// qualification and fingerprint carry no server-only setting (mini_served_route_cli_line prints the request).
-inline void mini_cli_decline_served_route(profile::Resolution& tier) {
+// qualification and fingerprint carry no server-only setting. The decode gate
+// binds the register WMMA arm to measure its expert arithmetic with route replay.
+inline void mini_cli_decline_served_route(profile::Resolution& tier, bool register_gate = false) {
     for (auto& entry : tier.entries) {
         if (!entry.lever || (entry.lever->name != kMiniServedCliRoute && entry.lever->name != kMiniWideGroupedMoe))
             continue;
+        if (entry.lever->name == kMiniWideGroupedMoe && register_gate && entry.value == "wmma") continue;
         if (entry.value == entry.lever->builtin && entry.requested.empty()) continue;
         if (entry.requested.empty()) entry.requested = entry.value;
         entry.value = std::string(entry.lever->builtin);

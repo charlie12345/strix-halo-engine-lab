@@ -73,11 +73,14 @@
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
         namespace dense = attn_core::dense;
+        const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
+        const auto attention_wmma = hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill,
+            cohort && cohort->independent_queries);
         const auto& front_kv = visits.front().state.kv;
         const bool cohort_capture = programs_.cohort_capturing();
         const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
         const auto* indirect = programs_.active_window_lanes() ? programs_.active_window_lanes() :
-            (programs_.active_cohort_lanes() && (cohort_capture || paged_bf16) ? &*programs_.active_cohort_lanes() : nullptr);
+            (cohort_capture || paged_bf16 ? cohort : nullptr);
         const auto host_attention_positions = [&] {
             return !step && !device_position && !programs_.active_window_lanes() && !cohort_capture;
         };
@@ -120,7 +123,8 @@
                 operand_image},
                  chunk_a4w4_ ? &a4w4_ : nullptr},
             gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
-            tensor_layer, tensor_workspace, sp4_split_k};
+            tensor_layer, tensor_workspace, sp4_split_k,
+            compact_weight_format() == serve::ResidentCompactWeights::sp4_dense};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -128,18 +132,18 @@
             if (group.kv_pages)
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
-                    failure, stream_, attention_partials_.span(), {cache.keys, cache.values, *group.kv_pages});
+                    failure, stream_, attention_partials_.span(), {cache.keys, cache.values, *group.kv_pages}, attention_wmma);
             if (!group.state.kv.pages && share_kv(group))
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
-                    failure, stream_, attention_partials_.span());
+                    failure, stream_, attention_partials_.span(), {}, attention_wmma);
             const auto launch = [&](const auto& window) {
                 const auto window_splits = key_splits(window);
                 if (group.state.kv.pages)
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
-                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written);
+                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
-                    workspace(window_splits), window_splits, device_position, kv_write.written);
+                    workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.
@@ -167,7 +171,7 @@
             image.count = rows;
             return attn_core::dense::append_prepared_bf16_lanes<detail::MiniHipAttentionPolicy>(
                 kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image, lanes_, zero_padding_.data(),
-                failure, stream_, attention_partials_.span());
+                failure, stream_, attention_partials_.span(), attention_wmma);
         };
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
             const auto paged = bind_paged_lanes(lanes, !indirect);
@@ -188,20 +192,20 @@
                         kKvHeads, window, kRelativeExtent, packed,
                         dense::PreparedPagedStepLanes{indirect->lanes, indirect->plane(kResidentLaneKeys, kv.pages.blocks),
                             kv.pages, kv.slots, kv.wrapped},
-                        kv.form, zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits));
+                        kv.form, zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits, attention_wmma));
                     return;
                 }
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kResidentLaneKeys, kv.keys), indirect->plane(kResidentLaneValues, kv.values),
-                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
+                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span(), 0U, attention_wmma));
                 return;
             }
             if (!paged.host.empty()) {
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
                 check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), paged.host,
-                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span(), paged.device));
+                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span(), paged.device, attention_wmma));
                 return;
             }
             if (decode_lanes || verify_lanes) {
@@ -239,7 +243,7 @@
         // projection groups as one grouped rows call before preparation consumes the images.
         // Resident Q8_0 weights use the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !lowbit_chunk_ && !integer_dense && !tensor_layer) {
+            if (rows_profile_ && rows == 1U && !lowbit_chunk() && !integer_dense && !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     {native, rows, *rows_profile_,
                      rows_split_scratch_ ? rows_split_scratch_->span() : std::span<float>{}}, adapter.null_applications};
@@ -248,6 +252,8 @@
             return body(adapter);
         };
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
+        auto* attended_bf16 = reinterpret_cast<std::uint16_t*>(attended);
+        bool direct_bf16 = false;
         const ResidentCohortLanes* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
         if (cohort && device_position) throw std::logic_error("Inkling 2 Mini: lane mode inside a one-row step capture");
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -275,8 +281,12 @@
                     return;
                 }
                 const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
-                    replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U};
-                check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
+                    replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U,
+                    step_attention_split_.launch()};
+                const auto planning = step_attention_split_.planning(
+                    replay->attention_requests, replay->attention_full_window, attended_bf16);
+                check(enqueue_mini_cuda_attention_step_lanes(
+                    visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16));
                 return;
             }
             if (const auto paged = bind_paged_lanes(lanes); !paged.host.empty()) {
@@ -318,7 +328,8 @@
             }
             auto packed = image_of(lanes.front(), 0U);
             packed.count = static_cast<unsigned>(base);
-            check(enqueue_mini_cuda_attention_lanes(visit, packed, lane_scratch_, stream_, failure));
+            check(enqueue_mini_cuda_attention_lanes(
+                visit, packed, lane_scratch_, stream_, failure, cuda_decode_lanes_, step_attention_split_.multiprocessors()));
         };
 #endif
         prep_groups_.clear();
@@ -328,9 +339,6 @@
                                         group.state.history[0].data(), group.state.history[1].data(),
                                         tape_rows(group.state.tape[0]), tape_rows(group.state.tape[1])});
         }
-#if defined(__HIPCC__)
-        const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
-#endif
         std::optional<attn_core::PreparedGqaStepLanes> prep_step;
         if (cohort) {
             const auto& front = visits.front().state;
@@ -373,7 +381,8 @@
             if (!adapter.null_applications && ((single && can_project(*single)) || projected_group)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
                     projected{{{{{{stream_}, prepared_round_fold_}, operand_image}}, chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
-                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k};
+                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k,
+                              adapter.sp4_batched};
                 check(prepare(projected));
                 if (single) {
                     check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
@@ -464,6 +473,12 @@
                 check(*tailed);
                 attention_tail_ran_ = true;
             } else
+#else
+            if (direct_bf16) {
+                check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
+                    adapter, rows, weights.projection(MiniAttentionProjection::output), attended_bf16, prep.gate_logits,
+                    gated, output.data(), weights.output_row_bytes));
+            } else
 #endif
             check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                 adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
@@ -476,7 +491,7 @@
         };
         if (tensor_layer) {
             enqueue(tensor_weights_->attention(weights_, visit, lag));
-        } else if (weights_.compact() && lowbit_chunk_ && !integer_dense) {
+        } else if (weights_.compact() && lowbit_chunk() && !integer_dense) {
             auto weights = weights_.compact_attention(visit.physical_layer);
             weights.key_convolution = lag;
             weights.value_convolution = lag + kKvWidth * kConvTaps;

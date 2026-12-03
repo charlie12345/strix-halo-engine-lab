@@ -1,5 +1,6 @@
 #include "strix/spec/block/block_drafter.hpp"
 
+#include "strix/env_flags.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
@@ -30,6 +31,10 @@ BlockDrafter::BlockDrafter(BlockConfig config, ChainDrafter* chain)
         throw std::invalid_argument("block drafter: max_block must be within the arbiter windows");
     if (config_.chain_max_k < 1 || config_.chain_max_k > ext_.size())
         throw std::invalid_argument("block drafter: chain_max_k in 1..16");
+    if (!config_.fixed_chain_ms.empty() &&
+        (!config_.fixed_costs || config_.fixed_chain_ms.size() < config_.chain_max_k ||
+         std::ranges::any_of(config_.fixed_chain_ms, [](double ms) { return !std::isfinite(ms) || ms <= 0.0; })))
+        throw std::invalid_argument("block drafter: fixed chain prices must cover all draft depths");
     if (config_.copy) proposer_.emplace(config_.proposer);
     if (!config_.clock_ms) config_.clock_ms = [] {
         using clock = std::chrono::steady_clock;
@@ -72,6 +77,7 @@ void BlockDrafter::set_row_rule(const RowRule& rule) {
 
 double BlockDrafter::chain_ms(std::uint32_t steps) const {
     steps = std::clamp<std::uint32_t>(steps, 1, chain_steps_cap);
+    if (steps <= config_.fixed_chain_ms.size()) return config_.fixed_chain_ms[steps - 1U];
     if (config_.fixed_costs && !chain_seeded_)
         return config_.chain_seed_flush_ms + config_.chain_seed_step_ms * double(steps - 1);
     if (chain_w_[steps] > 0.0) return chain_ms_[steps];
@@ -133,7 +139,7 @@ static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
     return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
 }
 
-BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
+BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft_arm) {
     Plan plan;
     auto& b = plan.block;
     if (params.remaining == 0 || params.max_rows == 0) {
@@ -145,7 +151,7 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
     else proposal_.tokens.clear();
     StepInput in;
     in.lookup = config_.copy ? &proposal_ : nullptr;
-    const bool use_chain = chain_ && config_.chain && !chain_->defer_draft();
+    const bool use_chain = chain_ && config_.chain && (price_draft_arm || !chain_->defer_draft());
     in.model_max_k = use_chain ? std::min(config_.chain_max_k, config_.max_block - 1) : 0;
     if (in.model_max_k > 0) {
         model_ms_.resize(in.model_max_k);
@@ -158,6 +164,7 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
     in.force_lookup = config_.force_lookup;
     in.live_lanes = params.live_lanes;
     in.content = params.content;
+    in.price_draft_arm = price_draft_arm;
     b.decision = arbiter_.decide(in);
     const auto& d = b.decision;
     b.source = d.source;
@@ -208,6 +215,13 @@ ChainDrafter& BlockDrafter::prepare_chain(const Plan& plan, const StepParams& pa
     return *chain_;
 }
 
+double BlockDrafter::modeled_pass_ms(const Block& block, std::uint64_t context) const {
+    if (arbiter_.config().fixed_verify_ms.empty()) return 0.0;
+    const auto verify = arbiter_.verify_ms(block.rows(), context);
+    const auto extra = block.decision.expected_ms - arbiter_.verify_ms(block.decision.rows, context);
+    return verify + std::max(0.0, extra);
+}
+
 Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_stop) {
     auto& b = plan.block;
     if (plan.chain_depth != 0U) {
@@ -237,7 +251,10 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
 }
 
 Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
-    auto proposed = plan(params);
+    return run(plan(params), params, launch);
+}
+
+Block BlockDrafter::run(Plan&& proposed, const StepParams& params, const PrelaunchFn* launch) {
     if (proposed.chain_depth != 0U) {
         const double t0 = now_ms();
         if (sampled_) chain_->set_first_position(params.context + 1U);
@@ -514,8 +531,10 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     }
 }
 
-void BlockDrafter::follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path) {
-    arbiter_.reset_pending();
+void BlockDrafter::follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path,
+                          bool price_draft_arm) {
+    if (price_draft_arm) arbiter_.follow_committed(emitted);
+    else arbiter_.reset_pending();
     commit(emitted);
     if (chain_) {
         if (path.empty()) chain_->accept(emitted);
@@ -633,7 +652,8 @@ StepRecord BlockSpeculator::settle(const Offer& offer, Block&& block, std::span<
     const auto emitted = greedy.first(keep);
     ++steps_;
     drafter_->observe(block, keep - 1U, verify_ms, emitted, offer.params.context);
-    if (arms_) arms_->end_pass(offer.arm, emitted, block.draft_ms + verify_ms, {}, !block.drafts.empty());
+    if (arms_) arms_->end_pass(offer.arm, emitted, block.draft_ms + verify_ms, {}, !block.drafts.empty(),
+                              drafter_->modeled_pass_ms(block, offer.params.context));
     return record(block, offer.params.context, keep - 1U, verify_ms, greedy, emitted);
 }
 
@@ -645,9 +665,17 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     if (sampled) target_.set_first_position(params.context + 1);
     StepParams p = params;
     p.tree_rows = serial_sampled ? 0 : target_.tree_rows();
-    // Several arms: this pass's drafter and the start of its wall (draft + verify + commit + the idle arms' follow).
-    const auto arm = select(p);
-    const double pass_t0 = arms_ ? arms_->now_ms() : 0.0;
+    const bool trace_arms = arms_ && [] {
+        static const bool enabled = envcfg::flag("STRIX_SPEC_ARM_TRACE", false, EnvFlagMatch::exact);
+        return enabled;
+    }();
+    // Include host planning in the fixed-price route's wall receipt.
+    const bool price_arms = arms_ && arms_->config().steady_probe_tokens != 0U && !sampled && !wide_copy_;
+    const double planning_t0 = price_arms ? arms_->now_ms() : 0.0;
+    auto steady = price_arms ? arms_->begin_steady_pass(p) : std::nullopt;
+    const auto arm = steady ? steady->arm : select(p);
+    if (steady) drafter_ = &arms_->drafter(arm);
+    const double pass_t0 = steady ? planning_t0 : arms_ ? arms_->now_ms() : 0.0;
     // Verify pre-launch: the target enqueues the verify of [anchor, host prefix, device drafts] inside the chain call,
     // before the drafted ids are read back (the host launch overlaps the GPU draft). launched_rows = its row count.
     // A tree target (p.tree_rows > 0) is not pre-launched: the drafter places sibling rows only after the chain ids are
@@ -679,8 +707,10 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
             (void)wide_copy_->begin_cycle_view(anchor_, {}, 0, sampled ? 0 : MtpContextDraftConfig{}.max_rows, acceptance);
             wide_copy_->discard_selection();
         }
-        if (!serial_sampled)
-            block = drafter_->next(p, (prelaunch_ && !sampled && p.tree_rows == 0) ? &launch : nullptr);
+        if (!serial_sampled) {
+            const auto* feed = (prelaunch_ && !sampled && p.tree_rows == 0) ? &launch : nullptr;
+            block = steady ? drafter_->run(std::move(steady->plan), p, feed) : drafter_->next(p, feed);
+        }
     }
     if (block.decision.rows == 0) {
         if (launched_rows != 0) throw std::logic_error("block speculator: verify pre-launched for an empty block");
@@ -693,6 +723,24 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     std::vector<std::uint32_t> tree_emitted;
     std::span<const std::uint32_t> emitted;
     double verify_ms = 0.0;
+    const auto finish_arm = [&](std::span<const std::uint32_t> path) {
+        if (!arms_) return;
+        const bool probe = trace_arms && arms_->probing() == arm;
+        const auto modeled_ms = drafter_->modeled_pass_ms(block, p.context);
+        arms_->end_timed_pass(arm, emitted, pass_t0, path, !block.drafts.empty(), modeled_ms);
+        if (trace_arms) {
+            const auto expected = steady && block.drafts.empty() ? 1.0 : block.decision.expected_tokens;
+            const auto price = steady && block.drafts.empty() ? drafter_->arbiter().seeded_verify_ms(1U, p.context)
+                                                               : block.decision.expected_ms;
+            std::fprintf(stderr, "strix-chained-arm-pass/v1 arm=%s context=%llu room=%u rows=%u proposed=%zu "
+                "accepted=%u emitted=%zu probe=%u source=%u draft_wall_ms=%.4f verify_commit_wall_ms=%.4f wall_ms=%.4f "
+                "offered=%u modeled_ms=%.4f steady=%u expected_tokens=%.4f price_ms=%.4f\n",
+                arms_->stats(arm).name.c_str(), static_cast<unsigned long long>(p.context), p.max_rows, block.rows(),
+                block.drafts.size(), accepted, emitted.size(), probe ? 1U : 0U, static_cast<unsigned>(block.source),
+                block.draft_ms, verify_ms, arms_->now_ms() - pass_t0, block.decision.k, modeled_ms,
+                steady ? 1U : 0U, expected, price);
+        }
+    };
     if (block.siblings == 0) {  // linear block: the original rows and commit, bitwise
         rows_.assign(1, anchor_);
         rows_.insert(rows_.end(), block.drafts.begin(), block.drafts.end());
@@ -721,7 +769,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         // The accepted drafts are equal to the target picks by construction.
         emitted = std::span(greedy_).first(accepted + 1U);
         drafter_->observe(block, accepted, verify_ms, emitted, params.context);
-        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, {}, !block.drafts.empty());
+        finish_arm({});
     } else {
         if (launched_rows != 0) throw std::logic_error("block speculator: verify pre-launched for a tree block");
         block.tree_rows(anchor_, tree_);
@@ -736,7 +784,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         emitted = tree_emitted;
         r.sibling_taken = acc.sibling;
         drafter_->observe(block, accepted, verify_ms, emitted, params.context, acc.path);
-        if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path, !block.drafts.empty());
+        finish_arm(acc.path);
     }
     if (wide_copy_) wide_copy_->finish_cycle(emitted, wide ? block.copy : 0, wide ? accepted : 0);
     r = record(block, params.context, accepted, verify_ms, greedy_, emitted, r.sibling_taken);

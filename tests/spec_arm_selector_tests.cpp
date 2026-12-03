@@ -208,6 +208,7 @@ struct Target final : sp::VerifyTarget {
 struct Chain final : sp::ChainDrafter {
     const World& w;
     double acc_a, acc_b, flat_ms, step_ms;
+    double accept_ms = 0.0;
     std::size_t split;
     std::uint64_t stream = 1, drafts = 0, accepts = 0;  // response tokens emitted (the anchor is response[0])
     Chain(const World& world, double a, double b, std::size_t s, double flat, double step)
@@ -226,8 +227,39 @@ struct Chain final : sp::ChainDrafter {
     void accept(std::span<const std::uint32_t> emitted) override {
         ++accepts;
         stream += emitted.size();
+        g_clock += accept_ms;
     }
 };
+
+void test_timed_pass_prices_idle_follow() {
+    const World world{};
+    for (const bool whole_cycle : {false, true}) {
+        Chain sidecar(world, 1.0, 1.0, 0U, 0.0, 0.0);
+        Chain block(world, 1.0, 1.0, 0U, 0.0, 0.0);
+        sidecar.accept_ms = 20.0;
+        sp::BlockConfig bc;
+        sp::BlockDrafter bundled(bc, &sidecar), challenger(bc, &block);
+        sp::ArmSelectorConfig cfg;
+        cfg.clock_ms = [] { return g_clock; };
+        cfg.first_probe = 1U;
+        cfg.probe_passes = 2U;
+        cfg.price_follower_wall = whole_cycle;
+        sp::ArmSelector selector(cfg);
+        selector.add(bundled, "sidecar");
+        selector.add(challenger, "block");
+        constexpr std::array<std::uint32_t, 3> tokens{11U, 12U, 13U};
+        for (const auto expected : {0U, 1U, 1U}) {
+            const auto arm = selector.begin_pass();
+            AS_CHECK(arm == expected, "measure each contender before choosing");
+            const auto start = selector.now_ms();
+            g_clock += 20.0;
+            selector.end_timed_pass(arm, std::span(tokens).first(arm == 0U ? 2U : 3U), start, {}, true);
+        }
+        AS_CHECK(selector.stats(1U).ms == (whole_cycle ? 80.0 : 40.0), "attribute idle-arm work to the selected pass");
+        AS_CHECK(selector.active() == (whole_cycle ? 0U : 1U), "select by emitted tokens per measured cycle");
+        AS_CHECK(sidecar.accepts == 2U && block.accepts == 1U, "both policies update the idle arm once per pass");
+    }
+}
 
 void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
     World w;
@@ -909,7 +941,179 @@ void test_declared_probe_prices() {
     AS_CHECK(choose(true, true, 100.0, 2U) == 1U, "the affordable shallow width opens when the incumbent slows");
 }
 
+void test_calibrated_arm_selection() {
+    const auto run = [](std::array<double, 2> wall) {
+        sp::ArmSelectorConfig cfg;
+        cfg.first_probe = 1U;
+        cfg.probe_passes = cfg.probe_passes_max = 2U;
+        sp::ArmSelector selector(cfg);
+        selector.add("base");
+        selector.add("challenger");
+        std::vector<std::size_t> arms;
+        const std::uint32_t tokens[] = {7U, 8U};
+        for (auto pass = 0U; pass < 10U; ++pass) {
+            const auto arm = selector.begin_pass();
+            arms.push_back(arm);
+            selector.end_pass(arm, tokens, wall[arm], {}, true, arm == 0U ? 24.0 : 20.0);
+        }
+        AS_CHECK(selector.active() == 1U, "calibrated challenger wins");
+        AS_CHECK(selector.stats(1U).ms == wall[1U] * static_cast<double>(selector.stats(1U).passes),
+                 "telemetry still records the actual wall");
+        return arms;
+    };
+    AS_CHECK(run({1.0, 1000.0}) == run({1000.0, 1.0}), "wall noise cannot steer calibrated arms");
+}
+
+void test_calibrated_padded_depths() {
+    sp::ArbiterConfig cfg;
+    cfg.windows = {1U, 4U, 8U};
+    cfg.fixed_verify_ms = {25.0, 26.0, 28.0, 30.0, 45.0, 46.0, 47.0, 48.0};
+    cfg.model_position_prior = {0.92, 0.1, 0.1};
+    sp::Arbiter arbiter(cfg);
+    arbiter.set_probe(true);
+    const std::array draft{2.0, 20.0, 33.0};
+    sp::StepInput input;
+    input.model_max_k = 3U;
+    input.model_draft_ms = draft;
+    auto decision = arbiter.decide(input);
+    AS_CHECK(decision.k == 1U && decision.rows == 4U && decision.expected_ms == 32.0 && !decision.probe,
+             "all draft depths in a shared physical bucket compete at their own draft price");
+    const std::array unaffordable{40.0, 45.0, 50.0};
+    input.model_draft_ms = unaffordable;
+    decision = arbiter.decide(input);
+    AS_CHECK(decision.source == sp::Source::serial && decision.rows == 1U,
+             "a probe cannot force a calibrated model depth below the serial return");
+    const std::uint32_t emitted[] = {7U, 8U};
+    arbiter.observe({sp::Source::model, 0U, 3U, 1U, 4U, 1234.0, 5678.0}, emitted);
+    AS_CHECK(arbiter.survival(sp::Source::model, 0U, 1U) > 0.92 &&
+             arbiter.survival(sp::Source::model, 0U, 2U) < 0.1 &&
+             arbiter.survival(sp::Source::model, 0U, 3U) == 0.1 && arbiter.verify_ms(4U) == 30.0,
+             "learn one accept and the first rejection, with later positions censored and time ignored");
+}
+
+void test_steady_arm_reprobe() {
+    const World world{};
+    Chain sidecar(world, 1.0, 1.0, 0U, 0.0, 0.0), block(world, 1.0, 1.0, 0U, 0.0, 0.0);
+    sp::BlockConfig bc;
+    bc.max_block = 5U;
+    bc.copy = false;
+    bc.fixed_costs = true;
+    bc.chain_max_k = 4U;
+    bc.arbiter.windows = {1U, 2U, 3U, 4U, 5U};
+    bc.arbiter.fixed_verify_ms = {25.0, 30.0, 35.0, 40.0, 45.0};
+    bc.fixed_chain_ms = {5.0, 5.0, 5.0, 5.0};
+    bc.arbiter.model_position_prior = {0.8, 0.65, 0.05, 0.05};
+    sp::BlockDrafter bundled(bc, &sidecar);
+    bc.arbiter.model_position_prior = {0.91, 0.90, 0.85, 0.80};
+    sp::BlockDrafter parallel(bc, &block);
+    bc.copy = true;
+    sp::BlockDrafter lookup(bc);
+    sp::ArmSelectorConfig config;
+    config.steady_probe_tokens = 9U;
+    sp::ArmSelector selector(config);
+    selector.add(bundled, "bundled");
+    selector.add(parallel, "block");
+    selector.add(lookup, "lookup");
+    sp::StepParams params;
+    params.context = 4000U;
+    params.remaining = params.max_rows = 5U;
+    const std::array<std::uint32_t, 4> ids{11, 12, 13, 14};
+
+    params.live_lanes = 2U;
+    AS_CHECK(!selector.begin_steady_pass(params), "a wide decode keeps its existing arm scheduler");
+    params.live_lanes = 1U;
+    params.tree_rows = 5U;
+    AS_CHECK(!selector.begin_steady_pass(params), "a tree decode keeps its existing arm scheduler");
+    params.tree_rows = 0U;
+    auto turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 1U && turn->plan.chain_depth == 4U && selector.probing() == sp::ArmSelector::kNone,
+             "start at the best prior and its optimal depth, regardless of registration order");
+    selector.end_pass(turn->arm, std::span(ids).first(1U), 9999.0, {}, false);
+    ++params.context;
+    AS_CHECK(selector.exits() == 1U && selector.rate(1U) == 1.0 / 25.0,
+             "an empty draft immediately takes the plain price");
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 0U && turn->plan.chain_depth == 2U && selector.probing() == sp::ArmSelector::kNone,
+             "an empty offer hands the next pass to the other drafter");
+    selector.end_pass(turn->arm, std::span(ids).first(3U), 0.1);
+    params.context += 3U;
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 1U && turn->plan.chain_depth == 4U && selector.probing() == 1U,
+             "a previously profitable drafter can recover after a transient empty offer");
+    selector.end_pass(turn->arm, ids, 300.0);
+    params.context += ids.size();
+    for (unsigned pass = 0U; pass < 2U; ++pass) {
+        turn = selector.begin_steady_pass(params);
+        AS_CHECK(turn && turn->arm == 1U && selector.probing() == sp::ArmSelector::kNone,
+                 "wait for the losing arm's nine-token budget");
+        selector.end_pass(turn->arm, ids, 9999.0);
+        params.context += ids.size();
+    }
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 0U && turn->plan.chain_depth == 2U && selector.probing() == 0U,
+             "revisit the losing arm at its modeled optimum after crossing nine committed tokens");
+    selector.end_pass(turn->arm, std::span(ids).first(3U), 0.1);
+    AS_CHECK(selector.stats(0U).probe_passes == 1U && selector.stats(1U).probe_passes == 1U &&
+             selector.stats(2U).passes == 0U, "two explicit probes with no pass wasted on empty lookup");
+}
+
+void test_steady_probe_regret() {
+    World world;
+    Chain chain(world, 1.0, 1.0, 0U, 0.0, 0.0);
+    const auto first_probe = [&](double draft_ms, double timing_noise) {
+        sp::BlockConfig config;
+        config.max_block = 2U;
+        config.chain_max_k = 1U;
+        config.copy = false;
+        config.fixed_costs = true;
+        config.arbiter.windows = {1U, 2U};
+        config.arbiter.fixed_verify_ms = {25.0, 35.0};
+        config.arbiter.model_position_prior = {0.5};
+        config.fixed_chain_ms = {draft_ms};
+        sp::BlockDrafter plain(config), challenger(config, &chain);
+        sp::ArmSelectorConfig policy;
+        policy.steady_probe_tokens = 128U;
+        policy.steady_probe_regret = true;
+        sp::ArmSelector selector(policy);
+        selector.add(plain, "plain");
+        selector.add(challenger, "challenger");
+        sp::StepParams params;
+        params.remaining = params.max_rows = 2U;
+        const std::uint32_t token = 7U;
+        for (; params.context < 256U; ++params.context) {
+            const auto turn = selector.begin_steady_pass(params);
+            AS_CHECK(turn.has_value(), "a calibrated singleton has a priced pass");
+            if (!turn) return params.context;
+            if (turn->arm != 0U) return params.context;
+            selector.end_pass(turn->arm, std::span(&token, 1U), timing_noise, {}, false);
+        }
+        return params.context;
+    };
+    AS_CHECK(first_probe(4.5, 1000.0) == 32U && first_probe(4.5, 0.01) == 32U,
+             "a close candidate waits for credit and is indifferent to request wall time");
+    AS_CHECK(first_probe(42.5, 0.01) == 256U,
+             "a candidate whose expected regret exceeds the budget stays off");
+}
+
+void test_steady_position_evidence() {
+    sp::ArbiterConfig config;
+    config.separate_model_positions = true;
+    config.model_position_prior.assign(12U, 0.5);
+    sp::Arbiter arbiter(config);
+    std::array<std::uint32_t, 9> ids{};
+    arbiter.observe({sp::Source::model, 0U, 12U, 8U, 13U, 0.0, 0.0}, ids);
+    AS_CHECK(arbiter.survival(sp::Source::model, 0U, 8U) > 0.5 &&
+             arbiter.survival(sp::Source::model, 0U, 9U) < 0.5 &&
+             arbiter.survival(sp::Source::model, 0U, 10U) == 0.5,
+             "a verified rejection updates only its position past the shallow depth classes");
+}
+
 int main() {
+    test_calibrated_arm_selection();
+    test_calibrated_padded_depths();
+    test_steady_arm_reprobe();
+    test_steady_probe_regret();
+    test_steady_position_evidence();
     test_plain_skip_schedule();
     test_config_refused();
     test_external_window_selection();
@@ -933,6 +1137,7 @@ int main() {
     test_retirement();
     test_retired_follow();
     test_probe_drafts();
+    test_timed_pass_prices_idle_follow();
     test_reprobe_after_plain_base();
     test_reprobe_after_cold_demotion();
     test_backoff_after_incomplete_probe();

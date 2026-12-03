@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cmath>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -30,7 +31,8 @@ namespace strix::test {
 inline void tensor_projection_fixture(lowprec::TensorWeight format, device::native::Stream stream,
                                       bool activation8 = false,
                                       lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
-                                      unsigned k = 1152U, bool candidate = false, bool local_split = false) {
+                                      unsigned k = 1152U, bool candidate = false, bool local_split = false,
+                                      bool fixed_cuda_a16 = false) {
     namespace lp = lowprec;
     namespace rp = lp::resident_projection;
     namespace gpu = device::native;
@@ -41,7 +43,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         return static_cast<float>(static_cast<int>(col % 3U) - 1) *
             static_cast<float>(1U << ((col / 3U) % 3U)) * 0.5F;
     };
-    const bool varied = schedule == lp::TensorSchedule::w6_attention_output;
+    const bool tiled_candidate = lp::tensor_hip_tiled_w6(schedule);
+    const bool varied = schedule == lp::TensorSchedule::w6_attention_output || tiled_candidate;
     const auto group_weight = [](unsigned j) {
         return static_cast<float>(static_cast<int>(j % 7U) - 3) * ((j / 32U) % 2U == 0U ? 0.5F : 1.0F);
     };
@@ -71,27 +74,51 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // On CUDA this makes nine output tiles enough for the CTA-local reducer.
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
-    auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule, std::nullopt, candidate);
+    auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
+                                 std::nullopt, candidate, fixed_cuda_a16);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
-    const bool native = candidate && a8 == lp::TensorActivation::e4m3_row;
+    const bool native = !fixed_cuda_a16 && candidate && a8 == lp::TensorActivation::e4m3_row;
+    const bool automatic_fp8 = !fixed_cuda_a16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
+    const bool wide_a8 = native || automatic_fp8 || (activation8 && !fixed_cuda_a16);
     if (image->activation(16U) != (native ? a8 : lp::TensorActivation::bf16) ||
-        image->activation(17U) != (activation8 ? a8 : lp::TensorActivation::bf16))
+        image->activation(17U) != (wide_a8 ? a8 : lp::TensorActivation::bf16))
         throw std::runtime_error("tensor projection selected the wrong activation format");
     if (schedule == lp::TensorSchedule::w6_attention_output) {
         const auto small_splits = k % 128U == 0U ? 4U : 1U;
         if (image->splits(16U) != small_splits || image->splits(17U) != (candidate ? small_splits : 1U))
             throw std::runtime_error("packed output fixture bound the wrong live split-K plan");
+    } else if (tiled_candidate) {
+        const auto splits = schedule == lp::TensorSchedule::w6_draft_split_k4 && k % 128U == 0U ? 4U : 1U;
+        if (image->matrix().storage != lp::w6::kTiledStorage || image->splits(1U) != splits ||
+            image->splits(64U) != splits)
+            throw std::runtime_error("tiled W6 fixture bound the wrong layout or split-K plan");
     } else if (k >= 1024U && device.units > 3U && image->splits() <= 1U) {
         throw std::runtime_error("tensor projection fixture did not bind split-K");
     }
     rp::WorkspaceShape shape;
-    const unsigned max_projection_rows = candidate ? std::min(m, lp::kTensorProjectionMaxRows) : m;
+    const unsigned max_projection_rows = candidate || automatic_fp8 ? std::min(m, lp::kTensorProjectionMaxRows) : m;
     image->include_workspace(shape, max_projection_rows);
+    const rp::Image* other_image = image.get();
 #if defined(__HIPCC__)
+    std::unique_ptr<rp::Image> narrow_image;
     const bool tiled = image->matrix().storage == lp::w6::kTiledStorage;
-    const std::array<const rp::Image*, 2U> images{image.get(), image.get()};
+    if (tiled_candidate) {
+        constexpr unsigned narrow_outputs = 11U;
+        weight::Slice narrow_source;
+        if (!weight::subslice(slice, {0U, std::size_t{narrow_outputs} * k * 2U}, narrow_source))
+            throw std::runtime_error("could not slice the tiled W6 panel tail fixture");
+        narrow_image = rp::Image::load(format, device, narrow_source, narrow_outputs, k, stream, false, schedule);
+        other_image = narrow_image.get();
+    }
+    const std::array<const rp::Image*, 2U> images{image.get(), other_image};
     rp::Image::include_group_workspace(shape, max_projection_rows, images);
 #endif
+    if (automatic_fp8 && !native) {
+        const auto narrow_plan = lp::row_weight_plan(16U, n, k, image->splits());
+        if (shape.activations != std::size_t{16U} * k || shape.a8_scales != lp::kTensorProjectionMaxRows ||
+            shape.partials != narrow_plan.scratch_bytes / sizeof(float))
+            throw std::runtime_error("FP8 attention wide workspace should reserve only narrow partials");
+    }
     rp::Workspace work(shape);
     std::vector<float> input(std::size_t{m} * k), output(std::size_t{m} * pitch);
     std::vector<float> raw_output(output.size());
@@ -153,7 +180,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             }
         }
     }
-    if (!candidate) return;
+    if (!candidate && !automatic_fp8 && !tiled_candidate && !fixed_cuda_a16) return;
     // Exercise the arithmetic order with cancellation and values that do not
     // lie on the BF16 or E4M3 grids. Reuse the same workspace across widths.
     std::uint32_t seed = 0xffc2472cU;
@@ -162,22 +189,39 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         value = static_cast<float>(static_cast<int>(seed >> 14U) - 131072) / 131072.0F;
     }
     gpu::copy(x.data(), input.data(), input.size() * sizeof(float), gpu::host_to_device, stream);
-    std::vector<float> wide_reference;
-    for (const auto rows : {64U, 1U, 32U, 8U, 32U, 64U, 1U}) {
+    const bool width_banded = automatic_fp8 && !native;
+    const auto reference_index = [width_banded](unsigned rows) {
+        return width_banded && rows <= lp::kTensorW8A16MaxRows ? 1U : 0U;
+    };
+    std::array<std::vector<float>, 2U> references;
+    for (const auto rows : {64U, 16U, 1U, 32U, 8U, 32U, 64U, 1U}) {
         gpu::check(image->project(x.data(), rows, y.data(), pitch, lp::TensorEpilogue::raw, work, stream),
                    "run attention projection width replay");
         gpu::copy(output.data(), y.data(), std::size_t{rows} * pitch * sizeof(float), gpu::device_to_host, stream);
         gpu::synchronize(stream);
-        if (wide_reference.empty()) {
-            wide_reference = output;
+        auto& reference_rows = references[reference_index(rows)];
+        if (reference_rows.empty()) {
+            reference_rows = output;
             continue;
         }
         for (unsigned row = 0U; row < rows; ++row) {
             const auto offset = static_cast<std::ptrdiff_t>(row) * pitch;
-            const auto reference = wide_reference.begin() + offset;
+            const auto reference = reference_rows.begin() + offset;
             if (!std::equal(reference, reference + n, output.begin() + offset, [](float a, float b) {
                 return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
             })) throw std::runtime_error("attention projection replay changed bits with M");
+        }
+    }
+    if (fixed_cuda_a16) {
+        for (const auto row : {7U, 16U, 31U, 32U, 63U}) {
+            gpu::check(image->project(x.data() + std::size_t{row} * k, 1U, y.data(), pitch,
+                                      lp::TensorEpilogue::raw, work, stream), "project the same activation alone");
+            gpu::copy(output.data(), y.data(), n * sizeof(float), gpu::device_to_host, stream);
+            gpu::synchronize(stream);
+            const auto first = references[0].begin() + static_cast<std::ptrdiff_t>(row) * pitch;
+            if (!std::equal(first, first + n, output.begin(), [](float a, float b) {
+                return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+            })) throw std::runtime_error("fixed CUDA A16 changed bits with row position");
         }
     }
 
@@ -187,12 +231,16 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
 #else
     constexpr unsigned group_rows = batch_rows;
 #endif
-    const gpu::Buffer<float> other(std::size_t{group_rows} * n);
+    const unsigned other_outputs = other_image->outputs();
+    const gpu::Buffer<float> other(std::size_t{group_rows} * other_outputs);
     const auto matrix = image->matrix();
-    const std::array<core::ResidentRowProjection, 2U> projections{{{matrix, n, y.data()}, {matrix, n, other.data()}}};
+    const std::array<core::ResidentRowProjection, 2U> projections{{
+        {matrix, n, y.data()}, {other_image->matrix(), other_outputs, other.data()}}};
     const auto forward = [&] {
         gpu::check(rp::dispatch<2U>(x.data(), k, batch_rows, projections,
-            [&](const weight::ResidentMatrixView&) { return image.get(); }, work, stream,
+            [&](const weight::ResidentMatrixView& view) {
+                return view.bytes.data() == matrix.bytes.data() ? image.get() : other_image;
+            }, work, stream,
             [](std::span<const core::Bf16RowProjection>) { return core::row_transforms::invalid; }),
             "run grouped attention projection");
     };
@@ -201,37 +249,38 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     for (unsigned replay = 0U; replay < 2U; ++replay)
         if (!graph.try_launch_resident(stream, batch_rows, forward))
             throw std::runtime_error("could not capture grouped attention projections");
-    std::array<float, std::size_t{batch_rows} * n> second{};
-    gpu::copy(output.data(), y.data(), sizeof(second), gpu::device_to_host, stream);
-    gpu::copy(second.data(), other.data(), sizeof(second), gpu::device_to_host, stream);
-    gpu::synchronize(stream);
-    const auto same_bits = [](float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); };
-    if (!std::equal(second.begin(), second.end(), output.begin(), same_bits))
-        throw std::runtime_error("grouped attention projection changed bits under replay");
-    for (unsigned row = 0U; row < batch_rows; ++row) {
-        const auto reference = wide_reference.begin() + static_cast<std::ptrdiff_t>(row) * pitch;
-        if (!std::equal(reference, reference + n, output.begin() + static_cast<std::ptrdiff_t>(row) * n, same_bits))
-            throw std::runtime_error("grouped attention projection changed bits from independent replay");
-    }
+    std::vector<float> second(std::size_t{group_rows} * other_outputs);
+    const auto check_group = [&](unsigned rows) {
+        gpu::copy(output.data(), y.data(), std::size_t{rows} * n * sizeof(float), gpu::device_to_host, stream);
+        gpu::copy(second.data(), other.data(), std::size_t{rows} * other_outputs * sizeof(float),
+                  gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        const auto same_bits = [](float a, float b) {
+            return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+        };
+        for (unsigned row = 0U; row < rows; ++row) {
+            const auto reference = references[reference_index(rows)].begin() + static_cast<std::ptrdiff_t>(row) * pitch;
+            if (!std::equal(reference, reference + n, output.begin() + static_cast<std::ptrdiff_t>(row) * n, same_bits) ||
+                !std::equal(reference, reference + other_outputs,
+                            second.begin() + static_cast<std::ptrdiff_t>(row) * other_outputs, same_bits))
+                throw std::runtime_error("grouped projection changed bits from independent replay");
+        }
+    };
+    check_group(batch_rows);
 #if defined(__HIPCC__)
     if (tiled) {
-        const auto status = rp::Image::project_group(x.data(), 0U, group_rows, images, projections,
-            lp::TensorEpilogue::raw, work, stream);
-        if (!status) throw std::runtime_error("tiled W6 wide group declined");
-        gpu::check(*status, "run tiled W6 wide group");
-        std::vector<float> wide_other(std::size_t{group_rows} * n);
-        const auto bytes = wide_other.size() * sizeof(float);
-        gpu::copy(wide_other.data(), other.data(), bytes, gpu::device_to_host, stream);
-        gpu::copy(output.data(), y.data(), bytes, gpu::device_to_host, stream);
-        gpu::synchronize(stream);
-        if (!std::equal(wide_other.begin(), wide_other.end(), output.begin(), same_bits) ||
-            !std::equal(wide_reference.begin(), wide_reference.begin() + n, output.begin(), same_bits))
-            throw std::runtime_error("tiled W6 wide group changed projection bits");
+        for (const unsigned rows : {17U, 32U, 33U, 64U}) {
+            const auto status = rp::Image::project_group(x.data(), 0U, rows, images, projections,
+                lp::TensorEpilogue::raw, work, stream, rows);
+            if (!status) throw std::runtime_error("tiled W6 wide group declined");
+            gpu::check(*status, "run tiled W6 wide group");
+            check_group(rows);
+        }
     }
 #endif
 }
 
-inline void projection_bench(std::string_view order, device::native::Stream stream) {
+inline void projection_bench(std::string_view order, device::native::Stream stream, bool row_w8 = false) {
     namespace lp = lowprec;
     namespace rp = lp::resident_projection;
     namespace gpu = device::native;
@@ -253,6 +302,7 @@ inline void projection_bench(std::string_view order, device::native::Stream stre
     const unsigned banks = smoke ? 1U : 20U;
     const unsigned max_rows = smoke ? 1U : 64U;
     for (const auto& [inputs, outputs, format, name] : projections) {
+        if (row_w8 && format != lp::TensorWeight::e4m3_row) continue;
         const auto cells = std::size_t{inputs} * outputs;
         const gpu::Buffer<std::uint16_t> bf16(cells * banks);
         const gpu::Buffer<float> x(std::size_t{max_rows} * inputs), y(std::size_t{max_rows} * outputs);
@@ -276,13 +326,14 @@ inline void projection_bench(std::string_view order, device::native::Stream stre
             gpu::copy(bf16.data() + bank * cells, weights.data(), bytes.size(), gpu::host_to_device, stream);
             const weight::Slice source{weight::memory_source(bytes), {0U, bytes.size()}};
             packed.push_back(rp::Image::load(format, device_caps, source, outputs, inputs, stream,
-                                            false, schedule, std::nullopt, true));
+                                            false, schedule, std::nullopt, !row_w8));
             packed.back()->include_workspace(shape, max_rows);
             gpu::synchronize(stream);
         }
         rp::Workspace workspace(shape);
-        for (const unsigned rows : {1U, 8U, 32U, 64U}) {
+        for (const unsigned rows : {1U, 8U, 16U, 17U, 32U, 64U}) {
             if (rows > max_rows) break;
+            if (!row_w8 && (rows == 16U || rows == 17U)) continue;
             for (const bool candidate : {order == "ba", order != "ba"}) {
                 const auto enqueue = [&](unsigned bank) {
                     if (candidate) {
@@ -327,7 +378,8 @@ inline void projection_bench(std::string_view order, device::native::Stream stre
     std::printf("PROJECTION_BENCH %s PASS\n", smoke ? "SMOKE" : order == "ab" ? "AB" : "BA");
 }
 
-inline void packed_head_fixture(lowprec::TensorWeight format, device::native::Stream stream, bool bench) {
+inline void packed_head_fixture(lowprec::TensorWeight format, device::native::Stream stream, bool bench,
+                                bool activation8 = false) {
     namespace lp = lowprec;
     namespace rp = lp::resident_projection;
     namespace gpu = device::native;
@@ -358,7 +410,7 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
         }
         const auto bytes = std::as_bytes(std::span<const std::uint16_t>(source));
         const weight::Slice slice{weight::memory_source(bytes), {0U, bytes.size()}};
-        return rp::Image::load(format, rp::Device::current(), slice, vocabulary, width, stream, false,
+        return rp::Image::load(format, rp::Device::current(), slice, vocabulary, width, stream, activation8,
             format == lp::TensorWeight::w6_group32 ? lp::TensorSchedule::w6_decode : lp::TensorSchedule::incumbent);
     }();
     const Screen screen(serve::packed_candidate_rows(image->matrix(), format), vocabulary, width, cap, stream, max_lanes);
@@ -382,7 +434,19 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
     rp::Workspace workspace(shape);
     core::ResidentGreedy full(max_lanes, vocabulary), screened(max_lanes, vocabulary);
 
-    for (unsigned lanes : {1U, 8U, 32U, 64U}) {
+    constexpr std::array fixture_widths{1U, 8U, 32U, max_lanes};
+#if defined(__HIPCC__)
+    std::array<unsigned, max_lanes> bench_widths;
+    std::span<const unsigned> widths = fixture_widths;
+    if (bench) {
+        std::iota(bench_widths.begin(), bench_widths.end(), 1U);
+        widths = bench_widths;
+    }
+    unsigned screen_win_prefix = 0U;
+#else
+    const auto& widths = fixture_widths;
+#endif
+    for (const unsigned lanes : widths) {
         const auto project = [&] {
             gpu::check(image->project(x.data(), lanes, y.data(), pitch, lp::TensorEpilogue::bf16_softcap,
                 workspace, stream, cap), "run full packed head");
@@ -409,7 +473,11 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
         }
         if (!bench) continue;
         const auto elapsed_us = [&](const auto& operation) {
+#if defined(__HIPCC__)
+            constexpr unsigned samples = 6U;
+#else
             constexpr unsigned samples = 12U;
+#endif
             const auto start = std::chrono::steady_clock::now();
             for (unsigned i = 0U; i < samples; ++i) operation();
             gpu::synchronize(stream);
@@ -419,10 +487,16 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
         const double b = elapsed_us(shortlist);
         const double b2 = elapsed_us(shortlist);
         const double a2 = elapsed_us(project);
+#if defined(__HIPCC__)
+        if (lanes == screen_win_prefix + 1U && b < a && b2 < a2) ++screen_win_prefix;
+#endif
         const auto name = image->matrix().storage.name;
         std::printf("packed-head %.*s lanes=%u full/screened/screened/full %.1f/%.1f/%.1f/%.1f us\n",
             static_cast<int>(name.size()), name.data(), lanes, a, b, b2, a2);
     }
+#if defined(__HIPCC__)
+    if (bench) std::printf("packed-head screen_win_prefix=%u max_lanes=%u\n", screen_win_prefix, max_lanes);
+#endif
     std::puts("PACKED_HEAD PASS");
 }
 

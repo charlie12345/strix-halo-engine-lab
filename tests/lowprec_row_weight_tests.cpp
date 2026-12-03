@@ -1,6 +1,7 @@
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/profile/tensor_weights.hpp"
 
 #include <array>
 #include <cmath>
@@ -167,6 +168,12 @@ void tensor_projection_capabilities() {
     require(lp::tensor_w8a8_activation(int8_row, cuda, lp::kTensorInt8DotMaxK) == i8 &&
             lp::tensor_w8a8_activation(int8_row, cuda, lp::kTensorInt8DotMaxK + 1U) == small,
             "W8A8 signed accumulator bound");
+    require(lp::tensor_cuda_fp8_attention(e4m3_row, attention, cuda, 2304U) &&
+            !lp::tensor_cuda_fp8_attention(e4m3_row, incumbent, cuda, 2304U) &&
+            !lp::tensor_cuda_fp8_attention(e4m3_row, attention, cuda, 2305U) &&
+            !lp::tensor_cuda_fp8_attention(e4m3_row, attention, halo, 2304U) &&
+            !lp::tensor_cuda_fp8_attention(int8_row, attention, cuda, 2304U),
+            "CUDA FP8 activation selection is specific to aligned attention");
     require(lp::tensor_projection_activation(f8, 16U) == small &&
             lp::tensor_projection_activation(f8, 17U) == f8 &&
             lp::tensor_projection_activation(i8, 64U) == i8 &&
@@ -177,6 +184,35 @@ void tensor_projection_capabilities() {
     require(lp::tensor_projection_splits(200058, 2304, 188, 32) == 1U &&
             lp::tensor_projection_splits(2304, 2304, 188, 32) == 8U &&
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");
+}
+
+void cuda_head_width_bands() {
+    using enum lp::CudaRowWeightRoute;
+    using enum lp::CudaRowWeightRole;
+    constexpr strix::profile::TensorWeights cuda{.head = lp::TensorWeight::int8_row, .cuda_head_activation8 = true};
+    constexpr strix::profile::TensorWeights all_rows{.head = lp::TensorWeight::int8_row,
+        .cuda_head_activation8 = true, .cuda_head_all_rows = true};
+    constexpr strix::profile::TensorWeights hip{.head = lp::TensorWeight::int8_row};
+    constexpr strix::profile::TensorWeights exact{};
+    require(cuda.retain_bf16_head() && !all_rows.retain_bf16_head() && !hip.retain_bf16_head(),
+            "only the banded CUDA head keeps the incumbent weights");
+    require(!cuda.tensor_head_rows(0U) && !all_rows.tensor_head_rows(0U), "zero rows have no tensor route");
+    constexpr strix::profile::TensorWeights fixed{.head = lp::TensorWeight::int8_row,
+        .cuda_head_activation8 = true, .fixed_cuda_a16 = true};
+    require(!fixed.banded_cuda_head() && !fixed.retain_bf16_head() && !fixed.head_activation8(),
+            "FAST CUDA fixed A16 binds the INT8 head without the width band");
+    for (unsigned rows : {1U, 16U, 17U, 32U, 33U})
+        require(fixed.tensor_head_rows(rows), "fixed A16 head takes one route at every width");
+    for (unsigned rows : {1U, 8U, 16U, 17U, 32U, 33U, 64U, std::numeric_limits<unsigned>::max()}) {
+        const bool wide = rows > lp::kTensorW8A16MaxRows;
+        const bool band = wide && rows <= lp::kTensorCudaHeadW8A8MaxRows;
+        require(lp::tensor_cuda_row_weight_route(dense, rows) == (wide ? w8a8 : w8a16) &&
+                lp::tensor_cuda_row_weight_route(head, rows) == (band ? w8a8 : incumbent) &&
+                lp::tensor_cuda_row_weight_route(head, rows, true) == (wide ? w8a8 : w8a16),
+                "dense and head width bands");
+        require(cuda.tensor_head_rows(rows) == band && all_rows.tensor_head_rows(rows) &&
+                hip.tensor_head_rows(rows) && !exact.tensor_head_rows(rows), "resident head admission by backend and width");
+    }
 }
 
 void nvfp4_outer_pitches() {
@@ -219,6 +255,7 @@ int main() try {
     source_and_sizes();
     plans_and_resolution();
     tensor_projection_capabilities();
+    cuda_head_width_bands();
     nvfp4_outer_pitches();
     interleaved_operands();
     return 0;

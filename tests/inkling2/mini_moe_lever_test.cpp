@@ -131,7 +131,7 @@ void test_controller_planes() {
     }
 }
 
-// The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
+// Check the shared width policy and the serving profile that exposes it.
 void test_wide_grouped_decode() {
     namespace lp = strix::lowprec;
     using enum strix::weight::microscaled::MatrixFormat;
@@ -140,11 +140,35 @@ void test_wide_grouped_decode() {
             capability.admits(strix::exec::kCohortTableMaxRows, mxfp8) &&
             !capability.admits(strix::exec::kCohortTableMaxRows + 1U, mxfp8) && !capability.admits(64U, sp3),
             "grouped BF16 decode only admits the implemented widths and weight storage");
-    const auto hip = lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151));
-    require(!hip.admits(7U, nvfp4) && hip.admits(8U, nvfp4) && hip.admits(64U, mxfp8) &&
-            !hip.admits(64U, affine4), "HIP WMMA candidate covers the declared packed formats");
+    for (const auto device : {lp::Device::rdna3, lp::Device::gfx1151}) {
+        const auto hip = lp::grouped_decode_capability(lp::capabilities(device));
+        require(!hip.shares_prefill_program() && hip.identity() == lp::kHipGroupedBf16DecodeIdentity,
+                "HIP selects grouped BF16 v2 for the separate target program");
+        for (const unsigned rows : {0U, 1U, 2U, 7U, 8U, 9U, 16U, 32U, 64U, strix::exec::kCohortTableMaxRows,
+                                    strix::exec::kCohortTableMaxRows + 1U}) {
+            const bool grouped = rows > 0U && rows <= strix::exec::kCohortTableMaxRows;
+            require(hip.admits(rows, nvfp4) == grouped && hip.admits(rows, mxfp8) == grouped &&
+                    !hip.admits(rows, affine4), "HIP selects grouped BF16 at all supported physical widths");
+            require(hip.admits_target(rows, true, false) == grouped &&
+                    hip.admits_target(rows, false, false) == grouped && !hip.admits_target(rows, false, true),
+                    "HIP binds decode, verify and commit to the same target program");
+        }
+    }
+    const lp::GroupedDecodeCapability off{};
+    require(!off.admits_target(1U, true, false) && !off.admits_target(8U, false, false) &&
+            off.shares_prefill_program(), "off leaves the packed target available");
+    require(capability.uses_target_phase(true, false) && !capability.uses_target_phase(false, false) &&
+            capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity,
+            "CUDA retains its existing candidate phase and identity");
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
+    const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
+    require(reg.register_wmma && !reg.shares_prefill_program() && reg.identity() == lp::kHipGroupedBf16DecodeIdentity &&
+            reg.admits_target(1U, true, false) &&
+            reg.admits(1U, nvfp4) && reg.admits(2U, mxfp8) &&
+            reg.admits(17U, nvfp4) && reg.admits(64U, mxfp8) && !reg.admits(0U, nvfp4) &&
+            !reg.admits(64U, sp3) && !lp::hip_register_decode_capability("gfx1150").register_wmma,
+            "register WMMA admits supported formats at target and verify widths on gfx1151");
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto args = inputs(name);
         auto baseline = profile::resolve(mini::kMiniProfile, args);
@@ -159,12 +183,25 @@ void test_wide_grouped_decode() {
             require(name == profile::Name::standard, "FAST and TURBO expose the candidate for qualification");
         }
         require(admitted == (name != profile::Name::standard), "EXACT cannot select grouped MoE by the candidate switch");
+        args.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "wmma" : nullptr;
+        };
+        bool register_admitted = false;
+        try {
+            const auto register_arm = profile::resolve(mini::kMiniProfile, args);
+            register_admitted = mini::mini_hip_register_grouped_moe(register_arm);
+            require(register_arm.fingerprint() != baseline.fingerprint(),
+                    "register WMMA has a distinct decode fingerprint");
+        } catch (const std::invalid_argument&) {
+            require(name == profile::Name::standard, "FAST and TURBO expose register WMMA for qualification");
+        }
+        require(register_admitted == (name != profile::Name::standard), "EXACT excludes register WMMA");
     }
 }
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 41U, "Inkling profile includes the pending tensor attention schedule");
+    require(mini::kMiniProfile.table.size() == 47U, "Inkling profile includes the W6 draft head");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -174,8 +211,12 @@ void test_row() {
                 mini::kMiniLevers[17].name == strix::weight::kLowBitRowsSelectLever.name,
             "existing block row retains its slot and StrixPack and both low-bit candidates are bound");
     require(mini::kMiniLevers[18].name == mini::kMiniLowBitHead, "the SP4 fixed-table head row follows rows-select");
-    const auto& split = mini::kMiniLevers[19];
-    require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
+    const auto split_row = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
+        return lever.name == mini::kMiniDecodeSplit;
+    });
+    require(split_row != mini::kMiniLevers.end(), "the CUDA decode split row is bound");
+    const auto& split = *split_row;
+    require(split.kind == profile::Kind::bit_changing &&
                 !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
             "the CUDA decode split row: bit-changing, ready in FAST and TURBO only, builtin off");
     const auto sp4 = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
@@ -1236,41 +1277,21 @@ void test_screened_head_decision() {
                 mini::mini_head_field({true, mini::MiniHeadReason::hip_binding}) == "screened hip-binding" &&
                 mini::mini_head_field({false, mini::MiniHeadReason::hip_binding}) == "full hip-binding",
             "head startup field names");
-    // The per-append pick (MiniResidentDecoder::append): under the lever a one-row decode / prefill pick without host
-    // scores runs screened; a one-row verify window (verify_top of one row) and the partial-commit replay of one kept
-    // row (commit -> append(keep == 1, no scores, verify)) keep the full head; HIP's own binding is unchanged.
-    using mini::MiniAppendKind;
-    constexpr auto lever = mini::MiniHeadReason::lever;
-    constexpr auto hip = mini::MiniHeadReason::hip_binding;
-    require(mini::mini_screened_pick(lever, true, MiniAppendKind::decode, true, false, false) &&
-                mini::mini_screened_pick(lever, true, MiniAppendKind::prefill, true, false, false),
-            "lever: decode / prefill greedy pick runs screened");
-    require(!mini::mini_screened_pick(lever, true, MiniAppendKind::verify, true, false, false),
-            "lever: one-row verify window and the keep == 1 commit replay keep the full head");
-    require(!mini::mini_screened_pick(lever, true, MiniAppendKind::verify, false, false, false) &&
-                !mini::mini_screened_pick(lever, true, MiniAppendKind::verify, true, true, false),
-            "lever: replay without a pick and multi-row verify keep the full head");
-    require(!mini::mini_screened_pick(lever, true, MiniAppendKind::decode, true, false, true) &&
-                !mini::mini_screened_pick(lever, false, MiniAppendKind::decode, true, false, false),
-            "lever: host scores or an unbuilt plane keep the full head");
-    require(mini::mini_screened_pick(hip, true, MiniAppendKind::verify, true, false, false) &&
-                !mini::mini_screened_pick(hip, false, MiniAppendKind::verify, true, false, false),
-            "HIP binding keeps its rule");
-    // The CUDA cohort pass (decode_cohort): every lane picks through the lanes form of the screened head only under the
-    // lever, with no lane reading its scores, the lanes within the plane's scratch and the BF16 head as the full head.
-    require(mini::mini_cohort_lanes_screened(false, true, lever, 8U, 8U, false) &&
-                mini::mini_cohort_lanes_screened(false, true, lever, 1U, 16U, false),
-            "cohort: unread lanes within the scratch pick screened");
-    require(!mini::mini_cohort_lanes_screened(true, true, lever, 8U, 8U, false),
-            "cohort: a lane that reads its scores keeps the full head for the pass");
-    require(!mini::mini_cohort_lanes_screened(false, true, lever, 9U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, lever, 0U, 8U, false),
-            "cohort: lanes beyond the plane's scratch (or none) keep the full head");
-    require(!mini::mini_cohort_lanes_screened(false, false, lever, 8U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, mini::MiniHeadReason::kv_slot, 8U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, hip, 8U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, lever, 8U, 8U, true),
-            "cohort: no plane, a released plane, HIP's binding or a compact head keep the full head");
+    using strix::serve::resident_screened_pick;
+    using strix::serve::resident_screened_rows;
+    require(resident_screened_pick(true, true, false, false),
+            "a built plane serves a single greedy pick, including verify and partial commit");
+    require(!resident_screened_pick(false, true, false, false) &&
+                !resident_screened_pick(true, false, false, false) &&
+                !resident_screened_pick(true, true, true, false) &&
+                !resident_screened_pick(true, true, false, true),
+            "single picks need a plane, a pick request and no score reader");
+    require(resident_screened_rows(true, false, 8U, 8U) &&
+                !resident_screened_rows(true, true, 8U, 8U) &&
+                !resident_screened_rows(false, false, 8U, 8U) &&
+                !resident_screened_rows(true, false, 9U, 8U) &&
+                !resident_screened_rows(true, false, 0U, 8U),
+            "verify and cohort windows screen within capacity only on the pick-only head");
     require(mini::mini_screen_lanes(8U, 16U) == 16U && mini::mini_screen_lanes(8U, 4U) == 8U &&
                 mini::mini_screen_lanes(0U, 0U) == 1U,
             "screen scratch serves a whole verify window and a whole cohort pass");
@@ -1454,6 +1475,89 @@ void test_startup_profile() {
             "an explicit expert image takes precedence over automatic coda");
 }
 
+void test_cuda_wide_head() {
+    using strix::serve::resident_cuda_mma_head_outputs;
+    using strix::serve::resident_logit_pitch;
+    require(resident_cuda_mma_head_outputs(2304U, 200058U, 201024U) == 200064U &&
+                resident_cuda_mma_head_outputs(2304U, 200064U, 200064U) == 200064U &&
+                resident_cuda_mma_head_outputs(2304U, 200058U, 200063U) == 0U &&
+                resident_cuda_mma_head_outputs(2308U, 200058U, 201024U) == 0U &&
+                resident_cuda_mma_head_outputs(0U, 0U, 0U) == 0U &&
+                resident_cuda_mma_head_outputs(32U, UINT32_MAX, UINT32_MAX) == 0U,
+            "CUDA tiles the physical vocabulary only when resident rows and K allow it");
+    require(resident_logit_pitch(false, 2304U, 200058U, 201024U) == 200064U &&
+                resident_logit_pitch(true, 2304U, 200058U, 201024U) == 200060U &&
+                resident_logit_pitch(false, 2304U, 200058U, 200063U) == 200060U,
+            "only CUDA uses the physical MMA pitch");
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto args = inputs(name);
+        const auto baseline = profile::resolve(mini::kMiniProfile, args);
+        require(!mini::mini_tensor_weights(baseline, false).wide_bf16_head,
+                "padded MMA3 is off before qualification");
+        args.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_RESIDENT_CUDA_HEAD_MMA3" ? "1" : nullptr;
+        };
+        bool refused = false;
+        try {
+            const auto candidate = profile::resolve(mini::kMiniProfile, args);
+            const auto cuda = mini::mini_tensor_weights(candidate, false);
+            require(name != profile::Name::standard && cuda.wide_bf16_head &&
+                        !mini::mini_tensor_weights(candidate, true).wide_bf16_head &&
+                        candidate.fingerprint() != baseline.fingerprint(),
+                    "explicit padded MMA3 is CUDA FAST/TURBO with a distinct identity");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused == (name == profile::Name::standard), "EXACT refuses the padded MMA3 head");
+    }
+}
+
+void test_w6_draft_head() {
+    using profile::Name;
+    using strix::lowprec::TensorWeight;
+    auto defaults = inputs(Name::fast);
+    defaults.backend = "hip";
+    defaults.startup_device = "gfx1151";
+    const auto baseline = mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, defaults), true);
+    require(baseline.drafter == TensorWeight::int8_row && !baseline.w6_draft_head,
+            "HIP FAST binds the incumbent INT8 draft backbone");
+
+    auto request = defaults;
+    request.env = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_INK_W6_DRAFT_HEAD" ? "1" : nullptr;
+    };
+    const auto candidate = profile::resolve(mini::kMiniProfile, request);
+    const auto formats = mini::mini_tensor_weights(candidate, true);
+    require(formats.w6_draft_head && formats.drafter == baseline.drafter && !formats.target(),
+            "the W6 candidate head changes the draft role only");
+    const auto* entry = candidate.find(mini::kMiniW6DraftHead);
+    require(entry && profile::declared_identity(entry->lever->identity, entry->value) == strix::lowprec::w6::kSelectorIdentity,
+            "the draft head records the existing W6 projection identity");
+
+    auto both = request;
+    both.env = [](const char* key) -> const char* {
+        const std::string_view flag(key);
+        return flag == "STRIX_INK_W6_DRAFT_HEAD" || flag == "STRIX_INK_W6_DRAFT" ? "1" : nullptr;
+    };
+    const auto combined = mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, both), true);
+    require(combined.w6_draft_head && combined.drafter == TensorWeight::w6_group32 &&
+                combined.draft_schedule == strix::lowprec::TensorSchedule::incumbent && !combined.target(),
+            "HIP FAST can qualify the W6 backbone and W6 head together through the draft roles");
+
+    const auto refused = [&](const profile::Inputs& options, bool hip) {
+        try {
+            return !mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, options), hip).w6_draft_head;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    request.backend = "cuda";
+    require(refused(request, false), "CUDA has no HIP draft-head projection");
+    request.backend = "hip";
+    request.profile = Name::standard;
+    require(refused(request, true), "EXACT excludes draft-head quantization");
+}
+
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
@@ -1474,8 +1578,12 @@ void test_tensor_formats() {
                 "formats await scoped qualification");
         auto pending = inputs(name);
         pending.allow_pending = true;
+        // Keep the pending W6 candidates off so the W8 cells are isolated.
         pending.env = [](const char* key) -> const char* {
-            return std::string_view(key) == "STRIX_INK_TENSOR_W8A8" ? "0" : nullptr;
+            const std::string_view k = key;
+            return k == "STRIX_INK_TENSOR_W8A8" || k == "STRIX_INK_W6_TILED_ATTENTION" ||
+                    k == "STRIX_INK_W6_DRAFT" || k == "STRIX_INK_W6_DRAFT_SPLIT_K4" ||
+                    k == "STRIX_INK_W6_DRAFT_HEAD" ? "0" : nullptr;
         };
         const auto offered = profile::resolve(mini::kMiniProfile, pending);
         const auto trial = mini::mini_tensor_weights(offered, true);
@@ -1504,7 +1612,8 @@ void test_tensor_formats() {
                 hip.head == TensorWeight::int8_row && hip.drafter == TensorWeight::int8_row &&
                 hip.qkvr == TensorWeight::e4m3_row && hip.wo == TensorWeight::e4m3_row,
                 "FAST and TURBO use the backend's TOML formats");
-        require(!cuda.activation8 && !hip.activation8, "weight candidates retain A16 without a receipt");
+        require(!cuda.activation8 && !hip.activation8 && cuda.head_activation8() && !hip.head_activation8(),
+                "the explicit CUDA INT8 head uses A8 only at wide M without changing other roles");
         require(!cuda.attention_candidate && !hip.attention_candidate, "attention schedule is pending by default");
 
         auto optimized = inputs(name);
@@ -1536,6 +1645,7 @@ void test_tensor_formats() {
             for (const bool hip_backend : {false, true}) {
                 const auto formats = mini::mini_tensor_weights(one, hip_backend);
                 require((formats.head == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_HEAD") &&
+                        formats.head_activation8() == (!hip_backend && flag == "STRIX_INK_TENSOR_HEAD") &&
                         formats.attention() == (flag == "STRIX_INK_TENSOR_ATTENTION") &&
                         (formats.drafter == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_DRAFT"),
                         "one switch controls one weight role");
@@ -1561,6 +1671,8 @@ int main() {
         test_wide_grouped_decode();
         test_block_scaled_moe_decode();
         test_tensor_formats();
+        test_w6_draft_head();
+        test_cuda_wide_head();
         test_startup_profile();
         test_prompt_fp8_resolution();
         test_prefill_measurement_options();

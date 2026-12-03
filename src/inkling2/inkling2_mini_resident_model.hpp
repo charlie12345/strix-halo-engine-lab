@@ -18,7 +18,6 @@ struct MiniResidentModel {
     using TapPlan = MiniDSparkTapPlan;
     using HeadSelection = MiniHead;
     using HeadReason = MiniHeadReason;
-    using GroupFacts = MiniGroupFacts;
     using LowBitRows = MiniLowBitRows;
     using LowBitTiming = MiniLowBitTiming;
     using IntegerSelection = MiniIntegerSelection;
@@ -56,15 +55,11 @@ struct MiniResidentModel {
     }
     static constexpr auto& head_field = mini_head_field;
     static constexpr auto& served_prompt_emits_first = mini_served_prompt_emits_first;
-    static constexpr auto& group_route_class = mini_group_route_class;
-    static constexpr auto& group_pass_members = mini_group_pass_members;
-    static constexpr auto& screened_pick = mini_screened_pick;
     static constexpr auto& prefill_piece_rule = mini_prefill_piece_rule;
     static constexpr auto& call_first_chunk = mini_call_first_chunk;
     static constexpr auto& cohort_pass_cap = mini_cohort_pass_cap;
     static constexpr auto& served_pass_screened = mini_served_pass_screened;
     static constexpr auto& integer_tier = mini_integer_tier;
-    static constexpr auto& cohort_lanes_screened = mini_cohort_lanes_screened;
 #if defined(__HIPCC__)
     static constexpr auto& embed_hip = enqueue_mini_hip_embeddings;
     static constexpr auto& head_hip = enqueue_mini_hip_head;
@@ -84,7 +79,6 @@ struct MiniResidentModel {
     static constexpr auto screen_lanes(auto... args) {
         return mini_screen_lanes(args...);
     }
-    static constexpr auto& group_refusal = mini_group_refusal;
     static constexpr auto call_tail_rows(std::size_t rows, unsigned chunk, unsigned capacity, auto admits) {
         return mini_call_tail_rows(rows, chunk, capacity, admits);
     }
@@ -110,7 +104,6 @@ struct MiniResidentModel {
 
     static constexpr float draft_embed_epsilon = 1e-6F;
     static bool dspark_row_window() { return envcfg::flag("STRIX_INK_DSPARK_ROW_WINDOW", false, EnvFlagMatch::exact); }
-    static bool refuse_group_taps() { return envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true); }
     static bool serve_slot_tapes() { return envcfg::flag("STRIX_INKLING_SERVE_SLOT_TAPES", true); }
     static bool mixed_screened_head() { return envcfg::flag("STRIX_INKLING_MIXED_SCREENED_HEAD", true); }
     static bool served_head_wide() { return envcfg::flag("STRIX_INKLING_SERVED_HEAD_WIDE", true); }

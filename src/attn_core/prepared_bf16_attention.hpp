@@ -7,7 +7,7 @@
 #include "strix/attn/paged_step_lanes.hpp"
 #include "masks.hpp"
 #include "prepared_bf16_lanes_plan.hpp"
-#include "prepared_bf16_packed_decode.hpp"
+#include "hip_decode_wmma.hpp"
 #include "prepared_gqa_attention.hpp"
 #include "relative_bias.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -16,6 +16,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -240,13 +241,68 @@ PreparedBf16Args bind_prepared_bf16(unsigned kv_heads, unsigned window, unsigned
             {rows.relative_logits, heads, relative_extent}, {rows.sinks, heads}};
 }
 
+template <class Policy, class Lanes>
+hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, unsigned count,
+    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma,
+    bool filter_short = false);
+
+// Eager and captured scalar appends use the same lane arguments and combine
+// records as a prepared cohort. The device position belongs to the replay.
+struct PreparedSequenceLaneTable {
+    static constexpr bool kWmmaContiguousWindow = true;
+    const std::uint32_t* device_position;
+    attn::kv_grouped_rows::Pages pages;
+
+    __device__ bool continues_window(unsigned) const { return true; }
+
+    template <class Policy>
+    __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned row) const {
+        const unsigned position = device_position ? *device_position : base.first_position;
+        using Shape = typename Policy::Shape;
+        auto a = prepared_bf16_lane_args(base,
+            {nullptr, nullptr, position + row, base.cache_slots, base.wrapped ? 1U : 0U},
+            row, base.kv_heads * Shape::group, Shape::dim);
+        a.keys = base.keys;
+        a.values = base.values;
+        if constexpr (DensePagedPieces<Policy>) return {a, pages};
+        else return a;
+    }
+};
+
+template <class Policy>
+std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Policy::Args& args, unsigned splits,
+    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace, attn::HipDecodeWmma wmma) {
+    if constexpr (packed_decode::wmma_supported<Policy>) {
+        using Shape = typename Policy::Shape;
+        if (!wmma.admits(packed_decode::wmma_kv_form<Policy>) || !packed_hip_decode_attention_enabled())
+            return std::nullopt;
+        const auto last = args.first_position + args.rows - 1U;
+        const auto bound = args.window == 0U ? args.cache_slots : std::min(args.window, args.cache_slots);
+        const auto visible = device_position ? bound : last - mask::window_lo(last, args.window) + 1U;
+        wmma = wmma.for_window(args.rows, visible);
+        const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
+        const auto lane_splits = device_position ? splits : lane_key_splits(last, args.window);
+        if (lane_splits > splits || (args.rows > 1U && lane_splits > 1U && workspace.size() / args.rows < lane_ws))
+            return std::nullopt;
+        PreparedSequenceLaneTable table{device_position, {}};
+        if constexpr (DensePagedPieces<Policy>) table.pages = args.pages;
+        // A request can move between a singleton submission and a cohort.
+        // On this trial, both use packed flash below the same live crossover.
+        const bool filter_short = wmma.enabled && device_position && args.rows == 1U;
+        return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
+                                                      workspace.data(), lane_ws, wmma, filter_short);
+    }
+    return std::nullopt;
+}
+
 // The K/V append and attention share the same cache view and stream. The caller
 // owns the committed prefix and must discard or restore the append on failure.
 template <class Policy, bool ProducersCheckBiasAndSinks = false>
 hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                  const PreparedGqaAttentionRows& rows, const PreparedBf16Cache& cache,
                                  unsigned* failure, hipStream_t stream, std::span<float> workspace,
-                                 unsigned splits, const std::uint32_t* device_position = nullptr, bool kv_written = false) {
+                                 unsigned splits, const std::uint32_t* device_position = nullptr, bool kv_written = false,
+                                 attn::HipDecodeWmma wmma = {}) {
     const auto attention = bind_prepared_bf16<Policy>(kv_heads, window, relative_extent, rows, cache, failure);
     if (!can_launch_prepared_bf16<Policy>(attention, workspace.size(), splits)) return hipErrorInvalidValue;
 
@@ -266,9 +322,13 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
         if (status != hipSuccess) return status;
     }
     using Step = PreparedBf16StepPolicy<Policy>;
-    const auto launched = device_position
-        ? launch<Step, true>({attention, device_position}, heads, stream, workspace.data(), max_splits)
-        : launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
+    const auto launched = [&] {
+        if (const auto wmma_status = try_launch_prepared_sequence_wmma<Policy>(
+                attention, max_splits, device_position, stream, workspace, wmma)) return *wmma_status;
+        return device_position
+            ? launch<Step, true>({attention, device_position}, heads, stream, workspace.data(), max_splits)
+            : launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
+    }();
     if (launched != hipSuccess) return launched;
     // Cache stores check K/V. Flash checks Q and output. Unchecked external
     // producers also need a scan for relative logits and sinks hidden by masks.
@@ -288,10 +348,13 @@ struct PreparedPagedRowPolicy : Base {
         attn::kv_grouped_rows::Pages pages;
     };
     static constexpr auto kv_form = F;
+    static constexpr bool kPagedPieces = true;
     static constexpr bool kPairedPagedKv = PairedPagedKv;
     static constexpr bool kKvStoreCanSkip = F != kv::Form::bf16;
-    static constexpr bool kPrefetchPacked = PairedPagedKv && paged_kv::hip_paged_4bit(F);
-    using KvPrefetchPiece = std::conditional_t<kPrefetchPacked, HipPaged4BitPacket, U4>;
+    static constexpr bool kCacheInt8Pages = PairedPagedKv && F == kv::Form::int8_token;
+    static constexpr bool kPrefetchPacked = PairedPagedKv;
+    using KvPrefetchPiece = std::conditional_t<kCacheInt8Pages, HipPagedInt8Packet,
+        std::conditional_t<kPrefetchPacked, HipPaged4BitPacket, U4>>;
 
     __device__ __forceinline__ static U4 expand_kv_piece(KvPrefetchPiece packet) requires kPrefetchPacked {
         return HipPagedHead<F>::template expand<U4>(packet);
@@ -326,19 +389,34 @@ struct PreparedPagedRowPolicy : Base {
         }
 
         template <bool Contiguous>
+        __device__ __forceinline__ HipPagedInt8Head int8_head(unsigned row, bool value) const requires kCacheInt8Pages {
+            return row < begin || row >= end ? HipPagedInt8Head{}
+                : HipPagedInt8Head::bind(layout, row_pointer<Contiguous>(row, value), head);
+        }
+
+        // Packed decode consumes K and V from the same token. Even when a
+        // tile straddles a ring wrap, use one directory entry per token.
+        __device__ __forceinline__ const std::uint8_t* int8_token_base(unsigned row) const requires kCacheInt8Pages {
+            if (row < begin || row >= end) return nullptr;
+            const auto physical = block ? slot + row : attn::kv_grouped_rows::physical_slot(slot + row, ring);
+            const auto* page = block ? block : pages.block(physical);
+            return page + pages.row_index(physical) * layout.bytes();
+        }
+
+        template <bool Contiguous>
         __device__ __forceinline__ KvPrefetchPiece piece(unsigned row, unsigned col, bool value) const {
             if (row < begin || row >= end) return {};
             const auto* src = row_pointer<Contiguous>(row, value);
             if constexpr (kPrefetchPacked)
                 return HipPagedHead<F>::bind(layout, src, head).prefetch(col);
-            else if constexpr (PairedPagedKv)
-                return HipPagedHead<F>::bind(layout, src, head).template load<U4>(col);
             else
                 return attn::kv_grouped_rows::read_piece<U4>(layout, src, head, col);
         }
     };
 
-    __device__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
+    template <bool CachePage = false>
+    __device__ __forceinline__ static Tile bind_kv_tile(const Args& a, unsigned key, unsigned head,
+                                                       PagedTileCursor* cursor = nullptr) {
         namespace grouped = attn::kv_grouped_rows;
         constexpr unsigned rows = kDecodeKeyTileRows;
         const unsigned ring = a.wrapped ? a.cache_slots : 0U;
@@ -351,8 +429,30 @@ struct PreparedPagedRowPolicy : Base {
         // rings. Small or unaligned rings can wrap inside a tile.
         const bool one_block = (ring == 0U || ring - slot >= rows) &&
                                a.pages.block_rows - a.pages.row_index(slot) >= rows;
-        auto* block = one_block && begin < live ? a.pages.block(slot) : nullptr;
+        std::uint8_t* block = nullptr;
+        if (one_block && begin < live) {
+            if constexpr (CachePage) {
+                // Consecutive aligned tiles reuse the same directory entry.
+                const unsigned page = slot - a.pages.row_index(slot);
+                if (cursor->page != page) {
+                    cursor->block = a.pages.block(slot);
+                    cursor->page = page;
+                }
+                block = cursor->block;
+            } else {
+                block = a.pages.block(slot);
+            }
+        }
         return {a.pages, {a.kv_heads, Base::Shape::dim}, block, slot, ring, head, begin, live};
+    }
+
+    __device__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
+        return bind_kv_tile(a, key, head);
+    }
+
+    __device__ __forceinline__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head,
+                                                              PagedTileCursor& cursor) requires kCacheInt8Pages {
+        return bind_kv_tile<true>(a, key, head, &cursor);
     }
 };
 
@@ -374,7 +474,8 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
                                       attn::kv_grouped_rows::Pages pages, kv::Form form, unsigned* failure,
                                       hipStream_t stream, std::span<float> workspace, unsigned splits,
                                       const std::uint32_t* device_position = nullptr,
-                                      RelativeBiasProjection projection = {}, bool kv_written = false) {
+                                      RelativeBiasProjection projection = {}, bool kv_written = false,
+                                      attn::HipDecodeWmma wmma = {}) {
     constexpr unsigned dim = Base::Shape::dim;
     const unsigned heads = kv_heads * Base::Shape::group;
     const auto base = bind_prepared_bf16<Base>(kv_heads, window, relative_extent, rows, cache, failure);
@@ -391,32 +492,34 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
         using Policy = PreparedPagedRowPolicy<Base, F, PairedPagedKv>;
         const typename Policy::Args args{attention, pages};
         const auto enqueue = [&] {
-            if (!device_position) {
-                if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), splits)) return hipErrorInvalidValue;
-                if (!kv_written) {
-                    const auto status = paged_kv::enqueue<F>(store, stream);
-                    if (status != hipSuccess) return status;
+            const unsigned bound = window == 0U ? cache.slots : std::min(window, cache.slots);
+            const unsigned max_splits = device_position ? small_row_key_splits(bound - 1U, 1U, window) : splits;
+            if constexpr (DenseProjectedBias<Base>) {
+                if (device_position) return hipErrorInvalidValue;
+            }
+            if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), max_splits)) return hipErrorInvalidValue;
+            if (!kv_written) {
+                const auto status = paged_kv::enqueue<F>(store, stream, device_position);
+                if (status != hipSuccess) return status;
+            }
+            if (const auto wmma_status = try_launch_prepared_sequence_wmma<Policy>(
+                    args, max_splits, device_position, stream, workspace, wmma)) return *wmma_status;
+            const auto dense = [&] {
+                if constexpr (!DenseProjectedBias<Base>) {
+                    if (device_position) {
+                        using Step = PreparedBf16StepPolicy<Policy>;
+                        return launch<Step, true>({args, device_position}, heads, stream, workspace.data(), max_splits);
+                    }
                 }
                 return launch_prepared_bf16<Policy>(args, stream, workspace, splits);
+            }();
+            if constexpr (paged_kv::can_fuse<F>) {
+                if (dense == hipSuccess) note_hip_paged_read<F, false, PairedPagedKv>();
             }
-            if constexpr (!DenseProjectedBias<Base>) {
-                const unsigned bound = window == 0U ? cache.slots : std::min(window, cache.slots);
-                const unsigned max_splits = small_row_key_splits(bound - 1U, 1U, window);
-                if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), max_splits))
-                    return hipErrorInvalidValue;
-                if (!kv_written) {
-                    const auto status = paged_kv::enqueue<F>(store, stream, device_position);
-                    if (status != hipSuccess) return status;
-                }
-                using Step = PreparedBf16StepPolicy<Policy>;
-                return launch<Step, true>({args, device_position}, heads, stream, workspace.data(), max_splits);
-            } else {
-                return hipErrorInvalidValue;
-            }
+            return dense;
         };
         const auto result = enqueue();
         if (result != hipSuccess) return result;
-        if constexpr (paged_kv::can_fuse<F>) note_hip_paged_read<F, false, PairedPagedKv>();
         if constexpr (!ProducersCheckBiasAndSinks) {
             return enqueue_validate_prepared_finite(rows, heads, kv_heads, dim, relative_extent, failure, stream);
         }
@@ -435,12 +538,12 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
 struct PreparedBf16LaneTable {
     PreparedBf16Lane lane[kMaxPreparedBf16Lanes];
     __device__ const PreparedBf16Lane& operator[](unsigned l) const { return lane[l]; }
-    __device__ bool continues_window(unsigned l) const {
-        const auto& a = lane[l - 1U];
-        const auto& b = lane[l];
+    __host__ __device__ static bool shares_window(const PreparedBf16Lane& a, const PreparedBf16Lane& b) {
         return a.keys == b.keys && a.values == b.values && a.cache_slots == b.cache_slots && a.wrapped == b.wrapped &&
                b.first_position == a.first_position + 1U;
     }
+
+    __device__ bool continues_window(unsigned l) const { return shares_window(lane[l - 1U], lane[l]); }
 };
 
 // Captured K/V planes are offsets in a stable slot directory. The descriptor
@@ -479,14 +582,15 @@ template <class Lanes>
 struct PreparedPagedLaneTable {
     Lanes block;
 
-    __device__ bool continues_window(unsigned i) const {
-        const auto& a = block[i - 1U];
-        const auto& b = block[i];
+    __host__ __device__ static bool shares_window(const attn::kv_grouped_rows::Lane& a,
+                                                  const attn::kv_grouped_rows::Lane& b) {
         return b.position == a.position + 1U && a.pages.blocks == b.pages.blocks &&
                a.pages.key_offset == b.pages.key_offset && a.pages.value_offset == b.pages.value_offset &&
                a.pages.affine.base == b.pages.affine.base && a.pages.affine.stride == b.pages.affine.stride &&
                a.pages.affine.blocks == b.pages.affine.blocks;
     }
+
+    __device__ bool continues_window(unsigned i) const { return shares_window(block[i - 1U], block[i]); }
 
     template <class Policy>
     __host__ __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
@@ -557,14 +661,31 @@ void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::siz
 
 template <class Policy, class Lanes>
 hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, unsigned count,
-    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws) {
+    unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma,
+    bool filter_short) {
     using Shape = typename Policy::Shape;
     const dim3 grid(count, base.kv_heads, splits);
     constexpr bool can_pack = packed_decode::supported<Policy> &&
         requires(const Lanes& table) { table.continues_window(1U); };
     const bool packed = can_pack && packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
+    bool used_wmma = false;
+    auto status = hipSuccess;
     if constexpr (can_pack) {
-        if (packed) {
+        if constexpr (packed_decode::wmma_supported<Policy>) {
+            used_wmma = packed && wmma.admits(packed_decode::wmma_kv_form<Policy>);
+            if (used_wmma) {
+                status = packed_decode::launch_wmma<Policy>(base, lanes, count, splits, stream, workspace, lane_ws,
+                                                            wmma, filter_short);
+                if (status == hipSuccess && filter_short) {
+                    using ShortLanes = packed_decode::WmmaShortLanes<Lanes>;
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (packed_decode::flash<Policy, PreparedBf16Args, ShortLanes>),
+                        grid, dim3(packed_decode::threads<Policy>), 0, stream,
+                        base, (ShortLanes{lanes, wmma.independent_rows}), count, workspace, lane_ws);
+                    status = hipGetLastError();
+                }
+            }
+        }
+        if (packed && !used_wmma) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (packed_decode::flash<Policy, PreparedBf16Args, Lanes>),
                                  grid, dim3(packed_decode::threads<Policy>), 0, stream, base, lanes, count, workspace, lane_ws);
         }
@@ -573,10 +694,10 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>), grid, dim3(Shape::threads),
                              0, stream, base, lanes, workspace, lane_ws);
     }
-    const auto status = hipGetLastError();
+    if (!used_wmma) status = hipGetLastError();
     if constexpr (DensePagedPieces<Policy> && requires { Policy::kPairedPagedKv; }) {
         if constexpr (paged_kv::can_fuse<Policy::kv_form>) {
-            if (status == hipSuccess) {
+            if (status == hipSuccess && !used_wmma) {
                 if (packed) note_hip_paged_read<Policy::kv_form, true, Policy::kPairedPagedKv>();
                 else note_hip_paged_read<Policy::kv_form, false, Policy::kPairedPagedKv>();
             }
@@ -600,7 +721,7 @@ template <class Policy>
 hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                        const PreparedGqaAttentionRows& image, std::span<const PreparedBf16Lane> lanes,
                                        const std::uint16_t* zero_padding, unsigned* failure, hipStream_t stream,
-                                       std::span<float> workspace) {
+                                       std::span<float> workspace, attn::HipDecodeWmma wmma = {}) {
     using Shape = typename Policy::Shape;
     constexpr unsigned dim = Shape::dim;
     const unsigned heads = kv_heads * Shape::group;
@@ -631,9 +752,14 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
         if (!can_launch_prepared_bf16<Policy>(bind_base(lane), splits > 1U ? lane_ws : 0U, splits))
             return hipErrorInvalidValue;
     }
-    for (std::size_t begin = 0; begin < lanes.size(); begin += step) {
-        const auto count = static_cast<unsigned>(std::min<std::size_t>(step, lanes.size() - begin));
-        const auto chunk = lanes.subspan(begin, count);
+    const bool may_pack = packed_decode::wmma_supported<Policy> && wmma.admits(kv::Form::bf16) &&
+                          packed_hip_decode_attention_enabled();
+    for (std::size_t begin = 0; begin < lanes.size();) {
+        const auto rest = lanes.subspan(begin);
+        const auto remaining = static_cast<unsigned>(rest.size());
+        const auto continues = [&](unsigned i) { return PreparedBf16LaneTable::shares_window(rest[i - 1U], rest[i]); };
+        const auto count = may_pack ? hip_decode_wmma_chunk(step, remaining, continues) : std::min(step, remaining);
+        const auto chunk = rest.first(count);
         PreparedBf16LaneTable table{};
         attn_core::cache_rows::LaneStores stores{};
         for (unsigned l = 0; l < count; ++l) {
@@ -646,9 +772,13 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
                                                          width, stores, count, failure, stream);
         if (status != hipSuccess) return status;
         const unsigned splits = max_lane_key_splits(chunk, window);
+        const auto route = may_pack ? hip_decode_wmma_batch(wmma, count, window, continues,
+            [&](unsigned i) { return chunk[i].first_position; }) : HipDecodeWmmaBatch{wmma};
         auto* ws = splits > 1U ? workspace.data() : nullptr;
-        status = launch_prepared_lane_attention<Policy>(base, table, count, splits, stream, ws, lane_ws);
+        status = launch_prepared_lane_attention<Policy>(base, table, count, splits, stream, ws, lane_ws,
+                                                        route.wmma, route.filter_short);
         if (status != hipSuccess) return status;
+        begin += count;
     }
     return hipSuccess;
 }
@@ -658,7 +788,8 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
                                        const PreparedGqaAttentionRows& image, const PreparedBf16Cache& cache,
                                        std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                        unsigned* failure, hipStream_t stream, std::span<float> workspace,
-                                       attn::kv_grouped_rows::DeviceLaneBlock metadata = {}) {
+                                       attn::kv_grouped_rows::DeviceLaneBlock metadata = {},
+                                       attn::HipDecodeWmma wmma = {}) {
     namespace grouped = attn::kv_grouped_rows;
     using Shape = typename Base::Shape;
     constexpr unsigned dim = Shape::dim;
@@ -702,7 +833,7 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             }
             if constexpr (paged_kv::can_fuse<F>) paged_kv::note_hip_visit_store<F>();
         }
-        const auto launch = [&]<class Lanes>(const Lanes& block, unsigned splits) {
+        const auto launch = [&]<class Lanes>(const Lanes& block, unsigned splits, HipDecodeWmmaBatch route) {
             using Table = PreparedPagedLaneTable<Lanes>;
             const Table table{block};
             if (!visit_store) {
@@ -710,16 +841,29 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
                 if (status != hipSuccess) return status;
             }
             auto* ws = splits > 1U ? workspace.data() : nullptr;
-            return launch_prepared_lane_attention<Policy>(base, table, block.count, splits, stream, ws, lane_ws);
+            return launch_prepared_lane_attention<Policy>(base, table, block.count, splits, stream, ws, lane_ws,
+                                                            route.wmma, route.filter_short);
         };
+        const bool may_pack = packed_decode::wmma_supported<Policy> && wmma.admits(F) &&
+                              packed_hip_decode_attention_enabled();
+        const auto capacity = std::min(step, grouped::lane_block_width);
         for (unsigned first = 0U; first < count;) {
-            const auto width = std::min({count - first, step, grouped::lane_block_width});
+            const auto rest = lanes.subspan(first);
+            const auto continues = [&](unsigned i) {
+                return PreparedPagedLaneTable<grouped::LaneBlock>::shares_window(rest[i - 1U], rest[i]);
+            };
+            const auto width = may_pack ? hip_decode_wmma_chunk(capacity, count - first, continues) :
+                std::min(capacity, count - first);
             unsigned splits = 1U;
-            for (const auto& lane : lanes.subspan(first, width))
+            const auto chunk = rest.first(width);
+            for (const auto& lane : chunk)
                 splits = std::max(splits, lane_key_splits(lane.position, window));
+            const auto route = may_pack ? hip_decode_wmma_batch(wmma, width, window, continues,
+                [&](unsigned i) { return chunk[i].position; }) : HipDecodeWmmaBatch{wmma};
             metadata.first_row = first;
             metadata.count = width;
-            const auto status = metadata.lanes ? launch(metadata, splits) : launch(grouped::lane_block(lanes, first, width), splits);
+            const auto status = metadata.lanes ? launch(metadata, splits, route) :
+                launch(grouped::lane_block(lanes, first, width), splits, route);
             if (status != hipSuccess) return status;
             first += width;
         }
@@ -738,7 +882,8 @@ template <class Policy, class Lanes = PreparedBf16StepLanes>
 hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                           const PreparedGqaAttentionRows& image, Lanes lanes,
                                           const std::uint16_t* zero_padding, unsigned* failure, hipStream_t stream,
-                                          std::span<float> workspace, unsigned eager_splits = 0U) {
+                                          std::span<float> workspace, unsigned eager_splits = 0U,
+                                          attn::HipDecodeWmma wmma = {}) {
     using Shape = typename Policy::Shape;
     constexpr unsigned dim = Shape::dim;
     const unsigned heads = kv_heads * Shape::group;
@@ -749,7 +894,16 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
     const unsigned visible = window == 0U ? lanes.cache_slots : std::min(window, lanes.cache_slots);
     const unsigned splits = eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
     const auto lane_ws = lane_workspace_floats(heads, dim);
-    const unsigned per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
+    auto per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
+    if constexpr (packed_decode::wmma_supported<Policy>) {
+        if (wmma.independent_rows && wmma.admits(packed_decode::wmma_kv_form<Policy>) &&
+            packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>)) {
+            // Device descriptors have no inline lane array. One grid can
+            // cover all independent queries whose private split buffers fit.
+            const auto fit = lane_ws == 0U ? 0U : workspace.size() / lane_ws;
+            per_launch = splits <= 1U ? image.count : static_cast<unsigned>(std::min<std::size_t>(image.count, fit));
+        }
+    }
     if (per_launch == 0U) return hipErrorInvalidValue;
     constexpr bool paged = std::is_same_v<Lanes, PreparedPagedStepLanes>;
     const auto enqueue_paged = [&](unsigned begin, unsigned count) {
@@ -794,7 +948,11 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         }();
         if (status != hipSuccess) return status;
         auto* ws = splits > 1U ? workspace.data() : nullptr;
-        status = launch_prepared_lane_attention<Policy>(base, lanes, count, splits, stream, ws, lane_ws);
+        const auto route = wmma.for_window(count, visible);
+        // The captured shape bounds the panel count, but live positions
+        // decide which singleton rows reach the crossover on every replay.
+        status = launch_prepared_lane_attention<Policy>(
+            base, lanes, count, splits, stream, ws, lane_ws, route, route.enabled);
         if (status != hipSuccess) return status;
     }
     return hipSuccess;
@@ -804,10 +962,11 @@ template <class Base>
 hipError_t append_prepared_paged_step_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                            const PreparedGqaAttentionRows& image, PreparedPagedStepLanes lanes,
                                            kv::Form form, const std::uint16_t* zero_padding, unsigned* failure,
-                                           hipStream_t stream, std::span<float> workspace, unsigned eager_splits = 0U) {
+                                           hipStream_t stream, std::span<float> workspace, unsigned eager_splits = 0U,
+                                          attn::HipDecodeWmma wmma = {}) {
     return dispatch_prepared_hip_pages<Base::Shape::dim>(form, [&]<kv::Form F, bool PairedPagedKv = false>() {
         return append_prepared_bf16_step_lanes<PreparedPagedRowPolicy<Base, F, PairedPagedKv>>(
-            kv_heads, window, relative_extent, image, lanes, zero_padding, failure, stream, workspace, eager_splits);
+            kv_heads, window, relative_extent, image, lanes, zero_padding, failure, stream, workspace, eager_splits, wmma);
     });
 }
 

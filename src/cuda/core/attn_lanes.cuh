@@ -53,16 +53,27 @@ __host__ __device__ inline attn::lanes::PreparedBf16Lane resolve_step_lane(const
             state::lane_position(step.lanes, lane), step.cache_slots, step.wrapped};
 }
 
+[[nodiscard]] attn::DecodePlan plan_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                                             const PreparedBf16StepLanes& lanes,
+                                                             PreparedDecodeLanes layout,
+                                                             const PreparedBf16DecodePlanning& planning);
+
 // Flash stage of every lane of a replayed step (attn_flash.cu); geometry admitted, valid lanes stored.
 cudaError_t launch_prepared_bf16_step_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                   const PreparedBf16LaneImages& images,
                                                   const PreparedBf16StepLanes& lanes, cudaStream_t stream,
-                                                  FlashPipe pipe);
+                                                  FlashPipe pipe, PreparedDecodeLanes layout, attn::DecodePlan plan,
+                                                  const PreparedBf16DecodePlanning& planning);
+
+// The eager plan uses all live lanes before the launch blocks are formed.
+[[nodiscard]] attn::DecodePlan plan_prepared_bf16_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                                        std::span<const attn::lanes::PreparedBf16Lane> lanes,
+                                                        PreparedDecodeLanes layout, unsigned multiprocessors);
 
 // Flash stage of one launch block (attn_flash.cu); lanes already admitted and stored.
 cudaError_t launch_prepared_bf16_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,
                                              const PreparedBf16LaneImages& images,
                                              const attn::lanes::LaneBlock& block, cudaStream_t stream,
-                                             FlashPipe pipe);
+                                             FlashPipe pipe, PreparedDecodeLanes layout, attn::DecodePlan plan);
 
 }  // namespace strix::cuda_core::lanes_detail

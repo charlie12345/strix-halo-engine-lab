@@ -2,6 +2,7 @@
 
 #include "decode_lane_tile.hpp"
 #include "dense_flash_prefill.hpp"
+#include "hip_decode_wmma_plan.hpp"
 #include "hip_paged_lowbit_read.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
@@ -46,6 +47,18 @@ inline constexpr unsigned waves = 1U + (Policy::Shape::frags - 1U) / value_fragm
 
 template <class Policy>
 inline constexpr unsigned threads = wave_width * waves<Policy>;
+
+// Select the incumbent flash only for singleton windows below the WMMA
+// crossover. The WMMA launch owns padding in a mixed dispatch.
+template <class Lanes>
+struct WmmaShortLanes : Lanes {
+    static constexpr bool kWmmaShortSingletons = true;
+    bool independent;
+
+    __device__ bool continues_window(unsigned index) const {
+        return !independent && Lanes::continues_window(index);
+    }
+};
 
 template <class Policy>
 inline constexpr bool lowbit_paged = [] {
@@ -137,13 +150,24 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     constexpr unsigned VF = F < value_fragments ? F : value_fragments;
     constexpr auto operand = tile::Operand::bf16;
     const unsigned first = blockIdx.x, kv_head = blockIdx.y, split = blockIdx.z;
-    const unsigned rows = DecodeLaneTile::count<columns / G>(first, count, [&](unsigned i) {
-        return lanes.continues_window(i);
-    });
+    const unsigned rows = [&] {
+        if constexpr (requires { Lanes::kWmmaShortSingletons; }) {
+            if (!prepared_lane_reads(lanes, first) || (first != 0U && lanes.continues_window(first)) ||
+                (first + 1U < count && lanes.continues_window(first + 1U))) return 0U;
+            return 1U;
+        } else {
+            return DecodeLaneTile::count<columns / G>(first, count, [&](unsigned i) {
+                return lanes.continues_window(i);
+            });
+        }
+    }();
     if (rows == 0U || skip_unreadable_prepared_lane<Policy>(base, lanes, first)) return;
 
     auto args = prepared_lane_args<Policy>(base, lanes, first);
     args.rows = rows;
+    if constexpr (requires { Lanes::kWmmaShortSingletons; }) {
+        if (!hip_decode_wmma_short(args.first_position, args.window)) return;
+    }
     if (!Policy::valid(args)) {
         if (threadIdx.x == 0U && split == 0U) atomicOr(base.failure, 2U);
         return;
@@ -196,6 +220,7 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     __shared__ __attribute__((aligned(16))) std::uint16_t value_tile[D * columns];
     __shared__ __attribute__((aligned(16))) tile::Frag probability_tile[columns];
     __shared__ float row_scale[columns];
+    [[maybe_unused]] PagedTileCursor page_cursor;
     for (unsigned t = first_tile; t < last_tile; ++t) {
         const unsigned key_begin = t * columns, key_end = key_begin + columns;
         const bool active = write && t >= tiles.begin && t < tiles.end;
@@ -221,7 +246,17 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
             });
         };
         const auto scores = [&] {
-            if constexpr (DensePagedPieces<Policy>) {
+            if constexpr (DenseCachedPagedInt8<Policy>) {
+                const auto page = Policy::read_kv_tile_pieces(args, key_begin, kv_head, page_cursor);
+                const auto* token = page.int8_token_base(column);
+                const auto key = HipPagedInt8Head::bind(page.layout,
+                    wave == 0U && token ? token + page.pages.key_offset : nullptr, kv_head);
+                const auto value = HipPagedInt8Head::bind(page.layout,
+                    token ? token + page.pages.value_offset : nullptr, kv_head);
+                return tile_score.template operator()<true>([&](unsigned d, bool values) {
+                    return (values ? value : key).template load<tile::U4>(d);
+                });
+            } else if constexpr (DensePagedPieces<Policy>) {
                 const auto page = Policy::read_kv_tile_pieces(args, key_begin, kv_head);
                 const auto pointer = [&](bool value) -> const std::uint8_t* {
                     if (column < page.begin || column >= page.end) return nullptr;

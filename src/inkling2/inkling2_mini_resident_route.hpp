@@ -191,24 +191,6 @@ inline std::string mini_head_field(MiniHead head) {
     return std::string(head.screened ? "screened " : "full ") + std::string(mini_head_reason_name(head.reason));
 }
 
-// Whether one append's greedy pick runs the built screened head (skips the score row): a single pick without host
-// scores. The screened-head lever admits only prefill / decode picks: a verify append (a one-row verify window, the
-// partial-commit replay of a kept row) keeps the full head under the lever. HIP's own binding keeps its rule.
-constexpr bool mini_screened_pick(MiniHeadReason reason, bool built, MiniAppendKind kind, bool pick_next,
-                                  bool multi_pick, bool host_scores) {
-    if (!built || !pick_next || multi_pick || host_scores) return false;
-    return kind != MiniAppendKind::verify || reason == MiniHeadReason::hip_binding;
-}
-
-// Whether a CUDA cohort pass (one decode row per lane) picks every lane through the lanes form of the screened head:
-// the lever built the plane, no lane reads its scores (reads_scores: the cohort group contract), the lanes fit the
-// plane's lane scratch, and the head it replaces is the BF16 full head (a compact head keeps its own).
-constexpr bool mini_cohort_lanes_screened(bool reads_scores, bool built, MiniHeadReason reason, unsigned lanes,
-                                          unsigned max_lanes, bool compact_head) noexcept {
-    return !reads_scores && built && reason == MiniHeadReason::lever && lanes != 0U && lanes <= max_lanes &&
-           !compact_head;
-}
-
 // Lanes the CUDA screened head's scratch serves: a whole verify window (the lanes pick of append) and a whole cohort
 // pass (one row per decode slot).
 constexpr unsigned mini_screen_lanes(unsigned max_verify_rows, unsigned decode_rows) noexcept {
@@ -253,52 +235,5 @@ inline constexpr unsigned kMiniGroupSoloRows = 16U;
 // group meet decoding lanes and fall back to bounded pieces one prompt at a time (two passes at a 4096-row chunk left
 // two of eight burst prompts there). The trade: the burst's first ids arrive together, after the whole group work.
 inline constexpr unsigned kMiniGroupPasses = 8U;
-
-// Route class of a prompt of `rows` rows for grouping: 1 = alone only (tight-rows body), 0 = groupable.
-constexpr unsigned mini_group_route_class(unsigned long long rows) noexcept { return rows <= kMiniGroupSoloRows ? 1U : 0U; }
-
-// What decides whether a decoder may group whole prompts (both backends): the served route lever with the emits-first
-// prompt route, a cohort of at least two lanes, and every prompt row being the EXACT BF16 row of the solo call.
-struct MiniGroupFacts {
-    bool emits_first_route = false;       // served route lever admitted and the prompt route emits first
-    unsigned decode_rows = 0;             // cohort lanes
-    bool lowbit_timing = false;           // per-chunk low-bit arithmetic choice
-    bool compact_prompt_weights = false;  // compact weights serve prompt rows
-    bool integer_class = false;           // a lossy integer prefill class is selected (HIP IU4, CUDA W4A4)
-    bool narrow_expert_image = false;
-    bool draft_taps = false;
-};
-
-// Why grouped prompt prefill is off (nullptr: it may group). Same reasons and order on HIP and CUDA.
-constexpr const char* mini_group_refusal(const MiniGroupFacts& facts) noexcept {
-    if (!facts.emits_first_route) return "held-back-route";
-    if (facts.decode_rows < 2U) return "one-slot";
-    if (facts.lowbit_timing) return "per-chunk-lowbit-arithmetic";
-    if (facts.compact_prompt_weights) return "compact-prompt-weights";
-    if (facts.integer_class) return "integer-prefill-class";
-    if (facts.narrow_expert_image) return "narrow-expert-image";
-    if (facts.draft_taps) return "draft-taps";
-    return nullptr;
-}
-
-// Whole members, in order, packed into passes of at most `chunk` rows: the member count of each pass (a pass never
-// splits a member; a member of more than `chunk` rows is refused with an empty result).
-inline std::vector<unsigned> mini_group_pass_members(std::span<const std::size_t> rows, unsigned chunk) {
-    std::vector<unsigned> passes;
-    std::size_t used = 0;
-    unsigned count = 0;
-    for (const auto n : rows) {
-        if (n == 0U || n > chunk) return {};
-        if (count != 0U && used + n > chunk) {
-            passes.push_back(count);
-            used = 0;
-            count = 0;
-        }
-        used += n;
-        ++count;
-    }
-    if (count != 0U) passes.push_back(count);
-    return passes;
-}
 
 }  // namespace strix::inkling2

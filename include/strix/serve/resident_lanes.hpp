@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/attn/decode_plan.hpp"
 #include "strix/exec/step_lanes.hpp"
 
 #include <array>
@@ -27,6 +28,10 @@ struct ResidentCohortLanes {
     std::uintptr_t tape_base = 0U;
     std::size_t tape_group = 0U;
     const exec::CohortTableRow* table = nullptr;
+    // A plain cohort descriptor has at most one query from each slot.
+    bool independent_queries = false;
+    attn::DecodeRequestShape attention_requests{};
+    bool attention_full_window = false;
 
     // The tape plane of one stream of a visit: from the first group whose tape is bound; none when no group tapes.
     template <class Groups>

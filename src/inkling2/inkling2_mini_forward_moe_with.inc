@@ -4,7 +4,7 @@
         const auto rows = rows_of(input);
         const auto count = route::tile_bound(rows, kExpertsPerToken, kExperts, Moe::rows_per_tile);
         const auto assignments = std::size_t{max_rows_} * kExpertsPerToken;
-        auto bits = route_data_.span();
+        auto bits = route_data_->span();
         const auto take = [&](std::size_t size) {
             const auto ptr = bits.data();
             bits = bits.subspan(size);
@@ -33,7 +33,7 @@
         auto logits = values.first(std::size_t{rows} * kExperts);
         auto route_weights = values.subspan(std::size_t{max_rows_} * kExperts, assignments);
         route::Output planned{
-            values.last(assignments).data(), combine, descriptors_.data(), descriptors_.data() + tiles_,
+            values.last(assignments).data(), combine, descriptors_->data(), descriptors_->data() + tiles_,
             tile_count, flags_.data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, block_scaled_decode ? tiles_ : count,
         };
         const auto router = weights_.bf16(mini_layer_parameter(layer, "mlp.gate.weight"));
@@ -41,7 +41,7 @@
 #if !defined(__HIPCC__)
         check(serve::enqueue_resident_cuda_router(dense_policy_, chunk_kind_,
             {router.data(), cuda_core::WeightFormat::bf16, kExperts, kHiddenWidth},
-            rows, input, logits, stream_, enqueue_mini_cuda_router_logits));
+            rows, input, logits, stream_, enqueue_mini_cuda_router_logits, core::Bf16Operand::bf16_exact));
 #endif
 #if defined(__HIPCC__)
         const bool iu4 = chunk_iu4_ && iu4_images_[layer].gate_up.codes != nullptr;
@@ -62,11 +62,16 @@
         const auto format = weights_.expert_format(layer, alternate);
         const auto image_layer = layer + (alternate ? kPhysicalLayers : 0U);
         const auto matrices = matrices_.span().subspan(std::size_t{image_layer} * kExperts, kExperts);
+        const bool decode = integer_kind_ == MiniAppendKind::decode;
+        const bool prefill_phase = chunk_kind_ == MiniAppendKind::prefill;
         const bool grouped_decode = block_scaled_decode ||
-            (integer_kind_ == MiniAppendKind::decode &&
+            (wide_grouped_decode_.uses_target_phase(decode, prefill_phase) &&
              wide_grouped_decode_.admits(rows, format));
-#if !defined(__HIPCC__)
-        if (!block_scaled_decode && chunk_kind_ != MiniAppendKind::prefill)
+#if defined(__HIPCC__)
+        wide_grouped_width_receipt_.observe(wide_grouped_decode_, rows, decode, prefill_phase,
+                                            route_.packed_moe, grouped_decode);
+#else
+        if (!block_scaled_decode && !prefill_phase)
             mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
 #endif
         std::optional<mini_grouped::ExpertCalibration> calibration;
@@ -90,8 +95,24 @@
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
-        const std::array projection{Projection{router.data(), kExperts, logits.data()}};
-        dense(input.data(), kHiddenWidth, rows, projection);
+        if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
+        const auto schedule = mini_grouped::bind_pretile_schedule<MiniMoeConfig>(
+            moe_core::grouped_microscaled::hip_target_schedule(grouped_decode, wide_grouped_decode_.register_wmma),
+            rows, format, workspace, wide_grouped_decode_, prefill_phase,
+            iu4 || (integer_ && integer_->moe_active(integer_kind_)));
+        if (moe_core::grouped_microscaled::pretile_descriptor_rows(schedule) != 0U)
+            planned.tile_capacity = tiles_;
+        const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<
+            MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
+            schedule, rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(),
+            buffers.ids.data(), buffers.weights.data(), buffers.status.data(), planned.failure, stream_);
+        if (fused_route) {
+            check(*fused_route);
+        } else {
+            const std::array projection{Projection{router.data(), kExperts, logits.data()}};
+            dense(input.data(), kHiddenWidth, rows, projection);
+        }
+        if (grouped_decode && register_scales_) workspace.register_scales = register_scales_->view(image_layer);
         if (weights_.sp3_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
@@ -104,12 +125,14 @@
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
                                                                          gate_route_tap_, {},
-                                                                         integer_moe<MiniMoeNarrowConfig>(layer)));
+                                                                         integer_moe<MiniMoeNarrowConfig>(layer),
+                                                                         schedule, fused_route.has_value()));
         else
             check(enqueue_mini_hip_resident_moe(layer, rows, input, logits, bias, output, buffers,
                                                 matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                 iu4 ? moe_core::grouped_iu4a4::Selection{&iu4_images_[layer]}
-                                                    : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer)));
+                                                    : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer),
+                                                schedule, fused_route.has_value()));
 #else
         if (weights_.narrow_experts())
             check(enqueue_mini_cuda_resident_moe_decoded<MiniMoeNarrowConfig>(
@@ -120,7 +143,8 @@
             check(enqueue_mini_cuda_resident_moe_decoded(moe_decode_, layer, rows, input, logits, bias, output, buffers,
                                                          matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                          activations, moe_schedule_,
-                                                         chunk_w4a4_, integer_moe<MiniMoeConfig>(layer),
+                                                         chunk_w4a4_ && !dense_policy_.arithmetic.cuda_fast,
+                                                         integer_moe<MiniMoeConfig>(layer),
                                                          block_scaled_decode));
 #endif
     }

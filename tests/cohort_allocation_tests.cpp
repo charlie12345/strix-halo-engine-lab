@@ -138,6 +138,9 @@ std::size_t first_prompt_step(std::uint32_t rows, bool whole, bool draft, std::u
 
 void check_short_prompt_allocations() {
     constexpr std::array<std::uint32_t, 5> lengths{128, 512, 1024, 2048, 4096};
+    // Warm process-wide lazily initialised switches (receipt / calibration flags read on the
+    // first scheduler step) so the startup difference counts per-decoder allocations only.
+    (void)first_prompt_step(lengths.front(), true, true, 2);
     const auto startup = first_prompt_step(lengths.front(), true, true, 2) -
                          first_prompt_step(lengths.front(), true, false, 2);
     for (const auto rows : lengths) {

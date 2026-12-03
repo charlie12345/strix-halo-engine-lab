@@ -204,23 +204,28 @@ private:
 template <class Binding, std::size_t Capacity>
 class KeyedWidthStepGraphs : public WidthStepStorage<false> {
 public:
-    explicit KeyedWidthStepGraphs(GraphRows layout = GraphRows::cohort) : layout_(layout) {}
+    explicit KeyedWidthStepGraphs(GraphRows layout = GraphRows::cohort, std::size_t limit = Capacity)
+        : layout_(layout), graphs_(1U, false, limit) {}
 
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable, const StepBlock& input,
-                    Work&& work, const Binding& binding) {
+                    Work&& work, const Binding& binding, bool allow_capture = true) {
         last_program_ = nullptr;
         if (!enabled || !stable) return false;
         validate_graph_rows(input, layout_);
+        const auto kind = layout_ == GraphRows::inclusive_window ? WidthGraphKind::verify :
+            layout_ == GraphRows::single ? WidthGraphKind::decode : WidthGraphKind::cohort;
+        const Key key{{kind, input.h.rows, kind == WidthGraphKind::cohort ? input.h.rows : 1U}, binding};
+        // A budgeted replay may only use an installed graph. A miss cannot
+        // allocate a descriptor, record a graph or evict a prepared binding.
+        if (!allow_capture && graphs_.nodes([&](const Key& candidate) { return candidate == key; }) == 0U)
+            return false;
         try {
             (void)block();
         } catch (...) {
             return false;
         }
-        const auto kind = layout_ == GraphRows::inclusive_window ? WidthGraphKind::verify :
-            layout_ == GraphRows::single ? WidthGraphKind::decode : WidthGraphKind::cohort;
-        const WidthGraphShape shape{kind, input.h.rows, kind == WidthGraphKind::cohort ? input.h.rows : 1U};
-        auto* programs = graphs_.programs({shape, binding});
+        auto* programs = graphs_.programs(key);
         if (!programs || !graphs_.try_launch(*programs, 0U, stream, [&] {
                 if (!this->external_upload_) this->enqueue_upload(stream, input);
                 work();
@@ -249,8 +254,27 @@ public:
         submissions_.submitted(nodes(last_width_), rows);
     }
 
+    // A logical round may visit several cache entries over the same block.
+    // Retain their keys, never pointers into the evictable program cache.
+    [[nodiscard]] std::size_t device_replay_nodes(unsigned width, const Binding& binding) const noexcept {
+        if (!this->external_upload_ || layout_ != GraphRows::cohort) return 0U;
+        const Key key{{WidthGraphKind::cohort, width, width}, binding};
+        return graphs_.nodes([&](const Key& candidate) { return candidate == key; });
+    }
+
+    void replay_device_descriptor(Stream stream, unsigned rows, unsigned width, const Binding& binding) {
+        const auto count = device_replay_nodes(width, binding);
+        if (count == 0U || !graphs_.replay_cached(Key{{WidthGraphKind::cohort, width, width}, binding}, stream))
+            throw std::logic_error("keyed graph lost its split decode replay program");
+        submissions_.submitted(count, rows);
+    }
+
     void invalidate() noexcept { last_program_ = nullptr; graphs_.clear(); }
     void reset() noexcept { invalidate(); }
+    void reset_limit(std::size_t limit) noexcept {
+        last_program_ = nullptr;
+        graphs_.reset_limit(limit);
+    }
 
 private:
     struct Key {

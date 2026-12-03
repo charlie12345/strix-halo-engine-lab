@@ -6,6 +6,7 @@
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/session/step_replay.hpp"
+#include "strix/spec/lane/draft_width.hpp"
 #include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 
@@ -60,6 +61,19 @@ void staged_top_k(const std::vector<float>& logits, unsigned rows, unsigned voca
     values.assign(std::size_t{rows} * k, 0.0F);
     ids.assign(values.size(), 0U);
     run(rows, MergeTop{a.data(), ai.data(), 4U, 4U, k, values.data(), ids.data()});
+
+    std::vector<float> fused_values(values.size());
+    std::vector<std::uint32_t> fused_ids(ids.size());
+    const TopMergeTail tail{b.data(), bi.data(), k, fused_values.data(), fused_ids.data()};
+    for (unsigned row = 0U; row < rows; ++row) {
+        std::array<float, TopMergeTail::local_lists * kMaxTopK> local_values;
+        std::array<std::uint32_t, TopMergeTail::local_lists * kMaxTopK> local_ids;
+        for (unsigned part = 0U; part < TopMergeTail::local_lists; ++part)
+            tail.intermediate(row, part, local_values.data(), local_ids.data());
+        tail.finish(row, local_values.data(), local_ids.data());
+    }
+    expect(fused_ids == ids && std::memcmp(fused_values.data(), values.data(), values.size() * sizeof(float)) == 0,
+           "fused top-k tail preserves every staged id and value bit");
 }
 
 void test_block_row_window() {
@@ -278,6 +292,26 @@ void test_row_weight_graph_geometry() {
                !is_context_projection(layer_linear_name(layer, LayerLinear::down)),
                "joint graph admits packed draft-only projections");
     }
+}
+
+void test_top_merge_admission() {
+    using strix::spec::ChainDraftWidthScope;
+    const auto admitted = [](unsigned rows) {
+        return TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), rows);
+    };
+    expect(!admitted(1U), "unknown cohort width uses the staged merge");
+    {
+        const ChainDraftWidthScope singleton(1U);
+        constexpr unsigned capacity = strix::exec::kResidentDraftVerifyRows;
+        expect(admitted(1U) && admitted(capacity) && !admitted(0U) && !admitted(capacity + 1U),
+               "only supported proposal counts fuse at C1");
+        for (const unsigned width : {2U, 8U, 32U, 64U}) {
+            const ChainDraftWidthScope wide(width);
+            expect(!admitted(1U), "a wide cohort with a short per-lane proposal uses the staged merge");
+        }
+        expect(admitted(1U), "nested scope restores the singleton width");
+    }
+    expect(!admitted(1U), "leaving a cohort step clears the width");
 }
 
 void test_top_k() {
@@ -625,6 +659,32 @@ void test_batched_proposals() {
     expect(failure != 0U, "invalid draft sampling parameters flag the reply");
 }
 
+void test_selectorless_batch_scores() {
+    constexpr unsigned lanes = 2U, depth = 2U, vocab = 17U;
+    const std::array<LaneInput, lanes> inputs{{{0U, 5U, depth, 0.6}, {1U, 9U, depth, 0.0}}};
+    const std::array<std::uint32_t, lanes * depth> ids{3U, 7U, 11U, 13U};
+    const std::array<float, lanes * depth> unary{-2.0F, 4.0F, 5.0F, -3.0F};
+    auto edges = unary;
+    edges.fill(std::numeric_limits<float>::quiet_NaN());
+    std::array<std::uint32_t, lanes * depth> picked{}, scalar{};
+    std::array<float, lanes * depth> confidence{}, scalar_confidence{};
+    unsigned failure = 0U;
+
+    run(lanes, BatchPaths<true>{path_score_storage(0U, true, unary.data(), edges.data()), ids.data(),
+        inputs.data(), depth, 1U, vocab, picked.data(), confidence.data(), &failure});
+    for (unsigned lane = 0U; lane < lanes; ++lane) {
+        const auto first = lane * depth;
+        GreedyPath{unary.data() + first, ids.data() + first, depth, 1U,
+                   scalar.data() + first, scalar_confidence.data() + first}(0U);
+    }
+    expect(picked == scalar && picked == ids && failure == 0U, "selectorless sampled batch preserves IDs");
+    expect(confidence == scalar_confidence && std::ranges::all_of(confidence, [](float p) { return p == 1.0F; }),
+           "selectorless sampled batch reads valid unary confidence with poisoned edge storage");
+    expect(path_score_storage(0U, false, unary.data(), edges.data()) == edges.data() &&
+           path_score_storage(8U, true, unary.data(), edges.data()) == edges.data(),
+           "selector scores or a completed unary copy use edge storage");
+}
+
 }  // namespace
 
 int main() {
@@ -632,6 +692,7 @@ int main() {
     test_block_key_splits();
     test_draft_graph_metadata();
     test_row_weight_graph_geometry();
+    test_top_merge_admission();
     test_top_k();
     test_radix_order();
     test_conv();
@@ -639,6 +700,7 @@ int main() {
     test_widen_round_taps();
     test_selector();
     test_batched_proposals();
+    test_selectorless_batch_scores();
     if (failures) {
         std::fprintf(stderr, "spec_dflash_rows_tests: %d failures\n", failures);
         return 1;

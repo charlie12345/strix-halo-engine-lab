@@ -8,6 +8,7 @@
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/round_frontier.hpp"
+#include "strix/spec/round_receipt.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
@@ -15,7 +16,9 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <iostream>
 #include <map>
@@ -25,6 +28,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -222,6 +226,79 @@ private:
     std::uint32_t proposal_budget_;
     std::uint32_t proposed_rows_ = 0U;
 };
+
+void test_deterministic_mixed_rounds() {
+    using Window = std::pair<std::uint32_t, std::uint32_t>;
+    struct PricedVerify : ProposalDepthFixture {
+        PricedVerify(std::uint32_t width, double extra_ms, bool invariant)
+            : ProposalDepthFixture(width, 0U), draft_ms(extra_ms), batch_invariant(invariant) {}
+
+        void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                    std::span<std::uint32_t> top) override {
+            ProposalDepthFixture::verify(groups, tokens, top);
+            auto& shape = shapes.emplace_back();
+            for (const auto& group : groups) shape.emplace_back(group.lane, group.rows);
+            const bool drafted = tokens.size() > groups.size();
+            if (drafted) {
+                // Model a target whose rounding can change a pick in a wider pass.
+                if (!batch_invariant) top.back() = (top.back() + 1U) % vocab_;
+                if (groups.size() == lanes_) ++full_width_mixed_passes;
+            }
+            decoder->advance_fake_clock(10.0 + (drafted ? draft_ms : 0.0) + 0.1 * static_cast<double>(tokens.size()));
+        }
+
+        CohortDecoder* decoder = nullptr;
+        double draft_ms;
+        bool batch_invariant;
+        std::uint32_t full_width_mixed_passes = 0U;
+        std::vector<std::vector<Window>> shapes;
+    };
+
+    for (const auto width : {4U, 64U}) {
+        const auto run = [width](bool deterministic, double draft_ms, bool batch_invariant = false) {
+            PricedVerify backend(width, draft_ms, batch_invariant);
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.burst_admission = true;
+            cfg.prompt_group.max_members = width;
+            cfg.prior = {20.0, 0.1, 0.0, 0.0};
+            cfg.max_draft = 2U;
+            cfg.lane_speculation.enabled = true;
+            cfg.lane_speculation.max_live = width;
+            cfg.lane_speculation.max_rows = cfg.max_draft + 1U;
+            cfg.lane_speculation.select_by_live = true;
+            cfg.lane_speculation.batch_verify = true;
+            cfg.price_mixed_rows = true;
+            cfg.adaptive_draft_depth = true;
+            cfg.deterministic_mixed_rounds = deterministic;
+            CohortDecoder decoder(backend, cfg);
+            backend.decoder = &decoder;
+            decoder.set_fake_clock(1e-6);
+            for (std::uint32_t lane = 0; lane < width; ++lane) decoder.submit({lane, {lane + 1U}, 128U, {}});
+            decoder.run();
+            auto results = decoder.take_finished();
+            check(results.size() == width && backend.max_groups == width, "mixed determinism reaches the requested width");
+            check(backend.full_width_mixed_passes > 0U, "mixed determinism exercises drafted passes at the requested width");
+            std::vector<std::vector<std::uint32_t>> ids(width);
+            for (auto& result : results) {
+                check(result.error.empty() && result.ids.size() == 128U, "mixed determinism finishes each request");
+                ids.at(result.id) = std::move(result.ids);
+            }
+            return std::pair{std::move(backend.shapes), std::move(ids)};
+        };
+
+        const auto cheap = run(false, 0.0);
+        const auto expensive = run(false, 300.0);
+        check(cheap.first != expensive.first && cheap.second != expensive.second,
+              "clock-priced mixed passes can change both verify geometry and IDs");
+        check(run(true, 0.0) == run(true, 300.0), "deterministic mixed rounds repeat the verify geometry and every ID");
+        const auto fixed_cheap = run(false, 0.0, true);
+        const auto fixed_expensive = run(false, 300.0, true);
+        check(fixed_cheap.first != fixed_expensive.first && fixed_cheap.second == fixed_expensive.second &&
+                  fixed_cheap.second == run(true, 0.0, true).second,
+              "both policies preserve complete IDs with batch-invariant target picks");
+    }
+}
 
 std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynamic) {
     const auto budget = 2U * lanes + 4U;
@@ -1382,7 +1459,9 @@ public:
     std::uint32_t max_positions() const override { return 4096; }
     bool prefill_emits_first() const override { return true; }
     PromptPieceRule prompt_piece_rule() const override { return {4, 4}; }
-    PrefillGroupCapacity prompt_group_capacity() const override { return {}; }
+    PrefillGroupCapacity prompt_group_capacity() const override {
+        return {.max_rows_per_pass = 64U, .max_members_per_pass = 3U};
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         if (first) ctx_.at(lane).clear();
         ctx_.at(lane).insert(ctx_.at(lane).end(), tokens.begin(), tokens.end());
@@ -1422,11 +1501,13 @@ private:
     std::vector<std::pair<std::uint32_t, std::uint32_t>> window_;
 };
 
-void test_group_gap_room() {
+void test_group_gap_room(bool rolling) {
     for (const double gap : {46.0, 100.0}) {
         const std::string at = " (target " + std::to_string(gap) + " ms)";
         GroupGapBackend be;
         CohortConfig cfg;
+        cfg.rolling_prefill = rolling;
+        cfg.unified_token_budget = true;
         cfg.context_draft = false;
         cfg.prompt_slice = 64;
         cfg.prompt_slice_decoding = 32;
@@ -1483,9 +1564,12 @@ public:
     std::uint32_t max_positions() const override { return 8192; }
     bool prefill_emits_first() const override { return true; }
     bool live_decode_weight_routes() const override { return track_weights; }
+    bool live_decode_weight_widths() const override { return track_weight_widths; }
     const char* request_weight_route_scoped(std::uint32_t, const strix::serve::CohortPrefillScope& scope) override {
         if (!track_weights) return nullptr;
         weight_turns.push_back(scope.live_lanes);
+        if (scope.live_lanes > 1U)
+            weight_extents.emplace_back(scope.min_decode_positions, scope.max_decode_positions);
         compact_ = scope.live_lanes == 1U;
         return compact_ ? "compact" : "dense";
     }
@@ -1530,7 +1614,9 @@ public:
     void release(std::uint32_t) override {}
     unsigned solo_prefills = 0;
     bool track_weights = false;
+    bool track_weight_widths = false;
     std::vector<std::uint32_t> weight_turns;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> weight_extents;
     std::vector<std::size_t> group_members;
     std::vector<std::uint64_t> group_rows;
 
@@ -1604,9 +1690,10 @@ void test_group_passes() {
         dec.run();
         check(first_ids == 8U, "latency-first grouping finishes all queued prompts");
     }
-    {
+    for (const bool by_width : {false, true}) {
         GroupPassesBackend be(1U);
         be.track_weights = true;
+        be.track_weight_widths = by_width;
         CohortDecoder dec(be, passes_config());
         auto first = make(1U, 40U);
         first.max_tokens = 6U;
@@ -1617,8 +1704,13 @@ void test_group_passes() {
         dec.submit(make(2U, 40U));
         dec.run();
         const auto done = dec.take_finished();
-        check(be.weight_turns == std::vector<std::uint32_t>{1U, 2U, 1U},
+        const auto expected_turns = by_width ? std::vector<std::uint32_t>{1U, 2U, 2U, 1U} :
+                                               std::vector<std::uint32_t>{1U, 2U, 1U};
+        check(be.weight_turns == expected_turns,
               "a running solo lane widens on overlap and returns to the solo route after it clears");
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> expected_extents{{0U, 0U}};
+        if (by_width) expected_extents.emplace_back(43U, 46U);
+        check(be.weight_extents == expected_extents, "the width-aware policy gets both extents once both lanes decode");
         const auto result = std::ranges::find(done, 1U, &CohortResult::id);
         check(result != done.end() && result->error.empty() && result->ids == solo(first, GroupPassesBackend::kVocab) &&
                   std::string_view(result->weight_route ? result->weight_route : "") == "mixed",
@@ -2158,6 +2250,438 @@ void test_burst_admission() {
     std::cout << "burst admission: forwards " << widths[0].size() << " (off) -> " << widths[1].size() << " (on)\n";
 }
 
+void test_grouped_burst_before_decode() {
+    class BurstBackend final : public GroupCountBackend {
+    public:
+        using GroupCountBackend::GroupCountBackend;
+        bool prefill_emits_first() const override { return true; }
+        std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_[lane], vocab_); }
+        PrefillGroupCapacity prompt_group_capacity() const override {
+            return {.members = lanes_, .rows = 240U, .member_rows = 120U, .passes = 2U,
+                    .burst_rows = 120U, .burst_requires_admission = true};
+        }
+        PromptPieceRule prompt_piece_rule() const override { return {8U, 8U}; }
+        void prefill_group(std::span<const CohortPrompt> members) override {
+            check(members.size() == 3U || members.size() == 2U, "burst: packed whole members");
+            auto& lanes = groups.emplace_back();
+            for (const auto& member : members) lanes.push_back(member.lane);
+            CohortBackend::prefill_group(members);
+        }
+        std::vector<std::vector<std::uint32_t>> groups;
+    };
+
+    constexpr std::array lengths{40U, 39U, 41U};
+    for (const auto width : {8U, 32U, 64U}) {
+        std::vector<CohortRequest> requests;
+        for (std::uint32_t i = 0; i < width; ++i)
+            requests.push_back({i, std::vector<std::uint32_t>(lengths[i % lengths.size()], i + 1U), 4U, {}});
+        for (const bool burst : {false, true}) {
+            BurstBackend backend(width, width, 97U);
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.prompt_slice = 120U;
+            cfg.prompt_slice_decoding = 32U;
+            cfg.prompt_group_one_pass = true;
+            cfg.admission = QueueSelection::fifo;
+            cfg.prompt_order = PromptOrder::shortest;
+            cfg.prompt_share = 0.0;
+            cfg.max_num_batched_tokens = 120U;
+            cfg.burst_admission = burst;
+            cfg.exact_schedule = true;
+            CohortDecoder decoder(backend, cfg);
+            decoder.set_fake_clock(1.0);
+            for (const auto& request : requests) decoder.submit(request);
+            decoder.step();
+            check(decoder.live() == width && backend.widths.empty(), "burst: prompt pass admits all available slots");
+            decoder.run();
+            const auto results = decoder.take_finished();
+            check(results.size() == width && !backend.widths.empty(), "burst: each lane decodes and finishes");
+            for (const auto& result : results)
+                check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
+                      "burst: grouped and solo IDs match");
+            if (burst) {
+                check(std::ranges::all_of(backend.widths, [width](auto lanes) { return lanes == width; }),
+                      "burst: all admitted prompts, including a final singleton, start decode together");
+                check(backend.groups.size() == width / 3U + (width % 3U == 2U ? 1U : 0U),
+                      "burst: each pass uses its prompt row budget even with first IDs pending");
+                check(backend.groups.size() >= 2U && backend.groups[0] == std::vector<std::uint32_t>{1U, 0U, 2U} &&
+                          backend.groups[1] == std::vector<std::uint32_t>{3U, 4U, 5U},
+                      "burst: follow-up observes admission order even when decode owes no time");
+            } else {
+                check(backend.widths.front() < width, "burst off preserves prompt/decode interleaving");
+            }
+        }
+    }
+}
+
+
+class RollingPrefillBackend final : public GroupCountBackend {
+public:
+    using GroupCountBackend::GroupCountBackend;
+    bool prefill_emits_first() const override { return true; }
+    std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_[lane], vocab_); }
+    PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
+    std::uint32_t prompt_route_class(std::uint64_t rows) const override {
+        return split_classes && rows == 934U ? 1U : 0U;
+    }
+    PrefillGroupCapacity prompt_group_capacity() const override {
+        return {.members = lanes_, .rows = group_rows, .member_rows = member_rows,
+                .passes = group_passes, .burst_rows = group_rows, .burst_requires_admission = true,
+                .max_rows_per_pass = pass_rows, .max_members_per_pass = std::min<std::uint64_t>(lanes_, pass_members)};
+    }
+    void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        record_pass(tokens.size(), 1U);
+        FakeBackend::prefill(lane, tokens, first);
+    }
+    void prefill_group(std::span<const CohortPrompt> members) override {
+        std::size_t rows = 0;
+        for (const auto& member : members) {
+            rows += member.tokens.size();
+            FakeBackend::prefill(member.lane, member.tokens, member.first);
+        }
+        record_pass(rows, members.size());
+    }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        GroupCountBackend::verify(groups, tokens, top);
+        advance(model.decode_ms(groups.size()));
+    }
+    void advance(double ms) {
+        wall_ms += ms;
+        if (clock) clock->advance_fake_clock(ms);
+    }
+
+    CohortDecoder* clock = nullptr;
+    RollingPrefillCost model{};
+    double wall_ms = 0.0;
+    std::uint32_t group_rows = 4096U, member_rows = 4096U, pass_rows = 4096U, pass_members = 64U, group_passes = 1U;
+    bool split_classes = false;
+    std::vector<std::size_t> passes;
+    std::vector<std::size_t> members_per_call;
+
+private:
+    void record_pass(std::size_t rows, std::size_t members) {
+        passes.push_back(rows);
+        members_per_call.push_back(members);
+        advance(model.prefill.ms(rows, members));
+    }
+};
+
+// Release waves at scheduler boundaries to exercise both row ledgers. The
+// timestamped replay below also models time between successive admissions.
+void test_rolling_prefill() {
+    struct Replay {
+        std::uint32_t lanes;
+        std::array<std::uint32_t, 3> waves;
+        std::string_view prompts;
+        std::size_t legacy_passes = 0;
+        std::size_t rolling_passes = 0;
+    };
+    const auto run = [](Replay replay, bool rolling, std::uint32_t token_cap, bool group = true) {
+        RollingPrefillBackend backend(replay.lanes, replay.lanes, 23U, 8192U);
+        backend.model = {{1.0, 0.01, 0.25}, 1.0, 0.07};
+        CohortConfig cfg;
+        cfg.burst_admission = true;
+        cfg.rolling_prefill = rolling;
+        cfg.rolling_prefill_cost = backend.model;
+        cfg.forward_prompts = false;
+        cfg.context_draft = false;
+        cfg.prompt_share = 0.0;
+        cfg.prompt_slice = 4096U;
+        cfg.prompt_slice_decoding = 1024U;
+        cfg.prompt_group.max_rows = 4096U;
+        cfg.prompt_group.short_rows = 2049U;
+        cfg.max_num_batched_tokens = token_cap;
+        if (!group) cfg.prompt_group.mode = PrefillGroupPolicy::Mode::off;
+        CohortDecoder decoder(backend, cfg);
+        decoder.set_fake_clock(1e-6);
+        backend.clock = &decoder;
+        std::vector<CohortRequest> requests;
+        std::size_t prefill_since_decode = 0;
+        std::size_t passes_since_decode = 0;
+        std::size_t decode_before_last_prefill = 0;
+        for (std::size_t step = 0; step < 256; ++step) {
+            if (step < replay.waves.size()) {
+                for (std::uint32_t i = 0; i < replay.waves[step]; ++i) {
+                    const auto id = static_cast<std::uint32_t>(requests.size() + 1U);
+                    const char shape = replay.prompts.at(id - 1U);
+                    const auto rows = shape == 'x' ? 3300U : shape == 'l' ? 934U : 398U;
+                    requests.push_back({id, std::vector<std::uint32_t>(rows, id + 29U), 96U, {}});
+                    decoder.submit(requests.back());
+                }
+            } else if (decoder.idle()) {
+                break;
+            }
+            const auto passes = backend.passes.size();
+            const auto rounds = backend.widths.size();
+            decoder.step();
+            if (backend.passes.size() != passes) {
+                check(backend.passes.size() == passes + 1U, "rolling prefill: at most one dispatch per turn");
+                prefill_since_decode += backend.passes.back();
+                ++passes_since_decode;
+                decode_before_last_prefill = rounds;
+            }
+            if (rolling && (passes != backend.passes.size() || backend.widths.size() != rounds))
+                check(passes_since_decode <= 2U, "rolling prefill: consecutive prefill dispatches are bounded");
+            if (step == 0U && !group) prefill_since_decode = 0U;  // no cold grouped iteration to carry
+            if (backend.widths.size() != rounds) {
+                if (rolling)
+                    check(prefill_since_decode + backend.widths.back() <= token_cap,
+                          "rolling prefill: anchors and chunks share the iteration cap");
+                prefill_since_decode = passes_since_decode = 0U;
+            }
+        }
+        const auto done = decoder.take_finished();
+        check(decoder.idle() && done.size() == replay.lanes, "rolling prefill: all requests make progress");
+        for (const auto& result : done)
+            check(result.error.empty() && result.ids == solo(requests.at(result.id - 1U), 23U),
+                  "rolling prefill: ids equal solo per request");
+        return std::pair{std::move(backend.passes), decode_before_last_prefill};
+    };
+    for (const auto& replay : {
+        Replay{8, {8, 0, 0}, "slslslsl", 2, 2},
+        Replay{32, {1, 13, 18}, "s" "sssssllllllll" "ssssssssssllllllll", 17, 7},
+        Replay{64, {1, 3, 60}, "s" "sll" "sssssssssllsllslsllllssllsllllllll"
+                             "ssssssssslssslssslllllllll", 51, 14}}) {
+        const auto [legacy, legacy_rounds] = run(replay, false, 8192U);
+        const auto [rolling, rolling_rounds] = run(replay, true, 8192U);
+        check(std::ranges::all_of(rolling, [](auto rows) { return rows <= 4096U; }),
+              "rolling prefill: one certified arena per dispatch");
+        check(legacy.size() == replay.legacy_passes && rolling.size() == replay.rolling_passes,
+              "rolling prefill: replay pass counts");
+        std::cout << "rolling prefill C" << replay.lanes << ": " << legacy.size() << " -> " << rolling.size()
+                  << " passes, " << legacy_rounds << " -> " << rolling_rounds << " decode turns before last prefill\n";
+    }
+    const auto [thin, thin_rounds] = run({3, {1, 0, 2}, "sss"}, true, 8192U);
+    check(thin == std::vector<std::size_t>{398U, 796U} && thin_rounds == 1U,
+          "rolling prefill: a small residual queue keeps its slice");
+    const auto [limited, limited_rounds] = run({3, {1, 2, 0}, "sss"}, true, 1000U);
+    check(limited == std::vector<std::size_t>{398U, 398U, 398U} && limited_rounds == 1U,
+          "rolling prefill: a carried cold pass reduces the next grant");
+    const auto [wide_piece, wide_rounds] = run({2, {1, 0, 1}, "sx"}, true, 8192U);
+    check(wide_piece == std::vector<std::size_t>{398U, 3300U} && wide_rounds == 1U,
+          "rolling prefill: long prompt uses a certified piece and a decode round");
+    const auto [chunked, chunked_rounds] = run({2, {1, 1, 0}, "sx"}, true, 600U, false);
+    check(chunked.size() == 7U && chunked_rounds == 5U &&
+              std::ranges::all_of(chunked, [](auto rows) { return rows <= 599U; }),
+          "rolling prefill: safe chunks leave room for the decode anchor");
+}
+
+struct TimedPrompt {
+    double arrival_ms;
+    std::uint32_t rows;
+};
+
+struct PrefillReplayResult {
+    std::vector<std::size_t> calls;
+    std::vector<double> ttft_ms;
+    double max_gap_ms = 0.0;
+    std::uint64_t gap_overshoots = 0U;
+};
+
+PrefillReplayResult replay_prefill(std::span<const TimedPrompt> arrivals, const RollingPrefillCost& cost,
+        bool rolling, double gap_ms = 0.0, double gather_ms = 15.0, double first_boundary_idle_ms = 0.0) {
+    const auto width = static_cast<std::uint32_t>(arrivals.size());
+    RollingPrefillBackend backend(width, width, 23U, 8192U);
+    backend.model = cost;
+    CohortConfig cfg;
+    cfg.rolling_prefill = rolling;
+    cfg.rolling_prefill_cost = cost;
+    cfg.unified_token_budget = true;
+    cfg.burst_admission = true;
+    cfg.forward_prompts = cfg.context_draft = false;
+    cfg.prompt_share = 0.0;
+    cfg.prompt_slice = 4096U;
+    cfg.prompt_slice_decoding = 1024U;
+    cfg.prompt_gap_ms = gap_ms;
+    cfg.prompt_group.max_rows = 4096U;
+    cfg.prompt_group.short_rows = 2049U;
+    cfg.max_num_batched_tokens = 8192U;
+    CohortDecoder decoder(backend, cfg);
+    decoder.set_fake_clock(1e-6);
+    backend.clock = &decoder;
+
+    PrefillReplayResult stats;
+    stats.ttft_ms.resize(width, -1.0);
+    std::vector<double> last_emit(width, -1.0);
+    std::vector<CohortRequest> requests;
+    std::size_t next = 0;
+    backend.advance(std::min(gather_ms, arrivals.back().arrival_ms));
+    for (std::size_t step = 0; step < 1024U && (next < arrivals.size() || !decoder.idle()); ++step) {
+        if (decoder.idle() && next < arrivals.size())
+            backend.advance(std::max(0.0, arrivals[next].arrival_ms - backend.wall_ms));
+        while (next < arrivals.size() && arrivals[next].arrival_ms <= backend.wall_ms + 1e-9) {
+            const auto i = next++;
+            const auto key = static_cast<std::uint32_t>(i) + 32U;
+            CohortRequest request{key, std::vector<std::uint32_t>(arrivals[i].rows, key), 128U, {}};
+            request.publish = [&, i](auto) {
+                if (last_emit[i] < 0.0) stats.ttft_ms[i] = backend.wall_ms - arrivals[i].arrival_ms;
+                else stats.max_gap_ms = std::max(stats.max_gap_ms, backend.wall_ms - last_emit[i]);
+                last_emit[i] = backend.wall_ms;
+                return true;
+            };
+            decoder.submit(request);
+            requests.push_back(std::move(request));
+        }
+        decoder.step();
+        if (step == 0U) backend.advance(first_boundary_idle_ms);
+    }
+    const auto done = decoder.take_finished();
+    check(decoder.idle() && done.size() == width, "timed rolling prefill: every admitted request finishes");
+    for (const auto& result : done)
+        check(result.error.empty() && result.ids == solo(requests.at(result.id - 32U), 23U),
+              "timed rolling prefill: complete IDs match solo");
+    stats.calls = std::move(backend.passes);
+    stats.gap_overshoots = decoder.gap_overshoots();
+    return stats;
+}
+
+void test_rolling_prefill_deadline() {
+    const RollingPrefillCost cost{{60.0, 0.06, 19.0}, 17.0, 1.5};
+    const TimedPrompt arrivals[] = {{0.0, 398U}, {140.0, 398U}};
+    const auto early = replay_prefill(arrivals, cost, true, 150.0, 0.0);
+    const auto delayed = replay_prefill(arrivals, cost, true, 150.0, 0.0, 85.0);
+    check(early.calls == delayed.calls && early.calls.size() == 2U && delayed.gap_overshoots == 0U,
+          "deadline: an elapsed gap defers the second prefill to the next decode round");
+    check(delayed.ttft_ms[1] > early.ttft_ms[1] && delayed.max_gap_ms <= 150.0,
+          "deadline: charge time since publication before pricing prefill and decode");
+
+    // Both these short prompts fit on a fresh decode deadline one at a time.
+    // A group would cross it solely because of the extra per-member cost.
+    const TimedPrompt company[] = {{0.0, 398U}, {95.0, 398U}, {95.0, 398U}};
+    const auto priced = replay_prefill(company, cost, true, 141.0, 0.0);
+    check(priced.calls == std::vector<std::size_t>{398U, 398U, 398U} &&
+          priced.max_gap_ms <= 141.0 && priced.gap_overshoots == 0U,
+          "explicit gap: price per-member work and keep active decode serviced");
+    const TimedPrompt tight_arrivals[] = {{0.0, 398U}, {95.0, 3U}};
+    const auto tight = replay_prefill(tight_arrivals, cost, true, 60.0, 0.0);
+    check(tight.calls == std::vector<std::size_t>{398U, 1U, 1U, 1U} && tight.gap_overshoots == 3U,
+          "deadline: an infeasible target still allows the smallest legal piece to progress");
+}
+
+void test_rolling_prefill_packing() {
+    const GroupCandidate candidates[] = {{.id = 0U, .rows = 1500U, .arrival_seq = 0U},
+        {.id = 1U, .rows = 1800U, .arrival_seq = 1U}, {.id = 2U, .rows = 1500U, .arrival_seq = 2U},
+        {.id = 3U, .rows = 700U, .arrival_seq = 3U}};
+    PrefillGroupPolicy policy;
+    policy.short_rows = 2049U;
+    policy.max_rows = 4096U;
+    const PrefillGroupCapacity capacity;
+    std::vector<std::uint64_t> ids;
+    plan_prefill_group(candidates, policy, {}, 1000.0, capacity, ids, 4U);
+    check(ids == std::vector<std::uint64_t>{0U, 1U, 3U}, "rolling packing fills a gap past an oversized follower");
+    auto aged = std::to_array(candidates);
+    aged[2].overtakes = kMaxQueueOvertakes;
+    plan_prefill_group(aged, policy, {}, 1000.0, capacity, ids, 4U);
+    check(ids == std::vector<std::uint64_t>{0U, 1U}, "rolling packing stops at an aged follower");
+
+    const auto second_pass = [&](std::initializer_list<std::uint32_t> pending, std::uint32_t physical_rows = 4096U) {
+        RollingPrefillBackend backend(8U, 8U, 23U);
+        backend.pass_rows = physical_rows;
+        backend.split_classes = true;
+        backend.model = {{1.0, 0.01, 0.25}, 1.0, 0.07};
+        CohortConfig cfg;
+        cfg.rolling_prefill = true;
+        cfg.rolling_prefill_cost = backend.model;
+        cfg.burst_admission = true;
+        cfg.forward_prompts = cfg.context_draft = false;
+        cfg.prompt_slice = 4096U;
+        cfg.prompt_slice_decoding = 1024U;
+        cfg.prompt_order = PromptOrder::shortest;
+        cfg.prompt_group = policy;
+        cfg.prompt_group.route_lookahead = 4U;
+        CohortDecoder decoder(backend, cfg);
+        decoder.set_fake_clock(1e-6);
+        backend.clock = &decoder;
+        decoder.submit({1U, std::vector<std::uint32_t>(398U, 32U), 8U, {}});
+        decoder.step();
+        std::uint32_t id = 2U;
+        for (const auto rows : pending)
+            decoder.submit({id++, std::vector<std::uint32_t>(rows, 32U), 8U, {}});
+        decoder.step();
+        check(backend.passes.size() == 2U, "rolling packing makes progress beside decode");
+        return backend.passes.back();
+    };
+    check(second_pass({398U, 934U, 398U, 934U, 934U}) == 796U,
+          "rolling packing joins the eligible head class across a foreign route");
+    check(second_pass({500U, 934U, 398U, 934U, 934U}) == 398U,
+          "foreign backlog does not open the wide admission order for a thin head class");
+    check(second_pass({398U, 398U, 398U, 398U, 398U}, 1024U) == 796U,
+          "rolling packing respects the physical row ceiling with a wider burst offer");
+}
+
+void test_recorded_prefill_replay(const char* path) {
+    std::ifstream input(path);
+    RollingPrefillCost cost;
+    if (!(input >> cost.prefill.a_ms >> cost.prefill.b_ms >> cost.prefill.member_ms
+                >> cost.decode_fixed_ms >> cost.decode_lane_ms))
+        throw std::invalid_argument("recorded prefill replay: missing calibration");
+    std::map<std::string, std::vector<TimedPrompt>> cases;
+    std::string name;
+    TimedPrompt event{};
+    while (input >> name >> event.arrival_ms >> event.rows) cases[name].push_back(event);
+    if (!input.eof() || cases.empty()) throw std::invalid_argument("recorded prefill replay: invalid arrivals");
+    for (const auto& [label, arrivals] : cases) {
+        const auto n = arrivals.size();
+        if ((n != 8U && n != 32U && n != 64U) || arrivals.front().arrival_ms != 0.0 ||
+            !std::ranges::is_sorted(arrivals, {}, &TimedPrompt::arrival_ms))
+            throw std::invalid_argument("recorded prefill replay: invalid cohort width or event order");
+        const auto off = replay_prefill(arrivals, cost, false);
+        const auto on = replay_prefill(arrivals, cost, true);
+        const double off_ttft = *std::ranges::max_element(off.ttft_ms);
+        const double on_ttft = *std::ranges::max_element(on.ttft_ms);
+        const double bound = cost.prefill.ms(4096U, 8U) + cost.decode_ms(n);
+        std::cout << label << " n=" << n << " calls=" << off.calls.size() << '/' << on.calls.size()
+                  << " max_ttft_ms=" << off_ttft << '/' << on_ttft
+                  << " max_gap_ms=" << off.max_gap_ms << '/' << on.max_gap_ms
+                  << " bound_ms=" << bound << " overshoots=" << on.gap_overshoots << '\n';
+        check(n == 8U ? on.calls.size() == 2U && off.calls.size() == 2U : on.calls.size() * 4U <= off.calls.size() * 3U,
+              label + ": rolling preserves C8 and reduces calls at width");
+        check(n == 8U ? on_ttft <= off_ttft + 0.01 : on_ttft <= off_ttft * 0.75,
+              label + ": rolling preserves C8 TTFT and improves maximum TTFT at width in the replay");
+        check(on.max_gap_ms <= bound + 0.01 && on.gap_overshoots == 0U, label + ": calibrated emission gap bound");
+    }
+}
+
+void test_sliced_integer_prompts_run_solo() {
+    class SlicedBackend final : public GroupCountBackend {
+    public:
+        using GroupCountBackend::GroupCountBackend;
+        PrefillGroupCapacity prompt_group_capacity() const override {
+            return {.members = lanes_, .rows = 128U, .member_rows = 64U,
+                    .rejected_class_mask = kResidentGroupRejected, .route_refusal = resident_prefill_group_route_refusal};
+        }
+        std::uint32_t prompt_route_class(std::uint64_t rows) const override {
+            return resident_prefill_group_route(0U, true, {.integer_class = rows == 18U});
+        }
+        void prefill_group(std::span<const CohortPrompt> members) override {
+            for (const auto& member : members)
+                check(member.tokens.size() != 18U, "sliced integer prompt never reaches the grouped executor");
+            ++groups;
+            CohortBackend::prefill_group(members);
+        }
+        unsigned groups = 0U;
+    };
+    SlicedBackend backend(4U, 4U, 97U);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 64U;
+    cfg.admission = QueueSelection::fifo;
+    cfg.prompt_order = PromptOrder::short_class;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> requests;
+    for (const auto rows : {18U, 18U, 19U, 19U}) {
+        requests.push_back({requests.size(), std::vector<std::uint32_t>(rows, 17U), 4U, {}});
+        decoder.submit(requests.back());
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == requests.size() && backend.groups == 1U, "only the BF16 prompts reach the grouped executor");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
+              "sliced integer refusal retains the solo IDs");
+}
+
 // The constructor's checks are one shared function a launcher can call before device work (validate_prompt_pieces).
 void test_piece_validation() {
     const PromptPieceRule rule{16, 16};
@@ -2441,11 +2965,14 @@ void test_round_arms() {
     };
     const std::uint32_t vocab = 23;
     for (const bool dear : {true, false}) {
-        for (const bool enabled : {true, false}) {
+        for (const auto& [enabled, exact] : {std::pair{true, false}, std::pair{false, false}, std::pair{true, true}}) {
             Priced be(10.0, dear ? 12.0 : 0.0);
             CohortConfig cfg;
             cfg.prior = {13.3, 0.113, 0.13, 0.0};
             cfg.round_arms.enabled = enabled;
+            cfg.exact_schedule = exact;
+            cfg.deterministic_mixed_rounds = false;
+            cfg.fit_min_steps = 2U;
             CohortDecoder dec(be, cfg);
             be.clock = &dec;
             dec.set_fake_clock(1e-6);
@@ -2460,14 +2987,22 @@ void test_round_arms() {
             for (const auto& r : reqs) dec.submit(r);
             dec.run();
             const auto res = dec.take_finished();
-            const std::string name = std::string("round arms ") + (dear ? "dear" : "cheap") + (enabled ? "" : " off");
+            const std::string name = std::string("round arms ") + (dear ? "dear" : "cheap") +
+                (exact ? " EXACT" : enabled ? "" : " off");
             check(res.size() == reqs.size(), name + ": every request finished");
             for (const auto& r : res)
                 check(r.ids == solo(reqs.at(r.id - 500), vocab), name + ": ids == solo for " + std::to_string(r.id));
             const auto off = dec.round_arm_rounds(2), drafts = dec.round_arm_rounds(0);
-            if (!enabled) check(off == 0 && drafts == 0, name + ": no regime chose");
+            const auto cost = dec.cost();
+            if (exact) {
+                check(off == 0U && drafts == 0U && dec.round_arm_rounds(1) == 0U, name + ": no measured round arm");
+                check(cost.fixed_ms == cfg.prior.fixed_ms && cost.row_ms == cfg.prior.row_ms &&
+                      cost.lane_ms == cfg.prior.lane_ms, name + ": measured wall time does not replace the prior");
+            } else if (!enabled) check(off == 0 && drafts == 0, name + ": no regime chose");
             else if (dear) check(off > 3 * drafts, name + ": the dear regime runs without drafts (" + std::to_string(off) + " off, " + std::to_string(drafts) + " drafts)");
             else check(drafts > 3 * off, name + ": the cheap regime keeps its drafts (" + std::to_string(drafts) + " drafts, " + std::to_string(off) + " off)");
+            if (!exact && !dear && !enabled)
+                check(cost.row_ms != cfg.prior.row_ms, name + ": fixture measures a fit distinct from the prior");
             std::cout << name << ": rounds drafts " << drafts << " off " << off << " " << dec.round_arms_receipt(4) << std::endl;
         }
     }
@@ -2759,11 +3294,30 @@ void test_decode_overlap() {
     check(calls == 1U && active == nullptr, "overlap consumes a continuation once and clears the binding on failure");
 }
 
+void test_spec_round_receipt() {
+    const std::array lanes{strix::spec::RoundLaneReceipt{3U, 17U, 82U, 4U, 3U, 2U, 3U},
+                           strix::spec::RoundLaneReceipt{7U, 22U, 51U, 2U, 2U, 0U, 0U}};
+    const auto receipt = strix::spec::format_round_receipt({.step = 9U, .route = "resident", .lanes = lanes,
+        .passes = 1U, .physical_rows = 8U, .pass_rows = 8U, .draft_ms = 1.0, .verify_ms = 2.0,
+        .accept_repair_ms = 0.5, .host_ms = 0.25, .total_ms = 3.75, .device = {}});
+    check(receipt.starts_with("strix-spec-round/v1 {\"step\":9,") &&
+        receipt.find("\"pass_rows\":8") != std::string::npos && receipt.find("\"accept_repair_ms\":0.500000") != std::string::npos &&
+        receipt.find("\"slot\":3,\"generation\":17,\"position\":82,\"offered\":4,\"verified\":3,\"accepted\":2,\"emitted\":3") != std::string::npos &&
+        receipt.find("\"slot\":7,\"generation\":22,\"position\":51,\"offered\":2,\"verified\":2,\"accepted\":0,\"emitted\":0") != std::string::npos,
+        "spec round receipt preserves both lane frontiers and the verified and accepted drafts");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--rolling-prefill-replay") {
+        test_recorded_prefill_replay(argv[2]);
+        return failures == 0 ? 0 : 1;
+    }
+    test_spec_round_receipt();
     test_decode_overlap();
     test_lane_spec_regime();
+    test_deterministic_mixed_rounds();
     test_proposal_depth();
     test_resident_width_prices();
     test_resident_round_inputs();
@@ -2794,13 +3348,19 @@ int main() {
     test_priced_grant_geometries();
     test_gap_row_cost_one_pass();
     test_gap_bounded_rows();
-    test_group_gap_room();
+    test_group_gap_room(false);
+    test_group_gap_room(true);
     test_group_passes();
     test_group_gap_cold();
     test_gap_forward_price();
     test_bounded_slices_keep_forms();
     test_step_trace_changes_nothing();
     test_burst_admission();
+    test_grouped_burst_before_decode();
+    test_rolling_prefill();
+    test_rolling_prefill_deadline();
+    test_rolling_prefill_packing();
+    test_sliced_integer_prompts_run_solo();
     test_gap_debt();
     test_gap_row_cost_floor();
     test_piece_validation();

@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -123,9 +124,18 @@ struct ArmSelectorConfig {
     std::uint32_t cold_reprobe_every = 0;
     // Before probing an arm with a declared minimum-token gate, check what its seeded model windows can earn.
     bool price_model_probes = false;
+    // For timed synchronous block passes, charge idle-arm follow to the arm
+    // that ran the pass. Callers with an explicit duration own their boundary.
+    bool price_follower_wall = false;
+    // Frozen-price singleton policy. A challenger is sampled at its best
+    // depth after this many committed tokens without an offer.
+    std::uint32_t steady_probe_tokens = 0;
+    bool steady_probe_regret = false;  // frozen singleton prices debit expected time lost to the incumbent
+
 };
 
 [[nodiscard]] bool continuous_draft_probes_enabled();
+void bind_served_chain_arm_pricing(ArmSelectorConfig&, bool admitted, bool probe_drafts);
 
 struct ArmStats {
     std::string name;
@@ -191,10 +201,20 @@ public:
     // The arm that drafts the next pass at `context` committed positions with up to `rows` verify rows (may open a probe
     // episode). Arm 0 must stay available (it is the fallback when no arm reports room).
     [[nodiscard]] std::size_t begin_pass(std::uint64_t context = 0, std::uint32_t rows = ~0U);
+    struct SteadyPass {
+        std::size_t arm;
+        BlockDrafter::Plan plan;
+    };
+    [[nodiscard]] std::optional<SteadyPass> begin_steady_pass(const StepParams& params);
     // After the pass of `arm`: emitted = accepted drafts + next token, pass_ms = its whole wall (draft, verify, commit);
+    // a positive modeled_ms prices the selector while pass_ms still feeds telemetry.
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
-                  std::span<const std::uint32_t> path = {}, bool proposed = true);
+                  std::span<const std::uint32_t> path = {}, bool proposed = true, double modeled_ms = 0.0);
+    // Externally scheduled arms have no drafter to follow the stream.
+    void end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms);
+    void end_timed_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double started_ms,
+                        std::span<const std::uint32_t> path, bool proposed, double modeled_ms = 0.0);
     void end_resident_pass(std::size_t arm, const ResidentArmRegime&, const ResidentArmWindow&,
                            std::span<const std::uint32_t> emitted);
     [[nodiscard]] const ResidentArmWindowStats* resident_window_stats(
@@ -207,11 +227,12 @@ public:
     [[nodiscard]] std::size_t probing() const { return probing_; }
     [[nodiscard]] double now_ms() const;
     [[nodiscard]] const ArmStats& stats(std::size_t arm) const { return arms_.at(arm).stats; }
-    // Decayed rate of an arm (tokens per ms; 0 = not measured).
+    // Decayed rate of an arm (tokens per measured or modeled ms; 0 = no sample).
     [[nodiscard]] double rate(std::size_t arm) const;
     [[nodiscard]] std::uint64_t switches() const { return switches_; }
     [[nodiscard]] std::uint64_t fallbacks() const { return fallbacks_; }
     [[nodiscard]] std::uint64_t exits() const { return exits_; }  // fast exits (probe or active arm back to arm 0)
+    // The steady selector charges frozen expected regret. Other selectors book realized probe losses.
     [[nodiscard]] double probe_ledger_ms() const { return ledger_; }
     [[nodiscard]] const ArmSelectorConfig& config() const { return cfg_; }
 
@@ -234,6 +255,8 @@ private:
         std::uint32_t exits = 0;              // fast exits of this arm
         bool cold_backoff = false;
         bool retired = false;
+        std::optional<std::uint64_t> last_offer;
+        std::uint32_t empty_retry_tokens = 0;
         Retired on_retired;
         Expired expired;
         ArmStats stats;
@@ -243,12 +266,22 @@ private:
     bool schedule_cold_reprobe(Arm& arm, bool incomplete);
     void back_off(Arm& arm, bool incomplete);
     void set_probing(std::size_t arm);  // probing_ = arm (kNone: no episode), with ArmSelectorConfig::probe_drafts
+    void validate_pass(std::size_t arm) const;
+    void follow_pass(std::size_t arm, std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path);
+    void account_pass(std::size_t arm, std::size_t emitted, double wall_ms, bool proposed, double modeled_ms);
+    void expire_arms(std::uint64_t context);
+    [[nodiscard]] bool available(std::size_t arm, std::uint64_t context, std::uint32_t rows) const;
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;
     std::uint64_t pass_ = 0, switches_ = 0, fallbacks_ = 0, exits_ = 0, retirements_ = 0;
     std::uint32_t ep_n_ = 0;
     double ep_net_ = 0.0, run_ms_ = 0.0, ledger_ = 0.0;
+    std::vector<BlockDrafter::Plan> steady_plans_;
+    std::optional<std::uint64_t> steady_start_;
+    std::uint64_t steady_context_ = 0;
+    std::optional<Decision> steady_offer_;
+    double steady_probe_credit_ms_ = 0.0, steady_incumbent_ms_per_token_ = 0.0;
 };
 
 // "strix-speculation-selector/v1 arms N | NAME passes P tokens T probes Q ms M ...[ | active NAME]": the selector's

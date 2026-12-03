@@ -43,6 +43,7 @@ struct Options {
     bool gate_order_null{};
     profile::Resolution tier;
     session::kv_precision::Resolution kv;
+    std::optional<serve::ResidentKvMode> kv_capacity;
     unsigned kv_host_tail_rows = 0U;
     bool kv_paged = false;
     moe_core::grouped_w4a4::Activations moe_w4a4 = moe_core::grouped_w4a4::Activations::bf16;
@@ -123,6 +124,8 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
     options.kv_paged = !generation.tokenize_file && mini_kv_paged(backend, options.tier.profile, options.kv_host_tail_rows, kv_request);
     options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend, options.kv_paged);
+    if (!gate && !generation.tokenize_file && !options.forced_verify_rows && !options.step_graphs.value_or(false))
+        options.kv_capacity = mini_kv_capacity_candidate(backend, options.tier.profile, kv_request);
     require_mini_kv_host_tail(options.kv_host_tail_rows, backend);
     if ((options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U) &&
         (options.step_graphs.value_or(false) || generation.tokenize_file || options.forced_verify_rows))
@@ -178,7 +181,12 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (native) apply_mini_lowbit_head(options.weights, options.tier, backend == "hip");
     else if (const auto* head = options.tier.find(kMiniLowBitHead); head != nullptr && head->value != "0")
         (void)strix::profile::all_on::engaged("STRIX_INK_LOWBIT_HEAD", false, "native HIP execution only", std::cerr);
-    mini_cli_decline_served_route(options.tier);
+    const bool register_gate = options.gate_mode == session::HeadGateMode::decode &&
+                               mini_hip_register_grouped_moe(options.tier);
+    if (register_gate && (backend != "hip" || !generation.packed_decode || mini_route_prune(options.tier) ||
+                          mini_integer_selection(options.tier).decode_moe != MiniIntegerMode::off))
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma gate requires packed HIP decode without MoE overrides");
+    mini_cli_decline_served_route(options.tier, register_gate);
     if (options.gate_order_null && (!gate || options.tier.profile != profile::Name::standard))
         throw std::invalid_argument("--gate-order-null requires an exact gate arm");
     if (!backend.empty()) options.moe_w4a4 = admit_mini_moe_w4a4(options.tier, backend);

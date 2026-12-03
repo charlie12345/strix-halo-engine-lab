@@ -52,6 +52,13 @@ public:
     [[nodiscard]] double device_gib() { return double(rank.weights().device_bytes()) / 1073741824.0; }
 };
 
+sv::PrefillGroupPolicy prompt_group_policy() {
+    return sv::PrefillGroupPolicy::from_env([](const char* name) {
+        const char* value = envcfg::text(name);
+        return value ? std::string(value) : std::string{};
+    }, sv::PrefillGroupPolicy::Mode::automatic, pair::kMaxRows + 1U);
+}
+
 SessionAssets load_local_service(const Options& options) {
     SessionAssets assets;
     const auto context = std::min(options.pair.context, pair::kContextMax);
@@ -68,10 +75,7 @@ SessionAssets load_local_service(const Options& options) {
     assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
                                                options.slots, options.lane_speculation);
     auto& config = assets.leader.config;
-    config.prompt_group = sv::PrefillGroupPolicy::from_env([](const char* name) {
-        const char* value = envcfg::text(name);
-        return value ? std::string(value) : std::string{};
-    }, sv::PrefillGroupPolicy::Mode::automatic, pair::kMaxRows + 1U);
+    config.prompt_group = prompt_group_policy();
     if (config.prompt_group.groups() && options.slots > 1U)
         assets.leader.arrival_gather = std::chrono::milliseconds(2);
     if ((options.prefix_reuse || options.session_cache_mb != 0U) && !options.pair.decoded_tile) {
@@ -147,6 +151,10 @@ public:
     [[nodiscard]] sv::CohortVerifyWork decode_slot_work() const { return decode_work_; }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
         lanes_.at(score_lanes_.at(row)).slot.value().read_slot_logits(0U, out);
+    }
+
+    [[nodiscard]] static constexpr const char* prefill_group_refusal() noexcept {
+        return Slot::prefill_group_refusal();
     }
 
     std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool first) {
@@ -310,6 +318,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     assets.leader.backend = std::move(backend);
     assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
                                                options.slots, options.lane_speculation);
+    assets.leader.config.prompt_group = prompt_group_policy();
     assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     if (options.pair_decode_batch) assets.leader.arrival_gather = sv::CohortSessionHooks::kArrivalGather;
     assets.leader.abort = [resident] { resident->abort(); };

@@ -37,6 +37,7 @@ struct MiniServeOptions {
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
     bool served_cli_route = false;
+    serve::ResidentSp4CohortPolicy sp4_cohort;
     bool co_forward_requested = false;
     bool sliced_prefill = false;
     bool fp8_attention = false;
@@ -52,6 +53,7 @@ struct MiniServeOptions {
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
     bool wide_grouped_moe = false;
+    bool hip_register_moe = false;
     bool block_scaled_moe_decode = false;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;
@@ -62,6 +64,7 @@ struct MiniServeOptions {
     bool route_prune = false;
     profile::Name tier = profile::Name::standard;
     session::kv_precision::Resolution kv;
+    std::optional<serve::ResidentKvMode> kv_capacity;
     unsigned kv_host_tail_rows = 0U;
     bool kv_paged = false;
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off): the served prefill runs
@@ -95,9 +98,6 @@ struct MiniServeOptions {
     bool speculation = false;
     // The resolved backend's [drafter.policy.probe_loss] row (mini_probe_loss), the command line's value for that backend.
     double probe_loss = 0.0;
-    // The resolved backend's [drafter.policy.lane_max_live] row (mini_served_lane_max_live): live lanes up to which a lane
-    // speculates; the cohort's lanes cap it.
-    std::uint32_t lane_max_live = UINT32_MAX;
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
     // SCL as the command line resolves it (quality::scl::resolve over mini_scl_defaults); the served cohort declines it.
     quality::scl::Params scl{};
@@ -124,19 +124,6 @@ inline unsigned mini_serve_slot_offer(const MiniServeOptions& opt) {
     return limits.slots(mini_serve_lane_rows(opt));
 }
 
-inline bool mini_serve_wide_dflash(const MiniServeOptions& opt, unsigned slots) {
-    return opt.speculation && !opt.dflash.empty() && serve::wide_cohort_admits(slots, serve::wide_cohort_enabled());
-}
-
-inline bool mini_serve_named_block_rounds(const MiniServeOptions& opt, unsigned slots) {
-    return serve::explicit_block_rounds_requested(opt.speculation && !opt.dflash.empty(), slots);
-}
-
-inline bool mini_serve_mixed_rounds(const MiniServeOptions& opt, unsigned slots, bool native_block_available = true) {
-    return serve::mixed_rounds_enabled(opt.lane_max_live > 1U || mini_serve_wide_dflash(opt, slots) ||
-        (native_block_available && mini_serve_named_block_rounds(opt, slots)));
-}
-
 inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptions& opt, bool packed_decode) {
     const auto requested = mini_serve_slot_offer(opt);
     const bool split_reservation = packed_decode && opt.slots != 0U;
@@ -156,23 +143,6 @@ inline exec::CohortDecodeCapacity mini_hip_cohort_capacity(const MiniServeOption
     const auto offered = mini_serve_slot_offer(opt);
     const auto slots = serve::wide_cohort_enabled() ? std::min(offered, serve::kWideCohortServingSlots) : offered;
     return {slots, slots};
-}
-
-// A mixed verify is admitted only when it matches the decode target. An
-// explicit mixed-round request can use the admitted cohort width when the
-// model's default is still one. Apply the server override before allocation.
-inline std::uint32_t mini_serve_speculation_limit(const MiniServeOptions& opt, bool verify_matches_decode,
-                                                  std::uint32_t lanes) {
-    if (!verify_matches_decode || !mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt))) return 1U;
-    const auto configured = opt.lane_max_live > 1U ? opt.lane_max_live : lanes;
-    return std::min(lanes, serve::lane_speculation_max_live(configured));
-}
-
-// Under the HIP lone-lane policy, a prompt group has at least two live lanes and does not need drafter taps.
-// If it includes slot zero, the group marks that sequence's taps stale and a later lone tail uses lookup.
-inline bool mini_serve_group_refuses_draft_taps(std::uint32_t spec_limit) {
-    const bool refuse_by_default = serve::lane_speculation_max_live(spec_limit) > 1U;
-    return envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", refuse_by_default);
 }
 
 inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions& opt, unsigned slot_cap) noexcept {
@@ -199,8 +169,8 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
     if (!request_route || selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance))
         return selected;
 
-    // The dual image belongs to the instance. A lone request uses the CLI's
-    // band even when the reservation is larger. A wider decode uses BF16.
+    // The dual image belongs to the instance. Probe the pack's qualified
+    // context band even when the reservation is wider than the CLI's.
     if (!selected.options.governed_sp4) {
         selected.residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn", profile::Phase::decode,
             device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
@@ -216,14 +186,17 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
     return selected;
 }
 
-inline bool mini_serve_request_compact(MiniWeightOptions options, std::string_view device,
-                                       const MiniPromptExecution& run, const serve::CohortPrefillScope& request,
-                                       bool hip) {
-    if (request.live_lanes != 1U) return false;
-    const auto context = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(request.positions, std::numeric_limits<std::uint32_t>::max()));
-    mini_request_lowbit_head(options, device, run, request.prompt_rows, context, hip);
-    return options.governed_sp4;
+inline serve::ResidentCompactWeights mini_serve_request_compact(const MiniWeightOptions& options, std::string_view device,
+    const MiniPromptExecution& run, const serve::CohortPrefillScope& request, bool hip,
+    serve::ResidentSp4CohortPolicy policy) {
+    return policy.select(request.live_lanes, request.positions, request.min_decode_positions,
+        request.max_decode_positions, [&](std::uint64_t positions) {
+            const auto context = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(positions, std::numeric_limits<std::uint32_t>::max()));
+            auto selected = options;
+            mini_request_lowbit_head(selected, device, run, request.prompt_rows, context, hip);
+            return selected.governed_sp4;
+        });
 }
 
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)
@@ -262,8 +235,9 @@ struct MiniServeCohort {
     // The served route lever as the load admitted it: the chunk ladder's first candidate runs the command line's route,
     // a smaller candidate (slot capacity) the held-back route.
     bool served_route = false;
-    // The admitted batched decode uses the same packed row arithmetic as an individual verify.
-    bool cohort_verify_matches_decode = false;
+    serve::ServedLanePolicy lane_policy{};
+    std::optional<session::kv_precision::Resolution> kv{};
+    std::shared_ptr<const serve::LaneDepthCalibration> scalar_depth_calibration{};
 };
 
 // The HIP tall prompt chunk (STRIX_INK_HIP_SERVED_TALL_CHUNK=1) of the HELD-BACK served route: the command line's chunk
@@ -295,12 +269,11 @@ inline MiniPromptExecution mini_served_prompt_execution(MiniPromptExecution resi
 // _MEMBERS / _ROWS tighten the limits. `env(name)` returns the value or an empty string.
 template <class Env>
 inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, Env env, unsigned sliced_members = 0U) {
-    auto policy = serve::PrefillGroupPolicy::from_env(env, serve::PrefillGroupPolicy::Mode::automatic, chunk + 1U);
+    using Policy = serve::PrefillGroupPolicy;
     const bool sliced = sliced_members >= 2U;
-    if (sliced && env("STRIX_SERVE_PREFILL_GROUP_MEMBERS").empty()) policy.max_members = sliced_members;
-    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty())
-        policy.max_rows = (sliced ? std::min(policy.max_members, sliced_members) : kMiniGroupPasses) * chunk;
-    return policy;
+    const auto policy = Policy::from_env(env, Policy::Mode::automatic, chunk + 1U,
+                                         sliced ? sliced_members : Policy::kDefaultMaxMembers);
+    return policy.sized_to_pass(chunk, sliced ? std::min(policy.max_members, sliced_members) : kMiniGroupPasses);
 }
 inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, unsigned sliced_members = 0U) {
     return mini_serve_prompt_group(chunk, [](const char* name) -> std::string {

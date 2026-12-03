@@ -9,7 +9,10 @@
 #include "inkling2/inkling2_mini_resident_cohort.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prompt_piece.hpp"
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+#include "mini_cohort_grouped_gate.hpp"
+#include "mini_hip_decode_wmma_gate.hpp"
+#else
 #include "mini_cohort_grouped_gate_cuda.hpp"
 #endif
 
@@ -878,6 +881,81 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
     return 0;
 }
 
+inline int decode_advance_identity(const char* checkpoint, unsigned lanes, std::string_view form) {
+    if (!kFixtureHip || (lanes != 1U && lanes != 32U && lanes != 64U))
+        throw std::invalid_argument("advance identity requires HIP and 1, 32 or 64 lanes");
+    const auto kv_form = form == "int8" ? kv::Form::int8_token : form == "int4" ? kv::Form::int4_g16 : kv::Form::bf16;
+    if (form != "bf16" && form != "bf16-paged" && form != "int8" && form != "int4")
+        throw std::invalid_argument("advance identity KV must be bf16, bf16-paged, int8 or int4");
+    const bool paged = form != "bf16";
+    constexpr unsigned context = 256U, chunk = 128U, rounds = 4U;
+    MiniResidentDecoder decoder(checkpoint, context, chunk, true, true, weight::kBf16WeightStorage,
+        0U, false, lanes, 0U, false, false, false, MiniLowBitRows{}, lanes, false, true, kv_form, 0U, false, 0U, 0U, paged);
+    decoder.set_wide_served_rows(false);
+    decoder.allocate_slots(lanes);
+    const auto first = (paged ? decoder.paged_kv_block_rows() : 16U) - 2U;
+    std::vector<unsigned> slots(lanes), ids(lanes), picks(lanes);
+    for (unsigned slot = 0; slot < lanes; ++slot) {
+        slots[slot] = slot;
+        std::vector<unsigned> prompt(first + slot % 2U);
+        for (unsigned position = 0; position < prompt.size(); ++position)
+            prompt[position] = cohort_token(slot, position);
+        decoder.prefill_slot(slot, prompt, true);
+        ids[slot] = cohort_token(slot, static_cast<unsigned>(prompt.size()));
+    }
+    Fnv64 tokens;
+    for (unsigned round = 0; round < rounds; ++round) {
+        auto prepare = []() noexcept {};
+        serve::DecodeOverlap overlap(prepare, serve::decode_advance_enabled());
+        decoder.with_decode_overlap(overlap, [&] { decoder.decode_slots(slots, ids, picks, false); });
+        const auto work = decoder.decode_slot_work();
+        if (work.passes != (lanes == 1U ? 1U : lanes / 16U) || work.physical_rows != lanes)
+            throw std::logic_error("advance identity did not run the requested physical passes");
+        tokens.add(picks.data(), picks.size() * sizeof(unsigned));
+        ids.swap(picks);
+    }
+    decoder.discard_plain_decode_advance();
+    Fnv64 raw_kv, histories, continuation;
+    std::vector<std::uint8_t> row;
+    std::vector<float> history, scores(decoder.logit_width());
+    for (const auto slot : slots) {
+        const auto view = decoder.slot_view(slot);
+        if (view.committed != first + slot % 2U + rounds)
+            throw std::logic_error("advance identity published a wrong frontier");
+        for (const auto visit : MiniSessionStatePlan::visits()) {
+            const auto& layout = view.plan.visit(visit);
+            const auto kv_rows = session::slice_kv_visit(view.plan, visit, view.kv);
+            row.resize(layout.kv_row_words() * sizeof(std::uint16_t));
+            for (unsigned position = first; position < view.committed; ++position) {
+                const auto physical = kv_rows.wrapped ? position % kv_rows.slots : position;
+                for (const bool value : {false, true}) {
+                    const auto* device_row = paged ? kv_rows.host_pages.row(physical, value, row.size()) :
+                        reinterpret_cast<const std::uint8_t*>(value ? kv_rows.values : kv_rows.keys) + physical * row.size();
+                    mini_gpu::copy(row.data(), device_row, row.size(), mini_gpu::device_to_host, nullptr);
+                    mini_gpu::synchronize(nullptr);
+                    raw_kv.add(row.data(), row.size());
+                }
+            }
+        }
+        history.resize(view.history.size());
+        mini_gpu::copy(history.data(), view.history.data(), view.history.size_bytes(), mini_gpu::device_to_host, nullptr);
+        mini_gpu::synchronize(nullptr);
+        histories.add(history.data(), view.history.size_bytes());
+    }
+    // The following scored append reuses the discarded frontier and proves
+    // the restored histories and KV still produce the same raw continuation.
+    decoder.decode_slots(slots, ids, picks, true);
+    for (const auto slot : slots) {
+        decoder.read_slot_logits(slot, scores);
+        continuation.add(scores.data(), scores.size() * sizeof(float));
+    }
+    tokens.add(picks.data(), picks.size() * sizeof(unsigned));
+    std::cout << "ADVANCE-IDENTITY lanes=" << lanes << " kv=" << form << std::hex
+              << " ids=" << tokens.value << " raw_kv=" << raw_kv.value << " history=" << histories.value
+              << " resumed_logits=" << continuation.value << std::dec << '\n';
+    return 0;
+}
+
 inline int greedy_prefix_probe() {
     constexpr unsigned vocabulary = 16U, lanes = core::ResidentGreedy::max_device_pick_rows >= 128U ? 64U : 8U;
     constexpr unsigned rows = lanes * 2U, rounds = 200U;
@@ -931,17 +1009,28 @@ inline int greedy_prefix_probe() {
     return 0;
 }
 
-inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide = false) {
+inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide, bool fast) {
     constexpr unsigned context = 256U;
     const unsigned slots = wide ? 64U : 8U, physical = wide ? 128U : 16U;
 #if defined(__HIPCC__)
     if (wide) throw std::invalid_argument("wide mixed windows require the CUDA row table");
+    if (fast) throw std::invalid_argument("--fast-target requires CUDA");
 #endif
     constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
         MiniForwardBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
         MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical);
     auto& decoder = *owned;
+#if !defined(__HIPCC__)
+    if (fast) {
+        MiniWeightOptions options;
+        options.tier.profile = profile::Name::fast;
+        options.tier.backend = "cuda";
+        const auto tier = resolve_mini_profile(options, true);
+        decoder.bind_dense_profile(tier.profile, {}, {}, serve::ResidentArithmeticPolicy::served(tier.profile, false));
+        if (mini_block_scaled_moe_decode(tier, "cuda")) decoder.enable_block_scaled_moe_decode();
+    }
+#endif
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
     const auto round_rows = decoder.max_mixed_round_rows();
     MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, round_rows);
@@ -1055,18 +1144,67 @@ int main(int argc, char** argv) {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
                  "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] "
-                 "[--mixed-windows | --wide-mixed-windows] [--split-slots | --wide-slots]");
-#if !defined(__HIPCC__)
+                 "[--mixed-windows | --wide-mixed-windows [--fast-target]] [--split-slots | --wide-slots]");
+        if (argc > 2 && std::string_view(argv[2]) == "--decode-advance-identity") {
+            if (argc != 5) throw std::invalid_argument("expected MODEL --decode-advance-identity LANES KV");
+            return inkling2::test::decode_advance_identity(argv[1], session::head_gate_u32(argv[3]), argv[4]);
+        }
+#if defined(__HIPCC__)
+        if (argc > 2 && std::string_view(argv[2]) == "--wide-moe-slot-gate") {
+            if (argc != 10)
+                throw std::invalid_argument("expected MODEL --wide-moe-slot-gate MANIFEST OUT ARM ROWS SLOTS WIDTH source|nvfp4");
+            const std::string_view format = argv[9];
+            if (format != "source" && format != "nvfp4")
+                throw std::invalid_argument("grouped MoE slot gate weight format must be source or nvfp4");
+            return inkling2::test::run_grouped_moe_slot_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]), session::head_gate_u32(argv[8]),
+                format == "nvfp4");
+        }
+        if (argc > 2 && std::string_view(argv[2]) == "--wide-w6-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --wide-w6-gate MANIFEST OUT ARM ROWS WIDTH");
+            return inkling2::test::run_grouped_w6_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]));
+        }
+        if (argc > 2 && std::string_view(argv[2]) == "--attn-wmma-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --attn-wmma-gate MANIFEST OUT ARM ROWS bf16|int8");
+            const std::string_view format = argv[7];
+            if (format != "bf16" && format != "int8")
+                throw std::invalid_argument("attention WMMA gate KV format must be bf16 or int8");
+            return inkling2::test::run_hip_decode_wmma_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), format == "int8" ? kv::Form::int8_token : kv::Form::bf16);
+        }
+#else
+        if (argc > 2 && std::string_view(argv[2]) == "--cuda-controller-router-gate") {
+            if (argc != 9)
+                throw std::invalid_argument("expected MODEL --cuda-controller-router-gate LEVER MANIFEST OUT ARM ROWS LANES");
+            using inkling2::test::CudaCohortGate;
+            const std::string_view lever{argv[3]};
+            if (lever != "controller" && lever != "router")
+                throw std::invalid_argument("CUDA cohort gate lever must be controller or router");
+            return inkling2::test::run_grouped_decode_gate(argv[1], argv[4], argv[5], argv[6],
+                session::head_gate_u32(argv[7]), session::head_gate_u32(argv[8]),
+                lever == "controller" ? CudaCohortGate::controller : CudaCohortGate::router);
+        }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {
             if (argc != 7)
                 throw std::invalid_argument("expected MODEL --wide-gate MANIFEST OUT ARM ROWS");
             return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
                                                             session::head_gate_u32(argv[6]));
         }
+        if (argc > 2 && std::string_view(argv[2]) == "--wide-dense-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --wide-dense-gate MANIFEST OUT ARM ROWS LANES");
+            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]),
+                inkling2::test::CudaCohortGate::wide_dense);
+        }
 #endif
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
         bool served_prefill = false, graph_times = false, mixed_windows = false, wide_mixed_windows = false;
+        bool fast_target = false;
         bool split_slots = false, wide_slots = false;
         unsigned held_back = 0;  // --served-held-back CHUNK
         bool held_back_levers = false, held_back_incumbent = false;
@@ -1079,6 +1217,7 @@ int main(int argc, char** argv) {
             else if (option == "--graph-times") graph_times = true;
             else if (option == "--mixed-windows") mixed_windows = true;
             else if (option == "--wide-mixed-windows") wide_mixed_windows = true;
+            else if (option == "--fast-target") fast_target = true;
             else if (option == "--split-slots") split_slots = true;
             else if (option == "--wide-slots") wide_slots = true;
             else if (option == "--served-held-back" && i + 1 < argc)
@@ -1090,7 +1229,8 @@ int main(int argc, char** argv) {
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
         if (mixed_windows || wide_mixed_windows)
-            return inkling2::test::mixed_windows(argv[1], storage, wide_mixed_windows);
+            return inkling2::test::mixed_windows(argv[1], storage, wide_mixed_windows, fast_target);
+        if (fast_target) throw std::invalid_argument("--fast-target requires a mixed-window fixture");
         if (served_prefill)
             return inkling2::test::served_prefill(argv[1], storage, prompt_lengths);
         if (held_back != 0U)

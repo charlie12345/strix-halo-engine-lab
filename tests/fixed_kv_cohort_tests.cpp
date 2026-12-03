@@ -666,6 +666,50 @@ struct AloneWindowDecoder : WindowDecoder {
     [[nodiscard]] bool slot_window_alone() const { return true; }
 };
 
+void test_window_prewarm_budget() {
+    struct Decoder : GreedyDecoder {
+        std::vector<bool> attempts;
+        std::uint64_t expanded_bytes = 0U, primary_bytes = 0U, resident_bytes = 0U;
+        bool enabled = true;
+        [[nodiscard]] bool window_programs() const { return enabled; }
+        [[nodiscard]] bool multi_slot_window_programs() const { return true; }
+        [[nodiscard]] std::uint64_t window_program_bytes() const { return resident_bytes; }
+        void set_window_programs(bool on) {
+            enabled = on;
+            if (!on) resident_bytes = 0U;
+        }
+        unsigned prewarm_window_programs(bool allow_fallback, bool extra_slots) {
+            check(allow_fallback && enabled && resident_bytes == 0U, "window warmup must start with an empty cache");
+            attempts.push_back(extra_slots);
+            resident_bytes = extra_slots ? expanded_bytes : primary_bytes;
+            return extra_slots ? 8U : 4U;
+        }
+    };
+    struct Memory { std::uint64_t free, total; };
+    constexpr std::uint64_t admission_free = 550U;
+    constexpr std::uint64_t ready_free = 150U;
+    const auto test = [&](std::uint64_t expanded_bytes, std::uint64_t primary_bytes,
+                          unsigned captures, std::uint64_t retained_bytes, std::vector<bool> attempts) {
+        auto decoder = std::make_unique<Decoder>();
+        auto* raw = decoder.get();
+        raw->expanded_bytes = expanded_bytes;
+        raw->primary_bytes = primary_bytes;
+        FixedKvCohort<Decoder> cohort(std::move(decoder), 64U, 4U, 4U);
+        Memory memory{ready_free, 1000U};
+        const auto result = cohort.prepare_window_programs({0U, 0U, 4U}, admission_free, {100U, 0U}, memory, [&] {
+            return Memory{ready_free - raw->resident_bytes, memory.total};
+        });
+        check(result.captures == captures && (result.decline == nullptr) == (captures != 0U),
+              "window warmup retained the wrong budgeted set");
+        check(raw->attempts == attempts && raw->resident_bytes == retained_bytes &&
+              memory.free == ready_free - retained_bytes && cohort.lanes() == 4U,
+              "window warmup retry failed to release memory or preserve capacity");
+    };
+    test(50U, 20U, 8U, 50U, {true});
+    test(120U, 20U, 4U, 20U, {true, false});
+    test(120U, 110U, 0U, 0U, {true, false});
+}
+
 struct ScoredWindowDecoder : WindowDecoder {
     std::vector<std::uint32_t> window_picks;
     [[nodiscard]] bool final_logits_supported() const { return true; }
@@ -809,6 +853,7 @@ struct LaneBinding final : strix::serve::FixedKvLaneBinding {
     std::uint32_t ready_lane = 0;      // the lane whose drafter inputs are complete (the engine's slot-0 taps)
     bool tuned = false;
     bool round_enabled = false;
+    std::vector<std::uint32_t> draft_slots;
     std::vector<strix::serve::CohortProposal> proposals;
     explicit LaneBinding(WindowDecoder& d) : decoder(d) {}
     strix::spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
@@ -821,6 +866,13 @@ struct LaneBinding final : strix::serve::FixedKvLaneBinding {
     void tune(strix::spec::BlockConfig&) const override { const_cast<LaneBinding*>(this)->tuned = true; }
     bool ready(std::uint32_t lane) const override { return lane == ready_lane; }
     bool round_drafts() const override { return round_enabled; }
+    bool proposes_in_round() const override { return round_enabled; }
+    void admit_round_draft_lane(std::uint32_t lane) override { draft_slots.push_back(lane); }
+    std::vector<unsigned> reserves;
+    void prepare_round_drafts(unsigned slots) override { reserves.push_back(slots); }
+    bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
+        return position != 0U && std::ranges::find(draft_slots, lane) != draft_slots.end();
+    }
     void propose_round(std::span<const strix::serve::CohortProposal> lanes) override {
         proposals.assign(lanes.begin(), lanes.end());
     }
@@ -865,10 +917,18 @@ void test_lane_binding() {
         WindowDecoder* raw = nullptr;
         LaneBinding* bound = nullptr;
         auto cohort = make(raw, bound, true);
-        check(!cohort->device_drafts(), "lane binding: round proposals are opt-in");
+        check(!cohort->device_drafts() && !cohort->proposes_in_round(), "lane binding: round proposals are opt-in");
+        cohort->prepare_round_drafts();
+        check(bound->reserves.empty(), "lane binding: no startup draft reserve without round proposals");
         bound->round_enabled = true;
+        cohort->prepare_round_drafts();
+        check(bound->reserves == std::vector<unsigned>{cohort->lanes()} && bound->draft_slots.empty(),
+              "lane binding: startup reserves exactly the selected service's slots, before any admission");
         const strix::serve::CohortProposal lanes[] = {{2U, 1U, 17U, 19U, 23U}, {1U, 2U, 27U, 29U, 31U}};
-        check(cohort->device_drafts(), "lane binding: enabled binding supplies round proposals");
+        check(cohort->device_drafts() && cohort->proposes_in_round(), "lane binding: enabled binding supplies round proposals");
+        cohort->admit_round_draft_lane(2U);
+        check(cohort->round_draft_ready(2U, 19U) && !cohort->round_draft_ready(1U, 29U),
+              "lane binding: readiness uses the slot admitted by the same binding");
         cohort->propose_round(lanes);
         check(bound->proposals.size() == 2U && bound->proposals[1].generation == 27U &&
               bound->proposals[1].position == 29U, "lane binding: round preserves lane metadata");
@@ -1822,6 +1882,7 @@ int main() {
     test_prefill_route_selected();
     test_prompt_group();
     test_verify_windows();
+    test_window_prewarm_budget();
     test_classic_window_and_companion_scores();
     test_lane_binding();
     test_mixed_switches_default_off();

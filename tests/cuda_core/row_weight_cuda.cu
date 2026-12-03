@@ -168,6 +168,127 @@ void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
     }
 }
 
+// Exercise single-K, local split-K and global split-K with source values
+// on both sides of BF16 rounding ties and an unaligned live output width.
+void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
+    constexpr unsigned max_rows = 16U, n = 37U, k = 128U, pitch = n + 3U;
+    constexpr float canary = -999.0F, softcap = 7.0F;
+    std::array<float, max_rows * k> fp32{};
+    std::array<std::uint16_t, max_rows * k> bf16{};
+    std::array<float, n * k> matrix{};
+    for (std::size_t i = 0U; i < fp32.size(); ++i) {
+        const auto bits = static_cast<std::uint32_t>(((i & 1U) << 31U) | 0x3e000000U |
+            ((i % 71U) << 16U) | (0x7fffU + i % 3U));
+        fp32[i] = std::bit_cast<float>(bits);
+        bf16[i] = strix::attn::cache_rows::encode(fp32[i]);
+    }
+    for (std::size_t i = 0U; i < matrix.size(); ++i)
+        matrix[i] = static_cast<float>(static_cast<int>(i % 229U) - 114) * 0.001F;
+    const auto packed = lp::pack_row_weights(weights, std::span<const float>(matrix), n, k);
+    Device<float> x(fp32.size()), scales(packed.scales.size()), out(max_rows * pitch), scratch(max_rows * n * 4U);
+    Device<std::uint16_t> rounded(bf16.size());
+    Device<std::uint8_t> codes(packed.codes.size());
+    x.put(fp32);
+    rounded.put(bf16);
+    scales.put(packed.scales);
+    codes.put(packed.codes);
+    const lp::GemmQContract staged{.a = {lp::Format::bf16}, .b = weights};
+    const lp::GemmQContract fused{.a = {lp::Format::fp32}, .b = weights};
+    const lp::Resolution<lp::GemmQContract> resolution{{staged, "w8a16-staged-test", lp::MatrixClass::bf16,
+                                                       lp::Tier::fast, true}, lp::Body::native};
+    for (unsigned rows : {1U, 8U, 16U}) {
+        for (const auto& [splits, local_min] : {std::pair{1U, 0U}, std::pair{4U, 0U}, std::pair{4U, 1U}}) {
+            const auto plan = lp::row_weight_plan(rows, n, k, splits);
+            gpu::RowWeightLaunch a, b;
+            check(gpu::prepare_tight_row_weight(staged, plan, caps, false, a, local_min));
+            check(gpu::prepare_tight_row_weight(fused, plan, caps, true, b, local_min));
+            Graph graph;
+            const lp::GemmQArgs args{{.data = rounded.data}, {.data = codes.data, .scales = scales.data},
+                {.data = out.data, .row_stride_bytes = pitch * sizeof(float)}, rows, n, k};
+            auto fused_args = args;
+            fused_args.a = {.data = x.data};
+            const std::span partials(scratch.data, plan.scratch_bytes / sizeof(float));
+            std::array<float, max_rows * pitch> initial, expected, actual;
+            initial.fill(canary);
+            out.put(initial);
+            const auto tail = rows == max_rows ? lp::RowWeightEpilogue::bf16_softcap : lp::RowWeightEpilogue::raw;
+            check(gpu::enqueue_row_weight(a, resolution, args, partials, graph.stream, tail, softcap));
+            check(cudaStreamSynchronize(graph.stream));
+            out.get(expected);
+            out.put(initial);
+            check(cudaStreamBeginCapture(graph.stream, cudaStreamCaptureModeThreadLocal));
+            const auto status = gpu::enqueue_fused_a16_row_weight(b, fused_args, partials, graph.stream, tail, softcap);
+            check(cudaStreamEndCapture(graph.stream, &graph.capture));
+            check(status);
+            check(cudaGraphInstantiate(&graph.execution, graph.capture, 0U));
+            check(cudaGraphLaunch(graph.execution, graph.stream));
+            check(cudaStreamSynchronize(graph.stream));
+            out.get(actual);
+            for (std::size_t i = 0U; i < actual.size(); ++i) {
+                require(std::bit_cast<std::uint32_t>(actual[i]) == std::bit_cast<std::uint32_t>(expected[i]),
+                        "fused W8A16 staged, PDL and graph parity");
+                if (i / pitch >= rows || i % pitch >= n) require(actual[i] == canary, "fused W8A16 output tail");
+            }
+        }
+    }
+}
+
+// Compare the staged W8A8 tile to the incumbent warp tile with the same
+// quantized operands. M=33 and N=71 cover both live tails, K=96 the K32 tail.
+void exercise_wide_tile(lp::Operand weights, const Graph& graph) {
+    constexpr std::size_t m = 33U, n = 71U, k = 96U, pitch = n + 5U;
+    const bool int8 = weights == lp::int8_row_weight;
+    const auto fill = [int8](auto& bytes, unsigned salt) {
+        for (std::size_t i = 0U; i < bytes.size(); ++i) {
+            auto code = static_cast<std::uint8_t>(i * 13U + i / 7U + salt);
+            if (!int8 && (code & 0x7fU) == 0x7fU) --code;
+            bytes[i] = code;
+        }
+    };
+    std::array<std::uint8_t, m * k> a;
+    std::array<std::uint8_t, n * k> b;
+    fill(a, 29U);
+    fill(b, 61U);
+    std::array<float, m> a_scales;
+    std::array<float, n> b_scales;
+    for (std::size_t i = 0U; i < a_scales.size(); ++i) a_scales[i] = 0.001F * static_cast<float>(i + 1U);
+    for (std::size_t i = 0U; i < b_scales.size(); ++i) b_scales[i] = 0.002F * static_cast<float>(i + 1U);
+    Device<std::uint8_t> da(a.size()), db(b.size());
+    Device<float> sa(a_scales.size()), sb(b_scales.size()), dy(m * pitch);
+    da.put(a);
+    db.put(b);
+    sa.put(a_scales);
+    sb.put(b_scales);
+    const lp::GemmQArgs args{{.data = da.data, .scales = sa.data}, {.data = db.data, .scales = sb.data},
+        {.data = dy.data, .row_stride_bytes = pitch * sizeof(float)}, m, n, k};
+    gpu::RowWeightA8Launch tiled;
+    check(gpu::prepare_row_weight_a8(weights, k, true, tiled));
+    require(tiled.tiled != nullptr, "bind staged W8A8 tile");
+    auto warp = tiled;
+    warp.tiled = nullptr;
+    constexpr float canary = -999.0F;
+    const auto run = [&](const gpu::RowWeightA8Launch& launch, lp::RowWeightEpilogue epilogue) {
+        std::array<float, m * pitch> actual;
+        actual.fill(canary);
+        dy.put(actual);
+        check(gpu::enqueue_row_weight_a8(launch, args, graph.stream, epilogue, 7.0F));
+        check(cudaStreamSynchronize(graph.stream));
+        dy.get(actual);
+        return actual;
+    };
+    for (const auto epilogue : {lp::RowWeightEpilogue::raw, lp::RowWeightEpilogue::bf16_softcap}) {
+        const auto expected = run(warp, epilogue);
+        const auto actual = run(tiled, epilogue);
+        for (std::size_t row = 0U; row < m; ++row)
+            for (std::size_t col = 0U; col < pitch; ++col) {
+                const auto cell = row * pitch + col;
+                require(std::bit_cast<std::uint32_t>(actual[cell]) == std::bit_cast<std::uint32_t>(expected[cell]),
+                        "staged and warp W8A8 dot parity");
+                if (col >= n) require(actual[cell] == canary, "staged W8A8 wrote beyond live vocabulary");
+            }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -180,18 +301,29 @@ int main(int argc, char** argv) try {
         const Graph fixture;
         if (argc > 1) {
             const std::string_view mode(argv[1]);
-            if (mode == "--projection-bench" && argc == 3) {
-                strix::test::projection_bench(argv[2], fixture.stream);
+            const bool row_w8 = mode == "--projection-bench-w8";
+            if ((mode == "--projection-bench" || row_w8) && argc == 3) {
+                strix::test::projection_bench(argv[2], fixture.stream, row_w8);
                 return 0;
             }
             const bool q6 = mode == "--packed-head-q6";
-            if (!q6 && mode != "--packed-head" && mode != "--packed-head-bench")
-                throw std::invalid_argument(
-                    "expected --packed-head, --packed-head-q6, --packed-head-bench or --projection-bench smoke|ab|ba");
+            const bool w8a8_head = mode == "--packed-head-w8a8-bench";
+            const bool bench = mode == "--packed-head-bench" || w8a8_head;
+            if (!q6 && !bench && mode != "--packed-head")
+                throw std::invalid_argument("expected --packed-head[-q6|-bench|-w8a8-bench] or "
+                                            "--projection-bench[-w8] smoke|ab|ba");
             const auto format = q6 ? lp::TensorWeight::w6_group32 : lp::TensorWeight::int8_row;
-            strix::test::packed_head_fixture(format, fixture.stream, mode == "--packed-head-bench");
+            strix::test::packed_head_fixture(format, fixture.stream, bench, w8a8_head);
             return 0;
         }
+        exercise_fused_a16(lp::int8_row_weight, caps);
+        exercise_fused_a16(lp::e4m3_row_weight, caps);
+        exercise_wide_tile(lp::int8_row_weight, fixture);
+        exercise_wide_tile(lp::e4m3_row_weight, fixture);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
+                                               lp::TensorSchedule::attention);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
+                                               lp::TensorSchedule::attention, 1152U, false, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,
                                                lp::TensorSchedule::attention, 1152U, true, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
@@ -203,6 +335,10 @@ int main(int argc, char** argv) try {
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true,
+            lp::TensorSchedule::incumbent, 2304U, false, false, true);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,
+            lp::TensorSchedule::attention, 2304U, true, true, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
                                                lp::TensorSchedule::w6_attention_output);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,

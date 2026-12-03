@@ -46,6 +46,13 @@ __device__ __forceinline__ void cp_async16_streaming(std::uint32_t dst, const vo
                  :: "r"(dst), "l"(src), "l"(policy));
 }
 
+template <unsigned Bytes>
+__device__ __forceinline__ void cp_async_small_streaming(std::uint32_t dst, const void* src, std::uint64_t policy) {
+    static_assert(Bytes == 4U || Bytes == 8U);
+    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], %2, %2, %3;\n"
+                 :: "r"(dst), "l"(src), "n"(Bytes), "l"(policy));
+}
+
 __device__ __forceinline__ void cp_async4(std::uint32_t dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(src));
 }
@@ -68,6 +75,14 @@ __device__ __forceinline__ void mma_s8(const uint4& a, int b0, int b1, int c[4])
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
                  : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(0));
+}
+
+// D += A (16x32 s8, row) x B (32x8 s8, col), with an INT32 K chain.
+__device__ __forceinline__ void mma_s8_accumulate(const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1,
+                                                  std::int32_t (&c)[4]) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
 // D += A (16x16 f16, row) x B (16x8 f16, col), FP32 accumulation in place (sm_80+; FAST forms only: the

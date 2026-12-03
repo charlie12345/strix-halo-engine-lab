@@ -5,6 +5,8 @@
 #include "strix/spec/block/block_drafter.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <span>
@@ -18,7 +20,25 @@
 // hooks supply the model drafter, the tuning and the seeds. An engine with two or more drafters
 // (CohortBackend::lane_chain_arms) runs them under the shared per-regime selector (spec::ArmSelector, default policy,
 // one BlockDrafter per arm), as the command line does with SerialGenerationDecoder::chain_arms. Pure host code.
+namespace strix::device { struct Visible; }
+
 namespace strix::serve {
+
+// Read one immutable C1 calibration for this target program and its named drafters.
+// The v1 text format starts with "strix-lane-depth-cost/v1". Subsequent lines are
+// "verify <rows> <ms>" and "draft <arm> <depth> <ms> <conditional acceptance>".
+// Each series starts at 1 and is contiguous. A shorter series caps the available rows.
+[[nodiscard]] std::shared_ptr<const LaneDepthCosts> read_lane_depth_costs(std::istream&);
+// In the absence of a calibration, an admitted caller can supply its steady
+// work prior for verify. Model draft prices then come from the drafter's seeds.
+void bind_lane_depth_costs(CohortConfig::LaneSpeculation&, bool admitted, const CycleCost* prior = nullptr);
+// Identity from the bound device and admitted programs. An empty device identity
+// still permits a local measurement for this process.
+[[nodiscard]] std::shared_ptr<const LaneDepthCalibration> lane_depth_calibration(
+    std::uint64_t vocabulary, std::string_view engine, const device::Visible&,
+    std::span<const std::filesystem::path> assets, std::string_view program);
+void calibrate_lane_depth(CohortBackend&, CohortConfig::LaneSpeculation&, std::uint32_t max_rows,
+                          std::uint32_t prompt_slice);
 
 // One lane of a CohortBackend as a spec::VerifyTarget: verify(tokens) is backend.verify of ONE group (the lane, all
 // tokens) using the lane's target selection rule; commit(k) is
@@ -123,7 +143,8 @@ public:
 
     // max_rows: the widest window (anchor + drafts) the drafter may buy; validated by spec::make_block_drafter.
     LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const CohortConfig::LaneSpeculation& config,
-                   std::uint32_t max_rows, TokenSampler* sampler = nullptr);
+                   std::uint32_t max_rows, TokenSampler* sampler = nullptr, bool use_startup_prices = false);
+    [[nodiscard]] bool uses_startup_prices() const noexcept { return config_.startup_depth_costs != nullptr; }
     LaneSpeculator(const LaneSpeculator&) = delete;
     LaneSpeculator& operator=(const LaneSpeculator&) = delete;
 

@@ -113,6 +113,53 @@ struct PackedOperand {
         return tile;
     }
 
+    // A wave partitions output rows among its lanes. For each row this
+    // fetches the complete contiguous K64 code run and its distinct scales.
+    // K64 rows keep the same alignment guarantee as load_tile16.
+    static constexpr unsigned kStageColumns = 64U;
+    struct Tile64 {
+        struct Codes16 { std::uint8_t bytes[kCodes]; };
+        struct Codes64 { Codes16 first, second, third, fourth; } codes;
+        std::uint32_t scales;
+
+        // The loop uses a fixed register window for codes. Advance by one
+        // fragment using constant fields instead of indexing a lane array.
+        STRIX_MICROSCALED_HD Tile16 take_fragment(unsigned index) {
+            Tile16 tile;
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_memcpy(tile.codes, codes.first.bytes, kCodes);
+#else
+            for (std::size_t i = 0; i < kCodes; ++i) tile.codes[i] = codes.first.bytes[i];
+#endif
+            codes.first = codes.second;
+            codes.second = codes.third;
+            codes.third = codes.fourth;
+            tile.scale_code = static_cast<std::uint8_t>(scales >> (8U * (index * kTileColumns / kBlockColumns)));
+            return tile;
+        }
+    };
+
+    STRIX_MICROSCALED_HD Tile64 load_tile64(std::size_t logical_row, std::size_t k_start) const {
+        static_assert(sizeof(typename Tile64::Codes64) == 4U * kCodes);
+        const auto address = tile16_address(logical_row, k_start);
+        constexpr unsigned kScaleBytes = kStageColumns / kBlockColumns;
+        Tile64 tile;
+        tile.scales = 0U;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_memcpy(&tile.codes, __builtin_assume_aligned(address.codes, kCodes), sizeof(tile.codes));
+        __builtin_memcpy(&tile.scales, address.scale_code, kScaleBytes);
+#else
+        for (std::size_t i = 0; i < kCodes; ++i) {
+            tile.codes.first.bytes[i] = address.codes[i];
+            tile.codes.second.bytes[i] = address.codes[kCodes + i];
+            tile.codes.third.bytes[i] = address.codes[2U * kCodes + i];
+            tile.codes.fourth.bytes[i] = address.codes[3U * kCodes + i];
+        }
+        for (unsigned i = 0; i < kScaleBytes; ++i) tile.scales |= std::uint32_t{address.scale_code[i]} << (8U * i);
+#endif
+        return tile;
+    }
+
     STRIX_MICROSCALED_HD static float decode_scale(std::uint8_t scale_code) {
         if constexpr (kNvfp4) {
             return scale_code <= 0x7eU ? scalar_float::e4m3(scale_code) : scalar_float::u2f(0x7fc00000U);

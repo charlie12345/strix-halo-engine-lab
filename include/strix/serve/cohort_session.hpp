@@ -47,12 +47,10 @@ struct CohortSessionHooks {
     // Bind the authenticated scheduler route and shared request/Prometheus metrics when selected by the server.
     bool scheduler_admin = false;
     bool scheduler_metrics = false;
-    // Arrival gather (kArrivalGather, the shared default of every engine on this session; 0 = off): when requests reach
-    // an idle cohort, the owner keeps admitting arrivals until none came for this long (at most one extension per free
-    // slot) before the first step, so a burst whose requests land a few ms apart starts as one prompt group instead of
-    // a lone whole prompt the others wait behind. Costs at most this wait per idle start (none with one slot); no
-    // effect while the cohort runs (arrivals join at step boundaries). STRIX_SERVE_ARRIVAL_GATHER_MS=N (0..1000)
-    // replaces it on any engine (the A/B switch; 0 = off). Scheduling only: a member's ids are its solo ids.
+    // When the first request reaches an idle cohort, collect more arrivals
+    // until this duration elapses or all slots fill. Active cohorts admit at
+    // step boundaries. STRIX_SERVE_ARRIVAL_GATHER_MS=N (0..1000) overrides
+    // the configured duration, including 0 to start immediately.
     static constexpr std::chrono::microseconds kArrivalGather{15000};
     std::chrono::microseconds arrival_gather{kArrivalGather};
     // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking
@@ -97,6 +95,8 @@ private:
     void turn(SessionRuntime&);
     void apply_scheduler();
     void publish_scheduler();
+    void publish_route_counters(std::size_t finished);
+    [[nodiscard]] Json route_stats() const;
     [[nodiscard]] Json scheduler_admin(const HttpRequest&) const;
     [[nodiscard]] std::string scheduler_metrics() const;
 
@@ -112,6 +112,14 @@ private:
     std::unique_ptr<CohortLaneStore> home_;  // before cohort_: the decoder borrows it (CohortConfig::lane_home)
     CohortDecoder cohort_;
     session::KvStore store_;
+    // Written by the serial owner, copied only at completion boundaries.
+    struct RouteSnapshot {
+        exec::RouteCounters counts;
+        std::uint64_t finished_requests = 0;
+    };
+    exec::RouteCounters route_counters_;
+    mutable std::mutex route_snapshot_mutex_;
+    RouteSnapshot route_snapshot_;
     SessionRuntime runtime_;
     std::map<std::uint64_t, session::KvHandle> requests_;
     std::uint64_t next_request_ = 0;

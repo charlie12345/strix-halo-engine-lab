@@ -79,14 +79,17 @@ struct FiniteAttentionOperands {
     unsigned stride;
     unsigned* failure;
 
-    __device__ void operator()(std::size_t i) const {
+    __device__ void operator()(std::size_t i) const { check(i, nullptr); }
+
+    __device__ __forceinline__ void check(std::size_t i, const std::uint16_t* bf16_output) const {
         namespace cr = strix::attn::cache_rows;
         const auto query_head = i / stride;
         const auto column = i % stride;
         bool valid = column != 0U || !rows.sinks || cr::finite(rows.sinks[query_head]);
         if (column < width) {
             const auto q = query_head * width + column;
-            valid = valid && cr::encodes_finite(rows.queries[q]) && cr::finite(rows.output[q]);
+            valid = valid && cr::encodes_finite(rows.queries[q]) &&
+                    (bf16_output ? (bf16_output[q] & 0x7f80U) != 0x7f80U : cr::finite(rows.output[q]));
             const auto head = query_head % heads;
             if (head < kv_heads) {
                 const auto kv = (query_head / heads * kv_heads + head) * width + column;
@@ -99,6 +102,12 @@ struct FiniteAttentionOperands {
 };
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+struct FiniteAttentionImage {
+    FiniteAttentionOperands operands;
+    const std::uint16_t* image;
+    __device__ void operator()(std::size_t i) const { operands.check(i, image); }
+};
+
 template <unsigned Rows>
 struct FiniteStepOperands {
     const exec::StepBlock* step;
@@ -129,6 +138,16 @@ inline auto enqueue_validate_prepared_finite(const PreparedGqaAttentionRows& row
 }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+template <class Stream>
+inline auto enqueue_validate_prepared_bf16_image(const PreparedGqaAttentionRows& rows, unsigned heads,
+                                                  unsigned kv_heads, unsigned width, unsigned bias_extent,
+                                                  unsigned* failure, Stream stream, const std::uint16_t* image) {
+    const auto scan = prepared_finite_scan(rows.count, heads, width, bias_extent);
+    if (scan.elements == 0U) return core::pointwise::invalid;
+    return core::pointwise::resident_elements(scan.elements,
+        detail::FiniteAttentionImage{{rows, heads, kv_heads, width, bias_extent, scan.stride, failure}, image}, stream);
+}
+
 template <unsigned Rows>
 inline core::pointwise::Status enqueue_prepared_step_finite(const PreparedStepFinite& args,
                                                           core::pointwise::Stream stream) {

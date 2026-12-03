@@ -5,6 +5,8 @@
 //            f16 group-scale route, interleaved (GPU);
 //   --bench-split: attention shapes for S=1/2/4, interleaved and including the reduce launch.
 //   --bench-projections: singleton attention shapes at S=1, with exact comparison to the incumbent kernel.
+//   --bench-short: double-buffered A vs the incumbent at 1/2/4/8 rows, with bitwise comparison.
+//   --bench-cohort: batched attention shapes at C8/C32/C64, using the cohort's M16/M32 selector.
 //   --pack PATH [--limit N]: every strix.sp4t entry of a real Strix lowbit pack, device rows == host decode of its bytes.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -82,7 +84,7 @@ float fp16_round(float x) { return static_cast<float>(static_cast<_Float16>(x));
 
 void check_rows(std::mt19937& rng) {
     // 1000 outputs (a partial last panel), K 2304 (the head's width), weights of the head's scale.
-    constexpr std::size_t n = 1000, k = 2304, max_rows = 33;
+    constexpr std::size_t n = 1000, k = 2304, max_rows = 64;
     const auto m = make_sp4(n, k, rng, 0.02F);
     Buffer<std::uint8_t> w(m.bytes.size());
     w.upload(m.bytes);
@@ -122,7 +124,8 @@ void check_rows(std::mt19937& rng) {
                 throw std::runtime_error("SP4 row " + std::to_string(r) + " col " + std::to_string(c) + " err " +
                                          std::to_string(err) + " > bound " + std::to_string(bound));
         }
-    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 32U, 33U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U,
+                                17U, 32U, 33U, 63U, 64U}) {
         hip_check(core::enqueue_resident_q8_rows(v, n, dx.data, rows, dy.data, nullptr,
                                                  core::LowBitArithmetic::f16_group_scale), "sp4 rows");
         hip_check(hipDeviceSynchronize(), "sync");
@@ -165,7 +168,7 @@ void check_rows(std::mt19937& rng) {
 // Inkling 2 Mini's widths (3072 / 1024 / 1024 outputs, K 2304), each with its own tensor base. Every row of every
 // projection equals the standalone SP4 entry bitwise, at the decode widths and past the 16-row block.
 void check_grouped(std::mt19937& rng) {
-    constexpr std::size_t k = 2304, max_rows = 33;
+    constexpr std::size_t k = 2304, max_rows = 64;
     constexpr std::array<std::size_t, 3> outputs{3072, 1024, 1024};
     constexpr std::array<float, 3> sigma{0.02F, 0.05F, 0.002F};  // distinct tensor bases
     std::vector<Sp4Matrix> m;
@@ -200,7 +203,11 @@ void check_grouped(std::mt19937& rng) {
             hash *= 1099511628211ULL;
         }
     };
-    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 33U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U,
+                                17U, 32U, 33U, 63U, 64U}) {
+        // A thin split-K workspace must be ignored by the cohort's fixed K chain.
+        const auto batch = rows > 1U;
+        const core::Sp4SplitKWorkspace split{batch ? 256U : 0U, {}};
         std::vector<core::ResidentRowProjection> list;
         for (std::size_t p = 0; p < outputs.size(); ++p)
             list.push_back({views[p], static_cast<unsigned>(outputs[p]), grouped[p]->data});
@@ -216,12 +223,12 @@ void check_grouped(std::mt19937& rng) {
             [&](auto run) {
                 if (run.size() != outputs.size()) return hipErrorInvalidValue;
                 return core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, run, nullptr,
-                                                                       core::LowBitArithmetic::f16_group_scale);
+                    core::LowBitArithmetic::f16_group_scale, false, split, batch);
             },
             [](auto run) { return run.size() == 1U; },
             [&](auto run) {
                 return core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, run,
-                                                                      core::LowBitArithmetic::f16_group_scale);
+                    core::LowBitArithmetic::f16_group_scale, split, batch);
             }, true), "sp4 grouped across BF16");
         for (std::size_t p = 0; p < outputs.size(); ++p)
             hip_check(core::enqueue_resident_q8_rows(views[p], static_cast<unsigned>(outputs[p]), dx.data, rows,
@@ -245,7 +252,7 @@ void check_grouped(std::mt19937& rng) {
     }
     if (grouped_digest != single_digest) throw std::runtime_error("SP4 grouped digest differs from standalone");
     std::cout << "sp4 grouped check PASS (q/k/v 3072/1024/1024 x " << k << ", bases " << int{m[0].header.base} << '/'
-              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17 and 33 == standalone bitwise)"
+              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17/32/33/63/64 == standalone bitwise)"
               << " grouped_digest=" << std::hex << grouped_digest << " standalone_digest=" << single_digest << std::dec << '\n';
 
     // Force the shared dispatch to split a group with partial panels and different outer scales.
@@ -263,8 +270,8 @@ void check_grouped(std::mt19937& rng) {
     hip_check(core::enqueue_resident_q8_projections<capacity>(dx.data, k, 1U, projections, nullptr, arithmetic),
               "SP4 singleton grouped tails");
     for (std::size_t p = 0U; p < tails.size(); ++p) {
-        // A two-row launch uses the incumbent even when the singleton candidate is enabled.
-        hip_check(core::enqueue_resident_q8_rows(views[p], tails[p], dx.data, rows,
+        // A full tile always uses the four-wave schedule.
+        hip_check(core::enqueue_resident_q8_rows(views[p], tails[p], dx.data, 16U,
                                                  single[p]->data, nullptr, arithmetic), "SP4 tail reference");
         std::vector<float> singleton(tails[p]), reference(tails[p]);
         grouped[p]->download(singleton);
@@ -419,22 +426,36 @@ void bench(std::mt19937& rng) {
     }
 }
 
-void bench_split(std::mt19937& rng, bool projections_only = false) {
+enum class ProjectionBench { split, singleton, short_rows, cohort };
+
+void bench_projections(std::mt19937& rng, ProjectionBench mode) {
     namespace tile = core::f16_tile_gemm;
     namespace small = tile::small_m;
     struct Shape { unsigned n, k; };
     constexpr std::array shapes{Shape{3072U, 2304U}, Shape{2304U, 3072U}, Shape{1024U, 2304U}, Shape{2048U, 2304U},
-                                Shape{5120U, 2304U}, Shape{63U, 128U}};
-    constexpr std::array row_counts{1U, 4U, 16U};
-    constexpr unsigned max_rows = 16U, capacity = 10U;
+                                Shape{5120U, 2304U}, Shape{63U, 128U}, Shape{65U, 384U}};
+    constexpr std::array split_rows{1U, 4U, 16U};
+    constexpr std::array short_m{1U, 2U, 4U, 8U};
+    constexpr std::array cohort_rows{8U, 32U, 64U};
+    constexpr unsigned capacity = 10U;
     constexpr std::size_t working_set = 64U * 1024U * 1024U;
     constexpr std::array slices{1U, 2U, 4U};
     hipEvent_t start{}, stop{};
     hip_check(hipEventCreate(&start), "split start event");
     hip_check(hipEventCreate(&stop), "split stop event");
-    const auto bench_shapes = std::span(shapes).first(projections_only ? shapes.size() : 4U);
-    const auto bench_rows = std::span(row_counts).first(projections_only ? 1U : row_counts.size());
-    const auto bench_slices = std::span(slices).first(projections_only ? 1U : slices.size());
+    const bool cohort = mode == ProjectionBench::cohort;
+    const bool singleton = mode == ProjectionBench::singleton;
+    const bool short_rows = mode == ProjectionBench::short_rows;
+    const bool split = mode == ProjectionBench::split;
+    const auto bench_shapes = std::span(shapes).first(split ? 4U : short_rows ? shapes.size() : shapes.size() - 1U);
+    std::span<const unsigned> bench_rows = split_rows;
+    if (singleton) bench_rows = bench_rows.first(1U);
+    if (short_rows) bench_rows = short_m;
+    if (cohort) bench_rows = cohort_rows;
+    const auto bench_slices = std::span(slices).first(split ? slices.size() : 1U);
+    const auto arms = short_rows ? 2U : bench_slices.size();
+    const auto max_rows = bench_rows.back();
+    const char* label = cohort ? "sp4 cohort" : split ? "sp4 split" : "sp4 projection";
     for (const auto& [n, k] : bench_shapes) {
         const auto row_bytes = S::row_bytes(k);
         std::vector<std::uint8_t> bytes(n * row_bytes);
@@ -451,8 +472,8 @@ void bench_split(std::mt19937& rng, bool projections_only = false) {
         const auto panels = core::sp4_projection_panels(n);
         const auto scratch_size = core::sp4_split_k_partial_floats(max_rows, panels, 4U);
         // Rotate disjoint images to measure streaming weights as in a visit sequence.
-        // The small K128 tail is a smoke case. Avoid thousands of submissions for this one tiny matrix.
-        const auto images = k == S::elements ? 1U : (working_set + bytes.size() - 1U) / bytes.size();
+        // The small N tails are smoke cases. Avoid thousands of submissions for these tiny matrices.
+        const auto images = n <= 65U ? 1U : (working_set + bytes.size() - 1U) / bytes.size();
         const auto repetitions = 2U * images;
         Buffer<std::uint8_t> weights(images * bytes.size());
         Buffer<float> input(x.size()), output(max_rows * n), scratch(scratch_size);
@@ -464,32 +485,48 @@ void bench_split(std::mt19937& rng, bool projections_only = false) {
         group.append({weights.data, n, output.data});
         small::OuterScales<capacity> outer{};
         outer.value[0] = std::ldexp(1.0F, base);
-        const auto launch = [&](unsigned rows, unsigned splits, std::size_t image) {
+        const auto launch = [&](unsigned rows, std::size_t arm, std::size_t image) {
             group.projections[0].weights = weights.data + image * bytes.size();
+            if (short_rows) {
+                if (arm == 0U)
+                    STRIX_HIP_LAUNCH(Rdna3Layout, small::sp4_kernel<1U, capacity, true><<<panels, 128>>>(
+                        input.data, rows, k, row_bytes, group, outer));
+                else
+                    STRIX_HIP_LAUNCH(Rdna3Layout, small::sp4_kernel<1U, capacity, true, true><<<panels, 128>>>(
+                        input.data, rows, k, row_bytes, group, outer));
+                return hipGetLastError();
+            }
+            const auto splits = bench_slices[arm];
             const std::span<float> workspace(scratch.data, scratch_size);
             if (splits == 4U)
                 return small::gemm_sp4_split<4U>(input.data, rows, k, group, outer, workspace, nullptr);
             if (splits == 2U)
                 return small::gemm_sp4_split<2U>(input.data, rows, k, group, outer, workspace, nullptr);
-            return small::gemm_sp4(input.data, rows, k, group, outer, nullptr);
+            return small::gemm_sp4(input.data, rows, k, group, outer, nullptr,
+                                   cohort && core::detail::sp4_wide_block(rows, panels, true));
         };
         for (const unsigned rows : bench_rows) {
             const std::array columns{0U, 5U, n / 2U - 1U, n / 2U, n - 1U};
-            for (const unsigned splits : bench_slices) {
-                hip_check(launch(rows, splits, 0U), "SP4 split check");
+            std::vector<float> incumbent;
+            for (std::size_t arm = 0U; arm < arms; ++arm) {
+                hip_check(launch(rows, arm, 0U), "SP4 projection check");
                 hip_check(hipDeviceSynchronize(), "SP4 split sync");
                 std::vector<float> got(rows * n);
                 output.download(got);
-                if (projections_only) {
+                if (short_rows) {
+                    if (arm == 0U) incumbent = got;
+                    else if (std::memcmp(got.data(), incumbent.data(), incumbent.size() * sizeof(float)) != 0)
+                        throw std::runtime_error("SP4 buffered projection differs from the incumbent");
+                } else if (singleton) {
                     STRIX_HIP_LAUNCH(Rdna3Layout, small::sp4_kernel<1U, capacity, true><<<panels, 128>>>(
                         input.data, rows, k, row_bytes, group, outer));
                     hip_check(hipGetLastError(), "SP4 incumbent launch");
-                    std::vector<float> incumbent(n);
+                    incumbent.resize(rows * n);
                     output.download(incumbent);
                     if (std::memcmp(got.data(), incumbent.data(), incumbent.size() * sizeof(float)) != 0)
-                        throw std::runtime_error("SP4 singleton projection differs from the incumbent");
+                        throw std::runtime_error("SP4 short projection differs from the incumbent");
                     std::cout << "sp4 projection bitwise PASS n=" << n << " k=" << k
-                              << " single_wave=" << small::sp4_single_wave(rows, panels) << '\n';
+                              << " rows=" << rows << " single_wave=" << small::sp4_single_wave(rows, panels) << '\n';
                 }
                 for (const auto column : columns)
                     for (unsigned row = 0U; row < rows; ++row) {
@@ -505,29 +542,34 @@ void bench_split(std::mt19937& rng, bool projections_only = false) {
                             throw std::runtime_error("SP4 split exceeds FP32 accumulation tolerance");
                     }
             }
-            std::cout << (projections_only ? "sp4 projection" : "sp4 split")
-                      << " check PASS n=" << n << " k=" << k << " rows=" << rows << '\n';
+            std::cout << label << (short_rows ? " bitwise" : " check") << " PASS n=" << n << " k=" << k
+                      << " rows=" << rows << '\n';
             std::array<std::array<float, 5U>, slices.size()> samples{};
             for (std::size_t round = 0U; round < samples[0].size(); ++round) {
-                for (std::size_t arm = 0U; arm < bench_slices.size(); ++arm) {
-                    const auto index = (round + arm) % bench_slices.size();
+                for (std::size_t arm = 0U; arm < arms; ++arm) {
+                    const auto index = (round + arm) % arms;
                     hip_check(hipEventRecord(start, nullptr), "record split start");
                     for (std::size_t i = 0U; i < repetitions; ++i)
-                        hip_check(launch(rows, slices[index], i % images), "run SP4 split");
+                        hip_check(launch(rows, index, i % images), "run SP4 projection");
                     hip_check(hipEventRecord(stop, nullptr), "record split stop");
                     hip_check(hipEventSynchronize(stop), "sync split stop");
                     hip_check(hipEventElapsedTime(&samples[index][round], start, stop), "SP4 split elapsed");
                 }
             }
-            std::cout << (projections_only ? "sp4 projection" : "sp4 split")
-                      << " bench n=" << n << " k=" << k << " rows=" << rows << " bytes=" << bytes.size();
-            for (std::size_t arm = 0U; arm < bench_slices.size(); ++arm) {
+            const bool m32 = cohort && core::detail::sp4_wide_block(rows, panels, true);
+            std::cout << label << " bench n=" << n << " k=" << k << " rows=" << rows << " bytes=" << bytes.size();
+            if (cohort) std::cout << " row_tile=" << (m32 ? 32U : 16U);
+            for (std::size_t arm = 0U; arm < arms; ++arm) {
                 auto& times = samples[arm];
                 std::ranges::sort(times);
                 const double us = 1000.0 * times[times.size() / 2U] / static_cast<double>(repetitions);
-                const auto ctas = panels * slices[arm] *
-                    (small::sp4_single_wave(rows, panels) && slices[arm] == 1U ? small::kSp4WavesPerPanel : 1U);
-                std::cout << " | S=" << slices[arm] << " CTAs=" << ctas
+                const unsigned row_tile = m32 ? 32U : 16U;
+                const auto splits = short_rows ? 1U : bench_slices[arm];
+                const auto ctas = panels * splits * ((rows + row_tile - 1U) / row_tile) *
+                    (!short_rows && small::sp4_single_wave(rows, panels) && splits == 1U ? small::kSp4WavesPerPanel : 1U);
+                if (short_rows) std::cout << " | A=" << (arm == 0U ? "single" : "double");
+                else std::cout << " | S=" << splits;
+                std::cout << " CTAs=" << ctas
                           << " us=" << us << " weight_GB/s=" << static_cast<double>(bytes.size()) / (1000.0 * us);
             }
             std::cout << '\n';
@@ -543,11 +585,19 @@ int main(int argc, char** argv) {
     try {
         std::mt19937 rng(20261125U);
         if (argc == 2 && std::string_view(argv[1]) == "--bench-split") {
-            bench_split(rng);
+            bench_projections(rng, ProjectionBench::split);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bench-projections") {
-            bench_split(rng, true);
+            bench_projections(rng, ProjectionBench::singleton);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-short") {
+            bench_projections(rng, ProjectionBench::short_rows);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-cohort") {
+            bench_projections(rng, ProjectionBench::cohort);
             return 0;
         }
         check_rows(rng);

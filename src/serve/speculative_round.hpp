@@ -9,10 +9,13 @@
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/round_frontier.hpp"
+#include "strix/spec/round_receipt.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -107,6 +110,21 @@ struct RoundHistoryView {
     [[nodiscard]] std::size_t elements() const noexcept { return stride * count; }
 };
 
+struct RepairTapedHistory {
+    RoundHistoryView view;
+    unsigned keep;
+};
+
+__device__ inline void repair_taped_history(const RoundHistoryRegion* regions, std::size_t stride,
+                                            unsigned keep, std::size_t i) {
+    const auto& region = regions[i / stride];
+    const auto n = std::size_t{region.rows} * region.width;
+    const auto element = i % stride;
+    if (element < n)
+        region.destination[element] = session::resident_history_value(
+            region.checkpoint, region.tape, n, region.width, keep, element);
+}
+
 struct RepairRoundHistory {
     const RoundHistoryRegion* regions;
     std::size_t stride;
@@ -117,12 +135,19 @@ struct RepairRoundHistory {
     __device__ void operator()(std::size_t i) const {
         const auto keep = keeps[lane];
         if (keep == 0U || keep >= windows->rows[lane + 1U] - windows->rows[lane]) return;
-        const auto& region = regions[i / stride];
-        const auto n = std::size_t{region.rows} * region.width;
-        const auto element = i % stride;
-        if (element < n)
-            region.destination[element] = session::resident_history_value(
-                region.checkpoint, region.tape, n, region.width, keep, element);
+        repair_taped_history(regions, stride, keep, i);
+    }
+};
+
+struct RepairCommittedHistories {
+    const RepairTapedHistory* lanes;
+    std::size_t elements_per_lane;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto& lane = lanes[i / elements_per_lane];
+        const auto element = i % elements_per_lane;
+        if (element < lane.view.stride * lane.view.count)
+            repair_taped_history(lane.view.regions, lane.view.stride, lane.keep, element);
     }
 };
 
@@ -178,6 +203,7 @@ struct ResidentRoundInputs {
     unsigned vocabulary;
     std::size_t next_lanes = 0U;
     bool reuses_prepared = false;
+    bool operator==(const ResidentRoundInputs&) const = default;
 };
 
 struct PreparedRoundTokens {
@@ -271,59 +297,118 @@ struct CollectRoundStatus {
     }
 };
 
+struct SnapshotChainedRound {
+    SnapshotDecodePicks<core::ResidentGreedy::DevicePicks> picks;
+    const unsigned* keep;
+    const unsigned* usable;
+    unsigned* prefixes;
+    unsigned lanes;
+
+    __device__ void operator()(std::size_t row) const {
+        picks(row);
+        if (row < lanes) {
+            prefixes[row] = keep[row];
+            prefixes[lanes + row] = usable[row];
+        }
+    }
+};
+
 [[nodiscard]] inline bool speculative_bucket_graph_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SERVE_SPECULATIVE_BUCKET_GRAPH", true, EnvFlagMatch::exact);
     return enabled;
 }
 
-// The bucket selects the forward executable. Changes to the native route or
-// tape layout replace its binding. The live row count and slot table are data.
+// The bucket selects the forward executable. The native route and tape stride
+// must match its capture. Slot membership and live row count are table data.
 struct SpeculativeForwardBinding {
     std::uint64_t arithmetic;
     unsigned kind;
     unsigned cohort_width;
     unsigned tape_rows;
+    std::uint64_t attention_shape = 0U;
     bool operator==(const SpeculativeForwardBinding&) const = default;
 };
+
+#if defined(__HIPCC__)
+struct SpeculativeFullStepBinding {
+    SpeculativeForwardBinding target;
+    exec::CohortProgramKey continuation;
+    ResidentRoundInputs inputs;
+    const float* scores;
+    std::size_t history_work;
+    bool repair_tapes;
+    bool operator==(const SpeculativeFullStepBinding&) const = default;
+};
+#endif
 
 class SpeculativeRoundGraph {
     struct Bucket {
         unsigned rows;
         exec::CohortProgramKey key;
         bool resident;
+        std::optional<SpeculativeForwardBinding> chained_binding;
+        std::uint64_t launch_epoch;
         device::native::StepGraph graph;
     };
 
     struct ForwardBucket {
-        ForwardBucket() noexcept : binding{} {}
-
-        SpeculativeForwardBinding binding;
+        std::optional<SpeculativeForwardBinding> binding;
         device::native::StepGraph graph;
+        std::optional<exec::CohortProgramKey> continuation_binding;
+        device::native::StepGraph continuation;
+#if defined(__HIPCC__)
+        std::optional<SpeculativeFullStepBinding> full_step_binding;
+        device::native::StepGraph full_step;
+        bool full_step_failed;
+
+        ForwardBucket() noexcept : full_step_failed(false) {}
+#endif
     };
 
 public:
     struct Submission {
         bool launched;
         bool captured;
+        bool eager_target = false;
         bool continuation_captured = false;
+        bool full_step = false;
+        bool chained = false;
     };
 
-    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity)
+    struct ChainedReply {
+        unsigned lanes;
+        SpeculativeForwardBinding binding;
+    };
+
+    enum class Phase : unsigned {
+        foreground_begin, foreground_end, verify_begin, accept_begin, successor_begin, successor_end, count
+    };
+
+    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity, bool chain_candidate = false)
         : stream_(stream), table_(capacity), staging_(capacity), status_(1U), host_status_(1U) {
         reply_.reserve();
-        if (decode_advance_enabled()) {
+        if (decode_advance_enabled() || chain_candidate) {
             try {
-                auto native = std::make_unique<NativeReply>(capacity);
+                auto native = std::make_unique<NativeReply>(capacity, chain_candidate);
                 device::native::clear(native->prepared.data(), native->prepared.span().size_bytes(), stream_);
                 native_reply_ = std::move(native);
             } catch (const std::exception&) {
                 // Use the incumbent epilogue if optional reply storage is unavailable.
             }
         }
+        if (native_reply_ && chain_candidate && spec::round_receipt_enabled()) {
+            try {
+                auto phases = std::make_unique<PhaseEvents>();
+                for (auto& event : *phases) event.reserve(true);
+                phases_ = std::move(phases);
+            } catch (const std::exception&) {
+                // Receipt timers are optional. The completion event is unchanged.
+            }
+        }
     }
 
     ~SpeculativeRoundGraph() {
-        if (native_reply_) native_reply_->copy.drain();
+        discard_reply();
         try { device::native::synchronize(stream_); } catch (...) {}
     }
 
@@ -333,66 +418,142 @@ public:
 
     template <class Work>
     Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key,
-                      bool resident, unsigned reply_rows, Work&& work) {
-        upload(rows, key.width);
-        const auto width = static_cast<unsigned>(rows.size());
-        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
-        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
-        auto& bucket = select_bucket(width, key, resident);
+                      bool resident, unsigned reply_rows, Work&& work,
+                      std::optional<ChainedReply> chained = {}) {
+        const unsigned reply_lanes = chained ? chained->lanes : 0U;
+        if (reply_lanes > reply_rows || (chained && (!native_reply_ || !resident || reply_lanes == 0U)))
+            throw std::invalid_argument("invalid chained speculative reply");
+        prepare_submission(rows, key.width, reply_rows, reply_lanes);
+        const auto width = key.width;
+        auto& bucket = select_bucket(width, key, resident,
+                                     chained ? std::optional(chained->binding) : std::nullopt);
         if (bucket.key != key) {
             bucket.graph.reset();
             bucket.key = key;
         }
         const auto before = bucket.graph.instantiations();
+        const exec::GraphRouteScope route(exec::GraphRoute::speculative_round);
         const bool ran = bucket.graph.try_launch_resident(stream_, width, [&] {
             work(table_.data(), bucket.graph.capturing());
         }, static_cast<unsigned>(table_.span().size()));
         if (!ran) device::native::synchronize(stream_);
         else submit_native_reply();
-        return {ran, ran && bucket.graph.instantiations() != before};
+        return {.launched = ran, .captured = ran && bucket.graph.instantiations() != before,
+                .chained = ran && chained.has_value()};
     }
 
-    template <class Before, class Forward, class Finish>
-    Submission submit_bucket(std::span<const exec::CohortTableRow> rows, const SpeculativeForwardBinding& binding,
-                             const exec::CohortProgramKey& finish_key, bool resident, unsigned reply_rows,
-                             Before&& before, Forward&& forward, Finish&& finish) {
-        const auto epoch = serve::launch_epoch();
-        if (epoch != launch_epoch_) {
-            forwards_.clear();
-            buckets_.clear();
-            launch_epoch_ = epoch;
+#if defined(__HIPCC__)
+    template <class Stage, class Work>
+    Submission submit_full_step(std::span<const exec::CohortTableRow> rows, unsigned reply_rows,
+                                const SpeculativeFullStepBinding& binding, Stage&& stage, Work&& work) {
+        const auto width = static_cast<unsigned>(rows.size());
+        auto& bucket = forward_bucket(width);
+        const bool host_fed = binding.continuation.arena_epoch == 0U;
+        const char* route_name = host_fed ? "speculative-host" :
+            binding.continuation.epilogue == exec::CohortEpilogue::sampled ? "speculative-sampled" : "speculative";
+        // Cold host-fed work may precede the resident continuation at the same
+        // width. Install the resident binding when it first becomes available.
+        if (bucket.full_step_binding && bucket.full_step_binding != binding) {
+            if (host_fed || bucket.full_step_binding->continuation.arena_epoch != 0U) {
+                full_step_receipt_.decline(route_name, exec::FullStepDecline::binding_mismatch, width);
+                return {};
+            }
+            bucket.full_step.reset();
+            bucket.full_step_failed = false;
         }
-        upload(rows, finish_key.width);
-        const auto width = finish_key.width;
-        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
-        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
-        auto& target = forwards_.touch(width);
-        if (target.binding != binding) {
-            target.graph.reset();
-            target.binding = binding;
-        }
-        before(table_.data());
-        const auto captures = target.graph.instantiations();
-        const auto capacity = static_cast<unsigned>(table_.span().size());
-        if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
-            device::native::synchronize(stream_);
+        if (bucket.full_step_failed) {
+            full_step_receipt_.decline(route_name, exec::FullStepDecline::capture_unavailable, width);
             return {};
         }
-        // The output head and draft still pick exact launch shapes for the
-        // live rows. Capture those separately so they cannot evict the forward.
-        auto& continuation = select_bucket(width, finish_key, resident, true);
-        const auto continuation_captures = continuation.graph.instantiations();
-        if (!continuation.graph.try_launch_resident(stream_, width, [&] {
-                finish(table_.data(), continuation.graph.capturing());
-            }, capacity))
-            finish(table_.data(), false);
-        // Arm the reply copy only after its continuation has been submitted.
+        stage();
+        prepare_submission(rows, width, reply_rows);
+        bucket.full_step_binding = binding;
+        const auto captures = bucket.full_step.instantiations();
+        const auto nodes = bucket.full_step.submissions().nodes;
+        const exec::GraphRouteScope route(host_fed ? exec::GraphRoute::speculative_host_full_step :
+                                                    exec::GraphRoute::speculative_full_step);
+        if (!bucket.full_step.try_launch_resident(stream_, width, [&] {
+                work(table_.data(), bucket.full_step.capturing());
+            }, static_cast<unsigned>(table_.span().size()))) {
+            // The fallback may immediately reuse the pinned table source.
+            bucket.full_step_failed = true;
+            device::native::synchronize(stream_);
+            full_step_receipt_.decline(route_name, exec::FullStepDecline::capture_unavailable, width);
+            return {};
+        }
         submit_native_reply();
-        return {true, target.graph.instantiations() != captures,
-            continuation.graph.instantiations() != continuation_captures};
+        const bool captured = bucket.full_step.instantiations() != captures;
+        if (captured)
+            HipFullStepReceipt::capture(route_name, width, reply_rows, bucket.full_step.submissions().nodes - nodes);
+        return {.launched = true, .captured = captured, .full_step = true};
+    }
+#endif
+
+    template <class Before, class Forward, class Finish, class Draft>
+    Submission submit_bucket(std::span<const exec::CohortTableRow> rows, const SpeculativeForwardBinding& binding,
+                             unsigned reply_rows, std::optional<exec::CohortProgramKey> continuation_binding,
+                             Before&& before, Forward&& forward, Finish&& finish, Draft&& draft) {
+        const auto width = static_cast<unsigned>(rows.size());
+        prepare_submission(rows, width, reply_rows);
+        auto& target = forward_bucket(width);
+        const auto capacity = static_cast<unsigned>(table_.span().size());
+        const auto complete = [&](bool capturing) {
+            finish(table_.data(), capturing);
+            draft(capturing);
+        };
+        if (!target.binding) target.binding = binding;
+        before(table_.data());
+        const auto captures = target.graph.instantiations();
+        const bool compatible = target.binding == binding;
+        if (!compatible) {
+            // Keep the installed bucket when another native route uses its
+            // width. The lane directory works for the eager submission too.
+            forward(table_.data());
+        } else {
+            const exec::GraphRouteScope route(exec::GraphRoute::speculative_target);
+            if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
+                device::native::synchronize(stream_);
+                return {};
+            }
+        }
+        // A full bucket can retain its first compatible head and draft. A
+        // change in live geometry runs the exact continuation without evicting
+        // the program or recording another graph for this width.
+        const auto initial_continuations = target.continuation.instantiations();
+        if (compatible && continuation_binding && reply_rows == width) {
+            if (!target.continuation_binding) target.continuation_binding = continuation_binding;
+            const exec::GraphRouteScope route(exec::GraphRoute::speculative_continuation);
+            if (target.continuation_binding == continuation_binding &&
+                target.continuation.try_launch_resident(stream_, width, [&] {
+                    complete(target.continuation.capturing());
+                }, capacity)) {
+                submit_native_reply();
+                return {true, target.graph.instantiations() != captures, false,
+                    target.continuation.instantiations() != initial_continuations};
+            }
+        }
+        finish(table_.data(), false);
+        submit_native_reply();
+        draft(false);
+        return {true, target.graph.instantiations() != captures, !compatible};
     }
 
     void reserve_history() { (void)histories_.device_data(); }
+
+#if defined(__HIPCC__)
+    [[nodiscard]] bool try_reserve_history() noexcept {
+        if (history_unavailable_) return false;
+        try {
+            reserve_history();
+            return true;
+        } catch (const std::exception&) {
+            (void)hipGetLastError();
+            histories_.reset();
+            history_unavailable_ = true;
+            return false;
+        }
+    }
+#endif
 
     void stage_history(std::span<const RoundHistoryView> views) {
         if (views.size() > table_.span().size()) throw std::invalid_argument("speculative history exceeds capacity");
@@ -425,12 +586,18 @@ public:
     }
 
     void enqueue_reply(std::span<const unsigned> flags, bool capturing, core::ResidentGreedy::DevicePicks picks,
-                       unsigned rows) {
+                       unsigned rows, const core::CohortGreedyPrefix* prefix = nullptr, unsigned lanes = 0U) {
         auto* status = native_reply_ ? native_reply_->device.data() : status_.data();
         device::native::clear(status, sizeof(unsigned), stream_);
         if (!flags.empty())
             device::native::check(core::pointwise::elements(flags.size(), CollectRoundStatus{flags.data(), status},
                                  stream_), "collect speculative round status");
+        if (prefix) {
+            device::native::check(core::pointwise::elements(rows, SnapshotChainedRound{
+                {picks, status + 1U}, prefix->device_keeps(), prefix->device_usable(), status + 1U + rows, lanes},
+                stream_), "snapshot chained speculative reply");
+            return;
+        }
         if (native_reply_) {
             device::native::check(core::pointwise::elements(rows,
                 SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, status + 1U}, stream_),
@@ -439,7 +606,41 @@ public:
             device::native::copy(host_status_.host().data(), status, sizeof(unsigned),
                                  device::native::device_to_host, stream_);
         }
-        reply_.record(stream_, capturing);
+        signal_reply(capturing);
+    }
+
+    void signal_reply(bool capturing) { reply_.record(stream_, capturing); }
+
+    [[nodiscard]] bool times_phases() const noexcept { return phases_ != nullptr; }
+
+    void mark_phase(Phase phase, bool capturing = false) {
+        if (phases_) phases_->at(static_cast<unsigned>(phase)).record(stream_, capturing);
+    }
+
+    [[nodiscard]] std::optional<spec::RoundDeviceTimes> phase_times() const noexcept {
+        if (!phases_) return std::nullopt;
+        const auto elapsed = [&](Phase begin, Phase end) {
+            return (*phases_)[static_cast<unsigned>(end)].elapsed_ms_since((*phases_)[static_cast<unsigned>(begin)]);
+        };
+        const auto foreground = elapsed(Phase::foreground_begin, Phase::foreground_end);
+        const auto verify = elapsed(Phase::verify_begin, Phase::accept_begin);
+        const auto repair = elapsed(Phase::accept_begin, Phase::successor_begin);
+        const auto successor = elapsed(Phase::successor_begin, Phase::successor_end);
+        if (!foreground || !verify || !repair || !successor) return std::nullopt;
+        return spec::RoundDeviceTimes{*foreground + *successor, *verify, *repair};
+    }
+
+    void read_chained_prefixes(std::span<const session::SlotRows> groups, std::span<const unsigned> top,
+                              std::span<unsigned> accepted, std::span<unsigned> keep,
+                              std::span<unsigned> usable) const {
+        const auto prefix = native_reply_->host.host().subspan(1U + top.size(), 2U * groups.size());
+        std::ranges::copy(prefix.first(groups.size()), keep.begin());
+        std::ranges::copy(prefix.last(groups.size()), usable.begin());
+        core::CohortGreedyPrefix::restore_resident_inputs(groups, top, accepted, keep, usable);
+    }
+
+    void discard_reply() noexcept {
+        if (native_reply_) native_reply_->copy.drain();
     }
 
     [[nodiscard]] unsigned wait_reply() {
@@ -456,9 +657,26 @@ public:
     }
 
 private:
-    void upload(std::span<const exec::CohortTableRow> rows, unsigned width) {
+    ForwardBucket& forward_bucket(unsigned width) {
+        const auto epoch = serve::launch_epoch();
+        if (epoch != launch_epoch_) {
+            forwards_.clear();
+            launch_epoch_ = epoch;
+        }
+        return forwards_.touch(width);
+    }
+
+    // A chained reply also returns two words per lane for the next round.
+    void prepare_submission(std::span<const exec::CohortTableRow> rows, unsigned width, unsigned reply_rows,
+                            unsigned reply_lanes = 0U) {
         if (rows.empty() || rows.size() > table_.span().size() || rows.size() != width)
             throw std::invalid_argument("invalid speculative round bucket");
+        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
+        if (native_reply_) {
+            native_reply_->words = 1U + std::size_t{reply_rows} + 2U * std::size_t{reply_lanes};
+            if (reply_lanes != 0U && native_reply_->words > native_reply_->device.span().size())
+                throw std::invalid_argument("speculative reply exceeds capacity");
+        }
         std::ranges::copy(rows, staging_.host().begin());
         device::native::copy(table_.data(), staging_.host().data(), rows.size_bytes(),
                              device::native::host_to_device, stream_);
@@ -475,7 +693,12 @@ private:
     }
 
     struct NativeReply {
-        explicit NativeReply(std::size_t capacity) : device(capacity + 1U), host(capacity + 1U), prepared(capacity) {}
+        explicit NativeReply(std::size_t capacity, bool chained)
+            : device(reply_capacity(capacity, chained)), host(device.span().size()), prepared(capacity) {}
+
+        [[nodiscard]] static std::size_t reply_capacity(std::size_t capacity, bool chained) noexcept {
+            return 1U + capacity * (chained ? 3U : 1U);
+        }
 
         device::native::Buffer<unsigned> device;
         SpeculativeRoundHostBuffer<unsigned> host;
@@ -484,22 +707,24 @@ private:
         std::size_t words = 0U;
     };
 
-    Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident, bool staged = false) {
-        const bool multiple = resident || staged;
+    Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident,
+                          std::optional<SpeculativeForwardBinding> chained_binding) {
+        const auto epoch = chained_binding ? serve::launch_epoch() : 0U;
         const auto found = std::ranges::find_if(buckets_, [&](const auto& entry) {
-            return entry->resident == resident && entry->rows == rows && (!multiple || entry->key == key);
+            return entry->resident == resident && entry->rows == rows && entry->chained_binding == chained_binding &&
+                   entry->launch_epoch == epoch && (!resident || entry->key == key);
         });
         if (found != buckets_.end()) {
-            if (!multiple) return **found;
+            if (!resident) return **found;
             std::rotate(found, found + 1, buckets_.end());
             return *buckets_.back();
         }
         // Bounded reuse across recurrent K and active-width changes.
         constexpr std::ptrdiff_t resident_capacity = 8;
         const auto same_mode = [resident](const auto& entry) { return entry->resident == resident; };
-        if (multiple && std::ranges::count_if(buckets_, same_mode) == resident_capacity)
+        if (resident && std::ranges::count_if(buckets_, same_mode) == resident_capacity)
             buckets_.erase(std::ranges::find_if(buckets_, same_mode));
-        auto bucket = std::unique_ptr<Bucket>(new Bucket{rows, key, resident, {}});
+        auto bucket = std::unique_ptr<Bucket>(new Bucket{rows, key, resident, chained_binding, epoch, {}});
         buckets_.push_back(std::move(bucket));
         return *buckets_.back();
     }
@@ -513,6 +738,12 @@ private:
     ForwardGraphInput<RoundHistoryView> histories_{table_.span().size()};
     exec::WidthGraphLru<unsigned, ForwardBucket, 16U> forwards_;
     std::uint64_t launch_epoch_ = 0U;
+#if defined(__HIPCC__)
+    HipFullStepReceipt full_step_receipt_;
+    bool history_unavailable_ = false;
+#endif
+    using PhaseEvents = std::array<SpeculativeReplyFence, static_cast<unsigned>(Phase::count)>;
+    std::unique_ptr<PhaseEvents> phases_;
     std::unique_ptr<NativeReply> native_reply_;
     std::vector<std::unique_ptr<Bucket>> buckets_;
 };

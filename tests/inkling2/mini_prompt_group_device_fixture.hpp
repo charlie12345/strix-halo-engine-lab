@@ -5,9 +5,10 @@
 // committed frontier, the live K/V rows of every visit and the recurrent histories of the member's slot, then two decode
 // steps (ids and scores) of every lane. The prompt list may end with (or contain) a member of at most
 // kMiniGroupSoloRows rows: the scheduler's plan refuses it into a solo prefill and the decoder refuses it when a group
-// carries it. Needs the model checkpoint; HIP and CUDA (one decoder rule, mini_group_refusal).
+// carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
-//   strix-hip-inkling2-mini-prompt-group-test | strix-cuda-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST] [--screened] [--sliced]
+//   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
+//       [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--taps | --slot0-taps | --dflash PATH]
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
@@ -15,6 +16,7 @@
 // whether their state and scores are bitwise identical to the solo reference.
 
 #include "inkling2/inkling2_mini_resident_cohort.hpp"
+#include "inkling2/inkling2_mini_draft_model.hpp"
 #include "inkling2/inkling2_mini_serve_options.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -27,6 +29,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -36,6 +39,7 @@
 namespace strix::inkling2::test {
 
 using GroupFixtureCohort = serve::FixedKvCohort<MiniResidentDecoder>;
+enum class ExpertImage { checkpoint, nvfp4, coda };
 
 // What one slot holds after its prompt: everything the next steps read.
 struct MemberImage {
@@ -44,6 +48,8 @@ struct MemberImage {
     std::vector<float> scores;
     std::vector<std::uint16_t> kv;  // the live K / V rows of every visit, keys then values
     std::vector<float> history;
+    std::vector<std::uint16_t> taps;
+    std::vector<std::uint32_t> draft;
 };
 
 inline unsigned group_token(unsigned member, unsigned index) {
@@ -60,20 +66,30 @@ inline void copy_image(MiniResidentDecoder& decoder, unsigned slot, MemberImage&
     const auto view = decoder.slot_view(slot);
     image.committed = view.committed;
     image.kv.clear();
-    std::vector<std::uint16_t> plane;
-    for (const auto device : {view.kv.keys, view.kv.values}) {
-        plane.resize(device.size());
-        mini_gpu::copy(plane.data(), device.data(), device.size_bytes(), mini_gpu::device_to_host, nullptr);
-        mini_gpu::synchronize(nullptr);
-        for (const auto visit : MiniSessionStatePlan::visits()) {
-            const auto& layout = view.plan.visit(visit);
-            const unsigned live =
-                uses_sliding_attention(visit) ? std::min(view.committed, kSlidingWindow) : view.committed;
-            for (unsigned position = view.committed - live; position < view.committed; ++position) {
-                const auto offset =
-                    static_cast<std::size_t>(layout.kv_offset + attn::cache_rows::row_offset(layout.kv, position));
-                image.kv.insert(image.kv.end(), plane.begin() + static_cast<std::ptrdiff_t>(offset),
-                                plane.begin() + static_cast<std::ptrdiff_t>(offset + layout.kv.width));
+    const auto copy_kv = [&](const void* input, std::size_t bytes) {
+        const auto start = image.kv.size();
+        image.kv.resize(start + bytes / sizeof(std::uint16_t));
+        mini_gpu::copy(image.kv.data() + start, input, bytes, mini_gpu::device_to_host, decoder.stream());
+        decoder.synchronize();
+    };
+    for (const auto visit : MiniSessionStatePlan::visits()) {
+        const auto& layout = view.plan.visit(visit);
+        const auto kv = session::slice_kv_visit(view.plan, visit, view.kv);
+        const auto spans = attn::cache_rows::checkpoint_spans(layout.kv, view.committed, layout.window);
+        const auto words = layout.kv_row_words();
+        for (const bool value : {false, true}) {
+            for (unsigned i = 0; i < spans.count; ++i) {
+                const auto [start, rows] = spans.span[i];
+                if (kv.host_pages) {
+                    session::visit_page_regions(kv.host_pages, static_cast<unsigned>(start), rows,
+                        value, words * sizeof(std::uint16_t), [&](auto region) {
+                            copy_kv(region.data(), region.size_bytes());
+                        });
+                } else {
+                    const auto* plane = value ? kv.values : kv.keys;
+                    if (!plane) throw std::logic_error("missing slot KV");
+                    copy_kv(plane + start * words, rows * words * sizeof(std::uint16_t));
+                }
             }
         }
     }
@@ -91,6 +107,15 @@ inline MemberImage image_of(GroupFixtureCohort& cohort, MiniResidentDecoder& dec
     return image;
 }
 
+inline std::vector<std::uint16_t> copy_taps(MiniResidentDecoder& decoder, std::span<const std::uint16_t> taps,
+                                            unsigned rows) {
+    if (taps.size() != MiniDSparkTapPlan::elements(rows)) throw std::logic_error("missing committed tap rows");
+    std::vector<std::uint16_t> host(taps.size());
+    mini_gpu::copy(host.data(), taps.data(), taps.size_bytes(), mini_gpu::device_to_host, decoder.stream());
+    decoder.synchronize();
+    return host;
+}
+
 // Empty: identical; else the first difference.
 inline std::string difference(const MemberImage& a, const MemberImage& b) {
     if (a.top != b.top) return "first id " + std::to_string(a.top) + " vs " + std::to_string(b.top);
@@ -103,6 +128,8 @@ inline std::string difference(const MemberImage& a, const MemberImage& b) {
     if (a.history.size() != b.history.size() ||
         std::memcmp(a.history.data(), b.history.data(), a.history.size() * sizeof(float)) != 0)
         return "convolution histories";
+    if (a.taps != b.taps) return "draft tap bytes";
+    if (a.draft != b.draft) return "DFlash proposed IDs";
     return {};
 }
 
@@ -130,7 +157,8 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
 }
 
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
-                         bool screened_head = false, bool sliced = false) {
+                         bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
+                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
     chunk = std::min(chunk, context);
@@ -139,22 +167,68 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 #else
     constexpr bool hip = false;
 #endif
+    const bool narrow = expert_image != ExpertImage::checkpoint;
+    if (narrow && (!hip || sliced))
+        throw std::invalid_argument("the narrow fixture needs HIP whole-prompt grouping");
+    if (iu4_fallback && !narrow) throw std::invalid_argument("IU4 fallback requires --nvfp4 or --coda");
+    using enum weight::microscaled::Nvfp4ScaleSearch;
+    const auto pack = expert_image == ExpertImage::coda ? mse_optimal21 : mse_radius2;
     const auto schedule = mini_prefill_schedule(hip, profile::Name::standard);
     const unsigned tail = mini_prefill_tail_capacity(chunk, schedule.tail_divisor, context);
     const unsigned lanes = 2U * n;  // solo arm on slots 0..n-1, group arm on slots n..2n-1
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
-        MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, false, lanes, tail, false, false, true);
+        MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, lane_taps || slot0_taps,
+        lanes, tail, narrow, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
+        kv::Form::bf16, 0U, false, 0U, 0U, paged, MiniResidentDecoder::TensorFormats{}, pack);
     auto& decoder = *owned;
+#if defined(__HIPCC__)
+    if (narrow && moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()) {
+        const auto& device = strix::hip::arch::detail::current_device_caps();
+        decoder.set_wide_grouped_decode(lowprec::grouped_decode_capability(
+            lowprec::capabilities(lowprec::device_for_gfx(device.arch))));
+    }
+#endif
+    if (iu4_fallback) {
+        using enum moe_core::grouped_w4a4::Activations;
+        decoder.set_moe_w4a4(iu4_rot);
+        if (decoder.prefill_group_expert_operands(iu4_rot) != bf16)
+            throw std::logic_error("IU4 request did not retain the narrow BF16 operands");
+    }
+    if (lane_taps) decoder.set_cohort_draft_taps(context);
     // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
     if (screened_head) (void)decoder.set_screened_head(true);
     decoder.set_sliced_prefill_group(sliced);
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
-    const auto capacity = cohort.prompt_group_capacity();
-    std::cout << "ROUTE prompt_group chunk " << chunk << " tail " << tail << " capacity members " << capacity.members
+    const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
+    const auto capacity = cohort.prompt_group_capacity().for_schedule(false, true, policy.requested_grouping(),
+                                                                       policy.max_rows);
+    std::cout << "ROUTE prompt_group experts " << (narrow ? weight::microscaled::nvfp4_pack_identity(pack) : "checkpoint")
+              << " chunk " << chunk << " tail " << tail << " capacity members " << capacity.members
               << " rows " << capacity.rows << " member_rows " << capacity.member_rows << " passes " << capacity.passes
               << " reason " << capacity.reason << '\n';
     if (capacity.members < 2U) throw std::logic_error(std::string("grouped prefill refused: ") + capacity.reason);
+    const MiniDFlashTarget target{decoder};
+    std::optional<MiniResidentDFlash> drafter;
+    if (!dflash.empty())
+        drafter.emplace(target, dflash, profile::Name::standard, spec::dflash::BlockSplitQualification{}, lanes);
+    const auto read_member = [&](unsigned slot) {
+        auto image = image_of(cohort, decoder, slot);
+        if (lane_taps) {
+            const auto taps = target.lane_taps(slot, image.committed);
+            image.taps = copy_taps(decoder, taps, image.committed);
+            if (drafter) {
+                const MiniResidentDFlash::LaneRequest request{slot, image.committed, image.top,
+                    std::min(2U, drafter->max_drafts()), target.lane_sequence(slot), taps};
+                MiniResidentDFlash::LaneOffer offer;
+                drafter->draft_lanes(std::span(&request, 1U), std::span(&offer, 1U));
+                if (offer.ids.size() != request.count || offer.ids.empty())
+                    throw std::logic_error("DFlash provided no complete proposal");
+                image.draft = std::move(offer.ids);
+            }
+        }
+        return image;
+    };
 
     std::vector<std::vector<unsigned>> prompts;
     for (unsigned i = 0; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
@@ -163,11 +237,15 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     std::vector<MemberImage> solo(n);
     for (unsigned i = 0; i < n; ++i) {
         cohort.prefill(i, prompts[i], true);
-        solo[i] = image_of(cohort, decoder, i);
+        solo[i] = read_member(i);
+    }
+    std::vector<std::uint16_t> solo0;
+    if (slot0_taps) {
+        if (!decoder.slot0_taps_complete()) throw std::logic_error("solo slot zero did not capture taps");
+        solo0 = copy_taps(decoder, decoder.committed_taps(), lengths.front());
     }
 
     // The scheduler's plan over the arrival-ordered prompts: the oldest candidate is the head; what it refuses runs alone.
-    const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     std::vector<serve::GroupCandidate> candidates;
     for (unsigned i = 0; i < n; ++i) {
         serve::GroupCandidate c;
@@ -207,12 +285,12 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     // Group arm.
     cohort.prefill_group(members);
     std::vector<MemberImage> group(n);
-    for (const auto id : grouped) group[id] = image_of(cohort, decoder, static_cast<unsigned>(n + id));
+    for (const auto id : grouped) group[id] = read_member(static_cast<unsigned>(n + id));
     // The refused prompts run alone on the group arm's slots (the scheduler's solo prefill).
     for (unsigned i = 0; i < n; ++i) {
         if (std::ranges::find(grouped, i) != grouped.end()) continue;
         cohort.prefill(n + i, prompts[i], true);
-        group[i] = image_of(cohort, decoder, n + i);
+        group[i] = read_member(n + i);
     }
     int failures = 0;
     for (unsigned i = 0; i < n; ++i) {
@@ -256,6 +334,32 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
             }
         }
     }
+    if (drafter) {
+        const auto accepted = [](const auto& draft, const auto& continuation, unsigned lane) {
+            std::size_t kept = 0U;
+            while (kept < draft.size() && draft[kept] == continuation[kept].top[lane]) ++kept;
+            return kept;
+        };
+        for (unsigned i = 0; i < n; ++i) {
+            const auto a = accepted(solo[i].draft, solo_steps, i);
+            const auto b = accepted(group[i].draft, group_steps, i);
+            std::cout << "DFlash member " << i << " proposed " << group[i].draft.size()
+                      << " accepted " << a << " solo, " << b << " grouped\n";
+            if (a != b) ++failures;
+        }
+    }
+    if (slot0_taps) {
+        // Reuse slot zero after decode, with its prompt placed after another member.
+        members.front().lane = 0U;
+        std::rotate(members.begin(), members.begin() + 1U, members.end());
+        cohort.prefill_group(members);
+        if (decoder.cohort_draft_ready(members.front().lane, members.front().tokens.size()))
+            throw std::logic_error("an unbound slot exposes draft taps");
+        const auto actual = copy_taps(decoder, decoder.committed_taps(), lengths.front());
+        if (!decoder.slot0_taps_complete() || actual != solo0)
+            throw std::logic_error("grouped slot-zero taps differ from solo taps");
+        std::cout << "slot-zero-only capture: identical tap bytes\n";
+    }
 
     if (failures != 0) return 1;
     std::cout << "prompt-group members " << grouped.size() << ": identical (first ids, last-row scores, K/V rows, "
@@ -268,21 +372,38 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 int main(int argc, char** argv) {
     try {
         if (argc < 2)
-            throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST] [--screened] [--sliced]");
+            throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
+                                        " [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback]"
+                                        " [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
         bool screened = false, sliced = false;
+        bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false;
+        using strix::inkling2::test::ExpertImage;
+        auto image = ExpertImage::checkpoint;
+        std::string dflash;
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
             if (option == "--chunk" && i + 1 < argc) chunk = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--context" && i + 1 < argc) context = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--screened") screened = true;
             else if (option == "--sliced") sliced = true;
+            else if (option == "--paged") paged = true;
+            else if (option == "--nvfp4" || option == "--coda") {
+                if (image != ExpertImage::checkpoint) throw std::invalid_argument("choose one expert image");
+                image = option == "--nvfp4" ? ExpertImage::nvfp4 : ExpertImage::coda;
+            }
+            else if (option == "--iu4-fallback") iu4_fallback = true;
+            else if (option == "--taps") lane_taps = true;
+            else if (option == "--slot0-taps") slot0_taps = true;
+            else if (option == "--dflash" && i + 1 < argc) { dflash = argv[++i]; lane_taps = true; }
             else if (option == "--prompts" && i + 1 < argc)
                 lengths = strix::inkling2::test::parse_prompt_list(argv[++i]);
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
-        return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced);
+        if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
+        return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
+                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

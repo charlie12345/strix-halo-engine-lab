@@ -789,11 +789,7 @@ public:
             }
             if (!graphed) {
                 if (graph_checkpoint) checkpoint_history();
-                if constexpr (requires { backend.submit_eager_step(chunk, work); }) {
-                    if (stage || !backend.submit_eager_step(chunk, work)) work();
-                } else {
-                    work();
-                }
+                work();
             }
             taping_ = 0U;
         } catch (...) {
@@ -911,11 +907,19 @@ public:
         unsigned keep;
     };
 
+    [[nodiscard]] std::span<const float> staged_history_repair(unsigned keep) const noexcept {
+        if (poisoned_ || !pending_ || !pending_->taped || keep == 0U || keep >= pending_->rows) return {};
+        return pending_->history;
+    }
+
     // Independent slots share the copy completion fence. Validate the whole
     // batch before touching resident state and publish copy-only frontiers
     // after completion. Replay uses the existing per-slot append contract.
-    template <class Backend, class Replay>
-    static void commit_staged_batch(Backend& backend, std::span<const StagedPrefix> prefixes, Replay replay) {
+    // An optional repair submits the history rebuild of every prefix with a
+    // staged_history_repair() image, or returns false before touching state.
+    template <class Backend, class Replay, class Repair = std::nullptr_t>
+    static void commit_staged_batch(Backend& backend, std::span<const StagedPrefix> prefixes, Replay replay,
+                                    Repair repair = nullptr) {
         for (std::size_t i = 0; i < prefixes.size(); ++i) {
             const auto& prefix = prefixes[i];
             if (!prefix.state || std::ranges::any_of(prefixes.first(i), [&](const auto& prior) {
@@ -927,10 +931,13 @@ public:
                 throw std::invalid_argument("resident staged prefix tokens do not match its window");
         }
         try {
-            bool copied = false;
+            bool repaired = false;
+            if constexpr (!std::is_same_v<Repair, std::nullptr_t>) repaired = repair(prefixes);
+            bool copied = repaired;
             for (const auto& prefix : prefixes) {
                 auto& state = *prefix.state;
-                if (!state.staged_prefix_needs_replay(prefix.keep))
+                if (!state.staged_prefix_needs_replay(prefix.keep) &&
+                    !(repaired && !state.staged_history_repair(prefix.keep).empty()))
                     copied |= state.copy_staged_prefix(backend, prefix.keep);
             }
             if (copied) backend.finish();
@@ -1383,6 +1390,18 @@ public:
     [[nodiscard]] PageSnapshot capture_pages(unsigned rows) { return pages_.value().capture(rows); }
 
     void restore_pages(const PageSnapshot& saved, unsigned rows) { pages_.value().restore(saved, rows); }
+
+    // Reserve writable pages for a validated current or future append. Page
+    // residency is separate from the logical frontier published by the state.
+    void reserve_append_pages(KvAppendChunk chunk) {
+        if (!pages_) return;
+        const auto& live = state();
+        if (live.staged() || live.poisoned() || chunk.first_position < live.committed())
+            throw std::logic_error("invalid resident KV reservation frontier");
+        if (!plan_.admits_sequence(chunk.first_position, chunk.rows))
+            throw std::invalid_argument("resident KV reservation exceeds the session context");
+        pages_->ensure(chunk.first_position, chunk.rows);
+    }
 
     // The slot keeps the convolution tape across resets (RowAppendState::bind_convolution_tape). It may be
     // bound before the first reset: the size check then uses the plan, and reset hands the tape to the state.

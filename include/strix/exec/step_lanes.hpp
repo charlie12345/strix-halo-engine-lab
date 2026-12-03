@@ -182,6 +182,7 @@ struct CohortProgramKey {
     CohortEpilogue epilogue = CohortEpilogue::picks;
     std::uint64_t layout = 0, format = 0, profile = 0, arena_epoch = 0;
     bool capture_output = false;
+    std::uint64_t attention_shape = 0;
     bool operator==(const CohortProgramKey&) const = default;
 };
 

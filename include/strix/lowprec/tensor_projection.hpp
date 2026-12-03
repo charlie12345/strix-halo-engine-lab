@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/exec/cuda_width_band.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/resolver.hpp"
 
@@ -15,7 +16,15 @@ namespace strix::lowprec {
 // accumulator are shared across the head, attention and draft projections.
 enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
-enum class TensorSchedule : std::uint8_t { incumbent, w6_decode, w6_attention_output, attention };
+enum class TensorSchedule : std::uint8_t {
+    incumbent, w6_decode, w6_attention_output, attention, w6_tiled_attention, w6_draft_split_k4,
+};
+inline constexpr std::string_view kW6TiledAttentionIdentity = "q6p32-hip-tiled-attention@1";
+inline constexpr std::string_view kW6DraftSplitK4Identity = "q6p32-hip-draft-split-k4@1";
+
+[[nodiscard]] constexpr bool tensor_hip_tiled_w6(TensorSchedule schedule) noexcept {
+    return schedule == TensorSchedule::w6_tiled_attention || schedule == TensorSchedule::w6_draft_split_k4;
+}
 inline constexpr unsigned kTensorW6SmallRows = 16U;
 inline constexpr unsigned kTensorW6HipTile = 64U;
 inline constexpr unsigned kTensorAttentionGroupMax = 8U;
@@ -28,8 +37,10 @@ inline constexpr std::string_view kTensorAttentionIdentity = "tensor-attention-p
 
 [[nodiscard]] constexpr unsigned tensor_projection_live_splits(TensorSchedule schedule, unsigned rows,
     unsigned inputs, unsigned incumbent, bool attention_candidate = false) noexcept {
-    if (schedule != TensorSchedule::w6_attention_output) return incumbent;
+    if (schedule == TensorSchedule::w6_tiled_attention) return 1U;
     const bool split = inputs != 0U && inputs % (4U * 32U) == 0U;
+    if (schedule == TensorSchedule::w6_draft_split_k4) return split ? 4U : 1U;
+    if (schedule != TensorSchedule::w6_attention_output) return incumbent;
     return split && (attention_candidate || (rows != 0U && rows <= kTensorW6SmallRows)) ? 4U : 1U;
 }
 
@@ -44,7 +55,12 @@ constexpr bool tensor_weight_row_scaled(TensorWeight weight) noexcept {
 
 enum class TensorActivation : std::uint8_t { bf16, int8_row, e4m3_row };
 inline constexpr std::string_view kTensorW8A8Identity = "tensor-row-w8a8@1";
-inline constexpr unsigned kTensorW8A16MaxRows = 16U;
+inline constexpr std::string_view kTensorCudaW8AttentionIdentity = "tensor-attention-e4m3-row@3";
+using exec::CudaRowWeightRole;
+using exec::CudaRowWeightRoute;
+using exec::kTensorCudaHeadW8A8MaxRows;
+using exec::kTensorW8A16MaxRows;
+using exec::tensor_cuda_row_weight_route;
 
 // A single full-K INT32 dot also has to fit with the full signed byte range
 // of an already staged image, irrespective of how its codes were produced.
@@ -65,9 +81,18 @@ inline constexpr unsigned kTensorInt8DotMaxK =
     return TensorActivation::bf16;
 }
 
+// Row-scaled attention on CUDA uses A16 in decode and native A8 for the
+// wide pass. The independent experimental narrow FP8 route still opts in.
+[[nodiscard]] constexpr bool tensor_cuda_fp8_attention(TensorWeight weight, TensorSchedule schedule,
+    DeviceCaps device, unsigned k) noexcept {
+    return schedule == TensorSchedule::attention && k % 32U == 0U &&
+        tensor_w8a8_activation(weight, device, k) == TensorActivation::e4m3_row;
+}
+
 [[nodiscard]] constexpr TensorActivation tensor_projection_activation(
     TensorActivation wide, unsigned rows, bool native_fp8_attention = false) noexcept {
-    return rows > kTensorW8A16MaxRows || (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
+    return tensor_cuda_row_weight_route(CudaRowWeightRole::dense, rows) == CudaRowWeightRoute::w8a8 ||
+        (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
 }
 
 struct TensorProjectionCapability {

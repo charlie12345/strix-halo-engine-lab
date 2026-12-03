@@ -633,16 +633,7 @@ inline MiniServeCohort make_mini_device_cohort(
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
         if (round_tap_rows != 0U)
-            if constexpr (kServeHip) {
-        if (!cohort->live_decode_weight_routes()) {
-            const bool sp4 = weights.storage == weight::kSP4TWeightStorage &&
-                             weights.head_storage == weight::kSP4TWeightStorage;
-            std::cerr << "weight_routing instance " << (sp4 ? "sp4t-attn" : "bf16")
-                      << " reason=" << (profile::entry_declined(lowbit_head)
-                          ? profile::entry_decline_reason(lowbit_head) : weights.reason) << '\n';
-        }
-    }
-    std::cerr << "Inkling " << backend << " mixed drafter tap_rows=" << round_tap_rows << '\n';
+            std::cerr << "Inkling " << backend << " mixed drafter tap_rows=" << round_tap_rows << '\n';
         std::cerr << "Inkling cohort round proposer " << (admitted_lane_policy.round_proposer ? "on" : "off")
                   << " cohort_verify_program "
                   << (admitted_lane_policy.round_proposer && cohort_window_program ? "on" : "off") << '\n';

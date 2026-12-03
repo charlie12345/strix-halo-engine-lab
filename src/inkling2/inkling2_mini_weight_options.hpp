@@ -15,6 +15,7 @@
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/quality/scl.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/probe_policy.hpp"
@@ -954,6 +955,27 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
     static_cast<void>(mini_lowbit_head(tier));
     spec::require_block_draft_execution(spec::block_draft_selection(tier));
     static_cast<void>(mini_dense_a4w4(tier));
+    return tier;
+}
+
+// The grouped MoE FAST default is a startup ladder row (kMiniStartupLadder: HIP gfx1151). The front-end resolution
+// (strix-serve options, the command line) runs before the device is bound, so that row cannot match there and the
+// column stays at its builtin. Once the HIP device is bound, the resolution of the same request with the device named
+// decides at load (one identity per process): the profile default binds `wide` unless an explicit route or MoE override
+// is set, which declines it with the strix-decline/v1 line. An explicit setting was already resolved at the front end.
+// Returns the device-bound resolution (the caller also reads its expert image cell).
+inline profile::Resolution mini_bind_hip_startup_device(MiniWeightOptions& weights, std::string_view arch,
+                                                        bool& wide, bool overrides, std::ostream& log) {
+    if (weights.tier.backend.empty()) weights.tier.backend = "hip";
+    if (!arch.empty()) weights.tier.startup_device = std::string(arch);
+    auto tier = resolve_mini_weight_profile(weights, weights.tier);
+    if (!wide && mini_wide_grouped_moe(tier)) {
+        if (!overrides) wide = true;
+        else
+            serve::report_hip_grouped_decision({.grouped = false, .pretile = false, .identity = "packed-r1",
+                .decline = "fast default declined: an explicit grouped decode, route prune or integer MoE override is set"},
+                log);
+    }
     return tier;
 }
 

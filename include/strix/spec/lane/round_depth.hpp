@@ -245,12 +245,13 @@ class RoundWorkHistory {
 public:
     struct Observation {
         std::uint64_t rounds = 0U, accepted = 0U;
-        std::uint32_t verify_passes = 0U;
+        std::uint32_t verify_passes = 0U, verify_rows = 0U;
 
         void merge(const Observation& other) {
             rounds += other.rounds;
             accepted += other.accepted;
             verify_passes = std::max(verify_passes, other.verify_passes);
+            verify_rows = std::max(verify_rows, other.verify_rows);
         }
     };
 
@@ -259,8 +260,9 @@ public:
         return found == published_.end() ? Observation{} : found->second;
     }
 
-    void observe(const MeasuredRoundDepth::Shape& shape, std::uint32_t accepted, std::uint32_t verify_passes) {
-        pending_[shape].merge({1U, accepted, verify_passes});
+    void observe(const MeasuredRoundDepth::Shape& shape, std::uint32_t accepted, std::uint32_t verify_passes,
+                 std::uint32_t verify_rows = 0U) {
+        pending_[shape].merge({1U, accepted, verify_passes, verify_rows});
     }
 
     void publish() {

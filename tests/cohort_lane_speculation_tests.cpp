@@ -1535,6 +1535,89 @@ void test_round_work_quotes() {
           "additional physical forwards carry across idle boundaries and constrain retries");
 }
 
+void test_calibrated_verify_quotes() {
+    using Price = spec::MeasuredRoundDepth;
+    const CycleCost prior{35.0, 0.0};
+    constexpr Price::Shape first{1U, 8U, 8U}, second{2U, 8U, 16U};
+    const std::array candidates{Price::Candidate{first, 14.4, 1U}, Price::Candidate{second, 19.52, 1U}};
+    spec::RoundWorkHistory history;
+    const auto choose = [&](double verify_row_ms) {
+        return choose_round_work(history, prior, 8U, 1U, candidates, false, verify_row_ms);
+    };
+    check(choose(0.0).shape == second, "unpriced verify buys the deepest prefix");
+    check(choose(2.5).shape == first, "a positive verify row price buys the profitable shallow prefix");
+    check(choose(3.6).shape.depth == 0U, "plain wins when verify costs more than its committed prefix");
+    history.observe(first, 7U, 1U, 32U);
+    history.observe(second, 12U, 1U, 32U);
+    check(choose(2.5).shape == first, "new physical rows are held until the busy period drains");
+    history.publish();
+    check(history.quote(first).verify_rows == 32U && choose(2.5).shape.depth == 0U,
+          "published physical padding is charged against both draft depths");
+}
+
+void test_calibrated_cohort_depth() {
+    constexpr char setting[] = "STRIX_SERVE_ROUND_WORK_COST";
+    constexpr char bands[] = "8,8,35,0,1.1,0,0:16,16,42,0,3.8,0,0";
+    const auto exercise = [&](unsigned width, bool managed, bool exact, const char* cost, double wall, bool reverse) {
+        ScopedLaneLimit limit(width);
+        ScopedEnv calibration(setting, cost);
+        SpecBackend engine(width, false, false);
+        engine.native_drafts = true;
+        engine.physical_rows = engine.mixed_rows = 128U;
+        engine.draft_round_ms = wall;
+        engine.draft_verify_premium = wall;
+        auto config = batch_config(8U);
+        config.lane_speculation.max_live = width;
+        config.lane_speculation.round_proposer = managed;
+        config.lane_speculation.cost_policy = managed ? LaneCostPolicy::measured : LaneCostPolicy::legacy;
+        config.deterministic_mixed_rounds = !exact;
+        config.exact_schedule = exact;
+        CohortDecoder decoder(engine, config);
+        decoder.set_fake_clock(wall);
+        engine.measured_decoder = &decoder;
+        for (unsigned i = 0U; i < width; ++i) {
+            const auto lane = reverse ? width - 1U - i : i;
+            decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, 24U));
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == width, "calibrated batch completes");
+        for (const auto& result : results) {
+            const auto lane = static_cast<std::uint32_t>(result.id - 1U);
+            check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 24U)),
+                  "calibrated depth preserves fake target token identity");
+        }
+        return std::pair{std::move(engine.native_rooms), std::move(engine.group_rows)};
+    };
+    for (const bool managed : {false, true}) {
+        const auto cheap = exercise(8U, managed, false, bands, 0.01, false);
+        check(!cheap.first.empty() && cheap.first.front() == std::vector<std::uint32_t>(8U, 3U),
+              "C8 prices K3 before launching the drafter on both round paths");
+        check(!cheap.second.empty() && cheap.second.front() == std::vector<std::uint32_t>(8U, 4U),
+              "the priced C8 prefix is the one verified");
+        check(cheap == exercise(8U, managed, false, bands, 97.0, true),
+              "the same C8 grants survive opposite clock costs and request order");
+        const auto expensive = exercise(16U, managed, false, bands, 0.01, false);
+        check(expensive.first.empty() && !expensive.second.empty() &&
+              expensive.second.front() == std::vector<std::uint32_t>(16U, 1U),
+              "C16 rejects an unprofitable verify before proposing any rows");
+    }
+    check(exercise(8U, false, true, bands, 0.01, false) == exercise(8U, false, true, "0", 0.01, false),
+          "an exact request batch has identical grants and verify geometry with or without the calibration");
+    check(exercise(32U, false, false, bands, 0.01, false) == exercise(32U, false, false, "0", 0.01, false),
+          "an uncalibrated C32 workload keeps the incumbent route when it stays at C32");
+    for (const char* invalid : {"8,8,35,0,0,0,0", "8,8,35,0,1,0,0:", "8,8,nan,0,1,0,0",
+                                "8,9,35,0,1,0,0:9,10,35,0,1,0,0"}) {
+        bool rejected = false;
+        try {
+            (void)exercise(8U, false, false, invalid, 0.01, false);
+        } catch (const std::invalid_argument& ex) {
+            rejected = std::string_view(ex.what()).starts_with(setting);
+        }
+        check(rejected, "reject an invalid calibration at load");
+    }
+}
+
 void test_round_proposer_deterministic(unsigned width) {
     auto config = batch_config(4U);
     config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
@@ -1797,6 +1880,8 @@ int main() {
     test_round_proposer(64U, true);
     test_round_proposer_persistent_width_limit();
     test_round_work_quotes();
+    test_calibrated_verify_quotes();
+    test_calibrated_cohort_depth();
     test_round_proposer_deterministic(8U);
     test_round_proposer_deterministic(64U);
     test_round_proposer_admission(32U, false);

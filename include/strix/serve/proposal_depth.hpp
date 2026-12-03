@@ -108,15 +108,20 @@ inline void observe_proposal_depth(double& tried, double& kept, bool accepted, b
     return 1U + ((uniform ? width : rows) - 1U) / per_pass;
 }
 
-// Price deterministic work with the configured coefficients. Extra target
-// rows consume row work and may require additional whole forwards. The draft
-// coefficients, when supplied, charge proposal work separately.
+[[nodiscard]] inline double plain_round_work_ms(const CycleCost& prior, std::uint32_t width,
+                                                 std::uint32_t passes) noexcept {
+    return prior.fixed_ms * passes + (prior.row_ms + prior.lane_ms) * width;
+}
+
+// Price deterministic work with the configured coefficients. The marginal
+// cost of a speculative verify row can differ from that of a plain anchor.
+// A calibrated price also charges padding observed for this shape.
 [[nodiscard]] inline spec::MeasuredRoundDepth::Choice choose_round_work(
     const spec::RoundWorkHistory& history, const CycleCost& prior,
     std::uint32_t width, std::uint32_t plain_passes,
-    std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry) {
+    std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry, double verify_row_ms = 0.0) {
     const auto anchors = static_cast<double>(width);
-    const double plain = prior.fixed_ms * plain_passes + (prior.row_ms + prior.lane_ms) * anchors;
+    const double plain = plain_round_work_ms(prior, width, plain_passes);
     spec::MeasuredRoundDepth::Choice best{{}, false, plain, anchors};
     auto probe = best;
     for (const auto& candidate : candidates) {
@@ -124,8 +129,11 @@ inline void observe_proposal_depth(double& tried, double& kept, bool accepted, b
         const auto& shape = candidate.shape;
         const auto quote = history.quote(shape);
         const auto passes = std::max(candidate.verify_passes, quote.verify_passes);
+        const auto extra_rows = std::max(shape.draft_rows, quote.verify_rows > width ? quote.verify_rows - width : 0U);
+        const double row_cost = verify_row_ms > 0.0 ? prior.row_ms * anchors + verify_row_ms * extra_rows
+                                                   : prior.row_ms * (anchors + shape.draft_rows);
         const double cost = prior.fixed_ms * passes + prior.lane_ms * anchors +
-            prior.row_ms * (anchors + shape.draft_rows) + prior.draft_fixed_ms + prior.draft_row_ms * shape.draft_rows;
+            row_cost + prior.draft_fixed_ms + prior.draft_row_ms * shape.draft_rows;
         if (!(cost > 0.0) || !(plain * candidate.expected > anchors * cost)) continue;
         const double local = candidate.expected - anchors;
         // Two prior rounds keep very short previous periods from dominating

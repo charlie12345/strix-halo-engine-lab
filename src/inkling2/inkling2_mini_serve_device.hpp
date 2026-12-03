@@ -346,7 +346,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                          std::to_string(memory.free) + ")");
             if (!capacity_probe && (last || lanes >= slot_cap))
                 require_mini_weight_slot_capacity(lanes, slot_cap, calibrated && !automatic_weights);
-            decoder->bind_group_tap_default(kServeHip, round_tap_rows == 0U ? lane_policy.limit(packed_decode, lanes) : 1U);
+            decoder->bind_group_tap_default();
             levers.head = decoder->head();
 #if !defined(__HIPCC__)
             programs = decoder->cohort_programs();

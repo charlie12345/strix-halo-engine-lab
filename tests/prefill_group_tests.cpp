@@ -92,6 +92,14 @@ void resident_refusals() {
     env["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "1";
     env["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "0";
     check(!group_taps_refused(true, read), "the shared off value overrides the old on value");
+    check(group_taps_switch(read) == 0, "the explicit tap switch reads the shared name first");
+    env.clear();
+    check(group_taps_switch(read) == -1, "an unset tap switch leaves the bound default");
+    check(!group_taps_default_refused(-1, true, false), "bound BF16 / NVFP4 expert groups admit draft taps (fixtures)");
+    check(group_taps_default_refused(-1, true, true), "the sliced group keeps refusing draft taps (no fixture)");
+    check(group_taps_default_refused(-1, false, false), "an unbound resident keeps refusing draft taps");
+    check(group_taps_default_refused(1, true, false) && !group_taps_default_refused(0, true, true),
+          "the explicit switch wins either way");
 }
 
 void qwen_cuda_group_rules() {

@@ -313,6 +313,7 @@ public:
             else pack.template operator()<false>();
             resident_bytes += bytes;
         }
+        if (resident_bytes == 0U) return;
         device::native::synchronize(stream);
         const auto millis = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "strix-hip-moe-pretile bytes=%zu load_ms=%.3f panel=%u\n",

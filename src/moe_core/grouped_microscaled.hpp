@@ -482,8 +482,8 @@ inline hipError_t launch_down_combine(const DownCombineArgs& args, hipStream_t s
     if (!fits(args) || args.schedule != Schedule::sparse_decode || args.form != Form::bf16_tile ||
         !args.arrivals || !args.tile_count || !args.failure || !args.combine.grouped || !args.combine.output ||
         !args.combine.combine_rows || !args.combine.assignment_weights ||
-        args.combine.rows != args.max_tile_rows || args.combine.rows == 0U || args.combine.top_k == 0U ||
-        args.max_tile_rows > kSparseDecodeRows || args.inputs % kRegisterDecodeStageK != 0U ||
+        !sparse_down_combine_rows(args.combine.rows, args.max_tile_rows) || args.combine.top_k == 0U ||
+        args.inputs % kRegisterDecodeStageK != 0U ||
         args.combine.width != args.outputs || args.combine.grouped_stride < args.outputs ||
         args.combine.output_stride < args.outputs || !register_wmma::sparse_device())
         return hipErrorInvalidValue;

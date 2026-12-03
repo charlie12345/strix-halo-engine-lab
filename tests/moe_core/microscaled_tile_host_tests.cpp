@@ -648,6 +648,12 @@ bool pretile_panel_coverage() {
 
 }  // namespace
 
+static_assert(moe::grouped_microscaled::sparse_down_combine_rows(8U, 8U));
+static_assert(!moe::grouped_microscaled::sparse_down_combine_rows(7U, 8U));
+static_assert(!moe::grouped_microscaled::sparse_down_combine_rows(8U, 7U));
+static_assert(!moe::grouped_microscaled::sparse_down_combine_rows(9U, 9U));
+static_assert(!moe::grouped_microscaled::sparse_down_combine_rows(0U, 0U));
+
 int main() {
     using moe::grouped_microscaled::DecodeHistogram;
     static_assert(!DecodeHistogram{16U, 16U, 16U, 0U}.use_register(3U));

@@ -105,6 +105,10 @@ inline const ShortPolicy& short_policy() {
 }  // namespace register_wmma
 #endif
 
+[[nodiscard]] constexpr bool sparse_down_combine_rows(unsigned combine_rows, unsigned max_tile_rows) {
+    return combine_rows != 0U && combine_rows == max_tile_rows && max_tile_rows <= kSparseDecodeRows;
+}
+
 constexpr Schedule hip_target_schedule(bool grouped, bool histogram) {
     if (!grouped) return Schedule::automatic;
     return histogram ? Schedule::histogram : Schedule::sparse_decode;

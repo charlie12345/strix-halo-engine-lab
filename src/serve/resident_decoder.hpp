@@ -647,7 +647,8 @@ public:
             return true;
         } catch (const std::runtime_error& error) {
             cohort_window_program_declined_ = true;
-            std::fprintf(stderr, "%s cohort window program declined: %s\n", Model::short_name, error.what());
+            profile::record_decline({"STRIX_INKLING_MIXED_PROGRAM", "1", "eager",
+                profile::DeclineOrigin::backend, Model::short_name, error.what()}, std::cerr);
             return false;
         }
     }

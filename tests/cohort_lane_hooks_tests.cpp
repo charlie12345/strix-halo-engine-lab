@@ -2,6 +2,7 @@
 // (strix/serve/cohort_decode.hpp): device drafts, retained prefixes (restore / capture), grouped prompts and the
 // per-lane selection transaction. Invariant: every request's ids equal its solo run (with the selection policy applied
 // row by row), whatever the hooks propose, restore or group; the backend's committed context is the request's.
+#include "strix/device/gate.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -66,6 +67,8 @@ public:
     }
     std::vector<strix::spec::ChainArm> chain_arms;
     double* verify_clock = nullptr;
+    std::span<const double> verify_prices{};
+    unsigned retired_lanes = 0U;
     bool supports_decode_overlap() const override { return record_advance; }
     void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
         check(!overlap.advances_greedy() || !compact_active_, "decode advance needs incumbent weights");
@@ -83,7 +86,9 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "verify with an open window");
-        if (verify_clock) *verify_clock += 33.8 + 7.5 * static_cast<double>(tokens.size() - 1U);
+        if (verify_clock)
+            *verify_clock += tokens.size() <= verify_prices.size() ? verify_prices[tokens.size() - 1U]
+                : 33.8 + 7.5 * static_cast<double>(tokens.size() - 1U);
         verify_shapes.emplace_back();
         std::size_t base = 0;
         for (const auto& g : groups) {
@@ -140,6 +145,7 @@ public:
         window_.clear();
     }
     void release(std::uint32_t lane) override {
+        ++retired_lanes;
         ctx_.at(lane).clear();
         decoded_.at(lane) = false;
         selections_.erase(lane);
@@ -324,6 +330,92 @@ private:
     double wall_;
     std::uint32_t hits_;
 };
+
+void test_chain_startup_calibration() {
+    constexpr std::array<double, 8> verify{26.4, 37.2, 45.7, 54.0, 62.9, 69.5, 77.4, 109.2};
+    constexpr std::array<std::uint32_t, 4> prompt{1U, 5U, 3U, 2U};
+    constexpr std::array model_prior{0.12, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1};
+    double clock = 0.0;
+    HookBackend backend(1U, 8U);
+    backend.verify_clock = &clock;
+    backend.verify_prices = verify;
+    CalibratedChain synthetic({}, &clock, 9.2, 0U);
+    backend.chain_arms = {{&synthetic, "model"}, {nullptr, "lookup"}};
+    backend.chain_arms.front().position_prior = model_prior;
+    CohortConfig config;
+    config.prompt_slice = 64U;
+    config.lane_speculation.enabled = true;
+    config.lane_speculation.arm_selector.clock_ms = [&] { return clock; };
+    config.lane_speculation.startup_depth_calibration =
+        lane_depth_calibration(65536U, "host-fixture", strix::device::Visible{}, {}, "test");
+
+    auto explicit_table = config;
+    std::istringstream input("strix-lane-depth-cost/v1\nverify 1 11.0\n");
+    explicit_table.lane_speculation.depth_costs = read_lane_depth_costs(input);
+    CohortDecoder table_decoder(backend, explicit_table);
+    auto exact = config;
+    exact.exact_schedule = true;
+    CohortDecoder exact_decoder(backend, exact);
+    check(backend.verify_shapes.empty() && backend.retired_lanes == 0U, "explicit table and EXACT bypass startup work");
+
+    auto& lane_config = config.lane_speculation;
+    calibrate_lane_depth(backend, lane_config, 8U, 64U);
+    check(lane_config.startup_depth_costs != nullptr && backend.retired_lanes == 1U,
+          "measured verify and draft curves are published after retiring the startup lane");
+    for (std::uint32_t rows = 1U; rows <= 8U; ++rows)
+        check(std::ranges::count(backend.verify_shapes, std::vector<std::uint32_t>{rows}) >= 4,
+              "every physical verify width is sampled");
+    if (!lane_config.startup_depth_costs) return;
+
+    CalibratedChain model(prompt, &clock, 90.0, 0U);
+    backend.chain_arms.front().chain = &model;
+    backend.prefill(0U, std::span(prompt).first(3U), true);
+    LaneSpeculator lane(backend, 0U, lane_config, 8U, nullptr, true);
+    lane.start(prompt.back(), prompt);
+    const auto* selector = lane.selector();
+    check(selector && selector->size() == 3U && selector->stats(selector->base()).name == "plain",
+          "plain has its own arm and statistics");
+    if (!selector) return;
+    check(selector->drafter(0U).chain_cost_ms(7U) == 9.0 &&
+          selector->drafter(0U).arbiter().seeded_verify_ms(8U, 0U) == 110.0 &&
+          selector->drafter(0U).arbiter().survival(strix::spec::Source::model, 0U, 1U) == model_prior.front(),
+          "minima are quantized and synthetic acceptance never enters the request");
+    strix::spec::StepParams params;
+    params.context = 3U;
+    params.remaining = params.max_rows = 8U;
+    std::vector<std::uint32_t> ids;
+    const auto step = lane.step(ids, params);
+    check(step.rows == 1U && step.proposed == 0U && selector->stats(selector->base()).passes == 1U,
+          "K0 wins over an unprofitable proposal");
+    CohortRequest plain;
+    plain.prompt.assign(prompt.begin(), prompt.end());
+    plain.max_tokens = 1U;
+    check(ids == solo(plain), "startup work does not change the first served target ID");
+
+    backend.release(0U);
+    const auto releases = backend.retired_lanes;
+    CohortDecoder fresh(backend, config);
+    check(backend.retired_lanes == releases + 1U, "the serving constructor runs and retires the trial before admission");
+
+    constexpr std::array strong_prior{0.95, 0.9, 0.9, 0.9, 0.8, 0.8, 0.8};
+    CalibratedChain correct(prompt);
+    backend.chain_arms.front().chain = &correct;
+    backend.chain_arms.front().position_prior = strong_prior;
+    backend.prefill(0U, std::span(prompt).first(3U), true);
+    LaneSpeculator drafted(backend, 0U, lane_config, 8U, nullptr, true);
+    drafted.start(prompt.back(), prompt);
+    ids.clear();
+    plain.max_tokens = 24U;
+    std::uint32_t accepted = 0U;
+    while (ids.size() < plain.max_tokens) {
+        params.context = 3U + ids.size();
+        params.remaining = static_cast<std::uint32_t>(plain.max_tokens - ids.size());
+        accepted += drafted.step(ids, params).accepted;
+    }
+    check(accepted > 0U && ids == solo(plain),
+          "changing the preferred greedy arm preserves the complete target continuation");
+    backend.release(0U);
+}
 
 void test_calibrated_lane_depth() {
     // Same-program per-row verify means from measured resident MoE schedules.
@@ -926,6 +1018,7 @@ void test_selection_refusal() {
 }  // namespace
 
 int main() {
+    test_chain_startup_calibration();
     test_calibrated_lane_depth();
     test_work_priced_lane_arms();
     test_decode_advance_admission();

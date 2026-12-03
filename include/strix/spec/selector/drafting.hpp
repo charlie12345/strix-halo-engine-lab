@@ -190,6 +190,7 @@ struct ArbiterConfig {
     // still forces a serial pass, so the plain row is learned from a warm pass. A cold model pass is left out of the
     // probe_loss episode's net (it neither closes the episode nor paces the next probe). 0 = every wall counts.
     std::uint32_t cold_walls = 0;
+    std::vector<double> fixed_lookup_ms{};  // optional per-depth singleton lookup price
     double lookup_overhead_ms = 0.0;    // extra cost of a lookup pass (the proposal itself is computed every step: sunk)
     std::array<double, 2> lookup_prior{1.0, 2.0};  // Beta prior (accept, reject) per depth for lookup
     std::array<double, 2> model_prior{2.0, 2.0};
@@ -285,6 +286,10 @@ public:
     // ChanceWindow returns the configured cost. Adaptive interpolates between measured windows, never below a smaller
     // measured window. Adaptive seeded costs (learn_costs = false) add a fitted or fixed context cost.
     [[nodiscard]] double verify_ms(std::uint32_t rows, std::uint64_t context = 0) const;
+    [[nodiscard]] double lookup_ms(std::uint32_t depth) const {
+        return depth > 0U && depth <= config_.fixed_lookup_ms.size()
+            ? config_.fixed_lookup_ms[depth - 1U] : config_.lookup_overhead_ms;
+    }
     // Outer arm probes require an absolute price at this width. An unseeded
     // estimate can be in relative units and cannot price the incumbent's wall.
     [[nodiscard]] double seeded_verify_ms(std::uint32_t rows, std::uint64_t context) const {

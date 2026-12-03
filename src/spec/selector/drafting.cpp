@@ -107,6 +107,9 @@ Arbiter::Arbiter(ArbiterConfig config) : config_(std::move(config)) {
         config_.learn_costs = false;
         config_.cost_fit = false;
     }
+    if (config_.fixed_lookup_ms.size() > max_proposal ||
+        std::ranges::any_of(config_.fixed_lookup_ms, [](double ms) { return !std::isfinite(ms) || ms <= 0.0; }))
+        throw std::invalid_argument("arbiter: invalid lookup prices");
     if (config_.model_position_prior.size() > max_proposal ||
         std::ranges::any_of(config_.model_position_prior, [](double p) { return !(p >= 0.0 && p <= 1.0); }))
         throw std::invalid_argument("arbiter: invalid conditional acceptance prior");
@@ -611,7 +614,7 @@ Decision Arbiter::decide(const StepInput& step) {
                 const auto rows = physical(drafts + 1U);
                 const auto bucket = std::min(input.lookup->bucket(), lookup_buckets - 1U);
                 return {Source::lookup, drafts, rows, rows > drafts + 1U, expected(Source::lookup, bucket, drafts),
-                        verify_ms(rows, input.context) + config_.lookup_overhead_ms, false};
+                        verify_ms(rows, input.context) + lookup_ms(drafts), false};
             }
         }
         return {Source::serial, 0, 1, false, 1.0, verify_ms(1, input.context), false};
@@ -668,12 +671,12 @@ Decision Arbiter::decide(const StepInput& step) {
             (void)expected(Source::lookup, bucket, n, std::span(lookup_expected).first(n + 1U));
             if (price_draft_arm) {
                 for (std::uint32_t k = 1U; k <= n; ++k)
-                    consider(Source::lookup, k, lookup_expected[k], config_.lookup_overhead_ms);
+                    consider(Source::lookup, k, lookup_expected[k], lookup_ms(k));
             } else {
                 for (const auto w : config_.windows)
                     if (w >= 2 && w <= input.max_rows && n > 0) {
                         const auto k = std::min(w - 1U, n);
-                        consider(Source::lookup, k, lookup_expected[k], config_.lookup_overhead_ms);
+                        consider(Source::lookup, k, lookup_expected[k], lookup_ms(k));
                     }
             }
         }
@@ -893,7 +896,7 @@ Decision Arbiter::decide(const StepInput& step) {
         const auto rows = physical(k + 1U);
         if (k > 0U && rows != 0U && rows <= priced)
             d = Decision{Source::lookup, k, rows, rows > k + 1U, lookup_expected[k],
-                         price(rows) + config_.lookup_overhead_ms, d.probe};
+                         price(rows) + lookup_ms(k), d.probe};
     }
     last_ = priced_probe ? picked : d.source;  // a priced probe is not a choice: it never enters the arm hysteresis
     last_black_box_ = d.source == Source::model && black_box;

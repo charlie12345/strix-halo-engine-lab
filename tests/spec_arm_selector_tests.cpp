@@ -1057,6 +1057,44 @@ void test_steady_arm_reprobe() {
              selector.stats(2U).passes == 0U, "two explicit probes with no pass wasted on empty lookup");
 }
 
+void test_steady_probe_regret() {
+    World world;
+    Chain chain(world, 1.0, 1.0, 0U, 0.0, 0.0);
+    const auto first_probe = [&](double draft_ms, double timing_noise) {
+        sp::BlockConfig config;
+        config.max_block = 2U;
+        config.chain_max_k = 1U;
+        config.copy = false;
+        config.fixed_costs = true;
+        config.arbiter.windows = {1U, 2U};
+        config.arbiter.fixed_verify_ms = {25.0, 35.0};
+        config.arbiter.model_position_prior = {0.5};
+        config.fixed_chain_ms = {draft_ms};
+        sp::BlockDrafter plain(config), challenger(config, &chain);
+        sp::ArmSelectorConfig policy;
+        policy.steady_probe_tokens = 128U;
+        policy.steady_probe_regret = true;
+        sp::ArmSelector selector(policy);
+        selector.add(plain, "plain");
+        selector.add(challenger, "challenger");
+        sp::StepParams params;
+        params.remaining = params.max_rows = 2U;
+        const std::uint32_t token = 7U;
+        for (; params.context < 256U; ++params.context) {
+            const auto turn = selector.begin_steady_pass(params);
+            AS_CHECK(turn.has_value(), "a calibrated singleton has a priced pass");
+            if (!turn) return params.context;
+            if (turn->arm != 0U) return params.context;
+            selector.end_pass(turn->arm, std::span(&token, 1U), timing_noise, {}, false);
+        }
+        return params.context;
+    };
+    AS_CHECK(first_probe(4.5, 1000.0) == 32U && first_probe(4.5, 0.01) == 32U,
+             "a close candidate waits for credit and is indifferent to request wall time");
+    AS_CHECK(first_probe(42.5, 0.01) == 256U,
+             "a candidate whose expected regret exceeds the budget stays off");
+}
+
 void test_steady_position_evidence() {
     sp::ArbiterConfig config;
     config.separate_model_positions = true;
@@ -1074,6 +1112,7 @@ int main() {
     test_calibrated_arm_selection();
     test_calibrated_padded_depths();
     test_steady_arm_reprobe();
+    test_steady_probe_regret();
     test_steady_position_evidence();
     test_plain_skip_schedule();
     test_config_refused();

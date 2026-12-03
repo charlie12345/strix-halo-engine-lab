@@ -237,6 +237,7 @@ struct MiniServeCohort {
     bool served_route = false;
     serve::ServedLanePolicy lane_policy{};
     std::optional<session::kv_precision::Resolution> kv{};
+    std::shared_ptr<const serve::LaneDepthCalibration> scalar_depth_calibration{};
 };
 
 // The HIP tall prompt chunk (STRIX_INK_HIP_SERVED_TALL_CHUNK=1) of the HELD-BACK served route: the command line's chunk

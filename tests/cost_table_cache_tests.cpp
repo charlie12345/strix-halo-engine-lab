@@ -62,6 +62,25 @@ fs::path seed_table(const fs::path& dir,const CostTableKey& k,std::size_t n) {
     return c.file();
 }
 
+void test_keep_first_complete_snapshot() {
+    const auto dir = fresh_dir("first");
+    const strix::CostTableOptions options{.recheck_fraction = 0.0, .keep_first = true};
+    CostTableCache initial(dir, key(), options);
+    CostTableCache simultaneous(dir, key(), options);
+    initial.record("v.1", {26.0, 3U});
+    simultaneous.record("v.1", {28.0, 3U});
+    expect(initial.store() && simultaneous.store(), "both startups use the first publication");
+    const auto frozen = CostTableCache::read_file(initial.file(), key());
+    expect(frozen.entries.at("v.1").ms == 26.0, "restart retains the first frozen price");
+    simultaneous.record("v.1", {28.0, 3U});
+    simultaneous.record("v.2", {36.0, 3U});
+    expect(simultaneous.store(), "an incomplete snapshot is replaced as a unit");
+    const auto complete = CostTableCache::read_file(initial.file(), key());
+    expect(complete.entries.at("v.1").ms == 28.0 && complete.entries.at("v.2").ms == 36.0,
+           "the replacement contains one complete measurement");
+    fs::remove_all(dir);
+}
+
 void test_buckets() {
     using strix::cost_table_context_bucket;
     expect(cost_table_context_bucket(0)==0 && cost_table_context_bucket(8191)==0,"below 8K is bucket 0");
@@ -746,6 +765,7 @@ void test_baseline_resolution() {
 
 int main() {
     test_buckets();
+    test_keep_first_complete_snapshot();
     test_directory_rules();
     test_baseline_resolution();
     test_round_trip_and_recheck();

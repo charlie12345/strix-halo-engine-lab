@@ -42,7 +42,10 @@ struct CostTableKey {
     std::uint32_t context_bucket=0;
 };
 struct CostTableEntry {double ms=0.0;std::uint64_t samples=0;};
-struct CostTableOptions {double recheck_fraction=0.15,drift_tolerance=0.15;};
+struct CostTableOptions {
+    double recheck_fraction=0.15,drift_tolerance=0.15;
+    bool keep_first=false; // Complete frozen snapshots keep the first successful publication under the lock.
+};
 enum class CostTableLoad {not_loaded,missing,loaded,corrupt,version,mismatch};
 [[nodiscard]] const char* cost_table_load_name(CostTableLoad) noexcept;
 

@@ -452,6 +452,9 @@ bool CostTableCache::store() {
         // Merge into the file as it is now, never into this process's (possibly older) snapshot.
         const auto current=read_file(file_,key_);
         const bool valid=current.status==CostTableLoad::loaded;
+        if(valid && options_.keep_first && std::ranges::all_of(measured_, [&](const auto& entry) {
+               return current.entries.contains(entry.first);
+           })) {dirty_=false;return true;}
         const auto disk_epoch=valid?current.epoch:0U;
         // Another writer withdrew the table we loaded: stop using our copy of it too.
         if(valid && current.epoch>epoch_) {loaded_.clear();recheck_.clear();}
@@ -460,7 +463,7 @@ bool CostTableCache::store() {
         if(drifted_ && (!valid || current.epoch<=epoch_)) {
             // Our drift check judged the table we loaded (or a newer one in the same epoch): withdraw it.
             epoch+=1U;
-        } else if(valid) {
+        } else if(valid && !options_.keep_first) {
             // Not drifted, or another writer already started a newer epoch: keep the file's entries.
             table=current.entries;
         }

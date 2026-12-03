@@ -232,16 +232,30 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
 
     auto probe = kNone;
     std::uint64_t oldest = 0;
+    double probe_debit = 0.0;
+    steady_incumbent_ms_per_token_ = 1.0 / best_rate;
     const auto incumbent_tokens = best == kNone ? 1.0 : steady_plans_[best].block.decision.expected_tokens;
     for (std::size_t index = 0; index < arms_.size(); ++index) {
         if (index == best || steady_plans_[index].block.decision.k == 0U) continue;
         const auto& arm = arms_[index];
         if (incumbent_tokens < arm.min_tokens || incumbent_tokens > arm.max_tokens) continue;
         const auto elapsed = age(arm);
-        const auto budget = arm.empty_retry_tokens == 0U ? cfg_.steady_probe_tokens : arm.empty_retry_tokens;
-        if (elapsed >= budget && elapsed > oldest) {
+        auto interval = arm.empty_retry_tokens == 0U ? cfg_.steady_probe_tokens : arm.empty_retry_tokens;
+        double debit = 0.0;
+        if (cfg_.steady_probe_regret) {
+            const auto& offer = steady_plans_[index].block.decision;
+            const double replacement_ms = offer.expected_tokens * steady_incumbent_ms_per_token_;
+            debit = std::max(replacement_ms * cfg_.probe_loss, offer.expected_ms - replacement_ms);
+            if (cfg_.probe_loss <= 0.0 || debit > steady_probe_credit_ms_) continue;
+            // Small modeled losses can be sampled sooner. A challenger with
+            // a wide rate deficit must earn its own regret at the incumbent rate.
+            interval = arm.empty_retry_tokens == 0U ? std::max(1U, cfg_.steady_probe_tokens / 4U) : interval;
+            if (debit > static_cast<double>(elapsed) * steady_incumbent_ms_per_token_ * cfg_.probe_loss) continue;
+        }
+        if (elapsed >= interval && elapsed > oldest) {
             probe = index;
             oldest = elapsed;
+            probe_debit = debit;
         }
     }
     const auto incumbent = best == kNone ? base_ : best;
@@ -252,6 +266,8 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
     }
     if (probe != kNone) {
         probing_ = probe;
+        steady_probe_credit_ms_ -= probe_debit;
+        ledger_ += probe_debit;
         ++arms_[probe].stats.probes;
     }
     const auto selected = probe == kNone ? incumbent : probe;
@@ -354,6 +370,11 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     x.stats.tokens += emitted;
     x.stats.ms += wall_ms;
     if (steady_offer_) {
+        if (cfg_.steady_probe_regret && arm != probing_) {
+            const auto plain_ms = drafter(base_).arbiter().seeded_verify_ms(1U, steady_context_);
+            steady_probe_credit_ms_ = std::min(plain_ms, steady_probe_credit_ms_ +
+                cfg_.probe_loss * steady_incumbent_ms_per_token_ * n);
+        }
         if (steady_offer_->k != 0U) {
             x.last_offer = steady_context_ + emitted;
             if (proposed) {
@@ -516,6 +537,7 @@ std::string selector_receipt(const ArmSelector& selector) {
         receipt << " | " << st.name << " passes " << st.passes << " tokens " << st.tokens << " probes " << st.probes
                 << " ms " << static_cast<std::uint64_t>(st.ms);
     }
+    if (selector.config().steady_probe_regret) receipt << " | expected_probe_regret_ms " << selector.probe_ledger_ms();
     if (selector.active() < selector.size()) receipt << " | active " << selector.stats(selector.active()).name;
     return receipt.str();
 }

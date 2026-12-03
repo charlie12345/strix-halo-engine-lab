@@ -288,6 +288,7 @@ struct CohortDecoder::Lane {
     // and kept for the request (suspended while the lane takes the round), and the ids it emitted that the context
     // drafter has not seen yet (fed to it when the lane takes the round again), after the pending token spec_anchor.
     std::unique_ptr<LaneSpeculator> speculator;
+    std::unique_ptr<LaneSpeculator> alternate_speculator;  // preserve the other route's request evidence
     std::vector<std::uint32_t> spec_unseen;
     std::uint32_t spec_anchor = 0;
     bool spec_lookup_only = false;  // counted in lane_speculation_lookup_only
@@ -693,6 +694,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n, backend_.supports_decode_overlap());
     if (config_.make_native_draft_policy) step_scratch_->native_draft = config_.make_native_draft_policy();
+    if (!config_.exact_schedule)
+        calibrate_lane_depth(backend_, config_.lane_speculation, lane_spec_rows_, config_.prompt_slice);
 }
 
 void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, std::uint64_t slice_first_chunk) {
@@ -925,6 +928,7 @@ bool CohortDecoder::preempt_waiter(bool slots_full) {
         try {
             if (lane.speculator) lane.speculator->suspend();
             lane.speculator.reset();  // its backend slot is part of the binding
+            lane.alternate_speculator.reset();
             backend_.release(slot);
         } catch (...) {
             waiting_.pop_back();
@@ -2165,9 +2169,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // A native round drafter already supplies a batch through propose_round.
     // Other backends collect the persistent lane speculators' model jobs here.
     const bool block_offers = batch_speculate && !backend_.device_drafts();
-    const auto start_speculator = [&](Lane& l, std::uint32_t id) -> LaneSpeculator& {
+    const auto start_speculator = [&](Lane& l, std::uint32_t id, bool scalar = false) -> LaneSpeculator& {
         auto& sp = l.speculator;
-        if (!sp) sp = std::make_unique<LaneSpeculator>(backend_, id, config_.lane_speculation, lane_spec_rows_, l.sampler.get());
+        const bool startup = scalar && !l.sampler && lane_speculation.startup_depth_costs != nullptr;
+        if (sp && startup != sp->uses_startup_prices()) {
+            sp->suspend();
+            sp.swap(l.alternate_speculator);
+        }
+        if (!sp) sp = std::make_unique<LaneSpeculator>(
+            backend_, id, lane_speculation, lane_spec_rows_, l.sampler.get(), startup);
         if (!sp->active()) {
             // the stream is the prompt then the emitted ids; its last token is the pending one (not committed)
             std::vector<std::uint32_t> stream = l.request.prompt;
@@ -2256,7 +2266,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     out = std::span(native.ids).first(native.keep);
                     ++l.resident_draft_steps;
                 } else {
-                    auto& sp = start_speculator(l, id);
+                    auto& sp = start_speculator(l, id, live_lanes == 1U && !any_ride);
                     spec::StepParams params;
                     params.remaining = params.max_rows = room;
                     params.context = l.position;

@@ -5,6 +5,7 @@
 #endif
 
 #include "inkling2_mini_drafters.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
 #include "inkling2_mini_resident_cohort.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
 #include "inkling2_mini_serve_options.hpp"
@@ -41,13 +42,14 @@ inline constexpr bool kServeHip = false;
 #endif
 
 inline MiniServeCohort make_mini_device_cohort(
-    const MiniServeOptions& opt, const device::MemoryBudget& budget, std::string_view backend,
+    const MiniServeOptions& opt, const device::Bound& device_binding, std::string_view backend,
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
     const auto arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, kServeHip);
     if (!arithmetic.allow_width_dependent_trial(wide_grouped_moe.min_rows != 0U,
                                                kMiniWideGroupedMoe, std::cerr))
         wide_grouped_moe = {};
+    const auto& budget = device_binding.budget;
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
@@ -568,8 +570,13 @@ inline MiniServeCohort make_mini_device_cohort(
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
     if (windows) {
-        for (auto* found : {&drafter, &drafters.block})
-            if (!lanes_bound && found->enabled()) *found = spec::decline_drafter(*found, "verify windows declined");
+        for (auto* found : {&drafter, &drafters.block}) {
+            if (lanes_bound || !found->enabled()) continue;
+            const auto requested_source = spec::drafter_source_name(found->source);
+            *found = spec::decline_drafter(*found, "verify windows declined");
+            profile::record_decline({"serve-drafter", std::string(requested_source), "off",
+                profile::DeclineOrigin::backend, std::string(backend), found->reason}, std::cerr);
+        }
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
         if (round_tap_rows != 0U)
@@ -593,8 +600,15 @@ inline MiniServeCohort make_mini_device_cohort(
     // Prompt pieces beside decoding lanes (mini_serve_pieces): the shared long pieces where the admitted route cuts
     // prompt rows (CUDA either route, HIP the command line's route), the short ones on the HIP held-back route.
     const auto pieces = mini_serve_pieces(kServeHip, served_route);
+    const std::filesystem::path scalar_assets[]{opt.checkpoint, drafter.path, drafters.block.path, opt.expert_affine4_dir};
+    auto scalar_depth_calibration = windows && lanes_bound && opt.tier == profile::Name::fast
+        ? serve::lane_depth_calibration(kVocabulary, "inkling2-mini-chain", device_binding.visible, scalar_assets,
+            selected_kv.precision.identity() + ";" + lanes_name + ";" + std::to_string(opt.verify_rows) +
+            ";" + std::to_string(packed_decode) + ";" + std::to_string(served_route) + ";" +
+            std::string(weights.storage.name) + ";" + std::string(weights.head_storage.name))
+        : nullptr;
     return {std::move(cohort), weights, std::move(projected_bias_dispatches), chunk_rows, pieces, served_route,
-            admitted_lane_policy, std::move(selected_kv.precision)};
+            admitted_lane_policy, std::move(selected_kv.precision), std::move(scalar_depth_calibration)};
 }
 
 } // namespace strix::inkling2

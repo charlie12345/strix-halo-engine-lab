@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -142,8 +143,9 @@ public:
                 work();
                 return true;
             } catch (const std::runtime_error& error) {
-                std::fprintf(stderr, "%s round draft KV slot=%u declined: %s\n",
-                             Binding::model.data(), lane, error.what());
+                profile::record_decline({"STRIX_SERVE_ROUND_PROPOSER", "1", "unavailable",
+                    profile::DeclineOrigin::backend, std::string(Binding::model) + " slot=" + std::to_string(lane),
+                    error.what()}, std::cerr);
                 return false;
             }
         };

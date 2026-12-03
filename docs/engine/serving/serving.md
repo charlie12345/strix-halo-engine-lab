@@ -96,6 +96,33 @@ assembles each round's admitted prompt rows and decode or verification rows. The
 target checks each request's prefix separately and publishes only committed output
 and state for that request.
 
+### Greedy singleton startup costs
+
+Inkling FAST on HIP and CUDA uses the bound target and named drafters to
+price greedy singleton chain scheduling. On a cache miss the server prefills
+one short synthetic request, times verify plus commit at each legal width up
+to eight rows, and times each proposal program at its legal depths. It retires
+the synthetic lane before accepting requests. Each published price uses the
+minimum of at least two warm samples on a device-scaled grid. Synthetic
+acceptance stays out of the model's proposal priors and request history.
+
+Each request compares the next plain token at the measured one-row price
+with the expected verified prefix of each drafter. Probes spend a fraction
+of the incumbent's modeled time on the expected cost of trying a challenger.
+The request's committed tokens and verified prefix outcomes drive later
+decisions. A complete table is frozen in the shared cost-table cache for
+the same binary, device, assets and serving configuration, so subsequent
+starts use the same prices. `STRIX_COST_TABLE=0` takes fresh measurements
+on each start.
+
+An explicit `STRIX_SERVE_CHAIN_DEPTH_COSTS` table takes precedence.
+`STRIX_SERVE_CHAIN_STARTUP_CALIBRATION=0` selects the incumbent costs.
+`STRIX_SERVE_CHAIN_CALIBRATION_MS` sets the sampling budget in milliseconds
+(default 5000). A device operation already submitted at the deadline completes
+before the slot is released. An incomplete table uses the incumbent costs.
+The `strix-chain-startup-calibration/v1` line reports its source and elapsed
+time. These prices apply to greedy scalar chains under FAST.
+
 ## Grouped prompt prefill
 
 Waiting short prompts can share a pass when their solo arithmetic classes and

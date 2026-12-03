@@ -635,6 +635,8 @@ bool check_padded_bf16_head(bool bench) {
                 // Both a short weight image and a short last score row keep the exact FP32 projection.
                 std::ranges::fill(expected, sentinel);
                 launch(rows, live, pitch, expected, false);
+                // Host writes to managed buffers require the device to be idle on Windows.
+                require(cudaDeviceSynchronize());
                 for (const bool short_weights : {false, true}) {
                     std::ranges::fill(output, sentinel);
                     launch(rows, live, short_weights ? live : pitch,

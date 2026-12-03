@@ -643,7 +643,7 @@ void run_resident_fixture() {
         executor.submit_resident(program, binding, stream, [&] {
             native::check(cudaEventSynchronize(uploaded.get()), "wait for resident fixture staging reuse");
             *staging = block;
-            native::copy(descriptor.data(), staging, descriptor_bytes(block), native::host_to_device, stream);
+            native::copy(descriptor.data(), staging, step_block_bytes(block.h.rows), native::host_to_device, stream);
             native::check(cudaEventRecord(uploaded.get(), stream), "fence resident fixture upload");
             scatter<<<1, 1, 0, stream>>>(descriptor.data(), input.data());
             native::check(cudaGetLastError(), "enqueue resident fixture scatter");
